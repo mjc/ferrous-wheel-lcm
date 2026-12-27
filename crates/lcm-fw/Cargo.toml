@@ -1,0 +1,27 @@
+[package]
+name = "lcm-fw"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lcm-core = { path = "../lcm-core" }
+
+[features]
+default = []
+pintv = []
+xrv = []
+gtv = []
+adv-p42a = []
+adv-dg40 = []
+adv2 = []
+
+[[bin]]
+name = "lcm-size"
+path = "src/main.rs"
+test = false
+bench = false

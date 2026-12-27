@@ -1,0 +1,208 @@
+//! Wire fixtures use the stock Refloat poll layout and independent CRC-16/XMODEM values.
+use lcm_core::{Board, Link, MAX_FRAME, Motion, Reply, Source, decode, encode_charge};
+
+const RUN: [u8; 20] = [
+    2, 15, 36, 101, 24, 177, 0, 91, 251, 46, 255, 249, 2, 88, 90, 15, 50, 100, 15, 3,
+];
+const DISABLED: [u8; 8] = [2, 3, 36, 101, 24, 61, 224, 3];
+const VALUES: [u8; 6] = [2, 1, 4, 64, 132, 3];
+
+fn frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![2, payload.len() as u8];
+    out.extend(payload);
+    out.extend(vescpkg_client::crc16(payload).to_be_bytes());
+    out.push(3);
+    out
+}
+
+#[test]
+fn stock_poll_is_big_endian_and_preserves_handtest() {
+    let Ok(Reply::Sample(t)) = decode(&RUN) else {
+        panic!()
+    };
+    assert_eq!(t.source, Source::Refloat);
+    assert_eq!(
+        t.motion,
+        Motion::Riding {
+            duty: 91,
+            inverted: false
+        }
+    );
+    assert_eq!((t.erpm, t.input_centiamps, t.decivolts), (-1234, -700, 600));
+    assert!(t.handtest);
+    assert_eq!(t.pads, 3);
+    assert_eq!(t.brightness, Some([90, 15, 50]));
+    assert_eq!(decode(&DISABLED), Ok(Reply::Disabled));
+}
+
+#[test]
+fn full_relay_capacity_has_no_command_side_effects() {
+    let mut payload = RUN[2..17].to_vec();
+    payload.extend([0xff; 64]);
+    let full = frame(&payload);
+    assert_eq!(full.len(), MAX_FRAME);
+    assert_eq!(decode(&full), decode(&RUN));
+    payload.push(0);
+    assert!(decode(&frame(&payload)).is_err());
+    assert!(decode(&frame(&[36, 101, 26, 1, 2, 3])).is_err());
+}
+
+#[test]
+fn reject_partial_corrupt_or_extra_bytes() {
+    for n in 0..RUN.len() {
+        assert!(decode(&RUN[..n]).is_err());
+        let mut bad = RUN;
+        bad[n] ^= 1;
+        assert!(decode(&bad).is_err());
+    }
+    for n in (4..12).chain(13..15) {
+        assert!(decode(&frame(&RUN[2..2 + n])).is_err());
+    }
+    assert!(decode(&[&RUN[..], &[0]].concat()).is_err());
+    let mut bad = RUN[2..17].to_vec();
+    bad[12] = 101;
+    assert!(decode(&frame(&bad)).is_err());
+}
+
+#[test]
+fn detect_external_mode_and_reprobe_after_fallback() {
+    let mut link = Link::default();
+    let id = [
+        2, 15, 36, 101, 24, 80, 105, 110, 116, 86, 95, 48, 95, 49, 95, 48, 0, 73, 242, 3,
+    ];
+    assert_eq!(link.request(Board::PintV), id);
+    link.receive(&RUN).unwrap().unwrap();
+    assert_eq!(link.request(Board::PintV), DISABLED);
+    assert_eq!(link.receive(&DISABLED), Ok(None));
+    assert_eq!(link.request(Board::PintV), VALUES);
+    assert!(link.receive(&RUN).is_err());
+    assert!((0..50).any(|_| link.request(Board::PintV) == id));
+    assert!(link.receive(&RUN).unwrap().is_some());
+    assert_eq!(link.request(Board::PintV), DISABLED);
+}
+
+#[test]
+fn no_reply_eventually_polls_vesc_and_rejects_late_replies() {
+    let mut link = Link::default();
+    assert!(link.receive(&RUN).is_err());
+    assert!((0..10).any(|_| link.request(Board::PintV) == VALUES));
+    let mut p = [0; 74];
+    p[0] = 4;
+    p[9..13].copy_from_slice(&(-230i32).to_be_bytes());
+    p[21..23].copy_from_slice(&(-875i16).to_be_bytes());
+    p[23..27].copy_from_slice(&(-72000i32).to_be_bytes());
+    p[27..29].copy_from_slice(&621i16.to_be_bytes());
+    p[53] = 8;
+    assert!(decode(&frame(&p[..28])).is_err());
+    let t = link.receive(&frame(&p)).unwrap().unwrap();
+    assert_eq!(t.source, Source::Vesc);
+    assert_eq!(
+        t.motion,
+        Motion::Riding {
+            duty: 87,
+            inverted: false
+        }
+    );
+    assert_eq!(
+        (t.erpm, t.input_centiamps, t.decivolts, t.fault),
+        (-72000, -230, 621, 8)
+    );
+    assert!(link.receive(&frame(&p)).is_err());
+}
+
+#[test]
+fn charge_notification_uses_magic_and_tenths() {
+    assert_eq!(
+        encode_charge(true, 820, 24),
+        [2, 9, 36, 101, 28, 151, 1, 3, 52, 0, 24, 38, 49, 3]
+    );
+}
+
+#[test]
+fn boards_use_distinct_pack_curves() {
+    for (board, empty, full) in [
+        (Board::PintV, 450, 630),
+        (Board::Xrv, 450, 630),
+        (Board::Gtv, 540, 756),
+        (Board::AdvP42a, 600, 840),
+        (Board::AdvDg40, 600, 840),
+        (Board::Adv2, 600, 840),
+    ] {
+        assert_eq!(board.battery(empty), 0);
+        assert_eq!(board.battery(full), 100);
+        assert!((0..900).all(|v| board.battery(v) <= board.battery(v + 1)));
+    }
+    assert_ne!(Board::AdvP42a.battery(700), Board::AdvDg40.battery(700));
+}
+
+proptest::proptest! {
+    #[test]
+    fn arbitrary_short_packets_never_panic(data in proptest::collection::vec(proptest::prelude::any::<u8>(),0..100)) {
+        let _ = decode(&data);
+        let _ = decode(&frame(&data));
+    }
+}
+
+#[test]
+fn reverse_duty_and_alarm_hysteresis() {
+    let mut display = lcm_core::Display::default();
+    let mut body = RUN[2..17].to_vec();
+    for (level, alarm, count) in [
+        (69, false, 0),
+        (70, false, 7),
+        (89, false, 8),
+        (90, true, 9),
+        (85, true, 8),
+        (84, false, 8),
+        (100, true, 10),
+    ] {
+        body[5] = level;
+        let Ok(Reply::Sample(t)) = decode(&frame(&body)) else {
+            panic!()
+        };
+        let lights = display.render(Board::PintV, &t);
+        assert_eq!(lights.headlight, -90);
+        assert_eq!(lights.alarm, alarm);
+        assert_eq!(
+            lights.pixels.iter().filter(|&&p| p != [0; 3]).count(),
+            count
+        );
+    }
+}
+
+#[test]
+fn idle_lift_and_contacts_and_fault() {
+    let mut display = lcm_core::Display::default();
+    let mut body = RUN[2..17].to_vec();
+    body[3] = 0x1b;
+    for (pitch, headlight) in [(75, 15), (76, 0), (90, 0), (104, 0), (105, 15)] {
+        body[5] = pitch;
+        let Ok(Reply::Sample(t)) = decode(&frame(&body)) else {
+            panic!()
+        };
+        let lights = display.render(Board::PintV, &t);
+        assert_eq!(lights.headlight, headlight);
+        assert_eq!(lights.pixels[..5], [[0, 0, 127]; 5]);
+        assert_eq!(lights.pixels[5..], [[0; 3]; 5]);
+    }
+    body[4] = 1;
+    let Ok(Reply::Sample(t)) = decode(&frame(&body)) else {
+        panic!()
+    };
+    let lights = display.render(Board::PintV, &t);
+    assert!(lights.alarm);
+    assert_eq!(lights.pixels, [[127, 0, 0]; 10]);
+}
+
+#[test]
+fn low_pack_remains_visible_on_a_quiet_ride() {
+    let mut body = RUN[2..17].to_vec();
+    body[5] = 40;
+    body[10..12].copy_from_slice(&450u16.to_be_bytes());
+    let Ok(Reply::Sample(t)) = decode(&frame(&body)) else {
+        panic!()
+    };
+    let lights = lcm_core::Display::default().render(Board::PintV, &t);
+    assert_eq!(lights.pixels[0], [127, 0, 0]);
+    assert_eq!(lights.pixels[1..], [[0; 3]; 9]);
+}
