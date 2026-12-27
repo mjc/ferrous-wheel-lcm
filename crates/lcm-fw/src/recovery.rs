@@ -1,6 +1,6 @@
 //! PintV bench loader. All images have fixed-size padded bodies and a final
 //! manifest page. Only the inactive slot may change during a transfer.
-use hmac::{Mac, SimpleHmac};
+use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 /// The first 8 KiB hold the loader and its provisioned key.
@@ -18,11 +18,14 @@ pub const REQUEST: usize = 16;
 /// Reply echoes the request payload and adds a page and authentication tag.
 pub const RESPONSE: usize = REQUEST + PAGE + 32;
 const MANIFEST: u8 = (BODY / PAGE) as u8;
+// Keep only the authenticated fields in RAM between polls. Rebuild the
+// canonical erased padding only when committing the last page.
+const HEADER: usize = 52;
 const DONE: u8 = 0xff;
 const PREFIX: [u8; 5] = [36, 0xf5, b'P', b'V', 1];
 const MAGIC: &[u8; 8] = b"PINTV001";
 
-type Auth = SimpleHmac<Sha256>;
+type Auth = Hmac<Sha256>;
 /// Device-specific HMAC key. Never transmit it on UART.
 pub type Key = [u8; 32];
 /// Page-aligned contents of both application slots.
@@ -35,12 +38,17 @@ fn base(slot: u8) -> u32 {
     BASE + u32::from(slot) * SLOT as u32
 }
 
-#[inline(never)]
+#[inline(always)]
 fn mac(key: &Key, first: &[u8], second: &[u8]) -> Auth {
     let mut h = Auth::new_from_slice(key).unwrap();
     h.update(first);
     h.update(second);
     h
+}
+
+#[inline(never)]
+fn authenticated(key: &Key, first: &[u8], second: &[u8], tag: &[u8]) -> bool {
+    mac(key, first, second).verify_slice(tag).is_ok()
 }
 
 /// Reject unprovisioned loaders.
@@ -68,9 +76,9 @@ fn verify(key: &Key, slot: u8, body: &[u8], meta: &[u8]) -> Option<u32> {
     {
         return None;
     }
-    mac(key, &meta[..20], body)
-        .verify_slice(&meta[20..52])
-        .ok()?;
+    if !authenticated(key, &meta[..20], body, &meta[20..52]) {
+        return None;
+    }
     Some(version)
 }
 
@@ -120,7 +128,7 @@ pub struct Transfer {
     slot: u8,
     version: u32,
     page: u8,
-    meta: [u8; PAGE],
+    meta: [u8; HEADER],
 }
 
 /// A damaged frame is retryable. Storage failures require re-selection at reset.
@@ -136,6 +144,13 @@ pub enum Step {
     Failed,
 }
 
+#[inline(never)]
+fn commit(flash: &mut impl Storage, slot: u8, meta: &[u8; HEADER]) -> bool {
+    let mut page = [0xff; PAGE];
+    page[..HEADER].copy_from_slice(meta);
+    flash.replace(slot, MANIFEST, &page)
+}
+
 impl Transfer {
     /// Call once after physical maintenance authorization.
     pub fn start(key: &Key, slots: &Slots) -> Option<Self> {
@@ -147,7 +162,7 @@ impl Transfer {
             slot: active ^ 1,
             version,
             page: MANIFEST,
-            meta: [0; PAGE],
+            meta: [0; HEADER],
         })
     }
 
@@ -172,18 +187,15 @@ impl Transfer {
         } else {
             &self.meta[20..52]
         };
-        if mac(key, &frame[2..141], context)
-            .verify_slice(&frame[141..173])
-            .is_err()
-        {
+        if !authenticated(key, &frame[2..141], context, &frame[141..173]) {
             return Step::Retry;
         }
         let data: &[u8; PAGE] = frame[13..141].try_into().unwrap();
         if self.page == MANIFEST {
-            if !header(self.slot, data).is_some_and(|v| v > self.version) {
+            if header(self.slot, data).is_none_or(|v| v <= self.version) {
                 return Step::Retry;
             }
-            self.meta = *data;
+            self.meta.copy_from_slice(&data[..HEADER]);
             self.page = 0;
             return Step::Next;
         }
@@ -198,7 +210,7 @@ impl Transfer {
         let Some(version) = verify(key, self.slot, body, &self.meta) else {
             return Step::Failed;
         };
-        if !flash.replace(self.slot, MANIFEST, &self.meta)
+        if !commit(flash, self.slot, &self.meta)
             || selected(key, flash.slots()) != Some((self.slot, version))
         {
             return Step::Failed;

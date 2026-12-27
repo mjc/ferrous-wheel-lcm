@@ -1,6 +1,7 @@
 //! Host build commands for the light controller.
 use std::env;
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -8,7 +9,8 @@ fn main() -> Result<(), String> {
     let root = repo_root()?;
     match env::args().nth(1).as_deref() {
         Some("lcm-size") => run_lcm_size(&root),
-        _ => Err("usage: cargo xtask lcm-size".into()),
+        Some("pintv") => run_pintv(&root),
+        _ => Err("usage: cargo xtask lcm-size | pintv".into()),
     }
 }
 
@@ -58,6 +60,63 @@ fn run_lcm_size(root: &Path) -> Result<(), String> {
         )?;
     }
     Ok(())
+}
+
+fn run_pintv(root: &Path) -> Result<(), String> {
+    const TARGET: &str = "thumbv6m-none-eabi";
+    let target_dir =
+        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    let dir = target_dir.join(TARGET).join("release");
+    command_status(
+        Command::new(cargo_program())
+            .current_dir(root)
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "-p",
+                "lcm-fw",
+                "--target",
+                TARGET,
+                "--features",
+                "pintv",
+                "--bin",
+                "pintv-loader",
+                "--bin",
+                "pintv-a",
+                "--bin",
+                "pintv-b",
+                "--target-dir",
+            ])
+            .arg(&target_dir),
+    )?;
+    for name in ["pintv-loader", "pintv-a", "pintv-b"] {
+        let elf = dir.join(name);
+        let bin = elf.with_extension("bin");
+        command_status(
+            Command::new("arm-none-eabi-objcopy")
+                .current_dir(root)
+                .args(["-O", "binary"])
+                .arg(&elf)
+                .arg(&bin),
+        )?;
+        let bytes = fs::metadata(&bin).map_err(|e| e.to_string())?.len();
+        eprintln!("{} ({bytes} bytes)", bin.display());
+    }
+    command_status(
+        Command::new(cargo_program())
+            .current_dir(root)
+            .args([
+                "build",
+                "--locked",
+                "-p",
+                "lcm-fw",
+                "--example",
+                "pintv",
+                "--target-dir",
+            ])
+            .arg(target_dir),
+    )
 }
 
 fn command_status(cmd: &mut Command) -> Result<(), String> {

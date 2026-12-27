@@ -1,0 +1,75 @@
+# PintV bench firmware
+
+This build targets a PintV LCM with an HK32F030M, 16 KiB of flash and 2 KiB of
+SRAM. Use an isolated spare with the motor and charger disconnected, stable bench
+power, an independent power cutoff and a tested SWD restore path. The pinout,
+clock, flash protection and power behavior still need verification on the exact
+board. Keep this build off a rideable board. Charging is disabled.
+
+## Build and exercise the binaries
+
+Run these commands in the project devenv on Unix.
+
+```sh
+cargo xtask pintv
+B="$CARGO_TARGET_DIR/thumbv6m-none-eabi/release"
+TOOL="$CARGO_TARGET_DIR/debug/examples/pintv"
+uv run --no-project --with unicorn==2.1.4 python scripts/test-pintv.py \
+    "$TOOL" "$B/pintv-loader.bin" "$B/pintv-a.bin" "$B/pintv-b.bin"
+```
+
+The test runs the linked Cortex-M0 binaries with simulated peripherals and
+connects the actual updater over a Unix socket. It checks boot, LED changes,
+Refloat polls, guarded shutdown, refusal without write protection, interrupted
+installation, retry, updates in both directions and reboot selection. The stack
+figure samples SP on emulated SRAM writes. It is a regression check, not a
+worst-case bound. Peripheral timings and electrical behavior need bench tests.
+
+## What runs
+
+A physical start on PC3 latches PA2. The app blinks the active-low PA1 status
+LED and polls stock Refloat over USART1 (PD1 TX, PD6 RX, 115200 8N1). Confirm
+that PA1 drives a status LED on the target revision. The RGB bar, headlight,
+taillight and button menus are outside this build.
+
+For shutdown, release the button after startup, then hold it through 31
+consecutive parked Refloat replies (at least 1.5 seconds). Motion, loaded pads,
+hand test, missing replies or fallback telemetry cancel the hold. With no
+qualifying Refloat telemetry the button cannot turn the board off.
+
+## Recovery and provisioning
+
+The three build outputs are inputs to the packager. None is a provisioned
+device image. The first installation needs a separate programmer. The host
+tool takes these arguments in order.
+
+```text
+pintv factory LOADER_BIN VERSION APP_A_BIN APP_B_BIN NEW_PRIVATE_BIN
+pintv uart PRIVATE_BIN HIGHER_VERSION APP_A_BIN APP_B_BIN SERIAL_PORT
+```
+
+Use positive, increasing 32-bit versions. Factory packaging creates a new 16 KiB
+image containing the loader, a random per-device HMAC key, slot A and an erased
+slot B. Keep this file private, offline and outside the checkout. Anyone with
+the key can authorize firmware. Flash write protection does not provide secrecy.
+
+| Region | Start | Capacity | Reserved |
+| --- | --- | ---: | --- |
+| Loader | 0x08000000 | 8192 B | last 32 B for key |
+| A | 0x08002000 | 4096 B | last 128 B for manifest |
+| B | 0x08003000 | 4096 B | last 128 B for manifest |
+
+The loader requires a four-second startup hold followed by release and expects
+FLASH_WRPR to read 0xffff0000 (lower 64 pages protected). It never changes
+option bytes. Verify this mapping on the spare before attempting any write.
+Updates use a direct, exclusive UART connection. Stock Refloat handles normal
+telemetry only. A VESC update bridge remains future work.
+
+The loader requests the inactive slot one 128-byte page at a time. It verifies
+HMAC-SHA-256 on each response, reads back the body, checks its tag and vectors,
+then writes the manifest last. On boot it picks the newest verified image.
+A loader acknowledgement does not prove that the app started. An authenticated
+but faulty app has no automatic trial-boot rollback. Test recovery separately.
+
+The six-board `cargo xtask lcm-size` probe uses a different, single-app budget.
+Only `cargo xtask pintv` produces these dual-slot binaries.

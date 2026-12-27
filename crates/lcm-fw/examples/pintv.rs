@@ -53,7 +53,12 @@ fn send(mut port: impl Read + Write, key: &Key, images: &Slots) -> Result<()> {
     while Instant::now() < deadline {
         match port.read_exact(&mut r[used..=used]) {
             Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
                 used = 0;
                 continue;
             }
@@ -103,6 +108,12 @@ fn main() -> Result<()> {
             initial[0].copy_from_slice(&factory[8192..8192 + SLOT]);
             selected(key, &initial).ok_or("factory image verification failed")?;
             let images = package(key, version, a, b)?;
+            #[cfg(unix)]
+            if let Some(path) = dest.strip_prefix("unix:") {
+                let socket = std::os::unix::net::UnixStream::connect(path)?;
+                socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+                return send(socket, key, &images);
+            }
             let port = serialport::new(dest, 115200)
                 .timeout(Duration::from_millis(250))
                 .open()?;
