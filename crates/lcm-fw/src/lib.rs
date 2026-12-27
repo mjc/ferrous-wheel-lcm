@@ -99,3 +99,6 @@ mod tests {
         }
     }
 }
+
+/// PintV recovery protocol and boot selection.
+pub mod recovery;

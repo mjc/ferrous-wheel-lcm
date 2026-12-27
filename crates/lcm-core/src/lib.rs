@@ -25,7 +25,7 @@ pub enum Board {
 mod display;
 pub use display::{Display, Lights};
 mod wire;
-pub use wire::{Error, Link, Motion, Reply, Source, Telemetry, decode, encode_charge};
+pub use wire::{Error, Link, Motion, Reply, Source, Telemetry, crc, decode, encode_charge};
 
 impl Board {
     // NUL-terminated names fit Refloat's 20-byte device info field.

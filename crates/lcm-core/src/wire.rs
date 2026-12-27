@@ -76,7 +76,8 @@ pub enum Reply {
 }
 
 // Bitwise XMODEM avoids a 512-byte lookup table.
-fn crc(bytes: &[u8]) -> u16 {
+/// VESC UART CRC-16/XMODEM.
+pub fn crc(bytes: &[u8]) -> u16 {
     let mut crc = 0u16;
     for &byte in bytes {
         crc ^= u16::from(byte) << 8;
