@@ -10,6 +10,17 @@
 use super::mmio::read;
 use crate::regs::FLASH_WRPR_ADDR;
 
+/// Zero-sized proof that `.ramcode` has been copied from ROM into executable
+/// SRAM and synchronized with `DSB` + `ISB`.
+#[derive(Debug)]
+pub struct RamcodeReady {
+    _private: (),
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<RamcodeReady>() == 0);
+};
+
 /// Read the active-low flash write-protection bitmap (`FLASH_WRPR`).
 #[inline]
 #[must_use]
@@ -19,13 +30,14 @@ pub fn wrpr() -> u32 {
 }
 
 /// Copy `.ramcode` from ROM into executable SRAM and synchronize instruction
-/// pipelines via `cortex_m::asm::{dsb, isb}`.
+/// pipelines via `cortex_m::asm::{dsb, isb}`, returning [`RamcodeReady`].
 ///
 /// # Safety
 ///
 /// Must be called once at reset when `lcm.ld` defines disjoint `ram_source`,
 /// `ram_start`, and `ram_end` symbols before invoking the `.ramcode` programmer.
-pub unsafe fn copy_ramcode() {
+#[must_use]
+pub unsafe fn copy_ramcode() -> RamcodeReady {
     unsafe extern "C" {
         static ram_source: u8;
         static mut ram_start: u8;
@@ -39,6 +51,7 @@ pub unsafe fn copy_ramcode() {
     }
     cortex_m::asm::dsb();
     cortex_m::asm::isb();
+    RamcodeReady { _private: () }
 }
 
 /// Emit the `.ramcode` 128-byte page erase + halfword program + volatile
@@ -48,12 +61,18 @@ macro_rules! flash_ramcode {
     () => {
         /// Erase, program, and read-back verify one 128-byte flash page at `dest`.
         ///
+        /// Requires `&RamcodeReady` from [`$crate::hal::flash::copy_ramcode`] so
+        /// `.ramcode` cannot be called before it has been copied into SRAM.
+        ///
         /// # Safety
         ///
-        /// - [`$crate::hal::flash::copy_ramcode`] must have been called first.
         /// - `dest` must be 128-byte aligned and inside a writable app slot.
         /// - `data` must live in SRAM and interrupts must be masked.
-        unsafe fn program_and_verify_page(dest: usize, data: &[u8; $crate::PAGE_SIZE]) -> bool {
+        unsafe fn program_and_verify_page(
+            _ready: &$crate::hal::flash::RamcodeReady,
+            dest: usize,
+            data: &[u8; $crate::PAGE_SIZE],
+        ) -> bool {
             // SAFETY: caller guarantees valid aligned slot destination and SRAM input.
             if !unsafe { __hk32_program_ramcode(dest, data) } {
                 return false;
