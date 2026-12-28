@@ -154,6 +154,59 @@ fn verify_elf_pt_load_bounds(
     Ok(())
 }
 
+const FORBIDDEN_LCM_SYMBOLS: &[&str] = &[
+    "u32_div_rem",
+    "__aeabi_uidiv",
+    "__aeabi_uidivmod",
+    "__aeabi_idiv",
+    "__aeabi_idivmod",
+    "memcmp",
+    "bcmp",
+    "slice_index_fail",
+    "panic_bounds_check",
+    "panic_fmt",
+];
+
+fn find_forbidden_lcm_symbols(nm_output: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in nm_output.lines() {
+        let mut fields = line.split_whitespace();
+        let (_addr, Some(_kind), Some(symbol)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let tail = symbol.rsplit("::").next().unwrap_or(symbol);
+        if FORBIDDEN_LCM_SYMBOLS.contains(&tail) || FORBIDDEN_LCM_SYMBOLS.contains(&symbol) {
+            found.push(symbol.to_owned());
+        }
+    }
+    found
+}
+
+fn verify_lcm_forbidden_symbols(elf: &Path, name: &str) -> Result<(), String> {
+    let output = Command::new("arm-none-eabi-nm")
+        .args(["-C", "--defined-only"])
+        .arg(elf)
+        .output()
+        .map_err(|e| format!("run arm-none-eabi-nm on {}: {e}", elf.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "arm-none-eabi-nm failed on {} (status {})",
+            elf.display(),
+            output.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let forbidden = find_forbidden_lcm_symbols(&stdout);
+    if !forbidden.is_empty() {
+        return Err(format!(
+            "{name}: forbidden symbol(s) linked into Cortex-M0 ELF: {}",
+            forbidden.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 fn run_lcm(root: &Path) -> Result<(), String> {
     const TARGET: &str = "thumbv6m-none-eabi";
     let target_dir = lcm_target_dir(root, env::var_os("CARGO_TARGET_DIR").as_deref());
@@ -188,6 +241,7 @@ fn run_lcm(root: &Path) -> Result<(), String> {
         let elf = dir.join(name);
         let elf_bytes = fs::read(&elf).map_err(|e| format!("read {}: {e}", elf.display()))?;
         verify_elf_pt_load_bounds(&elf_bytes, name, flash_start, flash_end, allow_sram_vma)?;
+        verify_lcm_forbidden_symbols(&elf, name)?;
         let bin = elf.with_extension("bin");
         command_status(
             Command::new("arm-none-eabi-objcopy")
