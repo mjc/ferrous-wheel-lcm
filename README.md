@@ -7,7 +7,7 @@ board again. If a new version hangs, you can start the old version of
 Ferrous Wheel with the power button.
 
 > [!CAUTION]
-> **ADV2 support is unverified.** The instructions below are for PintV.
+> **Tested ONLY on PintV**
 >
 > **The first install requires an ST-Link.** Back up your original LCM
 > firmware first. A failed flash can prevent the board from turning on.
