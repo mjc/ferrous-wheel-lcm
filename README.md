@@ -124,6 +124,15 @@ fresh identity reply matches the target slot. Production apps ignore the
 switch frame. If an older slot runs an app without switch support, use
 **Restart to newest** or power-cycle the board to return to the newest slot.
 
+#### Screenshots
+
+Captured on iOS VESC Tool connected to a live ADV200 on the stacked
+slot-switching branch. PR #1 keeps **Next boot** preview-only.
+
+| Running v8 · Slot B | Confirm switch to Slot A | Running v7 · Slot A |
+| :---: | :---: | :---: |
+| <img src="docs/images/ios-running-slot-b.png" width="240" alt="iOS VESC Tool showing LCM connected, 6 frames, and Running v8 · Slot B with Slot B highlighted"> | <img src="docs/images/ios-switch-confirm.png" width="240" alt="iOS VESC Tool showing Slot A selected with Cancel and Switch buttons"> | <img src="docs/images/ios-running-slot-a.png" width="240" alt="iOS VESC Tool showing Running v7 · Slot A with Slot A highlighted and Slot A running"> |
+
 To test the tab without hardware, use Qt Quick Test with the VESC mocks
 in this repository. With `qmltestrunner` on your path, run
 

@@ -251,6 +251,13 @@ Rectangle {
         if (check !== bytes[m + 126] * 256 + bytes[m + 127]) return 0
         return u32(bytes, m + 12)
     }
+    function slotMatches(bytes, slot, expected) {
+        if (!expected || expected.length !== 4096 || (slot !== 0 && slot !== 1)) return false
+        var start = slot * 4096
+        for (var i = 0; i < 4096; ++i)
+            if (bytes[start + i] !== expected[i]) return false
+        return true
+    }
     function openImage(url) {
         if (busy) return
         confirming = false
@@ -269,7 +276,8 @@ Rectangle {
             fileError = "Invalid firmware. Export a new .lcm file."
             return
         }
-        if (pendingTx && pendingTx.version !== v) pendingTx = null
+        if (pendingTx && (pendingTx.version !== v || !slotMatches(bytes, pendingTx.slot, pendingTx.bytes)))
+            pendingTx = null
         fileError = ""
         filename = path.split("/").pop()
         image = bytes
@@ -309,9 +317,11 @@ Rectangle {
     }
     function clearBridge() {
         if (busy || !connected || !bridgeReady || bridgeTxState < 2) return
-        if (bridgeTxState === 3 && !confirmClear) {
+        if (!confirmClear) {
             confirmClear = true
-            message = "Write is in progress. Clearing stops the bridge only; keep power on."
+            message = bridgeTxState === 3
+                    ? "Write is in progress. Clearing stops the bridge and could interrupt an active transfer; keep power on."
+                    : "Clearing stops the bridge and could interrupt an active transfer; keep power on."
             failed = true
             return
         }
@@ -540,7 +550,11 @@ Rectangle {
         var start = targetSlot * 4096
         if (page === 32) {
             var sum = crc(image, start, start + 4096, 0)
-            pendingTx = { slot: targetSlot, version: version }
+            pendingTx = {
+                slot: targetSlot,
+                version: version,
+                bytes: new Uint8Array(image.subarray(start, start + 4096))
+            }
             send([cmd.otaArm, sum >> 8, sum & 255])
             return
         }
@@ -810,6 +824,7 @@ Rectangle {
             root.resetBootSlot()
             root.writeConfirmed = false
             root.lastCommit = ""
+            root.pendingTx = null
             root.clearBridgeState()
             root.watchingExisting = false
             root.confirming = false
