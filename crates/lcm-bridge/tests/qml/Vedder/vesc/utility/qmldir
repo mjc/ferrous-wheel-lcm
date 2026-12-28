@@ -1,0 +1,2 @@
+module Vedder.vesc.utility
+singleton Utility 1.0 Utility.qml

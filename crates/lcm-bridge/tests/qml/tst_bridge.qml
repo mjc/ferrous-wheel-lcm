@@ -1,0 +1,208 @@
+import QtQuick 2.15
+import QtTest 1.2
+import Vedder.vesc.vescinterface 1.0
+import Vedder.vesc.utility 1.0
+
+TestCase {
+    name: "Bridge"
+    width: 320
+    height: 480
+    when: windowShown
+    property var ui
+    readonly property var poll: [2, 1, 4, 0x40, 0x84, 3]
+    function init() {
+        VescIf.connected = true
+        VescIf.sent = []
+        var c = Qt.createComponent("../../package/ui.qml")
+        compare(c.status, Component.Ready, c.errorString())
+        ui = createTemporaryObject(c, this, {visible: false})
+        verify(ui)
+    }
+    function reply(bytes) {
+        VescIf.customAppDataReceived(new Uint8Array(bytes).buffer)
+    }
+    function request(cmd) {
+        ui.tick(ui.nextPoll || Date.now())
+        var packet = VescIf.sent.shift()
+        verify(packet !== undefined, "No request in " + ui.phase)
+        compare(packet[0], cmd)
+        return packet
+    }
+    function status(n, frame) {
+        return [1, 1, 0,0,0,0, 0,0,0,0, n,0,0,0, frame.length].concat(frame)
+    }
+    function loader(slot, version) {
+        var frame = [2,11,36,245,80,86,1,slot,31,version,0,0,0]
+        var crc = ui.crc(frame, 2, frame.length, 0)
+        return frame.concat([crc >> 8, crc & 255, 3])
+    }
+    function ota(state, slot, pages, version) {
+        return [0x13,state,slot,pages,1,31,6,0,0,0,version,0,0,0]
+    }
+    function firmware() {
+        var file = new Uint8Array(8192)
+        for (var slot = 0; slot < 2; ++slot) {
+            var offset = slot * 4096
+            var base = 0x08002000 + offset
+            var view = new DataView(file.buffer, offset, 4096)
+            view.setUint32(0, 0x20000800, true)
+            for (var i = 4; i < 192; i += 4) view.setUint32(i, base + 201, true)
+            file.set([80,86,65,80,80,48,48,49], offset + 192)
+            file.set([80,73,78,84,86,48,48,49], offset + 3968)
+            view.setUint32(3976, base, true)
+            view.setUint32(3980, 7, true)
+            view.setUint32(3984, 256, true)
+            var header = ui.crc(file, offset + 3968, offset + 3988, 0)
+            view.setUint16(4094, ui.crc(file, offset, offset + 3968, header))
+        }
+        return file
+    }
+    function choose(file) {
+        Utility.contents = file.buffer
+        ui.openImage("file:///tmp/test.lcm")
+    }
+    function begin(state) {
+        choose(firmware())
+        compare(ui.version, 7)
+        request(1)
+        reply(status(1, poll))
+        ui.confirming = true
+        ui.startUpload()
+        request(0x13)
+        reply(ota(state, 1, 0, 0))
+    }
+    function probe(slot, previous) {
+        begin(0)
+        // The stored OTA_STATUS and a stale last_frame both point at B.
+        request(1)
+        reply(status(1, loader(1, 6)))
+        compare(ui.targetSlot, -1)
+        request(1)
+        reply(status(2, poll))
+        compare(Array.from(request(2)), [2,2,5,36,245,80,86,254,86,188,3])
+        reply([2,10])
+        request(1)
+        reply(status(3, loader(slot, previous)))
+    }
+    function upload(slot) {
+        probe(slot, 6)
+        compare(Array.from(request(0x10)), [0x10,slot,7,0,0,0])
+        reply([0x10,0])
+        var offset = slot * 4096
+        for (var i = 0; i < 32; ++i) {
+            var data = request(0x11)
+            compare(data.length, 130)
+            compare(data[1], i)
+            compare(data.subarray(2), ui.image.subarray(offset + i * 128, offset + (i+1) * 128))
+            reply([0x11,i])
+        }
+        var crc = ui.crc(ui.image, offset, offset + 4096, 0)
+        compare(Array.from(request(0x12)), [0x12,crc >> 8,crc & 255])
+        reply([0x12,0])
+        request(0x13)
+        reply(ota(3, slot, 14, 0))
+        compare(ui.writes, 14)
+        request(0x13)
+    }
+    function test_confirmAndCancel() {
+        choose(firmware())
+        request(1)
+        reply(status(1, poll))
+        ui.startUpload()
+        verify(!ui.busy)
+        var review = findChild(ui, "installOrCancel")
+        verify(review.enabled)
+        review.clicked()
+        verify(ui.confirming && !ui.busy)
+        review.clicked()
+        verify(!ui.confirming && !ui.busy)
+        compare(VescIf.sent.length, 0)
+        review.clicked()
+        findChild(ui, "chooseOrConfirm").clicked()
+        compare(ui.phase, "preflight")
+    }
+    function test_previewOnly() {
+        var requested = []
+        ui.bootSlotRequested.connect(function(slot) { requested.push(slot) })
+        compare(ui.selectedSlot, -1)
+        ui.selectSlot(0)
+        ui.selectSlot(1)
+        compare(requested, [0,1])
+        compare(ui.selectedSlot, 1)
+        compare(VescIf.sent.length, 0)
+    }
+    function test_rejectCorruptionAndFactory() {
+        compare(ui.crc([49,50,51,52,53,54,55,56,57], 0, 9, 0), 0x31c3)
+        var file = firmware()
+        choose(file)
+        compare(ui.version, 7)
+        file[4300] ^= 1
+        choose(file)
+        compare(ui.image, null)
+        choose(new Uint8Array(16384))
+        compare(ui.image, null)
+        compare(VescIf.sent.length, 0)
+    }
+    function test_uploadAndCheck() {
+        ui.selectSlot(1)
+        upload(0)
+        reply(ota(4, 0, 32, 7))
+        compare(ui.phase, "check")
+        verify(ui.lastCommit.indexOf("Slot A") >= 0)
+        var start = Date.now()
+        for (var i = 0; i < 6; ++i)
+            ui.statusReply(new Uint8Array(status(i, poll)), start + i * 1000)
+        compare(ui.phase, "idle")
+        verify(ui.live && !ui.failed)
+    }
+    function test_rejectWrongConfirmation() {
+        upload(1)
+        reply(ota(4, 1, 32, 8))
+        verify(ui.failed)
+        compare(ui.lastCommit, "")
+    }
+    function test_silentAppAfterCommit() {
+        upload(1)
+        reply(ota(4, 1, 32, 7))
+        for (var i = 0; i < 8; ++i)
+            ui.statusReply(new Uint8Array(status(10, poll)), Date.now() + i * 800)
+        ui.tick(ui.deadline)
+        verify(ui.failed && !ui.live)
+        verify(ui.lastCommit.length > 0)
+    }
+    function test_noOverwriteOfArmedBridge() {
+        begin(2)
+        verify(ui.failed)
+        compare(VescIf.sent.length, 0)
+    }
+    function test_olderFile() {
+        probe(1, 9)
+        verify(ui.failed)
+        compare(VescIf.sent.length, 0)
+    }
+    function test_wrongPageAckStopsBeforeArm() {
+        probe(1, 6)
+        request(0x10)
+        reply([0x10,0])
+        request(0x11)
+        reply([0x11,1])
+        verify(ui.failed)
+        compare(VescIf.sent.length, 0)
+    }
+    function test_disconnectStopsTransfer() {
+        probe(0, 6)
+        request(0x10)
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        reply([0x10,0])
+        verify(!ui.busy && ui.failed && !ui.bridgeReady)
+        compare(VescIf.sent.length, 0)
+    }
+    function test_timeoutClearsReady() {
+        request(1)
+        reply(status(1, poll))
+        request(1)
+        ui.tick(ui.sentAt + 3001)
+        verify(!ui.bridgeReady && !ui.live)
+    }
+}
