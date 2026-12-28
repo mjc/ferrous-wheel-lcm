@@ -104,6 +104,15 @@ Use an isolated bench setup for firmware testing. Read the
 [flasher guide](crates/lcm-flash/README.md) before connecting hardware.
 Keep factory images, backups, and device keys outside the checkout.
 
+Before writing or packaging, `lcm-flash` runs a static ARMv6-M (Thumb-1)
+binary audit to block images that touch Option Bytes (`FLASH_OPTKEYR`,
+`IOMUX`, or `FLASH_CR` option bits) or misconfigure protected pins: standalone
+and loader images cannot reconfigure SWD debug pins (`PD5`/`PB5` or
+`PA13`/`PA14`), and dual-slot apps cannot reconfigure GPIO registers, write
+to Flash, Option Bytes, RCC, `SYSCFG`, or `GPIOC` outputs (including the `PC5`
+charge path). See the [flasher guide](crates/lcm-flash/README.md) for exact
+checks and `lcm-flash audit`.
+
 Charging detection and reporting are planned. The current firmware keeps
 `PC5` low. The [ADV2 BMS](https://github.com/techfoundrynz/floatwheel/blob/9888c74205ff950d33b591bc81daededbddb17f5/ADV2/BMS/Source/App/power_app.c#L125-L186)
 controls the charge path. The [stock ADV2 LCM code](https://github.com/techfoundrynz/floatwheel/blob/9888c74205ff950d33b591bc81daededbddb17f5/ADV2/LCM/Code/App/task.c#L1435-L1467)
