@@ -30,6 +30,14 @@ mod target {
     fn wait(ms: u32) {
         delay(ms)
     }
+    #[inline(never)]
+    fn lock_gpio(port: usize) {
+        const LCKR: usize = 0x1c;
+        write(port + LCKR, 0x0001_ffff);
+        write(port + LCKR, 0x0000_ffff);
+        write(port + LCKR, 0x0001_ffff);
+        let _ = read(port + LCKR);
+    }
     fn init() {
         // SAFETY: reset path only. SysTick and UART are polled throughout.
         unsafe { asm!("cpsid i", options(nostack, nomem)) }
@@ -120,7 +128,8 @@ mod target {
         }
         write(FLASH + 4, 0x45670123);
         write(FLASH + 4, 0xcdef89ab);
-        if read(CR) & 128 != 0 {
+        // Refuse if flash remained locked or any option-byte bit (OPTWRE/OPTER/OPTPG) is set.
+        if read(CR) & 0x2b0 != 0 {
             return false;
         }
         write(SR, 0x34);
@@ -217,6 +226,10 @@ mod target {
             }
         }
         if let Some((slot, _)) = selected(key, flash.slots()) {
+            // Freeze GPIO pin modes, alternate functions, and pulls until reset.
+            lock_gpio(A);
+            lock_gpio(C);
+            lock_gpio(D);
             let address = BASE + u32::from(slot) * SLOT as u32;
             // SAFETY: selected authenticated the slot and checked both vectors.
             // Reset MSP immediately before the non-returning branch.

@@ -58,6 +58,8 @@ def run(image, expected, sender=None, cut=False, protected=True):
     app_minimum = sp
     ticks = polls = writes = confirms = 0
     leds, tx, rx = [], bytearray(), bytearray()
+    lckr = {GPIO + 0x1C: [], GPIO + 0x81C: [], GPIO + 0xC1C: []}
+    lckr_read = set()
     on = off = False
     held = 4000 if sender is not None else 1
 
@@ -83,6 +85,9 @@ def run(image, expected, sender=None, cut=False, protected=True):
             put(addr, rx.pop(0))
         elif addr == FLASH + 12 or addr == FLASH + 16:
             put(addr, 0)
+        elif addr in lckr:
+            lckr_read.add(addr)
+            put(addr, 0x0001FFFF if lckr[addr] == [0x0001FFFF, 0x0000FFFF, 0x0001FFFF] else 0)
 
     def write(_, access, addr, size, value, user):
         nonlocal minimum, app_minimum, polls, writes, confirms, on, off
@@ -104,6 +109,9 @@ def run(image, expected, sender=None, cut=False, protected=True):
                 cpu.emu_stop()
         elif addr == GPIO + 24 and value == 6:
             on = True
+        elif addr in lckr:
+            assert ROM <= cpu.reg_read(UC_ARM_REG_PC) < ROM + 8192
+            lckr[addr].append(value)
         elif addr in (GPIO + 24, GPIO + 40) and value == 2:
             if ROM + 8192 <= cpu.reg_read(UC_ARM_REG_PC) < ROM + 16384:
                 leds.append(addr)
@@ -155,6 +163,9 @@ def run(image, expected, sender=None, cut=False, protected=True):
         assert writes == 2001
     else:
         assert on and off
+        for reg, seq in lckr.items():
+            assert seq == [0x0001FFFF, 0x0000FFFF, 0x0001FFFF], (hex(reg), seq)
+            assert reg in lckr_read, hex(reg)
         assert leds[:-1] == [
             GPIO + (40 if (i % 20) < 10 else 24) for i in range(polls)
         ]

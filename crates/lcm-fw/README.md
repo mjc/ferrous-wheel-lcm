@@ -66,23 +66,31 @@ the key can authorize firmware. Flash write protection does not provide secrecy.
 
 The loader requires a four-second startup hold followed by release and expects
 FLASH_WRPR to read 0xffff0000 (lower 64 pages protected). It never changes
-option bytes. Verify this mapping on the spare before attempting any write.
+option bytes and refuses to program if `FLASH_CR` has `LOCK`, `OPTWRE`, `OPTER`,
+or `OPTPG` set. Before jumping to the selected app it locks `GPIOA`, `GPIOC`,
+and `GPIOD` via `GPIOx_LCKR` so pin configuration stays frozen until reset
+(confirm `GPIOx_LCKR` behavior on the physical HK32F030M spare). Verify this
+mapping on the spare before attempting any write.
 Updates use a direct, exclusive UART connection. Stock Refloat handles normal
 telemetry only. A VESC update bridge remains future work.
 
-The loader requests the inactive slot one 128-byte page at a time. It verifies
-HMAC-SHA-256 on each response, reads back the body, checks its tag and vectors,
-then writes the manifest last. After commit and readback it sends an
-authenticated completion frame three times (separated by 10 ms) bound to the
-device key, slot, new version and committed manifest tag. That frame proves
-flash commit and readback on the keyed device, not that the new app started. If
-all pages were sent and `lcm-flash uart` exits with a timeout, the loader may
-have already committed the new slot and dropped the completion frame; re-running
-the same version then fails with `wrong page or non-increasing version`.
-Confirm the running firmware separately after reset. On boot it picks the newest
-verified image using the same wrapping forward-window comparison. An
-authenticated but faulty app has no automatic trial-boot rollback. Test recovery
-separately.
+The loader requests the inactive slot one 128-byte page at a time. On-device
+verification avoids SHA-256/HMAC to keep the loader compact: each UART frame is
+CRC-16 checked, each programmed page is read back from flash, the body and
+vectors are checked against the manifest's trailing CRC-16/XMODEM (stored in
+bytes `126..128` of the manifest page to reject torn commits), and the manifest
+is committed last. After commit and readback it sends the 48-byte completion
+frame three times (separated by 10 ms). That frame reports commit and readback
+only, not that the new app started. If all pages were sent and `lcm-flash uart`
+exits with a timeout, the loader may have already committed the new slot and
+dropped the completion frame; re-running the same version then fails with
+`wrong page or non-increasing version`. Confirm the running firmware separately
+after reset. On boot it picks the newest verified image using the same wrapping
+forward-window comparison. A valid but faulty app has no automatic trial-boot
+rollback. Test recovery separately.
 
-The six-board `cargo xtask lcm-size` probe uses a different, single-app budget.
-Only `cargo xtask lcm` produces these dual-slot binaries.
+`cargo xtask lcm` verifies that every ELF `PT_LOAD` segment stays inside its
+allowed main-flash region (never Option Bytes, System Memory, or peripherals),
+and `lcm-flash` runs a static Thumb-1 write verifier before packaging or
+flashing. The six-board `cargo xtask lcm-size` probe uses a different,
+single-app budget. Only `cargo xtask lcm` produces these dual-slot binaries.

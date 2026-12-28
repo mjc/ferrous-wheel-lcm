@@ -1,49 +1,70 @@
 //! HK32F030M register layout from HKMicroChip DFP 1.0.17, board pins from
 //! surfdado/floatwheel 5e64fdc21 LCM/Code/Drive. Single owner, no interrupts.
-use core::arch::global_asm;
 
-// SAFETY: ARM EABI helpers for this single-core Thumb target. Copy requires
-// non-overlapping ranges. Byte accesses also cover the aligned 4/8 variants.
-// Count down before each access, so zero lengths never touch either pointer.
-// Only caller-saved r1-r3 and flags change. No stack or external calls.
-global_asm!(
-    r#"
-    .syntax unified
-    .thumb
-    .section .text.__aeabi_memcpy,"ax",%progbits
-    .p2align 1
-    .global __aeabi_memcpy, __aeabi_memcpy4, __aeabi_memcpy8
-    .thumb_func
-__aeabi_memcpy:
-    subs r2, #1
-    bcc 2f
-    ldrb r3, [r1, r2]
-    strb r3, [r0, r2]
-    b __aeabi_memcpy
-2:  bx lr
-    .thumb_set __aeabi_memcpy4, __aeabi_memcpy
-    .thumb_set __aeabi_memcpy8, __aeabi_memcpy
+// ARM EABI memory helpers for this single-core Thumb target. Volatile byte
+// accesses prevent LLVM from lowering these loops back into recursive
+// __aeabi_memcpy / __aeabi_memset calls while keeping the helpers compact.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memcpy(dst: *mut u8, src: *const u8, mut n: usize) {
+    while n != 0 {
+        n -= 1;
+        // SAFETY: caller guarantees valid non-overlapping byte ranges of length n.
+        unsafe { dst.add(n).write_volatile(src.add(n).read_volatile()) };
+    }
+}
 
-    .section .text.__aeabi_memclr,"ax",%progbits
-    .p2align 1
-    .global __aeabi_memclr, __aeabi_memclr4, __aeabi_memclr8
-    .global __aeabi_memset, __aeabi_memset4, __aeabi_memset8
-    .thumb_func
-__aeabi_memclr:
-    movs r2, #0
-    .thumb_func
-__aeabi_memset:
-    subs r1, #1
-    bcc 2f
-    strb r2, [r0, r1]
-    b __aeabi_memset
-2:  bx lr
-    .thumb_set __aeabi_memclr4, __aeabi_memclr
-    .thumb_set __aeabi_memclr8, __aeabi_memclr
-    .thumb_set __aeabi_memset4, __aeabi_memset
-    .thumb_set __aeabi_memset8, __aeabi_memset
-"#
-);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memcpy4(dst: *mut u8, src: *const u8, n: usize) {
+    // SAFETY: byte copy covers word-aligned inputs.
+    unsafe { __aeabi_memcpy(dst, src, n) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memcpy8(dst: *mut u8, src: *const u8, n: usize) {
+    // SAFETY: byte copy covers doubleword-aligned inputs.
+    unsafe { __aeabi_memcpy(dst, src, n) }
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memset(dst: *mut u8, mut n: usize, c: i32) {
+    let byte = c as u8;
+    while n != 0 {
+        n -= 1;
+        // SAFETY: caller guarantees valid writable byte range of length n.
+        unsafe { dst.add(n).write_volatile(byte) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memset4(dst: *mut u8, n: usize, c: i32) {
+    // SAFETY: byte fill covers word-aligned inputs.
+    unsafe { __aeabi_memset(dst, n, c) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memset8(dst: *mut u8, n: usize, c: i32) {
+    // SAFETY: byte fill covers doubleword-aligned inputs.
+    unsafe { __aeabi_memset(dst, n, c) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memclr(dst: *mut u8, n: usize) {
+    // SAFETY: zero fill delegates to __aeabi_memset.
+    unsafe { __aeabi_memset(dst, n, 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memclr4(dst: *mut u8, n: usize) {
+    // SAFETY: zero fill covers word-aligned inputs.
+    unsafe { __aeabi_memset(dst, n, 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __aeabi_memclr8(dst: *mut u8, n: usize) {
+    // SAFETY: zero fill covers doubleword-aligned inputs.
+    unsafe { __aeabi_memset(dst, n, 0) }
+}
 
 #[cfg(any(
     feature = "xrv",
@@ -54,18 +75,27 @@ __aeabi_memset:
 ))]
 compile_error!("the LCM binaries require only the pintv board feature");
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+union Vector {
+    sp: u32,
+    handler: unsafe extern "C" fn() -> !,
+}
+
+unsafe extern "C" {
+    fn Reset() -> !;
+}
+
 // SAFETY: linker places these 48 words first. The application inherits masked
 // interrupts and the loader vectors. Both images stop on unexpected faults.
-global_asm!(
-    r#"
-    .section .vectors,"a",%progbits
-    .word 0x20000800
-    .word Reset
-    .rept 46
-    .word Halt
-    .endr
-"#
-);
+#[used]
+#[unsafe(link_section = ".vectors")]
+static VECTORS: [Vector; 48] = {
+    let mut table = [Vector { handler: Halt }; 48];
+    table[0] = Vector { sp: 0x2000_0800 };
+    table[1] = Vector { handler: Reset };
+    table
+};
 
 // SAFETY: only vector target of this name in the linked binary.
 #[unsafe(no_mangle)]

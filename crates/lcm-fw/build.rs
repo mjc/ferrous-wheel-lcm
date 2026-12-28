@@ -10,6 +10,7 @@ fn main() {
             ("lcm-a", 0x08002000, 3968),
             ("lcm-b", 0x08003000, 3968),
         ] {
+            println!("cargo:rustc-link-arg-bin={name}=--nmagic");
             println!("cargo:rustc-link-arg-bin={name}=--defsym=image_base={addr}");
             println!("cargo:rustc-link-arg-bin={name}=--defsym=image_size={size}");
             println!("cargo:rustc-link-arg-bin={name}=-T{dir}/lcm.ld");
