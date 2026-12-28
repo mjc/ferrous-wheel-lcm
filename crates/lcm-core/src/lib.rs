@@ -230,6 +230,10 @@ impl BoardProfile for Adv2 {
 
 mod display;
 pub use display::{Display, Lights};
+pub mod math;
+pub use math::{
+    clamp_percent, div_by_3, div_by_10, div_by_25, ema_step, scale_percent_to_u8, scale_u8, scale8,
+};
 mod wire;
 pub use wire::{
     Error, Link, Motion, RefloatFlags, RefloatState, Reply, Source, Telemetry, crc, decode,
