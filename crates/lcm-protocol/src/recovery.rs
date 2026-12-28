@@ -157,10 +157,19 @@ impl core::fmt::Debug for ProvisionedKey {
 /// Full contents of both 4 KiB application slots (slot 0 = A, slot 1 = B).
 pub type Slots = [[u8; SLOT_SIZE]; 2];
 
+mod boot_slot;
 mod frame;
 mod layout;
 mod manifest;
 mod transfer;
+
+pub use boot_slot::{
+    BOOT_PREF_ADDR, BOOT_PREF_CRC_LEN, BOOT_PREF_LEN, BOOT_PREF_MAGIC, BOOT_PREF_OFFSET,
+    BOOT_SLOT_ACK_LEN, BOOT_SLOT_ACK_PAYLOAD_LEN, BOOT_SLOT_FRAME_PREFIX, BOOT_SLOT_SET_LEN,
+    BOOT_SLOT_SET_PAYLOAD_LEN, BootSlotAck, BootSlotSet, BootSlotStatus, decode_boot_pref,
+    decode_boot_slot_ack, decode_boot_slot_ack_payload, decode_boot_slot_set,
+    decode_boot_slot_set_payload, encode_boot_pref, slot_is_valid, valid_slot_mask,
+};
 
 pub use frame::{
     CONFIRM_PAYLOAD_LEN, Confirmation, FrameError, REQUEST_PAYLOAD_LEN, RESPONSE_PAYLOAD_LEN,

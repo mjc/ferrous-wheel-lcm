@@ -111,11 +111,23 @@ xtask          Firmware builds, size reports and update commands
 | Loader (`lcm-loader`) | `0x0800_0000` | 8192 B | last 32 B key | <= 8160 B |
 | Slot A (`lcm-a`) | `0x0800_2000` | 4096 B | last 128 B manifest | <= 3968 B |
 | Slot B (`lcm-b`) | `0x0800_3000` | 4096 B | last 128 B manifest | <= 3968 B |
+| Data EEPROM boot pref | `0x0C00_01B8` | 8 B | final 8 B of 448 B EEPROM | 8 B |
 
 1. **Dual-slot boot**: `lcm-loader` checks `RCC_CSR`, initializes clocks and
    peripherals, keeps `PC5` LOW and `PB5`/`PD5` intact, and selects the newest
    verified slot using wrapping 32-bit versions (`1..=u32::MAX`, forward window
    `1..=2^31 - 1`).
+   A CRC-16-protected one-boot record (`b"BTS1"`, slot, reserved `0`, CRC-16)
+   in `0x0C00_01B8..0x0C00_01C0` is consumed on normal boot only; lower EEPROM
+   offsets (`0x0C00_0000..0x0C00_01B8`, e.g. ALCM settings) stay untouched.
+   Only `lcm-loader` writes EEPROM (via `FLASH->ECR` `EEPROM_ER`/`EEPROM_BPG`,
+   verified against `surfdado/floatwheel` `5e64fdc21` `HK32F030Mxx_Library_V1.1.6`),
+   skipping unchanged bytes, writing the trailing CRC last, confirming via
+   readback, and refusing writes when `FLASH_WRPR != 0xFFFF_0000` on production
+   builds. Apps never unlock flash or touch `FLASH_ECR`.
+   An invalid/missing target, torn/corrupt record, un-clearable erase error,
+   OTA install, `IWDGRSTF` reset, or manual 1.5–4.0 s fallback all revert
+   safely to default newest/fallback boot selection.
 2. **IWDG auto-fallback**: when a fallback slot exists, the loader arms the
    independent watchdog (~3 s at `PR = /256`, `RLR = 1335`). If `IWDGRSTF` is
    set on the next reset, the loader boots the older slot without arming `IWDG`.

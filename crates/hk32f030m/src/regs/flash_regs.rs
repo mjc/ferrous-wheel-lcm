@@ -25,10 +25,15 @@ pub mod flash {
     pub const SR: u32 = 0x0c;
     /// `FLASH_CR` offset (`+0x10`): control register.
     pub const CR: u32 = 0x10;
-    /// `FLASH_AR` offset (`+0x14`): page-erase address register.
+    /// `FLASH_AR` offset (`+0x14`): page-erase / EEPROM-erase address register.
     pub const AR: u32 = 0x14;
     /// `FLASH_WRPR` offset (`+0x20`): active-low write protection bitmap.
     pub const WRPR: u32 = 0x20;
+    /// `FLASH_ECR` offset (`+0x70`): HK32F030M EEPROM / byte-program control register.
+    ///
+    /// Verified against `surfdado/floatwheel` `5e64fdc21`
+    /// (`HK32F030Mxx_Library_V1.1.6/HK32F030M/CMSIS/HK32F030M/Include/hk32f030m.h`).
+    pub const ECR: u32 = 0x70;
 
     /// First main-flash unlock key written to `FLASH_KEYR`.
     pub const KEY1: u32 = 0x4567_0123;
@@ -67,6 +72,15 @@ pub mod flash {
     /// `FLASH_CR` guard mask checked right after unlock:
     /// `LOCK | OPTWRE | OPTER | OPTPG | OBL_LAUNCH`.
     pub const CR_UNSAFE_AFTER_UNLOCK: u32 = CR_LOCK | super::FLASH_CR_FORBIDDEN_MASK;
+
+    /// `FLASH_ECR.BPG`: main-flash byte programming enable (unused).
+    pub const ECR_BPG: u32 = 1 << 0;
+    /// `FLASH_ECR.EEPROM_ER`: data-EEPROM byte erase enable (`0x0000_0002`).
+    pub const ECR_EEPROM_ER: u32 = 1 << 1;
+    /// `FLASH_ECR.EEPROM_BPG`: data-EEPROM byte programming enable (`0x0000_0004`).
+    pub const ECR_EEPROM_BPG: u32 = 1 << 2;
+    /// Bounded busy-poll loop limit matching vendor `FLASH_ER_PRG_TIMEOUT` (`0x000B_0000`).
+    pub const ER_PRG_TIMEOUT: u32 = 0x000b_0000;
 }
 
 bitflags! {
