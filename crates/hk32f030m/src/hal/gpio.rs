@@ -1,9 +1,49 @@
-//! HK32F030M `embedded-hal` 1.0 GPIO pin types and `GPIOx_LCKR` locking.
+//! HK32F030M `embedded-hal` 1.0 GPIO pin types, compile-time SWD-checked
+//! port configuration helpers, and `GPIOx_LCKR` locking.
 
-use super::mmio::{read, write};
-use crate::regs::{GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR, GpioPort};
+use super::mmio::{modify, read, write};
+use crate::regs::{
+    GPIO_AFRH, GPIO_AFRL, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR, GPIO_MODER, GPIO_OSPEEDR,
+    GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, GpioPort,
+    HK32_SWD_AFRL_MASK, HK32_SWD_MOD_MASK, HK32_SWD_OTYPE_MASK, SWD_AFRH_MASK, SWD_MOD_MASK,
+    SWD_OTYPE_MASK,
+};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
+
+const fn is_valid_port(port: u32) -> bool {
+    matches!(port, GPIOA_BASE | GPIOB_BASE | GPIOC_BASE | GPIOD_BASE)
+}
+
+const fn swd_2bit_mask(port: u32) -> u32 {
+    match port {
+        GPIOA_BASE => SWD_MOD_MASK,
+        GPIOB_BASE | GPIOD_BASE => HK32_SWD_MOD_MASK,
+        _ => 0,
+    }
+}
+
+const fn swd_1bit_mask(port: u32) -> u32 {
+    match port {
+        GPIOA_BASE => SWD_OTYPE_MASK,
+        GPIOB_BASE | GPIOD_BASE => HK32_SWD_OTYPE_MASK,
+        _ => 0,
+    }
+}
+
+const fn swd_afrl_mask(port: u32) -> u32 {
+    match port {
+        GPIOB_BASE | GPIOD_BASE => HK32_SWD_AFRL_MASK,
+        _ => 0,
+    }
+}
+
+const fn swd_afrh_mask(port: u32) -> u32 {
+    match port {
+        GPIOA_BASE => SWD_AFRH_MASK,
+        _ => 0,
+    }
+}
 
 /// Zero-sized digital input pin (`PORT` = `GPIOx_BASE`, `PIN` in `0..=15`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -65,6 +105,112 @@ impl<const PORT: u32, const PIN: u8> OutputPin for Output<PORT, PIN> {
         unsafe { write(PORT + GPIO_BSRR, 1 << PIN) };
         Ok(())
     }
+}
+
+/// Atomically drive the pins in `MASK` (bits `0..=15`) high via `GPIOx_BSRR`.
+#[inline]
+pub fn set_pins<const PORT: u32, const MASK: u32>() {
+    const {
+        assert!(is_valid_port(PORT), "invalid HK32F030M GPIO port base");
+        assert!(MASK <= 0xffff, "BSRR set mask must only touch pins 0..=15");
+    }
+    // SAFETY: `PORT` is validated at compile time; `BSRR` sets only bits in `MASK`.
+    unsafe { write(PORT + GPIO_BSRR, MASK) };
+}
+
+/// Atomically drive the pins in `MASK` (bits `0..=15`) low via `GPIOx_BRR`.
+#[inline]
+pub fn reset_pins<const PORT: u32, const MASK: u32>() {
+    const {
+        assert!(is_valid_port(PORT), "invalid HK32F030M GPIO port base");
+        assert!(MASK <= 0xffff, "BRR reset mask must only touch pins 0..=15");
+    }
+    // SAFETY: `PORT` is validated at compile time; `BRR` resets only bits in `MASK`.
+    unsafe { write(PORT + GPIO_BRR, MASK) };
+}
+
+/// Update `GPIOx_MODER` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
+#[inline]
+pub fn configure_moder<const PORT: u32, const CLEAR: u32, const SET: u32>() {
+    const {
+        assert!(is_valid_port(PORT), "invalid HK32F030M GPIO port base");
+        assert!(
+            ((CLEAR | SET) & swd_2bit_mask(PORT)) == 0,
+            "refusing to modify protected SWD pin in GPIOx_MODER"
+        );
+    }
+    // SAFETY: `PORT` and SWD preservation are verified at compile time.
+    unsafe { modify(PORT + GPIO_MODER, CLEAR, SET) };
+}
+
+/// Update `GPIOx_OTYPER` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
+#[inline]
+pub fn configure_otyper<const PORT: u32, const CLEAR: u32, const SET: u32>() {
+    const {
+        assert!(is_valid_port(PORT), "invalid HK32F030M GPIO port base");
+        assert!(
+            ((CLEAR | SET) & swd_1bit_mask(PORT)) == 0,
+            "refusing to modify protected SWD pin in GPIOx_OTYPER"
+        );
+    }
+    // SAFETY: `PORT` and SWD preservation are verified at compile time.
+    unsafe { modify(PORT + GPIO_OTYPER, CLEAR, SET) };
+}
+
+/// Update `GPIOx_OSPEEDR` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
+#[inline]
+pub fn configure_ospeedr<const PORT: u32, const CLEAR: u32, const SET: u32>() {
+    const {
+        assert!(is_valid_port(PORT), "invalid HK32F030M GPIO port base");
+        assert!(
+            ((CLEAR | SET) & swd_2bit_mask(PORT)) == 0,
+            "refusing to modify protected SWD pin in GPIOx_OSPEEDR"
+        );
+    }
+    // SAFETY: `PORT` and SWD preservation are verified at compile time.
+    unsafe { modify(PORT + GPIO_OSPEEDR, CLEAR, SET) };
+}
+
+/// Update `GPIOx_PUPDR` for non-SWD pins (compile-time checked against `PB5`, `PD5`, `PA13`/`PA14`).
+#[inline]
+pub fn configure_pupdr<const PORT: u32, const CLEAR: u32, const SET: u32>() {
+    const {
+        assert!(is_valid_port(PORT), "invalid HK32F030M GPIO port base");
+        assert!(
+            ((CLEAR | SET) & swd_2bit_mask(PORT)) == 0,
+            "refusing to modify protected SWD pin in GPIOx_PUPDR"
+        );
+    }
+    // SAFETY: `PORT` and SWD preservation are verified at compile time.
+    unsafe { modify(PORT + GPIO_PUPDR, CLEAR, SET) };
+}
+
+/// Update `GPIOx_AFRL` for non-SWD pins (compile-time checked against `PB5`, `PD5`).
+#[inline]
+pub fn configure_afrl<const PORT: u32, const CLEAR: u32, const SET: u32>() {
+    const {
+        assert!(is_valid_port(PORT), "invalid HK32F030M GPIO port base");
+        assert!(
+            ((CLEAR | SET) & swd_afrl_mask(PORT)) == 0,
+            "refusing to modify protected SWD pin in GPIOx_AFRL"
+        );
+    }
+    // SAFETY: `PORT` and SWD preservation are verified at compile time.
+    unsafe { modify(PORT + GPIO_AFRL, CLEAR, SET) };
+}
+
+/// Update `GPIOx_AFRH` for non-SWD pins (compile-time checked against `PA13`/`PA14`).
+#[inline]
+pub fn configure_afrh<const PORT: u32, const CLEAR: u32, const SET: u32>() {
+    const {
+        assert!(is_valid_port(PORT), "invalid HK32F030M GPIO port base");
+        assert!(
+            ((CLEAR | SET) & swd_afrh_mask(PORT)) == 0,
+            "refusing to modify protected SWD pin in GPIOx_AFRH"
+        );
+    }
+    // SAFETY: `PORT` and SWD preservation are verified at compile time.
+    unsafe { modify(PORT + GPIO_AFRH, CLEAR, SET) };
 }
 
 /// Lock all 16 pins on `port` via the hardware `GPIOx_LCKR` sequence until reset.
