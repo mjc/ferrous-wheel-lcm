@@ -37,7 +37,8 @@
       "inputs": {
         "devenv": "devenv",
         "nixpkgs": "nixpkgs",
-        "rust-overlay": "rust-overlay"
+        "rust-overlay": "rust-overlay",
+        "vesc-rust": "vesc-rust"
       }
     },
     "rust-overlay": {
@@ -57,6 +58,23 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "vesc-rust": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798484905,
+        "narHash": "sha256-SjYCmOobPmUW2Vg5CBu5XaaA6WmIo1c/B15dsWfPktE=",
+        "owner": "mjc",
+        "repo": "vesc-rust",
+        "rev": "12c55a25c6ae1c78edafb51c9ae8d8ef5e0a88db",
+        "type": "github"
+      },
+      "original": {
+        "owner": "mjc",
+        "repo": "vesc-rust",
+        "rev": "12c55a25c6ae1c78edafb51c9ae8d8ef5e0a88db",
         "type": "github"
       }
     }

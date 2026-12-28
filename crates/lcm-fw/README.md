@@ -45,13 +45,13 @@ cargo run --locked -p lcm-flash -- audit --slot 1 \
 ## Architecture
 
 ```text
-hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HAL
-  └─ vesc-protocol  Short VESC framing (0x02 <len> <payload> <crc16> 0x03)
-       └─ lcm-protocol  Dual-slot layout, recovery frames, CRC-16/XMODEM, host HMAC
-            └─ lcm-core     Refloat wire codec, battery curves, Display/Lights policy
-                 ├─ lcm-fw      Bootloader (lcm-loader) + app slots (lcm-a, lcm-b)
-                 ├─ lcm-bridge  VESC BLE-to-UART OTA bridge package
-                 └─ lcm-flash   Host packager, ST-Link flasher, Thumb-1 static auditor
+hk32f030m      Memory map, typed registers and pins, Cortex-M0 HAL
+lcm-protocol   Slot layout, recovery frames, CRC-16/XMODEM, host HMAC
+lcm-core       Refloat telemetry, battery curves, display and lighting policy
+lcm-fw         Bootloader (lcm-loader) and application slots (lcm-a, lcm-b)
+lcm-bridge     VESC package for BLE-to-UART updates
+lcm-flash      Host packager, ST-Link flasher, Thumb-1 static auditor
+xtask          Firmware builds, size reports and update commands
 ```
 
 - `crates/lcm-fw/src/app.rs`: hardware-agnostic `App<B: BoardProfile, BENCH_OTA>`
