@@ -67,30 +67,29 @@ fn run_lcm(root: &Path) -> Result<(), String> {
     let target_dir =
         env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
     let dir = target_dir.join(TARGET).join("release");
-    command_status(
-        Command::new(cargo_program())
-            .current_dir(root)
-            .args([
-                "build",
-                "--locked",
-                "--release",
-                "-p",
-                "lcm-fw",
-                "--target",
-                TARGET,
-                "--features",
-                "pintv",
-                "--bin",
-                "lcm-loader",
-                "--bin",
-                "lcm-a",
-                "--bin",
-                "lcm-b",
-                "--target-dir",
-            ])
-            .arg(&target_dir),
-    )?;
     for name in ["lcm-loader", "lcm-a", "lcm-b"] {
+        // Tune inlining only for these final Cortex-M0 binaries. With the pinned
+        // toolchain this reduces both flash use and the loader's peak stack.
+        command_status(
+            Command::new(cargo_program())
+                .current_dir(root)
+                .args([
+                    "rustc",
+                    "--locked",
+                    "--release",
+                    "-p",
+                    "lcm-fw",
+                    "--target",
+                    TARGET,
+                    "--features",
+                    "pintv",
+                    "--bin",
+                    name,
+                    "--target-dir",
+                ])
+                .arg(&target_dir)
+                .args(["--", "-Cllvm-args=-inline-threshold=40"]),
+        )?;
         let elf = dir.join(name);
         let bin = elf.with_extension("bin");
         command_status(

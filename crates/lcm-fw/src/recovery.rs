@@ -33,12 +33,13 @@ pub type Slots = [[u8; SLOT]; 2];
 
 #[inline(always)]
 fn le32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
+    // Keep bounds checks at the fixed-offset call sites and share the M0's
+    // four byte loads and shifts for unaligned words.
+    #[inline(never)]
+    fn read(word: &[u8; 4]) -> u32 {
+        u32::from_le_bytes(*word)
+    }
+    read(bytes[offset..offset + 4].try_into().unwrap())
 }
 fn base(slot: u8) -> u32 {
     BASE + u32::from(slot) * SLOT as u32
@@ -67,8 +68,7 @@ pub fn provisioned(key: &Key) -> bool {
 fn header(slot: u8, meta: &[u8; HEADER]) -> Option<(u32, u32)> {
     let size = le32(meta, 16);
     let version = le32(meta, 12);
-    (le32(meta, 0) == le32(MAGIC, 0)
-        && le32(meta, 4) == le32(MAGIC, 4)
+    (meta.iter().zip(MAGIC).all(|(a, b)| a == b)
         && le32(meta, 8) == base(slot)
         && (194..=BODY as u32).contains(&size)
         && version != 0)

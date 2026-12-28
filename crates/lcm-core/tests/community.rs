@@ -226,3 +226,99 @@ fn low_pack_remains_visible_on_a_quiet_ride() {
     assert_eq!(lights.pixels[0], [127, 0, 0]);
     assert_eq!(lights.pixels[1..], [[0; 3]; 9]);
 }
+
+#[test]
+fn receive_parked_matches_full_receive_validation_and_fallback() {
+    fn is_parked(t: Option<&lcm_core::Telemetry>) -> bool {
+        t.is_some_and(|s| {
+            s.source == Source::Refloat
+                && matches!(s.motion, Motion::Parked { .. })
+                && matches!(s.state, Some(6..=13 | 15))
+                && s.pads == 0
+                && !s.handtest
+                && s.erpm.unsigned_abs() <= 10
+                && s.input_centiamps.unsigned_abs() <= 100
+        })
+    }
+
+    let make_refloat = |flags: u8, level: u8, erpm: i16, amps: i16, mv10: i16, tail: &[u8]| {
+        let mut p = vec![36, 101, 24, flags, 0, level];
+        p.extend(erpm.to_be_bytes());
+        p.extend(amps.to_be_bytes());
+        p.extend(mv10.to_be_bytes());
+        p.extend(tail);
+        frame(&p)
+    };
+    let make_values = |permille: i16, mv10: i16, len: usize| {
+        let mut p = vec![0u8; len];
+        p[0] = 4;
+        if len >= 29 {
+            p[21..23].copy_from_slice(&permille.to_be_bytes());
+            p[27..29].copy_from_slice(&mv10.to_be_bytes());
+        }
+        frame(&p)
+    };
+
+    let cases = [
+        // Qualifying parked states (6..=13, 15) and boundary erpm/amps
+        make_refloat(6, 0, 0, 0, 600, &[]),
+        make_refloat(11, 180, -10, -1, 1, &[0, 50, 100]),
+        make_refloat(13, 45, 10, 1, 600, &[10, 20, 30, 0xff]),
+        make_refloat(15, 0, 0, 0, 600, &[]),
+        // Non-parked valid Refloat states / flags / motion
+        make_refloat(0, 0, 0, 0, 600, &[]),
+        make_refloat(1, 50, 0, 0, 600, &[]),
+        make_refloat(4, 100, 0, 0, 600, &[]),
+        make_refloat(14, 0, 0, 0, 600, &[]),
+        make_refloat(0x1b, 0, 0, 0, 600, &[]),
+        make_refloat(0x8b, 0, 0, 0, 600, &[]),
+        make_refloat(11, 0, 11, 0, 600, &[]),
+        make_refloat(11, 0, -11, 0, 600, &[]),
+        make_refloat(11, 0, i16::MIN, 0, 600, &[]),
+        make_refloat(11, 0, 0, 2, 600, &[]),
+        make_refloat(11, 0, 0, -2, 600, &[]),
+        make_refloat(11, 0, 0, i16::MIN, 600, &[]),
+        // Invalid Refloat payloads
+        make_refloat(0x4b, 0, 0, 0, 600, &[]),
+        make_refloat(1, 101, 0, 0, 600, &[]),
+        make_refloat(11, 181, 0, 0, 600, &[]),
+        make_refloat(11, 0, 0, 0, 0, &[]),
+        make_refloat(11, 0, 0, 0, -1, &[]),
+        make_refloat(11, 0, 0, 0, 600, &[10]),
+        make_refloat(11, 0, 0, 0, 600, &[10, 20]),
+        make_refloat(11, 0, 0, 0, 600, &[10, 101, 20]),
+        // Disabled, valid/invalid GET_VALUES, and corrupt framing
+        DISABLED.to_vec(),
+        make_values(1000, 600, 54),
+        make_values(-1000, 600, 54),
+        make_values(1001, 600, 54),
+        make_values(-1001, 600, 54),
+        make_values(i16::MIN, 600, 54),
+        make_values(0, 0, 54),
+        make_values(0, 600, 53),
+        vec![2, 0, 0, 1, 3],
+        vec![2, 1, 4, 0, 0, 3],
+    ];
+
+    // Check parity in both Refloat-pending and Vesc-pending states.
+    for case in &cases {
+        for enter_fallback in [false, true] {
+            let mut full = Link::default();
+            let mut fast = Link::default();
+            if enter_fallback {
+                for _ in 0..4 {
+                    assert_eq!(full.request(Board::PintV), fast.request(Board::PintV));
+                }
+            } else {
+                assert_eq!(full.request(Board::PintV), fast.request(Board::PintV));
+            }
+            let r_full = full.receive(case).map(|t| is_parked(t.as_ref()));
+            let r_fast = fast.receive_parked(case);
+            assert_eq!(r_full, r_fast, "mismatch on case {case:?}");
+            // Verify subsequent request sequence (including fallback & reprobe) matches.
+            for _ in 0..55 {
+                assert_eq!(full.request(Board::PintV), fast.request(Board::PintV));
+            }
+        }
+    }
+}

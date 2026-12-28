@@ -81,8 +81,14 @@ mod target {
             let dest = BASE as usize + usize::from(slot) * SLOT + offset;
             // SAFETY: page is aligned, range checked, and never in the loader.
             // Input is in RAM. No interrupts execute from flash during programming.
-            (unsafe { program(dest, data) })
-                && self.slots()[usize::from(slot)][offset..offset + PAGE] == data[..]
+            if !unsafe { program(dest, data) } {
+                return false;
+            }
+            data.iter().enumerate().all(|(i, byte)| {
+                // SAFETY: programming finished and the checked page is readable.
+                // Force a fresh flash read for each byte of the comparison.
+                unsafe { core::ptr::read_volatile((dest + i) as *const u8) == *byte }
+            })
         }
     }
 

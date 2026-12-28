@@ -4,17 +4,27 @@ use lcm_core::{Source, Telemetry};
 /// Sample at intervals of at least 50 ms. Missing telemetry cancels the hold.
 #[derive(Default)]
 pub struct Shutdown {
-    armed: bool,
-    samples: u8,
+    // Zero disarms the hold. States 1..=31 count the next qualifying sample.
+    state: u8,
 }
 impl Shutdown {
     /// Require a released button followed by 31 fresh parked samples.
-    pub fn sample(&mut self, pressed: bool, t: Option<&Telemetry>) -> bool {
+    pub fn sample_parked(&mut self, pressed: bool, parked: bool) -> bool {
         if !pressed {
-            self.armed = true;
-            self.samples = 0;
-            return false;
+            self.state = 1;
+        } else if !parked {
+            self.state = 0;
+        } else if self.state != 0 {
+            if self.state >= 31 {
+                return true;
+            }
+            self.state += 1;
         }
+        false
+    }
+
+    /// Require a released button followed by 31 fresh parked samples.
+    pub fn sample(&mut self, pressed: bool, t: Option<&Telemetry>) -> bool {
         let parked = t.is_some_and(|s| {
             s.source == Source::Refloat
                 && matches!(s.motion, lcm_core::Motion::Parked { .. })
@@ -24,14 +34,7 @@ impl Shutdown {
                 && s.erpm.unsigned_abs() <= 10
                 && s.input_centiamps.unsigned_abs() <= 100
         });
-        if !parked {
-            self.armed = false;
-            self.samples = 0;
-        }
-        if self.armed {
-            self.samples = self.samples.saturating_add(1)
-        }
-        self.samples >= 31
+        self.sample_parked(pressed, parked)
     }
 }
 

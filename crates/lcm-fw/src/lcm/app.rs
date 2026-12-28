@@ -21,10 +21,10 @@ pub extern "C" fn Reset() -> ! {
         // The M0 has no divider. Wrap explicitly to keep the blink period cheap.
         count = if count == 19 { 0 } else { count + 1 };
         send(link.request(Board::PintV));
-        let sample = receive(&mut frame, 25)
+        let parked = receive(&mut frame, 25)
             .and_then(|n| frame.get(..n))
-            .and_then(|bytes| link.receive(bytes).ok().flatten());
-        if shutdown.sample(pressed(), sample.as_ref()) {
+            .is_some_and(|bytes| link.receive_parked(bytes).unwrap_or(false));
+        if shutdown.sample_parked(pressed(), parked) {
             off()
         }
         delay(51);

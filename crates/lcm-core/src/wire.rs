@@ -91,69 +91,109 @@ pub const fn crc(mut bytes: &[u8]) -> u16 {
     crc
 }
 
+#[inline(always)]
+fn frame_body(frame: &[u8]) -> Result<&[u8], Error> {
+    let [2, len, rest @ .., 3] = frame else {
+        return Err(Error::Frame);
+    };
+    let n = usize::from(*len);
+    // CRC-16/XMODEM (init 0, no final XOR) yields 0 over payload || crc_be iff
+    // the trailing big-endian checksum matches crc(payload).
+    if frame.len() > MAX_FRAME || n + 2 != rest.len() || crc(rest) != 0 {
+        return Err(Error::Frame);
+    }
+    Ok(&rest[..n])
+}
+
+#[inline(always)]
+fn validate_values(body: &[u8]) -> Result<(&[u8; 54], u16, u16), Error> {
+    // Through the fault byte of the full GET_VALUES response. Later firmware
+    // appends PID, controller ID, temperatures, d/q voltages and status.
+    let bytes: &[u8; 54] = body.first_chunk().ok_or(Error::Payload)?;
+    let permille = i32::from(i16::from_be_bytes([bytes[21], bytes[22]])).unsigned_abs();
+    if permille > 1000 {
+        return Err(Error::Payload);
+    }
+    let decivolts = voltage(bytes[27], bytes[28])?;
+    Ok((bytes, permille as u16, decivolts))
+}
+
+struct ValidRefloat<'a> {
+    head: &'a [u8; 9],
+    brightness: Option<[u8; 3]>,
+    decivolts: u16,
+}
+
+#[inline(always)]
+fn validate_refloat_after_poll(after_poll: &[u8]) -> Result<ValidRefloat<'_>, Error> {
+    let Some((head, rest)) = after_poll.split_first_chunk::<9>() else {
+        return Err(Error::Payload);
+    };
+    let flags = head[0];
+    let level = head[2];
+    let state = flags & 15;
+    let limit = if state.wrapping_sub(1) < 5 { 100 } else { 180 };
+    if flags & 0x40 != 0 || level > limit {
+        return Err(Error::Payload);
+    }
+    let brightness = if rest.is_empty() {
+        None
+    } else {
+        let Some((rgb, _)) = rest.split_first_chunk::<3>() else {
+            return Err(Error::Payload);
+        };
+        if rgb.iter().any(|&b| b > 100) {
+            return Err(Error::Payload);
+        }
+        Some(*rgb)
+    };
+    let decivolts = voltage(head[7], head[8])?;
+    Ok(ValidRefloat {
+        head,
+        brightness,
+        decivolts,
+    })
+}
+
 /// Decode exactly one UART frame. The receive driver must discard partial
 /// frames on timeout or overrun. Optional relay bytes never dispatch commands.
 pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
-    let [2, len, body @ .., hi, lo, 3] = frame else {
-        return Err(Error::Frame);
-    };
-    if frame.len() > MAX_FRAME
-        || usize::from(*len) != body.len()
-        || crc(body) != u16::from_be_bytes([*hi, *lo])
-    {
-        return Err(Error::Frame);
-    }
-    if body == POLL {
-        return Ok(Reply::Disabled);
-    }
+    let body = frame_body(frame)?;
     if body.first() == Some(&VALUES) {
         return values(body).map(Reply::Sample);
     }
-    let &[
-        36,
-        101,
-        24,
-        flags,
-        fault,
-        level,
-        rh,
-        rl,
-        ch,
-        cl,
-        vh,
-        vl,
-        ref rest @ ..,
-    ] = body
-    else {
+    let [36, 101, 24, after_poll @ ..] = body else {
         return Err(Error::Payload);
     };
+    if after_poll.is_empty() {
+        return Ok(Reply::Disabled);
+    }
+    let ValidRefloat {
+        head,
+        brightness,
+        decivolts,
+    } = validate_refloat_after_poll(after_poll)?;
+    let flags = head[0];
     let state = flags & 15;
-    let motion = match state {
-        1..=5 if level <= 100 => Motion::Riding {
+    let level = head[2];
+    let motion = if state.wrapping_sub(1) < 5 {
+        Motion::Riding {
             duty: level,
             inverted: state == 4,
-        },
-        0 | 6..=15 if level <= 180 => Motion::Parked { pitch: level },
-        _ => return Err(Error::Payload),
+        }
+    } else {
+        Motion::Parked { pitch: level }
     };
-    let brightness = match *rest {
-        [] => None,
-        [a @ 0..=100, b @ 0..=100, c @ 0..=100, ..] => Some([a, b, c]),
-        _ => return Err(Error::Payload),
-    };
-    if flags & 0x40 != 0 {
-        return Err(Error::Payload);
-    }
     Ok(Reply::Sample(Telemetry {
         source: Source::Refloat,
         motion,
         state: Some(state),
         pads: (flags >> 4) & 3,
         handtest: flags & 128 != 0,
-        fault,
-        erpm: i32::from(i16::from_be_bytes([rh, rl])),
-        input_centiamps: i32::from(i16::from_be_bytes([ch, cl])) * 100,
-        decivolts: voltage(vh, vl)?,
+        fault: head[1],
+        erpm: i32::from(i16::from_be_bytes([head[3], head[4]])),
+        input_centiamps: i32::from(i16::from_be_bytes([head[5], head[6]])) * 100,
+        decivolts,
         brightness,
     }))
 }
@@ -169,14 +209,8 @@ fn voltage(hi: u8, lo: u8) -> Result<u16, Error> {
 }
 
 fn values(body: &[u8]) -> Result<Telemetry, Error> {
-    // Through the fault byte of the full GET_VALUES response. Later firmware
-    // appends PID, controller ID, temperatures, d/q voltages and status.
-    let bytes: &[u8; 54] = body.first_chunk().ok_or(Error::Payload)?;
+    let (bytes, permille, decivolts) = validate_values(body)?;
     let input_centiamps = i32::from_be_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
-    let permille = i16::from_be_bytes([bytes[21], bytes[22]]).unsigned_abs();
-    if permille > 1000 {
-        return Err(Error::Payload);
-    }
     let erpm = i32::from_be_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
     let motion = if erpm.unsigned_abs() > 100 || input_centiamps.unsigned_abs() > 100 {
         Motion::Riding {
@@ -195,7 +229,7 @@ fn values(body: &[u8]) -> Result<Telemetry, Error> {
         fault: bytes[53],
         erpm,
         input_centiamps,
-        decivolts: voltage(bytes[27], bytes[28])?,
+        decivolts,
         brightness: None,
     })
 }
@@ -257,9 +291,10 @@ pub fn encode_charge(active: bool, decivolts: i16, deciamps: i16) -> [u8; 14] {
 #[derive(Default)]
 pub struct Link {
     pending: Option<Source>,
-    identified: bool,
-    misses: u8,
-    fallback_slots: u8,
+    // 0..=2: unidentified Refloat (misses 0..=2)
+    // 3..=51: VESC GET_VALUES fallback (slots remaining = state - 2; 3 -> 2 reprobes)
+    // 52..=54: identified Refloat (misses 0..=2)
+    state: u8,
 }
 
 impl Link {
@@ -267,18 +302,19 @@ impl Link {
     /// response, spend 49 slots on GET_VALUES before rechecking Refloat.
     pub fn request(&mut self, board: Board) -> &'static [u8] {
         if self.pending == Some(Source::Refloat) {
-            self.misses += 1;
-            if self.misses >= 3 {
-                self.fallback();
-            }
+            self.state = if self.state == 2 || self.state == 54 {
+                51
+            } else {
+                self.state + 1
+            };
         }
-        if self.fallback_slots > 0 {
-            self.fallback_slots -= 1;
+        if self.state.wrapping_sub(3) < 49 {
+            self.state -= 1;
             self.pending = Some(Source::Vesc);
             return &GET_VALUES;
         }
         self.pending = Some(Source::Refloat);
-        if self.identified {
+        if self.state >= 52 {
             return &const { poll::<8>(b"") };
         }
         match board {
@@ -288,12 +324,6 @@ impl Link {
             Board::AdvP42a | Board::AdvDg40 => &const { poll::<18>(b"ADV_0_1_0\0") },
             Board::Adv2 => &const { poll::<19>(b"ADV2_0_1_0\0") },
         }
-    }
-
-    fn fallback(&mut self) {
-        self.identified = false;
-        self.fallback_slots = 49;
-        self.misses = 2;
     }
 
     /// Accept one matching reply. A corrupt packet leaves the slot pending.
@@ -309,16 +339,53 @@ impl Link {
         self.pending = None;
         match reply {
             Reply::Disabled => {
-                self.fallback();
+                self.state = 51;
                 Ok(None)
             }
             Reply::Sample(t) => {
                 if source == Source::Refloat {
-                    self.identified = true;
-                    self.misses = 0;
+                    self.state = 52;
                 }
                 Ok(Some(t))
             }
         }
+    }
+
+    /// Accept one matching reply and report whether it is a parked Refloat
+    /// sample that qualifies for guarded shutdown.
+    pub fn receive_parked(&mut self, frame: &[u8]) -> Result<bool, Error> {
+        let body = frame_body(frame)?;
+        if body.first() == Some(&VALUES) {
+            validate_values(body)?;
+            if self.pending != Some(Source::Vesc) {
+                return Err(Error::Unexpected);
+            }
+            self.pending = None;
+            return Ok(false);
+        }
+        let [36, 101, 24, after_poll @ ..] = body else {
+            return Err(Error::Payload);
+        };
+        let head = if after_poll.is_empty() {
+            None
+        } else {
+            Some(validate_refloat_after_poll(after_poll)?.head)
+        };
+        if self.pending != Some(Source::Refloat) {
+            return Err(Error::Unexpected);
+        }
+        self.pending = None;
+        let Some(head) = head else {
+            self.state = 51;
+            return Ok(false);
+        };
+        self.state = 52;
+        let flags = head[0];
+        let erpm = i16::from_be_bytes([head[3], head[4]]);
+        let amps = i16::from_be_bytes([head[5], head[6]]);
+        Ok(flags.wrapping_sub(6) < 10
+            && flags != 14
+            && erpm.wrapping_add(10) as u16 <= 20
+            && amps.wrapping_add(1) as u16 <= 2)
     }
 }
