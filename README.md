@@ -1,17 +1,33 @@
 # Ferrous Wheel
 
+## Stop: first install requires an ST-Link
+
 > [!CAUTION]
-> **The first install requires an ST-Link.** You can't install Ferrous Wheel
-> on a stock LCM through VESC Tool or Bluetooth. The `.vescpkg` runs on the
-> motor controller. It can update LCM apps only after you've flashed the
-> Ferrous Wheel bootloader and [enabled updates](crates/lcm-flash/README.md#direct-uart-and-ble-ota).
+> **If your LCM runs stock or community firmware, you must open the board and
+> install the Ferrous Wheel bootloader with an ST-Link over SWD.** You cannot
+> install it through VESC Tool or Bluetooth. A one-off bench migration is not
+> a supported install path.
 >
-> **A failed flash can leave the board unable to power on.** Read the
-> [pev.dev LCM guide](https://pev.dev/t/floatwheel-lcm-adv-gtv-xrv-pintv/1024)
+> - **A failed flash can leave the board unable to power on.** Use an isolated
+>   bench spare, not a rideable board.
+> - **Back up, verify, and confirm restore before erasing.** Save a backup of
+>   your original firmware (main flash only) and its SHA-256 separately outside
+>   the checkout, and verify the backup first. Stop if you cannot read the chip
+>   or do not have a working restore path. If a write fails, keep power
+>   connected, keep the original backup, and back up and verify the partial
+>   write before retrying or restoring.
+> - **The VESC Tool `.vescpkg` runs on the ESC and replaces your riding
+>   package.** Do not ride with the diagnostic bridge installed.
+> - **Normal `.lcm` and BLE updates update app slots only.** They require an
+>   installed, OTA-capable bootloader with
+>   [updates enabled](crates/lcm-flash/README.md#direct-uart-and-ble-ota).
+>   ST-Link is the supported route for installing or changing the bootloader.
+>
+> Read the [pev.dev LCM guide](https://pev.dev/t/floatwheel-lcm-adv-gtv-xrv-pintv/1024)
 > and watch the [ST-Link wiring walkthrough](https://www.youtube.com/watch?v=HjifFrMBG-E&t=411s)
-> before opening the board. Those guides cover community firmware. Follow
-> [the Ferrous Wheel flashing instructions](crates/lcm-flash/README.md#st-link-over-swd)
-> to back up and verify your original firmware before you erase anything.
+> before opening the board. Those guides cover community firmware. Follow the
+> [Ferrous Wheel flashing instructions](crates/lcm-flash/README.md#st-link-over-swd)
+> for backup, verification, restore, and ST-Link flashing steps.
 
 Unofficial Rust firmware and development tools for the Floatwheel LCM.
 The LCM holds power on, handles the power button, polls the motor controller
