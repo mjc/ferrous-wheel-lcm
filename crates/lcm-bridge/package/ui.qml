@@ -8,7 +8,7 @@ import Vedder.vesc.utility 1.0
 Rectangle {
     id: root
     anchors.fill: parent
-    color: Utility.getAppHexColor("normalBackground")
+    color: dark ? "#101120" : "#f6f5fa"
     property string tabTitle: "Ferrous Wheel"
     readonly property var commands: VescIf.commands()
     property bool connected: VescIf.isPortConnected()
@@ -40,6 +40,7 @@ Rectangle {
     property int page: 0
     property int writes: 0
     property string lastCommit
+    property bool writeConfirmed: false
     property bool bridgeReady: false
     property string linkState: "Waiting for the bridge"
     property double frames: -1
@@ -90,6 +91,7 @@ Rectangle {
         if (busy) return
         confirming = false
         message = ""
+        writeConfirmed = false
         image = null
         version = 0
         fileError = "Choose an .lcm file from lcm-flash ota export."
@@ -140,7 +142,7 @@ Rectangle {
         nextPoll = 0
     }
     function startUpload() {
-        if (busy || !connected || !bridgeReady || !image || !confirming) return
+        if (busy || !connected || !bridgeReady || !image || writeConfirmed || !confirming) return
         confirming = false
         phase = "preflight"
         page = writes = attempts = 0
@@ -269,6 +271,7 @@ Rectangle {
                 finish("The loader confirmation didn’t match this update.", true)
                 return
             }
+            writeConfirmed = true
             lastCommit = "Slot " + slotName(targetSlot) + "  ·  v" + version
             startCheck()
         } else if (state === 2 && !writes && attempts < 6) reboot()
@@ -312,6 +315,7 @@ Rectangle {
             root.connected = VescIf.isPortConnected()
             root.resetLink()
             root.selectedSlot = -1
+            root.writeConfirmed = false
             root.lastCommit = ""
             root.confirming = false
             root.finish(root.busy ? "Connection changed. Check the board before retrying." : "", root.busy)
@@ -329,168 +333,455 @@ Rectangle {
         nameFilters: ["LCM updates (*.lcm)"]
         onAccepted: root.openImage(file)
     }
-    readonly property color ink: Utility.getAppHexColor("lightText")
-    readonly property bool dark: color.hslLightness < 0.5
-    readonly property color accent: dark ? "#6ee7c7" : "#006957"
-    readonly property color warning: dark ? "#ffb68d" : "#a1330a"
-    readonly property color secondary: Qt.tint(ink, Qt.rgba(color.r, color.g, color.b, 0.20))
 
-    component ActionButton: AbstractButton {
-        id: action
-        property bool primary: false
-        implicitWidth: Math.max(76, caption.implicitWidth + 24)
-        implicitHeight: 42
-        opacity: enabled ? 1 : 0.52
-        contentItem: Text {
-            id: caption
-            text: action.text
-            font.bold: true
-            color: action.primary && action.enabled ? root.color : root.ink
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
+    // The package installs a single QML file. Draw the landscape once at the
+    // width of the tab, keeping it independent of the live UART counters.
+    component Trail: Canvas {
+        onWidthChanged: requestPaint()
+        onHeightChanged: requestPaint()
+        onPaint: {
+            if (!width || !height) return
+            var c = getContext("2d")
+            c.save()
+            c.scale(width / 400, height / 156)
+            function shape(fill, xy) {
+                c.beginPath()
+                c.moveTo(xy[0], xy[1])
+                for (var i = 2; i < xy.length; i += 2) c.lineTo(xy[i], xy[i+1])
+                c.closePath()
+                c.fillStyle = fill
+                c.fill()
+            }
+            function disc(fill, x, y, r) {
+                c.beginPath()
+                c.arc(x, y, r, 0, Math.PI * 2)
+                c.fillStyle = fill
+                c.fill()
+            }
+            function beam(x, y, r, color) {
+                var glow = c.createRadialGradient(x, y, 0, x, y, r)
+                glow.addColorStop(0, color)
+                glow.addColorStop(1, "transparent")
+                disc(glow, x, y, r)
+            }
+
+            var sky = c.createLinearGradient(0, 0, 0, 124)
+            sky.addColorStop(0, "#26244d")
+            sky.addColorStop(0.36, "#664982")
+            sky.addColorStop(0.68, "#d87789")
+            sky.addColorStop(0.94, "#ffc28e")
+            c.fillStyle = sky
+            c.fillRect(0, 0, 400, 156)
+            beam(314, 65, 121, "#ff9364")
+            for (var i = 1; i <= 48; ++i)
+                disc("#a5fff5e5", i * 137 % 397, i * i * 31 % 71, i % 5 ? 0.55 : 1)
+            var sun = c.createLinearGradient(0, 21, 0, 97)
+            sun.addColorStop(0, "#fff4bf")
+            sun.addColorStop(1, "#ff9c6b")
+            disc(sun, 315, 64, 39)
+            shape("#8cf59b91", [266,52, 351,50, 378,52])
+            shape("#adfcaf98", [243,62, 316,59, 369,62])
+            shape("#ffae8d", [268,73, 318,71, 364,73])
+
+            // Backlit ridgelines and forest.
+            shape("#9e5b80", [0,80, 93,72, 134,88, 163,76, 179,80, 235,48, 246,56,
+                  253,55, 274,71, 286,73, 298,80, 337,58, 346,60, 400,31, 400,156, 0,156])
+            shape("#e2928e", [235,48, 246,56, 253,55, 274,71, 256,63, 247,64, 241,59, 231,64])
+            shape("#674578", [0,58, 35,75, 59,68, 100,85, 122,83, 169,103, 228,78,
+                  250,84, 260,81, 287,92, 335,73, 359,52, 372,54, 400,41, 400,156, 0,156])
+            shape("#413563", [0,65, 53,89, 67,86, 133,109, 201,115, 282,105, 333,89,
+                  365,84, 400,61, 400,156, 0,156])
+            function fir(x, y, h, fill) {
+                var w = h * 0.2
+                shape(fill, [x,y-h, x+w*0.56,y-h*0.52, x+w*0.27,y-h*0.56,
+                    x+w*0.8,y-h*0.27, x+w*0.44,y-h*0.32, x+w,y, x-w,y,
+                    x-w*0.44,y-h*0.32, x-w*0.8,y-h*0.27, x-w*0.27,y-h*0.56, x-w*0.56,y-h*0.52])
+            }
+            for (i = 0; i < 92; ++i) {
+                var x = i * 4.5
+                fir(x, 128 - Math.abs(x-190)*0.22, 7 + (i*17)%14, "#302a50")
+            }
+            shape("#201e3a", [0,75, 69,108, 140,128, 244,125, 324,100, 400,76, 400,156, 0,156])
+            for (i = 0; i < 10; ++i) {
+                fir(i*12, 116+i*3, 35 + (i*19)%35 - i*3, "#17182d")
+                fir(403-i*11, 92+i*5, 54 + (i*13)%27 - i*5, "#17182d")
+            }
+            shape("#101120", [0,118, 44,130, 104,137, 194,140, 304,122, 370,102, 400,99, 400,156, 0,156])
+            shape("#604562", [126,144, 215,136, 254,129, 327,117, 359,107, 311,125, 258,132, 223,142])
+
+            // Rail, tire, hub and lights, pitched up the trail.
+            c.translate(210, 107)
+            c.rotate(-0.105)
+            shape("#0b0c18", [-115,-10, -107,-15, -38,-12, -25,-6, 25,-6, 38,-12,
+                  107,-15, 115,-10, 110,1, 70,11, -70,11, -110,1])
+            shape("#e79c87", [-112,-11, -107,-15, -38,-12, -45,-10])
+            shape("#ffeece", [41,-10, 107,-15, 111,-12])
+            disc("#b88691", 0,0,33)
+            disc("#090b16", 0,0,31.8)
+            c.save()
+            for (i = 0; i < 32; ++i) {
+                c.rotate(Math.PI/16)
+                shape("#282943", [-2,-30, 2,-30, 3,-26, -1,-26])
+            }
+            c.restore()
+            disc("#47405d", 0,0,21)
+            disc("#17182a", 0,0,19.4)
+            c.save()
+            for (i = 0; i < 12; ++i) {
+                c.rotate(Math.PI/6)
+                disc("#848096", 0,17,0.9)
+            }
+            c.restore()
+            disc("#c37368", 0,0,14)
+            disc("#25233a", 0,0,12.5)
+            shape("#814458", [-104,-6, -40,-5, 45,-5, 104,-7, 96,0, 60,6, -60,6, -96,0])
+            shape("#fa8958", [-104,-7, -23,-5, 40,-5, 104,-8, 96,-2, 60,2, -60,2, -96,-2])
+            shape("#ffcf98", [-100,-7, -43,-7, 46,-6, 103,-8, 94,-6, -45,-5])
+            disc("#101222", 0,-1,8)
+            disc("#a6a2ad", 0,-1,4.5)
+            disc("#343247", 0,-1,2.6)
+            for (i = -1; i <= 1; i += 2) {
+                disc("#452339", i*36,-2,1.8)
+                disc("#452339", i*65,-3,1.8)
+            }
+            for (i = 0; i < 10; ++i) {
+                c.fillStyle = "#b8faff"
+                c.fillRect(52 + i * 3, -10 - i*0.16, 2, 1.6)
+            }
+            beam(-111,-6,19,"#ff3753")
+            disc("#ff7572",-111,-6,3.4)
+            var light = c.createLinearGradient(110,0,196,0)
+            light.addColorStop(0, "#a1baf5ff")
+            light.addColorStop(1, "#00baf5ff")
+            shape(light, [110,-8, 205,-20, 205,7, 110,-4])
+            beam(112,-6,22,"#93eeff")
+            disc("#f4ffff",112,-6,3.8)
+            c.restore()
         }
-        background: Rectangle {
-            radius: 8
-            color: action.primary && action.enabled ? root.accent : Qt.rgba(root.ink.r, root.ink.g, root.ink.b, action.down ? 0.19 : 0.06)
-            border.width: action.visualFocus ? 2 : 1
-            border.color: action.visualFocus ? root.ink : Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.26)
+    }
+    readonly property color hostBackground: Utility.getAppHexColor("normalBackground")
+    readonly property bool dark: hostBackground.hslLightness < 0.5
+    readonly property color ink: dark ? "#faf9ff" : "#211e36"
+    readonly property color secondary: dark ? "#b6b4ca" : "#615c73"
+    readonly property color line: dark ? "#39374c" : "#d9d6e4"
+    readonly property color surface: dark ? "#232236" : "#ffffff"
+    readonly property color peach: "#ffad7e"
+    readonly property color good: dark ? "#75e5c1" : "#087353"
+    readonly property color warning: dark ? "#ffb08c" : "#a33411"
+    readonly property bool transferring: phase === "upload" || phase === "flash"
+    readonly property bool checking: phase === "check"
+    readonly property int margin: width < 360 ? 16 : 20
+
+    component Copy: Text {
+        color: root.ink
+        font.pixelSize: 13
+        textFormat: Text.PlainText
+        wrapMode: Text.Wrap
+    }
+
+    component Icon: Canvas {
+        property string kind
+        property color tint
+        implicitWidth: 20
+        implicitHeight: 20
+        onTintChanged: requestPaint()
+        onKindChanged: requestPaint()
+        onPaint: {
+            var c = getContext("2d")
+            c.clearRect(0,0,width,height)
+            c.save()
+            c.scale(width / 24, height / 24)
+            c.strokeStyle = tint
+            c.lineWidth = 2
+            c.lineCap = c.lineJoin = "round"
+            function stroke(points) {
+                c.beginPath()
+                c.moveTo(points[0],points[1])
+                for (var i = 2; i < points.length; i += 2) c.lineTo(points[i], points[i+1])
+                c.stroke()
+            }
+            switch (kind) {
+            case "check": stroke([4,12, 10,18, 20,6]); break
+            case "pulse": stroke([1,12, 6,12, 10,4, 14,20, 18,12, 23,12]); break
+            case "upload":
+                stroke([12,15, 12,3]); stroke([7,8, 12,3, 17,8])
+                stroke([3,15, 3,20, 21,20, 21,15]); break
+            case "folder":
+                stroke([2,18, 2,5, 9,5, 12,8, 21,8, 21,18, 2,18]); break
+            case "file":
+                stroke([5,21, 5,3, 14,3, 19,8, 19,21, 5,21])
+                stroke([14,3, 14,8, 19,8]); stroke([9,13, 15,13]); stroke([9,17, 13,17]); break
+            }
+            c.restore()
         }
     }
 
-    ScrollView {
+    component Action: AbstractButton {
+        id: action
+        property bool primary: false
+        property bool flat: false
+        property string symbol
+        implicitWidth: label.implicitWidth + (flat ? 8 : 24)
+        implicitHeight: 44
+        focusPolicy: Qt.StrongFocus
+        opacity: enabled ? 1 : 0.55
+        contentItem: Item {
+            Row {
+                id: label
+                anchors.centerIn: parent
+                spacing: 7
+                Icon {
+                    visible: !!action.symbol
+                    kind: action.symbol
+                    tint: caption.color
+                    width: 18; height: 18
+                }
+                Copy {
+                    id: caption
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: action.text
+                    font.pixelSize: action.primary && action.symbol ? 15 : 13
+                    font.weight: Font.DemiBold
+                    color: action.primary ? "#27192a" : action.flat && root.dark ? root.peach : root.ink
+                }
+            }
+        }
+        background: Rectangle {
+            radius: 12
+            color: action.down ? action.primary ? "#ff9263" : root.line
+                   : action.primary ? root.peach : action.flat ? "transparent" : root.surface
+            border.width: action.visualFocus ? 2 : action.primary || action.flat ? 0 : 1
+            border.color: action.visualFocus ? root.ink : root.line
+        }
+    }
+
+    Flickable {
         id: view
         anchors.fill: parent
         clip: true
-        contentWidth: availableWidth
-        contentHeight: body.implicitHeight + 32
-        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+        contentWidth: width
+        boundsBehavior: Flickable.StopAtBounds
+        contentHeight: body.implicitHeight + 16
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
         ColumnLayout {
             id: body
-            width: Math.min(440, view.availableWidth - 32)
-            x: (view.availableWidth - width) / 2
-            y: 16
-            spacing: 9
-            RowLayout {
+            width: Math.min(490, view.width)
+            x: (view.width - width) / 2
+            spacing: 0
+            Trail {
                 Layout.fillWidth: true
-                Label { color: root.ink; text: "Ferrous Wheel"; font.pixelSize: 21; font.bold: true; Layout.fillWidth: true }
-                Row {
-                    spacing: 3
-                    Repeater {
-                        model: 10
+                Layout.preferredHeight: Math.round(body.width * 0.39)
+                Copy {
+                    x: root.margin
+                    y: Math.round(parent.height * 0.086)
+                    text: "Ferrous Wheel"
+                    color: "#fff9f1"
+                    font.pixelSize: Math.round(parent.width * 0.075)
+                    font.weight: Font.Black
+                    font.italic: true
+                    font.letterSpacing: -0.8
+                }
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.leftMargin: root.margin
+                Layout.rightMargin: root.margin
+                spacing: 10
+                RowLayout {
+                    Layout.topMargin: 12
+                    Layout.fillWidth: true
+                    spacing: 8
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+                        RowLayout {
+                            spacing: 8
+                            Rectangle {
+                                width: 9; height: 9; radius: 5
+                                color: !root.connected ? root.secondary : root.busy ? root.peach
+                                       : root.live ? root.good : root.secondary
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                font.pixelSize: 16
+                                font.weight: Font.DemiBold
+                                text: !root.connected ? "Disconnected" : root.checking ? "Checking app"
+                                      : root.transferring ? "Updating LCM" : root.linkState
+                            }
+                        }
+                        Copy {
+                            Layout.fillWidth: true
+                            color: root.secondary
+                            font.pixelSize: 12
+                            text: !root.bridgeReady ? "Connect to the LCM bridge"
+                                  : root.frames < 0 ? "UART ready" : "UART ready  ·  " + root.frames + " frames"
+                        }
+                    }
+                    Action {
+                        text: root.checking ? "Checking…" : "Run check"
+                        symbol: "pulse"
+                        enabled: root.connected && root.bridgeReady && !root.busy && !root.confirming
+                        onClicked: root.startCheck()
+                    }
+                }
+                Copy {
+                    Layout.fillWidth: true
+                    visible: !!root.message && (root.busy || root.failed || root.live)
+                    text: root.message
+                    color: root.failed ? root.warning : root.busy ? root.secondary : root.good
+                }
+                RowLayout {
+                    id: progress
+                    visible: root.transferring || root.checking
+                    spacing: 10
+                    readonly property real fraction: root.checking ? (root.samples ? Math.min(1, (root.lastSample-root.firstSample)/4000) : 0)
+                                                     : Math.min(1, (root.phase === "upload" ? root.page : root.writes)/32)
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 6; radius: 3
+                        color: root.line
                         Rectangle {
-                            width: 5; height: 15; radius: 2
-                            color: root.live ? root.accent : root.secondary
-                            opacity: root.live || index === 0 ? 1 : 0.24
+                            height: parent.height; radius: 3
+                            width: parent.width * progress.fraction
+                            color: root.checking ? root.good : root.peach
+                        }
+                    }
+                    Copy {
+                        font.weight: Font.DemiBold
+                        text: root.checking ? Math.floor(progress.fraction * 4) + " / 4 s"
+                              : root.phase === "upload" ? root.page + " / 32" : root.writes + " sent"
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; height: 1; color: root.line; Layout.topMargin: 3 }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 3
+                    Copy { text: "Firmware"; font.pixelSize: 17; font.weight: Font.DemiBold }
+                    Copy {
+                        Layout.fillWidth: true
+                        visible: !!root.lastCommit && !root.writeConfirmed
+                        horizontalAlignment: Text.AlignRight
+                        text: "Last write   " + root.lastCommit
+                        font.pixelSize: 12
+                        color: root.secondary
+                    }
+                }
+                Rectangle {
+                    visible: !!root.image
+                    Layout.fillWidth: true
+                    implicitHeight: fileInfo.implicitHeight + 14
+                    color: root.surface
+                    radius: 12
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 10
+                        spacing: 10
+                        Icon { kind: "file"; tint: root.secondary; width: 22; height: 22 }
+                        ColumnLayout {
+                            id: fileInfo
+                            spacing: 3
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            Copy {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                wrapMode: Text.NoWrap
+                                elide: Text.ElideMiddle
+                                text: root.filename
+                                font.weight: Font.DemiBold
+                            }
+                            RowLayout {
+                                spacing: 4
+                                Icon { kind: "check"; tint: root.good; width: 13; height: 13 }
+                                Copy {
+                                    Layout.fillWidth: true
+                                    text: root.writeConfirmed ? "Written to " + root.lastCommit : "Checksums passed"
+                                    font.pixelSize: 12
+                                    color: root.good
+                                }
+                            }
+                        }
+                        Action {
+                            visible: !root.busy && !root.confirming
+                            text: "Change"
+                            flat: true
+                            onClicked: picker.open()
                         }
                     }
                 }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                ColumnLayout {
-                    spacing: 3
+                Copy {
                     Layout.fillWidth: true
-                    Label {
+                    visible: !root.image || root.confirming
+                    color: root.fileError ? root.warning : root.secondary
+                    text: root.confirming ? "Install v" + root.version + "? Use a trusted file for this board. Keep power on through restart."
+                          : root.fileError || "Choose an .lcm file for this board. The loader selects the inactive slot."
+                }
+                RowLayout {
+                    visible: !root.busy && !root.writeConfirmed
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Action {
+                        objectName: "chooseOrConfirm"
                         Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        font.bold: true
-                        color: root.live ? root.accent : root.ink
-                        text: !root.connected ? "Disconnected" : root.phase === "flash" ? "Updating LCM" : root.linkState
+                        visible: !root.image || root.confirming
+                        text: root.confirming ? "Confirm install" : "Choose firmware"
+                        symbol: root.confirming ? "upload" : "folder"
+                        primary: true
+                        onClicked: root.confirming ? root.startUpload() : picker.open()
                     }
-                    Label {
+                    Action {
+                        objectName: "installOrCancel"
+                        Layout.fillWidth: !root.confirming
+                        visible: !!root.image
+                        text: root.confirming ? "Cancel" : "Install v" + root.version + "…"
+                        symbol: root.confirming ? "" : "upload"
+                        primary: !root.confirming
+                        enabled: root.connected && root.bridgeReady && !!root.image && !root.busy && !root.writeConfirmed
+                        onClicked: root.confirming = !root.confirming
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; Layout.topMargin: 5; height: 1; color: root.line }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 3
+                    spacing: 12
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        color: root.secondary
-                        font.pixelSize: 13
-                        text: root.bridgeReady && root.frames >= 0 ? "UART ready  ·  " + root.frames + " valid frames" : root.bridgeReady ? "UART ready" : "Connect to the LCM bridge."
+                        spacing: 4
+                        Copy { text: "Next boot"; font.pixelSize: 16; font.weight: Font.DemiBold }
+                        Copy {
+                            Layout.fillWidth: true
+                            color: root.secondary
+                            font.pixelSize: 12
+                            text: root.selectedSlot < 0 ? "Preview only" : "Slot " + root.slotName(root.selectedSlot) + " preview only"
+                        }
+                    }
+                    Rectangle {
+                        implicitWidth: 148
+                        implicitHeight: 46
+                        radius: 13
+                        color: root.surface
+                        border.color: root.line
+                        Row {
+                            anchors.centerIn: parent
+                            Repeater {
+                                model: 2
+                                Action {
+                                    width: 70; height: 40
+                                    text: "Slot " + root.slotName(index)
+                                    enabled: !root.busy
+                                    flat: !primary
+                                    Accessible.checkable: true
+                                    Accessible.checked: primary
+                                    primary: root.selectedSlot === index
+                                    objectName: "bootSlot" + root.slotName(index)
+                                    onClicked: root.selectSlot(index)
+                                }
+                            }
+                        }
                     }
                 }
-                ActionButton {
-                    text: "Run check"
-                    enabled: root.connected && root.bridgeReady && !root.busy
-                    onClicked: root.startCheck()
-                }
-            }
-            Label {
-                color: root.ink
-                visible: !!root.lastCommit
-                text: "Last confirmed write    " + root.lastCommit
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-            }
-            Label {
-                Layout.fillWidth: true
-                visible: !!root.message
-                wrapMode: Text.Wrap
-                color: root.failed ? root.warning : root.ink
-                text: root.message
-            }
-            RowLayout {
-                visible: root.phase === "upload" || root.phase === "flash"
-                ProgressBar {
-                    Layout.fillWidth: true
-                    from: 0; to: 32
-                    value: root.phase === "upload" ? root.page : Math.min(32, root.writes)
-                }
-                Label { color: root.ink; text: root.phase === "upload" ? root.page + " / 32" : root.writes + " sent" }
-            }
-            Rectangle { Layout.fillWidth: true; Layout.topMargin: 5; height: 1; color: root.secondary; opacity: 0.24 }
-            Label { color: root.ink; text: "Firmware"; font.bold: true; font.pixelSize: 16 }
-            Label {
-                Layout.fillWidth: true
-                color: root.ink
-                textFormat: Text.PlainText
-                elide: Text.ElideMiddle
-                text: root.image ? "v" + root.version + "   ·   " + root.filename : "Choose an .lcm update for this board."
-            }
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                color: root.fileError ? root.warning : root.secondary
-                font.pixelSize: 13
-                visible: !root.busy && (!!root.fileError || !!root.image)
-                text: root.confirming ? "Install v" + root.version + "? Use trusted firmware for this board. The LCM will restart. Keep power connected."
-                      : root.fileError || "Both slot checksums passed. The loader picks the destination."
-            }
-            RowLayout {
-                ActionButton {
-                    Layout.fillWidth: true
-                    objectName: "chooseOrConfirm"
-                    text: root.confirming ? "Install v" + root.version : root.image ? "Change file" : "Choose file"
-                    primary: root.confirming
-                    enabled: !root.busy
-                    onClicked: root.confirming ? root.startUpload() : picker.open()
-                }
-                ActionButton {
-                    Layout.fillWidth: true
-                    objectName: "installOrCancel"
-                    text: root.confirming ? "Cancel" : "Install…"
-                    primary: enabled && !root.confirming
-                    enabled: root.connected && root.bridgeReady && !!root.image && !root.busy
-                    onClicked: root.confirming = !root.confirming
-                }
-            }
-            Rectangle { Layout.fillWidth: true; Layout.topMargin: 5; height: 1; color: root.secondary; opacity: 0.24 }
-            RowLayout {
-                Layout.fillWidth: true
-                Label { color: root.ink; text: "Next boot"; font.bold: true; font.pixelSize: 16; Layout.fillWidth: true }
-                Repeater {
-                    model: 2
-                    ActionButton {
-                        text: "Slot " + root.slotName(index)
-                        enabled: !root.busy
-                        primary: root.selectedSlot === index
-                        onClicked: root.selectSlot(index)
-                    }
-                }
-            }
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                font.pixelSize: 13
-                color: root.secondary
-                text: root.selectedSlot < 0 ? "Preview only. Boot preferences aren’t saved yet."
-                      : "Slot " + root.slotName(root.selectedSlot) + " selected here only. Boot settings are unchanged."
             }
         }
     }

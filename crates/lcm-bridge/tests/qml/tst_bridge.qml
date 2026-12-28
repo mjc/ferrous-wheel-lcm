@@ -121,6 +121,26 @@ TestCase {
         findChild(ui, "chooseOrConfirm").clicked()
         compare(ui.phase, "preflight")
     }
+    function test_compactControls() {
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        ui.bridgeReady = true
+        choose(firmware())
+        var review = findChild(ui, "installOrCancel")
+        var confirm = findChild(ui, "chooseOrConfirm")
+        var slot = findChild(ui, "bootSlotB")
+        tryVerify(function() { return review.visible && slot.visible && slot.width > 0 })
+        mouseClick(slot)
+        compare(ui.selectedSlot, 1)
+        mouseClick(review)
+        tryVerify(function() { return ui.confirming && confirm.visible && confirm.width > 0 })
+        verify(confirm.mapToItem(ui, 0, 0).y + confirm.height <= ui.height)
+        mouseClick(review)
+        verify(!ui.confirming)
+        compare(VescIf.sent.length, 0)
+        visible = false
+    }
     function test_previewOnly() {
         var requested = []
         ui.bootSlotRequested.connect(function(slot) { requested.push(slot) })
@@ -149,11 +169,17 @@ TestCase {
         reply(ota(4, 0, 32, 7))
         compare(ui.phase, "check")
         verify(ui.lastCommit.indexOf("Slot A") >= 0)
+        verify(!findChild(ui, "installOrCancel").enabled)
+        verify(ui.writeConfirmed)
         var start = Date.now()
         for (var i = 0; i < 6; ++i)
             ui.statusReply(new Uint8Array(status(i, poll)), start + i * 1000)
         compare(ui.phase, "idle")
         verify(ui.live && !ui.failed)
+        verify(!findChild(ui, "installOrCancel").enabled)
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        verify(!ui.writeConfirmed)
     }
     function test_rejectWrongConfirmation() {
         upload(1)
