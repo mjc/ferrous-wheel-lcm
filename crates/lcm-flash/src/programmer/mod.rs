@@ -64,6 +64,10 @@ pub fn digest(bytes: &[u8]) -> String {
 /// differs, or `path` already exists.
 pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() == FLASH_SIZE, "expected a full 16 KiB image");
+    save_new_file(path, bytes)
+}
+
+pub(crate) fn save_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
