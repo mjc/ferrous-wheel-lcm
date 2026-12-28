@@ -297,10 +297,9 @@ impl BootSlotRequest {
     /// Process a freshly decoded `BOOT_SLOT_ACK` frame from `lcm-loader`.
     pub(crate) fn on_ack(&mut self, ack: BootSlotAck) {
         let (slot, seq) = match self.phase {
-            BootSlotPhase::Armed { slot, seq, .. } | BootSlotPhase::Sent { slot, seq, .. } => {
-                (slot, seq)
-            }
+            BootSlotPhase::Sent { slot, seq, .. } => (slot, seq),
             BootSlotPhase::Idle
+            | BootSlotPhase::Armed { .. }
             | BootSlotPhase::Confirmed { .. }
             | BootSlotPhase::Rejected { .. }
             | BootSlotPhase::Unsupported { .. } => return,
@@ -385,6 +384,13 @@ mod tests {
         let mut req = BootSlotRequest::new();
         let seq1 = req.arm(SlotId::A, SystemInstant::from_ticks(0));
         let mut tx = [0_u8; RESPONSE_LEN];
+        req.on_ack(BootSlotAck {
+            slot: 0,
+            seq: seq1,
+            status: BootSlotStatus::Ok,
+            valid_mask: 0b11,
+        });
+        assert_eq!(req.snapshot().state, BootSlotState::Armed);
         assert_eq!(req.on_loader_request(&mut tx), Some(seq1));
         req.record_sent(seq1, BOOT_SLOT_SET_LEN);
 
@@ -420,6 +426,8 @@ mod tests {
         // Next request increments seq and records rejection cleanly.
         let seq2 = req.arm(SlotId::B, SystemInstant::from_ticks(1));
         assert_ne!(seq2, seq1);
+        assert_eq!(req.on_loader_request(&mut tx), Some(seq2));
+        req.record_sent(seq2, BOOT_SLOT_SET_LEN);
         req.on_ack(BootSlotAck {
             slot: 1,
             seq: seq2,

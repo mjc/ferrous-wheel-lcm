@@ -22,7 +22,6 @@ Rectangle {
     property int bootSlotValidMask: -1
     property bool bootSlotSeenLoader: false
     property bool bootSlotPing: false
-    property bool bootSlotCancelling: false
     property string bootSlotNotice
     property bool bootSlotError: false
     property double nextRebootAt: 0
@@ -33,6 +32,7 @@ Rectangle {
         if (busy || !connected || !bridgeReady || confirming || (slot !== 0 && slot !== 1)) return
         if (bootSlotInvalid(slot)) return
         bootSlotConfirm = slot
+        bootSlotNotice = ""
         bootSlotError = false
     }
     function cancelSlotConfirm() {
@@ -43,13 +43,13 @@ Rectangle {
         if (busy || !connected || !bridgeReady || confirming || (slot !== 0 && slot !== 1)) return
         if (bootSlotInvalid(slot)) return
         bootSlotConfirm = -1
+        selectedSlot = -1
         clearAppId()
         phase = "bootSlot"
         bootSlotTarget = slot
         bootSlotSeq = 0
         bootSlotSeenLoader = false
         bootSlotPing = false
-        bootSlotCancelling = false
         bootSlotError = false
         bootSlotNotice = "Sending…"
         attempts = 0
@@ -60,14 +60,13 @@ Rectangle {
         nextPoll = 0
     }
     function finishBootSlot(text, error) {
-        var shouldCancel = phase === "bootSlot" && bootSlotSeq > 0 && error && !bootSlotCancelling
+        var shouldCancel = phase === "bootSlot" && bootSlotSeq > 0 && error
         phase = "idle"
         pending = 0
         bootSlotSeq = 0
         bootSlotTarget = -1
         bootSlotSeenLoader = false
         bootSlotPing = false
-        bootSlotCancelling = false
         bootSlotNotice = text
         bootSlotError = error
         failed = false
@@ -85,7 +84,6 @@ Rectangle {
     property double appIdPollUntil: 0
     property double nextAppIdPoll: 0
     property bool appIdSupported: true
-    property int appIdSeq: 0
     function clearAppId() {
         appIdQueried = false
         runningSlot = -1
@@ -94,7 +92,6 @@ Rectangle {
         appIdPolling = false
         appIdPollUntil = 0
         nextAppIdPoll = 0
-        appIdSeq = 0
     }
     function resetBootSlot() {
         selectedSlot = -1
@@ -104,13 +101,9 @@ Rectangle {
         bootSlotValidMask = -1
         bootSlotSeenLoader = false
         bootSlotPing = false
-        bootSlotCancelling = false
         bootSlotNotice = ""
         bootSlotError = false
         nextRebootAt = 0
-        clearAppId()
-        appIdQueried = false
-        appIdSupported = true
     }
 
     property var image: null
@@ -216,7 +209,6 @@ Rectangle {
         confirming = bridgeReady = live = false
         showInstallHint = false
         clearAppId()
-        appIdQueried = false
         frames = -1
         lastApp = 0
         linkState = "Waiting for bridge"
@@ -229,7 +221,6 @@ Rectangle {
     function startCheck() {
         confirming = false
         clearAppId()
-        appIdQueried = false
         phase = "check"
         samples = firstSample = 0
         frames = -1
@@ -243,7 +234,7 @@ Rectangle {
     function startUpload() {
         if (busy || !connected || !bridgeReady || !image || writeConfirmed || !confirming) return
         confirming = false
-        bootSlotConfirm = -1
+        resetBootSlot()
         clearAppId()
         phase = "preflight"
         page = writes = attempts = 0
@@ -464,12 +455,15 @@ Rectangle {
             bootSlotSeenLoader = true
             bootSlotNotice = "Confirming Slot " + slotName(slot) + "…"
         } else if (state === 3) {
-            if (b[4] !== 0) {
+            if (b[4] !== 0 || !(b[5] & (1 << slot))) {
                 finishBootSlot("Unexpected confirmation", true)
                 return
             }
             selectedSlot = slot
             bootSlotValidMask = b[5]
+            live = false
+            lastApp = 0
+            linkState = "Waiting for app"
             finishBootSlot("Confirmed for next boot", false)
         } else if (state === 4) {
             bootSlotValidMask = b[5]
@@ -513,7 +507,13 @@ Rectangle {
         runningSlot = b[2]
         runningVersion = ver
         runningSeenAt = now
-        appIdSeq = b[3]
+        if (selectedSlot >= 0) {
+            bootSlotError = runningSlot !== selectedSlot
+            bootSlotNotice = bootSlotError
+                    ? "Slot " + slotName(selectedSlot) + " requested, " + slotName(runningSlot) + " running"
+                    : ""
+            selectedSlot = -1
+        }
         appIdPolling = false
     }
     function receive(data) {
@@ -559,6 +559,7 @@ Rectangle {
             root.connected = VescIf.isPortConnected()
             root.lcmSeen = false
             root.resetLink()
+            root.appIdSupported = true
             root.resetBootSlot()
             root.writeConfirmed = false
             root.lastCommit = ""

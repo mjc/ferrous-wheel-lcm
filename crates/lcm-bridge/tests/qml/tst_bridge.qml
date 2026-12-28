@@ -227,6 +227,17 @@ TestCase {
         compare(ui.bootSlotValidMask, 3)
         verify(!ui.bootSlotError)
         compare(ui.bootSlotNotice, "Confirmed for next boot")
+        // A confirmed write does not guarantee the chosen image started.
+        request(1)
+        reply(status(3, poll))
+        request(0x23)
+        reply([0x23, 0])
+        request(0x24)
+        reply([0x24, 1, 0, 1, 5, 0, 0, 0])
+        compare(ui.runningSlot, 0)
+        compare(ui.selectedSlot, -1)
+        verify(ui.bootSlotError)
+        compare(ui.bootSlotNotice, "Slot B requested, A running")
     }
     function test_bootSlotRejectsInvalidProtectedFailedAndUnsupportedLoader() {
         request(1)
