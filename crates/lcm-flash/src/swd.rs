@@ -71,6 +71,9 @@ impl StLink {
     /// no USB interface suffix. No unlock or erase-all permission is granted.
     pub fn connect(selector: &str) -> Result<Self> {
         let parsed = parse_and_validate_selector(selector)?;
+        eprintln!(
+            "Keep bench power stable through reset. If power depends on the button, hold it until the command exits."
+        );
         let probes = Lister::new().list_with_access(None);
         let index = select_unique_stlink(&parsed, &probes)?;
         let info = &probes[index].info;
@@ -98,6 +101,17 @@ impl StLink {
         let core_index = target
             .core_index_by_name(CORE_NAME)
             .with_context(|| format!("target {TARGET_NAME} missing core {CORE_NAME}"))?;
+
+        match probe.get_target_voltage() {
+            Ok(Some(v)) if v < 1.4 => {
+                eprintln!(
+                    "Warning: ST-Link reports low target voltage ({v:.2} V). Check power and VAPP."
+                );
+            }
+            Ok(Some(v)) => eprintln!("ST-Link reports target voltage {v:.2} V."),
+            Ok(None) => eprintln!("ST-Link target voltage unavailable."),
+            Err(err) => eprintln!("Cannot read ST-Link target voltage: {err}"),
+        }
 
         let mut session = probe
             .attach_with_registry(target, Permissions::new(), &Registry::new())
@@ -530,6 +544,25 @@ mod tests {
             ),
             accessibility,
         }
+    }
+
+    #[test]
+    fn main_flash_algorithm_matches_alcm_pyocd_pack() {
+        // pyOCD 0.34.3 and 0.35.1 both select Flash/HK32F030MXX_16.FLM
+        // from HKMicroChip.HK32F030xMxx_DFP.1.0.17.pack. Compare the raw
+        // PackFlashAlgo.algo_data and offsets before host-specific relocation.
+        let target = load_and_validate_target().unwrap();
+        let algo = validate_flash_algorithm(&target).unwrap();
+        assert_eq!(
+            crate::bench::digest(&algo.instructions),
+            "b0eaa9897d56a1925ab4d4cca1cb3c4294f2d6b53d219a363fd9a4daef9ff6ef"
+        );
+        assert_eq!(algo.pc_init, Some(0x01));
+        assert_eq!(algo.pc_uninit, Some(0x51));
+        assert_eq!(algo.pc_erase_all, Some(0x63));
+        assert_eq!(algo.pc_erase_sector, 0xfd);
+        assert_eq!(algo.pc_program_page, 0x191);
+        assert_eq!(algo.data_section_offset, 0x308);
     }
 
     #[test]

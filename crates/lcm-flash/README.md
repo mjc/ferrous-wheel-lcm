@@ -39,6 +39,24 @@ verified. Confirm physical erase and programming behavior on the spare.
 
 ## ST-Link over SWD
 
+The [ALCM installer](https://github.com/MrTheConductor/alcm/blob/d025fb503926901964d5d6fca07cce970e468a84/tools/battery_lut_patch/flash.py)
+selects `hk32f030mf4p6`, runs `pyocd erase -c` and loads an addressed HEX file.
+For that target, pyOCD 0.34.3 and 0.35.1 select the same 780 bytes of main
+flash code from `HKMicroChip.HK32F030xMxx_DFP.1.0.17.pack` as probe-rs.
+The `main_flash_algorithm_matches_alcm_pyocd_pack` test checks the code and
+entry offsets. This flasher uses sector erase and writes a complete 16 KiB
+binary at `0x08000000`. Probe connection, erase and reset still need bench tests.
+
+**Keep power on through reset.** Reset can release the firmware's power latch.
+If your isolated bench setup relies on the button for power, follow
+[ALCM's instructions](https://github.com/MrTheConductor/alcm/wiki/Installing-ALCM)
+and hold it from before SWD attachment until the command exits. Use `inspect`
+to check the probe's voltage reading before programming. Resolve any unexpected
+reading first. The voltage message is advisory.
+
+probe-rs 0.32.0 requires ST-Link V2 J26 or newer, or V3 J3 or newer.
+An older V2 that works with pyOCD may fail to open here.
+
 `list` enumerates probes without attaching. Set `PROBE` to the exact
 `VID:PID:SERIAL` it prints. A missing or duplicate serial blocks attachment.
 SWD access can interrupt a running controller. The tool checks for a Cortex-M0
@@ -65,6 +83,11 @@ See `"$TOOL" install --help` and `"$TOOL" restore --help` for the required
 arguments. For a restore, first back up the current contents to a new file.
 Pass that file as `--current` and the original backup's recorded digest as
 `--sha256`. A successful readback confirms storage only. Check boot separately.
+
+If a write fails, keep the spare powered and preserve the original backup.
+After fixing the fault, run `backup` to a new file and `verify` it. Use that
+snapshot of the partial write as `--current` for a retry or restore. Stop if
+you cannot get a stable readback.
 
 ## Direct UART
 
