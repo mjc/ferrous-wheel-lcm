@@ -1,25 +1,25 @@
-//! Host build commands for the light controller.
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn main() -> Result<(), String> {
-    let root = repo_root()?;
-    match env::args().nth(1).as_deref() {
-        Some("lcm-size") => run_lcm_size(&root),
-        Some("lcm") => run_lcm(&root),
-        _ => Err("usage: cargo xtask lcm-size | lcm".into()),
-    }
-}
-
-fn repo_root() -> Result<PathBuf, String> {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn main() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "failed to resolve repository root from CARGO_MANIFEST_DIR".to_owned())
+        .expect("CARGO_MANIFEST_DIR should be crates/xtask")
+        .to_path_buf();
+    let command = env::args().nth(1).unwrap_or_else(|| "lcm".to_owned());
+    let result = match command.as_str() {
+        "lcm" => run_lcm(&root),
+        "lcm-size" => run_lcm_size(&root),
+        _ => Err(format!("expected `lcm` or `lcm-size`, got `{command}`")),
+    };
+    if let Err(error) = result {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
 }
 
 fn cargo_program() -> OsString {

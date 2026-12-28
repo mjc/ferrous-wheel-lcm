@@ -17,20 +17,15 @@ TOOL="$CARGO_TARGET_DIR/debug/lcm-flash"
 "$TOOL" --help
 ```
 
-The [Rust flasher](../lcm-flash/README.md) uses probe-rs for ST-Link access.
-Only the optional emulator test below uses Python.
+The [Rust flasher](../lcm-flash/README.md) uses `probe-rs` for ST-Link access
+and runs the static Thumb-1 safety audit during `cargo xtask lcm`. To run the
+Cortex-M0 hardware emulation test (boot, LED changes, Refloat polls, guarded
+shutdown, write-protection checks, torn updates, `IWDG`/button fallback, and
+version wraparound) inside `devenv`:
 
 ```sh
-uv run --no-project --with unicorn==2.1.4 python scripts/test-lcm.py \
-    "$TOOL" "$B/lcm-loader.bin" "$B/lcm-a.bin" "$B/lcm-b.bin"
+cargo test -p lcm-fw --test emulator
 ```
-
-The test runs the linked Cortex-M0 binaries with simulated peripherals and
-connects the actual updater over a Unix socket. It checks boot, LED changes,
-Refloat polls, guarded shutdown, refusal without write protection, interrupted
-installation, retry, updates in both directions and reboot selection. The stack
-figure samples SP on emulated SRAM writes. It is a regression check, not a
-worst-case bound. Peripheral timings and electrical behavior need bench tests.
 
 ## What runs
 
