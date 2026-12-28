@@ -36,7 +36,7 @@ cp "$B/lcm-loader.bin" "$OUT/loader.bin"
 `bundle plan` checks the loader against the trusted copy, validates slot A and the
 empty slot B, runs the static Thumb-1 binary verifier, assembles the flash
 algorithm in the target SRAM map and stages all 128 pages in memory. The vendor
-pack declares an erased value of `0xaa`. The factory format explicitly pads with
+pack declares an erased value of `0xaa`. The bundle format explicitly pads with
 `0xff`. All bytes are supplied and verified. Confirm physical erase and
 programming behavior on the spare.
 
@@ -101,8 +101,8 @@ revision.
 "$TOOL" probe list
 "$TOOL" probe inspect
 "$TOOL" probe inspect --json
-"$TOOL" probe backup "$PRIVATE/original.bin"
-"$TOOL" probe verify "$PRIVATE/original.bin"
+"$TOOL" probe backup "$OUT/original.bin"
+"$TOOL" probe verify "$OUT/original.bin"
 # Or explicitly select one when multiple ST-Links are connected:
 "$TOOL" probe inspect --probe "$PROBE"
 ```
@@ -131,7 +131,7 @@ and stage all 128 pages offline with no probe, backup, or `--write`:
 
 ```sh
 "$TOOL" flash --dry-run firmware.hex
-"$TOOL" flash --probe "$PROBE" --current "$PRIVATE/original.bin" --write firmware.hex
+"$TOOL" flash --probe "$PROBE" --current "$OUT/original.bin" --write firmware.hex
 ```
 
 `flash`, `bundle install`, and `probe restore` replace **all main flash**. All
@@ -176,16 +176,15 @@ on `ota ble` must match). Stock Refloat provides telemetry only.
 "$TOOL" ota ble --device "VESC BLE UART" --slot 1 2 "$B/lcm-a.bin" "$B/lcm-b.bin"
 ```
 
-The bootloader and host updater use CRC-16/XMODEM manifest and frame integrity,
-header fields, vector bounds, RFC 1982 version ordering, flash readback, and
-commit-last manifest writes with a trailing CRC-16. There is no SHA-256 or
-HMAC signing or device key for OTA images (`lcm-flash` keeps SHA-256 only for
-`probe backup`/`restore` and `bundle plan` file digests). After flash commit
-and readback the loader sends a 48-byte CRC-framed completion frame with zeroed
-tag bytes bound to the slot and new version. That frame proves flash commit and
-readback, not that the new application booted and not a cryptographic device
-signature. If all pages were sent and `lcm-flash ota uart` exits with a
-timeout, the loader may have already committed the new slot and dropped the
-completion frame; re-running the same version then fails with `wrong page or
-non-increasing version`. Confirm the running firmware separately after reset. A
-direct UART update cannot replace the loader.
+The bootloader and host updater verify CRC-16/XMODEM manifest and frame
+integrity, header fields, vector bounds, RFC 1982 version ordering, flash
+readback, and commit-last manifest writes with a trailing CRC-16 (`lcm-flash`
+uses SHA-256 only for `probe backup`/`restore` and `bundle plan` digests). After
+flash commit and readback the loader sends a 48-byte CRC-framed completion frame
+with zeroed trailing bytes bound to the slot and new version. That frame proves
+flash commit and readback, not that the new application booted. If all pages
+were sent and `lcm-flash ota uart` exits with a timeout, the loader may have
+already committed the new slot and dropped the completion frame; re-running the
+same version then fails with `wrong page or non-increasing version`. Confirm the
+running firmware separately after reset. A direct UART update cannot replace the
+loader.
