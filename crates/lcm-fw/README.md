@@ -46,7 +46,7 @@ cargo run --locked -p lcm-flash -- audit --slot 1 \
 
 ```text
 hk32f030m      Memory map, typed registers and pins, Cortex-M0 HAL
-lcm-protocol   Slot layout, recovery frames, CRC-16/XMODEM, host HMAC
+lcm-protocol   Slot layout, recovery frames, CRC-16/XMODEM
 lcm-core       Refloat telemetry, battery curves, display and lighting policy
 lcm-fw         Bootloader (lcm-loader) and application slots (lcm-a, lcm-b)
 lcm-bridge     VESC package for BLE-to-UART updates
