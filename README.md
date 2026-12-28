@@ -1,5 +1,18 @@
 # Ferrous Wheel
 
+> [!CAUTION]
+> **The first install requires an ST-Link.** You can't install Ferrous Wheel
+> on a stock LCM through VESC Tool or Bluetooth. The `.vescpkg` runs on the
+> motor controller. It can update LCM apps only after you've flashed the
+> Ferrous Wheel bootloader and [enabled updates](crates/lcm-flash/README.md#direct-uart-and-ble-ota).
+>
+> **A failed flash can leave the board unable to power on.** Read the
+> [pev.dev LCM guide](https://pev.dev/t/floatwheel-lcm-adv-gtv-xrv-pintv/1024)
+> and watch the [ST-Link wiring walkthrough](https://www.youtube.com/watch?v=HjifFrMBG-E&t=411s)
+> before opening the board. Those guides cover community firmware. Follow
+> [the Ferrous Wheel flashing instructions](crates/lcm-flash/README.md#st-link-over-swd)
+> to back up and verify your original firmware before you erase anything.
+
 Unofficial Rust firmware and development tools for the Floatwheel LCM.
 The LCM holds power on, handles the power button, polls the motor controller
 for Refloat telemetry, and decides when a shutdown request can proceed.
