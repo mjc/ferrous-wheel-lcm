@@ -1,39 +1,42 @@
 # Ferrous Wheel
 
-Ferrous Wheel is **experimental firmware** for the Light Control Module (LCM)
-on PintV and Floatwheel ADV2 boards. With over-the-air (OTA) updates enabled,
-you can install new versions of Ferrous Wheel from your phone over Bluetooth
-without opening the board again.
+Ferrous Wheel is **experimental firmware** for the PintV Light Control
+Module (LCM). Install the OTA-enabled build once with an ST-Link, then
+update Ferrous Wheel from your phone over Bluetooth without opening the
+board again. If a new version hangs, you can start the old version of
+Ferrous Wheel with the power button.
 
 > [!CAUTION]
-> **The first install requires an ST-Link.** Flashing Ferrous Wheel replaces
-> the firmware on your LCM. Back it up first. A failed flash can prevent the
-> board from turning on.
+> **ADV2 support is unverified.** The instructions below are for PintV.
 >
-> The OTA bridge replaces [Refloat](https://github.com/lukash/refloat) on the
-> motor controller. **Remember to reinstall Refloat before riding.**
+> **The first install requires an ST-Link.** Back up your original LCM
+> firmware first. A failed flash can prevent the board from turning on.
+>
+> The update bridge replaces [Refloat](https://github.com/lukash/refloat) on
+> the motor controller. **Remember to reinstall Refloat before riding.**
 
-## How OTA updates work
+## How over-the-air updates work
 
-An ST-Link flash replaces the bootloader and both app slots. An OTA update
-changes just one Ferrous Wheel app slot. You can also update one slot over
-a [wired UART connection](crates/lcm-flash/README.md#direct-uart-and-ble-ota).
+An over-the-air (OTA) update installs new Ferrous Wheel LCM firmware in one
+of two slots. The bootloader stays in place. Third-party LCM firmware only
+works with this updater if it supports Ferrous Wheel’s OTA protocol and
+`.lcm` file format.
 
-For an OTA update, your phone sends the new app to the bridge on the motor
-controller. The bridge checks the entire app before the LCM starts writing.
-From there, the update can finish even if Bluetooth drops.
+Your phone sends the new firmware to the bridge on the motor controller.
+The bridge checks the full image before the LCM starts writing. From there,
+the update can finish even if Bluetooth drops.
 
-If the old version is running in **Slot B**,
-the bootloader writes the new version to **Slot A**. It reads back each page
-and checks the complete image before marking it bootable. If the write stops
-halfway through, the old version is still in Slot B.
+If the old version is running in **Slot B**, the bootloader writes the new
+version to **Slot A**. It reads back each page and checks the complete image
+before marking it bootable. If the write stops halfway through, the old
+version is still in Slot B.
 
-If the new app hangs long enough for the watchdog to expire, the LCM boots
-the old version once. You can also [switch back manually](#switch-between-ferrous-wheel-versions).
+If the new firmware hangs long enough for the watchdog to expire, the LCM
+boots the old version once. You can also [switch back manually](#switch-between-ferrous-wheel-versions).
 
 | Current version | Select Slot A | Old version | New version after OTA |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/images/ios-running-slot-b.png" width="180" alt="VESC Tool shows the current Ferrous Wheel app running in Slot B"> | <img src="docs/images/ios-switch-confirm.png" width="180" alt="Slot A selected with Cancel and Switch buttons"> | <img src="docs/images/ios-running-slot-a.png" width="180" alt="VESC Tool confirms the older Ferrous Wheel app running in Slot A"> | <img src="docs/images/ios-written-v9.png" width="180" alt="VESC Tool confirms the new Ferrous Wheel app was written to Slot A and is running"> |
+| <img src="docs/images/ios-running-slot-b.png" width="180" alt="VESC Tool shows the current Ferrous Wheel firmware running in Slot B"> | <img src="docs/images/ios-switch-confirm.png" width="180" alt="Slot A selected with Cancel and Switch buttons"> | <img src="docs/images/ios-running-slot-a.png" width="180" alt="VESC Tool confirms the older Ferrous Wheel firmware running in Slot A"> | <img src="docs/images/ios-written-v9.png" width="180" alt="VESC Tool confirms the new Ferrous Wheel firmware was written to Slot A and is running"> |
 
 ## First install over ST-Link
 
@@ -47,17 +50,14 @@ for your board. This build also allows a long button press to shut down the
 board when Refloat telemetry is missing.
 
 Disconnect the motor and charger. Use stable power with an independent
-cutoff. **Verify your backup before erasing anything.** Both app slots are
-for Ferrous Wheel. To restore the original LCM firmware, you’ll need your
-backup and an ST-Link.
+cutoff. **Verify your backup before erasing anything.** The first flash
+replaces the original LCM firmware. Restoring it requires your backup and
+an ST-Link.
 
 - [Floatwheel LCM guide on pev.dev](https://pev.dev/t/floatwheel-lcm-adv-gtv-xrv-pintv/1024) and [ST-Link wiring video](https://www.youtube.com/watch?v=HjifFrMBG-E&t=411s)
 - [Build a private factory image](crates/lcm-flash/README.md#offline) and [back up, flash or restore over SWD](crates/lcm-flash/README.md#st-link-over-swd)
 
 ## OTA updates with VESC Tool
-
-The screenshots above show VESC Tool on iOS connected to an ADV2 with an
-ADV200 motor controller.
 
 1. Install the Ferrous Wheel bridge (`.vescpkg`) on the motor controller.
    Connect over Bluetooth and open **Ferrous Wheel**.
@@ -75,14 +75,15 @@ can interrupt a write.
 
 ## Switch between Ferrous Wheel versions
 
-When both slots contain valid Ferrous Wheel apps, you can boot the old version
-once. A normal power cycle starts the newest valid version again.
+Once both slots contain valid firmware, you can run the old version of
+Ferrous Wheel until the next restart. A normal power cycle starts the newest
+valid version again. Switching slots can’t restore your original LCM firmware.
 
 - Hold the **power button** at startup. Release it when the green LED starts
   blinking rapidly, about 1.5 seconds in. At 4 seconds the LED turns solid
   green and the LCM enters maintenance mode.
 - In **VESC Tool**, select a slot under **Next boot** and tap **Switch**.
-  Check the running version after the restart. Older apps may only offer
+  Check the running version after the restart. Older builds may only offer
   **Restart to newest**.
 
 ## Development
@@ -93,12 +94,9 @@ Refloat telemetry, lights, buzzer and shutdown logic.
 
 ### Build the bridge and OTA file
 
-Set `BOARD` to `pintv` or `adv2` to match your LCM.
-
 ```sh
-BOARD=pintv
 cargo vescpkg build -p lcm-bridge
-cargo xtask lcm-build --board "$BOARD" --bench-ota --out-dir "target/$BOARD"
+cargo xtask lcm-build --board pintv --bench-ota --out-dir "target/pintv"
 ```
 
 Set `FACTORY` to the path of this LCM’s private factory bundle and `VERSION`
@@ -106,17 +104,19 @@ to a number newer than both installed versions.
 
 ```sh
 cargo run --locked -p lcm-flash -- ota export "$FACTORY" "$VERSION" \
-  "target/$BOARD/lcm-a.bin" "target/$BOARD/lcm-b.bin" \
-  "target/$BOARD-v$VERSION.lcm"
+  "target/pintv/lcm-a.bin" "target/pintv/lcm-b.bin" \
+  "target/pintv-v$VERSION.lcm"
 ```
 
-The `.lcm` contains both app images. It excludes the bootloader and device
-key. Keep factory bundles, keys and backups outside the repo.
+The `.lcm` contains firmware images for both slots. It excludes the bootloader
+and device key. Keep factory bundles, keys and backups outside the repo.
+
+For wired updates, see the [UART instructions](crates/lcm-flash/README.md#direct-uart-and-ble-ota).
 
 ### Simulator and tests
 
 ```sh
-cargo run --locked -p lcm-fw --example lcm-sim -- --board adv2 --demo
+cargo run --locked -p lcm-fw --example lcm-sim -- --board pintv --demo
 cargo test --locked --workspace
 cargo test --locked -p lcm-fw --features emulator --test emulator
 ```
