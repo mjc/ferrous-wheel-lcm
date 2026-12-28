@@ -47,9 +47,11 @@ mod target {
         field(RCC + 0x18, 0, 1 << 14);
         field(C + 12, 3 << 6, 1 << 6);
         field(C, 3 << 6, 0);
-        // Latch PA2 high only on a physical start. Never enable charging (PC5).
+        // Latch PA2 high only on a physical start (or immediately on bench-ota).
+        // Never enable charging (PC5).
         write(C + 0x28, 0xe0);
         field(C, 0xfc00, 0x5400);
+        #[cfg(not(feature = "bench-ota"))]
         while !pressed() {
             core::hint::spin_loop()
         }
@@ -93,7 +95,8 @@ mod target {
             unsafe { &*(BASE as *const Slots) }
         }
         fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE]) -> bool {
-            if slot > 1 || usize::from(page) >= SLOT / PAGE || read(FLASH + 32) != LOADER_ONLY {
+            let wrpr_ok = cfg!(feature = "bench-ota") || read(FLASH + 32) == LOADER_ONLY;
+            if slot > 1 || usize::from(page) >= SLOT / PAGE || !wrpr_ok {
                 return false;
             }
             let offset = usize::from(page) * PAGE;
@@ -175,22 +178,26 @@ mod target {
     }
 
     #[inline(never)]
-    fn maintenance(flash: &mut Flash) {
+    fn maintenance(flash: &mut Flash, initial_polls: u16) {
         let key = &[0u8; 32];
         let Some(mut session) = Transfer::start(key, flash.slots()) else {
             return;
         };
         let mut rx = [0; RESPONSE];
-        for count in 0..600 {
+        let mut limit = initial_polls;
+        let mut count = 0u16;
+        while count < limit {
             led(count & 1 == 0);
             let req: &mut [u8; REQUEST] = (&mut rx[..REQUEST]).try_into().unwrap();
             session.request_into(req);
             tx(req);
+            count += 1;
             if receive(&mut rx, 150) != Some(RESPONSE) {
                 continue;
             }
             match session.accept(key, flash, &rx) {
-                Step::Next | Step::Retry => (),
+                Step::Next => limit = 600,
+                Step::Retry => (),
                 Step::Failed => return,
                 Step::Installed => {
                     let frame: &mut [u8; CONFIRM] = (&mut rx[..CONFIRM]).try_into().unwrap();
@@ -218,14 +225,19 @@ mod target {
             wait(1);
             held += 1
         }
+        let wrpr_ok = cfg!(feature = "bench-ota") || read(FLASH + 32) == LOADER_ONLY;
         if held == 4000 {
             led(true);
             while pressed() {
                 core::hint::spin_loop()
             }
-            if read(FLASH + 32) == LOADER_ONLY {
-                maintenance(&mut flash)
+            if wrpr_ok {
+                maintenance(&mut flash, 600)
             }
+        } else if cfg!(feature = "bench-ota") {
+            // Brief bench-only boot poll window (~3 s) so an armed BLE bridge
+            // can deliver an update immediately after reset without holding PC3.
+            maintenance(&mut flash, 20)
         }
         if let Some((slot, _)) = selected(key, flash.slots()) {
             // Freeze GPIO pin modes, alternate functions, and pulls until reset.

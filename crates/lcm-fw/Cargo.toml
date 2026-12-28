@@ -20,6 +20,8 @@ gtv = []
 adv-p42a = []
 adv-dg40 = []
 adv2 = []
+bench-ota = []
+fast-blink = []
 
 [[bin]]
 name = "lcm-size"

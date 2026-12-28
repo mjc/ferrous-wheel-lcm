@@ -8,6 +8,8 @@ rust-version = "1.89"
 [workspace.dependencies]
 proptest = "1.12"
 vescpkg-client = { git = "https://github.com/mjc/vesc-rust", rev = "12c55a25c6ae1c78edafb51c9ae8d8ef5e0a88db" }
+vescpkg-build-support = { git = "https://github.com/mjc/vesc-rust", rev = "12c55a25c6ae1c78edafb51c9ae8d8ef5e0a88db" }
+vescpkg-rs = { git = "https://github.com/mjc/vesc-rust", rev = "12c55a25c6ae1c78edafb51c9ae8d8ef5e0a88db" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

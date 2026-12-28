@@ -17,13 +17,31 @@ pub extern "C" fn Reset() -> ! {
     let mut shutdown = Shutdown::default();
     let mut count = 0;
     loop {
-        led(count < 10);
-        // The M0 has no divider. Wrap explicitly to keep the blink period cheap.
-        count = if count == 19 { 0 } else { count + 1 };
+        if cfg!(feature = "fast-blink") {
+            led(count < 2);
+            count = if count == 3 { 0 } else { count + 1 };
+        } else {
+            led(count < 10);
+            // The M0 has no divider. Wrap explicitly to keep the blink period cheap.
+            count = if count == 19 { 0 } else { count + 1 };
+        }
         send(link.request(Board::PintV));
-        let parked = receive(&mut frame, 25)
+        let refloat_parked = receive(&mut frame, 25)
             .and_then(|n| frame.get(..n))
-            .is_some_and(|bytes| link.receive_parked(bytes).unwrap_or(false));
+            .is_some_and(|bytes| {
+                // Bench-only OTA trigger frame: [0x02, 5, 36, 0xf5, b'P', b'V', 0xfe, crc_hi, crc_lo, 0x03].
+                #[cfg(feature = "bench-ota")]
+                if bytes == [2, 5, 36, 0xf5, b'P', b'V', 0xfe, 0x56, 0xbc, 3] {
+                    // Cortex-M0 SCB->AIRCR: VECTKEY=0x05FA, SYSRESETREQ=1<<2.
+                    write(0xe000_ed0c, 0x05fa_0004);
+                    loop {
+                        core::hint::spin_loop()
+                    }
+                }
+                link.receive_parked(bytes).unwrap_or(false)
+            });
+        // On bench-ota builds without Refloat running, allow the power button hold to drop PA2.
+        let parked = cfg!(feature = "bench-ota") || refloat_parked;
         if shutdown.sample_parked(pressed(), parked) {
             off()
         }
