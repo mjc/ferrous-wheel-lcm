@@ -58,6 +58,41 @@ cargo vescpkg build -p lcm-bridge
 Building the package leaves the controller untouched. Installing a native
 package replaces the one running on the controller.
 
+### Update the LCM in VESC Tool
+
+On an isolated bench, build both applications for the same board. Export
+one `.lcm` file using that board’s private factory bundle and a newer
+version number. This example uses version 7 and the ADV2 bench profile.
+
+```sh
+cargo xtask lcm-build --board adv2 --bench-ota --out-dir target/adv2
+cargo run --locked -p lcm-flash -- ota export "$FACTORY" 7 \
+  target/adv2/lcm-a.bin target/adv2/lcm-b.bin target/adv2-v7.lcm
+```
+
+With the bridge installed, open **Ferrous Wheel** and choose the exported
+file. It contains the two app slots and excludes the loader and factory key.
+Use only trusted files for your board. The tab checks the layout and CRCs.
+It cannot verify the signer or identify your board model.
+
+Select **Install…** and confirm the version. The tab requests a restart on
+bench firmware. For manual maintenance, hold the power button at startup
+until the LED turns solid green, then release it. The loader picks the
+destination. Keep power connected through the write and the app check.
+
+**Run check** watches for fresh app polls for four seconds. It also runs
+after the loader confirms a write. A fallback app can still send polls,
+so the last confirmed write alone cannot tell you which slot is running.
+**Next boot** previews a choice locally. It does not change the board.
+
+To test the tab without hardware, use Qt Quick Test with the VESC mocks
+in this repository. With `qmltestrunner` on your path, run
+
+```sh
+q=crates/lcm-bridge/tests/qml
+QT_QPA_PLATFORM=offscreen qmltestrunner -input "$q" -import "$q"
+```
+
 ## Hardware status
 
 Use an isolated bench setup for firmware testing. Read the
