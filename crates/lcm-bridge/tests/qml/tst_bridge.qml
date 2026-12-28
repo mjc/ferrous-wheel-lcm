@@ -104,6 +104,21 @@ TestCase {
         compare(ui.writes, 14)
         request(0x13)
     }
+    function test_firstInstallWarning() {
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        var warning = findChild(ui, "firstInstallWarning")
+        var picker = findChild(ui, "chooseOrConfirm")
+        tryVerify(function() { return warning && warning.visible && warning.height > 0
+            && picker.mapToItem(ui, 0, picker.height).y <= ui.height })
+        verify(warning.mapToItem(ui, 0, warning.height).y <= picker.mapToItem(ui, 0, 0).y)
+        choose(firmware())
+        verify(!warning.visible)
+        choose(new Uint8Array(0))
+        verify(warning.visible)
+        visible = false
+    }
     function test_confirmAndCancel() {
         choose(firmware())
         request(1)
@@ -130,7 +145,8 @@ TestCase {
         var review = findChild(ui, "installOrCancel")
         var confirm = findChild(ui, "chooseOrConfirm")
         var slot = findChild(ui, "bootSlotB")
-        tryVerify(function() { return review.visible && slot.visible && slot.width > 0 })
+        tryVerify(function() { return review.visible && slot.visible && slot.width > 0
+            && slot.mapToItem(ui, 0, slot.height).y <= ui.height })
         mouseClick(slot)
         compare(ui.selectedSlot, 1)
         mouseClick(review)

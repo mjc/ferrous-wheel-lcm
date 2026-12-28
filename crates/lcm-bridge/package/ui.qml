@@ -666,6 +666,33 @@ Rectangle {
                         color: root.secondary
                     }
                 }
+                RowLayout {
+                    objectName: "firstInstallWarning"
+                    visible: !root.image
+                    Layout.fillWidth: true
+                    spacing: 10
+                    Rectangle {
+                        implicitWidth: 3
+                        Layout.fillHeight: true
+                        radius: 1.5
+                        color: root.warning
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 3
+                        Copy {
+                            Layout.fillWidth: true
+                            text: "First install requires an ST-Link"
+                            color: root.warning
+                            font.pixelSize: 15
+                            font.weight: Font.Bold
+                        }
+                        Copy {
+                            Layout.fillWidth: true
+                            text: "This package can only update an LCM that already runs Ferrous Wheel."
+                        }
+                    }
+                }
                 Rectangle {
                     visible: !!root.image
                     Layout.fillWidth: true
@@ -749,7 +776,7 @@ Rectangle {
                     ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 4
-                        Copy { text: "Next boot"; font.pixelSize: 16; font.weight: Font.DemiBold }
+                        Copy { Layout.fillWidth: true; text: "Next boot"; font.pixelSize: 16; font.weight: Font.DemiBold }
                         Copy {
                             Layout.fillWidth: true
                             color: root.secondary
