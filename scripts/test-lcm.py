@@ -1,4 +1,4 @@
-"""Run linked PintV Thumb binaries against the real updater over a Unix socket.
+"""Run linked LCM Thumb binaries against the real updater over a Unix socket.
 
 Requires Unicorn 2.1.4. GPIO, UART, SysTick and flash timing are simulated.
 """
@@ -55,6 +55,7 @@ def run(image, expected, sender=None, cut=False, protected=True):
     assert sp == RAM + 2048
     cpu.reg_write(UC_ARM_REG_SP, sp)
     minimum = sp
+    app_minimum = sp
     ticks = polls = writes = 0
     leds, tx, rx = [], bytearray(), bytearray()
     on = off = False
@@ -84,9 +85,11 @@ def run(image, expected, sender=None, cut=False, protected=True):
             put(addr, 0)
 
     def write(_, access, addr, size, value, user):
-        nonlocal minimum, polls, writes, on, off
+        nonlocal minimum, app_minimum, polls, writes, on, off
         if RAM <= addr < RAM + 4096:
             minimum = min(minimum, cpu.reg_read(UC_ARM_REG_SP))
+            if ROM + 8192 <= cpu.reg_read(UC_ARM_REG_PC) < ROM + 16384:
+                app_minimum = min(app_minimum, cpu.reg_read(UC_ARM_REG_SP))
             assert addr + size <= RAM + 2048 and minimum >= RAM + 256, hex(minimum)
         elif addr == FLASH + 16 and value == 0x42:
             dest = word(FLASH + 20)
@@ -102,7 +105,8 @@ def run(image, expected, sender=None, cut=False, protected=True):
         elif addr == GPIO + 24 and value == 6:
             on = True
         elif addr in (GPIO + 24, GPIO + 40) and value == 2:
-            leds.append(addr)
+            if ROM + 8192 <= cpu.reg_read(UC_ARM_REG_PC) < ROM + 16384:
+                leds.append(addr)
         elif addr == GPIO + 40 and value == 4:
             assert polls == 56
             off = True
@@ -136,12 +140,17 @@ def run(image, expected, sender=None, cut=False, protected=True):
     cpu.hook_add(UC_HOOK_MEM_WRITE, write)
     cpu.emu_start(pc, 0, count=30000000)
     print(
-        f"slot {expected}, polls {polls}, halfword writes {writes}, observed stack {sp - minimum} B"
+        f"slot {expected}, polls {polls}, halfword writes {writes}, "
+        f"observed stack {sp - minimum} B, app {sp - app_minimum} B"
     )
     if cut:
         assert writes == 2001
     else:
-        assert on and off and len(set(leds)) == 2
+        assert on and off
+        assert leds[:-1] == [
+            GPIO + (40 if (i % 20) < 10 else 24) for i in range(polls)
+        ]
+        assert leds[-1] == GPIO + 24
         assert writes == (2048 if sender is not None and protected else 0)
     return bytes(cpu.mem_read(ROM, 16384))
 

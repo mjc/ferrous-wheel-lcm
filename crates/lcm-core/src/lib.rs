@@ -28,17 +28,6 @@ mod wire;
 pub use wire::{Error, Link, Motion, Reply, Source, Telemetry, crc, decode, encode_charge};
 
 impl Board {
-    // NUL-terminated names fit Refloat's 20-byte device info field.
-    fn identity(self) -> &'static [u8] {
-        match self {
-            Self::PintV => b"PintV_0_1_0\0",
-            Self::Xrv => b"XRV_0_1_0\0",
-            Self::Gtv => b"GTV_0_1_0\0",
-            Self::AdvP42a | Self::AdvDg40 => b"ADV_0_1_0\0",
-            Self::Adv2 => b"ADV2_0_1_0\0",
-        }
-    }
-
     /// Display-only pack estimate from tenths of a volt. Never a charge cutoff.
     pub fn battery(self, decivolts: u16) -> u8 {
         // Cell mV at 10% intervals, from surfdado/floatwheel 5e64fdc21

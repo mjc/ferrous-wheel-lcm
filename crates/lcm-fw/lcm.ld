@@ -20,6 +20,6 @@ SECTIONS {
     .data : { *(.data .data.*) } > RAM AT> ROM
     .bss (NOLOAD) : { *(.bss .bss.*) } > RAM
 }
-ASSERT(SIZEOF(.vectors) == 192 && SIZEOF(.marker) == 8, "invalid PintV vector table or marker")
+ASSERT(SIZEOF(.vectors) == 192 && SIZEOF(.marker) == 8, "invalid LCM vector table or marker")
 ASSERT(SIZEOF(.data) == 0 && SIZEOF(.bss) == 0, "startup has no static initializers")
 ASSERT(SIZEOF(.ramcode) <= 256, "leave at least 1792 B for the stack")

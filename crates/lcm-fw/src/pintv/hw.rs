@@ -2,6 +2,49 @@
 //! surfdado/floatwheel 5e64fdc21 LCM/Code/Drive. Single owner, no interrupts.
 use core::arch::global_asm;
 
+// SAFETY: ARM EABI helpers for this single-core Thumb target. Copy requires
+// non-overlapping ranges. Byte accesses also cover the aligned 4/8 variants.
+// Count down before each access, so zero lengths never touch either pointer.
+// Only caller-saved r1-r3 and flags change. No stack or external calls.
+global_asm!(
+    r#"
+    .syntax unified
+    .thumb
+    .section .text.__aeabi_memcpy,"ax",%progbits
+    .p2align 1
+    .global __aeabi_memcpy, __aeabi_memcpy4, __aeabi_memcpy8
+    .thumb_func
+__aeabi_memcpy:
+    subs r2, #1
+    bcc 2f
+    ldrb r3, [r1, r2]
+    strb r3, [r0, r2]
+    b __aeabi_memcpy
+2:  bx lr
+    .thumb_set __aeabi_memcpy4, __aeabi_memcpy
+    .thumb_set __aeabi_memcpy8, __aeabi_memcpy
+
+    .section .text.__aeabi_memclr,"ax",%progbits
+    .p2align 1
+    .global __aeabi_memclr, __aeabi_memclr4, __aeabi_memclr8
+    .global __aeabi_memset, __aeabi_memset4, __aeabi_memset8
+    .thumb_func
+__aeabi_memclr:
+    movs r2, #0
+    .thumb_func
+__aeabi_memset:
+    subs r1, #1
+    bcc 2f
+    strb r2, [r0, r1]
+    b __aeabi_memset
+2:  bx lr
+    .thumb_set __aeabi_memclr4, __aeabi_memclr
+    .thumb_set __aeabi_memclr8, __aeabi_memclr
+    .thumb_set __aeabi_memset4, __aeabi_memset
+    .thumb_set __aeabi_memset8, __aeabi_memset
+"#
+);
+
 #[cfg(any(
     feature = "xrv",
     feature = "gtv",
@@ -9,7 +52,7 @@ use core::arch::global_asm;
     feature = "adv-p42a",
     feature = "adv-dg40"
 ))]
-compile_error!("the PintV binaries require only the pintv board feature");
+compile_error!("the LCM binaries require only the pintv board feature");
 
 // SAFETY: linker places these 48 words first. The application inherits masked
 // interrupts and the loader vectors. Both images stop on unexpected faults.

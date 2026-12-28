@@ -9,8 +9,8 @@ fn main() -> Result<(), String> {
     let root = repo_root()?;
     match env::args().nth(1).as_deref() {
         Some("lcm-size") => run_lcm_size(&root),
-        Some("pintv") => run_pintv(&root),
-        _ => Err("usage: cargo xtask lcm-size | pintv".into()),
+        Some("lcm") => run_lcm(&root),
+        _ => Err("usage: cargo xtask lcm-size | lcm".into()),
     }
 }
 
@@ -62,7 +62,7 @@ fn run_lcm_size(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run_pintv(root: &Path) -> Result<(), String> {
+fn run_lcm(root: &Path) -> Result<(), String> {
     const TARGET: &str = "thumbv6m-none-eabi";
     let target_dir =
         env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
@@ -81,16 +81,16 @@ fn run_pintv(root: &Path) -> Result<(), String> {
                 "--features",
                 "pintv",
                 "--bin",
-                "pintv-loader",
+                "lcm-loader",
                 "--bin",
-                "pintv-a",
+                "lcm-a",
                 "--bin",
-                "pintv-b",
+                "lcm-b",
                 "--target-dir",
             ])
             .arg(&target_dir),
     )?;
-    for name in ["pintv-loader", "pintv-a", "pintv-b"] {
+    for name in ["lcm-loader", "lcm-a", "lcm-b"] {
         let elf = dir.join(name);
         let bin = elf.with_extension("bin");
         command_status(

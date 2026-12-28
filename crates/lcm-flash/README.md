@@ -1,11 +1,11 @@
-# PintV LCM flasher
+# LCM flasher
 
 Build a private factory image and check it without connecting a board.
 The flasher uses Rust and the HK32F030MF4P6 target included in probe-rs 0.32.0.
 It needs no Python, external pack, OpenOCD or separate probe-rs installation.
 
 ```sh
-cargo xtask pintv
+cargo xtask lcm
 TOOL="$CARGO_TARGET_DIR/debug/lcm-flash"
 B="$CARGO_TARGET_DIR/thumbv6m-none-eabi/release"
 "$TOOL" --help
@@ -25,9 +25,9 @@ or a backup containing its key can authorize updates. Files must be new and
 are created with owner-only access on Unix.
 
 ```sh
-PRIVATE=$(mktemp -d "$HOME/pintv.XXXXXXXX")
-cp "$B/pintv-loader.bin" "$PRIVATE/loader.bin"
-"$TOOL" factory "$PRIVATE/loader.bin" 1 "$B/pintv-a.bin" "$B/pintv-b.bin" "$PRIVATE/factory.bin"
+PRIVATE=$(mktemp -d "$HOME/lcm.XXXXXXXX")
+cp "$B/lcm-loader.bin" "$PRIVATE/loader.bin"
+"$TOOL" factory "$PRIVATE/loader.bin" 1 "$B/lcm-a.bin" "$B/lcm-b.bin" "$PRIVATE/factory.bin"
 "$TOOL" plan "$PRIVATE/factory.bin" "$PRIVATE/loader.bin"
 ```
 
@@ -102,7 +102,7 @@ seconds at startup and release to enter maintenance. The loader requests the
 inactive slot over 115200 8N1. Stock Refloat provides telemetry only.
 
 ```sh
-"$TOOL" uart "$PRIVATE/factory.bin" 2 "$B/pintv-a.bin" "$B/pintv-b.bin" "$PORT"
+"$TOOL" uart "$PRIVATE/factory.bin" 2 "$B/lcm-a.bin" "$B/lcm-b.bin" "$PORT"
 ```
 
 The loader verifies the application before committing its manifest. Confirm

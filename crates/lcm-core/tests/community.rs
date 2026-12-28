@@ -65,6 +65,26 @@ fn reject_partial_corrupt_or_extra_bytes() {
 }
 
 #[test]
+fn all_profiles_poll_with_their_exact_identity_without_a_tx_buffer() {
+    for (board, name) in [
+        (Board::PintV, "PintV"),
+        (Board::Xrv, "XRV"),
+        (Board::Gtv, "GTV"),
+        (Board::AdvP42a, "ADV"),
+        (Board::AdvDg40, "ADV"),
+        (Board::Adv2, "ADV2"),
+    ] {
+        let mut link = Link::default();
+        let mut payload = vec![36, 101, 24];
+        payload.extend(format!("{name}_0_1_0\0").bytes());
+        assert_eq!(link.request(board), frame(&payload));
+        link.receive(&RUN).unwrap();
+        assert_eq!(link.request(board), DISABLED);
+    }
+    assert!(size_of::<Link>() <= 4);
+}
+
+#[test]
 fn detect_external_mode_and_reprobe_after_fallback() {
     let mut link = Link::default();
     let id = [

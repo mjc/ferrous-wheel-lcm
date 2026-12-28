@@ -1,4 +1,4 @@
-# PintV bench firmware
+# LCM bench firmware
 
 This build targets a PintV LCM with an HK32F030M, 16 KiB of flash and 2 KiB of
 SRAM. Use an isolated spare with the motor and charger disconnected, stable bench
@@ -11,7 +11,7 @@ board. Keep this build off a rideable board. Charging is disabled.
 Run these commands in the project devenv on Unix.
 
 ```sh
-cargo xtask pintv
+cargo xtask lcm
 B="$CARGO_TARGET_DIR/thumbv6m-none-eabi/release"
 TOOL="$CARGO_TARGET_DIR/debug/lcm-flash"
 "$TOOL" --help
@@ -21,8 +21,8 @@ The [Rust flasher](../lcm-flash/README.md) uses probe-rs for ST-Link access.
 Only the optional emulator test below uses Python.
 
 ```sh
-uv run --no-project --with unicorn==2.1.4 python scripts/test-pintv.py \
-    "$TOOL" "$B/pintv-loader.bin" "$B/pintv-a.bin" "$B/pintv-b.bin"
+uv run --no-project --with unicorn==2.1.4 python scripts/test-lcm.py \
+    "$TOOL" "$B/lcm-loader.bin" "$B/lcm-a.bin" "$B/lcm-b.bin"
 ```
 
 The test runs the linked Cortex-M0 binaries with simulated peripherals and
@@ -75,4 +75,4 @@ A loader acknowledgement does not prove that the app started. An authenticated
 but faulty app has no automatic trial-boot rollback. Test recovery separately.
 
 The six-board `cargo xtask lcm-size` probe uses a different, single-app budget.
-Only `cargo xtask pintv` produces these dual-slot binaries.
+Only `cargo xtask lcm` produces these dual-slot binaries.

@@ -77,11 +77,14 @@ pub enum Reply {
 
 // Bitwise XMODEM avoids a 512-byte lookup table.
 /// VESC UART CRC-16/XMODEM.
-pub fn crc(bytes: &[u8]) -> u16 {
+pub const fn crc(mut bytes: &[u8]) -> u16 {
     let mut crc = 0u16;
-    for &byte in bytes {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = rest;
+        crc ^= (byte as u16) << 8;
+        let mut bits = 8;
+        while bits != 0 {
+            bits -= 1;
             crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x1021 } else { 0 };
         }
     }
@@ -195,13 +198,33 @@ fn values(body: &[u8]) -> Result<Telemetry, Error> {
     })
 }
 
-fn finish(frame: &mut [u8]) {
-    let end = frame.len() - 3;
-    frame[0] = 2;
-    frame[1] = (end - 2) as u8;
-    let [hi, lo] = crc(&frame[2..end]).to_be_bytes();
-    frame[end..].copy_from_slice(&[hi, lo, 3]);
+const fn finish(frame: &mut [u8]) {
+    let (header, rest) = frame.split_at_mut(2);
+    let (body, tail) = rest.split_at_mut(rest.len() - 3);
+    header[0] = 2;
+    header[1] = body.len() as u8;
+    let [hi, lo] = crc(body).to_be_bytes();
+    tail.copy_from_slice(&[hi, lo, 3]);
 }
+
+// All poll requests are constant. Store complete frames in flash, including
+// the terminating NUL of the optional Refloat device name and the wire CRC.
+const fn poll<const N: usize>(name: &[u8]) -> [u8; N] {
+    let mut frame = [0; N];
+    let (_, rest) = frame.split_at_mut(2);
+    let (cmd, rest) = rest.split_at_mut(POLL.len());
+    cmd.copy_from_slice(&POLL);
+    let (id, _) = rest.split_at_mut(rest.len() - 3);
+    id.copy_from_slice(name);
+    finish(&mut frame);
+    frame
+}
+
+const GET_VALUES: [u8; 6] = {
+    let mut frame = [0, 0, VALUES, 0, 0, 0];
+    finish(&mut frame);
+    frame
+};
 
 /// Encode a Refloat charging notification from measured tenths of volts and amps.
 /// Only boards with validated charger sensing should send this.
@@ -235,13 +258,12 @@ pub struct Link {
     identified: bool,
     misses: u8,
     fallback_slots: u8,
-    tx: [u8; 24],
 }
 
 impl Link {
     /// Return the next short packet. After three missed polls or a disabled
     /// response, spend 49 slots on GET_VALUES before rechecking Refloat.
-    pub fn request(&mut self, board: Board) -> &[u8] {
+    pub fn request(&mut self, board: Board) -> &'static [u8] {
         if self.pending == Some(Source::Refloat) {
             self.misses += 1;
             if self.misses >= 3 {
@@ -251,21 +273,19 @@ impl Link {
         if self.fallback_slots > 0 {
             self.fallback_slots -= 1;
             self.pending = Some(Source::Vesc);
-            self.tx[2] = VALUES;
-            finish(&mut self.tx[..6]);
-            return &self.tx[..6];
+            return &GET_VALUES;
         }
         self.pending = Some(Source::Refloat);
-        let name = if self.identified {
-            &[][..]
-        } else {
-            board.identity()
-        };
-        self.tx[2..5].copy_from_slice(&POLL);
-        self.tx[5..5 + name.len()].copy_from_slice(name);
-        let frame = &mut self.tx[..8 + name.len()];
-        finish(frame);
-        frame
+        if self.identified {
+            return &const { poll::<8>(b"") };
+        }
+        match board {
+            Board::PintV => &const { poll::<20>(b"PintV_0_1_0\0") },
+            Board::Xrv => &const { poll::<18>(b"XRV_0_1_0\0") },
+            Board::Gtv => &const { poll::<18>(b"GTV_0_1_0\0") },
+            Board::AdvP42a | Board::AdvDg40 => &const { poll::<18>(b"ADV_0_1_0\0") },
+            Board::Adv2 => &const { poll::<19>(b"ADV2_0_1_0\0") },
+        }
     }
 
     fn fallback(&mut self) {

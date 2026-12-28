@@ -1,4 +1,4 @@
-//! Direct bench UART and Unix-socket updater for the PintV recovery loader.
+//! Direct bench UART and Unix-socket updater for the LCM recovery loader.
 use anyhow::{Context, bail, ensure};
 use lcm_fw::recovery::{Key, REQUEST, SendStep, Sender, Slots, provisioned};
 use std::{

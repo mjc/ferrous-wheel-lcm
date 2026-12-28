@@ -100,7 +100,7 @@ mod tests {
     }
 }
 
-/// PintV recovery protocol and boot selection.
+/// LCM recovery protocol and boot selection.
 pub mod recovery;
 
 /// Conservative power-off policy for the minimal bench application.

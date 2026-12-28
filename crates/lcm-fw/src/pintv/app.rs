@@ -18,7 +18,8 @@ pub extern "C" fn Reset() -> ! {
     let mut count = 0;
     loop {
         led(count < 10);
-        count = (count + 1) % 20;
+        // The M0 has no divider. Wrap explicitly to keep the blink period cheap.
+        count = if count == 19 { 0 } else { count + 1 };
         send(link.request(Board::PintV));
         let sample = receive(&mut frame, 25).and_then(|n| link.receive(&frame[..n]).ok().flatten());
         if shutdown.sample(pressed(), sample.as_ref()) {

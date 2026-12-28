@@ -33,24 +33,24 @@ default-features = false
 [dependencies.sha2]
 version = "0.10.9"
 default-features = false
-features = ["force-soft"]
+features = ["force-soft-compact"]
 
 [[bin]]
-name = "pintv-loader"
+name = "lcm-loader"
 path = "src/pintv/loader.rs"
 required-features = ["pintv"]
 test = false
 bench = false
 
 [[bin]]
-name = "pintv-a"
+name = "lcm-a"
 path = "src/pintv/a.rs"
 required-features = ["pintv"]
 test = false
 bench = false
 
 [[bin]]
-name = "pintv-b"
+name = "lcm-b"
 path = "src/pintv/b.rs"
 required-features = ["pintv"]
 test = false

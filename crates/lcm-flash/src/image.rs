@@ -1,4 +1,4 @@
-//! Offline PintV factory image creation, validation, and slot packaging.
+//! Offline LCM factory image creation, validation, and slot packaging.
 use anyhow::{Context, bail, ensure};
 use lcm_fw::recovery::{
     BASE, BODY, KEY_OFFSET, Key, PAGE, SLOT, Slots, image, provisioned, selected,
@@ -98,7 +98,7 @@ fn package_slot(key: &Key, slot: u8, version: u32, app: &[u8]) -> anyhow::Result
     image(key, slot, version, app).ok_or_else(|| anyhow::anyhow!("invalid slot {slot} image"))
 }
 
-/// Package slot-specific PintV applications signed with the device key.
+/// Package slot-specific LCM applications signed with the device key.
 pub fn package(key: &Key, version: u32, a: &[u8], b: &[u8]) -> anyhow::Result<Slots> {
     ensure!(provisioned(key), "device key is unprovisioned");
     ensure!(version != 0, "image version must be non-zero");
