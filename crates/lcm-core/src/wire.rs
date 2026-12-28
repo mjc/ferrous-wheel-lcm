@@ -158,6 +158,8 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
     }))
 }
 
+// Inlining lets the LCM keep just the validity check when it needs no display.
+#[inline(always)]
 fn voltage(hi: u8, lo: u8) -> Result<u16, Error> {
     let v = i16::from_be_bytes([hi, lo]);
     if v <= 0 {

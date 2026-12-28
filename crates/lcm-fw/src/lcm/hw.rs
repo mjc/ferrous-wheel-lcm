@@ -104,6 +104,7 @@ pub fn pressed() -> bool {
 pub fn led(on: bool) {
     write(if on { A + 0x28 } else { A + 0x18 }, 2)
 }
+#[inline(always)]
 pub fn off() -> ! {
     led(false);
     write(A + 0x28, 4);
@@ -113,26 +114,28 @@ pub fn off() -> ! {
 pub fn tick() -> bool {
     read(TICK) & 0x10000 != 0
 }
-pub fn delay(ms: u32) {
-    for _ in 0..ms {
-        while !tick() {
-            core::hint::spin_loop()
+pub fn delay(mut ms: u32) {
+    while ms != 0 {
+        if tick() {
+            ms -= 1;
         }
     }
 }
 pub fn send(data: &[u8]) {
     for &b in data {
-        while read(UART + 0x1c) & 0x80 == 0 {
-            core::hint::spin_loop()
-        }
+        while read(UART + 0x1c) & 0x80 == 0 {}
         write(UART + 0x28, u32::from(b));
     }
 }
 pub fn receive(bytes: &mut [u8], mut ms: u32) -> Option<usize> {
+    if bytes.len() < 5 {
+        return None;
+    }
     let mut n = 0;
+    let mut total = bytes.len();
     while ms != 0 {
         if tick() {
-            ms -= 1
+            ms -= 1;
         }
         let status = read(UART + 0x1c);
         if status & 15 != 0 {
@@ -147,16 +150,16 @@ pub fn receive(bytes: &mut [u8], mut ms: u32) -> Option<usize> {
         if n == 0 && b != 2 {
             continue;
         }
-        bytes[n] = b;
-        n += 1;
-        if n >= 2 {
-            let total = usize::from(bytes[1]) + 5;
+        if n == 1 {
+            total = usize::from(b) + 5;
             if total > bytes.len() {
                 return None;
             }
-            if total == n {
-                return Some(n);
-            }
+        }
+        *bytes.get_mut(n)? = b;
+        n += 1;
+        if n == total {
+            return Some(n);
         }
     }
     None

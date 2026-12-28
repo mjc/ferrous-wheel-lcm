@@ -9,7 +9,8 @@ SECTIONS {
     .vectors : { KEEP(*(.vectors)) } > ROM
     .marker : { KEEP(*(.marker)) } > ROM
     .text : { *(.text .text.*) *(.rodata .rodata.*) } > ROM
-    .ARM.exidx : { *(.ARM.exidx*) } > ROM
+    /* These freestanding images halt on panic and never unwind. */
+    /DISCARD/ : { *(.ARM.exidx* .ARM.extab*) }
     .ramcode : ALIGN(4) {
         ram_start = .;
         KEEP(*(.ramcode))

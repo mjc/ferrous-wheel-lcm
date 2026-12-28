@@ -1,4 +1,4 @@
-//! Bench-only PintV recovery loader. Never invoked by a riding app command.
+//! Bench-only LCM recovery loader. Never invoked by a riding app command.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 #[cfg(not(target_os = "none"))]
 fn main() {}

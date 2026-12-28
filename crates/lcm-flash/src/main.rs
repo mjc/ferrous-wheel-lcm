@@ -18,7 +18,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "LCM bench programmer for HK32F030MF4P6. Isolate the motor and charger before SWD access."
+    about = "LCM bench programmer for HK32F030MF4P6. Only the PintV board profile is supported. Isolate the motor and charger before SWD access."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,7 +39,7 @@ struct Write {
     /// Existing 16 KiB backup that must match this board before erase
     #[arg(long)]
     current: PathBuf,
-    /// Confirm the attached target is an isolated LCM spare and allow replacement of main flash
+    /// Confirm an isolated LCM spare with PintV wiring and allow replacement of main flash
     #[arg(long, required = true)]
     write: bool,
 }

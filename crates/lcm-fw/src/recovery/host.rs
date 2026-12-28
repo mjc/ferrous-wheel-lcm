@@ -45,7 +45,7 @@ fn response(
     let app = &images[usize::from(slot)];
     let meta = &app[BODY..];
     let new = verify(key, slot, &app[..BODY], meta).ok_or("invalid image")?;
-    let current = number(&r[9..]);
+    let current = le32(r, 9);
     if page == DONE && current == new {
         return Ok(None);
     }
@@ -103,7 +103,7 @@ impl Sender {
         }
         let slot = poll[7];
         let page = poll[8];
-        let previous_version = number(&poll[9..]);
+        let previous_version = le32(poll, 9);
         if page == DONE
             && !self
                 .active

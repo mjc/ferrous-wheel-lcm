@@ -37,21 +37,21 @@ features = ["force-soft-compact"]
 
 [[bin]]
 name = "lcm-loader"
-path = "src/pintv/loader.rs"
+path = "src/lcm/loader.rs"
 required-features = ["pintv"]
 test = false
 bench = false
 
 [[bin]]
 name = "lcm-a"
-path = "src/pintv/a.rs"
+path = "src/lcm/a.rs"
 required-features = ["pintv"]
 test = false
 bench = false
 
 [[bin]]
 name = "lcm-b"
-path = "src/pintv/b.rs"
+path = "src/lcm/b.rs"
 required-features = ["pintv"]
 test = false
 bench = false
