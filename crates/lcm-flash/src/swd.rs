@@ -140,6 +140,11 @@ fn check_identity(cpuid: u32, id: Option<u32>) -> Result<()> {
 }
 
 impl crate::Device for StLink {
+    fn halt(&mut self) -> Result<()> {
+        self.session.core(self.core_index)?.halt(HALT_TIMEOUT)?;
+        Ok(())
+    }
+
     fn read_flash(&mut self) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; FLASH_LEN];
         let mut core = self

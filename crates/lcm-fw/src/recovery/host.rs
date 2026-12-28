@@ -25,9 +25,21 @@ pub fn reply(
     images: &Slots,
     r: &[u8; REQUEST],
 ) -> Result<Option<[u8; RESPONSE]>, &'static str> {
-    if !valid(r) || r[2..7] != PREFIX || r[7] > 1 {
+    if !valid_request(r) {
         return Err("invalid loader request");
     }
+    response(key, images, r)
+}
+
+fn valid_request(r: &[u8; REQUEST]) -> bool {
+    valid(r) && r[2..7] == PREFIX && r[7] <= 1
+}
+
+fn response(
+    key: &Key,
+    images: &Slots,
+    r: &[u8; REQUEST],
+) -> Result<Option<[u8; RESPONSE]>, &'static str> {
     let slot = r[7];
     let page = r[8];
     let app = &images[usize::from(slot)];
@@ -53,4 +65,75 @@ pub fn reply(
     out[141..173].copy_from_slice(&tag);
     seal(&mut out);
     Ok(Some(out))
+}
+
+/// Progress for one UART sender. Retries of the last page are idempotent.
+#[derive(Default)]
+pub struct Sender {
+    active: Option<SendProgress>,
+}
+
+struct SendProgress {
+    slot: u8,
+    previous_version: u32,
+    next_page: u8,
+}
+
+/// What the host should do in response to a loader poll.
+pub enum SendStep {
+    /// Wait for another poll after noise or an out-of-sequence request.
+    Ignore,
+    /// Transmit and flush this response before processing the next poll.
+    Write([u8; RESPONSE]),
+    /// The loader reported completion for the slot and version just served.
+    Confirmed,
+}
+
+impl Sender {
+    /// Serve a manifest and all body pages in order. The final notification
+    /// has a CRC, not a session nonce. It cannot prove the new app booted.
+    pub fn respond(
+        &mut self,
+        key: &Key,
+        images: &Slots,
+        poll: &[u8; REQUEST],
+    ) -> Result<SendStep, &'static str> {
+        if !valid_request(poll) {
+            return Ok(SendStep::Ignore);
+        }
+        let slot = poll[7];
+        let page = poll[8];
+        let previous_version = number(&poll[9..]);
+        if page == DONE
+            && !self
+                .active
+                .as_ref()
+                .is_some_and(|p| p.slot == slot && p.next_page == MANIFEST)
+        {
+            return Ok(SendStep::Ignore);
+        }
+        let Some(frame) = response(key, images, poll)? else {
+            return Ok(SendStep::Confirmed);
+        };
+        if page == MANIFEST {
+            self.active = Some(SendProgress {
+                slot,
+                previous_version,
+                next_page: 0,
+            });
+        } else {
+            let Some(active) = &mut self.active else {
+                return Ok(SendStep::Ignore);
+            };
+            if active.slot != slot || active.previous_version != previous_version {
+                return Ok(SendStep::Ignore);
+            }
+            if page == active.next_page {
+                active.next_page += 1;
+            } else if page + 1 != active.next_page {
+                return Ok(SendStep::Ignore);
+            }
+        }
+        Ok(SendStep::Write(frame))
+    }
 }

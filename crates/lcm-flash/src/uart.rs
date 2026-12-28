@@ -1,6 +1,6 @@
 //! Direct bench UART and Unix-socket updater for the PintV recovery loader.
 use anyhow::{Context, bail, ensure};
-use lcm_fw::recovery::{Key, REQUEST, Slots, provisioned, reply};
+use lcm_fw::recovery::{Key, REQUEST, SendStep, Sender, Slots, provisioned};
 use std::{
     io::{ErrorKind, Read, Write},
     time::{Duration, Instant},
@@ -20,7 +20,7 @@ fn transfer(
     let deadline = Instant::now() + timeout;
     let mut request = [0u8; REQUEST];
     let mut used = 0usize;
-    let mut sent = false;
+    let mut sender = Sender::default();
 
     while Instant::now() < deadline {
         match port.read_exact(&mut request[used..=used]) {
@@ -41,16 +41,14 @@ fn transfer(
             continue;
         }
         used = 0;
-        match reply(key, images, &request) {
-            Err("invalid loader request") => continue,
+        match sender.respond(key, images, &request) {
             Err(reason) => bail!("{reason}"),
-            Ok(None) if sent => return Ok(()),
-            Ok(None) => continue,
-            Ok(Some(frame)) => {
+            Ok(SendStep::Confirmed) => return Ok(()),
+            Ok(SendStep::Ignore) => continue,
+            Ok(SendStep::Write(frame)) => {
                 port.write_all(&frame)
                     .context("failed writing loader response")?;
                 port.flush().context("failed flushing loader response")?;
-                sent = true;
             }
         }
     }
@@ -90,7 +88,9 @@ pub fn update(port: &str, key: &Key, images: &Slots) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lcm_fw::recovery::{BASE, PAGE, RESPONSE, SLOT, Step, Storage, Transfer, image, selected};
+    use lcm_fw::recovery::{
+        BASE, PAGE, RESPONSE, SLOT, Step, Storage, Transfer, image, reply, selected,
+    };
     use std::collections::VecDeque;
 
     const TEST_KEY: Key = [0x11; 32];
@@ -130,6 +130,7 @@ mod tests {
     enum Chunk {
         Byte(u8),
         Timeout,
+        End,
     }
 
     struct ScriptedPort {
@@ -144,6 +145,7 @@ mod tests {
                     buf[0] = byte;
                     Ok(1)
                 }
+                Some(Chunk::End) => Ok(0),
                 Some(Chunk::Timeout) | None => {
                     std::thread::sleep(Duration::from_millis(5));
                     Err(std::io::Error::from(ErrorKind::TimedOut))
@@ -206,6 +208,54 @@ mod tests {
         let port = ScriptedPort { rx, tx: Vec::new() };
         let err = transfer(port, &TEST_KEY, &images, Duration::from_millis(40)).unwrap_err();
         assert!(err.to_string().contains("timeout"));
+    }
+
+    #[test]
+    fn manifest_then_stale_done_cannot_complete_an_update() {
+        let images = make_images(2);
+        let mut flash = MemFlash {
+            slots: make_images(1),
+        };
+        let mut loader = Transfer::start(&TEST_KEY, &flash.slots).unwrap();
+        let first = loader.request();
+        let mut polls = Vec::new();
+        loop {
+            let poll = loader.request();
+            polls.push(poll);
+            let response = reply(&TEST_KEY, &images, &poll).unwrap().unwrap();
+            match loader.accept(&TEST_KEY, &mut flash, &response) {
+                Step::Next => (),
+                Step::Installed => break,
+                _ => panic!("fixture must install"),
+            }
+        }
+        let done = loader.request();
+        let other = Transfer::start(&TEST_KEY, &[[0xff; SLOT]; 2])
+            .unwrap()
+            .request();
+        assert_ne!(first[7], other[7]);
+        let run = |requests: Vec<[u8; REQUEST]>| {
+            let rx = requests
+                .into_iter()
+                .flatten()
+                .map(Chunk::Byte)
+                .chain([Chunk::End])
+                .collect();
+            let mut port = ScriptedPort { rx, tx: Vec::new() };
+            let result = transfer(&mut port, &TEST_KEY, &images, Duration::from_secs(5));
+            (result, port.tx.len())
+        };
+        for start in [first, other] {
+            let (result, written) = run(vec![start, done]);
+            assert_eq!(written, RESPONSE);
+            assert!(result.is_err());
+        }
+        // A lost response can require an identical page retransmission.
+        polls.insert(2, polls[1]);
+        polls.push(done);
+        let (result, written) = run(polls);
+        result.unwrap();
+        assert_eq!(written, 33 * RESPONSE);
     }
 
     #[test]

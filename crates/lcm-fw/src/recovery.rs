@@ -225,6 +225,6 @@ impl Transfer {
 #[cfg(not(target_os = "none"))]
 mod host;
 #[cfg(not(target_os = "none"))]
-pub use host::{image, reply};
+pub use host::{SendStep, Sender, image, reply};
 #[cfg(test)]
 mod tests;

@@ -9,6 +9,7 @@ pub const LOADER_PROTECTED: u32 = 0xffff_0000;
 pub trait Device {
     fn read_flash(&mut self) -> Result<Vec<u8>>;
     fn protection(&mut self) -> Result<u32>;
+    fn halt(&mut self) -> Result<()>;
     fn program(&mut self, image: &[u8]) -> Result<()>;
     fn reset_after_verify(&mut self) -> Result<()>;
 }
@@ -55,6 +56,12 @@ pub fn verify(device: &mut impl Device, expected: &[u8]) -> Result<()> {
 
 pub fn replace(device: &mut impl Device, expected: &[u8], new: &[u8]) -> Result<()> {
     ensure!(new.len() == SIZE, "expected a full 16 KiB replacement");
+    ensure!(expected.len() == SIZE, "expected a 16 KiB backup");
+    // Freeze firmware before the last comparison. No application code may
+    // run between checking the saved bytes and starting the erase.
+    device
+        .halt()
+        .context("cannot halt target before erase checks")?;
     ensure!(
         device.protection()? == u32::MAX,
         "main flash is write protected. No option bytes will be changed"
@@ -68,10 +75,10 @@ pub fn replace(device: &mut impl Device, expected: &[u8], new: &[u8]) -> Result<
         .program(new)
         .context("programming failed. Keep the spare isolated and retain the backup")?;
     verify(device, new).context("post-write readback failed")?;
-    println!("Verified all 16 KiB. SHA-256 {}", digest(new));
     device
         .reset_after_verify()
         .context("flash verified, target reset failed")?;
+    println!("Verified all 16 KiB. SHA-256 {}", digest(new));
     Ok(())
 }
 #[cfg(test)]
@@ -81,6 +88,7 @@ mod tests {
     struct Fake {
         bytes: Vec<u8>,
         protection: u32,
+        halted: bool,
         writes: usize,
         resets: usize,
         reads: usize,
@@ -91,6 +99,7 @@ mod tests {
             Self {
                 bytes: vec![0x45; SIZE],
                 protection: u32::MAX,
+                halted: false,
                 writes: 0,
                 resets: 0,
                 reads: 0,
@@ -106,7 +115,12 @@ mod tests {
             }
             Ok(self.bytes.clone())
         }
+        fn halt(&mut self) -> Result<()> {
+            self.halted = true;
+            Ok(())
+        }
         fn protection(&mut self) -> Result<u32> {
+            assert!(self.halted, "halt before protection and backup checks");
             Ok(self.protection)
         }
         fn reset_after_verify(&mut self) -> Result<()> {
