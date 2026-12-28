@@ -122,7 +122,7 @@ xtask          Firmware builds, size reports and update commands
    offsets (`0x0C00_0000..0x0C00_01B8`, e.g. ALCM settings) stay untouched.
    Only `lcm-loader` writes EEPROM (via `FLASH->ECR` `EEPROM_ER`/`EEPROM_BPG`,
    verified against `surfdado/floatwheel` `5e64fdc21` `HK32F030Mxx_Library_V1.1.6`),
-   skipping unchanged bytes, writing the trailing CRC last, confirming via
+   skipping unchanged bytes, writing the first magic byte last, confirming via
    readback, and refusing writes when `FLASH_WRPR != 0xFFFF_0000` on production
    builds. Apps never unlock flash or touch `FLASH_ECR`.
    An invalid/missing target, torn/corrupt record, un-clearable erase error,

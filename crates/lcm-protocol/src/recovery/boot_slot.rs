@@ -17,8 +17,6 @@ use super::{BootCandidates, SlotId, seal_frame};
 
 /// Length in bytes of the one-boot EEPROM record.
 pub const BOOT_PREF_LEN: usize = 8;
-/// Length of the trailing CRC-16 written last during EEPROM updates.
-pub const BOOT_PREF_CRC_LEN: usize = 2;
 /// Byte offset of the one-boot record inside HK32 data EEPROM (final 8 bytes).
 pub const BOOT_PREF_OFFSET: u32 = (EEPROM_END - EEPROM_START) - 8;
 /// Memory-mapped address of the one-boot record (`0x0C00_01B8`).

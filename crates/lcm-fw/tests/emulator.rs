@@ -2297,6 +2297,47 @@ fn eeprom_duplicate_invalid_protected_and_ota_override() {
 }
 
 #[test]
+fn interrupted_reselection_cannot_revive_a_consumed_slot() {
+    let (loader, app_a, app_b) = load_or_build_binaries();
+    let mut dual = build_factory_image(&loader, 1, &app_a);
+    dual[LOADER_SIZE + SLOT_SIZE..].copy_from_slice(&pkg(SlotId::B, 2, &app_b));
+    let start = BOOT_PREF_OFFSET as usize;
+    let mut eeprom = [0x5a; EEPROM_BYTES];
+    eeprom[start..].copy_from_slice(&encode_boot_pref(SlotId::A));
+    eeprom[start] = 0xff; // Slot A was already consumed.
+    // Only the slot, two CRC bytes and magic byte need programming.
+    for cut in 1..=4 {
+        let (st, flash) = run_emulation_inner(
+            &dual,
+            RunConfig {
+                expected_slot: 1,
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: Some(4000),
+                expect_iwdg: true,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                eeprom_init: Some(eeprom),
+                boot_slot_reqs: vec![BootSlotSet { slot: 1, seq: 11 }],
+                eeprom_cut_after_writes: Some(cut),
+                ..FaultInjection::default()
+            },
+        );
+        assert_eq!(flash, dual);
+        assert_eq!(&st.eeprom_out[..start], &eeprom[..start]);
+        let pref = st.eeprom_out[start..].try_into().unwrap();
+        assert_eq!(
+            decode_boot_pref(pref),
+            (cut == 4).then_some(SlotId::B),
+            "cut {cut}"
+        );
+    }
+}
+
+#[test]
 fn eeprom_torn_corrupt_write_error_and_recovery_overrides() {
     let (loader, app_a, app_b) = load_or_build_binaries();
     let mut dual = build_factory_image(&loader, 1, &app_a);

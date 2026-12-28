@@ -45,11 +45,10 @@ mod target {
         receive_short_frame, write_bytes_timeout,
     };
     use lcm_fw::recovery::{
-        BOOT_PREF_ADDR, BOOT_PREF_CRC_LEN, BOOT_PREF_LEN, BOOT_SLOT_ACK_LEN, BOOT_SLOT_SET_LEN,
-        BootCandidates, BootSlotAck, BootSlotStatus, CONFIRM_LEN, LOADER_MARKER, PageIndex,
-        REQUEST_LEN, RESPONSE_LEN, SLOTS_BASE, SlotId, Slots, Step, Storage, Transfer,
-        decode_boot_pref, decode_boot_slot_set, encode_boot_pref, inspect_slots, slot_is_valid,
-        valid_slot_mask,
+        BOOT_PREF_ADDR, BOOT_PREF_LEN, BOOT_SLOT_ACK_LEN, BOOT_SLOT_SET_LEN, BootCandidates,
+        BootSlotAck, BootSlotStatus, CONFIRM_LEN, LOADER_MARKER, PageIndex, REQUEST_LEN,
+        RESPONSE_LEN, SLOTS_BASE, SlotId, Slots, Step, Storage, Transfer, decode_boot_pref,
+        decode_boot_slot_set, encode_boot_pref, inspect_slots, slot_is_valid, valid_slot_mask,
     };
     use lcm_fw::signal::{ActiveInput, ActiveOutput};
 
@@ -173,7 +172,8 @@ mod target {
         // SAFETY: interrupts are masked inside `lcm-loader`, caller proved the
         // loader is authorized to write (`WRPR == LOADER_PROTECTED` on production),
         // and `BOOT_PREF_ADDR..+8` lies inside the final 8 bytes of data EEPROM.
-        unsafe { flash::eeprom_write_and_verify(BOOT_PREF_ADDR, &record, BOOT_PREF_CRC_LEN) }
+        (unsafe { flash::eeprom_write_record(BOOT_PREF_ADDR, &record) })
+            && read_boot_pref() == Some(slot)
     }
 
     #[inline(never)]

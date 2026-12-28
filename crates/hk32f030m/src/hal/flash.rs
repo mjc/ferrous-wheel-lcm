@@ -173,7 +173,7 @@ unsafe fn eeprom_program_byte_unlocked(address: u32, value: u8) -> bool {
 }
 
 /// Erase one byte in HK32F030M data EEPROM (skipping if already `0xFF`) and
-/// verify it no longer equals `previous_invalid` via readback.
+/// verify the erased value via readback.
 ///
 /// # Safety
 ///
@@ -192,80 +192,61 @@ pub unsafe fn eeprom_erase_byte(address: u32) -> bool {
     ok && eeprom_read_byte(address) == Some(0xff)
 }
 
-/// Write `data` into HK32F030M data EEPROM starting at `address` using
-/// per-byte skip-if-equal wear avoidance, erase-then-program, and full readback
-/// verification.
-///
-/// Writes the trailing `commit_tail_len` bytes last (for example a trailing CRC)
-/// so a power loss mid-write leaves the stored record invalid.
+/// Store a record whose first byte is a commit marker. An erased marker
+/// (`0xff`) must be invalid. Keep it erased until the rest reads back correctly.
 ///
 /// # Safety
 ///
 /// Interrupts must be masked and caller must authorize EEPROM modification.
 #[cfg(target_os = "none")]
 #[must_use]
-pub unsafe fn eeprom_write_and_verify(address: u32, data: &[u8], commit_tail_len: usize) -> bool {
+pub unsafe fn eeprom_write_record(address: u32, data: &[u8]) -> bool {
+    let Some((&marker, body)) = data.split_first() else {
+        return false;
+    };
     let Some(len) = u32::try_from(data.len()).ok() else {
         return false;
     };
     let Some(end) = address.checked_add(len) else {
         return false;
     };
-    if address < EEPROM_START || end > EEPROM_END || commit_tail_len > data.len() {
+    if address < EEPROM_START || end > EEPROM_END || marker == 0xff {
         return false;
     }
-    let body_len = data.len() - commit_tail_len;
-    let mut needs_write = false;
-    for (i, &want) in data.iter().enumerate() {
-        let Some(off) = u32::try_from(i).ok() else {
-            return false;
-        };
-        if eeprom_read_byte(address + off) != Some(want) {
-            needs_write = true;
-            break;
-        }
-    }
-    if !needs_write {
+    if (address..end)
+        .zip(data)
+        .all(|(addr, &want)| eeprom_read_byte(addr) == Some(want))
+    {
         return true;
     }
     // SAFETY: range is verified inside `EEPROM_START..EEPROM_END`, interrupts are
     // masked, and `with_eeprom_unlocked` always clears `FLASH_ECR` and relocks.
-    let ok = unsafe {
+    unsafe {
         with_eeprom_unlocked(|| {
-            // Write body bytes first, then trailing commit/CRC bytes last so a
-            // power loss mid-write leaves an invalid record.
-            for idx in (0..body_len).chain(body_len..data.len()) {
-                let Some(off) = u32::try_from(idx).ok() else {
-                    return false;
-                };
-                let byte_addr = address + off;
-                let want = data[idx];
+            // A consumed record still contains the previous slot and its CRC.
+            // Restoring the marker early would briefly revive that old choice.
+            if eeprom_read_byte(address) != Some(0xff)
+                && (!eeprom_erase_byte_unlocked(address) || eeprom_read_byte(address) != Some(0xff))
+            {
+                return false;
+            }
+            for (byte_addr, &want) in (address + 1..end).zip(body) {
                 if eeprom_read_byte(byte_addr) == Some(want) {
                     continue;
                 }
                 if !eeprom_erase_byte_unlocked(byte_addr) {
                     return false;
                 }
-                if !eeprom_program_byte_unlocked(byte_addr, want) {
+                if !eeprom_program_byte_unlocked(byte_addr, want)
+                    || eeprom_read_byte(byte_addr) != Some(want)
+                {
                     return false;
                 }
             }
-            true
+            eeprom_program_byte_unlocked(address, marker)
+                && eeprom_read_byte(address) == Some(marker)
         })
-    };
-    if !ok {
-        return false;
     }
-    // Full readback verification after relock.
-    for (i, &want) in data.iter().enumerate() {
-        let Some(off) = u32::try_from(i).ok() else {
-            return false;
-        };
-        if eeprom_read_byte(address + off) != Some(want) {
-            return false;
-        }
-    }
-    true
 }
 
 /// Zero-sized proof that `.ramcode` has been copied from ROM into executable
