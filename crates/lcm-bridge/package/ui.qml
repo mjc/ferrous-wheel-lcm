@@ -437,8 +437,9 @@ Rectangle {
                 send([cmd.status])
             }
         } else if (phase === "rebootNewest") {
-            if (attempts < 4 && now >= nextRebootAt && !appIdPolling) {
-                nextRebootAt = now + 2500
+            if (attempts < 3 && !bootSlotSeenLoader && now >= nextRebootAt && !appIdPolling) {
+                // Wait past the loader's ~3 s bench poll window + app boot before retrying.
+                nextRebootAt = now + 5500
                 rebootNewestSent = true
                 nextPoll = now + 500
                 reboot()
@@ -498,7 +499,6 @@ Rectangle {
         }
         if (fresh && loader) clearAppId()
         live = app && lastApp > 0 && now - lastApp < 1500
-        if (!live && runningSlot >= 0) clearAppId()
         linkState = live ? "LCM connected" : loader && fresh ? "Loader ready" : "Waiting for LCM"
         if (phase === "bootSlotVerify" && fresh && app && bootSlotVerifyNeedApp) {
             bootSlotVerifyNeedApp = false
@@ -698,6 +698,19 @@ Rectangle {
             clearAppId()
             return
         }
+        if (phase === "rebootNewest") {
+            // Do not flicker the pre-reboot slot back onto screen while waiting for restart.
+            appIdPolling = false
+            if (bootSlotPrevSlot < 0 || b[2] !== bootSlotPrevSlot || bootSlotSeenLoader) {
+                appIdQueried = true
+                runningSlot = b[2]
+                runningVersion = ver
+                runningSeenAt = now
+                selectedSlot = runningSlot
+                finishBootSlot("Running " + slotLabel(runningSlot), false, false)
+            }
+            return
+        }
         appIdQueried = true
         runningSlot = b[2]
         runningVersion = ver
@@ -706,17 +719,10 @@ Rectangle {
         if (phase === "bootSlotVerify") {
             if (runningSlot === bootSlotTarget) {
                 selectedSlot = runningSlot
-                finishBootSlot("Slot " + slotName(runningSlot) + " running", false, false)
+                finishBootSlot(slotLabel(runningSlot) + " running", false, false)
             } else {
                 selectedSlot = -1
-                finishBootSlot("Switch failed: Slot " + slotName(runningSlot) + " running", true)
-            }
-            return
-        }
-        if (phase === "rebootNewest") {
-            if (bootSlotPrevSlot < 0 || runningSlot !== bootSlotPrevSlot || bootSlotSeenLoader) {
-                selectedSlot = runningSlot
-                finishBootSlot("Running Slot " + slotName(runningSlot), false, false)
+                finishBootSlot("Switch failed: " + slotLabel(runningSlot) + " running", true)
             }
             return
         }
@@ -1154,13 +1160,13 @@ Rectangle {
                         Copy {
                             objectName: "runningAppIdentity"
                             Layout.fillWidth: true
-                            visible: root.runningSlot >= 0 && root.runningVersion > 0
+                            opacity: root.runningSlot >= 0 && root.runningVersion > 0 ? 1 : 0
                             color: root.good
                             font.pixelSize: 12
                             font.weight: Font.DemiBold
                             text: root.runningSlot >= 0 && root.runningVersion > 0
                                   ? "Running v" + root.runningVersion + "  ·  " + root.slotLabel(root.runningSlot)
-                                  : ""
+                                  : " "
                         }
                     }
                 }

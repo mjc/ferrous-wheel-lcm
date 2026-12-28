@@ -319,6 +319,20 @@ TestCase {
         verify(ui.busy)
         compare(Array.from(request(2)), [2,2,5,36,245,80,86,254,86,188,3])
         reply([2, 10])
+        // Must NOT send a second reboot at 2.5 s while the loader's ~3 s poll window may still be active.
+        ui.nextPoll = 0
+        ui.tick(ui.sentAt + 2600)
+        verify(VescIf.sent[0][0] !== 2)
+        compare(VescIf.sent.shift()[0], 0x23)
+        reply([0x23, 0])
+        ui.tick(Math.max(ui.nextPoll, ui.nextAppIdPoll))
+        compare(VescIf.sent.shift()[0], 0x24)
+        // Stale pre-reboot identity must not flicker runningSlot back onto screen.
+        ui.bootSlotPrevSlot = 0
+        reply([0x24, 1, 0, 1, 7, 0, 0, 0])
+        compare(ui.phase, "rebootNewest")
+        compare(ui.runningSlot, -1)
+        // New slot identity completes cleanly.
         request(0x23); reply([0x23, 0])
         ui.tick(Math.max(ui.nextPoll, ui.nextAppIdPoll))
         compare(VescIf.sent.shift()[0], 0x24)
@@ -486,7 +500,7 @@ TestCase {
         ui.nextPoll = Date.now() + 60000
         var line = findChild(ui, "runningAppIdentity")
         verify(line)
-        verify(!line.visible)
+        compare(line.opacity, 0)
         // Fresh app traffic triggers a single read-only 0x23 query.
         var t = Date.now()
         ui.statusReply(new Uint8Array(status(1, poll)), t)
@@ -515,25 +529,25 @@ TestCase {
         verify(findChild(ui, "bootSlotB").primary)
         verify(!findChild(ui, "bootSlotA").primary)
         compare(ui.lastCommit, "")
-        verify(line.visible)
+        compare(line.opacity, 1)
         compare(line.text, "Running v7  ·  Slot B")
         // Malformed 0x24 (zero version) clears unknown identity.
         ui.appIdReply(new Uint8Array([0x24, 1, 1, 2, 0, 0, 0, 0]), Date.now())
         compare(ui.runningSlot, -1)
-        verify(!line.visible)
+        compare(line.opacity, 0)
         // Fresh reply followed by loss of freshness clears identity.
         var t0 = Date.now()
         ui.appIdReply(new Uint8Array([0x24, 1, 0, 3, 5, 0, 0, 0]), t0)
         compare(line.text, "Running v5  ·  Slot A")
         ui.tick(t0 + 10000)
         compare(ui.runningSlot, -1)
-        verify(!line.visible)
+        compare(line.opacity, 0)
         // Loader frame clears cached running identity.
         ui.appIdReply(new Uint8Array([0x24, 1, 1, 4, 9, 0, 0, 0]), Date.now())
-        verify(line.visible)
+        compare(line.opacity, 1)
         ui.statusReply(new Uint8Array(status(3, loader(0, 9))), Date.now())
         compare(ui.runningSlot, -1)
-        verify(!line.visible)
+        compare(line.opacity, 0)
         // Legacy/stock firmware: stops polling after the 2 s window and stays unknown.
         VescIf.connected = false
         VescIf.portConnectedChanged()
@@ -553,7 +567,7 @@ TestCase {
         reply([0x24, 0, 0xff, 0, 0, 0, 0, 0])
         verify(!ui.appIdPolling)
         compare(ui.runningSlot, -1)
-        verify(!line.visible)
+        compare(line.opacity, 0)
         // Older bridge timing out on 0x23 disables identity without dropping bridgeReady.
         VescIf.connected = false
         VescIf.portConnectedChanged()
