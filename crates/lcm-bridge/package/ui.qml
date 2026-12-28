@@ -1272,7 +1272,9 @@ Rectangle {
                                     flat: !primary
                                     Accessible.checkable: true
                                     Accessible.checked: primary
-                                    primary: root.selectedSlot === index
+                                    primary: (root.bootSlotConfirm >= 0 ? root.bootSlotConfirm
+                                              : root.selectedSlot >= 0 ? root.selectedSlot
+                                              : root.runningSlot) === index
                                     objectName: "bootSlot" + root.slotName(index)
                                     onClicked: root.selectSlot(index)
                                 }
@@ -1285,14 +1287,7 @@ Rectangle {
                     visible: root.bootSlotConfirm >= 0 && !root.busy && !root.confirming
                     Layout.fillWidth: true
                     spacing: 8
-                    Copy {
-                        Layout.fillWidth: true
-                        font.pixelSize: 12
-                        color: root.secondary
-                        text: root.bootSlotConfirm >= 0
-                              ? "Restarts into Slot " + root.slotName(root.bootSlotConfirm) + " (bench-ota)."
-                              : ""
-                    }
+                    Item { Layout.fillWidth: true }
                     Action {
                         objectName: "bootSlotCancel"
                         text: "Cancel"
