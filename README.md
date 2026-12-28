@@ -108,14 +108,14 @@ so the last confirmed write alone cannot tell you which slot is running.
 Updated apps also answer a read-only identity query (`Running vN · Slot A/B`)
 from their own verified flash manifest without updating the loader. Legacy
 and stock firmware ignore the query and stay unknown.
-**Next boot** writes a one-boot preference to the last 8 bytes of the
-HK32 data EEPROM (`0x0C00_01B8..0x0C00_01C0`). It requires both the
-updated `lcm-loader` (flashed via ST-Link) and the updated `lcm-bridge`
-`.vescpkg` on the controller. Older loaders or bridges report that an
-update is needed. The choice requires confirmation, expires after 15 s if
-no loader replies, is confirmed only after loader readback, consumed on
-that single boot, and overridden by OTA updates, watchdog fallback, or
-manual button fallback.
+**Next boot** writes a one-boot code (`0x3C`/`0xC3`) to the last byte of
+the HK32 data EEPROM (`0x0C00_01BF`), leaving the lower 447 bytes untouched.
+It requires both the updated `lcm-loader` (flashed via ST-Link) and the
+updated `lcm-bridge` `.vescpkg` on the controller. Older loaders or bridges
+report that an update is needed. The choice requires confirmation, expires
+after 15 s if no loader replies, is confirmed only after loader readback,
+consumed on that single boot, and overridden by OTA updates, watchdog
+fallback, or manual button fallback.
 
 To test the tab without hardware, use Qt Quick Test with the VESC mocks
 in this repository. With `qmltestrunner` on your path, run

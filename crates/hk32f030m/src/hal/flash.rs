@@ -11,6 +11,16 @@ use super::mmio::read;
 use crate::memory::{EEPROM_END, EEPROM_START};
 use crate::regs::{FLASH_CTRL_BASE, FLASH_WRPR_ADDR, flash};
 
+/// Return `true` if `byte` is a recognized erased HK32F030M NVM value (`0xFF` or `0xAA`).
+///
+/// HK32F030M main flash erases to `0xAA` and data EEPROM erases to `0xFF` (or
+/// `0xAA` on some revisions/tools); never assume `0xFF` is the only erased pattern.
+#[inline]
+#[must_use]
+pub const fn is_eeprom_erased_byte(byte: u8) -> bool {
+    byte == 0xff || byte == 0xaa
+}
+
 /// Read a single byte from HK32F030M data EEPROM (`0x0C00_0000..0x0C00_01C0`).
 ///
 /// Returns `None` if `address` lies outside [`EEPROM_START`]..[`EEPROM_END`].
@@ -27,38 +37,11 @@ pub fn eeprom_read_byte(address: u32) -> Option<u8> {
     })
 }
 
-/// Read `out.len()` contiguous bytes from HK32F030M data EEPROM starting at `address`.
-///
-/// Returns `false` without reading if the range escapes [`EEPROM_START`]..[`EEPROM_END`].
-#[inline]
-#[must_use]
-pub fn eeprom_read(address: u32, out: &mut [u8]) -> bool {
-    let Some(len) = u32::try_from(out.len()).ok() else {
-        return false;
-    };
-    let Some(end) = address.checked_add(len) else {
-        return false;
-    };
-    if address < EEPROM_START || end > EEPROM_END {
-        return false;
-    }
-    for (i, dst) in out.iter_mut().enumerate() {
-        let Some(off) = u32::try_from(i).ok() else {
-            return false;
-        };
-        let Some(byte) = eeprom_read_byte(address + off) else {
-            return false;
-        };
-        *dst = byte;
-    }
-    true
-}
-
 /// Wait for `FLASH_SR.BSY` to clear within [`flash::ER_PRG_TIMEOUT`] iterations.
 ///
 /// Returns `true` when idle without `WRPRTERR`, or `false` on timeout or error.
 #[cfg(target_os = "none")]
-#[inline]
+#[inline(never)]
 unsafe fn eeprom_wait_idle() -> bool {
     const SR: u32 = FLASH_CTRL_BASE + flash::SR;
     let mut remaining = flash::ER_PRG_TIMEOUT;
@@ -75,20 +58,41 @@ unsafe fn eeprom_wait_idle() -> bool {
     false
 }
 
-/// Execute `op` with main flash unlocked and guaranteed `FLASH_ECR = 0` and
-/// `FLASH_CR = FLASH_CR_LOCK` cleanup on every exit path.
+/// Shared data-EEPROM byte erase/program core following the vendor sequences
+/// in `HK32F030Mxx_Library_V1.1.6` (`EEPROM_EraseByte` / `EEPROM_ProgramByte`).
 ///
-/// Never touches `FLASH_OPTKEYR` or any Option Byte control bit.
+/// - When `value` is `None`: erases `address` and verifies readback is an
+///   erased NVM value (`0xFF` or `0xAA`).
+/// - When `value` is `Some(want)`: returns `true` immediately without unlocking
+///   if `address` already holds `want`; otherwise always erases `address` first,
+///   verifies an erased readback (`0xFF` or `0xAA`), programs `want`, and
+///   verifies readback equals `want`.
+///
+/// Always clears `FLASH_ECR` and relocks `FLASH_CR` before returning, and never
+/// touches `FLASH_OPTKEYR` or any Option Byte control bit.
 ///
 /// # Safety
 ///
-/// Interrupts must be masked and caller must authorize the EEPROM write.
+/// Interrupts must be masked and caller must authorize EEPROM modification.
 #[cfg(target_os = "none")]
-unsafe fn with_eeprom_unlocked(op: impl FnOnce() -> bool) -> bool {
+#[inline(never)]
+unsafe fn eeprom_update_byte(address: u32, value: Option<u8>) -> bool {
     use super::mmio::write;
     const CR: u32 = FLASH_CTRL_BASE + flash::CR;
     const SR: u32 = FLASH_CTRL_BASE + flash::SR;
+    const AR: u32 = FLASH_CTRL_BASE + flash::AR;
     const ECR: u32 = FLASH_CTRL_BASE + flash::ECR;
+
+    if !(EEPROM_START..EEPROM_END).contains(&address) {
+        return false;
+    }
+    let ptr = core::ptr::without_provenance_mut::<u8>(super::mmio::addr_to_usize(address));
+    // SAFETY: `address` is verified inside memory-mapped data EEPROM.
+    if let Some(want) = value
+        && unsafe { ptr.read_volatile() } == want
+    {
+        return true;
+    }
 
     // SAFETY: accesses HK32F030M flash/EEPROM control registers only; never
     // touches `FLASH_OPTKEYR` or forbidden `FLASH_CR` bits.
@@ -107,146 +111,54 @@ unsafe fn with_eeprom_unlocked(op: impl FnOnce() -> bool) -> bool {
         let ok = if (read(CR) & flash::CR_UNSAFE_AFTER_UNLOCK) != 0 {
             false
         } else {
-            let res = op();
+            write(SR, flash::SR_CLEAR_ALL);
+            write(ECR, flash::ECR_EEPROM_ER);
+            write(AR, address);
+            write(CR, flash::CR_STRT);
+            let mut ok = eeprom_wait_idle();
             write(ECR, 0);
-            res
+            ok = ok && is_eeprom_erased_byte(ptr.read_volatile());
+            if ok && let Some(want) = value {
+                write(SR, flash::SR_CLEAR_ALL);
+                write(ECR, flash::ECR_EEPROM_BPG);
+                ptr.write_volatile(want);
+                ok = eeprom_wait_idle();
+                write(ECR, 0);
+                ok = ok && ptr.read_volatile() == want;
+            }
+            ok
         };
         write(CR, flash::CR_LOCK);
         ok
     }
 }
 
-/// Erase a single byte inside HK32F030M data EEPROM (`0x0C00_0000..0x0C00_01C0`).
-///
-/// Follows the vendor `EEPROM_EraseByte` sequence from `HK32F030Mxx_Library_V1.1.6`:
-/// `FLASH->ECR = EEPROM_ER`, `FLASH->AR = address`, `FLASH->CR = STRT`, wait `!BSY`,
-/// `FLASH->ECR = 0`. Executes from flash (EEPROM is separate from main flash).
-///
-/// # Safety
-///
-/// Caller must hold flash unlock and ensure interrupts are masked.
-#[cfg(target_os = "none")]
-unsafe fn eeprom_erase_byte_unlocked(address: u32) -> bool {
-    use super::mmio::write;
-    const CR: u32 = FLASH_CTRL_BASE + flash::CR;
-    const SR: u32 = FLASH_CTRL_BASE + flash::SR;
-    const AR: u32 = FLASH_CTRL_BASE + flash::AR;
-    const ECR: u32 = FLASH_CTRL_BASE + flash::ECR;
-
-    // SAFETY: caller verified `address` is inside data EEPROM and unlocked flash.
-    unsafe {
-        write(SR, flash::SR_CLEAR_ALL);
-        write(ECR, flash::ECR_EEPROM_ER);
-        write(AR, address);
-        write(CR, flash::CR_STRT);
-        let ok = eeprom_wait_idle();
-        write(ECR, 0);
-        ok
-    }
-}
-
-/// Program a single byte inside HK32F030M data EEPROM (`0x0C00_0000..0x0C00_01C0`).
-///
-/// Follows the vendor `EEPROM_ProgramByte` sequence from `HK32F030Mxx_Library_V1.1.6`:
-/// `FLASH->ECR = EEPROM_BPG`, `*(volatile u8 *)address = value`, wait `!BSY`,
-/// `FLASH->ECR = 0`. Executes from flash (EEPROM is separate from main flash).
-///
-/// # Safety
-///
-/// Caller must hold flash unlock and ensure interrupts are masked.
-#[cfg(target_os = "none")]
-unsafe fn eeprom_program_byte_unlocked(address: u32, value: u8) -> bool {
-    use super::mmio::write;
-    const SR: u32 = FLASH_CTRL_BASE + flash::SR;
-    const ECR: u32 = FLASH_CTRL_BASE + flash::ECR;
-
-    // SAFETY: caller verified `address` is inside data EEPROM and unlocked flash.
-    unsafe {
-        write(SR, flash::SR_CLEAR_ALL);
-        write(ECR, flash::ECR_EEPROM_BPG);
-        core::ptr::without_provenance_mut::<u8>(super::mmio::addr_to_usize(address))
-            .write_volatile(value);
-        let ok = eeprom_wait_idle();
-        write(ECR, 0);
-        ok
-    }
-}
-
-/// Erase one byte in HK32F030M data EEPROM (skipping if already `0xFF`) and
-/// verify the erased value via readback.
+/// Erase one byte in HK32F030M data EEPROM and verify that readback is an
+/// erased NVM value (`0xFF` or `0xAA`).
 ///
 /// # Safety
 ///
 /// Interrupts must be masked and caller must authorize EEPROM modification.
 #[cfg(target_os = "none")]
+#[inline]
 #[must_use]
 pub unsafe fn eeprom_erase_byte(address: u32) -> bool {
-    if !(EEPROM_START..EEPROM_END).contains(&address) {
-        return false;
-    }
-    if eeprom_read_byte(address) == Some(0xff) {
-        return true;
-    }
-    // SAFETY: `address` is inside data EEPROM and interrupts are masked.
-    let ok = unsafe { with_eeprom_unlocked(|| eeprom_erase_byte_unlocked(address)) };
-    ok && eeprom_read_byte(address) == Some(0xff)
+    // SAFETY: caller upholds interrupt masking and EEPROM write authorization.
+    unsafe { eeprom_update_byte(address, None) }
 }
 
-/// Store a record whose first byte is a commit marker. An erased marker
-/// (`0xff`) must be invalid. Keep it erased until the rest reads back correctly.
+/// Write one byte in HK32F030M data EEPROM with duplicate no-write, mandatory
+/// erase-and-verify before programming, and post-program readback verification.
 ///
 /// # Safety
 ///
 /// Interrupts must be masked and caller must authorize EEPROM modification.
 #[cfg(target_os = "none")]
+#[inline]
 #[must_use]
-pub unsafe fn eeprom_write_record(address: u32, data: &[u8]) -> bool {
-    let Some((&marker, body)) = data.split_first() else {
-        return false;
-    };
-    let Some(len) = u32::try_from(data.len()).ok() else {
-        return false;
-    };
-    let Some(end) = address.checked_add(len) else {
-        return false;
-    };
-    if address < EEPROM_START || end > EEPROM_END || marker == 0xff {
-        return false;
-    }
-    if (address..end)
-        .zip(data)
-        .all(|(addr, &want)| eeprom_read_byte(addr) == Some(want))
-    {
-        return true;
-    }
-    // SAFETY: range is verified inside `EEPROM_START..EEPROM_END`, interrupts are
-    // masked, and `with_eeprom_unlocked` always clears `FLASH_ECR` and relocks.
-    unsafe {
-        with_eeprom_unlocked(|| {
-            // A consumed record still contains the previous slot and its CRC.
-            // Restoring the marker early would briefly revive that old choice.
-            if eeprom_read_byte(address) != Some(0xff)
-                && (!eeprom_erase_byte_unlocked(address) || eeprom_read_byte(address) != Some(0xff))
-            {
-                return false;
-            }
-            for (byte_addr, &want) in (address + 1..end).zip(body) {
-                if eeprom_read_byte(byte_addr) == Some(want) {
-                    continue;
-                }
-                if !eeprom_erase_byte_unlocked(byte_addr) {
-                    return false;
-                }
-                if !eeprom_program_byte_unlocked(byte_addr, want)
-                    || eeprom_read_byte(byte_addr) != Some(want)
-                {
-                    return false;
-                }
-            }
-            eeprom_program_byte_unlocked(address, marker)
-                && eeprom_read_byte(address) == Some(marker)
-        })
-    }
+pub unsafe fn eeprom_write_byte(address: u32, value: u8) -> bool {
+    // SAFETY: caller upholds interrupt masking and EEPROM write authorization.
+    unsafe { eeprom_update_byte(address, Some(value)) }
 }
 
 /// Zero-sized proof that `.ramcode` has been copied from ROM into executable

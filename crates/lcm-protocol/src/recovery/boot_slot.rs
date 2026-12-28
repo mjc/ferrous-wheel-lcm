@@ -1,28 +1,35 @@
-//! One-boot EEPROM next-slot record and loader boot-slot wire codec.
+//! One-boot EEPROM next-slot byte and loader boot-slot wire codec.
 //!
-//! Reserves only the final 8 bytes of the 448-byte HK32F030M data EEPROM
-//! (`0x0C00_01B8..0x0C00_01C0`) so lower offsets (such as ALCM settings at
-//! `0x0C00_0000`) remain untouched.
+//! Reserves only the final byte of the 448-byte HK32F030M data EEPROM
+//! (`0x0C00_01BF`) so the lower 447 bytes (`0x0C00_0000..0x0C00_01BF`, such as
+//! ALCM settings at `0x0C00_0000`) remain untouched.
 //!
-//! Record layout (`BOOT_PREF_LEN = 8`):
-//! - `[0..4]`: magic/version tag `b"BTS1"`
-//! - `[4]`: target slot (`0` = Slot A, `1` = Slot B)
-//! - `[5]`: reserved (`0`)
-//! - `[6..8]`: big-endian CRC-16/XMODEM over bytes `[0..6]`, written last so a
-//!   power loss mid-write leaves the record invalid.
+//! Encoding (`BOOT_PREF_LEN = 1`):
+//! - `0x3C` (`0b0011_1100`): Slot A (`SlotId::A`)
+//! - `0xC3` (`0b1100_0011`): Slot B (`SlotId::B`)
+//! - All other 254 values (including erased `0xFF`/`0xAA`, `0x00`, and `0x55`):
+//!   no pending one-boot override (default newest-slot boot).
+//!
+//! `0x3C` and `0xC3` are bitwise complements (Hamming distance 8 between them
+//! and Hamming distance 4 from `0x00`, `0x55`, `0xAA`, and `0xFF`). Before
+//! programming a new choice, `lcm-loader` erases the byte and verifies an erased
+//! value (`0xFF` or `0xAA`) so a power cut between erase and program leaves no
+//! valid selection.
 
 use hk32f030m::memory::{EEPROM_END, EEPROM_START};
 
 use super::{BootCandidates, SlotId, seal_frame};
 
-/// Length in bytes of the one-boot EEPROM record.
-pub const BOOT_PREF_LEN: usize = 8;
-/// Byte offset of the one-boot record inside HK32 data EEPROM (final 8 bytes).
-pub const BOOT_PREF_OFFSET: u32 = (EEPROM_END - EEPROM_START) - 8;
-/// Memory-mapped address of the one-boot record (`0x0C00_01B8`).
+/// Length in bytes of the one-boot EEPROM code.
+pub const BOOT_PREF_LEN: usize = 1;
+/// Byte offset of the one-boot code inside HK32 data EEPROM (final byte, offset 447).
+pub const BOOT_PREF_OFFSET: u32 = (EEPROM_END - EEPROM_START) - 1;
+/// Memory-mapped address of the one-boot code (`0x0C00_01BF`).
 pub const BOOT_PREF_ADDR: u32 = EEPROM_START + BOOT_PREF_OFFSET;
-/// Magic + schema tag for the one-boot EEPROM record.
-pub const BOOT_PREF_MAGIC: [u8; 4] = *b"BTS1";
+/// One-boot EEPROM code selecting Slot A (`0b0011_1100`).
+pub const BOOT_PREF_SLOT_A: u8 = 0x3c;
+/// One-boot EEPROM code selecting Slot B (`0b1100_0011`).
+pub const BOOT_PREF_SLOT_B: u8 = 0xc3;
 
 /// Wire prefix for boot-slot control frames (`[36, 0xf5, b'P', b'V', 2]`).
 /// Distinct from OTA recovery frames (`..., 1`) and `BENCH_REBOOT_FRAME` (`..., 0xfe`).
@@ -40,9 +47,13 @@ pub const BOOT_SLOT_ACK_LEN: usize =
     BOOT_SLOT_ACK_PAYLOAD_LEN + vesc_protocol::SHORT_FRAME_OVERHEAD;
 
 const _: () = {
-    assert!(BOOT_PREF_LEN == 8);
-    assert!(BOOT_PREF_ADDR == 0x0c00_01b8);
-    assert!(BOOT_PREF_ADDR + 8 == EEPROM_END);
+    assert!(BOOT_PREF_LEN == 1);
+    assert!(BOOT_PREF_ADDR == 0x0c00_01bf);
+    assert!(BOOT_PREF_ADDR + 1 == EEPROM_END);
+    assert!(BOOT_PREF_SLOT_A ^ BOOT_PREF_SLOT_B == 0xff);
+    assert!(BOOT_PREF_SLOT_A.count_ones() == 4);
+    assert!((BOOT_PREF_SLOT_A ^ 0xaa).count_ones() == 4);
+    assert!((BOOT_PREF_SLOT_B ^ 0xaa).count_ones() == 4);
     assert!(BOOT_SLOT_SET_LEN == 12);
     assert!(BOOT_SLOT_ACK_LEN == 14);
 };
@@ -140,12 +151,7 @@ pub struct BootSlotAck {
 impl BootSlotAck {
     /// Encode and seal a 14-byte `BOOT_SLOT_ACK` short frame into `out`.
     pub fn encode_into(self, out: &mut [u8; BOOT_SLOT_ACK_LEN]) {
-        let [p0, p1, p2, p3, p4] = BOOT_SLOT_FRAME_PREFIX;
-        out[2] = p0;
-        out[3] = p1;
-        out[4] = p2;
-        out[5] = p3;
-        out[6] = p4;
+        out[2..7].copy_from_slice(&BOOT_SLOT_FRAME_PREFIX);
         out[7] = self.slot;
         out[8] = self.seq;
         out[9] = self.status.as_u8();
@@ -163,12 +169,17 @@ impl BootSlotAck {
 }
 
 const fn has_boot_slot_prefix(bytes: &[u8]) -> bool {
-    bytes.len() >= BOOT_SLOT_FRAME_PREFIX.len()
-        && bytes[0] == BOOT_SLOT_FRAME_PREFIX[0]
-        && bytes[1] == BOOT_SLOT_FRAME_PREFIX[1]
-        && bytes[2] == BOOT_SLOT_FRAME_PREFIX[2]
-        && bytes[3] == BOOT_SLOT_FRAME_PREFIX[3]
-        && bytes[4] == BOOT_SLOT_FRAME_PREFIX[4]
+    if bytes.len() < BOOT_SLOT_FRAME_PREFIX.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < BOOT_SLOT_FRAME_PREFIX.len() {
+        if bytes[i] != BOOT_SLOT_FRAME_PREFIX[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Decode a `BOOT_SLOT_SET` request from an already CRC-validated 7-byte payload.
@@ -185,12 +196,42 @@ pub const fn decode_boot_slot_set_payload(
     })
 }
 
+/// Validate a 12-byte `BOOT_SLOT_SET` frame in place at the start of `buf`,
+/// compute `(status, valid_mask)` via `decide`, and seal the matching 14-byte
+/// `BOOT_SLOT_ACK` frame in place at the start of `buf`.
+///
+/// Reuses the already-validated prefix, `slot`, and `seq` bytes in `buf[2..9]`
+/// so embedded callers avoid redundant copies and stack spills while preserving
+/// byte-for-byte parity with [`BootSlotAck::encode_into`].
+pub fn reply_boot_slot_set_in_place(
+    buf: &mut [u8; BOOT_SLOT_ACK_LEN],
+    decide: impl FnOnce(BootSlotSet) -> (BootSlotStatus, u8),
+) -> Option<BootSlotStatus> {
+    let (frame, _) = buf.split_first_chunk::<BOOT_SLOT_SET_LEN>()?;
+    let req = decode_boot_slot_set(frame)?;
+    let (status, valid_mask) = decide(req);
+    buf[9] = status.as_u8();
+    buf[10] = valid_mask;
+    seal_frame(buf);
+    Some(status)
+}
+
 /// Validate framing, CRC-16, and prefix on a 12-byte `BOOT_SLOT_SET` frame.
 #[must_use]
 pub fn decode_boot_slot_set(frame: &[u8; BOOT_SLOT_SET_LEN]) -> Option<BootSlotSet> {
     let payload: &[u8; BOOT_SLOT_SET_PAYLOAD_LEN] =
         vesc_protocol::parse_short_frame(frame)?.try_into().ok()?;
-    decode_boot_slot_set_payload(payload)
+    if !payload[..BOOT_SLOT_FRAME_PREFIX.len()]
+        .iter()
+        .zip(&BOOT_SLOT_FRAME_PREFIX)
+        .all(|(a, b)| a == b)
+    {
+        return None;
+    }
+    Some(BootSlotSet {
+        slot: payload[5],
+        seq: payload[6],
+    })
 }
 
 /// Decode a `BOOT_SLOT_ACK` reply from an already CRC-validated 9-byte payload.
@@ -220,46 +261,26 @@ pub fn decode_boot_slot_ack(frame: &[u8; BOOT_SLOT_ACK_LEN]) -> Option<BootSlotA
     decode_boot_slot_ack_payload(payload)
 }
 
-/// Encode an 8-byte CRC-16-protected one-boot EEPROM record for `slot`.
+/// Encode the 1-byte high-Hamming-distance one-boot EEPROM code for `slot`.
 #[must_use]
-pub const fn encode_boot_pref(slot: SlotId) -> [u8; BOOT_PREF_LEN] {
-    let body = [
-        BOOT_PREF_MAGIC[0],
-        BOOT_PREF_MAGIC[1],
-        BOOT_PREF_MAGIC[2],
-        BOOT_PREF_MAGIC[3],
-        slot.as_u8(),
-        0,
-    ];
-    let crc = crate::crc(&body).to_be_bytes();
-    [
-        body[0], body[1], body[2], body[3], body[4], body[5], crc[0], crc[1],
-    ]
+pub const fn encode_boot_pref(slot: SlotId) -> u8 {
+    match slot {
+        SlotId::A => BOOT_PREF_SLOT_A,
+        SlotId::B => BOOT_PREF_SLOT_B,
+    }
 }
 
-/// Decode and validate an 8-byte one-boot EEPROM record.
+/// Decode a 1-byte one-boot EEPROM code.
 ///
-/// Returns `None` for erased (`0xFF`/`0x00`/`0xAA`), torn, corrupt, wrong-magic,
-/// nonzero-reserved, or invalid-slot records.
+/// Returns `None` for all values other than [`BOOT_PREF_SLOT_A`] (`0x3C`) and
+/// [`BOOT_PREF_SLOT_B`] (`0xC3`), including erased (`0xFF`/`0xAA`), `0x00`,
+/// `0x55`, and any torn/corrupt byte.
 #[must_use]
-pub const fn decode_boot_pref(bytes: &[u8; BOOT_PREF_LEN]) -> Option<SlotId> {
-    if bytes[0] != BOOT_PREF_MAGIC[0]
-        || bytes[1] != BOOT_PREF_MAGIC[1]
-        || bytes[2] != BOOT_PREF_MAGIC[2]
-        || bytes[3] != BOOT_PREF_MAGIC[3]
-        || bytes[5] != 0
-    {
-        return None;
-    }
-    let Some(slot) = SlotId::try_from_u8(bytes[4]) else {
-        return None;
-    };
-    let body = [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]];
-    let stored = u16::from_be_bytes([bytes[6], bytes[7]]);
-    if crate::crc(&body) == stored {
-        Some(slot)
-    } else {
-        None
+pub const fn decode_boot_pref(raw: u8) -> Option<SlotId> {
+    match raw {
+        BOOT_PREF_SLOT_A => Some(SlotId::A),
+        BOOT_PREF_SLOT_B => Some(SlotId::B),
+        _ => None,
     }
 }
 
@@ -285,42 +306,29 @@ mod tests {
     use crate::recovery::{ImageVersion, VerifiedSlot};
 
     #[test]
-    fn boot_pref_roundtrips_and_rejects_corrupt_torn_and_invalid_records() {
-        for slot in [SlotId::A, SlotId::B] {
-            let encoded = encode_boot_pref(slot);
-            assert_eq!(decode_boot_pref(&encoded), Some(slot));
+    fn boot_pref_roundtrips_and_rejects_all_other_254_values() {
+        assert_eq!(encode_boot_pref(SlotId::A), BOOT_PREF_SLOT_A);
+        assert_eq!(encode_boot_pref(SlotId::B), BOOT_PREF_SLOT_B);
+        assert_eq!(decode_boot_pref(BOOT_PREF_SLOT_A), Some(SlotId::A));
+        assert_eq!(decode_boot_pref(BOOT_PREF_SLOT_B), Some(SlotId::B));
 
-            // Single-bit flip in every byte fails validation.
-            for idx in 0..BOOT_PREF_LEN {
-                let mut flipped = encoded;
-                flipped[idx] ^= 1;
-                assert_eq!(decode_boot_pref(&flipped), None, "bit flip at {idx}");
-            }
+        // Complementary 8-bit distance between A and B; 4-bit distance from common blank fills.
+        assert_eq!((BOOT_PREF_SLOT_A ^ BOOT_PREF_SLOT_B).count_ones(), 8);
+        for blank in [0x00u8, 0x55, 0xaa, 0xff] {
+            assert_eq!(decode_boot_pref(blank), None);
+            assert_eq!((BOOT_PREF_SLOT_A ^ blank).count_ones(), 4);
+            assert_eq!((BOOT_PREF_SLOT_B ^ blank).count_ones(), 4);
         }
 
-        // Erased / blank patterns always decode as None.
-        for fill in [0x00, 0xaa, 0xff] {
-            assert_eq!(decode_boot_pref(&[fill; BOOT_PREF_LEN]), None);
+        // Every other byte value decodes to None.
+        for raw in 0u8..=u8::MAX {
+            let expected = match raw {
+                BOOT_PREF_SLOT_A => Some(SlotId::A),
+                BOOT_PREF_SLOT_B => Some(SlotId::B),
+                _ => None,
+            };
+            assert_eq!(decode_boot_pref(raw), expected, "raw={raw:#04x}");
         }
-
-        // Torn transition from A to B before CRC update fails validation.
-        let mut torn = encode_boot_pref(SlotId::A);
-        torn[4] = SlotId::B.as_u8();
-        assert_eq!(decode_boot_pref(&torn), None);
-
-        // Invalid slot with valid CRC still rejected.
-        let mut bad_slot = [b'B', b'T', b'S', b'1', 2, 0, 0, 0];
-        let crc = crate::crc(&bad_slot[..6]).to_be_bytes();
-        bad_slot[6] = crc[0];
-        bad_slot[7] = crc[1];
-        assert_eq!(decode_boot_pref(&bad_slot), None);
-
-        // Non-zero reserved byte with valid CRC still rejected.
-        let mut bad_rsv = [b'B', b'T', b'S', b'1', 0, 1, 0, 0];
-        let crc = crate::crc(&bad_rsv[..6]).to_be_bytes();
-        bad_rsv[6] = crc[0];
-        bad_rsv[7] = crc[1];
-        assert_eq!(decode_boot_pref(&bad_rsv), None);
     }
 
     #[test]
@@ -355,6 +363,22 @@ mod tests {
         };
         let ack_frame = ack.encode();
         assert_eq!(decode_boot_slot_ack(&ack_frame), Some(ack));
+
+        let mut in_place = [0u8; BOOT_SLOT_ACK_LEN];
+        in_place[..BOOT_SLOT_SET_LEN].copy_from_slice(&frame);
+        let status = reply_boot_slot_set_in_place(&mut in_place, |seen| {
+            assert_eq!(seen, req);
+            (BootSlotStatus::Ok, 0b11)
+        });
+        assert_eq!(status, Some(BootSlotStatus::Ok));
+        assert_eq!(in_place, ack_frame);
+
+        let mut bad_in_place = [0u8; BOOT_SLOT_ACK_LEN];
+        bad_in_place[..BOOT_SLOT_SET_LEN].copy_from_slice(&bad_prefix);
+        assert_eq!(
+            reply_boot_slot_set_in_place(&mut bad_in_place, |_| unreachable!()),
+            None
+        );
 
         let mut bad_status = ack_frame;
         bad_status[9] = 4;

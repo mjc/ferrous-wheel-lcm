@@ -218,9 +218,11 @@ struct FaultInjection {
     txe_stall_at_poll: Option<usize>,
     stop_after_ticks: Option<u32>,
     eeprom_init: Option<[u8; EEPROM_BYTES]>,
+    eeprom_erased_byte: Option<u8>,
     boot_slot_reqs: Vec<BootSlotSet>,
     eeprom_fail_write: bool,
     eeprom_fail_erase: bool,
+    eeprom_cut_after_erases: Option<usize>,
     eeprom_cut_after_writes: Option<usize>,
     query_app_id_at_poll: Option<usize>,
 }
@@ -271,8 +273,11 @@ struct EmuState {
     flash_ecr: u32,
     eeprom_erases: usize,
     eeprom_writes: usize,
+    eeprom_erased_byte: u8,
+    eeprom_revert: Option<(u64, u8)>,
     eeprom_fail_write: bool,
     eeprom_fail_erase: bool,
+    eeprom_cut_after_erases: Option<usize>,
     eeprom_cut_after_writes: Option<usize>,
     boot_slot_reqs: VecDeque<BootSlotSet>,
     boot_slot_acks: Vec<BootSlotAck>,
@@ -495,8 +500,11 @@ fn run_emulation_inner(
         flash_ecr: 0,
         eeprom_erases: 0,
         eeprom_writes: 0,
+        eeprom_erased_byte: faults.eeprom_erased_byte.unwrap_or(0xff),
+        eeprom_revert: None,
         eeprom_fail_write: faults.eeprom_fail_write,
         eeprom_fail_erase: faults.eeprom_fail_erase,
+        eeprom_cut_after_erases: faults.eeprom_cut_after_erases,
         eeprom_cut_after_writes: faults.eeprom_cut_after_writes,
         boot_slot_reqs: faults.boot_slot_reqs.into(),
         boot_slot_acks: Vec::new(),
@@ -613,6 +621,10 @@ fn run_emulation_inner(
         0xe000_ffff,
         |uc, _mem_type, addr, _size, _value| {
             let pc_now = uc.reg_read(RegisterARM::PC).expect("read PC");
+            if let Some((revert_addr, byte)) = uc.get_data_mut().eeprom_revert.take() {
+                uc.mem_write(revert_addr, &[byte])
+                    .expect("restore failed EEPROM byte");
+            }
             let st = uc.get_data_mut();
             if (ROM + 8192..ROM + 16_384).contains(&pc_now) {
                 if st.iwdg_enabled && !st.iwdg_initial_reload_seen {
@@ -1067,10 +1079,17 @@ fn run_emulation_inner(
                     }
                     let st = uc.get_data_mut();
                     st.eeprom_erases += 1;
-                    if st.eeprom_fail_erase {
+                    let fail_erase = st.eeprom_fail_erase;
+                    let erased_byte = st.eeprom_erased_byte;
+                    let cut_now = st.eeprom_cut_after_erases == Some(st.eeprom_erases);
+                    if fail_erase {
                         st.flash_sr |= flash::SR_ERR_MASK;
                     } else {
-                        uc.mem_write(dest, &[0xff]).expect("erase EEPROM byte");
+                        uc.mem_write(dest, &[erased_byte])
+                            .expect("erase EEPROM byte");
+                    }
+                    if cut_now {
+                        let _ = uc.emu_stop();
                     }
                 }
                 if val32 == (flash::CR_PER | flash::CR_STRT) {
@@ -1108,12 +1127,16 @@ fn run_emulation_inner(
                     "EEPROM write without FLASH_ECR.EEPROM_BPG"
                 );
                 assert_eq!(size, 1, "HK32 EEPROM writes must be single bytes");
+                let mut prev = [0u8; 1];
+                uc.mem_read(addr, &mut prev).expect("read prior EEPROM byte");
                 let st = uc.get_data_mut();
                 st.eeprom_writes += 1;
                 if st.eeprom_fail_write {
                     st.flash_sr |= flash::SR_ERR_MASK;
-                    // Return false so Unicorn does not commit the failed byte.
-                    return false;
+                    // `MEM_WRITE` fires before Unicorn commits the store; record
+                    // the prior value so `MEM_WRITE_AFTER` restores it cleanly.
+                    st.eeprom_revert = Some((addr, prev[0]));
+                    return true;
                 }
                 if st.eeprom_cut_after_writes == Some(st.eeprom_writes) {
                     let _ = uc.emu_stop();
@@ -1293,6 +1316,11 @@ fn run_emulation_inner(
     cpu.emu_start(u64::from(pc), 0, 0, 30_000_000)
         .expect("emulate Cortex-M0 firmware");
 
+    if let Some((revert_addr, byte)) = cpu.get_data_mut().eeprom_revert.take() {
+        cpu.mem_write(revert_addr, &[byte])
+            .expect("restore failed EEPROM byte");
+    }
+
     let mut out = [0u8; FLASH_SIZE];
     cpu.mem_read(ROM, &mut out).expect("read final flash");
     let mut eeprom_out = [0u8; EEPROM_BYTES];
@@ -1344,6 +1372,8 @@ fn run_emulation_inner(
 
     if let Some(cut) = cfg.cut_at_halfword {
         assert_eq!(st.writes, cut);
+    } else if let Some(cut) = faults.eeprom_cut_after_erases {
+        assert_eq!(st.eeprom_erases, cut);
     } else if let Some(cut) = faults.eeprom_cut_after_writes {
         assert_eq!(st.eeprom_writes, cut);
     } else if faults.txe_stall_immediate || faults.txe_stall_at_poll.is_some() {
@@ -2090,86 +2120,103 @@ fn eeprom_one_boot_selector_honors_once_preserves_unrelated_and_reverts() {
     let slot_b_v2 = pkg(SlotId::B, 2, &app_b);
     dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b_v2);
 
-    let mut eeprom = [0x5au8; EEPROM_BYTES];
-    let pref_start = BOOT_PREF_OFFSET as usize;
-    eeprom[pref_start..pref_start + BOOT_PREF_LEN].fill(0xff);
+    let pref_idx = BOOT_PREF_OFFSET as usize;
+    assert_eq!(pref_idx, EEPROM_BYTES - 1);
 
-    // 1. Select older Slot A (0) during maintenance: ACK x3, consume, boot A without IWDG.
-    let (st, after_flash) = run_emulation_inner(
-        &dual,
-        RunConfig {
-            expected_slot: 0,
-            update_images: None,
-            cut_at_halfword: None,
-            protected: true,
-            iwdg_reset: false,
-            hold_ms: Some(4000),
-            expect_iwdg: false,
-            uart_fault_trace: false,
-        },
-        FaultInjection {
-            eeprom_init: Some(eeprom),
-            boot_slot_reqs: vec![BootSlotSet { slot: 0, seq: 1 }],
-            ..FaultInjection::default()
-        },
-    );
-    assert_eq!(after_flash, dual);
-    assert_eq!(st.flash_ecr, 0);
-    assert!(!st.flash_unlocked);
-    assert_eq!(st.boot_slot_acks.len(), 3);
-    assert!(st.boot_slot_acks.iter().all(|ack| {
-        ack.slot == 0 && ack.seq == 1 && ack.status == BootSlotStatus::Ok && ack.valid_mask == 0b11
-    }));
-    assert_eq!(&st.eeprom_out[..pref_start], &eeprom[..pref_start]);
-    let pref_after: [u8; BOOT_PREF_LEN] = st.eeprom_out[pref_start..].try_into().unwrap();
-    assert_eq!(decode_boot_pref(&pref_after), None);
+    // Exercise both HK32 erased NVM patterns (0xFF and 0xAA).
+    for erased_byte in [0xffu8, 0xaa] {
+        let mut eeprom = [0x5au8; EEPROM_BYTES];
+        eeprom[pref_idx] = erased_byte;
 
-    // 2. Subsequent normal boot reverts to newest Slot B (with IWDG armed) and avoids EEPROM writes.
-    let (st2, _) = run_emulation_inner(
-        &dual,
-        RunConfig {
-            expected_slot: 1,
-            update_images: None,
-            cut_at_halfword: None,
-            protected: true,
-            iwdg_reset: false,
-            hold_ms: None,
-            expect_iwdg: true,
-            uart_fault_trace: false,
-        },
-        FaultInjection {
-            eeprom_init: Some(st.eeprom_out),
-            ..FaultInjection::default()
-        },
-    );
-    assert_eq!(st2.eeprom_erases, 0);
-    assert_eq!(st2.eeprom_writes, 0);
-    assert_eq!(&st2.eeprom_out[..pref_start], &eeprom[..pref_start]);
+        // 1. Select older Slot A (0) during maintenance: erase+program, ACK x3,
+        // consume via erase, boot A without IWDG. Lower 447 bytes stay intact.
+        let (st, after_flash) = run_emulation_inner(
+            &dual,
+            RunConfig {
+                expected_slot: 0,
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: Some(4000),
+                expect_iwdg: false,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                eeprom_init: Some(eeprom),
+                eeprom_erased_byte: Some(erased_byte),
+                boot_slot_reqs: vec![BootSlotSet { slot: 0, seq: 1 }],
+                ..FaultInjection::default()
+            },
+        );
+        assert_eq!(after_flash, dual);
+        assert_eq!(st.flash_ecr, 0);
+        assert!(!st.flash_unlocked);
+        assert_eq!(st.eeprom_erases, 2, "erased_byte={erased_byte:#04x}");
+        assert_eq!(st.eeprom_writes, 1, "erased_byte={erased_byte:#04x}");
+        assert_eq!(st.boot_slot_acks.len(), 3);
+        assert!(st.boot_slot_acks.iter().all(|ack| {
+            ack.slot == 0
+                && ack.seq == 1
+                && ack.status == BootSlotStatus::Ok
+                && ack.valid_mask == 0b11
+        }));
+        assert_eq!(&st.eeprom_out[..pref_idx], &eeprom[..pref_idx]);
+        assert_eq!(st.eeprom_out[pref_idx], erased_byte);
+        assert_eq!(decode_boot_pref(st.eeprom_out[pref_idx]), None);
 
-    // 3. Selecting newer Slot B explicitly boots Slot B WITH IWDG armed and clears EEPROM.
-    let (st3, _) = run_emulation_inner(
-        &dual,
-        RunConfig {
-            expected_slot: 1,
-            update_images: None,
-            cut_at_halfword: None,
-            protected: true,
-            iwdg_reset: false,
-            hold_ms: Some(4000),
-            expect_iwdg: true,
-            uart_fault_trace: false,
-        },
-        FaultInjection {
-            eeprom_init: Some(eeprom),
-            boot_slot_reqs: vec![BootSlotSet { slot: 1, seq: 2 }],
-            ..FaultInjection::default()
-        },
-    );
-    assert!(st3.boot_slot_acks.iter().all(|ack| {
-        ack.slot == 1 && ack.seq == 2 && ack.status == BootSlotStatus::Ok && ack.valid_mask == 0b11
-    }));
-    let pref_after3: [u8; BOOT_PREF_LEN] = st3.eeprom_out[pref_start..].try_into().unwrap();
-    assert_eq!(decode_boot_pref(&pref_after3), None);
+        // 2. Subsequent normal boot reverts to newest Slot B (with IWDG armed) and avoids EEPROM writes.
+        let (st2, _) = run_emulation_inner(
+            &dual,
+            RunConfig {
+                expected_slot: 1,
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: None,
+                expect_iwdg: true,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                eeprom_init: Some(st.eeprom_out),
+                eeprom_erased_byte: Some(erased_byte),
+                ..FaultInjection::default()
+            },
+        );
+        assert_eq!(st2.eeprom_erases, 0);
+        assert_eq!(st2.eeprom_writes, 0);
+        assert_eq!(&st2.eeprom_out[..pref_idx], &eeprom[..pref_idx]);
+
+        // 3. Selecting newer Slot B explicitly boots Slot B WITH IWDG armed and clears EEPROM.
+        let (st3, _) = run_emulation_inner(
+            &dual,
+            RunConfig {
+                expected_slot: 1,
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: Some(4000),
+                expect_iwdg: true,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                eeprom_init: Some(eeprom),
+                eeprom_erased_byte: Some(erased_byte),
+                boot_slot_reqs: vec![BootSlotSet { slot: 1, seq: 2 }],
+                ..FaultInjection::default()
+            },
+        );
+        assert!(st3.boot_slot_acks.iter().all(|ack| {
+            ack.slot == 1
+                && ack.seq == 2
+                && ack.status == BootSlotStatus::Ok
+                && ack.valid_mask == 0b11
+        }));
+        assert_eq!(st3.eeprom_out[pref_idx], erased_byte);
+        assert_eq!(decode_boot_pref(st3.eeprom_out[pref_idx]), None);
+    }
 }
 
 #[test]
@@ -2179,11 +2226,11 @@ fn eeprom_duplicate_invalid_protected_and_ota_override() {
     let mut dual = build_factory_image(&loader, 1, &app_a);
     let slot_b_v2 = pkg(SlotId::B, 2, &app_b);
     dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b_v2);
-    let pref_start = BOOT_PREF_OFFSET as usize;
+    let pref_idx = BOOT_PREF_OFFSET as usize;
 
     // 1. Duplicate write (Slot A already stored in EEPROM): skip write, only 1 erase on consume.
     let mut dup_eeprom = [0x5au8; EEPROM_BYTES];
-    dup_eeprom[pref_start..].copy_from_slice(&encode_boot_pref(SlotId::A));
+    dup_eeprom[pref_idx] = encode_boot_pref(SlotId::A);
     let (dup_st, _) = run_emulation_inner(
         &dual,
         RunConfig {
@@ -2203,14 +2250,15 @@ fn eeprom_duplicate_invalid_protected_and_ota_override() {
         },
     );
     assert_eq!(dup_st.eeprom_writes, 0);
-    assert_eq!(dup_st.eeprom_erases, 1); // single byte-0 erase to consume after boot ack
+    assert_eq!(dup_st.eeprom_erases, 1); // single byte erase to consume after boot ack
+    assert_eq!(&dup_st.eeprom_out[..pref_idx], &dup_eeprom[..pref_idx]);
     assert!(dup_st.boot_slot_acks.iter().all(|ack| {
         ack.slot == 0 && ack.seq == 3 && ack.status == BootSlotStatus::Ok && ack.valid_mask == 0b11
     }));
 
     // 2. Invalid/empty slot B and out-of-range slot 2 on single-slot image reply InvalidSlot.
     let mut eeprom = [0x5au8; EEPROM_BYTES];
-    eeprom[pref_start..].fill(0xff);
+    eeprom[pref_idx] = 0xff;
     let (inv_st, _) = run_emulation_inner(
         &single,
         RunConfig {
@@ -2270,10 +2318,10 @@ fn eeprom_duplicate_invalid_protected_and_ota_override() {
             && ack.valid_mask == 0b11
     }));
 
-    // 4. OTA install clears pending EEPROM Slot A preference and boots newest v3 in Slot A.
+    // 4. OTA install clears pending EEPROM Slot B preference and boots newest v3 in Slot A.
     let v3_slots: Slots = [pkg(SlotId::A, 3, &app_a), pkg(SlotId::B, 3, &app_b)];
     let mut pending_b = [0x5au8; EEPROM_BYTES];
-    pending_b[pref_start..].copy_from_slice(&encode_boot_pref(SlotId::B));
+    pending_b[pref_idx] = encode_boot_pref(SlotId::B);
     let (ota_st, _) = run_emulation_inner(
         &dual,
         RunConfig {
@@ -2292,22 +2340,23 @@ fn eeprom_duplicate_invalid_protected_and_ota_override() {
         },
     );
     assert_eq!(ota_st.writes, 2048);
-    let pref_after_ota: [u8; BOOT_PREF_LEN] = ota_st.eeprom_out[pref_start..].try_into().unwrap();
-    assert_eq!(decode_boot_pref(&pref_after_ota), None);
+    assert_eq!(decode_boot_pref(ota_st.eeprom_out[pref_idx]), None);
+    assert_eq!(&ota_st.eeprom_out[..pref_idx], &pending_b[..pref_idx]);
 }
 
 #[test]
-fn interrupted_reselection_cannot_revive_a_consumed_slot() {
+fn interrupted_reselection_and_non_erased_overwrite_safety() {
     let (loader, app_a, app_b) = load_or_build_binaries();
     let mut dual = build_factory_image(&loader, 1, &app_a);
     dual[LOADER_SIZE + SLOT_SIZE..].copy_from_slice(&pkg(SlotId::B, 2, &app_b));
-    let start = BOOT_PREF_OFFSET as usize;
-    let mut eeprom = [0x5a; EEPROM_BYTES];
-    eeprom[start..].copy_from_slice(&encode_boot_pref(SlotId::A));
-    eeprom[start] = 0xff; // Slot A was already consumed.
-    // Only the slot, two CRC bytes and magic byte need programming.
-    for cut in 1..=4 {
-        let (st, flash) = run_emulation_inner(
+    let pref_idx = BOOT_PREF_OFFSET as usize;
+
+    // 1. Power cut after erasing an unconsumed Slot A choice and before programming
+    // Slot B leaves an erased byte (tested for both 0xFF and 0xAA) and cannot revive Slot A.
+    for erased_byte in [0xffu8, 0xaa] {
+        let mut eeprom = [0x5a; EEPROM_BYTES];
+        eeprom[pref_idx] = encode_boot_pref(SlotId::A);
+        let (cut_st, flash) = run_emulation_inner(
             &dual,
             RunConfig {
                 expected_slot: 1,
@@ -2321,20 +2370,117 @@ fn interrupted_reselection_cannot_revive_a_consumed_slot() {
             },
             FaultInjection {
                 eeprom_init: Some(eeprom),
+                eeprom_erased_byte: Some(erased_byte),
                 boot_slot_reqs: vec![BootSlotSet { slot: 1, seq: 11 }],
-                eeprom_cut_after_writes: Some(cut),
+                eeprom_cut_after_erases: Some(1),
                 ..FaultInjection::default()
             },
         );
         assert_eq!(flash, dual);
-        assert_eq!(&st.eeprom_out[..start], &eeprom[..start]);
-        let pref = st.eeprom_out[start..].try_into().unwrap();
-        assert_eq!(
-            decode_boot_pref(pref),
-            (cut == 4).then_some(SlotId::B),
-            "cut {cut}"
+        assert_eq!(cut_st.eeprom_writes, 0);
+        assert_eq!(&cut_st.eeprom_out[..pref_idx], &eeprom[..pref_idx]);
+        assert_eq!(cut_st.eeprom_out[pref_idx], erased_byte);
+        assert_eq!(decode_boot_pref(cut_st.eeprom_out[pref_idx]), None);
+
+        // Rebooting after the cut boots default newest Slot B without touching EEPROM.
+        let (reboot_st, _) = run_emulation_inner(
+            &dual,
+            RunConfig {
+                expected_slot: 1,
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: None,
+                expect_iwdg: true,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                eeprom_init: Some(cut_st.eeprom_out),
+                eeprom_erased_byte: Some(erased_byte),
+                ..FaultInjection::default()
+            },
         );
+        assert_eq!(reboot_st.eeprom_erases, 0);
+        assert_eq!(reboot_st.eeprom_writes, 0);
     }
+
+    // 2. Programming over a non-matching byte ALWAYS erases first — including
+    // stale 0xAA on a 0xFF-erasing chip, 0xFF on a 0xAA-erasing chip, or corrupt data.
+    for (initial_byte, erased_byte) in [
+        (0xaau8, 0xffu8),
+        (0xff, 0xaa),
+        (0x00, 0xff),
+        (0x55, 0xaa),
+        (0x3d, 0xff),
+    ] {
+        let mut eeprom = [0x5a; EEPROM_BYTES];
+        eeprom[pref_idx] = initial_byte;
+        let (st, _) = run_emulation_inner(
+            &dual,
+            RunConfig {
+                expected_slot: 0,
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: Some(4000),
+                expect_iwdg: false,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                eeprom_init: Some(eeprom),
+                eeprom_erased_byte: Some(erased_byte),
+                boot_slot_reqs: vec![BootSlotSet { slot: 0, seq: 12 }],
+                ..FaultInjection::default()
+            },
+        );
+        // 1 erase before programming + 1 erase on consume.
+        assert_eq!(
+            st.eeprom_erases, 2,
+            "initial={initial_byte:#04x} erased={erased_byte:#04x}"
+        );
+        assert_eq!(st.eeprom_writes, 1);
+        assert_eq!(&st.eeprom_out[..pref_idx], &eeprom[..pref_idx]);
+        assert!(st.boot_slot_acks.iter().all(|ack| {
+            ack.slot == 0
+                && ack.seq == 12
+                && ack.status == BootSlotStatus::Ok
+                && ack.valid_mask == 0b11
+        }));
+    }
+
+    // 3. If erasing an old choice fails before programming a new one, the loader
+    // MUST NOT program over the non-erased byte and must reply WriteFailed.
+    let mut old_a = [0x5a; EEPROM_BYTES];
+    old_a[pref_idx] = encode_boot_pref(SlotId::A);
+    let (fail_er_st, _) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 1,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: Some(4000),
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            eeprom_init: Some(old_a),
+            boot_slot_reqs: vec![BootSlotSet { slot: 1, seq: 13 }],
+            eeprom_fail_erase: true,
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(fail_er_st.eeprom_writes, 0);
+    assert!(!fail_er_st.flash_unlocked && fail_er_st.flash_ecr == 0);
+    assert!(fail_er_st.boot_slot_acks.iter().all(|ack| {
+        ack.slot == 1
+            && ack.seq == 13
+            && ack.status == BootSlotStatus::WriteFailed
+            && ack.valid_mask == 0b11
+    }));
 }
 
 #[test]
@@ -2343,53 +2489,37 @@ fn eeprom_torn_corrupt_write_error_and_recovery_overrides() {
     let mut dual = build_factory_image(&loader, 1, &app_a);
     let slot_b_v2 = pkg(SlotId::B, 2, &app_b);
     dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b_v2);
-    let pref_start = BOOT_PREF_OFFSET as usize;
+    let pref_idx = BOOT_PREF_OFFSET as usize;
 
-    // 1. Torn EEPROM write (cut after 5th byte, before trailing CRC) falls back to newest Slot B.
-    let mut eeprom = [0x5au8; EEPROM_BYTES];
-    eeprom[pref_start..].fill(0xff);
-    let (torn_st, _) = run_emulation_inner(
-        &dual,
-        RunConfig {
-            expected_slot: 0,
-            update_images: None,
-            cut_at_halfword: None,
-            protected: true,
-            iwdg_reset: false,
-            hold_ms: Some(4000),
-            expect_iwdg: false,
-            uart_fault_trace: false,
-        },
-        FaultInjection {
-            eeprom_init: Some(eeprom),
-            boot_slot_reqs: vec![BootSlotSet { slot: 0, seq: 7 }],
-            eeprom_cut_after_writes: Some(5),
-            ..FaultInjection::default()
-        },
-    );
-    let torn_pref: [u8; BOOT_PREF_LEN] = torn_st.eeprom_out[pref_start..].try_into().unwrap();
-    assert_eq!(decode_boot_pref(&torn_pref), None);
-    let (reboot_st, _) = run_emulation_inner(
-        &dual,
-        RunConfig {
-            expected_slot: 1,
-            update_images: None,
-            cut_at_halfword: None,
-            protected: true,
-            iwdg_reset: false,
-            hold_ms: None,
-            expect_iwdg: true,
-            uart_fault_trace: false,
-        },
-        FaultInjection {
-            eeprom_init: Some(torn_st.eeprom_out),
-            ..FaultInjection::default()
-        },
-    );
-    assert_eq!(reboot_st.eeprom_erases, 0);
-    assert_eq!(reboot_st.eeprom_writes, 0);
+    // 1. Corrupt / partial / invalid EEPROM bytes fall back to newest Slot B without writes.
+    for invalid in [0x00u8, 0x3d, 0x55, 0x7c, 0xaa, 0xc2, 0xe3, 0xff] {
+        let mut corrupt = [0x5au8; EEPROM_BYTES];
+        corrupt[pref_idx] = invalid;
+        let (reboot_st, _) = run_emulation_inner(
+            &dual,
+            RunConfig {
+                expected_slot: 1,
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: None,
+                expect_iwdg: true,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                eeprom_init: Some(corrupt),
+                ..FaultInjection::default()
+            },
+        );
+        assert_eq!(reboot_st.eeprom_erases, 0, "invalid={invalid:#04x}");
+        assert_eq!(reboot_st.eeprom_writes, 0, "invalid={invalid:#04x}");
+        assert_eq!(&reboot_st.eeprom_out[..pref_idx], &corrupt[..pref_idx]);
+    }
 
     // 2. Write failure replies WriteFailed, clears FLASH_ECR, relocks flash, and boots newest Slot B.
+    let mut eeprom = [0x5au8; EEPROM_BYTES];
+    eeprom[pref_idx] = 0xff;
     let (fail_st, _) = run_emulation_inner(
         &dual,
         RunConfig {
@@ -2410,6 +2540,7 @@ fn eeprom_torn_corrupt_write_error_and_recovery_overrides() {
         },
     );
     assert!(!fail_st.flash_unlocked && fail_st.flash_ecr == 0);
+    assert_eq!(fail_st.eeprom_out[pref_idx], 0xff);
     assert!(fail_st.boot_slot_acks.iter().all(|ack| {
         ack.slot == 0
             && ack.seq == 8
@@ -2419,7 +2550,7 @@ fn eeprom_torn_corrupt_write_error_and_recovery_overrides() {
 
     // 3. Un-clearable valid EEPROM override must NOT trap the board in Slot A; boots newest Slot B.
     let mut stuck_eeprom = [0x5au8; EEPROM_BYTES];
-    stuck_eeprom[pref_start..].copy_from_slice(&encode_boot_pref(SlotId::A));
+    stuck_eeprom[pref_idx] = encode_boot_pref(SlotId::A);
     let (stuck_st, _) = run_emulation_inner(
         &dual,
         RunConfig {
@@ -2440,9 +2571,9 @@ fn eeprom_torn_corrupt_write_error_and_recovery_overrides() {
     );
     assert!(!stuck_st.flash_unlocked && stuck_st.flash_ecr == 0);
 
-    // 4. IWDG reset and manual 2 s fallback override a pending Slot B EEPROM record.
+    // 4. IWDG reset and manual 2 s fallback override a pending Slot B EEPROM byte without erasing it.
     let mut pending_b = [0x5au8; EEPROM_BYTES];
-    pending_b[pref_start..].copy_from_slice(&encode_boot_pref(SlotId::B));
+    pending_b[pref_idx] = encode_boot_pref(SlotId::B);
     for (iwdg_reset, hold_ms) in [(true, None), (false, Some(2000))] {
         let (rec_st, _) = run_emulation_inner(
             &dual,
@@ -2463,6 +2594,7 @@ fn eeprom_torn_corrupt_write_error_and_recovery_overrides() {
         );
         assert_eq!(rec_st.eeprom_erases, 0);
         assert_eq!(rec_st.eeprom_writes, 0);
+        assert_eq!(rec_st.eeprom_out[pref_idx], encode_boot_pref(SlotId::B));
     }
 }
 

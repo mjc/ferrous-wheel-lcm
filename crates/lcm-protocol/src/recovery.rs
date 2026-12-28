@@ -171,11 +171,12 @@ pub use app_id::{
 };
 
 pub use boot_slot::{
-    BOOT_PREF_ADDR, BOOT_PREF_LEN, BOOT_PREF_MAGIC, BOOT_PREF_OFFSET, BOOT_SLOT_ACK_LEN,
-    BOOT_SLOT_ACK_PAYLOAD_LEN, BOOT_SLOT_FRAME_PREFIX, BOOT_SLOT_SET_LEN,
+    BOOT_PREF_ADDR, BOOT_PREF_LEN, BOOT_PREF_OFFSET, BOOT_PREF_SLOT_A, BOOT_PREF_SLOT_B,
+    BOOT_SLOT_ACK_LEN, BOOT_SLOT_ACK_PAYLOAD_LEN, BOOT_SLOT_FRAME_PREFIX, BOOT_SLOT_SET_LEN,
     BOOT_SLOT_SET_PAYLOAD_LEN, BootSlotAck, BootSlotSet, BootSlotStatus, decode_boot_pref,
     decode_boot_slot_ack, decode_boot_slot_ack_payload, decode_boot_slot_set,
-    decode_boot_slot_set_payload, encode_boot_pref, slot_is_valid, valid_slot_mask,
+    decode_boot_slot_set_payload, encode_boot_pref, reply_boot_slot_set_in_place, slot_is_valid,
+    valid_slot_mask,
 };
 
 pub use frame::{
