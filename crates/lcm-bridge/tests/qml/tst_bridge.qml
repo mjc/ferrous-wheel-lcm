@@ -231,4 +231,119 @@ TestCase {
         ui.tick(ui.sentAt + 3001)
         verify(!ui.bridgeReady && !ui.live)
     }
+    function test_reconnectReconcilesDone() {
+        probe(0, 6)
+        request(0x10)
+        reply([0x10,0])
+        for (var i = 0; i < 32; ++i) {
+            request(0x11)
+            reply([0x11,i])
+        }
+        request(0x12)
+        // Lose contact after sending CMD_OTA_ARM (before ack arrives).
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        verify(ui.failed && !ui.writeConfirmed)
+        verify(ui.pendingTx !== null)
+        // Reconnect and check bridge before re-uploading.
+        VescIf.connected = true
+        VescIf.portConnectedChanged()
+        request(1)
+        reply(status(5, poll))
+        ui.confirming = true
+        ui.startUpload()
+        request(0x13)
+        reply(ota(4, 0, 32, 7))
+        compare(ui.phase, "check")
+        verify(ui.writeConfirmed)
+        verify(ui.pendingTx === null)
+        verify(ui.lastCommit.indexOf("Slot A") >= 0)
+        compare(VescIf.sent.length, 0)
+    }
+    function test_armRejectionClearsPendingTx() {
+        probe(1, 6)
+        request(0x10)
+        reply([0x10,0])
+        for (var i = 0; i < 32; ++i) {
+            request(0x11)
+            reply([0x11,i])
+        }
+        request(0x12)
+        reply([0x12,3])
+        verify(ui.failed)
+        verify(ui.pendingTx === null)
+    }
+    function test_watchExistingArmedBridge() {
+        begin(2)
+        compare(ui.bridgeTxState, 2)
+        compare(ui.bridgeTxSlot, 1)
+        ui.watchBridge()
+        compare(ui.phase, "flash")
+        verify(ui.watchingExisting)
+        request(0x13)
+        reply(ota(4, 1, 32, 9))
+        compare(ui.phase, "check")
+        verify(!ui.writeConfirmed)
+        verify(ui.lastCommit.indexOf("Slot B") >= 0)
+        verify(ui.lastCommit.indexOf("v9") >= 0)
+        compare(ui.bridgeTxState, 0)
+    }
+    function test_clearArmedAndSendingBridge() {
+        begin(2)
+        compare(ui.bridgeTxState, 2)
+        ui.clearBridge()
+        compare(Array.from(request(0x04)), [0x04])
+        reply([0x04,0])
+        compare(ui.bridgeTxState, 0)
+        verify(!ui.failed)
+
+        // Sending requires a second confirmation click before resetting.
+        ui.confirming = true
+        ui.startUpload()
+        request(0x13)
+        reply(ota(3, 1, 12, 0))
+        compare(ui.bridgeTxState, 3)
+        ui.clearBridge()
+        verify(ui.confirmClear)
+        compare(VescIf.sent.length, 0)
+        ui.clearBridge()
+        compare(Array.from(request(0x04)), [0x04])
+        reply([0x04,0])
+        compare(ui.bridgeTxState, 0)
+        verify(!ui.confirmClear)
+    }
+    function test_flashWaitsForFreshAppBeforeReboot() {
+        probe(0, 6)
+        request(0x10)
+        reply([0x10,0])
+        for (var i = 0; i < 32; ++i) {
+            request(0x11)
+            reply([0x11,i])
+        }
+        request(0x12)
+        reply([0x12,0])
+        // Immediate Armed reply must not fire reboot while the loader window may still be active.
+        request(0x13)
+        reply(ota(2, 0, 0, 0))
+        compare(ui.attempts, 0)
+        verify(!ui.checkAppForReboot)
+        // After the 2.5 s grace period, check CMD_STATUS for fresh app traffic first.
+        ui.lastRebootAt = Date.now() - 2600
+        request(0x13)
+        reply(ota(2, 0, 0, 0))
+        verify(ui.checkAppForReboot)
+        // First status reply establishes baseline (not fresh) -> no reboot yet.
+        request(1)
+        reply(status(4, poll))
+        verify(ui.checkAppForReboot)
+        compare(ui.attempts, 0)
+        // Next status reply shows fresh app frame -> sends reboot once, returns to 0x13 polling.
+        request(1)
+        reply(status(5, poll))
+        compare(Array.from(request(2)), [2,2,5,36,245,80,86,254,86,188,3])
+        reply([2,10])
+        compare(ui.attempts, 1)
+        verify(!ui.checkAppForReboot)
+        request(0x13)
+    }
 }

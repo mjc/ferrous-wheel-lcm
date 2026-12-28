@@ -76,9 +76,13 @@ Use only trusted files for your board. The tab checks the layout and CRCs.
 It cannot verify the signer or identify your board model.
 
 Select **Install…** and confirm the version. The tab requests a restart on
-bench firmware. For manual maintenance, hold the power button at startup
-until the LED turns solid green, then release it. The loader picks the
-destination. Keep power connected through the write and the app check.
+bench firmware, then waits for fresh app traffic before requesting another
+restart if staging outlasted the loader’s short boot window. For manual
+maintenance, hold the power button at startup until the LED turns solid green,
+then release it. The loader picks the destination. Keep power connected through
+the write and the app check. If contact drops after arming, reconnecting lets
+you reconcile a confirmed write or **Watch update** / **Clear bridge** on an
+active transfer.
 
 **Run check** watches for fresh app polls for four seconds. It also runs
 after the loader confirms a write. A fallback app can still send polls,

@@ -41,6 +41,13 @@ Rectangle {
     property int writes: 0
     property string lastCommit
     property bool writeConfirmed: false
+    property var pendingTx: null
+    property int bridgeTxState: 0
+    property int bridgeTxSlot: -1
+    property bool confirmClear: false
+    property bool watchingExisting: false
+    property double lastRebootAt: 0
+    property bool checkAppForReboot: false
     property bool bridgeReady: false
     property string linkState: "Waiting for the bridge"
     property double frames: -1
@@ -105,6 +112,7 @@ Rectangle {
             fileError = "The slot images failed validation. Export a fresh file."
             return
         }
+        if (pendingTx && pendingTx.version !== v) pendingTx = null
         fileError = ""
         filename = path.split("/").pop()
         image = bytes
@@ -114,9 +122,48 @@ Rectangle {
     function finish(text, error) {
         phase = "idle"
         pending = 0
+        checkAppForReboot = false
         message = text
         failed = error
         nextPoll = 0
+    }
+    function clearBridgeState() {
+        bridgeTxState = 0
+        bridgeTxSlot = -1
+        confirmClear = false
+    }
+    function watchBridge() {
+        if (busy || !connected || !bridgeReady || bridgeTxState < 2 || bridgeTxSlot < 0) return
+        confirming = false
+        confirmClear = false
+        var matchesPending = !!pendingTx && pendingTx.slot === bridgeTxSlot
+        watchingExisting = !matchesPending
+        targetSlot = bridgeTxSlot
+        phase = "flash"
+        var now = Date.now()
+        deadline = now + 30000
+        lastRebootAt = now
+        attempts = 0
+        checkAppForReboot = false
+        failed = false
+        message = bridgeTxState === 3 ? "Watching slot " + slotName(targetSlot) + " write. Keep power on."
+                                      : "Watching armed slot " + slotName(targetSlot) + " update. Keep power on."
+        nextPoll = 0
+    }
+    function clearBridge() {
+        if (busy || !connected || !bridgeReady || bridgeTxState < 2) return
+        if (bridgeTxState === 3 && !confirmClear) {
+            confirmClear = true
+            message = "Write is in progress. Clearing stops the bridge only; keep power on."
+            failed = true
+            return
+        }
+        confirmClear = false
+        phase = "reset"
+        failed = false
+        deadline = Date.now() + 5000
+        message = "Clearing the bridge…"
+        send([0x04])
     }
     function resetLink() {
         confirming = bridgeReady = live = false
@@ -144,6 +191,9 @@ Rectangle {
     function startUpload() {
         if (busy || !connected || !bridgeReady || !image || writeConfirmed || !confirming) return
         confirming = false
+        clearBridgeState()
+        watchingExisting = false
+        checkAppForReboot = false
         phase = "preflight"
         page = writes = attempts = 0
         targetSlot = -1
@@ -164,6 +214,7 @@ Rectangle {
         if (busy && now >= deadline) {
             if (phase === "check") finish("App traffic did not stay steady for 4 seconds. Check the UART link.", true)
             else if (phase === "probe") finish("No loader reply. Start in maintenance mode and retry.", true)
+            else if (phase === "reset") finish("Bridge reset unconfirmed. Check the connection.", true)
             else finish("Update unconfirmed. Keep power on and check the bridge.", true)
             return
         }
@@ -176,7 +227,8 @@ Rectangle {
         }
         if (now < nextPoll) return
         nextPoll = now + (busy ? 200 : 750)
-        send([phase === "flash" || phase === "preflight" ? 0x13 : 1])
+        if (phase === "reset") return
+        send([phase === "preflight" || (phase === "flash" && !checkAppForReboot) ? 0x13 : 1])
     }
     function reboot() {
         ++attempts
@@ -228,12 +280,23 @@ Rectangle {
                         + (previous ? "  ·  current v" + previous : "")
                 send([0x10, targetSlot, version, version >>> 8, version >>> 16, version >>> 24])
             } else if (app && attempts < 6) reboot()
+        } else if (phase === "flash" && checkAppForReboot) {
+            if (loader && fresh) {
+                checkAppForReboot = false
+            } else if (app && fresh && !watchingExisting && attempts < 6) {
+                checkAppForReboot = false
+                lastRebootAt = now
+                reboot()
+            } else if (!app) {
+                checkAppForReboot = false
+            }
         }
     }
     function sendPage() {
         var start = targetSlot * 4096
         if (page === 32) {
             var sum = crc(image, start, start + 4096, 0)
+            pendingTx = { slot: targetSlot, version: version }
             send([0x12, sum >> 8, sum & 255])
             return
         }
@@ -244,7 +307,7 @@ Rectangle {
         packet.set(image.subarray(start, start + 128), 2)
         send(packet)
     }
-    function progressReply(b) {
+    function progressReply(b, now) {
         if (b.length !== 14 || b[1] > 5 || b[2] > 1) {
             finish("Unexpected bridge status. Check the package.", true)
             return
@@ -252,51 +315,104 @@ Rectangle {
         var state = b[1]
         if (phase === "preflight") {
             if (state === 2 || state === 3) {
-                finish("The bridge already has an update armed or in progress. Keep power on.", true)
+                bridgeTxState = state
+                bridgeTxSlot = b[2]
+                writes = b[3]
+                confirmClear = false
+                finish(state === 3
+                       ? "Slot " + slotName(b[2]) + " write is in progress (" + b[3] + " sent). Watch it finish or clear the bridge."
+                       : "Slot " + slotName(b[2]) + " update is already armed. Watch it finish or clear the bridge.", true)
                 return
             }
+            clearBridgeState()
+            if (state === 4 && pendingTx && b[2] === pendingTx.slot
+                    && u32(b, 10) === pendingTx.version && b[3] >= 32) {
+                targetSlot = pendingTx.slot
+                writes = b[3]
+                writeConfirmed = true
+                lastCommit = "Slot " + slotName(pendingTx.slot) + "  ·  v" + pendingTx.version
+                pendingTx = null
+                startCheck()
+                return
+            }
+            if (state === 5 && pendingTx && b[2] === pendingTx.slot) {
+                pendingTx = null
+                finish("Previous slot " + slotName(b[2]) + " update failed. Check the board before retrying.", true)
+                return
+            }
+            pendingTx = null
             phase = "probe"
             frames = -1
             message = "Waiting for the loader to choose a slot…"
             return
         }
         if (b[2] !== targetSlot || state < 2 || state === 5) {
+            clearBridgeState()
+            pendingTx = null
+            watchingExisting = false
             finish("Transfer stopped. Check the slot and version before retrying.", true)
             return
         }
         writes = b[3]
-        if (state === 3) message = "Writing slot " + slotName(targetSlot) + ". Keep power on."
+        if (state === 3) {
+            checkAppForReboot = false
+            message = "Writing slot " + slotName(targetSlot) + ". Keep power on."
+        }
         if (state === 4) {
-            if (u32(b, 10) !== version || writes < 32) {
+            var confirmedVer = u32(b, 10)
+            var expectedVer = watchingExisting ? confirmedVer
+                            : pendingTx && pendingTx.slot === targetSlot ? pendingTx.version : version
+            clearBridgeState()
+            if (!confirmedVer || confirmedVer !== expectedVer || writes < 32) {
+                pendingTx = null
+                watchingExisting = false
                 finish("The loader confirmation didn’t match this update.", true)
                 return
             }
-            writeConfirmed = true
-            lastCommit = "Slot " + slotName(targetSlot) + "  ·  v" + version
+            lastCommit = "Slot " + slotName(targetSlot) + "  ·  v" + confirmedVer
+            if (!watchingExisting) writeConfirmed = true
+            pendingTx = null
+            watchingExisting = false
             startCheck()
-        } else if (state === 2 && !writes && attempts < 6) reboot()
+        } else if (state === 2 && !writes && !watchingExisting && attempts < 6
+                   && now - lastRebootAt >= 2500) {
+            checkAppForReboot = true
+        }
     }
     function receive(data) {
         var b = new Uint8Array(data)
         if (!pending || b[0] !== pending) return
-        if (Date.now() - sentAt >= 3000 || (busy && Date.now() >= deadline)) {
-            tick(Date.now())
+        var now = Date.now()
+        if (now - sentAt >= 3000 || (busy && now >= deadline)) {
+            tick(now)
             return
         }
         pending = 0
-        if (b[0] === 1) return statusReply(b, Date.now())
-        if (b[0] === 0x13) return progressReply(b)
+        if (b[0] === 1) return statusReply(b, now)
+        if (b[0] === 0x13) return progressReply(b, now)
         var expected = b[0] === 2 ? 10 : b[0] === 0x11 ? page : 0
         if (b.length !== 2 || b[1] !== expected) {
+            if (b[0] === 0x12) pendingTx = null
             finish("Bridge rejected the request. Check the connection and retry.", true)
             return
         }
         if (b[0] === 2) return
+        if (b[0] === 0x04) {
+            clearBridgeState()
+            pendingTx = null
+            watchingExisting = false
+            finish("Bridge cleared.", false)
+            return
+        }
         if (b[0] === 0x12) {
             phase = "flash"
             message = "Waiting for slot " + slotName(targetSlot) + ". Keep power on."
-            deadline = Date.now() + 30000
+            deadline = now + 30000
+            lastRebootAt = now
             attempts = 0
+            frames = -1
+            checkAppForReboot = false
+            watchingExisting = false
             live = false
             linkState = "Waiting for app traffic"
         } else {
@@ -317,8 +433,10 @@ Rectangle {
             root.selectedSlot = -1
             root.writeConfirmed = false
             root.lastCommit = ""
+            root.clearBridgeState()
+            root.watchingExisting = false
             root.confirming = false
-            root.finish(root.busy ? "Connection changed. Check the board before retrying." : "", root.busy)
+            root.finish(root.busy ? "Connection changed. Reconnect to check the bridge." : "", root.busy)
         }
     }
     Timer {
@@ -718,7 +836,39 @@ Rectangle {
                           : root.fileError || "Choose an .lcm file for this board. The loader selects the inactive slot."
                 }
                 RowLayout {
-                    visible: !root.busy && !root.writeConfirmed
+                    visible: !root.busy && root.bridgeTxState >= 2
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Action {
+                        objectName: "watchBridge"
+                        Layout.fillWidth: true
+                        visible: !root.confirmClear
+                        text: "Watch update"
+                        symbol: "pulse"
+                        primary: true
+                        enabled: root.connected && root.bridgeReady
+                        onClicked: root.watchBridge()
+                    }
+                    Action {
+                        objectName: "clearBridge"
+                        Layout.fillWidth: root.confirmClear
+                        text: root.confirmClear ? "Confirm clear" : "Clear bridge"
+                        enabled: root.connected && root.bridgeReady
+                        onClicked: root.clearBridge()
+                    }
+                    Action {
+                        objectName: "cancelClear"
+                        visible: root.confirmClear
+                        text: "Cancel"
+                        onClicked: {
+                            root.confirmClear = false
+                            root.message = ""
+                            root.failed = false
+                        }
+                    }
+                }
+                RowLayout {
+                    visible: !root.busy && !root.writeConfirmed && root.bridgeTxState < 2
                     Layout.fillWidth: true
                     spacing: 8
                     Action {
@@ -737,7 +887,7 @@ Rectangle {
                         text: root.confirming ? "Cancel" : "Install v" + root.version + "…"
                         symbol: root.confirming ? "" : "upload"
                         primary: !root.confirming
-                        enabled: root.connected && root.bridgeReady && !!root.image && !root.busy && !root.writeConfirmed
+                        enabled: root.connected && root.bridgeReady && !!root.image && !root.busy && !root.writeConfirmed && root.bridgeTxState < 2
                         onClicked: root.confirming = !root.confirming
                     }
                 }
