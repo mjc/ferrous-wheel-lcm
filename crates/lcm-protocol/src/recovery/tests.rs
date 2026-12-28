@@ -1,7 +1,5 @@
 use super::*;
 use core::fmt::Write as _;
-use hmac::{Mac, SimpleHmac};
-use sha2::Sha256;
 
 struct StackFmt {
     buf: [u8; 128],
@@ -37,12 +35,6 @@ fn display_non_empty(value: &impl core::fmt::Display) -> bool {
     !out.as_str().is_empty()
 }
 
-const KEY: [u8; 32] = [7; 32];
-
-fn provisioned_key() -> ProvisionedKey {
-    ProvisionedKey::try_new(KEY).unwrap()
-}
-
 fn ver(version: u32) -> ImageVersion {
     ImageVersion::try_new(version).unwrap()
 }
@@ -58,10 +50,6 @@ fn fixture(slot: u8, version: u32) -> [u8; SLOT_SIZE] {
     meta[8..12].copy_from_slice(&base.to_le_bytes());
     meta[12..16].copy_from_slice(&version.to_le_bytes());
     meta[16..20].copy_from_slice(&u32::try_from(MIN_APP_LEN).unwrap().to_le_bytes());
-    let mut mac = SimpleHmac::<Sha256>::new_from_slice(&KEY).unwrap();
-    mac.update(&meta[..MANIFEST_FIELDS_LEN]);
-    mac.update(app_slice);
-    meta[MANIFEST_FIELDS_LEN..MANIFEST_HEADER_LEN].copy_from_slice(&mac.finalize().into_bytes());
     let app: &[u8; APP_BODY_SIZE] = (&*app_slice).try_into().unwrap();
     let fields: &[u8; MANIFEST_FIELDS_LEN] = meta[..MANIFEST_FIELDS_LEN].try_into().unwrap();
     let crc = manifest::image_crc(fields, app);
@@ -110,11 +98,11 @@ fn raw_sealed_response(
 #[test]
 fn highest_verified_slot_wins() {
     let mut slots = [fixture(0, 7), fixture(1, 9)];
-    assert_eq!(selected(&KEY, &slots), Some((1, 9)));
+    assert_eq!(selected(&slots), Some((1, 9)));
     slots[1][192] ^= 1;
-    assert_eq!(selected(&KEY, &slots), Some((0, 7)));
+    assert_eq!(selected(&slots), Some((0, 7)));
     slots.swap(0, 1);
-    assert_eq!(selected(&KEY, &slots), None);
+    assert_eq!(selected(&slots), None);
 }
 
 #[test]
@@ -125,12 +113,6 @@ fn inspect_slots_covers_empty_invalid_single_dual_tied_and_wrapping() {
     let mut corrupt_b = fixture(1, 6);
     corrupt_b[SLOT_SIZE - 1] ^= 1;
 
-    // Unprovisioned key always yields Empty.
-    assert_eq!(
-        inspect_slots(&[0u8; 32], &[fixture(0, 1), fixture(1, 2)]),
-        BootCandidates::Empty
-    );
-
     // Empty / invalid combinations.
     for slots in [
         [erased, erased],
@@ -138,30 +120,30 @@ fn inspect_slots_covers_empty_invalid_single_dual_tied_and_wrapping() {
         [erased, corrupt_b],
         [corrupt_a, corrupt_b],
     ] {
-        assert_eq!(inspect_slots(&KEY, &slots), BootCandidates::Empty);
-        assert_eq!(selected(&KEY, &slots), None);
-        assert_eq!(fallback(&KEY, &slots), None);
+        assert_eq!(inspect_slots(&slots), BootCandidates::Empty);
+        assert_eq!(selected(&slots), None);
+        assert_eq!(fallback(&slots), None);
     }
 
     // Single valid slot.
-    let only_a = inspect_slots(&KEY, &[fixture(0, 4), erased]);
+    let only_a = inspect_slots(&[fixture(0, 4), erased]);
     assert_eq!(
         only_a.primary().map(|s| (s.id(), s.version().get())),
         Some((SlotId::A, 4))
     );
     assert_eq!(only_a.fallback(), None);
-    assert_eq!(fallback(&KEY, &[fixture(0, 4), erased]), None);
+    assert_eq!(fallback(&[fixture(0, 4), erased]), None);
 
-    let only_b = inspect_slots(&KEY, &[corrupt_a, fixture(1, 8)]);
+    let only_b = inspect_slots(&[corrupt_a, fixture(1, 8)]);
     assert_eq!(
         only_b.primary().map(|s| (s.id(), s.version().get())),
         Some((SlotId::B, 8))
     );
     assert_eq!(only_b.fallback(), None);
-    assert_eq!(fallback(&KEY, &[corrupt_a, fixture(1, 8)]), None);
+    assert_eq!(fallback(&[corrupt_a, fixture(1, 8)]), None);
 
     // Dual valid slots ordered both ways.
-    let a_newer = inspect_slots(&KEY, &[fixture(0, 10), fixture(1, 9)]);
+    let a_newer = inspect_slots(&[fixture(0, 10), fixture(1, 9)]);
     assert_eq!(
         (
             a_newer.primary().map(|s| (s.id(), s.version().get())),
@@ -170,7 +152,7 @@ fn inspect_slots_covers_empty_invalid_single_dual_tied_and_wrapping() {
         (Some((SlotId::A, 10)), Some((SlotId::B, 9)))
     );
 
-    let b_newer = inspect_slots(&KEY, &[fixture(0, 9), fixture(1, 10)]);
+    let b_newer = inspect_slots(&[fixture(0, 9), fixture(1, 10)]);
     assert_eq!(
         (
             b_newer.primary().map(|s| (s.id(), s.version().get())),
@@ -180,7 +162,7 @@ fn inspect_slots_covers_empty_invalid_single_dual_tied_and_wrapping() {
     );
 
     // Tie: slot A wins as primary, slot B is fallback.
-    let tied = inspect_slots(&KEY, &[fixture(0, 7), fixture(1, 7)]);
+    let tied = inspect_slots(&[fixture(0, 7), fixture(1, 7)]);
     assert_eq!(
         (
             tied.primary().map(|s| (s.id(), s.version().get())),
@@ -188,32 +170,26 @@ fn inspect_slots_covers_empty_invalid_single_dual_tied_and_wrapping() {
         ),
         (Some((SlotId::A, 7)), Some((SlotId::B, 7)))
     );
-    assert_eq!(
-        selected(&KEY, &[fixture(0, 7), fixture(1, 7)]),
-        Some((0, 7))
-    );
-    assert_eq!(
-        fallback(&KEY, &[fixture(0, 7), fixture(1, 7)]),
-        Some((1, 7))
-    );
+    assert_eq!(selected(&[fixture(0, 7), fixture(1, 7)]), Some((0, 7)));
+    assert_eq!(fallback(&[fixture(0, 7), fixture(1, 7)]), Some((1, 7)));
 
     // Exact half-space ambiguity (diff == 0x8000_0000): slot A stays primary.
     let half_a = [fixture(0, 1), fixture(1, 0x8000_0001)];
-    assert_eq!(selected(&KEY, &half_a), Some((0, 1)));
-    assert_eq!(fallback(&KEY, &half_a), Some((1, 0x8000_0001)));
+    assert_eq!(selected(&half_a), Some((0, 1)));
+    assert_eq!(fallback(&half_a), Some((1, 0x8000_0001)));
 
     let half_b = [fixture(0, 0x8000_0001), fixture(1, 1)];
-    assert_eq!(selected(&KEY, &half_b), Some((0, 0x8000_0001)));
-    assert_eq!(fallback(&KEY, &half_b), Some((1, 1)));
+    assert_eq!(selected(&half_b), Some((0, 0x8000_0001)));
+    assert_eq!(fallback(&half_b), Some((1, 1)));
 
     // Wrapping u32::MAX -> 1 both directions.
     let wrap_ab = [fixture(0, u32::MAX), fixture(1, 1)];
-    assert_eq!(selected(&KEY, &wrap_ab), Some((1, 1)));
-    assert_eq!(fallback(&KEY, &wrap_ab), Some((0, u32::MAX)));
+    assert_eq!(selected(&wrap_ab), Some((1, 1)));
+    assert_eq!(fallback(&wrap_ab), Some((0, u32::MAX)));
 
     let wrap_ba = [fixture(0, 1), fixture(1, u32::MAX)];
-    assert_eq!(selected(&KEY, &wrap_ba), Some((0, 1)));
-    assert_eq!(fallback(&KEY, &wrap_ba), Some((1, u32::MAX)));
+    assert_eq!(selected(&wrap_ba), Some((0, 1)));
+    assert_eq!(fallback(&wrap_ba), Some((1, u32::MAX)));
 }
 
 #[test]
@@ -278,9 +254,6 @@ fn layout_vocabulary_validates_all_raw_bytes() {
     assert_eq!(PageIndex::try_new(DONE_PAGE_INDEX), None);
     assert_eq!(RequestedPage::try_from_u8(DONE_PAGE_INDEX), None);
     assert_eq!(ImageVersion::try_new(0), None);
-    assert_eq!(ProvisionedKey::try_new([0u8; 32]), None);
-    assert_eq!(ProvisionedKey::try_new([0xaa; 32]), None);
-    assert_eq!(ProvisionedKey::try_new([0xff; 32]), None);
     assert_eq!(SlotId::try_from_u8(2), None);
     assert_eq!(ImageVersion::option_to_raw(None), 0);
     assert_eq!(ImageVersion::option_to_raw(ImageVersion::try_new(42)), 42);
@@ -310,8 +283,8 @@ fn is_newer_wraps_with_strictly_antisymmetric_half_space() {
 
     let forward = [fixture(0, u32::MAX), fixture(1, 1)];
     let reversed = [fixture(0, 1), fixture(1, u32::MAX)];
-    assert_eq!(selected(&KEY, &forward), Some((1, 1)));
-    assert_eq!(selected(&KEY, &reversed), Some((0, 1)));
+    assert_eq!(selected(&forward), Some((1, 1)));
+    assert_eq!(selected(&reversed), Some((0, 1)));
 }
 
 #[test]
@@ -328,11 +301,6 @@ fn odd_length_app_rejects_reset_vector_at_final_byte() {
         meta[8..12].copy_from_slice(&base.to_le_bytes());
         meta[12..16].copy_from_slice(&1u32.to_le_bytes());
         meta[16..20].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
-        let mut mac = SimpleHmac::<Sha256>::new_from_slice(&KEY).unwrap();
-        mac.update(&meta[..MANIFEST_FIELDS_LEN]);
-        mac.update(app_slice);
-        meta[MANIFEST_FIELDS_LEN..MANIFEST_HEADER_LEN]
-            .copy_from_slice(&mac.finalize().into_bytes());
         let app: &[u8; APP_BODY_SIZE] = (&*app_slice).try_into().unwrap();
         let fields: &[u8; MANIFEST_FIELDS_LEN] = meta[..MANIFEST_FIELDS_LEN].try_into().unwrap();
         let crc = manifest::image_crc(fields, app);
@@ -343,13 +311,13 @@ fn odd_length_app_rejects_reset_vector_at_final_byte() {
     // Last byte offset (MIN_APP_LEN) cannot hold a 2-byte Thumb instruction.
     let at_final_byte = make_odd_slot(u32::try_from(MIN_APP_LEN).unwrap());
     assert_eq!(
-        inspect_slots(&KEY, &[at_final_byte, erased]),
+        inspect_slots(&[at_final_byte, erased]),
         BootCandidates::Empty
     );
 
     // Two bytes before the end (VECTORS_LEN) fits a 2-byte Thumb instruction.
     let fits = make_odd_slot(u32::try_from(VECTORS_LEN).unwrap());
-    assert_eq!(selected(&KEY, &[fits, erased]), Some((0, 1)));
+    assert_eq!(selected(&[fits, erased]), Some((0, 1)));
 }
 
 #[test]
@@ -573,17 +541,12 @@ fn borrowed_slot_and_manifest_views_match_raw_offsets() {
         &raw[APP_BODY_SIZE..APP_BODY_SIZE + MANIFEST_FIELDS_LEN]
     );
     assert_eq!(
-        manifest.tag(),
-        &raw[APP_BODY_SIZE + MANIFEST_FIELDS_LEN..APP_BODY_SIZE + MANIFEST_HEADER_LEN]
-    );
-    assert_eq!(
         manifest.commit_crc(),
         u16::from_be_bytes([raw[SLOT_SIZE - 2], raw[SLOT_SIZE - 1]])
     );
 
     let pending = PendingManifest::from_page(view.manifest_page());
     assert_eq!(pending.header_fields(), manifest.fields());
-    assert_eq!(pending.tag(), manifest.tag());
     assert_eq!(pending.commit_crc(), manifest.commit_crc());
     assert_eq!(pending.to_commit_page(), *view.manifest_page());
 }
@@ -596,14 +559,13 @@ fn transfer_wraps_from_u32_max_to_one() {
         writes: 0,
         cut: 0,
     };
-    let mut session = Transfer::start(&KEY, &flash.slots).unwrap();
-    assert!(session.confirm(&KEY).is_none());
+    let mut session = Transfer::start(&flash.slots).unwrap();
+    assert!(session.confirm().is_none());
     assert!(session.installed().is_none());
-    let key = provisioned_key();
     let (result, final_frame) = loop {
         let poll = session.request();
-        let frame = reply(&key, &images, &poll).unwrap().unwrap();
-        let step = session.accept(&KEY, &mut flash, &frame);
+        let frame = reply(&images, &poll).unwrap().unwrap();
+        let step = session.accept(&mut flash, &frame);
         if step != Step::Next {
             break (step, frame);
         }
@@ -611,20 +573,20 @@ fn transfer_wraps_from_u32_max_to_one() {
     let Step::Installed(installed) = result else {
         panic!("expected Step::Installed, got {result:?}");
     };
-    assert_eq!(selected(&KEY, &flash.slots), Some((0, 1)));
+    assert_eq!(selected(&flash.slots), Some((0, 1)));
     assert_eq!(session.installed(), Some(installed));
     assert_eq!(installed.slot, SlotId::A);
     assert_eq!(installed.version.get(), 1);
     let mut confirm_buf = [0u8; CONFIRM_LEN];
     installed.encode_into(&mut confirm_buf);
-    assert_eq!(Some(confirm_buf), session.confirm(&KEY));
+    assert_eq!(Some(confirm_buf), session.confirm());
 
     // A delayed duplicate of the last page cannot write again or change the completion.
     let writes = flash.writes;
-    assert_eq!(session.accept(&KEY, &mut flash, &final_frame), Step::Retry);
+    assert_eq!(session.accept(&mut flash, &final_frame), Step::Retry);
     assert_eq!(flash.writes, writes);
     assert_eq!(session.request(), raw_sealed_request(0, DONE_PAGE_INDEX, 1));
-    assert_eq!(session.confirm(&KEY), Some(confirm_buf));
+    assert_eq!(session.confirm(), Some(confirm_buf));
 
     // Half-space jump (u32::MAX -> 0x7fff_ffff) is rejected.
     let half_space = [fixture(0, 0x7fff_ffff), fixture(1, 0x7fff_ffff)];
@@ -633,42 +595,40 @@ fn transfer_wraps_from_u32_max_to_one() {
         writes: 0,
         cut: 0,
     };
-    let session = Transfer::start(&KEY, &flash_max.slots).unwrap();
+    let session = Transfer::start(&flash_max.slots).unwrap();
     assert_eq!(
-        reply(&key, &half_space, &session.request()),
+        reply(&half_space, &session.request()),
         Err(SendError::NonIncreasingVersion)
     );
 
     // Rollback (1 -> u32::MAX) is rejected.
     let rollback = [fixture(0, u32::MAX), fixture(1, u32::MAX)];
-    let session = Transfer::start(&KEY, &flash.slots).unwrap();
+    let session = Transfer::start(&flash.slots).unwrap();
     assert_eq!(
-        reply(&key, &rollback, &session.request()),
+        reply(&rollback, &session.request()),
         Err(SendError::NonIncreasingVersion)
     );
 }
 
 #[test]
 fn sender_requires_valid_crc_framed_confirm_after_all_pages() {
-    let key = provisioned_key();
-    let other_key = ProvisionedKey::try_new([9; 32]).unwrap();
     let images = [fixture(0, 10), fixture(1, 10)];
     let mut flash = Flash {
         slots: [fixture(0, 8), fixture(1, 9)],
         writes: 0,
         cut: 0,
     };
-    let mut session = Transfer::start(&KEY, &flash.slots).unwrap();
+    let mut session = Transfer::start(&flash.slots).unwrap();
     let mut sender = Sender::default();
     let mut premature_confirm = None;
     let confirm = loop {
         let poll = session.request();
-        assert!(session.confirm(&KEY).is_none());
+        assert!(session.confirm().is_none());
         assert!(session.installed().is_none());
-        let SendStep::Write(frame) = sender.respond(&key, &images, &poll).unwrap() else {
+        let SendStep::Write(frame) = sender.respond(&images, &poll).unwrap() else {
             panic!("expected write");
         };
-        let step = session.accept(&KEY, &mut flash, &frame);
+        let step = session.accept(&mut flash, &frame);
         if let Step::Installed(confirm) = step {
             break confirm.encode();
         }
@@ -679,23 +639,17 @@ fn sender_requires_valid_crc_framed_confirm_after_all_pages() {
             fake[7] = 0;
             fake[8] = DONE_PAGE_INDEX;
             fake[9..13].copy_from_slice(&10u32.to_le_bytes());
-            let tag = sign(
-                &KEY,
-                &fake[2..13],
-                &images[0][APP_BODY_SIZE + 20..APP_BODY_SIZE + 52],
-            );
-            fake[13..45].copy_from_slice(&tag);
             seal_frame(&mut fake);
             premature_confirm = Some(fake);
         }
     };
-    // Unauthenticated 16-byte DONE is ignored even after all pages are served.
+    // 16-byte DONE is ignored even after all pages are served.
     assert!(matches!(
-        sender.respond(&key, &images, &session.request()),
+        sender.respond(&images, &session.request()),
         Ok(SendStep::Ignore)
     ));
-    // Valid 48-byte CRC-framed CONFIRM passes (tag bytes are zeroed; host image is HMAC-verified).
-    assert!(sender.confirm(&key, &images, &confirm));
+    // Valid 48-byte CRC-framed CONFIRM passes (tag bytes are zeroed).
+    assert!(sender.confirm(&images, &confirm));
     // Flipping framing, header, or CRC bytes fails (tag bytes are ignored).
     for i in (0..13).chain(45..CONFIRM_LEN) {
         let mut bad = confirm;
@@ -703,35 +657,32 @@ fn sender_requires_valid_crc_framed_confirm_after_all_pages() {
         if (2..CONFIRM_LEN - 3).contains(&i) {
             seal_frame(&mut bad);
         }
-        assert!(!sender.confirm(&key, &images, &bad), "byte {i}");
+        assert!(!sender.confirm(&images, &bad), "byte {i}");
     }
-    // Wrong key fails host image verification.
-    assert!(!sender.confirm(&other_key, &images, &confirm));
     // Premature CONFIRM before all pages are served fails.
     let mut partial_sender = Sender::default();
-    let initial = Transfer::start(&KEY, &[fixture(0, 8), fixture(1, 9)])
+    let initial = Transfer::start(&[fixture(0, 8), fixture(1, 9)])
         .unwrap()
         .request();
     assert!(matches!(
-        partial_sender.respond(&key, &images, &initial),
+        partial_sender.respond(&images, &initial),
         Ok(SendStep::Write(_))
     ));
-    assert!(!partial_sender.confirm(&key, &images, &confirm));
-    assert!(!partial_sender.confirm(&key, &images, &premature_confirm.unwrap()));
+    assert!(!partial_sender.confirm(&images, &confirm));
+    assert!(!partial_sender.confirm(&images, &premature_confirm.unwrap()));
 }
 
 #[test]
 fn verified_images_and_send_errors_work_end_to_end() {
-    let key = provisioned_key();
     let images = [fixture(0, 10), fixture(1, 10)];
     let mut bad_images = images;
     bad_images[1][VECTORS_LEN] ^= 1;
     assert_eq!(
-        VerifiedImages::verify(&key, &bad_images).err(),
+        VerifiedImages::verify(&bad_images).err(),
         Some(SendError::InvalidImage)
     );
 
-    let verified = VerifiedImages::verify(&key, &images).unwrap();
+    let verified = VerifiedImages::verify(&images).unwrap();
     assert_eq!(verified.version(SlotId::A).get(), 10);
     assert_eq!(verified.version(SlotId::B).get(), 10);
 
@@ -740,7 +691,7 @@ fn verified_images_and_send_errors_work_end_to_end() {
         writes: 0,
         cut: 0,
     };
-    let mut session = Transfer::start(&KEY, &flash.slots).unwrap();
+    let mut session = Transfer::start(&flash.slots).unwrap();
     let mut sender = Sender::default();
     let confirm = loop {
         let poll = session.request();
@@ -752,7 +703,7 @@ fn verified_images_and_send_errors_work_end_to_end() {
             sender.respond_verified(&verified, &poll),
             Ok(SendStep::Write(_))
         ));
-        let step = session.accept(&KEY, &mut flash, &frame);
+        let step = session.accept(&mut flash, &frame);
         if let Step::Installed(confirm) = step {
             // Re-requesting page 30 after all body pages were sent is idempotent.
             assert!(matches!(
@@ -768,10 +719,7 @@ fn verified_images_and_send_errors_work_end_to_end() {
 
     // Verify all SendError variants and Display output.
     let bad_req = raw_sealed_request(2, 0, 0);
-    assert_eq!(
-        reply(&key, &images, &bad_req),
-        Err(SendError::InvalidRequest)
-    );
+    assert_eq!(reply(&images, &bad_req), Err(SendError::InvalidRequest));
     let bad_page = raw_sealed_request(0, 32, 0);
     assert_eq!(
         reply_verified(&verified, &bad_page),
@@ -788,7 +736,7 @@ fn verified_images_and_send_errors_work_end_to_end() {
         Err(SendError::NonIncreasingVersion)
     );
     assert_eq!(
-        reply(&key, &bad_images, &raw_sealed_request(1, 31, 0)),
+        reply(&bad_images, &raw_sealed_request(1, 31, 0)),
         Err(SendError::InvalidImage)
     );
     for err in [
@@ -826,7 +774,6 @@ impl Storage for Flash {
 
 #[test]
 fn torn_page_including_commit_never_loses_active_image() {
-    let key = provisioned_key();
     let images = [fixture(0, 10), fixture(1, 10)];
     for cut in 1..=32 {
         let mut flash = Flash {
@@ -837,27 +784,27 @@ fn torn_page_including_commit_never_loses_active_image() {
         // Force actual changes, even on the last application page.
         flash.slots[0][APP_BODY_SIZE - 1] = 0;
         for trial in 0..2 {
-            let mut session = Transfer::start(&KEY, &flash.slots).unwrap();
+            let mut session = Transfer::start(&flash.slots).unwrap();
             let result = loop {
                 let poll = session.request();
-                let frame = reply(&key, &images, &poll).unwrap().unwrap();
-                let step = session.accept(&KEY, &mut flash, &frame);
+                let frame = reply(&images, &poll).unwrap().unwrap();
+                let step = session.accept(&mut flash, &frame);
                 if step != Step::Next {
                     break step;
                 }
-                assert_eq!(session.accept(&KEY, &mut flash, &frame), Step::Retry);
+                assert_eq!(session.accept(&mut flash, &frame), Step::Retry);
             };
             if trial == 0 {
                 assert_eq!(result, Step::Failed);
                 // Terminal Failed state stays Failed and never emits a confirmation or writable page.
                 assert!(session.installed().is_none());
-                assert!(session.confirm(&KEY).is_none());
+                assert!(session.confirm().is_none());
                 assert_eq!(session.request()[8], DONE_PAGE_INDEX);
-                let any_frame = reply(&key, &images, &raw_sealed_request(0, 0, 9))
+                let any_frame = reply(&images, &raw_sealed_request(0, 0, 9))
                     .unwrap()
                     .unwrap();
-                assert_eq!(session.accept(&KEY, &mut flash, &any_frame), Step::Failed);
-                assert_eq!(selected(&KEY, &flash.slots), Some((1, 9)));
+                assert_eq!(session.accept(&mut flash, &any_frame), Step::Failed);
+                assert_eq!(selected(&flash.slots), Some((1, 9)));
             } else {
                 assert_eq!(
                     result,
@@ -867,8 +814,8 @@ fn torn_page_including_commit_never_loses_active_image() {
                     })
                 );
                 assert!(session.installed().is_some());
-                assert_eq!(selected(&KEY, &flash.slots), Some((0, 10)));
-                assert_eq!(reply(&key, &images, &session.request()), Ok(None));
+                assert_eq!(selected(&flash.slots), Some((0, 10)));
+                assert_eq!(reply(&images, &session.request()), Ok(None));
             }
             assert_eq!(flash.slots[1], fixture(1, 9));
         }
@@ -876,50 +823,104 @@ fn torn_page_including_commit_never_loses_active_image() {
 }
 
 #[test]
-fn bad_key_replay_corruption_or_old_version_cannot_start_writes() {
-    let key = provisioned_key();
+fn replay_corruption_or_old_version_cannot_start_writes() {
     let images = [fixture(0, 10), fixture(1, 10)];
     let mut flash = Flash {
         slots: [fixture(0, 8), fixture(1, 9)],
         writes: 0,
         cut: 0,
     };
-    for bad_key in [[0xff; 32], [0; 32], [0xaa; 32]] {
-        assert!(Transfer::start(&bad_key, &flash.slots).is_none());
-    }
-    let mut t = Transfer::start(&KEY, &flash.slots).unwrap();
+    let mut t = Transfer::start(&flash.slots).unwrap();
     let r = t.request();
     assert_eq!(
-        reply(&key, &flash.slots, &r),
+        reply(&flash.slots, &r),
         Err(SendError::NonIncreasingVersion)
     );
-    let good = reply(&key, &images, &r).unwrap().unwrap();
+    let good = reply(&images, &r).unwrap().unwrap();
     for i in 0..RESPONSE_LEN {
-        let mut bad = good;
-        bad[i] ^= 1;
-        if (2..RESPONSE_LEN - 3).contains(&i) {
-            seal_frame(&mut bad);
+        // Wire corruption without a valid frame CRC is always rejected.
+        let mut wire_bad = good;
+        wire_bad[i] ^= 1;
+        assert_eq!(
+            t.accept(&mut flash, &wire_bad),
+            Step::Retry,
+            "wire byte {i}"
+        );
+
+        // Re-sealed mutations of framing, header, prefix, manifest magic, and
+        // slot base must also be rejected before receiving body pages.
+        let header_checked = (0..FRAME_DATA_OFFSET + MANIFEST_VERSION_OFFSET).contains(&i)
+            || (RESPONSE_LEN - 3..RESPONSE_LEN).contains(&i);
+        if header_checked {
+            let mut bad = good;
+            bad[i] ^= 1;
+            if (2..RESPONSE_LEN - 3).contains(&i) {
+                seal_frame(&mut bad);
+            }
+            assert_eq!(t.accept(&mut flash, &bad), Step::Retry, "checked byte {i}");
         }
-        assert_eq!(t.accept(&KEY, &mut flash, &bad), Step::Retry);
     }
-    assert_eq!(t.accept(&[9; 32], &mut flash, &good), Step::Retry);
-    assert_eq!(t.accept(&KEY, &mut flash, &good), Step::Next);
-    let other = [fixture(0, 11), fixture(1, 11)];
-    let mixed = reply(&key, &other, &t.request()).unwrap().unwrap();
-    assert_eq!(t.accept(&KEY, &mut flash, &mixed), Step::Retry);
-    assert_eq!(flash.writes, 0);
+    // A re-sealed manifest with a tampered version (10 -> 11) passes initial
+    // header checks because 11 > 9, then must fail the full-image commit CRC.
+    {
+        let mut bad_manifest = good;
+        bad_manifest[FRAME_DATA_OFFSET + MANIFEST_VERSION_OFFSET] ^= 1;
+        seal_frame(&mut bad_manifest);
+        let mut tampered_flash = Flash {
+            slots: [fixture(0, 8), fixture(1, 9)],
+            writes: 0,
+            cut: 0,
+        };
+        let mut tampered = Transfer::start(&tampered_flash.slots).unwrap();
+        assert_eq!(
+            tampered.accept(&mut tampered_flash, &bad_manifest),
+            Step::Next
+        );
+        let step = loop {
+            let poll = tampered.request();
+            let frame = reply(&images, &poll).unwrap().unwrap();
+            let step = tampered.accept(&mut tampered_flash, &frame);
+            if step != Step::Next {
+                break step;
+            }
+        };
+        assert_eq!(step, Step::Failed);
+        assert_eq!(selected(&tampered_flash.slots), Some((1, 9)));
+    }
+    assert_eq!(t.accept(&mut flash, &good), Step::Next);
+    // Mixing a modified body page (valid frame CRC) into the session must fail
+    // the full-image commit CRC and keep the active slot intact.
+    let mut mixed = reply(&images, &t.request()).unwrap().unwrap();
+    mixed[FRAME_DATA_OFFSET] ^= 1;
+    seal_frame(&mut mixed);
+    let step = {
+        let first = t.accept(&mut flash, &mixed);
+        if first == Step::Next {
+            loop {
+                let poll = t.request();
+                let frame = reply(&images, &poll).unwrap().unwrap();
+                let step = t.accept(&mut flash, &frame);
+                if step != Step::Next {
+                    break step;
+                }
+            }
+        } else {
+            first
+        }
+    };
+    assert_eq!(step, Step::Failed);
+    assert_eq!(selected(&flash.slots), Some((1, 9)));
 }
 
 #[test]
 fn package_requires_correct_vectors_and_bounded_body() {
-    let key = provisioned_key();
     let sample = fixture(0, 3);
     assert_eq!(
-        package_slot(&key, SlotId::A, ver(3), &sample[..194]),
+        package_slot(SlotId::A, ver(3), &sample[..194]),
         Some(sample)
     );
-    assert!(package_slot(&key, SlotId::B, ver(3), &sample[..194]).is_none());
-    assert!(package_slot(&key, SlotId::A, ver(3), &sample).is_none());
+    assert!(package_slot(SlotId::B, ver(3), &sample[..194]).is_none());
+    assert!(package_slot(SlotId::A, ver(3), &sample).is_none());
     for (offset, value) in [
         (0, INITIAL_MSP + 4),
         (4, SLOTS_BASE),
@@ -928,28 +929,24 @@ fn package_requires_correct_vectors_and_bounded_body() {
     ] {
         let mut bad = sample;
         bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        assert!(package_slot(&key, SlotId::A, ver(3), &bad[..194]).is_none());
+        assert!(package_slot(SlotId::A, ver(3), &bad[..194]).is_none());
     }
 }
 
 #[test]
 fn fallback_returns_older_valid_slot_only_when_both_are_valid() {
     let erased = [0xff; SLOT_SIZE];
-    assert_eq!(fallback(&KEY, &[fixture(0, 4), erased]), None);
-    assert_eq!(fallback(&KEY, &[erased, fixture(1, 4)]), None);
+    assert_eq!(fallback(&[fixture(0, 4), erased]), None);
+    assert_eq!(fallback(&[erased, fixture(1, 4)]), None);
+    assert_eq!(fallback(&[fixture(0, 5), fixture(1, 4)]), Some((1, 4)));
     assert_eq!(
-        fallback(&KEY, &[fixture(0, 5), fixture(1, 4)]),
-        Some((1, 4))
-    );
-    assert_eq!(
-        fallback(&KEY, &[fixture(0, u32::MAX), fixture(1, 1)]),
+        fallback(&[fixture(0, u32::MAX), fixture(1, 1)]),
         Some((0, u32::MAX))
     );
 }
 
 #[test]
 fn transfer_start_with_protected_preserves_working_fallback_slot() {
-    let key = provisioned_key();
     // Slot A holds working v1, Slot B holds hanging v2.
     let slot_a_v1 = fixture(0, 1);
     let slot_b_v2 = fixture(1, 2);
@@ -960,14 +957,14 @@ fn transfer_start_with_protected_preserves_working_fallback_slot() {
     };
 
     // Protecting Slot A targets Slot B while keeping previous version = 2.
-    let mut session = Transfer::start_with_protected(&KEY, &flash.slots, Some(SlotId::A)).unwrap();
+    let mut session = Transfer::start_with_protected(&flash.slots, Some(SlotId::A)).unwrap();
     assert_eq!(session.destination(), SlotId::B);
     assert_eq!(session.previous_version().map(ImageVersion::get), Some(2));
 
     // Rejects v2 (must be strictly newer than newest installed v2).
     let v2_images = [fixture(0, 2), fixture(1, 2)];
     assert_eq!(
-        reply(&key, &v2_images, &session.request()),
+        reply(&v2_images, &session.request()),
         Err(SendError::NonIncreasingVersion)
     );
 
@@ -975,25 +972,25 @@ fn transfer_start_with_protected_preserves_working_fallback_slot() {
     let v3_images = [fixture(0, 3), fixture(1, 3)];
     let result = loop {
         let poll = session.request();
-        let frame = reply(&key, &v3_images, &poll).unwrap().unwrap();
-        let step = session.accept(&KEY, &mut flash, &frame);
+        let frame = reply(&v3_images, &poll).unwrap().unwrap();
+        let step = session.accept(&mut flash, &frame);
         if step != Step::Next {
             break step;
         }
     };
     assert_eq!(result, Step::Failed);
     assert_eq!(flash.slots[0], slot_a_v1);
-    assert_eq!(selected(&KEY, &flash.slots), Some((0, 1)));
-    assert_eq!(fallback(&KEY, &flash.slots), None);
+    assert_eq!(selected(&flash.slots), Some((0, 1)));
+    assert_eq!(fallback(&flash.slots), None);
 
     // Retry installs v3 into Slot B with Slot A still untouched as fallback.
     flash.cut = 0;
-    let mut retry = Transfer::start_with_protected(&KEY, &flash.slots, Some(SlotId::A)).unwrap();
+    let mut retry = Transfer::start_with_protected(&flash.slots, Some(SlotId::A)).unwrap();
     assert_eq!(retry.destination(), SlotId::B);
     let retry_result = loop {
         let poll = retry.request();
-        let frame = reply(&key, &v3_images, &poll).unwrap().unwrap();
-        let step = retry.accept(&KEY, &mut flash, &frame);
+        let frame = reply(&v3_images, &poll).unwrap().unwrap();
+        let step = retry.accept(&mut flash, &frame);
         if step != Step::Next {
             break step;
         }
@@ -1006,13 +1003,12 @@ fn transfer_start_with_protected_preserves_working_fallback_slot() {
         })
     );
     assert_eq!(flash.slots[0], slot_a_v1);
-    assert_eq!(selected(&KEY, &flash.slots), Some((1, 3)));
-    assert_eq!(fallback(&KEY, &flash.slots), Some((0, 1)));
+    assert_eq!(selected(&flash.slots), Some((1, 3)));
+    assert_eq!(fallback(&flash.slots), Some((0, 1)));
 }
 
 #[test]
 fn transfer_start_with_protected_rejects_half_space_wraparound_in_both_orientations() {
-    let key = provisioned_key();
     for protected in [SlotId::A, SlotId::B] {
         let failed = protected.other();
         let protected_image = fixture(protected.as_u8(), 1);
@@ -1026,8 +1022,7 @@ fn transfer_start_with_protected_rejects_half_space_wraparound_in_both_orientati
             writes: 0,
             cut: 0,
         };
-        let mut session =
-            Transfer::start_with_protected(&KEY, &flash.slots, Some(protected)).unwrap();
+        let mut session = Transfer::start_with_protected(&flash.slots, Some(protected)).unwrap();
         assert_eq!(session.destination(), failed);
         assert_eq!(session.previous_version().map(ImageVersion::get), Some(2));
 
@@ -1037,13 +1032,8 @@ fn transfer_start_with_protected_rejects_half_space_wraparound_in_both_orientati
         let ambiguous = 0x8000_0001u32;
         let ambiguous_images = [fixture(0, ambiguous), fixture(1, ambiguous)];
         let ambiguous_poll = session.request();
-        let ambiguous_frame = reply(&key, &ambiguous_images, &ambiguous_poll)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            session.accept(&KEY, &mut flash, &ambiguous_frame),
-            Step::Retry
-        );
+        let ambiguous_frame = reply(&ambiguous_images, &ambiguous_poll).unwrap().unwrap();
+        assert_eq!(session.accept(&mut flash, &ambiguous_frame), Step::Retry);
         assert_eq!(flash.writes, 0);
         assert_eq!(flash.slots[protected.index()], protected_image);
         assert_eq!(flash.slots[failed.index()], failed_image);
@@ -1054,8 +1044,8 @@ fn transfer_start_with_protected_rejects_half_space_wraparound_in_both_orientati
         let valid_images = [fixture(0, valid_v), fixture(1, valid_v)];
         let result = loop {
             let poll = session.request();
-            let frame = reply(&key, &valid_images, &poll).unwrap().unwrap();
-            let step = session.accept(&KEY, &mut flash, &frame);
+            let frame = reply(&valid_images, &poll).unwrap().unwrap();
+            let step = session.accept(&mut flash, &frame);
             if step != Step::Next {
                 break step;
             }
@@ -1068,10 +1058,7 @@ fn transfer_start_with_protected_rejects_half_space_wraparound_in_both_orientati
             })
         );
         assert_eq!(flash.slots[protected.index()], protected_image);
-        assert_eq!(
-            selected(&KEY, &flash.slots),
-            Some((failed.as_u8(), valid_v))
-        );
-        assert_eq!(fallback(&KEY, &flash.slots), Some((protected.as_u8(), 1)));
+        assert_eq!(selected(&flash.slots), Some((failed.as_u8(), valid_v)));
+        assert_eq!(fallback(&flash.slots), Some((protected.as_u8(), 1)));
     }
 }

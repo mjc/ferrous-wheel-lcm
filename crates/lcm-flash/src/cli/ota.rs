@@ -19,10 +19,8 @@ pub struct OtaArgs {
 /// Supported `lcm-flash ota` subcommands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum OtaCommand {
-    /// Export both audited slot images for the VESC Tool bridge tab, without the loader or key.
+    /// Export both audited slot images as an 8 KiB `.lcm` file for VESC Tool OTA.
     Export {
-        /// Private factory bundle for this device.
-        bundle: PathBuf,
         /// New non-zero firmware version.
         version: u32,
         /// Slot A application binary.
@@ -36,8 +34,6 @@ pub enum OtaCommand {
     Ble(BleOtaArgs),
     /// Update only the inactive application over direct 115200-baud UART (or `unix:` socket).
     Uart {
-        /// Private bundle image containing the device key.
-        bundle: PathBuf,
         /// Target firmware version (RFC 1982 forward-increasing, non-zero).
         version: u32,
         /// Slot 0 (A) application binary.
@@ -61,8 +57,6 @@ pub struct BleOtaArgs {
     /// Do not send the bench-ota UART reboot trigger (use if holding PC3 manually).
     #[arg(long)]
     pub no_reboot: bool,
-    /// Private bundle image containing the device key.
-    pub bundle: PathBuf,
     /// Target firmware version (RFC 1982 forward-increasing, non-zero).
     pub version: u32,
     /// Slot 0 (A) application binary.
@@ -74,7 +68,6 @@ pub struct BleOtaArgs {
 pub(crate) fn run(args: OtaArgs) -> Result<()> {
     match args.command {
         OtaCommand::Export {
-            bundle,
             version,
             app_a,
             app_b,
@@ -82,7 +75,7 @@ pub(crate) fn run(args: OtaArgs) -> Result<()> {
         } => {
             let version =
                 ImageVersion::try_new(version).context("image version must be non-zero")?;
-            let (_, images) = package_slots(&bundle, version, &app_a, &app_b)?;
+            let images = package_slots(version, &app_a, &app_b)?;
             programmer::save_new_file(&output, images.as_flattened())?;
             println!(
                 "Exported slots A and B for v{} to {}",
@@ -98,12 +91,10 @@ pub(crate) fn run(args: OtaArgs) -> Result<()> {
                 .device
                 .try_into_target()
                 .map_err(|err| anyhow!("invalid VESC device target: {err}"))?;
-            let (_, images) =
-                package_slots(&ble_args.bundle, version, &ble_args.app_a, &ble_args.app_b)?;
+            let images = package_slots(version, &ble_args.app_a, &ble_args.app_b)?;
             ble::update(&target, slot, version, &images, !ble_args.no_reboot)?;
         }
         OtaCommand::Uart {
-            bundle,
             version,
             app_a,
             app_b,
@@ -111,8 +102,8 @@ pub(crate) fn run(args: OtaArgs) -> Result<()> {
         } => {
             let version =
                 ImageVersion::try_new(version).context("image version must be non-zero")?;
-            let (key, images) = package_slots(&bundle, version, &app_a, &app_b)?;
-            uart::update(&port, &key, &images)?;
+            let images = package_slots(version, &app_a, &app_b)?;
+            uart::update(&port, &images)?;
             println!("Loader reported installation. Verify the running board separately.");
         }
     }

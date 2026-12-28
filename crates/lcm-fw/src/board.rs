@@ -413,7 +413,7 @@ fn verify_flash_slot(slot: SlotId) -> Option<ImageVersion> {
     let slots = unsafe {
         &*core::ptr::without_provenance::<Slots>(hk32f030m::hal::mmio::addr_to_usize(SLOTS_BASE))
     };
-    verify_slot_identity(&[0u8; 32], slot, &slots[slot.index()]).map(|id| id.version)
+    verify_slot_identity(slot, &slots[slot.index()]).map(|id| id.version)
 }
 
 #[cfg(not(feature = "bench-ota"))]
@@ -430,7 +430,7 @@ fn read_own_slot_identity(slot: SlotId) -> Option<[u8; APP_ID_REPLY_LEN]> {
             slot.base(),
         ))
     };
-    let identity = verify_slot_identity(&[0u8; 32], slot, slot_bytes)?;
+    let identity = verify_slot_identity(slot, slot_bytes)?;
     Some(identity.encode())
 }
 

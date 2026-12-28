@@ -55,7 +55,7 @@ replaces the original LCM firmware. Restoring it requires your backup and
 an ST-Link.
 
 - [Floatwheel LCM guide on pev.dev](https://pev.dev/t/floatwheel-lcm-adv-gtv-xrv-pintv/1024) and [ST-Link wiring video](https://www.youtube.com/watch?v=HjifFrMBG-E&t=411s)
-- [Build a private factory image](crates/lcm-flash/README.md#offline) and [back up, flash or restore over SWD](crates/lcm-flash/README.md#st-link-over-swd)
+- [Build a dual-slot install image](crates/lcm-flash/README.md#offline) and [back up, flash or restore over SWD](crates/lcm-flash/README.md#st-link-over-swd)
 
 ## OTA updates with VESC Tool
 
@@ -99,17 +99,15 @@ cargo vescpkg build -p lcm-bridge
 cargo xtask lcm-build --board pintv --bench-ota --out-dir "target/pintv"
 ```
 
-Set `FACTORY` to the path of this LCM’s private factory bundle and `VERSION`
-to a number newer than both installed versions.
-
 ```sh
-cargo run --locked -p lcm-flash -- ota export "$FACTORY" "$VERSION" \
+cargo run --locked -p lcm-flash -- ota export "$VERSION" \
   "target/pintv/lcm-a.bin" "target/pintv/lcm-b.bin" \
   "target/pintv-v$VERSION.lcm"
 ```
 
-The `.lcm` contains firmware images for both slots. It excludes the bootloader
-and device key. Keep factory bundles, keys and backups outside the repo.
+Set `VERSION` to a number newer than both installed versions. The `.lcm`
+contains firmware images for both slots and excludes the bootloader. Keep
+original backups outside the repo.
 
 For wired updates, see the [UART instructions](crates/lcm-flash/README.md#direct-uart-and-ble-ota).
 

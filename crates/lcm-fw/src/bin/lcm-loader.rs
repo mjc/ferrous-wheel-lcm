@@ -152,8 +152,7 @@ mod target {
         initial_polls: u16,
         protected_slot: Option<SlotId>,
     ) -> bool {
-        let key = &[0u8; 32];
-        let Some(mut session) = Transfer::start_with_protected(key, flash.slots(), protected_slot)
+        let Some(mut session) = Transfer::start_with_protected(flash.slots(), protected_slot)
         else {
             return false;
         };
@@ -174,7 +173,7 @@ mod target {
             if receive_short_frame(uart, tick, &mut rx, POLL_TIMEOUT_MS) != Some(RESPONSE_LEN) {
                 continue;
             }
-            match session.accept_in_place(key, flash, &mut rx) {
+            match session.accept_in_place(flash, &mut rx) {
                 Step::Next => limit = MAINTENANCE_MAX_POLLS,
                 Step::Retry => (),
                 Step::Failed => return false,
@@ -203,7 +202,6 @@ mod target {
         // SAFETY: `lcm.ld` reserves disjoint ROM/SRAM `.ramcode` regions.
         let ramcode = unsafe { flash::copy_ramcode() };
 
-        let key = &[0u8; 32];
         let mut held = 0u16;
         while button_pressed() && held < MAINTENANCE_HOLD_MS {
             if held >= FALLBACK_HOLD_MIN_MS {
@@ -233,7 +231,7 @@ mod target {
                 let protected_slot = cause
                     .is_watchdog()
                     .then(|| {
-                        inspect_slots(key, flash_slots())
+                        inspect_slots(flash_slots())
                             .fallback()
                             .map(|slot| slot.id())
                     })
@@ -273,7 +271,7 @@ mod target {
         };
 
         // Always re-read flash after maintenance rather than reusing a pre-maintenance scan.
-        let target = select_boot_target(key, prefer_fallback);
+        let target = select_boot_target(prefer_fallback);
         // Freeze GPIOA/GPIOB pin modes (and attempt C/D where supported) until reset.
         // Fail closed to `power_off()` if `GPIOA`/`GPIOB` fail `LCKK` verification.
         if let Some((slot, arm_watchdog, locked)) = target.and_then(|(slot, arm_watchdog)| {
@@ -287,8 +285,8 @@ mod target {
     }
 
     #[inline(never)]
-    fn select_boot_target(key: &[u8; 32], prefer_fallback: bool) -> Option<(SlotId, bool)> {
-        match inspect_slots(key, flash_slots()) {
+    fn select_boot_target(prefer_fallback: bool) -> Option<(SlotId, bool)> {
+        match inspect_slots(flash_slots()) {
             BootCandidates::Two { fallback, .. } if prefer_fallback => Some((fallback.id(), false)),
             BootCandidates::Two { primary, .. } => Some((primary.id(), true)),
             BootCandidates::One(primary) => Some((primary.id(), false)),

@@ -80,8 +80,8 @@ xtask          Firmware builds, size reports and update commands
 - Bare-metal MMIO, `GPIOx_LCKR`, `.ramcode` flash programming, and Cortex-M0
   bootloading live inside `hk32f030m::hal` and the thin `no_std` entry points
   (`lcm-loader`).
-- On `target_os = "none"`, `lcm-protocol` excludes SHA-256 and HMAC to stay
-  within the 8 KiB loader budget; `hmac`/`sha2` are host-only dependencies.
+- `lcm-protocol` excludes SHA-256 and HMAC entirely; integrity uses
+  CRC-16/XMODEM over headers and slot bodies.
 
 ## HK32F030MF4P6 pinout (TSSOP-20)
 
@@ -108,7 +108,7 @@ xtask          Firmware builds, size reports and update commands
 
 | Region | Start | Capacity | Reserved | Budget |
 | --- | --- | ---: | --- | ---: |
-| Loader (`lcm-loader`) | `0x0800_0000` | 8192 B | last 32 B key | <= 8160 B |
+| Loader (`lcm-loader`) | `0x0800_0000` | 8192 B | last 32 B reserved | <= 8160 B |
 | Slot A (`lcm-a`) | `0x0800_2000` | 4096 B | last 128 B manifest | <= 3968 B |
 | Slot B (`lcm-b`) | `0x0800_3000` | 4096 B | last 128 B manifest | <= 3968 B |
 

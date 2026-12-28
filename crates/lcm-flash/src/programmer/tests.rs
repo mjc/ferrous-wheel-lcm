@@ -11,8 +11,8 @@ use crate::chip::{
 };
 use crate::firmware::dual_slot::{APP_MARKER, test_image};
 use lcm_protocol::recovery::{
-    CONFIRM_LEN, FRAME_START, ImageVersion, Key, PAGE_SIZE, PageIndex, ProvisionedKey, REQUEST_LEN,
-    RESPONSE_LEN, SLOT_SIZE, SlotId, Slots, Step, Storage, Transfer, package_slot, reply, selected,
+    CONFIRM_LEN, FRAME_START, ImageVersion, PAGE_SIZE, PageIndex, REQUEST_LEN, RESPONSE_LEN,
+    SLOT_SIZE, SlotId, Slots, Step, Storage, Transfer, package_slot, reply, selected,
 };
 use probe_rs::config::{MemoryRegion, NvmRegion, Registry};
 use probe_rs::probe::list::{Accessibility, ProbeListItem};
@@ -27,7 +27,6 @@ use std::time::Duration;
 const OPT_BYTES_END: u64 = HK32_OPT_BYTES_WORD_END as u64;
 const EEPROM_START: u64 = HK32_EEPROM_START as u64;
 const SYSTEM_MEM_START: u64 = HK32_SYSTEM_MEM_START as u64;
-const TEST_KEY: Key = [0x11; 32];
 
 // --- Mock FlashDevice workflow tests ---
 
@@ -630,19 +629,9 @@ fn select_unique_stlink_requires_single_accessible_unique_serial() {
 
 // --- UART transport tests ---
 
-fn test_key() -> ProvisionedKey {
-    ProvisionedKey::try_new(TEST_KEY).unwrap()
-}
-
 fn make_slot(slot: SlotId, version: u32) -> [u8; SLOT_SIZE] {
     let body = test_image(slot.base(), *APP_MARKER, 256);
-    package_slot(
-        &test_key(),
-        slot,
-        ImageVersion::try_new(version).unwrap(),
-        &body,
-    )
-    .unwrap()
+    package_slot(slot, ImageVersion::try_new(version).unwrap(), &body).unwrap()
 }
 
 fn make_images(version: u32) -> Slots {
@@ -701,13 +690,6 @@ impl Write for ScriptedPort {
 }
 
 #[test]
-fn update_rejects_unprovisioned_key() {
-    assert!(ProvisionedKey::try_new([0; 32]).is_none());
-    assert!(ProvisionedKey::try_new([0xaa; 32]).is_none());
-    assert!(ProvisionedKey::try_new([0xff; 32]).is_none());
-}
-
-#[test]
 fn transfer_ignores_noise_partial_timeouts_and_unconfirmed_done() {
     let images = make_images(2);
     let mut bad_frame = [0u8; REQUEST_LEN];
@@ -725,36 +707,34 @@ fn transfer_ignores_noise_partial_timeouts_and_unconfirmed_done() {
     let mut already_installed = MemFlash {
         slots: make_images(1),
     };
-    let key = test_key();
-    let mut session = Transfer::start(&TEST_KEY, &already_installed.slots).unwrap();
+    let mut session = Transfer::start(&already_installed.slots).unwrap();
     loop {
         let poll = session.request();
-        let resp = reply(&key, &images, &poll).unwrap().unwrap();
-        match session.accept(&TEST_KEY, &mut already_installed, &resp) {
+        let resp = reply(&images, &poll).unwrap().unwrap();
+        match session.accept(&mut already_installed, &resp) {
             Step::Next | Step::Retry => {}
             Step::Installed(_) => break,
             Step::Failed => panic!("fixture install failed"),
         }
     }
     let done_poll = session.request();
-    assert_eq!(reply(&key, &images, &done_poll), Ok(None));
+    assert_eq!(reply(&images, &done_poll), Ok(None));
     for byte in done_poll {
         rx.push_back(Chunk::Byte(byte));
     }
 
     let port = ScriptedPort { rx, tx: Vec::new() };
-    let err = transfer(port, &key, &images, Duration::from_millis(40)).unwrap_err();
+    let err = transfer(port, &images, Duration::from_millis(40)).unwrap_err();
     assert!(err.to_string().contains("timeout"));
 }
 
 #[test]
 fn resyncs_from_any_partial_v2_poll_without_waiting_for_idle() {
-    let key = test_key();
     let previous = make_images(2);
     let target = make_images(3);
-    let poll = Transfer::start(&TEST_KEY, &previous).unwrap().request();
+    let poll = Transfer::start(&previous).unwrap().request();
     assert_eq!(poll[9], FRAME_START);
-    let expected = reply(&key, &target, &poll).unwrap().unwrap();
+    let expected = reply(&target, &poll).unwrap().unwrap();
     for offset in 1..REQUEST_LEN {
         let rx = poll[offset..]
             .iter()
@@ -766,7 +746,7 @@ fn resyncs_from_any_partial_v2_poll_without_waiting_for_idle() {
             .collect();
         let mut port = ScriptedPort { rx, tx: Vec::new() };
         // The stream ends after the two full polls, before a DONE.
-        assert!(transfer(&mut port, &key, &target, Duration::from_secs(2)).is_err());
+        assert!(transfer(&mut port, &target, Duration::from_secs(2)).is_err());
         assert_eq!(port.tx.len(), 2 * RESPONSE_LEN, "offset {offset}");
         assert!(
             port.tx
@@ -780,29 +760,26 @@ fn resyncs_from_any_partial_v2_poll_without_waiting_for_idle() {
 
 #[test]
 fn manifest_then_stale_done_cannot_complete_an_update() {
-    let key = test_key();
     let images = make_images(2);
     let mut flash = MemFlash {
         slots: make_images(1),
     };
-    let mut loader = Transfer::start(&TEST_KEY, &flash.slots).unwrap();
+    let mut loader = Transfer::start(&flash.slots).unwrap();
     let first = loader.request();
     let mut polls = Vec::new();
     loop {
         let poll = loader.request();
         polls.push(poll);
-        let response = reply(&key, &images, &poll).unwrap().unwrap();
-        match loader.accept(&TEST_KEY, &mut flash, &response) {
+        let response = reply(&images, &poll).unwrap().unwrap();
+        match loader.accept(&mut flash, &response) {
             Step::Next => (),
             Step::Installed(_) => break,
             _ => panic!("fixture must install"),
         }
     }
-    let done = loader.confirm(&TEST_KEY).unwrap();
+    let done = loader.confirm().unwrap();
     let done_poll = loader.request();
-    let other = Transfer::start(&TEST_KEY, &[[0xff; SLOT_SIZE]; 2])
-        .unwrap()
-        .request();
+    let other = Transfer::start(&[[0xff; SLOT_SIZE]; 2]).unwrap().request();
     assert_ne!(first[7], other[7]);
     let run = |chunks: Vec<Vec<u8>>| {
         let rx = chunks
@@ -812,7 +789,7 @@ fn manifest_then_stale_done_cannot_complete_an_update() {
             .chain([Chunk::End])
             .collect();
         let mut port = ScriptedPort { rx, tx: Vec::new() };
-        let result = transfer(&mut port, &key, &images, Duration::from_secs(5));
+        let result = transfer(&mut port, &images, Duration::from_secs(5));
         (result, port.tx.len())
     };
     for start in [first, other] {
@@ -820,7 +797,7 @@ fn manifest_then_stale_done_cannot_complete_an_update() {
         assert_eq!(written, RESPONSE_LEN);
         assert!(result.is_err());
     }
-    // Unauthenticated 16-byte DONE must not complete even after all pages.
+    // 16-byte DONE must not complete even after all pages.
     let mut unauth = polls.iter().map(|p| p.to_vec()).collect::<Vec<_>>();
     unauth.push(done_poll.to_vec());
     let (result, written) = run(unauth);
@@ -847,26 +824,25 @@ fn manifest_then_stale_done_cannot_complete_an_update() {
 
 #[test]
 fn resyncs_from_partial_confirm_and_wraps_u32_max_to_one() {
-    let key = test_key();
     let initial = make_images(u32::MAX);
     let target = make_images(1);
     let mut flash = MemFlash { slots: initial };
-    let mut loader = Transfer::start(&TEST_KEY, &flash.slots).unwrap();
+    let mut loader = Transfer::start(&flash.slots).unwrap();
     let mut polls = Vec::new();
     loop {
         let poll = loader.request();
         polls.push(poll);
-        let response = reply(&key, &target, &poll).unwrap().unwrap();
-        match loader.accept(&TEST_KEY, &mut flash, &response) {
+        let response = reply(&target, &poll).unwrap().unwrap();
+        match loader.accept(&mut flash, &response) {
             Step::Next => (),
             Step::Installed(_) => break,
             _ => panic!("wraparound fixture must install"),
         }
     }
-    assert_eq!(selected(&TEST_KEY, &flash.slots), Some((1, 1)));
-    let confirm = loader.confirm(&TEST_KEY).unwrap();
+    assert_eq!(selected(&flash.slots), Some((1, 1)));
+    let confirm = loader.confirm().unwrap();
     // Inject a partial corrupted CONFIRM (and a stray START_BYTE) right
-    // before the real authenticated CONFIRM frame.
+    // before the real CONFIRM frame.
     let mut forged = confirm;
     forged[13] ^= 1;
     let mut rx = VecDeque::new();
@@ -878,22 +854,21 @@ fn resyncs_from_partial_confirm_and_wraps_u32_max_to_one() {
     rx.extend(confirm.iter().copied().map(Chunk::Byte));
     rx.push_back(Chunk::End);
     let mut port = ScriptedPort { rx, tx: Vec::new() };
-    transfer(&mut port, &key, &target, Duration::from_secs(5)).unwrap();
+    transfer(&mut port, &target, Duration::from_secs(5)).unwrap();
     assert_eq!(port.tx.len(), 32 * RESPONSE_LEN);
 }
 
 #[test]
 fn transfer_reports_non_increasing_version() {
-    let key = test_key();
     let initial = make_images(3);
     let older = make_images(2);
-    let session = Transfer::start(&TEST_KEY, &initial).unwrap();
+    let session = Transfer::start(&initial).unwrap();
     let mut rx = VecDeque::new();
     for byte in session.request() {
         rx.push_back(Chunk::Byte(byte));
     }
     let port = ScriptedPort { rx, tx: Vec::new() };
-    let err = transfer(port, &key, &older, Duration::from_secs(1)).unwrap_err();
+    let err = transfer(port, &older, Duration::from_secs(1)).unwrap_err();
     assert!(err.to_string().contains("non-increasing"));
 }
 
@@ -914,18 +889,18 @@ fn update_completes_over_unix_socket() {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut flash = MemFlash { slots: initial };
-        let mut session = Transfer::start(&TEST_KEY, &flash.slots).unwrap();
+        let mut session = Transfer::start(&flash.slots).unwrap();
         let mut response = [0u8; RESPONSE_LEN];
         loop {
             stream.write_all(&session.request()).unwrap();
             stream.flush().unwrap();
             stream.read_exact(&mut response).unwrap();
-            match session.accept(&TEST_KEY, &mut flash, &response) {
+            match session.accept(&mut flash, &response) {
                 Step::Next | Step::Retry => {}
                 Step::Installed(confirm) => {
                     stream.write_all(&confirm.encode()).unwrap();
                     stream.flush().unwrap();
-                    return selected(&TEST_KEY, &flash.slots);
+                    return selected(&flash.slots);
                 }
                 Step::Failed => panic!("transfer failed"),
             }
@@ -933,7 +908,6 @@ fn update_completes_over_unix_socket() {
     });
 
     let endpoint = format!("unix:{}", path.display());
-    let key = ProvisionedKey::try_new(TEST_KEY).unwrap();
-    uart_update(&endpoint, &key, &target).unwrap();
+    uart_update(&endpoint, &target).unwrap();
     assert_eq!(loader_thread.join().unwrap(), Some((1, 2)));
 }

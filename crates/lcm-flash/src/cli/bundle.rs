@@ -19,7 +19,7 @@ pub struct BundleArgs {
 /// Supported `lcm-flash bundle` subcommands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum BundleCommand {
-    /// Create a private 16 KiB dual-slot factory bundle offline. Never share this file.
+    /// Create a 16 KiB dual-slot initial install image offline.
     Create {
         /// Trusted `lcm-loader.bin` binary.
         loader: PathBuf,
@@ -29,7 +29,7 @@ pub enum BundleCommand {
         app_a: PathBuf,
         /// Slot 1 (B) application binary.
         app_b: PathBuf,
-        /// Output path for the new private 16 KiB bundle file.
+        /// Output path for the new 16 KiB install image.
         output: PathBuf,
     },
     /// Validate a bundle image and stage a complete SWD transfer offline.
@@ -73,7 +73,11 @@ pub(crate) fn run(args: BundleArgs) -> Result<()> {
             )?;
             dual_slot::validate_bundle(&bytes)?;
             programmer::save(&output, &bytes)?;
-            println!("Keep the private bundle image offline. It contains the device key.");
+            println!(
+                "Created dual-slot image at {} (SHA-256 {}).",
+                output.display(),
+                programmer::digest(&bytes)
+            );
         }
         BundleCommand::Plan(input) => {
             let bytes = prepare(&input)?;

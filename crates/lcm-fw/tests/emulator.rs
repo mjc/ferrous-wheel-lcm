@@ -29,8 +29,8 @@ use lcm_protocol::recovery::{
     APP_ID_FRAME_PREFIX, APP_ID_QUERY_FRAME, APP_ID_REPLY_LEN, AppIdentity, BENCH_REBOOT_FRAME,
     BOOT_SLOT_ACK_LEN, BOOT_SLOT_FRAME_PREFIX, BOOT_SLOT_SWITCH_A_FRAME, BOOT_SLOT_SWITCH_B_FRAME,
     BootSlotAck, BootSlotStatus, CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion,
-    KEY_OFFSET, Key, LOADER_SIZE, ProvisionedKey, REQUEST_LEN, SLOT_SIZE, SendStep, Sender, SlotId,
-    Slots, decode_app_id_reply, decode_boot_slot_ack, package_slot,
+    LOADER_SIZE, REQUEST_LEN, SLOT_SIZE, SendStep, Sender, SlotId, Slots, decode_app_id_reply,
+    decode_boot_slot_ack, package_slot,
 };
 use unicorn_engine::{
     RegisterARM, Unicorn,
@@ -61,8 +61,6 @@ const PC5_BIT: u32 = 1 << 5;
 const PC6_BIT: u32 = 1 << 6;
 const PC7_BIT: u32 = 1 << 7;
 const HEADLIGHT_DIR_MASK: u32 = PC6_BIT | PC7_BIT;
-
-const TEST_KEY: Key = [0x42; 32];
 
 fn vesc_packet(payload: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; payload.len() + SHORT_FRAME_OVERHEAD];
@@ -178,13 +176,8 @@ fn try_read_bins(dir: &Path) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     Some((loader, a, b))
 }
 
-fn test_key() -> ProvisionedKey {
-    ProvisionedKey::try_new(TEST_KEY).expect("TEST_KEY is provisioned")
-}
-
 fn pkg(slot: SlotId, version: u32, app: &[u8]) -> [u8; SLOT_SIZE] {
     package_slot(
-        &test_key(),
         slot,
         ImageVersion::try_new(version).expect("non-zero version"),
         app,
@@ -196,7 +189,6 @@ fn build_factory_image(loader: &[u8], version: u32, app_a: &[u8]) -> [u8; FLASH_
     let slot_a = pkg(SlotId::A, version, app_a);
     let mut flash = [0xffu8; FLASH_SIZE];
     flash[..loader.len()].copy_from_slice(loader);
-    flash[KEY_OFFSET..LOADER_SIZE].copy_from_slice(&TEST_KEY);
     flash[LOADER_SIZE..LOADER_SIZE + SLOT_SIZE].copy_from_slice(&slot_a);
     flash
 }
@@ -1204,7 +1196,7 @@ fn run_emulation_inner(
                         assert_eq!(frame.len(), CONFIRM_LEN);
                         let confirm: [u8; CONFIRM_LEN] = frame.try_into().unwrap();
                         if !st.sender_confirmed {
-                            assert!(st.sender.confirm(&test_key(), slots, &confirm));
+                            assert!(st.sender.confirm(slots, &confirm));
                             st.sender_confirmed = true;
                         }
                         st.confirms += 1;
@@ -1217,7 +1209,7 @@ fn run_emulation_inner(
                         }
                         match st
                             .sender
-                            .respond(&test_key(), slots, &req)
+                            .respond(slots, &req)
                             .expect("sender response")
                         {
                             SendStep::Write(resp) => st.queue_rx_bytes(&resp),

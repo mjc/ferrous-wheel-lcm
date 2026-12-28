@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use lcm_protocol::recovery::{
-    CONFIRM_LEN, FRAME_START, ProvisionedKey, REQUEST_LEN, SendStep, Sender, Slots, VerifiedImages,
+    CONFIRM_LEN, FRAME_START, REQUEST_LEN, SendStep, Sender, Slots, VerifiedImages,
 };
 use std::{
     io::{ErrorKind, Read, Write},
@@ -15,19 +15,18 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(super) fn transfer(
     mut port: impl Read + Write,
-    key: &ProvisionedKey,
     images: &Slots,
     timeout: Duration,
 ) -> Result<()> {
-    let verified = VerifiedImages::verify(key, images)?;
+    let verified = VerifiedImages::verify(images)?;
     let deadline = Instant::now() + timeout;
     let mut window = [0u8; CONFIRM_LEN];
     let mut sender = Sender::default();
 
     while Instant::now() < deadline {
-        // A payload byte (e.g. version 2 or HMAC tag data) can look like a
-        // start delimiter. Keep overlapping candidates until a complete 48-byte
-        // CONFIRM or trailing 16-byte poll passes validation.
+        // A payload byte (e.g. version 2) can look like a start delimiter.
+        // Keep overlapping candidates until a complete 48-byte CONFIRM or
+        // trailing 16-byte poll passes validation.
         window.rotate_left(1);
         match port.read_exact(&mut window[CONFIRM_LEN - 1..]) {
             Ok(()) => {}
@@ -59,13 +58,13 @@ pub(super) fn transfer(
     bail!("no installation confirmation before timeout")
 }
 
-/// Serve authenticated recovery pages over a serial port or `unix:` emulator socket.
+/// Serve recovery pages over a serial port or `unix:` emulator socket.
 ///
 /// # Errors
 ///
-/// Returns an error if the key is unprovisioned, the port or socket cannot be
-/// opened, the loader rejects the update, or confirmation times out.
-pub fn update(port: &str, key: &ProvisionedKey, images: &Slots) -> Result<()> {
+/// Returns an error if an image fails verification, the port or socket cannot
+/// be opened, the loader rejects the update, or confirmation times out.
+pub fn update(port: &str, images: &Slots) -> Result<()> {
     #[cfg(unix)]
     if let Some(path) = port.strip_prefix("unix:") {
         ensure!(!path.is_empty(), "unix socket path must not be empty");
@@ -77,7 +76,7 @@ pub fn update(port: &str, key: &ProvisionedKey, images: &Slots) -> Result<()> {
         socket
             .set_write_timeout(Some(IO_TIMEOUT))
             .context("failed to set unix socket write timeout")?;
-        return transfer(socket, key, images, SESSION_TIMEOUT);
+        return transfer(socket, images, SESSION_TIMEOUT);
     }
 
     #[cfg(not(unix))]
@@ -89,5 +88,5 @@ pub fn update(port: &str, key: &ProvisionedKey, images: &Slots) -> Result<()> {
         .timeout(IO_TIMEOUT)
         .open()
         .with_context(|| format!("failed to open serial port {port}"))?;
-    transfer(serial, key, images, SESSION_TIMEOUT)
+    transfer(serial, images, SESSION_TIMEOUT)
 }

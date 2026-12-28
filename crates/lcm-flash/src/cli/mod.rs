@@ -9,7 +9,7 @@ use crate::firmware::{self, audit};
 use crate::programmer::{self, swd};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use lcm_protocol::recovery::{ImageVersion, ProvisionedKey, SlotId, Slots};
+use lcm_protocol::recovery::{ImageVersion, SlotId, Slots};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,7 +39,7 @@ pub enum Command {
     Flash(FlashArgs),
     /// Discover, inspect, back up, verify, or restore main flash over ST-Link SWD.
     Probe(probe::ProbeArgs),
-    /// Create, plan, or install 16 KiB dual-slot A/B factory bundles.
+    /// Create, plan, or install 16 KiB dual-slot A/B initial install images.
     Bundle(bundle::BundleArgs),
     /// Update an inactive application slot over BLE (via `lcm-bridge`) or direct UART.
     Ota(ota::OtaArgs),
@@ -210,17 +210,8 @@ pub(crate) fn read_full_flash(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn package_slots(
-    bundle_path: &Path,
-    version: ImageVersion,
-    app_a: &Path,
-    app_b: &Path,
-) -> Result<(ProvisionedKey, Slots)> {
-    let bytes = read_full_flash(bundle_path)?;
-    let key = firmware::dual_slot::validate_bundle(&bytes)?;
-    let images =
-        firmware::dual_slot::package(&key, version, &read_file(app_a)?, &read_file(app_b)?)?;
-    Ok((key, images))
+pub(crate) fn package_slots(version: ImageVersion, app_a: &Path, app_b: &Path) -> Result<Slots> {
+    firmware::dual_slot::package(version, &read_file(app_a)?, &read_file(app_b)?)
 }
 
 #[cfg(test)]

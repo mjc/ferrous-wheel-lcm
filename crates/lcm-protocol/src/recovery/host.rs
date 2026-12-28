@@ -3,17 +3,15 @@
 use core::fmt;
 
 use super::{
-    APP_BODY_SIZE, COMMIT_CRC_OFFSET, CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX_OFFSET,
-    FRAME_TAG_OFFSET, MANIFEST_FIELDS_LEN, MANIFEST_HEADER_LEN, MANIFEST_MAGIC,
-    MANIFEST_SIZE_OFFSET, MANIFEST_SLOT_BASE_OFFSET, MANIFEST_VERSION_OFFSET, PAGE_SIZE,
-    ProvisionedKey, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE, Slots,
+    APP_BODY_SIZE, COMMIT_CRC_OFFSET, CONFIRM_LEN, DONE_PAGE_INDEX, MANIFEST_FIELDS_LEN,
+    MANIFEST_MAGIC, MANIFEST_SIZE_OFFSET, MANIFEST_SLOT_BASE_OFFSET, MANIFEST_VERSION_OFFSET,
+    PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE, Slots,
     frame::{
         FrameError, RequestHeader, ValidatedSlotHeader, decode_confirmation, decode_raw_request,
-        write_response_body_into,
+        encode_loader_response_into,
     },
     layout::{BodyPage, ImageVersion, RequestedPage, SlotId},
     manifest::{SlotView, image_crc, verify_manifest_and_body, verify_slot_view},
-    seal_frame, sign,
 };
 
 /// Error returned by host-side recovery response builders.
@@ -21,7 +19,7 @@ use super::{
 pub enum SendError {
     /// Request framing, CRC-16, prefix, or slot byte was invalid.
     InvalidRequest,
-    /// Target packaged slot image failed manifest, vector, CRC-16, or HMAC verification.
+    /// Target packaged slot image failed manifest, vector, or CRC-16 verification.
     InvalidImage,
     /// Requested page byte was outside valid request range (`0..=31` or matching `0xff`).
     InvalidPage,
@@ -42,32 +40,26 @@ impl fmt::Display for SendError {
 
 impl core::error::Error for SendError {}
 
-/// Borrowed pair of host-packaged slot images verified once against a device key.
-///
-/// Reusing `VerifiedImages` across a transfer session avoids repeating full-slot
-/// CRC-16 and HMAC-SHA256 image verification on every poll while still signing
-/// every outgoing response frame individually.
+/// Borrowed pair of host-packaged slot images verified once against layout and CRC-16.
 #[derive(Clone, Copy)]
 pub struct VerifiedImages<'a> {
-    key: &'a ProvisionedKey,
     slots: &'a Slots,
     versions: [ImageVersion; 2],
 }
 
 impl<'a> VerifiedImages<'a> {
-    /// Verify both packaged slots against `key` once for a host transfer session.
+    /// Verify both packaged slots once for a host transfer session.
     ///
     /// # Errors
     ///
     /// Returns [`SendError::InvalidImage`] if either packaged slot fails verification.
-    pub fn verify(key: &'a ProvisionedKey, slots: &'a Slots) -> Result<Self, SendError> {
+    pub fn verify(slots: &'a Slots) -> Result<Self, SendError> {
         let [slot_a, slot_b] = slots;
-        let ver_a = verify_slot_view(key.as_bytes(), SlotId::A, SlotView::from_slot(slot_a))
+        let ver_a = verify_slot_view(SlotId::A, SlotView::from_slot(slot_a))
             .ok_or(SendError::InvalidImage)?;
-        let ver_b = verify_slot_view(key.as_bytes(), SlotId::B, SlotView::from_slot(slot_b))
+        let ver_b = verify_slot_view(SlotId::B, SlotView::from_slot(slot_b))
             .ok_or(SendError::InvalidImage)?;
         Ok(Self {
-            key,
             slots,
             versions: [ver_a, ver_b],
         })
@@ -91,14 +83,9 @@ impl<'a> VerifiedImages<'a> {
 }
 
 /// Package a raw application binary into a full [`SLOT_SIZE`]-byte slot image
-/// with its manifest header, host HMAC-SHA256 tag, and trailing commit CRC-16.
+/// with its manifest header and trailing commit CRC-16.
 #[must_use]
-pub fn package_slot(
-    key: &ProvisionedKey,
-    slot: SlotId,
-    version: ImageVersion,
-    app: &[u8],
-) -> Option<[u8; SLOT_SIZE]> {
+pub fn package_slot(slot: SlotId, version: ImageVersion, app: &[u8]) -> Option<[u8; SLOT_SIZE]> {
     if app.len() > APP_BODY_SIZE {
         return None;
     }
@@ -112,38 +99,20 @@ pub fn package_slot(
     manifest[MANIFEST_VERSION_OFFSET..MANIFEST_SIZE_OFFSET].copy_from_slice(&version.to_le_bytes());
     manifest[MANIFEST_SIZE_OFFSET..MANIFEST_FIELDS_LEN].copy_from_slice(&app_len.to_le_bytes());
     let fields: &[u8; MANIFEST_FIELDS_LEN] = (&manifest[..MANIFEST_FIELDS_LEN]).try_into().ok()?;
-    let tag = sign(key.as_bytes(), fields, body);
     let crc = image_crc(fields, body);
-    manifest[MANIFEST_FIELDS_LEN..MANIFEST_HEADER_LEN].copy_from_slice(&tag);
     manifest[COMMIT_CRC_OFFSET..PAGE_SIZE].copy_from_slice(&crc.to_be_bytes());
-    verify_manifest_and_body(key, slot, body, manifest)?;
+    verify_manifest_and_body(slot, body, manifest)?;
     Some(out)
 }
 
-fn encode_signed_response(
-    key: &ProvisionedKey,
-    request: RequestHeader,
-    slot_view: SlotView<'_>,
-) -> [u8; RESPONSE_LEN] {
+fn encode_response(request: RequestHeader, slot_view: SlotView<'_>) -> [u8; RESPONSE_LEN] {
     let page = slot_view.page(request.page.as_page_index());
     let mut out = [0u8; RESPONSE_LEN];
-    write_response_body_into(request, page, &mut out);
-    let context = match request.page {
-        RequestedPage::Manifest => &[][..],
-        RequestedPage::Body(_) => slot_view.manifest().tag().as_slice(),
-    };
-    let tag = sign(
-        key.as_bytes(),
-        &out[FRAME_PREFIX_OFFSET..FRAME_TAG_OFFSET],
-        context,
-    );
-    out[FRAME_TAG_OFFSET..RESPONSE_LEN - 3].copy_from_slice(&tag);
-    seal_frame(&mut out);
+    encode_loader_response_into(request, page, &mut out);
     out
 }
 
 fn build_response_inner(
-    key: &ProvisionedKey,
     slot_view: SlotView<'_>,
     new_version: ImageVersion,
     raw: ValidatedSlotHeader,
@@ -165,7 +134,7 @@ fn build_response_inner(
         page,
         previous: raw.previous,
     };
-    Ok(Some(encode_signed_response(key, header, slot_view)))
+    Ok(Some(encode_response(header, slot_view)))
 }
 
 fn map_raw_request_error(_err: FrameError) -> SendError {
@@ -186,12 +155,7 @@ pub fn reply_verified(
     request: &[u8; REQUEST_LEN],
 ) -> Result<Option<[u8; RESPONSE_LEN]>, SendError> {
     let raw = decode_raw_request(request).map_err(map_raw_request_error)?;
-    build_response_inner(
-        images.key,
-        images.slot_view(raw.slot),
-        images.version(raw.slot),
-        raw,
-    )
+    build_response_inner(images.slot_view(raw.slot), images.version(raw.slot), raw)
 }
 
 /// Reply to a matching loader poll frame.
@@ -205,15 +169,13 @@ pub fn reply_verified(
 /// image fails verification, or the requested page/version is out of order or
 /// non-increasing.
 pub fn reply(
-    key: &ProvisionedKey,
     images: &Slots,
     request: &[u8; REQUEST_LEN],
 ) -> Result<Option<[u8; RESPONSE_LEN]>, SendError> {
     let raw = decode_raw_request(request).map_err(map_raw_request_error)?;
     let slot_view = SlotView::from_slots(images, raw.slot);
-    let new_version =
-        verify_slot_view(key.as_bytes(), raw.slot, slot_view).ok_or(SendError::InvalidImage)?;
-    build_response_inner(key, slot_view, new_version, raw)
+    let new_version = verify_slot_view(raw.slot, slot_view).ok_or(SendError::InvalidImage)?;
+    build_response_inner(slot_view, new_version, raw)
 }
 
 /// Host progress tracker for one UART update session.
@@ -249,7 +211,6 @@ pub enum SendStep {
 impl Sender {
     fn respond_inner(
         &mut self,
-        key: &ProvisionedKey,
         raw: ValidatedSlotHeader,
         slot_view: SlotView<'_>,
         new_version: ImageVersion,
@@ -296,16 +257,11 @@ impl Sender {
                 }
             }
         }
-        Ok(SendStep::Write(encode_signed_response(
-            key, header, slot_view,
-        )))
+        Ok(SendStep::Write(encode_response(header, slot_view)))
     }
 
     /// Serve the manifest page and then all body pages in order using
     /// pre-verified packaged slot images.
-    ///
-    /// Unauthenticated 16-byte `DONE` polls are ignored; callers must verify
-    /// completion framing with [`Self::confirm_verified`].
     ///
     /// # Errors
     ///
@@ -319,18 +275,10 @@ impl Sender {
         let Ok(raw) = decode_raw_request(poll) else {
             return Ok(SendStep::Ignore);
         };
-        self.respond_inner(
-            images.key,
-            raw,
-            images.slot_view(raw.slot),
-            images.version(raw.slot),
-        )
+        self.respond_inner(raw, images.slot_view(raw.slot), images.version(raw.slot))
     }
 
     /// Serve the manifest page and then all body pages in order.
-    ///
-    /// Unauthenticated 16-byte `DONE` polls are ignored; callers must verify
-    /// completion framing with [`Self::confirm`].
     ///
     /// # Errors
     ///
@@ -338,7 +286,6 @@ impl Sender {
     /// requests an invalid page or non-increasing version.
     pub fn respond(
         &mut self,
-        key: &ProvisionedKey,
         images: &Slots,
         poll: &[u8; REQUEST_LEN],
     ) -> Result<SendStep, SendError> {
@@ -349,16 +296,12 @@ impl Sender {
             return Ok(SendStep::Ignore);
         }
         let slot_view = SlotView::from_slots(images, raw.slot);
-        let new_version =
-            verify_slot_view(key.as_bytes(), raw.slot, slot_view).ok_or(SendError::InvalidImage)?;
-        self.respond_inner(key, raw, slot_view, new_version)
+        let new_version = verify_slot_view(raw.slot, slot_view).ok_or(SendError::InvalidImage)?;
+        self.respond_inner(raw, slot_view, new_version)
     }
 
     /// Accept a CRC-framed 48-byte completion frame only after every body page
     /// for the same slot has been served, using pre-verified packaged images.
-    ///
-    /// Note: the confirmation frame itself is CRC-framed with zero tag bytes
-    /// because the Cortex-M0 bootloader omits HMAC.
     #[must_use]
     pub fn confirm_verified(&self, images: &VerifiedImages<'_>, frame: &[u8; CONFIRM_LEN]) -> bool {
         let Ok(confirm) = decode_confirmation(frame) else {
@@ -372,9 +315,9 @@ impl Sender {
     }
 
     /// Accept a CRC-framed 48-byte completion frame only after every body page
-    /// for the same slot has been served. The bootloader omits HMAC computation.
+    /// for the same slot has been served.
     #[must_use]
-    pub fn confirm(&self, key: &ProvisionedKey, images: &Slots, frame: &[u8; CONFIRM_LEN]) -> bool {
+    pub fn confirm(&self, images: &Slots, frame: &[u8; CONFIRM_LEN]) -> bool {
         let Ok(confirm) = decode_confirmation(frame) else {
             return false;
         };
@@ -384,10 +327,7 @@ impl Sender {
         if progress.slot != confirm.slot || progress.progress != BodyProgress::AllSent {
             return false;
         }
-        verify_slot_view(
-            key.as_bytes(),
-            confirm.slot,
-            SlotView::from_slots(images, confirm.slot),
-        ) == Some(confirm.version)
+        verify_slot_view(confirm.slot, SlotView::from_slots(images, confirm.slot))
+            == Some(confirm.version)
     }
 }
