@@ -704,4 +704,27 @@ TestCase {
         verify(!ui.checkAppForReboot)
         request(0x13)
     }
+    function test_stageBeforeRebootWhenIdentityKnown() {
+        choose(firmware())
+        request(1)
+        reply(status(1, poll))
+        ui.runningSlot = 1
+        ui.runningVersion = 6
+        ui.confirming = true
+        ui.startUpload()
+        request(0x13)
+        reply(ota(0, 1, 0, 0))
+        // Should skip probe/reboot and stage Slot A (1 - runningSlot) directly.
+        compare(ui.phase, "upload")
+        compare(ui.targetSlot, 0)
+        compare(Array.from(request(0x10)), [0x10,0,7,0,0,0])
+        reply([0x10,0])
+        for (var i = 0; i < 32; ++i) {
+            request(0x11)
+            reply([0x11,i])
+        }
+        request(0x12)
+        reply([0x12,0])
+        compare(ui.phase, "flash")
+    }
 }

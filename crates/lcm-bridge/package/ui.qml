@@ -190,6 +190,8 @@ Rectangle {
     property double nextPoll: 0
     property int attempts: 0
     property int targetSlot: -1
+    property int knownSlot: -1
+    property double knownVersion: 0
     property int page: 0
     property int writes: 0
     property string lastCommit
@@ -351,6 +353,8 @@ Rectangle {
     function startUpload() {
         if (busy || !connected || !bridgeReady || !image || writeConfirmed || !confirming) return
         confirming = false
+        knownSlot = runningSlot
+        knownVersion = runningVersion
         resetBootSlot()
         clearAppId()
         clearBridgeState()
@@ -578,6 +582,20 @@ Rectangle {
                 return
             }
             pendingTx = null
+            if (knownSlot >= 0 && knownVersion > 0) {
+                var delta = (version - knownVersion) >>> 0
+                if (!delta || delta >= 0x80000000) {
+                    finish("App reports v" + knownVersion + ". Choose a newer file.", true)
+                    return
+                }
+                targetSlot = 1 - knownSlot
+                phase = "upload"
+                deadline = now + 90000
+                message = "Uploading v" + version + " for " + slotLabel(targetSlot)
+                        + "  ·  current v" + knownVersion
+                send([cmd.otaBegin, targetSlot, version, version >>> 8, version >>> 16, version >>> 24])
+                return
+            }
             phase = "probe"
             frames = -1
             message = "Waiting for loader…"

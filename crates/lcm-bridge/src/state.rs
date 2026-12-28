@@ -146,6 +146,7 @@ pub struct BridgeState {
     parser: ShortFrameDecoder<MAX_CAPTURED_FRAME>,
     rx_ring: RingBuffer<RX_RING_CAP>,
     pending_tx: PendingTx,
+    pending_tx_wait_poll: bool,
     ota: OtaTransfer,
     boot_slot: BootSlotRequest,
     app_id: AppIdState,
@@ -172,6 +173,7 @@ impl BridgeState {
             parser: ShortFrameDecoder::new(),
             rx_ring: RingBuffer::init_in_place(),
             pending_tx: PendingTx::init_in_place(),
+            pending_tx_wait_poll: false,
             ota: OtaTransfer::init_in_place(),
             boot_slot: BootSlotRequest::init_in_place(),
             app_id: AppIdState::init_in_place(),
@@ -191,6 +193,7 @@ impl BridgeState {
             parser: ShortFrameDecoder::new(),
             rx_ring: RingBuffer::new(),
             pending_tx: PendingTx::new(),
+            pending_tx_wait_poll: false,
             ota: OtaTransfer::new(),
             boot_slot: BootSlotRequest::new(),
             app_id: AppIdState::new(),
@@ -217,15 +220,22 @@ impl BridgeState {
                 self.last_frame.as_slice(),
                 [2, 1, 4, _, _, 3] | [2, _, 36, 101, 24, .., 3]
             )
-            && !self.ota.is_active()
         {
-            if let Some(seq) = self.boot_slot.on_app_poll(ota_reply) {
-                return TxAction::BootSlot { seq };
-            }
-            if !self.boot_slot.is_active()
-                && let Some(len) = self.app_id.take_query_into(ota_reply)
+            if self.pending_tx_wait_poll
+                && let Some(len) = self.pending_tx.take_into(ota_reply)
             {
+                self.pending_tx_wait_poll = false;
                 return TxAction::Raw { len };
+            }
+            if !self.ota.is_active() {
+                if let Some(seq) = self.boot_slot.on_app_poll(ota_reply) {
+                    return TxAction::BootSlot { seq };
+                }
+                if !self.boot_slot.is_active()
+                    && let Some(len) = self.app_id.take_query_into(ota_reply)
+                {
+                    return TxAction::Raw { len };
+                }
             }
         }
         let Some(event) = recorded
@@ -297,8 +307,12 @@ impl BridgeState {
     }
 
     /// Queue raw bytes to be sent to the LCM UART on the next worker tick.
+    /// `BENCH_REBOOT_FRAME` is held until the next CRC-checked app poll so it
+    /// lands inside the app's 25 ms receive window instead of being drained.
     pub fn queue_tx(&mut self, bytes: &[u8]) -> Option<u8> {
-        self.pending_tx.queue(bytes).map(NonZeroU8::get)
+        let len = self.pending_tx.queue(bytes).map(NonZeroU8::get)?;
+        self.pending_tx_wait_poll = bytes == lcm_protocol::recovery::BENCH_REBOOT_FRAME;
+        Some(len)
     }
 
     pub(crate) fn set_uart_status(&mut self, status: UartStatus) {
@@ -322,6 +336,9 @@ impl BridgeState {
     }
 
     pub(crate) fn take_pending_tx_action(&mut self, out: &mut [u8; RESPONSE_LEN]) -> TxAction {
+        if self.pending_tx_wait_poll {
+            return TxAction::None;
+        }
         if let Some(len) = self.pending_tx.take_into(out) {
             return TxAction::Raw { len };
         }
@@ -330,6 +347,7 @@ impl BridgeState {
 
     #[cfg(test)]
     pub(crate) fn take_pending_tx(&mut self, out: &mut [u8; MAX_TX_CHUNK]) -> usize {
+        self.pending_tx_wait_poll = false;
         self.pending_tx.take(out)
     }
 
@@ -345,6 +363,7 @@ impl BridgeState {
         self.parser.reset();
         self.rx_ring.clear();
         self.pending_tx.clear();
+        self.pending_tx_wait_poll = false;
         self.ota.reset();
         self.boot_slot.clear();
         self.app_id.clear();
@@ -393,6 +412,49 @@ impl BridgeState {
 mod tests {
     use super::*;
     use vescpkg_rs::pin_init::PtrPinWith;
+
+    #[test]
+    fn bench_reboot_waits_for_app_poll_even_when_ota_armed() {
+        use lcm_protocol::recovery::{BENCH_REBOOT_FRAME, PAGE_SIZE, PAGES_PER_SLOT, SLOT_SIZE};
+        let mut state = BridgeState::new();
+        let mut reply = [0_u8; crate::MAX_REPLY_LEN];
+        let image = [0x55_u8; SLOT_SIZE];
+        let mut begin = [0_u8; 6];
+        begin[0] = crate::protocol::CMD_OTA_BEGIN;
+        begin[1] = 0;
+        begin[2..6].copy_from_slice(&9_u32.to_le_bytes());
+        assert_eq!(crate::handle_command(&mut state, &begin, &mut reply), Some(2));
+        for page in 0..PAGES_PER_SLOT {
+            let mut pkt = [0_u8; 2 + PAGE_SIZE];
+            pkt[0] = crate::protocol::CMD_OTA_PAGE;
+            pkt[1] = u8::try_from(page).unwrap();
+            pkt[2..].copy_from_slice(&image[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]);
+            assert_eq!(crate::handle_command(&mut state, &pkt, &mut reply), Some(2));
+        }
+        let crc = lcm_protocol::crc(&image).to_be_bytes();
+        assert_eq!(
+            crate::handle_command(&mut state, &[crate::protocol::CMD_OTA_ARM, crc[0], crc[1]], &mut reply),
+            Some(2)
+        );
+        assert!(state.is_ota_active());
+        assert_eq!(state.queue_tx(&BENCH_REBOOT_FRAME), Some(10));
+        let mut tx = [0_u8; RESPONSE_LEN];
+        // Held until the next CRC-checked app poll.
+        assert!(matches!(state.take_pending_tx_action(&mut tx), TxAction::None));
+        let poll = [2_u8, 1, 4, 0x40, 0x84, 3];
+        let mut offset = 0;
+        assert!(matches!(
+            state.process_rx_until_action(&poll, &mut offset, SystemInstant::from_ticks(1), &mut tx),
+            TxAction::Raw { len } if len.get() == 10
+        ));
+        assert_eq!(&tx[..10], &BENCH_REBOOT_FRAME);
+        // Subsequent poll sees nothing left in pending_tx.
+        let mut offset = 0;
+        assert!(matches!(
+            state.process_rx_until_action(&poll, &mut offset, SystemInstant::from_ticks(2), &mut tx),
+            TxAction::None
+        ));
+    }
 
     #[test]
     fn queue_tx_enforces_capacity_and_single_slot_busy_guard() {
