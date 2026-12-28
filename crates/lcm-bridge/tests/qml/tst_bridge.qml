@@ -39,7 +39,7 @@ TestCase {
     function ota(state, slot, pages, version) {
         return [0x13,state,slot,pages,1,31,6,0,0,0,version,0,0,0]
     }
-    function firmware() {
+    function firmware(patchByte) {
         var file = new Uint8Array(8192)
         for (var slot = 0; slot < 2; ++slot) {
             var offset = slot * 4096
@@ -48,6 +48,7 @@ TestCase {
             view.setUint32(0, 0x20000800, true)
             for (var i = 4; i < 192; i += 4) view.setUint32(i, base + 201, true)
             file.set([80,86,65,80,80,48,48,49], offset + 192)
+            if (patchByte) file[offset + 200] = patchByte
             file.set([80,73,78,84,86,48,48,49], offset + 3968)
             view.setUint32(3976, base, true)
             view.setUint32(3980, 7, true)
@@ -231,7 +232,7 @@ TestCase {
         ui.tick(ui.sentAt + 3001)
         verify(!ui.bridgeReady && !ui.live)
     }
-    function test_reconnectReconcilesDone() {
+    function test_timeoutReconcilesDone() {
         probe(0, 6)
         request(0x10)
         reply([0x10,0])
@@ -240,14 +241,10 @@ TestCase {
             reply([0x11,i])
         }
         request(0x12)
-        // Lose contact after sending CMD_OTA_ARM (before ack arrives).
-        VescIf.connected = false
-        VescIf.portConnectedChanged()
-        verify(ui.failed && !ui.writeConfirmed)
+        // Time out after sending CMD_OTA_ARM on the same open connection.
+        ui.tick(ui.sentAt + 3001)
+        verify(ui.failed && !ui.writeConfirmed && !ui.bridgeReady)
         verify(ui.pendingTx !== null)
-        // Reconnect and check bridge before re-uploading.
-        VescIf.connected = true
-        VescIf.portConnectedChanged()
         request(1)
         reply(status(5, poll))
         ui.confirming = true
@@ -258,6 +255,70 @@ TestCase {
         verify(ui.writeConfirmed)
         verify(ui.pendingTx === null)
         verify(ui.lastCommit.indexOf("Slot A") >= 0)
+        compare(VescIf.sent.length, 0)
+    }
+    function test_disconnectClearsPendingTx() {
+        probe(0, 6)
+        request(0x10)
+        reply([0x10,0])
+        for (var i = 0; i < 32; ++i) {
+            request(0x11)
+            reply([0x11,i])
+        }
+        request(0x12)
+        verify(ui.pendingTx !== null)
+        // Disconnect clears pendingTx so a different controller cannot reconcile it.
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        verify(ui.failed && !ui.writeConfirmed)
+        verify(ui.pendingTx === null)
+        VescIf.connected = true
+        VescIf.portConnectedChanged()
+        request(1)
+        reply(status(5, poll))
+        ui.confirming = true
+        ui.startUpload()
+        request(0x13)
+        reply(ota(4, 0, 32, 7))
+        compare(ui.phase, "probe")
+        verify(!ui.writeConfirmed)
+        compare(ui.lastCommit, "")
+        compare(VescIf.sent.length, 0)
+    }
+    function test_sameVersionDifferentBytesClearsPendingTx() {
+        probe(0, 6)
+        request(0x10)
+        reply([0x10,0])
+        for (var i = 0; i < 32; ++i) {
+            request(0x11)
+            reply([0x11,i])
+        }
+        request(0x12)
+        verify(ui.pendingTx !== null)
+        compare(ui.pendingTx.bytes.length, 4096)
+        // Mutating the previously staged image buffer must not mutate pendingTx.bytes.
+        var savedByte = ui.pendingTx.bytes[200]
+        ui.image[200] ^= 0xff
+        compare(ui.pendingTx.bytes[200], savedByte)
+        ui.tick(ui.sentAt + 3001)
+        verify(ui.pendingTx !== null)
+        // Re-selecting the exact same valid file keeps pendingTx.
+        choose(firmware(0))
+        compare(ui.version, 7)
+        verify(ui.pendingTx !== null)
+        // Selecting a different valid file with the same version clears pendingTx.
+        choose(firmware(0x5a))
+        compare(ui.version, 7)
+        verify(ui.pendingTx === null)
+        request(1)
+        reply(status(5, poll))
+        ui.confirming = true
+        ui.startUpload()
+        request(0x13)
+        reply(ota(4, 0, 32, 7))
+        compare(ui.phase, "probe")
+        verify(!ui.writeConfirmed)
+        compare(ui.lastCommit, "")
         compare(VescIf.sent.length, 0)
     }
     function test_armRejectionClearsPendingTx() {
@@ -289,12 +350,19 @@ TestCase {
         compare(ui.bridgeTxState, 0)
     }
     function test_clearArmedAndSendingBridge() {
+        // Armed requires a second confirmation click because state may advance to Sending.
         begin(2)
         compare(ui.bridgeTxState, 2)
+        ui.clearBridge()
+        verify(ui.confirmClear)
+        verify(ui.failed)
+        verify(ui.message.indexOf("interrupt an active transfer") >= 0)
+        compare(VescIf.sent.length, 0)
         ui.clearBridge()
         compare(Array.from(request(0x04)), [0x04])
         reply([0x04,0])
         compare(ui.bridgeTxState, 0)
+        verify(!ui.confirmClear)
         verify(!ui.failed)
 
         // Sending requires a second confirmation click before resetting.
@@ -305,12 +373,15 @@ TestCase {
         compare(ui.bridgeTxState, 3)
         ui.clearBridge()
         verify(ui.confirmClear)
+        verify(ui.failed)
+        verify(ui.message.indexOf("interrupt an active transfer") >= 0)
         compare(VescIf.sent.length, 0)
         ui.clearBridge()
         compare(Array.from(request(0x04)), [0x04])
         reply([0x04,0])
         compare(ui.bridgeTxState, 0)
         verify(!ui.confirmClear)
+        verify(!ui.failed)
     }
     function test_flashWaitsForFreshAppBeforeReboot() {
         probe(0, 6)
