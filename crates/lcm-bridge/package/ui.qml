@@ -42,7 +42,7 @@ Rectangle {
     property string lastCommit
     property bool writeConfirmed: false
     property bool bridgeReady: false
-    property string linkState: "Waiting for the bridge"
+    property string linkState: "Waiting for bridge"
     property double frames: -1
     property double lastApp: 0
     property double firstSample: 0
@@ -94,7 +94,7 @@ Rectangle {
         writeConfirmed = false
         image = null
         version = 0
-        fileError = "Choose an .lcm file from lcm-flash ota export."
+        fileError = "Choose a valid .lcm file."
         var path = decodeURIComponent(url.toString()).replace(/^file:\/\//, "")
         if (Qt.platform.os === "windows") path = path.replace(/^\/([A-Za-z]:)/, "$1")
         if (!/\.lcm$/i.test(path)) return
@@ -102,7 +102,7 @@ Rectangle {
         if (bytes.length !== 8192) return
         var v = slotVersion(bytes, 0)
         if (!v || v !== slotVersion(bytes, 1)) {
-            fileError = "The slot images failed validation. Export a fresh file."
+            fileError = "Invalid firmware. Export a new .lcm file."
             return
         }
         fileError = ""
@@ -122,7 +122,7 @@ Rectangle {
         confirming = bridgeReady = live = false
         frames = -1
         lastApp = 0
-        linkState = "Waiting for the bridge"
+        linkState = "Waiting for bridge"
     }
     function send(bytes) {
         pending = bytes[0]
@@ -138,7 +138,7 @@ Rectangle {
         lastApp = 0
         linkState = "Checking app traffic"
         deadline = Date.now() + 10000
-        message = "Checking for steady app traffic…"
+        message = ""
         nextPoll = 0
     }
     function startUpload() {
@@ -159,10 +159,10 @@ Rectangle {
         if (!connected) return
         if (live && now - lastApp >= 1500) {
             live = false
-            linkState = "Waiting for app traffic"
+            linkState = "Waiting for app"
         }
         if (busy && now >= deadline) {
-            if (phase === "check") finish("App traffic did not stay steady for 4 seconds. Check the UART link.", true)
+            if (phase === "check") finish("App check failed. Check UART wiring.", true)
             else if (phase === "probe") finish("No loader reply. Start in maintenance mode and retry.", true)
             else finish("Update unconfirmed. Keep power on and check the bridge.", true)
             return
@@ -170,7 +170,7 @@ Rectangle {
         if (pending) {
             if (now - sentAt >= 3000) {
                 resetLink()
-                finish(busy ? "Lost contact. Check the board before retrying." : "", true)
+                finish(busy ? "No bridge reply. Keep power on." : "", true)
             }
             return
         }
@@ -202,7 +202,7 @@ Rectangle {
                   || (f[2] === 36 && f[3] === 101 && f[4] === 24))
         if (fresh && app) lastApp = now
         live = app && lastApp > 0 && now - lastApp < 1500
-        linkState = live ? "App responding" : loader && fresh ? "Loader ready" : "Waiting for app traffic"
+        linkState = live ? "App responding" : loader && fresh ? "Loader ready" : "Waiting for app"
         if (phase === "check") {
             if (!fresh || !app || (samples && now - lastSample > 1500)) {
                 samples = firstSample = 0
@@ -211,7 +211,7 @@ Rectangle {
                 lastSample = now
                 ++samples
                 if (samples >= 5 && now - firstSample >= 4000)
-                    finish("App polls stayed steady for 4 seconds.", false)
+                    finish("Check passed", false)
             }
         } else if (phase === "probe" && fresh) {
             if (loader && f[7] < 2 && f[8] === 31) {
@@ -224,7 +224,7 @@ Rectangle {
                 targetSlot = f[7]
                 phase = "upload"
                 deadline = now + 90000
-                message = "Staging v" + version + " for slot " + slotName(targetSlot)
+                message = "Uploading v" + version + " for slot " + slotName(targetSlot)
                         + (previous ? "  ·  current v" + previous : "")
                 send([0x10, targetSlot, version, version >>> 8, version >>> 16, version >>> 24])
             } else if (app && attempts < 6) reboot()
@@ -252,12 +252,12 @@ Rectangle {
         var state = b[1]
         if (phase === "preflight") {
             if (state === 2 || state === 3) {
-                finish("The bridge already has an update armed or in progress. Keep power on.", true)
+                finish("Update already queued or running. Keep power on.", true)
                 return
             }
             phase = "probe"
             frames = -1
-            message = "Waiting for the loader to choose a slot…"
+            message = "Waiting for loader…"
             return
         }
         if (b[2] !== targetSlot || state < 2 || state === 5) {
@@ -268,7 +268,7 @@ Rectangle {
         if (state === 3) message = "Writing slot " + slotName(targetSlot) + ". Keep power on."
         if (state === 4) {
             if (u32(b, 10) !== version || writes < 32) {
-                finish("The loader confirmation didn’t match this update.", true)
+                finish("Slot or version mismatch. Check the update.", true)
                 return
             }
             writeConfirmed = true
@@ -288,7 +288,7 @@ Rectangle {
         if (b[0] === 0x13) return progressReply(b)
         var expected = b[0] === 2 ? 10 : b[0] === 0x11 ? page : 0
         if (b.length !== 2 || b[1] !== expected) {
-            finish("Bridge rejected the request. Check the connection and retry.", true)
+            finish("Bridge rejected the request. Reconnect and retry.", true)
             return
         }
         if (b[0] === 2) return
@@ -298,7 +298,7 @@ Rectangle {
             deadline = Date.now() + 30000
             attempts = 0
             live = false
-            linkState = "Waiting for app traffic"
+            linkState = "Waiting for app"
         } else {
             if (b[0] === 0x11) ++page
             sendPage()
@@ -712,10 +712,10 @@ Rectangle {
                 }
                 Copy {
                     Layout.fillWidth: true
-                    visible: !root.image || root.confirming
+                    visible: root.confirming || !!root.fileError
                     color: root.fileError ? root.warning : root.secondary
-                    text: root.confirming ? "Install v" + root.version + "? Use a trusted file for this board. Keep power on through restart."
-                          : root.fileError || "Choose an .lcm file for this board. The loader selects the inactive slot."
+                    text: root.confirming ? "Only install trusted firmware for this board. Keep power on until it restarts."
+                          : root.fileError
                 }
                 RowLayout {
                     visible: !root.busy && !root.writeConfirmed
@@ -725,7 +725,7 @@ Rectangle {
                         objectName: "chooseOrConfirm"
                         Layout.fillWidth: true
                         visible: !root.image || root.confirming
-                        text: root.confirming ? "Confirm install" : "Choose firmware"
+                        text: root.confirming ? "Install v" + root.version : "Choose firmware"
                         symbol: root.confirming ? "upload" : "folder"
                         primary: true
                         onClicked: root.confirming ? root.startUpload() : picker.open()
@@ -754,7 +754,8 @@ Rectangle {
                             Layout.fillWidth: true
                             color: root.secondary
                             font.pixelSize: 12
-                            text: root.selectedSlot < 0 ? "Preview only" : "Slot " + root.slotName(root.selectedSlot) + " preview only"
+                            visible: root.selectedSlot >= 0
+                            text: "Not saved"
                         }
                     }
                     Rectangle {
