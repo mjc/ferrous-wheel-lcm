@@ -43,6 +43,7 @@ Rectangle {
         if (busy || !connected || !bridgeReady || confirming || (slot !== 0 && slot !== 1)) return
         if (bootSlotInvalid(slot)) return
         bootSlotConfirm = -1
+        clearAppId()
         phase = "bootSlot"
         bootSlotTarget = slot
         bootSlotSeq = 0
@@ -86,6 +87,7 @@ Rectangle {
     property bool appIdSupported: true
     property int appIdSeq: 0
     function clearAppId() {
+        appIdQueried = false
         runningSlot = -1
         runningVersion = 0
         runningSeenAt = 0
@@ -260,11 +262,7 @@ Rectangle {
             live = false
             linkState = "Waiting for app"
         }
-        if (runningSlot >= 0 && now - runningSeenAt >= 10000) {
-            runningSlot = -1
-            runningVersion = 0
-            runningSeenAt = 0
-        }
+        if (runningSlot >= 0 && (!live || now - runningSeenAt >= 10000)) clearAppId()
         if (busy && now >= deadline) {
             if (phase === "check") finish("App check failed. Check UART wiring.", true)
             else if (phase === "probe") finish("No loader reply. Start in maintenance mode and retry.", true)
@@ -300,15 +298,18 @@ Rectangle {
             else if (!bootSlotSeq) send([0x20, bootSlotTarget])
             else send([0x21])
         } else if (!busy && bridgeReady && appIdSupported) {
-            if (live && !appIdQueried) {
+            // Refresh identified apps before expiry. Legacy apps get one probe.
+            if (live && !appIdPolling && (!appIdQueried
+                    || (runningSlot >= 0 && now - runningSeenAt >= 7000))) {
                 appIdQueried = true
                 appIdPolling = true
                 appIdPollUntil = now + 2000
-                nextAppIdPoll = now + 250
+                nextPoll = nextAppIdPoll = now + 250
                 send([0x23])
             } else if (appIdPolling && now >= nextAppIdPoll) {
                 if (now >= appIdPollUntil) appIdPolling = false
                 else nextAppIdPoll = now + 750
+                nextPoll = now + 100
                 send([0x24])
             } else {
                 send([1])
@@ -352,6 +353,7 @@ Rectangle {
         if (fresh && app) lastApp = now
         if (fresh && loader) clearAppId()
         live = app && lastApp > 0 && now - lastApp < 1500
+        if (!live && runningSlot >= 0) clearAppId()
         linkState = live ? "App responding" : loader && fresh ? "Loader ready" : "Waiting for app"
         if (phase === "check") {
             if (!fresh || !app || (samples && now - lastSample > 1500)) {
@@ -480,17 +482,20 @@ Rectangle {
         }
     }
     function appIdReply(b, now) {
+        if (busy) return
         if (b[0] === 0x23) {
-            if (b.length !== 2 || b[1] > 2) appIdSupported = false
-            else if (b[1] === 0) {
+            if (b.length !== 2 || b[1] !== 0) {
+                if (b.length !== 2 || b[1] > 2) appIdSupported = false
+                appIdPolling = false
+            } else {
                 appIdPolling = true
                 appIdPollUntil = now + 2000
-                nextAppIdPoll = now + 250
+                nextPoll = nextAppIdPoll = now + 250
             }
             return
         }
         if (b.length !== 8 || b[1] > 1) {
-            appIdPolling = false
+            clearAppId()
             return
         }
         if (b[1] === 0) {
@@ -500,12 +505,11 @@ Rectangle {
             return
         }
         var ver = u32(b, 4)
-        if (b[2] > 1 || ver === 0) {
-            runningSlot = -1
-            runningVersion = 0
-            runningSeenAt = 0
+        if (b[2] > 1 || b[3] === 0 || ver === 0) {
+            clearAppId()
             return
         }
+        appIdQueried = true
         runningSlot = b[2]
         runningVersion = ver
         runningSeenAt = now

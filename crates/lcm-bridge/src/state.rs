@@ -210,6 +210,18 @@ impl BridgeState {
         };
         self.rx_frames = self.rx_frames.wrapping_add(1);
         let recorded = self.last_frame.record(frame);
+        // The app drains RX before every request, then listens for just 25 ms.
+        // Answer the next CRC-checked GET_VALUES or Refloat poll in this tick.
+        if recorded
+            && matches!(
+                self.last_frame.as_slice(),
+                [2, 1, 4, _, _, 3] | [2, _, 36, 101, 24, .., 3]
+            )
+            && !self.is_ota_active()
+            && let Some(len) = self.app_id.take_query_into(ota_reply)
+        {
+            return TxAction::Raw { len };
+        }
         let Some(event) = recorded
             .then(|| RecoveryEvent::parse_verified_short_frame(self.last_frame.as_slice()))
             .flatten()
@@ -308,11 +320,6 @@ impl BridgeState {
 
     pub(crate) fn take_pending_tx_action(&mut self, out: &mut [u8; RESPONSE_LEN]) -> TxAction {
         if let Some(len) = self.pending_tx.take_into(out) {
-            return TxAction::Raw { len };
-        }
-        if !self.is_ota_active()
-            && let Some(len) = self.app_id.take_query_into(out)
-        {
             return TxAction::Raw { len };
         }
         TxAction::None

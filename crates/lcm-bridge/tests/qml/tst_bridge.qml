@@ -372,6 +372,31 @@ TestCase {
         ui.tick(ui.sentAt + 3001)
         verify(!ui.bridgeReady && !ui.live)
     }
+    function test_refreshRunningIdentity() {
+        var t = Date.now()
+        ui.statusReply(new Uint8Array(status(1, poll)), t)
+        ui.statusReply(new Uint8Array(status(2, poll)), t + 100)
+        ui.tick(t + 200)
+        compare(VescIf.sent.shift()[0], 0x23)
+        reply([0x23, 0])
+        request(0x24)
+        reply([0x24, 1, 1, 1, 7, 0, 0, 0])
+        var first = ui.runningSeenAt
+        ui.statusReply(new Uint8Array(status(90, poll)), first + 8000)
+        ui.tick(first + 8100)
+        compare(VescIf.sent.shift()[0], 0x23)
+        compare(ui.runningSlot, 1)
+        reply([0x23, 0])
+        request(0x24)
+        reply([0x24, 1, 0, 2, 5, 0, 0, 0])
+        compare(ui.runningSlot, 0)
+        compare(ui.runningVersion, 5)
+        ui.statusReply(new Uint8Array(status(91, loader(0, 9))), first + 9000)
+        compare(ui.runningSlot, -1)
+        ui.statusReply(new Uint8Array(status(92, poll)), first + 10000)
+        ui.tick(first + 10100)
+        compare(VescIf.sent.shift()[0], 0x23)
+    }
     function test_runningAppIdentityLifecycle() {
         visible = true
         ui.visible = true

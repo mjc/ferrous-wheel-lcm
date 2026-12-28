@@ -26,12 +26,20 @@ pub(crate) struct AppIdSnapshot {
     pub(crate) version: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+enum Query {
+    Idle,
+    WaitingForPoll,
+    WaitingForReply,
+}
+
 /// Tracks a read-only identity query and the most recently verified app reply.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct AppIdState {
     observed: Option<ObservedAppId>,
     next_seq: u8,
-    query_pending: bool,
+    query: Query,
 }
 
 impl AppIdState {
@@ -41,7 +49,7 @@ impl AppIdState {
         Self {
             observed: None,
             next_seq: 0,
-            query_pending: false,
+            query: Query::Idle,
         }
     }
 
@@ -50,7 +58,7 @@ impl AppIdState {
         vescpkg_rs::init_in_place!(Self {
             observed: None,
             next_seq: 0,
-            query_pending: false,
+            query: Query::Idle,
         })
     }
 
@@ -73,11 +81,15 @@ impl AppIdState {
     /// Clear any cached identity and pending query while keeping `next_seq` monotonic.
     pub(crate) fn clear(&mut self) {
         self.observed = None;
-        self.query_pending = false;
+        self.query = Query::Idle;
     }
 
     /// Record a freshly decoded, validated running-app identity reply.
     pub(crate) fn record(&mut self, identity: AppIdentity, seen_at: SystemInstant) {
+        if self.query != Query::WaitingForReply {
+            return;
+        }
+        self.query = Query::Idle;
         let mut seq = self.next_seq.wrapping_add(1);
         if seq == 0 {
             seq = 1;
@@ -92,19 +104,20 @@ impl AppIdState {
 
     /// Queue a single read-only `APP_ID_QUERY_FRAME`. Returns `false` if already pending.
     pub(crate) fn request_query(&mut self) -> bool {
-        if self.query_pending {
+        if self.query == Query::WaitingForPoll {
             return false;
         }
-        self.query_pending = true;
+        self.observed = None;
+        self.query = Query::WaitingForPoll;
         true
     }
 
     /// Take the queued query frame into `out`, returning its length.
     pub(crate) fn take_query_into(&mut self, out: &mut [u8; RESPONSE_LEN]) -> Option<NonZeroU8> {
-        if !self.query_pending {
+        if self.query != Query::WaitingForPoll {
             return None;
         }
-        self.query_pending = false;
+        self.query = Query::WaitingForReply;
         let (dst, _) = out.split_first_chunk_mut::<APP_ID_QUERY_LEN>()?;
         dst.copy_from_slice(&APP_ID_QUERY_FRAME);
         u8::try_from(APP_ID_QUERY_LEN).ok().and_then(NonZeroU8::new)
@@ -169,6 +182,8 @@ mod tests {
         assert_eq!(st.snapshot().slot, UNSET_SLOT);
         assert_eq!(st.snapshot().version, 0);
 
+        assert!(st.request_query());
+        assert!(st.take_query_into(&mut tx).is_some());
         st.record(
             AppIdentity {
                 slot: SlotId::A,

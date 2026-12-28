@@ -176,7 +176,12 @@ impl Worker for LcmBridgeWorker {
                         });
                     }
                 }
-                TxAction::None | TxAction::Raw { .. } => {}
+                TxAction::Raw { len } => {
+                    if let Some(bytes) = tx_buf.get(..usize::from(len.get())) {
+                        Self::write_uart_and_count(uart, ctx, bytes);
+                    }
+                }
+                TxAction::None => {}
             }
         }
 
@@ -728,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn boot_slot_commands_roundtrip_and_block_during_ota() {
+    fn boot_slot_commands_roundtrip() {
         use lcm_protocol::recovery::{
             BOOT_SLOT_SET_LEN, BootSlotAck, BootSlotStatus, decode_boot_slot_set,
         };
@@ -824,7 +829,14 @@ mod tests {
                 0b11
             ]
         );
+    }
 
+    #[test]
+    fn ota_and_cancel_release_pending_boot_slot_requests() {
+        let mut state = BridgeState::new();
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+        handle_command(&mut state, &[CMD_BOOT_SLOT_SET, 1], &mut reply);
+        assert_eq!(&reply[..3], &[CMD_BOOT_SLOT_SET, 0, 1]);
         // OTA_BEGIN clears boot_slot and blocks CMD_BOOT_SLOT_SET while Loading
         assert_eq!(
             handle_command(&mut state, &[CMD_OTA_BEGIN, 0, 5, 0, 0, 0], &mut reply),
@@ -864,11 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn app_id_commands_capture_clear_on_loader_or_reboot_and_ignore_polls() {
-        use lcm_protocol::recovery::{
-            APP_ID_QUERY_FRAME, AppIdentity, BENCH_REBOOT_FRAME, ImageVersion, SlotId,
-        };
-
+    fn generic_traffic_alone_cannot_identify_the_app() {
         let mut state = BridgeState::new();
         let mut reply = [0_u8; MAX_REPLY_LEN];
         let mut tx = [0_u8; RESPONSE_LEN];
@@ -889,7 +897,16 @@ mod tests {
             Some(8)
         );
         assert_eq!(reply[1], 0);
+    }
 
+    #[test]
+    fn app_id_queries_wait_for_polls_and_clear_on_loader_or_reboot() {
+        use lcm_protocol::recovery::{
+            APP_ID_QUERY_FRAME, AppIdentity, BENCH_REBOOT_FRAME, ImageVersion, SlotId,
+        };
+        let mut state = BridgeState::new();
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+        let mut tx = [0_u8; RESPONSE_LEN];
         // One-shot query queues APP_ID_QUERY_FRAME cleanly.
         assert_eq!(
             handle_command(&mut state, &[CMD_APP_ID_QUERY], &mut reply),
@@ -901,7 +918,18 @@ mod tests {
             Some(2)
         );
         assert_eq!(&reply[..2], &[CMD_APP_ID_QUERY, 1]);
-        match state.take_pending_tx_action(&mut tx) {
+        // Queries must land inside the app's receive window, after its poll.
+        assert!(matches!(
+            state.take_pending_tx_action(&mut tx),
+            TxAction::None
+        ));
+        let mut offset = 0;
+        match state.process_rx_until_action(
+            &[2, 1, 4, 0x40, 0x84, 3],
+            &mut offset,
+            vescpkg_rs::SystemInstant::from_ticks(1),
+            &mut tx,
+        ) {
             TxAction::Raw { len } => assert_eq!(&tx[..usize::from(len.get())], &APP_ID_QUERY_FRAME),
             _ => panic!("expected queued APP_ID_QUERY_FRAME"),
         }
@@ -921,6 +949,10 @@ mod tests {
         );
         assert_eq!(&reply[..8], &[CMD_APP_ID_STATUS, 1, 1, 1, 7, 0, 0, 0]);
 
+        // A new connection must not inherit a cached reply from the last app.
+        handle_command(&mut state, &[CMD_APP_ID_QUERY], &mut reply);
+        assert!(!state.app_id().snapshot().valid);
+
         // Loader REQUEST clears running-app identity.
         let mut req = [0_u8; REQUEST_LEN];
         req[2..7].copy_from_slice(&FRAME_PREFIX);
@@ -937,7 +969,25 @@ mod tests {
         );
         assert_eq!(reply[1], 0);
 
+        // An old reply arriving after a loader transition must be ignored.
+        for b in id {
+            assert!(!state.push_rx_byte(b, &mut tx));
+        }
+        assert!(!state.app_id().snapshot().valid);
         // Sending BENCH_REBOOT_FRAME also clears cached identity.
+        handle_command(&mut state, &[CMD_APP_ID_QUERY], &mut reply);
+        let mut poll = [2, 3, 36, 101, 24, 0, 0, 3];
+        assert!(seal_short_frame(&mut poll));
+        let mut offset = 0;
+        assert!(matches!(
+            state.process_rx_until_action(
+                &poll,
+                &mut offset,
+                vescpkg_rs::SystemInstant::from_ticks(2),
+                &mut tx,
+            ),
+            TxAction::Raw { .. }
+        ));
         for b in id {
             assert!(!state.push_rx_byte(b, &mut tx));
         }
