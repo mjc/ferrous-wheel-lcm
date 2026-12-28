@@ -384,7 +384,9 @@ TestCase {
     function test_uploadAndCheck() {
         upload(0)
         reply(ota(4, 0, 32, 7))
-        compare(ui.phase, "check")
+        compare(ui.phase, "idle")
+        compare(ui.seenFrames, 0)
+        compare(ui.linkState, "Waiting for LCM")
         verify(ui.lastCommit.indexOf("Slot A") >= 0)
         verify(!findChild(ui, "installOrCancel").enabled)
         verify(ui.writeConfirmed)
@@ -392,11 +394,14 @@ TestCase {
         for (var i = 0; i < 6; ++i)
             ui.statusReply(new Uint8Array(status(i, poll)), start + i * 1000)
         compare(ui.phase, "idle")
+        compare(ui.seenFrames, 5)
+        compare(ui.linkState, "LCM connected")
         verify(ui.live && !ui.failed)
         verify(!findChild(ui, "installOrCancel").enabled)
         VescIf.connected = false
         VescIf.portConnectedChanged()
         verify(!ui.writeConfirmed)
+        compare(ui.seenFrames, 0)
     }
     function test_rejectWrongConfirmation() {
         upload(1)
@@ -409,8 +414,10 @@ TestCase {
         reply(ota(4, 1, 32, 7))
         for (var i = 0; i < 8; ++i)
             ui.statusReply(new Uint8Array(status(10, poll)), Date.now() + i * 800)
-        ui.tick(ui.deadline)
-        verify(ui.failed && !ui.live)
+        compare(ui.phase, "idle")
+        verify(!ui.live)
+        compare(ui.seenFrames, 0)
+        compare(ui.linkState, "Waiting for LCM")
         verify(ui.lastCommit.length > 0)
     }
     function test_noOverwriteOfArmedBridge() {
@@ -589,7 +596,8 @@ TestCase {
         ui.startUpload()
         request(0x13)
         reply(ota(4, 0, 32, 7))
-        compare(ui.phase, "check")
+        compare(ui.phase, "idle")
+        compare(ui.seenFrames, 0)
         verify(ui.writeConfirmed)
         verify(ui.pendingTx === null)
         verify(ui.lastCommit.indexOf("Slot A") >= 0)
@@ -617,7 +625,8 @@ TestCase {
         verify(ui.watchingExisting)
         request(0x13)
         reply(ota(4, 1, 32, 9))
-        compare(ui.phase, "check")
+        compare(ui.phase, "idle")
+        compare(ui.seenFrames, 0)
         verify(!ui.writeConfirmed)
         verify(ui.lastCommit.indexOf("Slot B") >= 0)
         verify(ui.lastCommit.indexOf("v9") >= 0)

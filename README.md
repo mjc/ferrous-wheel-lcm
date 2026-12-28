@@ -106,12 +106,13 @@ the write and the app check. If contact drops after arming, reconnecting lets
 you reconcile a confirmed write or **Watch update** / **Clear bridge** on an
 active transfer.
 
-**Run check** watches for fresh app polls for four seconds. It also runs
-after the loader confirms a write. A fallback app can still send polls,
-so the last confirmed write alone cannot tell you which slot is running.
-Updated apps also answer a read-only identity query (`Running vN · Slot A/B`)
-from their own verified flash manifest without updating the loader. Legacy
-and stock firmware ignore the query and stay unknown.
+The tab passively tracks fresh app polls as **LCM connected** with a frame
+count since opening (or since the last confirmed write). A fallback app can
+still send polls, so the last confirmed write alone cannot tell you which slot
+is running. Updated apps also answer a read-only identity query
+(`Running vN · Slot A/B`) from their own verified flash manifest without
+updating the loader. Legacy and stock firmware ignore the query and stay
+unknown.
 **Next boot** switches between two valid slots on `bench-ota` apps without
 upgrading `lcm-loader` or writing flash or EEPROM. After you confirm, the
 bridge asks the running app at its next poll. The app verifies both slots
