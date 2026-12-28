@@ -4,7 +4,8 @@ Dual-slot bootloader and foreground Light Control Module (LCM) firmware for
 the PintV / ADV2 HK32F030MF4P6 (16 KiB flash, 2 KiB SRAM). Run builds and tests
 inside the project devenv. Test new images on an isolated spare with the motor
 and charger disconnected, an independent power cutoff, and a working SWD
-restore path. Charging stays disabled (`PC5` strictly LOW).
+restore path. The firmware holds `PC5` low on both profiles. On ADV2, the BMS
+controls the charge path. The LCM does not yet report charging status.
 
 ## Quick start
 
@@ -93,7 +94,7 @@ hk32f030m       Memory map, typed register/pin builders, bare-metal Cortex-M0 HA
 | `PB5` | `SWCLK` | Strictly preserved (compile-time checked) |
 | `PC3` | Power button | Input with internal pull-up, active-low |
 | `PC4` | `ADC1` input | Analog `AF7` |
-| `PC5` | Charge MOSFET | Output, **strictly LOW** (never enabled) |
+| `PC5` | Reserved charge-control pin | Output, **strictly LOW** (never enabled) |
 | `PC6` | Reverse headlight direction | Push-pull output, LOW at boot |
 | `PC7` | Forward headlight direction | Push-pull output, LOW at boot |
 | `PD1` | `USART1` TX | `AF1` push-pull, 115200 8N1 |
@@ -163,7 +164,7 @@ cargo fmt --all --check
 cargo clippy -p hk32f030m --target thumbv6m-none-eabi -- -D warnings -W clippy::pedantic
 cargo clippy -p lcm-fw --target thumbv6m-none-eabi --features pintv -- -D warnings
 cargo test -p lcm-fw --features emulator --test emulator
-cargo xtask doc-all
+cargo doc --locked --workspace --no-deps
 cargo doc -p hk32f030m --target thumbv6m-none-eabi --no-deps
 ```
 

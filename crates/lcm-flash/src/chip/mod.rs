@@ -32,7 +32,7 @@ pub use protection::{OptionBytes, WriteProtection};
 #[cfg(test)]
 pub const SLOT_B_BASE: u32 = lcm_protocol::recovery::slot_base(1);
 
-/// `PC5` drives the battery charge MOSFET on the `PintV` / `ADV2` LCM board.
+/// Keep `PC5` low on every profile. On ADV2 the BMS controls the charge path.
 pub const CHARGER_ENABLE_PIN: GpioPin = GpioPin::new(5);
 
 #[cfg(test)]

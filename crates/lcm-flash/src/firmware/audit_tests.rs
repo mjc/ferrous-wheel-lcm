@@ -567,30 +567,15 @@ fn iomux_and_opt_keys_enforced_across_policies() {
 fn verifies_real_built_firmware_binaries_if_present() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().and_then(|p| p.parent()).unwrap();
-    let candidates = [
-        root.join("target/devenv-rust-1.101.0/thumbv6m-none-eabi/release"),
-        root.join("target/devenv-rust-1.100.1/thumbv6m-none-eabi/release"),
-        std::path::PathBuf::from(
-            "../../target/devenv-rust-1.101.0/thumbv6m-none-eabi/release",
-        ),
-        std::path::PathBuf::from(
-            "../../target/devenv-rust-1.100.1/thumbv6m-none-eabi/release",
-        ),
-    ];
-    for dir in candidates {
-        let loader_p = dir.join("lcm-loader.bin");
-        let a_p = dir.join("lcm-a.bin");
-        let b_p = dir.join("lcm-b.bin");
-        if loader_p.exists() && a_p.exists() && b_p.exists() {
-            let loader = std::fs::read(&loader_p).unwrap();
-            let a = std::fs::read(&a_p).unwrap();
-            let b = std::fs::read(&b_p).unwrap();
-            verify_binary(Policy::Standalone, FLASH_BASE, &loader)
-                .expect("real lcm-loader.bin must pass Standalone audit");
-            verify_binary(Policy::App, SLOT_A_BASE, &a)
-                .expect("real lcm-a.bin must pass App audit");
-            verify_binary(Policy::App, SLOT_B_BASE, &b)
-                .expect("real lcm-b.bin must pass App audit");
-        }
+    let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+    let dir = root.join(target).join("thumbv6m-none-eabi/release");
+    let paths = ["lcm-loader.bin", "lcm-a.bin", "lcm-b.bin"].map(|name| dir.join(name));
+    if !paths.iter().all(|path| path.is_file()) {
+        return;
     }
+    let [loader, a, b] = paths.map(|path| std::fs::read(path).unwrap());
+    verify_binary(Policy::Standalone, FLASH_BASE, &loader)
+        .expect("real lcm-loader.bin must pass Standalone audit");
+    verify_binary(Policy::App, SLOT_A_BASE, &a).expect("real lcm-a.bin must pass App audit");
+    verify_binary(Policy::App, SLOT_B_BASE, &b).expect("real lcm-b.bin must pass App audit");
 }
