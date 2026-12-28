@@ -1,0 +1,79 @@
+//! Polled `USART1` driver implementing `embedded-io::Write`.
+
+use super::mmio::{read, write};
+use crate::regs::{USART1_BASE, usart1};
+use core::convert::Infallible;
+use embedded_io::{ErrorType, Write};
+
+/// Result of a single non-blocking poll of `USART1_ISR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxPoll {
+    /// No byte ready and no line error.
+    Empty,
+    /// One byte was read from `USART1_RDR`.
+    Byte(u8),
+    /// A parity, framing, noise, or overrun error occurred and was cleared.
+    Error,
+}
+
+/// Polled `USART1` peripheral (`PD1` TX / `PD6` RX on HK32F030M LCM boards).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usart1;
+
+impl Usart1 {
+    /// Configure `USART1` at `brr` (`278` = 115200 baud at 32 MHz PCLK) 8N1 TX+RX.
+    pub fn init(brr: u32) {
+        // SAFETY: loader-only `USART1` initialization after `USART1EN` clock gate.
+        unsafe {
+            write(USART1_BASE + usart1::CR1, 0);
+            write(USART1_BASE + usart1::BRR, brr);
+            write(USART1_BASE + usart1::CR1, usart1::CR1_ENABLE_TX_RX);
+        }
+    }
+
+    /// Block until `TXE` is set and write `bytes`.
+    #[inline(never)]
+    pub fn write_bytes(bytes: &[u8]) {
+        for &b in bytes {
+            // SAFETY: polling `USART1_ISR.TXE` and writing `USART1_TDR`.
+            unsafe {
+                while read(USART1_BASE + usart1::ISR) & usart1::ISR_TXE == 0 {}
+                write(USART1_BASE + usart1::TDR, u32::from(b));
+            }
+        }
+    }
+
+    /// Poll `USART1_ISR` once without blocking.
+    #[inline]
+    #[must_use]
+    pub fn poll_rx() -> RxPoll {
+        // SAFETY: polling `USART1_ISR`, clearing line errors via `ICR`, reading `RDR`.
+        unsafe {
+            let status = read(USART1_BASE + usart1::ISR);
+            if status & usart1::ISR_ERRORS != 0 {
+                write(USART1_BASE + usart1::ICR, usart1::ISR_ERRORS);
+                let _ = read(USART1_BASE + usart1::RDR);
+                return RxPoll::Error;
+            }
+            if status & usart1::ISR_RXNE == 0 {
+                return RxPoll::Empty;
+            }
+            RxPoll::Byte(read(USART1_BASE + usart1::RDR).to_le_bytes()[0])
+        }
+    }
+}
+
+impl ErrorType for Usart1 {
+    type Error = Infallible;
+}
+
+impl Write for Usart1 {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        Self::write_bytes(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
