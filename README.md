@@ -98,9 +98,13 @@ Use only trusted files for your board. The tab checks the layout and CRCs.
 It cannot verify the signer or identify your board model.
 
 Select **Install…** and confirm the version. The tab requests a restart on
-bench firmware. For manual maintenance, hold the power button at startup
-until the LED turns solid green, then release it. The loader picks the
-destination. Keep power connected through the write and the app check.
+bench firmware, then waits for fresh app traffic before requesting another
+restart if staging outlasted the loader’s short boot window. For manual
+maintenance, hold the power button at startup until the LED turns solid green,
+then release it. The loader picks the destination. Keep power connected through
+the write and the app check. If contact drops after arming, reconnecting lets
+you reconcile a confirmed write or **Watch update** / **Clear bridge** on an
+active transfer.
 
 **Run check** watches for fresh app polls for four seconds. It also runs
 after the loader confirms a write. A fallback app can still send polls,
@@ -133,6 +137,15 @@ Use an isolated bench setup for firmware testing. Read the
 [firmware guide](crates/lcm-fw/README.md) and
 [flasher guide](crates/lcm-flash/README.md) before connecting hardware.
 Keep factory images, backups, and device keys outside the checkout.
+
+Before writing or packaging, `lcm-flash` runs a static ARMv6-M (Thumb-1)
+binary audit to block images that touch Option Bytes (`FLASH_OPTKEYR`,
+`IOMUX`, or `FLASH_CR` option bits) or misconfigure protected pins: standalone
+and loader images cannot reconfigure SWD debug pins (`PD5`/`PB5` or
+`PA13`/`PA14`), and dual-slot apps cannot reconfigure GPIO registers, write
+to Flash, Option Bytes, RCC, `SYSCFG`, or `GPIOC` outputs (including the `PC5`
+charge path). See the [flasher guide](crates/lcm-flash/README.md) for exact
+checks and `lcm-flash audit`.
 
 Charging detection and reporting are planned. The current firmware keeps
 `PC5` low. The [ADV2 BMS](https://github.com/techfoundrynz/floatwheel/blob/9888c74205ff950d33b591bc81daededbddb17f5/ADV2/BMS/Source/App/power_app.c#L125-L186)
