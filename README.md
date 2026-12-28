@@ -58,12 +58,69 @@ cargo vescpkg build -p lcm-bridge
 Building the package leaves the controller untouched. Installing a native
 package replaces the one running on the controller.
 
+### Update the LCM in VESC Tool
+
+On an isolated bench, build both applications for the same board. Export
+one `.lcm` file using that board’s private factory bundle and a newer
+version number. This example uses version 7 and the ADV2 bench profile.
+
+```sh
+cargo xtask lcm-build --board adv2 --bench-ota --out-dir target/adv2
+cargo run --locked -p lcm-flash -- ota export "$FACTORY" 7 \
+  target/adv2/lcm-a.bin target/adv2/lcm-b.bin target/adv2-v7.lcm
+```
+
+With the bridge installed, open **Ferrous Wheel** and choose the exported
+file. It contains the two app slots and excludes the loader and factory key.
+Use only trusted files for your board. The tab checks the layout and CRCs.
+It cannot verify the signer or identify your board model.
+
+Select **Install…** and confirm the version. The tab requests a restart on
+bench firmware, then waits for fresh app traffic before requesting another
+restart if staging outlasted the loader’s short boot window. For manual
+maintenance, hold the power button at startup until the LED turns solid green,
+then release it. The loader picks the destination. Keep power connected through
+the write and the app check. If contact drops after arming, reconnecting lets
+you reconcile a confirmed write or **Watch update** / **Clear bridge** on an
+active transfer.
+
+**Run check** watches for fresh app polls for four seconds. It also runs
+after the loader confirms a write. A fallback app can still send polls,
+so the last confirmed write alone cannot tell you which slot is running.
+**Next boot** previews a choice locally. It does not change the board.
+
+#### Screenshots
+
+Captured on iOS VESC Tool connected to a live ADV200 on the stacked
+slot-switching branch. PR #1 keeps **Next boot** preview-only.
+
+| Running v8 · Slot B | Confirm switch to Slot A | Running v7 · Slot A |
+| :---: | :---: | :---: |
+| <img src="docs/images/ios-running-slot-b.png" width="240" alt="iOS VESC Tool showing LCM connected, 6 frames, and Running v8 · Slot B with Slot B highlighted"> | <img src="docs/images/ios-switch-confirm.png" width="240" alt="iOS VESC Tool showing Slot A selected with Cancel and Switch buttons"> | <img src="docs/images/ios-running-slot-a.png" width="240" alt="iOS VESC Tool showing Running v7 · Slot A with Slot A highlighted and Slot A running"> |
+
+To test the tab without hardware, use Qt Quick Test with the VESC mocks
+in this repository. With `qmltestrunner` on your path, run
+
+```sh
+q=crates/lcm-bridge/tests/qml
+QT_QPA_PLATFORM=offscreen qmltestrunner -input "$q" -import "$q"
+```
+
 ## Hardware status
 
 Use an isolated bench setup for firmware testing. Read the
 [firmware guide](crates/lcm-fw/README.md) and
 [flasher guide](crates/lcm-flash/README.md) before connecting hardware.
 Keep factory images, backups, and device keys outside the checkout.
+
+Before writing or packaging, `lcm-flash` runs a static ARMv6-M (Thumb-1)
+binary audit to block images that touch Option Bytes (`FLASH_OPTKEYR`,
+`IOMUX`, or `FLASH_CR` option bits) or misconfigure protected pins: standalone
+and loader images cannot reconfigure SWD debug pins (`PD5`/`PB5` or
+`PA13`/`PA14`), and dual-slot apps cannot reconfigure GPIO registers, write
+to Flash, Option Bytes, RCC, `SYSCFG`, or `GPIOC` outputs (including the `PC5`
+charge path). See the [flasher guide](crates/lcm-flash/README.md) for exact
+checks and `lcm-flash audit`.
 
 Charging detection and reporting are planned. The current firmware keeps
 `PC5` low. The [ADV2 BMS](https://github.com/techfoundrynz/floatwheel/blob/9888c74205ff950d33b591bc81daededbddb17f5/ADV2/BMS/Source/App/power_app.c#L125-L186)

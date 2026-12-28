@@ -146,3 +146,39 @@ fn plan_checks_loader_code_and_padding_outside_the_app_tag() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ota_export_contains_only_the_two_audited_slots_and_never_overwrites() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = |name| dir.path().join(name);
+    let loader = dual_slot::test_image(FLASH_BASE, *dual_slot::LOADER_MARKER, 256);
+    let a = dual_slot::test_image(slot_base(0), *dual_slot::APP_MARKER, 256);
+    let b = dual_slot::test_image(slot_base(1), *dual_slot::APP_MARKER, 256);
+    let factory = dual_slot::create_bundle(&loader, ImageVersion::try_new(1).unwrap(), &a, &b)?;
+    fs::write(path("factory"), &factory)?;
+    fs::write(path("a"), &a)?;
+    fs::write(path("b"), &b)?;
+    let export = || -> Result<()> {
+        let cli = Cli::try_parse_from([
+            PathBuf::from("lcm-flash"),
+            "ota".into(),
+            "export".into(),
+            path("factory"),
+            "7".into(),
+            path("a"),
+            path("b"),
+            path("update.lcm"),
+        ])?;
+        dispatch(cli.command)
+    };
+    export()?;
+    let key = dual_slot::validate_bundle(&factory)?;
+    let expected = dual_slot::package(&key, ImageVersion::try_new(7).unwrap(), &a, &b)?;
+    assert_eq!(fs::read(path("update.lcm"))?, expected.as_flattened());
+    assert!(export().is_err());
+    fs::remove_file(path("update.lcm"))?;
+    fs::write(path("b"), &a)?;
+    assert!(export().is_err());
+    assert!(!path("update.lcm").exists());
+    Ok(())
+}
