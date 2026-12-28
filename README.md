@@ -1,5 +1,27 @@
 # Ferrous Wheel
 
+## First install requires an ST-Link
+
+> [!CAUTION]
+> **If your LCM runs stock or community firmware, you must open the board and
+> install the Ferrous Wheel bootloader with an ST-Link over SWD.** You cannot
+> install it through VESC Tool or Bluetooth.
+>
+> - **A failed flash can leave the board unable to power on.** Test on a spare
+>   LCM on an isolated bench. Before erasing anything, back up the original
+>   firmware, verify the backup and make sure you can restore it.
+> - **Do not ride with the diagnostic bridge installed.** The `.vescpkg`
+>   replaces the riding package on the motor controller.
+> - **Bluetooth updates only change the LCM app.** They require a Ferrous Wheel
+>   bootloader with [updates enabled](crates/lcm-flash/README.md#direct-uart-and-ble-ota).
+>   Use an ST-Link to install or replace the bootloader.
+>
+> Read the [pev.dev LCM guide](https://pev.dev/t/floatwheel-lcm-adv-gtv-xrv-pintv/1024)
+> and watch the [ST-Link wiring walkthrough](https://www.youtube.com/watch?v=HjifFrMBG-E&t=411s)
+> before opening the board. Those guides cover community firmware. Follow the
+> [Ferrous Wheel flashing instructions](crates/lcm-flash/README.md#st-link-over-swd)
+> for backup, verification, restore, and ST-Link flashing steps.
+
 Unofficial Rust firmware and development tools for the Floatwheel LCM.
 The LCM holds power on, handles the power button, polls the motor controller
 for Refloat telemetry, and decides when a shutdown request can proceed.
@@ -84,10 +106,23 @@ the write and the app check. If contact drops after arming, reconnecting lets
 you reconcile a confirmed write or **Watch update** / **Clear bridge** on an
 active transfer.
 
-**Run check** watches for fresh app polls for four seconds. It also runs
-after the loader confirms a write. A fallback app can still send polls,
-so the last confirmed write alone cannot tell you which slot is running.
-**Next boot** previews a choice locally. It does not change the board.
+The tab passively tracks fresh app polls as **LCM connected** with a frame
+count since opening (or since the last confirmed write). A fallback app can
+still send polls, so the last confirmed write alone cannot tell you which slot
+is running. Updated apps also answer a read-only identity query
+(`Running vN · Slot A/B`) from their own verified flash manifest without
+updating the loader. Legacy and stock firmware ignore the query and stay
+unknown.
+**Next boot** switches between two valid slots on `bench-ota` apps without
+upgrading `lcm-loader` or writing flash or EEPROM. After you confirm, the
+bridge asks the running app at its next poll. The app verifies both slots
+and their wrapping version order: switching to the newest slot issues a
+normal reset (`SYSRESETREQ`), and switching to the older slot stops petting
+the already-armed watchdog (with a 5 s bounded wait so it recovers cleanly
+if the watchdog is not armed). The tab confirms the switch only after a
+fresh identity reply matches the target slot. Production apps ignore the
+switch frame. If an older slot runs an app without switch support, use
+**Restart to newest** or power-cycle the board to return to the newest slot.
 
 #### Screenshots
 

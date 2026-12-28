@@ -16,7 +16,7 @@ use std::{
     sync::OnceLock,
 };
 
-use hk32f030m::memory::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, SRAM_BASE};
+use hk32f030m::memory::{EEPROM_END, EEPROM_START, FLASH_BASE, FLASH_SIZE, INITIAL_MSP, SRAM_BASE};
 use hk32f030m::regs::{
     FLASH_CR_FORBIDDEN_MASK, FLASH_CTRL_BASE, FLASH_CTRL_END, FLASH_OPTKEYR, GPIO_AFRH, GPIO_AFRL,
     GPIO_BASE, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR, GPIO_MODER, GPIO_ODR, GPIO_OSPEEDR,
@@ -26,8 +26,11 @@ use hk32f030m::regs::{
     swd_2bit_mask, swd_afrh_mask, swd_afrl_mask, tim1, usart1,
 };
 use lcm_protocol::recovery::{
-    CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion, KEY_OFFSET, Key, LOADER_SIZE,
-    ProvisionedKey, REQUEST_LEN, SLOT_SIZE, SendStep, Sender, SlotId, Slots, package_slot,
+    APP_ID_FRAME_PREFIX, APP_ID_QUERY_FRAME, APP_ID_REPLY_LEN, AppIdentity, BENCH_REBOOT_FRAME,
+    BOOT_SLOT_ACK_LEN, BOOT_SLOT_FRAME_PREFIX, BOOT_SLOT_SWITCH_A_FRAME, BOOT_SLOT_SWITCH_B_FRAME,
+    BootSlotAck, BootSlotStatus, CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion,
+    KEY_OFFSET, Key, LOADER_SIZE, ProvisionedKey, REQUEST_LEN, SLOT_SIZE, SendStep, Sender, SlotId,
+    Slots, decode_app_id_reply, decode_boot_slot_ack, package_slot,
 };
 use unicorn_engine::{
     RegisterARM, Unicorn,
@@ -36,6 +39,8 @@ use unicorn_engine::{
 use vesc_protocol::{SHORT_FRAME_OVERHEAD, seal_short_frame};
 
 const ROM: u64 = FLASH_BASE as u64;
+const EEPROM: u64 = EEPROM_START as u64;
+const EEPROM_BYTES: usize = (EEPROM_END - EEPROM_START) as usize;
 const RAM: u64 = SRAM_BASE as u64;
 const IWDG: u64 = IWDG_BASE as u64;
 const RCC_CR: u64 = (RCC_BASE + rcc::CR) as u64;
@@ -46,6 +51,8 @@ const GPIO: u64 = GPIO_BASE as u64;
 const TIM1: u64 = TIM1_BASE as u64;
 const TICK: u64 = 0xe000_e010;
 const TICK_RVR: u64 = 0xe000_e014;
+const SCB_AIRCR: u64 = 0xe000_ed0c;
+const SCB_AIRCR_SYSRESETREQ: u32 = 0x05fa_0004;
 const OPT_BYTES_START: u64 = 0x1fff_f800;
 const OPT_BYTES_END: u64 = 0x1fff_f818;
 const USART_ISR_ORE: u32 = 1 << 3;
@@ -78,6 +85,63 @@ fn resolve_cargo_target_dir(workspace_root: &Path, cargo_target_dir: Option<&OsS
     }
 }
 
+fn build_profile_binaries(cache_subdir: &str, features: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+
+    // Build inside a dedicated subdirectory of the active Cargo target
+    // directory (honoring `CARGO_TARGET_DIR` for read-only Nix sandboxes)
+    // so parallel `cargo test` runs never contend on the outer Cargo lock.
+    let cache_target =
+        resolve_cargo_target_dir(workspace_root, env::var_os("CARGO_TARGET_DIR").as_deref())
+            .join(cache_subdir);
+    for name in ["lcm-loader", "lcm-a", "lcm-b"] {
+        let status = Command::new("cargo")
+            .current_dir(workspace_root)
+            .args([
+                "rustc",
+                "--locked",
+                "-p",
+                "lcm-fw",
+                "--target",
+                "thumbv6m-none-eabi",
+                "--release",
+                "--no-default-features",
+                "--features",
+                features,
+                "--bin",
+                name,
+                "--target-dir",
+            ])
+            .arg(&cache_target)
+            .args(["--", "-Cllvm-args=-inline-threshold=40"])
+            .status()
+            .expect("run cargo rustc for lcm-fw");
+        assert!(
+            status.success(),
+            "cargo rustc lcm-fw ({features} {name}) failed"
+        );
+    }
+
+    let release_dir = cache_target.join("thumbv6m-none-eabi/release");
+    for name in ["lcm-loader", "lcm-a", "lcm-b"] {
+        let elf = release_dir.join(name);
+        let bin = release_dir.join(format!("{name}.bin"));
+        let status = Command::new("arm-none-eabi-objcopy")
+            .args(["-O", "binary"])
+            .arg(&elf)
+            .arg(&bin)
+            .status()
+            .expect("run arm-none-eabi-objcopy");
+        assert!(status.success(), "arm-none-eabi-objcopy failed for {name}");
+    }
+
+    try_read_bins(&release_dir).expect("built lcm binaries should exist")
+}
+
 /// Build `lcm-loader`, `lcm-a`, and `lcm-b` with `xtask lcm`'s exact compiler
 /// flags so emulator runs never silently validate stale or differently-inlined
 /// binaries. Set `LCM_EMU_BIN_DIR` to test a specific prebuilt directory.
@@ -94,61 +158,16 @@ fn load_or_build_binaries() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
                     )
                 });
             }
-
-            let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-            let workspace_root = manifest_dir
-                .parent()
-                .and_then(Path::parent)
-                .expect("workspace root");
-
-            // Build inside a dedicated subdirectory of the active Cargo target
-            // directory (honoring `CARGO_TARGET_DIR` for read-only Nix sandboxes)
-            // so parallel `cargo test` runs never contend on the outer Cargo lock.
-            let cache_target = resolve_cargo_target_dir(
-                workspace_root,
-                env::var_os("CARGO_TARGET_DIR").as_deref(),
-            )
-            .join("lcm-emu-cache");
-            for name in ["lcm-loader", "lcm-a", "lcm-b"] {
-                let status = Command::new("cargo")
-                    .current_dir(workspace_root)
-                    .args([
-                        "rustc",
-                        "--locked",
-                        "-p",
-                        "lcm-fw",
-                        "--target",
-                        "thumbv6m-none-eabi",
-                        "--release",
-                        "--no-default-features",
-                        "--features",
-                        "pintv",
-                        "--bin",
-                        name,
-                        "--target-dir",
-                    ])
-                    .arg(&cache_target)
-                    .args(["--", "-Cllvm-args=-inline-threshold=40"])
-                    .status()
-                    .expect("run cargo rustc for lcm-fw");
-                assert!(status.success(), "cargo rustc lcm-fw ({name}) failed");
-            }
-
-            let release_dir = cache_target.join("thumbv6m-none-eabi/release");
-            for name in ["lcm-loader", "lcm-a", "lcm-b"] {
-                let elf = release_dir.join(name);
-                let bin = release_dir.join(format!("{name}.bin"));
-                let status = Command::new("arm-none-eabi-objcopy")
-                    .args(["-O", "binary"])
-                    .arg(&elf)
-                    .arg(&bin)
-                    .status()
-                    .expect("run arm-none-eabi-objcopy");
-                assert!(status.success(), "arm-none-eabi-objcopy failed for {name}");
-            }
-
-            try_read_bins(&release_dir).expect("built lcm binaries should exist")
+            build_profile_binaries("lcm-emu-cache", "pintv")
         })
+        .clone()
+}
+
+/// Build `adv2,bench-ota` binaries with `xtask lcm`'s exact compiler flags.
+fn load_or_build_bench_binaries() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    static BENCH_CACHE: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
+    BENCH_CACHE
+        .get_or_init(|| build_profile_binaries("lcm-emu-cache-bench", "pintv,adv2,bench-ota"))
         .clone()
 }
 
@@ -197,6 +216,8 @@ struct RunConfig<'a> {
 enum StopReason {
     HoldAfterPowerOff,
     TxeStallDeadline,
+    SysResetReq,
+    IwdgReset,
 }
 
 #[derive(Default)]
@@ -210,6 +231,10 @@ struct FaultInjection {
     txe_stall_immediate: bool,
     txe_stall_at_poll: Option<usize>,
     stop_after_ticks: Option<u32>,
+    stop_on_iwdg_reset: bool,
+    disable_iwdg_at_poll: Option<usize>,
+    inject_app_frame_at_poll: Option<(usize, Vec<u8>)>,
+    query_app_id_at_poll: Option<usize>,
 }
 
 struct EmuState {
@@ -255,6 +280,12 @@ struct EmuState {
     flash_unlocked: bool,
     flash_relocks_after_unlock: usize,
     flash_sr_clears_before_unlock: usize,
+    stop_on_iwdg_reset: bool,
+    disable_iwdg_at_poll: Option<usize>,
+    inject_app_frame_at_poll: Option<(usize, Vec<u8>)>,
+    boot_slot_acks: Vec<BootSlotAck>,
+    query_app_id_at_poll: Option<usize>,
+    app_id_replies: Vec<AppIdentity>,
     gpioc_set_masks: Vec<u32>,
     pc5_reset_seen: bool,
     pc5_output_verified: bool,
@@ -358,6 +389,8 @@ struct RunOutcome {
     maintenance_previous_seen: Option<u32>,
     maintenance_ignored_polls: usize,
     app_entered: bool,
+    boot_slot_acks: Vec<BootSlotAck>,
+    app_id_replies: Vec<AppIdentity>,
     violation: Option<String>,
 }
 
@@ -366,6 +399,11 @@ fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState>, countflag: bool) -> bool {
     st.ticks += 1;
     if countflag && st.iwdg_enabled {
         if st.iwdg_ticks_remaining == 0 {
+            if st.stop_on_iwdg_reset {
+                st.stop_reason = Some(StopReason::IwdgReset);
+                let _ = uc.emu_stop();
+                return true;
+            }
             return fail_hook(uc, "IWDG counter expired (warm reset triggered)".to_owned());
         }
         st.iwdg_ticks_remaining -= 1;
@@ -463,6 +501,12 @@ fn run_emulation_inner(
         flash_unlocked: false,
         flash_relocks_after_unlock: 0,
         flash_sr_clears_before_unlock: 0,
+        stop_on_iwdg_reset: faults.stop_on_iwdg_reset,
+        disable_iwdg_at_poll: faults.disable_iwdg_at_poll,
+        inject_app_frame_at_poll: faults.inject_app_frame_at_poll.clone(),
+        boot_slot_acks: Vec::new(),
+        query_app_id_at_poll: faults.query_app_id_at_poll,
+        app_id_replies: Vec::new(),
         gpioc_set_masks: Vec::new(),
         pc5_reset_seen: false,
         pc5_output_verified: false,
@@ -498,6 +542,7 @@ fn run_emulation_inner(
 
     for (start, size) in [
         (ROM, 16_384u64),
+        (EEPROM, 4_096),
         (RAM, 4_096),
         (0x1fff_f000, 4_096),
         (0x4000_3000, 4_096),
@@ -509,6 +554,9 @@ fn run_emulation_inner(
         cpu.mem_map(start, size, Prot::ALL).expect("map region");
     }
 
+    let eeprom_seed = [0xaau8; EEPROM_BYTES];
+    cpu.mem_write(EEPROM, &eeprom_seed)
+        .expect("seed simulated EEPROM");
     cpu.mem_write(ROM, flash_in).expect("load flash image");
     cpu.reg_write(RegisterARM::SP, u64::from(sp))
         .expect("init SP");
@@ -964,6 +1012,16 @@ fn run_emulation_inner(
                 } else {
                     st.flash_key1_seen = false;
                 }
+            } else if addr == SCB_AIRCR {
+                if in_app && val32 == SCB_AIRCR_SYSRESETREQ {
+                    uc.get_data_mut().stop_reason = Some(StopReason::SysResetReq);
+                    let _ = uc.emu_stop();
+                    return true;
+                }
+                return fail_hook(
+                    uc,
+                    format!("unexpected SCB_AIRCR write at pc={pc_now:#x}: {val32:#x}"),
+                );
             } else if addr == FLASH + u64::from(flash::CR) {
                 assert_eq!(
                     val32 & FLASH_CR_FORBIDDEN_MASK,
@@ -994,6 +1052,11 @@ fn run_emulation_inner(
                     );
                     uc.mem_write(dest, &[0xff; 128]).expect("erase page");
                 }
+            } else if (EEPROM..EEPROM + 4_096).contains(&addr) {
+                return fail_hook(
+                    uc,
+                    format!("forbidden EEPROM write at {addr:#x} val={val32:#x}"),
+                );
             } else if (ROM..ROM + 16_384).contains(&addr) {
                 assert!(
                     uc.get_data().flash_unlocked,
@@ -1090,12 +1153,22 @@ fn run_emulation_inner(
                             st.late_ore_injected && st.uart_pending_errors == 0 && st.rdr.is_none();
                     }
                     st.polls += 1;
+                    if st.disable_iwdg_at_poll == Some(st.polls) {
+                        st.iwdg_enabled = false;
+                    }
                     let reply_pkt =
                         vesc_packet(&[36, 101, 24, 11, 0, 0, 0, 0, 0, 0, 2, 88, 90, 15, 50]);
                     if st.txe_stall_at_poll == Some(st.polls) {
                         st.uart_txe_stalled = true;
                         st.txe_stall_start_tick = Some(st.ticks);
                         st.iwdg_pets_at_txe_stall = Some(st.iwdg_pets);
+                    } else if let Some((target_poll, ref injected)) = st.inject_app_frame_at_poll
+                        && target_poll == st.polls
+                    {
+                        let bytes = injected.clone();
+                        st.queue_rx_bytes(&bytes);
+                    } else if st.query_app_id_at_poll == Some(st.polls) {
+                        st.queue_rx_bytes(&APP_ID_QUERY_FRAME);
                     } else if st.uart_fault_trace && st.polls == 2 {
                         // Inject an overrun error followed immediately by a distinct
                         // 33% parked idle-headlights reply on the SAME poll so we
@@ -1111,6 +1184,16 @@ fn run_emulation_inner(
                     } else {
                         st.queue_rx_bytes(&reply_pkt);
                     }
+                } else if frame.len() == APP_ID_REPLY_LEN && frame[2..7] == APP_ID_FRAME_PREFIX {
+                    let reply_frame: [u8; APP_ID_REPLY_LEN] = frame.try_into().unwrap();
+                    let id = decode_app_id_reply(&reply_frame).expect("valid APP_ID_REPLY");
+                    st.app_id_replies.push(id);
+                } else if frame.len() == BOOT_SLOT_ACK_LEN
+                    && frame[2..7] == BOOT_SLOT_FRAME_PREFIX
+                {
+                    let ack_frame: [u8; BOOT_SLOT_ACK_LEN] = frame.try_into().unwrap();
+                    let ack = decode_boot_slot_ack(&ack_frame).expect("valid BOOT_SLOT_ACK");
+                    st.boot_slot_acks.push(ack);
                 } else {
                     assert_eq!(&frame[2..7], &FRAME_PREFIX);
                     let Some(slots) = st.update_slots.as_ref() else {
@@ -1153,6 +1236,10 @@ fn run_emulation_inner(
 
     let mut out = [0u8; FLASH_SIZE];
     cpu.mem_read(ROM, &mut out).expect("read final flash");
+    let mut eeprom_out = [0u8; EEPROM_BYTES];
+    cpu.mem_read(EEPROM, &mut eeprom_out)
+        .expect("read final EEPROM");
+    assert_eq!(eeprom_out, eeprom_seed, "EEPROM must never be modified");
 
     let st = cpu.get_data();
     if faults.ignore_power_off_iwdg_pets {
@@ -1171,6 +1258,8 @@ fn run_emulation_inner(
             maintenance_previous_seen: st.maintenance_previous_seen,
             maintenance_ignored_polls: st.maintenance_ignored_polls,
             app_entered: st.app_entered,
+            boot_slot_acks: st.boot_slot_acks.clone(),
+            app_id_replies: st.app_id_replies.clone(),
             violation: st.violation.clone(),
         };
         return (outcome, out);
@@ -1193,6 +1282,16 @@ fn run_emulation_inner(
 
     if let Some(cut) = cfg.cut_at_halfword {
         assert_eq!(st.writes, cut);
+    } else if matches!(
+        st.stop_reason,
+        Some(StopReason::SysResetReq | StopReason::IwdgReset)
+    ) {
+        assert!(st.on && st.app_entered);
+        assert!(st.csr_cleared, "loader must clear RCC_CSR reset flags");
+        assert_eq!(st.writes, 0);
+        if faults.disable_iwdg_at_poll.is_none() {
+            assert_watchdog_contract(st, cfg.expect_iwdg);
+        }
     } else if faults.txe_stall_immediate || faults.txe_stall_at_poll.is_some() {
         assert!(st.uart_txe_stalled);
         assert_watchdog_contract(st, cfg.expect_iwdg);
@@ -1213,7 +1312,9 @@ fn run_emulation_inner(
             "expected full latch-on and guarded power-off"
         );
         assert!(st.csr_cleared, "loader must clear RCC_CSR reset flags");
-        assert_watchdog_contract(st, cfg.expect_iwdg);
+        if faults.disable_iwdg_at_poll.is_none() {
+            assert_watchdog_contract(st, cfg.expect_iwdg);
+        }
         assert!(st.iwdg_pets >= st.polls, "app must pet IWDG every loop");
         for (reg, seq) in &st.lckr {
             assert_eq!(
@@ -1288,6 +1389,8 @@ fn run_emulation_inner(
         maintenance_previous_seen: st.maintenance_previous_seen,
         maintenance_ignored_polls: st.maintenance_ignored_polls,
         app_entered: st.app_entered,
+        boot_slot_acks: st.boot_slot_acks.clone(),
+        app_id_replies: st.app_id_replies.clone(),
         violation: st.violation.clone(),
     };
     (outcome, out)
@@ -1921,5 +2024,369 @@ fn resolve_cargo_target_dir_handles_unset_relative_and_absolute() {
     assert_eq!(
         resolve_cargo_target_dir(root, Some(nix_tmp)).join("lcm-emu-cache"),
         PathBuf::from("/tmp/nix-build/cargo-target/lcm-emu-cache")
+    );
+}
+
+#[test]
+fn bench_ota_app_switches_slots_via_watchdog_and_sysreset_including_order_and_wraparound() {
+    let (loader, app_a, app_b) = load_or_build_bench_binaries();
+
+    // Test both slot orders and RFC 1982 wraparound:
+    // (ver_a, ver_b, expected_newest_slot, expected_older_slot)
+    let cases = [
+        (1u32, 2u32, SlotId::B, SlotId::A),
+        (10u32, 5u32, SlotId::A, SlotId::B),
+        (u32::MAX, 1u32, SlotId::B, SlotId::A),
+        (1u32, u32::MAX, SlotId::A, SlotId::B),
+    ];
+
+    for (ver_a, ver_b, newest, older) in cases {
+        let mut dual = build_factory_image(&loader, ver_a, &app_a);
+        dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&pkg(
+            SlotId::B,
+            ver_b,
+            &app_b,
+        ));
+        let newest_ver = if newest == SlotId::A { ver_a } else { ver_b };
+        let older_ver = if older == SlotId::A { ver_a } else { ver_b };
+        let switch_to_older = if older == SlotId::A {
+            BOOT_SLOT_SWITCH_A_FRAME
+        } else {
+            BOOT_SLOT_SWITCH_B_FRAME
+        };
+        let switch_to_newest = if newest == SlotId::A {
+            BOOT_SLOT_SWITCH_A_FRAME
+        } else {
+            BOOT_SLOT_SWITCH_B_FRAME
+        };
+
+        // 1. Normal boot runs newest slot (with IWDG armed). Switching to older slot
+        // replies Switching and stops petting IWDG until watchdog expiry (no flash/IWDG/RCC writes).
+        let (to_older, after1) = run_emulation_inner(
+            &dual,
+            RunConfig {
+                expected_slot: newest.as_u8(),
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: None,
+                expect_iwdg: true,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                stop_on_iwdg_reset: true,
+                inject_app_frame_at_poll: Some((2, switch_to_older.to_vec())),
+                ..FaultInjection::default()
+            },
+        );
+        assert_eq!(after1, dual);
+        assert_eq!(to_older.stop_reason, Some(StopReason::IwdgReset));
+        assert_eq!(
+            to_older.boot_slot_acks,
+            vec![BootSlotAck {
+                slot: older,
+                status: BootSlotStatus::Switching,
+                valid_mask: 0b11,
+            }]
+        );
+
+        // 2. Watchdog reset boots older slot (without IWDG); identity query confirms older slot.
+        let (older_id, after2) = run_emulation_inner(
+            &dual,
+            RunConfig {
+                expected_slot: older.as_u8(),
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: true,
+                hold_ms: None,
+                expect_iwdg: false,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                query_app_id_at_poll: Some(2),
+                ..FaultInjection::default()
+            },
+        );
+        assert_eq!(after2, dual);
+        assert_eq!(
+            older_id.app_id_replies,
+            vec![AppIdentity {
+                slot: older,
+                version: ImageVersion::try_new(older_ver).unwrap(),
+            }]
+        );
+
+        // 3. From older slot, switching to newest replies Switching and triggers SYSRESETREQ.
+        let (to_newest, after3) = run_emulation_inner(
+            &dual,
+            RunConfig {
+                expected_slot: older.as_u8(),
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: true,
+                hold_ms: None,
+                expect_iwdg: false,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                inject_app_frame_at_poll: Some((2, switch_to_newest.to_vec())),
+                ..FaultInjection::default()
+            },
+        );
+        assert_eq!(after3, dual);
+        assert_eq!(to_newest.stop_reason, Some(StopReason::SysResetReq));
+        assert_eq!(
+            to_newest.boot_slot_acks,
+            vec![BootSlotAck {
+                slot: newest,
+                status: BootSlotStatus::Switching,
+                valid_mask: 0b11,
+            }]
+        );
+
+        // 4. Normal reset boots newest slot again (with IWDG armed); identity query confirms newest.
+        let (newest_id, after4) = run_emulation_inner(
+            &dual,
+            RunConfig {
+                expected_slot: newest.as_u8(),
+                update_images: None,
+                cut_at_halfword: None,
+                protected: true,
+                iwdg_reset: false,
+                hold_ms: None,
+                expect_iwdg: true,
+                uart_fault_trace: false,
+            },
+            FaultInjection {
+                query_app_id_at_poll: Some(2),
+                ..FaultInjection::default()
+            },
+        );
+        assert_eq!(after4, dual);
+        assert_eq!(
+            newest_id.app_id_replies,
+            vec![AppIdentity {
+                slot: newest,
+                version: ImageVersion::try_new(newest_ver).unwrap(),
+            }]
+        );
+    }
+}
+
+#[test]
+fn bench_ota_app_switch_guards_noop_invalid_unarmed_iwdg_and_production_isolation() {
+    let (bench_loader, bench_a, bench_b) = load_or_build_bench_binaries();
+    let single = build_factory_image(&bench_loader, 1, &bench_a);
+    let mut dual = build_factory_image(&bench_loader, 1, &bench_a);
+    dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&pkg(
+        SlotId::B,
+        2,
+        &bench_b,
+    ));
+
+    // 1. Same running slot = no-op (AlreadyRunning, no reset, app keeps running cleanly).
+    let (noop_st, _) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 1,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: None,
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            inject_app_frame_at_poll: Some((2, BOOT_SLOT_SWITCH_B_FRAME.to_vec())),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(noop_st.stop_reason, None);
+    assert_eq!(
+        noop_st.boot_slot_acks,
+        vec![BootSlotAck {
+            slot: SlotId::B,
+            status: BootSlotStatus::AlreadyRunning,
+            valid_mask: 0b11,
+        }]
+    );
+
+    // 2. Single-slot image rejects switch to empty/invalid Slot B without resetting.
+    let (inv_st, _) = run_emulation_inner(
+        &single,
+        RunConfig {
+            expected_slot: 0,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: None,
+            expect_iwdg: false,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            inject_app_frame_at_poll: Some((2, BOOT_SLOT_SWITCH_B_FRAME.to_vec())),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(inv_st.stop_reason, None);
+    assert_eq!(
+        inv_st.boot_slot_acks,
+        vec![BootSlotAck {
+            slot: SlotId::B,
+            status: BootSlotStatus::InvalidSlot,
+            valid_mask: 0b01,
+        }]
+    );
+
+    // 3. Unarmed watchdog safety: switch-to-older waits bounded (~5 s) then recovers cleanly
+    // to normal foreground polling without hanging permanently or looping resets.
+    let (unarmed_st, _) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 1,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: None,
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            disable_iwdg_at_poll: Some(2),
+            inject_app_frame_at_poll: Some((2, BOOT_SLOT_SWITCH_A_FRAME.to_vec())),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(unarmed_st.stop_reason, None);
+    assert!(
+        unarmed_st.ticks >= 5_000,
+        "expected bounded ~5 s wait before recovery, got {} ticks",
+        unarmed_st.ticks
+    );
+    assert_eq!(unarmed_st.polls, 56);
+    assert_eq!(
+        unarmed_st.boot_slot_acks,
+        vec![BootSlotAck {
+            slot: SlotId::A,
+            status: BootSlotStatus::Switching,
+            valid_mask: 0b11,
+        }]
+    );
+
+    // 4. Ordinary UART OTA BENCH_REBOOT_FRAME still performs normal SYSRESETREQ.
+    let (ota_reboot_st, _) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 1,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: None,
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            inject_app_frame_at_poll: Some((2, BENCH_REBOOT_FRAME.to_vec())),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(ota_reboot_st.stop_reason, Some(StopReason::SysResetReq));
+    assert!(ota_reboot_st.boot_slot_acks.is_empty());
+
+    // 5. Production (pintv, non-bench-ota) app ignores BOOT_SLOT_SWITCH_A_FRAME completely.
+    let (prod_loader, prod_a, prod_b) = load_or_build_binaries();
+    let mut prod_dual = build_factory_image(&prod_loader, 1, &prod_a);
+    prod_dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&pkg(
+        SlotId::B,
+        2,
+        &prod_b,
+    ));
+    let (prod_st, _) = run_emulation_inner(
+        &prod_dual,
+        RunConfig {
+            expected_slot: 1,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: None,
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            inject_app_frame_at_poll: Some((2, BOOT_SLOT_SWITCH_A_FRAME.to_vec())),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(prod_st.stop_reason, None);
+    assert!(prod_st.boot_slot_acks.is_empty());
+}
+
+#[test]
+fn running_app_reports_verified_slot_and_manifest_version_including_fallback() {
+    let (loader, app_a, app_b) = load_or_build_binaries();
+    let mut dual = build_factory_image(&loader, 5, &app_a);
+    let slot_b_v9 = pkg(SlotId::B, 9, &app_b);
+    dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b_v9);
+
+    // Normal boot runs Slot B (v9); identity query returns exact manifest slot + version.
+    let (b_st, after_b) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 1,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: None,
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            query_app_id_at_poll: Some(2),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(after_b, dual);
+    assert_eq!(
+        b_st.app_id_replies,
+        vec![AppIdentity {
+            slot: SlotId::B,
+            version: ImageVersion::try_new(9).unwrap(),
+        }]
+    );
+
+    // Manual 2 s fallback runs Slot A (v5); identity query reports Slot A v5.
+    let (a_st, after_a) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 0,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: Some(2000),
+            expect_iwdg: false,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            query_app_id_at_poll: Some(3),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(after_a, dual);
+    assert_eq!(
+        a_st.app_id_replies,
+        vec![AppIdentity {
+            slot: SlotId::A,
+            version: ImageVersion::try_new(5).unwrap(),
+        }]
     );
 }

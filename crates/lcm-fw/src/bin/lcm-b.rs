@@ -17,5 +17,5 @@ fn main() {}
 #[cfg(target_os = "none")]
 hk32f030m::boot_image!(
     marker = lcm_fw::recovery::APP_MARKER,
-    entry = lcm_fw::board::run_app,
+    entry = lcm_fw::board::run_app_b,
 );

@@ -67,6 +67,9 @@ struct FakePlatform {
     pets: usize,
     headlight: Headlight,
     pixels: [[u8; 3]; 10],
+    last_control: Option<AppControl>,
+    control_calls: usize,
+    control_action: Option<SlotSwitchAction>,
 }
 
 impl FakePlatform {
@@ -100,6 +103,12 @@ impl AppPlatform for FakePlatform {
 
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]) {
         self.pixels = *pixels;
+    }
+
+    fn handle_control(&mut self, control: AppControl) -> SlotSwitchAction {
+        self.last_control = Some(control);
+        self.control_calls += 1;
+        self.control_action.unwrap_or(SlotSwitchAction::Continue)
     }
 }
 
@@ -156,12 +165,89 @@ fn bench_ota_reboot_frame_triggers_soft_reset_only_when_enabled() {
 
     let mut prod = App::<PintV, false>::new();
     assert_eq!(prod.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+    assert_eq!(plat.control_calls, 0);
 
     let mut bench = App::<PintV, true>::new();
     assert_eq!(
         bench.step(&mut plat, &mut io, &mut frame),
         AppStep::SoftReset
     );
+    assert_eq!(plat.control_calls, 0);
+}
+
+#[test]
+fn app_id_and_boot_slot_switch_control_dispatch_respects_bench_ota_gate() {
+    let mut frame = [0u8; MAX_FRAME];
+    let mut io = test_io();
+
+    // Read-only identity query works in both production and bench-ota builds.
+    for is_bench in [false, true] {
+        let mut plat = FakePlatform::default();
+        plat.set_reply(&APP_ID_QUERY_FRAME);
+        let step = if is_bench {
+            App::<PintV, true>::new().step(&mut plat, &mut io, &mut frame)
+        } else {
+            App::<PintV, false>::new().step(&mut plat, &mut io, &mut frame)
+        };
+        assert_eq!(step, AppStep::Continue);
+        assert_eq!(plat.control_calls, 1);
+        assert_eq!(plat.last_control, Some(AppControl::QueryIdentity));
+    }
+
+    // Slot-switch frames are completely ignored in production builds.
+    for switch_frame in [&BOOT_SLOT_SWITCH_A_FRAME, &BOOT_SLOT_SWITCH_B_FRAME] {
+        let mut plat = FakePlatform {
+            control_action: Some(SlotSwitchAction::SoftReset),
+            ..FakePlatform::default()
+        };
+        plat.set_reply(switch_frame);
+        let mut prod = App::<PintV, false>::new();
+        assert_eq!(prod.step(&mut plat, &mut io, &mut frame), AppStep::Continue);
+        assert_eq!(plat.control_calls, 0);
+    }
+
+    // Bench-ota dispatches SwitchSlot(A/B) and propagates Continue/SoftReset/WatchdogFallback.
+    for (switch_frame, expected_slot) in [
+        (&BOOT_SLOT_SWITCH_A_FRAME, SlotId::A),
+        (&BOOT_SLOT_SWITCH_B_FRAME, SlotId::B),
+    ] {
+        for (action, expected_step) in [
+            (SlotSwitchAction::Continue, AppStep::Continue),
+            (SlotSwitchAction::SoftReset, AppStep::SoftReset),
+            (
+                SlotSwitchAction::WatchdogFallback,
+                AppStep::WatchdogFallback,
+            ),
+        ] {
+            let mut plat = FakePlatform {
+                control_action: Some(action),
+                ..FakePlatform::default()
+            };
+            plat.set_reply(switch_frame);
+            let mut bench = App::<PintV, true>::new();
+            assert_eq!(bench.step(&mut plat, &mut io, &mut frame), expected_step);
+            assert_eq!(plat.control_calls, 1);
+            assert_eq!(
+                plat.last_control,
+                Some(AppControl::SwitchSlot(expected_slot))
+            );
+        }
+
+        // Single-bit flip in CRC or payload is rejected.
+        let mut corrupt = *switch_frame;
+        corrupt[8] ^= 1;
+        let mut plat = FakePlatform {
+            control_action: Some(SlotSwitchAction::SoftReset),
+            ..FakePlatform::default()
+        };
+        plat.set_reply(&corrupt);
+        let mut bench = App::<PintV, true>::new();
+        assert_eq!(
+            bench.step(&mut plat, &mut io, &mut frame),
+            AppStep::Continue
+        );
+        assert_eq!(plat.control_calls, 0);
+    }
 }
 
 #[test]

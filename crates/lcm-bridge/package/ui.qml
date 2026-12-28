@@ -8,18 +8,171 @@ import Vedder.vesc.utility 1.0
 Rectangle {
     id: root
     anchors.fill: parent
-    color: dark ? "#101120" : "#f6f5fa"
+    color: dark ? "#151322" : "#f6f5fa"
     property string tabTitle: "Ferrous Wheel"
     readonly property var commands: VescIf.commands()
     property bool connected: VescIf.isPortConnected()
 
-    // The boot preference is independent of the loader's upload destination.
-    signal bootSlotRequested(int slot)
+    // Bridge command opcodes shared across status, OTA, slot-switch, and app-ID flows.
+    readonly property var cmd: ({
+        status: 0x01, sendRaw: 0x02, reset: 0x04,
+        otaBegin: 0x10, otaPage: 0x11, otaArm: 0x12, otaStatus: 0x13,
+        slotSet: 0x20, slotStatus: 0x21, slotCancel: 0x22,
+        appIdQuery: 0x23, appIdStatus: 0x24
+    })
+
+    // Next boot asks a bench-ota app via CMD_BOOT_SLOT_SET/STATUS; selectedSlot
+    // updates only after a fresh verified AppIdentity confirms the target slot.
     property int selectedSlot: -1
+    property int bootSlotConfirm: -1
+    property int bootSlotTarget: -1
+    property int bootSlotSeq: 0
+    property int bootSlotValidMask: -1
+    property int bootSlotPrevSlot: -1
+    property bool bootSlotSeenApp: false
+    property bool bootSlotSeenLoader: false
+    property bool bootSlotPing: false
+    property bool bootSlotVerifyNeedApp: false
+    property bool bootSlotVerifyIsSwitching: false
+    property bool bootSlotOfferReboot: false
+    property bool rebootNewestSent: false
+    property string bootSlotNotice
+    property bool bootSlotError: false
+    property double nextRebootAt: 0
+    function bootSlotInvalid(slot) {
+        return bootSlotValidMask >= 0 && ((bootSlotValidMask & (1 << slot)) === 0)
+    }
     function selectSlot(slot) {
-        if (busy || (slot !== 0 && slot !== 1)) return
-        selectedSlot = slot
-        bootSlotRequested(slot)
+        if (busy || !connected || !bridgeReady || confirming || (slot !== 0 && slot !== 1)) return
+        if (bootSlotInvalid(slot)) return
+        bootSlotConfirm = slot
+        bootSlotNotice = ""
+        bootSlotError = false
+    }
+    function cancelSlotConfirm() {
+        bootSlotConfirm = -1
+    }
+    function resetSlotFlags(full) {
+        bootSlotTarget = -1
+        bootSlotSeq = 0
+        bootSlotSeenApp = false
+        bootSlotSeenLoader = false
+        bootSlotPing = false
+        bootSlotVerifyNeedApp = false
+        bootSlotVerifyIsSwitching = false
+        rebootNewestSent = false
+        if (full) {
+            selectedSlot = -1
+            bootSlotConfirm = -1
+            bootSlotValidMask = -1
+            bootSlotPrevSlot = -1
+            bootSlotOfferReboot = false
+            bootSlotNotice = ""
+            bootSlotError = false
+            nextRebootAt = 0
+        }
+    }
+    function beginSlotPhase(nextPhase, target, notice, resetTraffic) {
+        bootSlotConfirm = -1
+        bootSlotPrevSlot = runningSlot
+        selectedSlot = -1
+        clearAppId()
+        resetSlotFlags(false)
+        phase = nextPhase
+        bootSlotTarget = target
+        bootSlotOfferReboot = false
+        bootSlotError = false
+        bootSlotNotice = notice
+        attempts = 0
+        nextRebootAt = 0
+        if (resetTraffic) clearTraffic()
+        failed = false
+        message = ""
+        deadline = Date.now() + 15000
+        nextPoll = 0
+    }
+    function confirmSlotChange() {
+        var slot = bootSlotConfirm
+        if (busy || !connected || !bridgeReady || confirming || (slot !== 0 && slot !== 1)) return
+        if (bootSlotInvalid(slot)) return
+        beginSlotPhase("bootSlot", slot, "Sending…", false)
+    }
+    function startRebootNewest() {
+        if (busy || !connected || !bridgeReady || confirming) return
+        beginSlotPhase("rebootNewest", -1, "Restarting to newest…", true)
+    }
+    function finishBootSlot(text, error, offerReboot) {
+        var shouldCancel = phase === "bootSlot" && bootSlotSeq > 0 && error
+        phase = "idle"
+        pending = 0
+        resetSlotFlags(false)
+        appIdPolling = false
+        if (offerReboot !== undefined) bootSlotOfferReboot = offerReboot
+        bootSlotNotice = text
+        bootSlotError = error
+        failed = false
+        message = ""
+        nextPoll = 0
+        if (shouldCancel && connected)
+            commands.sendCustomAppData(new Uint8Array([cmd.slotCancel]).buffer)
+    }
+    function failAppIdUnsupported() {
+        appIdSupported = false
+        appIdPolling = false
+        if (phase === "bootSlotVerify")
+            finishBootSlot("Switch unverified (update bridge)", true)
+        else if (phase === "rebootNewest")
+            finishBootSlot("Restart unverified (update bridge)", true, true)
+    }
+    function pollAppId(now, windowMs, retryMs, timeoutFn) {
+        if (!appIdPolling) {
+            appIdPolling = true
+            appIdPollUntil = now + windowMs
+            nextPoll = nextAppIdPoll = now + 250
+            send([cmd.appIdQuery])
+            return true
+        }
+        if (now >= nextAppIdPoll) {
+            if (now >= appIdPollUntil) {
+                appIdPolling = false
+                if (timeoutFn) {
+                    timeoutFn()
+                    return true
+                }
+                if (phase === "rebootNewest") {
+                    nextPoll = now + 100
+                    return false
+                }
+                nextPoll = now + 100
+                send([cmd.appIdStatus])
+                return true
+            }
+            nextAppIdPoll = now + retryMs
+            nextPoll = now + 100
+            send([cmd.appIdStatus])
+            return true
+        }
+        return false
+    }
+    property int runningSlot: -1
+    property double runningVersion: 0
+    property double runningSeenAt: 0
+    property bool appIdQueried: false
+    property bool appIdPolling: false
+    property double appIdPollUntil: 0
+    property double nextAppIdPoll: 0
+    property bool appIdSupported: true
+    function clearAppId() {
+        appIdQueried = false
+        runningSlot = -1
+        runningVersion = 0
+        runningSeenAt = 0
+        appIdPolling = false
+        appIdPollUntil = 0
+        nextAppIdPoll = 0
+    }
+    function resetBootSlot() {
+        resetSlotFlags(true)
     }
 
     property var image: null
@@ -37,6 +190,8 @@ Rectangle {
     property double nextPoll: 0
     property int attempts: 0
     property int targetSlot: -1
+    property int knownSlot: -1
+    property double knownVersion: 0
     property int page: 0
     property int writes: 0
     property string lastCommit
@@ -49,15 +204,17 @@ Rectangle {
     property double lastRebootAt: 0
     property bool checkAppForReboot: false
     property bool bridgeReady: false
-    property string linkState: "Waiting for the bridge"
+    property double listeningSince: 0
+    property bool lcmSeen: false
+    property bool showInstallHint: false
+    property string linkState: "Waiting for bridge"
     property double frames: -1
+    property int seenFrames: 0
     property double lastApp: 0
-    property double firstSample: 0
-    property double lastSample: 0
-    property int samples: 0
     property bool live: false
 
     function slotName(slot) { return slot === 0 ? "A" : "B" }
+    function slotLabel(slot) { return "Slot " + slotName(slot) }
     function u32(bytes, offset) {
         return new DataView(bytes.buffer, bytes.byteOffset + offset, 4).getUint32(0, true)
     }
@@ -108,7 +265,7 @@ Rectangle {
         writeConfirmed = false
         image = null
         version = 0
-        fileError = "Choose an .lcm file from lcm-flash ota export."
+        fileError = "Choose a valid .lcm file."
         var path = decodeURIComponent(url.toString()).replace(/^file:\/\//, "")
         if (Qt.platform.os === "windows") path = path.replace(/^\/([A-Za-z]:)/, "$1")
         if (!/\.lcm$/i.test(path)) return
@@ -116,7 +273,7 @@ Rectangle {
         if (bytes.length !== 8192) return
         var v = slotVersion(bytes, 0)
         if (!v || v !== slotVersion(bytes, 1)) {
-            fileError = "The slot images failed validation. Export a fresh file."
+            fileError = "Invalid firmware. Export a new .lcm file."
             return
         }
         if (pendingTx && (pendingTx.version !== v || !slotMatches(bytes, pendingTx.slot, pendingTx.bytes)))
@@ -173,34 +330,43 @@ Rectangle {
         failed = false
         deadline = Date.now() + 5000
         message = "Clearing the bridge…"
-        send([0x04])
+        send([cmd.reset])
+    }
+    function clearTraffic() {
+        frames = -1
+        live = false
+        lastApp = 0
+        linkState = "Waiting for LCM"
     }
     function resetLink() {
-        confirming = bridgeReady = live = false
-        frames = -1
-        lastApp = 0
-        linkState = "Waiting for the bridge"
+        confirming = bridgeReady = false
+        showInstallHint = false
+        seenFrames = 0
+        clearAppId()
+        clearTraffic()
+        linkState = "Waiting for bridge"
     }
     function send(bytes) {
         pending = bytes[0]
         sentAt = Date.now()
         commands.sendCustomAppData(new Uint8Array(bytes).buffer)
     }
-    function startCheck() {
-        confirming = false
-        phase = "check"
-        samples = firstSample = 0
-        frames = -1
-        live = failed = false
-        lastApp = 0
-        linkState = "Checking app traffic"
-        deadline = Date.now() + 10000
-        message = "Checking for steady app traffic…"
-        nextPoll = 0
+    function recordCommit(slot, confirmedVersion, markImage) {
+        lastCommit = slotLabel(slot) + "  ·  v" + confirmedVersion
+        if (markImage) writeConfirmed = true
+        pendingTx = null
+        watchingExisting = false
+        seenFrames = 0
+        clearTraffic()
+        finish("", false)
     }
     function startUpload() {
         if (busy || !connected || !bridgeReady || !image || writeConfirmed || !confirming) return
         confirming = false
+        knownSlot = runningSlot
+        knownVersion = runningVersion
+        resetBootSlot()
+        clearAppId()
         clearBridgeState()
         watchingExisting = false
         checkAppForReboot = false
@@ -219,28 +385,98 @@ Rectangle {
         if (!connected) return
         if (live && now - lastApp >= 1500) {
             live = false
-            linkState = "Waiting for app traffic"
+            linkState = "Waiting for LCM"
         }
+        if (runningSlot >= 0 && (!live || now - runningSeenAt >= 10000)) clearAppId()
         if (busy && now >= deadline) {
-            if (phase === "check") finish("App traffic did not stay steady for 4 seconds. Check the UART link.", true)
-            else if (phase === "probe") finish("No loader reply. Start in maintenance mode and retry.", true)
+            if (phase === "probe") finish("No loader reply. Start in maintenance mode and retry.", true)
             else if (phase === "reset") finish("Bridge reset unconfirmed. Check the connection.", true)
+            else if (phase === "bootSlot")
+                finishBootSlot(bootSlotSeenApp ? "App ack timed out" : "No app traffic", true)
+            else if (phase === "bootSlotVerify")
+                finishBootSlot(
+                    bootSlotVerifyNeedApp
+                        ? "No app after restart"
+                        : bootSlotVerifyIsSwitching
+                            ? "Restarted, but running slot unverified"
+                            : "Running slot unverified",
+                    true,
+                    bootSlotVerifyIsSwitching
+                )
+            else if (phase === "rebootNewest")
+                finishBootSlot("No restart confirmed. Power-cycle board for newest.", true, true)
             else finish("Update unconfirmed. Keep power on and check the bridge.", true)
             return
         }
         if (pending) {
             if (now - sentAt >= 3000) {
+                if (pending === cmd.appIdQuery || pending === cmd.appIdStatus) {
+                    pending = 0
+                    failAppIdUnsupported()
+                    return
+                }
+                if (phase === "bootSlot" && pending === cmd.slotSet && !bootSlotPing) {
+                    bootSlotPing = true
+                    pending = 0
+                    send([cmd.status])
+                    return
+                }
                 resetLink()
-                finish(busy ? "Lost contact. Check the board before retrying." : "", true)
+                if (phase === "bootSlot" || phase === "bootSlotVerify" || phase === "rebootNewest")
+                    finishBootSlot("No bridge reply", true)
+                else finish(busy ? "No bridge reply. Keep power on." : "", true)
             }
             return
         }
         if (now < nextPoll) return
         nextPoll = now + (busy ? 200 : 750)
-        if (phase === "reset") return
-        send([phase === "preflight" || (phase === "flash" && !checkAppForReboot) ? 0x13 : 1])
+        if (phase === "bootSlot") {
+            if (bootSlotPing) send([cmd.status])
+            else if (!bootSlotSeq) send([cmd.slotSet, bootSlotTarget])
+            else send([cmd.slotStatus])
+        } else if (phase === "bootSlotVerify") {
+            if (bootSlotVerifyNeedApp) {
+                send([cmd.status])
+            } else if (!appIdSupported) {
+                finishBootSlot("Switch unverified (update bridge)", true)
+            } else if (!pollAppId(now, 2500, 500, function() {
+                finishBootSlot(
+                    bootSlotVerifyIsSwitching
+                        ? "Restarted, but running slot unverified"
+                        : "Running slot unverified",
+                    true,
+                    bootSlotVerifyIsSwitching
+                )
+            })) {
+                send([cmd.status])
+            }
+        } else if (phase === "rebootNewest") {
+            if (attempts < 3 && !bootSlotSeenLoader && now >= nextRebootAt && !appIdPolling) {
+                // Wait past the loader's ~3 s bench poll window + app boot before retrying.
+                nextRebootAt = now + 5500
+                rebootNewestSent = true
+                nextPoll = now + 500
+                reboot()
+            } else if ((rebootNewestSent && appIdSupported) && pollAppId(now, 1500, 500, null)) {
+                return
+            } else {
+                send([cmd.status])
+            }
+        } else if (!busy && bridgeReady && appIdSupported) {
+            // Refresh identified apps before expiry. Legacy apps get one probe.
+            var wantQuery = live && !appIdPolling && (!appIdQueried
+                    || (runningSlot >= 0 && now - runningSeenAt >= 7000))
+            if (wantQuery) appIdQueried = true
+            if ((wantQuery || appIdPolling) && pollAppId(now, 2000, 750, null)) return
+            send([cmd.status])
+        } else if (phase === "reset") {
+            return
+        } else {
+            send([phase === "preflight" || (phase === "flash" && !checkAppForReboot) ? cmd.otaStatus : cmd.status])
+        }
     }
     function reboot() {
+        clearAppId()
         ++attempts
         send([2, 2, 5, 36, 245, 80, 86, 254, 0x56, 0xbc, 3])
     }
@@ -251,7 +487,12 @@ Rectangle {
             if (busy) finish("Check the bridge and UART connection.", true)
             return
         }
+        if (!bridgeReady) listeningSince = now
         bridgeReady = true
+        if (phase === "bootSlot" && bootSlotPing) {
+            finishBootSlot("Update bridge package", true)
+            return
+        }
         var n = u32(b, 10)
         var fresh = frames >= 0 && n > frames
         frames = n
@@ -262,19 +503,22 @@ Rectangle {
                      && f[4] === 80 && f[5] === 86 && f[6] === 1
         var app = framed && ((f.length === 6 && f[2] === 4)
                   || (f[2] === 36 && f[3] === 101 && f[4] === 24))
-        if (fresh && app) lastApp = now
+        // Ignore cached frames. Once we see fresh traffic, treat later
+        // dropouts as link errors for the rest of this connection.
+        if (fresh && (app || loader)) lcmSeen = true
+        showInstallHint = !lcmSeen && now - listeningSince >= 3000
+        if (fresh && app) {
+            lastApp = now
+            ++seenFrames
+        }
+        if (fresh && loader) clearAppId()
         live = app && lastApp > 0 && now - lastApp < 1500
-        linkState = live ? "App responding" : loader && fresh ? "Loader ready" : "Waiting for app traffic"
-        if (phase === "check") {
-            if (!fresh || !app || (samples && now - lastSample > 1500)) {
-                samples = firstSample = 0
-            } else {
-                if (!samples) firstSample = now
-                lastSample = now
-                ++samples
-                if (samples >= 5 && now - firstSample >= 4000)
-                    finish("App polls stayed steady for 4 seconds.", false)
-            }
+        linkState = live ? "LCM connected" : loader && fresh ? "Loader ready" : "Waiting for LCM"
+        if (phase === "bootSlotVerify" && fresh && app && bootSlotVerifyNeedApp) {
+            bootSlotVerifyNeedApp = false
+            nextPoll = 0
+        } else if (phase === "rebootNewest" && fresh && loader) {
+            bootSlotSeenLoader = true
         } else if (phase === "probe" && fresh) {
             if (loader && f[7] < 2 && f[8] === 31) {
                 var previous = u32(f, 9)
@@ -286,9 +530,9 @@ Rectangle {
                 targetSlot = f[7]
                 phase = "upload"
                 deadline = now + 90000
-                message = "Staging v" + version + " for slot " + slotName(targetSlot)
+                message = "Uploading v" + version + " for slot " + slotName(targetSlot)
                         + (previous ? "  ·  current v" + previous : "")
-                send([0x10, targetSlot, version, version >>> 8, version >>> 16, version >>> 24])
+                send([cmd.otaBegin, targetSlot, version, version >>> 8, version >>> 16, version >>> 24])
             } else if (app && attempts < 6) reboot()
         } else if (phase === "flash" && checkAppForReboot) {
             if (loader && fresh) {
@@ -311,11 +555,11 @@ Rectangle {
                 version: version,
                 bytes: new Uint8Array(image.subarray(start, start + 4096))
             }
-            send([0x12, sum >> 8, sum & 255])
+            send([cmd.otaArm, sum >> 8, sum & 255])
             return
         }
         var packet = new Uint8Array(130)
-        packet[0] = 0x11
+        packet[0] = cmd.otaPage
         packet[1] = page
         start += page * 128
         packet.set(image.subarray(start, start + 128), 2)
@@ -334,8 +578,8 @@ Rectangle {
                 writes = b[3]
                 confirmClear = false
                 finish(state === 3
-                       ? "Slot " + slotName(b[2]) + " write is in progress (" + b[3] + " sent). Watch it finish or clear the bridge."
-                       : "Slot " + slotName(b[2]) + " update is already armed. Watch it finish or clear the bridge.", true)
+                       ? slotLabel(b[2]) + " write is in progress (" + b[3] + " sent). Watch it finish or clear the bridge."
+                       : slotLabel(b[2]) + " update is already armed. Watch it finish or clear the bridge.", true)
                 return
             }
             clearBridgeState()
@@ -343,21 +587,32 @@ Rectangle {
                     && u32(b, 10) === pendingTx.version && b[3] >= 32) {
                 targetSlot = pendingTx.slot
                 writes = b[3]
-                writeConfirmed = true
-                lastCommit = "Slot " + slotName(pendingTx.slot) + "  ·  v" + pendingTx.version
-                pendingTx = null
-                startCheck()
+                recordCommit(pendingTx.slot, pendingTx.version, true)
                 return
             }
             if (state === 5 && pendingTx && b[2] === pendingTx.slot) {
                 pendingTx = null
-                finish("Previous slot " + slotName(b[2]) + " update failed. Check the board before retrying.", true)
+                finish("Previous " + slotLabel(b[2]) + " update failed. Check the board before retrying.", true)
                 return
             }
             pendingTx = null
+            if (knownSlot >= 0 && knownVersion > 0) {
+                var delta = (version - knownVersion) >>> 0
+                if (!delta || delta >= 0x80000000) {
+                    finish("App reports v" + knownVersion + ". Choose a newer file.", true)
+                    return
+                }
+                targetSlot = 1 - knownSlot
+                phase = "upload"
+                deadline = now + 90000
+                message = "Uploading v" + version + " for " + slotLabel(targetSlot)
+                        + "  ·  current v" + knownVersion
+                send([cmd.otaBegin, targetSlot, version, version >>> 8, version >>> 16, version >>> 24])
+                return
+            }
             phase = "probe"
             frames = -1
-            message = "Waiting for the loader to choose a slot…"
+            message = "Waiting for loader…"
             return
         }
         if (b[2] !== targetSlot || state < 2 || state === 5) {
@@ -370,7 +625,7 @@ Rectangle {
         writes = b[3]
         if (state === 3) {
             checkAppForReboot = false
-            message = "Writing slot " + slotName(targetSlot) + ". Keep power on."
+            message = "Writing " + slotLabel(targetSlot) + ". Keep power on."
         }
         if (state === 4) {
             var confirmedVer = u32(b, 10)
@@ -380,17 +635,135 @@ Rectangle {
             if (!confirmedVer || confirmedVer !== expectedVer || writes < 32) {
                 pendingTx = null
                 watchingExisting = false
-                finish("The loader confirmation didn’t match this update.", true)
+                finish("Slot or version mismatch. Check the update.", true)
                 return
             }
-            lastCommit = "Slot " + slotName(targetSlot) + "  ·  v" + confirmedVer
-            if (!watchingExisting) writeConfirmed = true
-            pendingTx = null
-            watchingExisting = false
-            startCheck()
+            recordCommit(targetSlot, confirmedVer, !watchingExisting)
         } else if (state === 2 && !writes && !watchingExisting && attempts < 6
                    && now - lastRebootAt >= 2500) {
             checkAppForReboot = true
+        }
+    }
+    function bootSlotReply(b, now) {
+        if (b[0] === 0x20) {
+            if (b.length !== 3) {
+                finishBootSlot("Unexpected bridge reply", true)
+                return
+            }
+            if (b[1] === 0 && b[2] > 0) {
+                bootSlotSeq = b[2]
+                bootSlotNotice = "Waiting for app…"
+                nextPoll = 0
+            } else if (b[1] === 1) {
+                finishBootSlot("Invalid slot", true)
+            } else if (b[1] === 2) {
+                finishBootSlot("Update in progress", true)
+            } else {
+                finishBootSlot("Bridge rejected request", true)
+            }
+            return
+        }
+        if (b.length !== 6 || b[1] > 5 || b[2] !== bootSlotTarget || b[3] !== bootSlotSeq) {
+            finishBootSlot("Unexpected bridge status", true)
+            return
+        }
+        var state = b[1]
+        var slot = b[2]
+        if (state === 1) {
+            bootSlotNotice = "Waiting for app…"
+        } else if (state === 2) {
+            bootSlotSeenApp = true
+            bootSlotNotice = "Switching to Slot " + slotName(slot) + "…"
+        } else if (state === 3) {
+            if ((b[4] !== 0 && b[4] !== 1) || !(b[5] & (1 << slot))) {
+                finishBootSlot("Unexpected confirmation", true)
+                return
+            }
+            var switching = b[4] === 0
+            bootSlotValidMask = b[5]
+            phase = "bootSlotVerify"
+            bootSlotSeq = 0
+            bootSlotSeenApp = false
+            bootSlotVerifyIsSwitching = switching
+            bootSlotVerifyNeedApp = switching
+            clearAppId()
+            if (switching) clearTraffic()
+            deadline = now + (switching ? 12000 : 5000)
+            bootSlotNotice = switching
+                ? "Restarting into " + slotLabel(slot) + "…"
+                : "Verifying " + slotLabel(slot) + "…"
+            nextPoll = switching ? now + 500 : 0
+        } else if (state === 4) {
+            bootSlotValidMask = b[5]
+            if (b[4] === 2) finishBootSlot(slotLabel(slot) + " invalid", true)
+            else finishBootSlot("Slot change rejected", true)
+        } else if (state === 5) {
+            finishBootSlot("App does not support slot switch", true, true)
+        }
+    }
+    function appIdReply(b, now) {
+        var verifying = phase === "bootSlotVerify" || phase === "rebootNewest"
+        if (busy && !verifying) return
+        if (b[0] === cmd.appIdQuery) {
+            if (b.length !== 2 || b[1] !== 0) {
+                if (b.length !== 2 || b[1] > 2) failAppIdUnsupported()
+                else appIdPolling = false
+            } else {
+                appIdPolling = true
+                appIdPollUntil = now + (phase === "rebootNewest" ? 1500 : 2500)
+                nextPoll = nextAppIdPoll = now + 250
+            }
+            return
+        }
+        if (b.length !== 8 || b[1] > 1) {
+            clearAppId()
+            return
+        }
+        if (b[1] === 0) {
+            runningSlot = -1
+            runningVersion = 0
+            runningSeenAt = 0
+            return
+        }
+        var ver = u32(b, 4)
+        if (b[2] > 1 || b[3] === 0 || ver === 0) {
+            clearAppId()
+            return
+        }
+        if (phase === "rebootNewest") {
+            // Do not flicker the pre-reboot slot back onto screen while waiting for restart.
+            appIdPolling = false
+            if (bootSlotPrevSlot < 0 || b[2] !== bootSlotPrevSlot || bootSlotSeenLoader) {
+                appIdQueried = true
+                runningSlot = b[2]
+                runningVersion = ver
+                runningSeenAt = now
+                selectedSlot = runningSlot
+                finishBootSlot("Running " + slotLabel(runningSlot), false, false)
+            }
+            return
+        }
+        appIdQueried = true
+        runningSlot = b[2]
+        runningVersion = ver
+        runningSeenAt = now
+        appIdPolling = false
+        if (phase === "bootSlotVerify") {
+            if (runningSlot === bootSlotTarget) {
+                selectedSlot = runningSlot
+                finishBootSlot(slotLabel(runningSlot) + " running", false, false)
+            } else {
+                selectedSlot = -1
+                finishBootSlot("Switch failed: " + slotLabel(runningSlot) + " running", true)
+            }
+            return
+        }
+        if (selectedSlot >= 0) {
+            bootSlotError = runningSlot !== selectedSlot
+            bootSlotNotice = bootSlotError
+                    ? "Slot " + slotName(selectedSlot) + " requested, " + slotName(runningSlot) + " running"
+                    : ""
+            selectedSlot = -1
         }
     }
     function receive(data) {
@@ -402,35 +775,37 @@ Rectangle {
             return
         }
         pending = 0
-        if (b[0] === 1) return statusReply(b, now)
-        if (b[0] === 0x13) return progressReply(b, now)
-        var expected = b[0] === 2 ? 10 : b[0] === 0x11 ? page : 0
+        if (b[0] === cmd.status) return statusReply(b, now)
+        if (b[0] === cmd.otaStatus) return progressReply(b, now)
+        if (b[0] === cmd.slotSet || b[0] === cmd.slotStatus) return bootSlotReply(b, now)
+        if (b[0] === cmd.appIdQuery || b[0] === cmd.appIdStatus) return appIdReply(b, now)
+        if (b[0] === cmd.slotCancel) return
+        var expected = b[0] === cmd.sendRaw ? 10 : b[0] === cmd.otaPage ? page : 0
         if (b.length !== 2 || b[1] !== expected) {
-            if (b[0] === 0x12) pendingTx = null
-            finish("Bridge rejected the request. Check the connection and retry.", true)
+            if ((phase === "bootSlot" || phase === "rebootNewest") && b[0] === cmd.sendRaw) return
+            if (b[0] === cmd.otaArm) pendingTx = null
+            finish("Bridge rejected the request. Reconnect and retry.", true)
             return
         }
-        if (b[0] === 2) return
-        if (b[0] === 0x04) {
+        if (b[0] === cmd.sendRaw) return
+        if (b[0] === cmd.reset) {
             clearBridgeState()
             pendingTx = null
             watchingExisting = false
             finish("Bridge cleared.", false)
             return
         }
-        if (b[0] === 0x12) {
+        if (b[0] === cmd.otaArm) {
             phase = "flash"
-            message = "Waiting for slot " + slotName(targetSlot) + ". Keep power on."
+            message = "Waiting for " + slotLabel(targetSlot) + ". Keep power on."
             deadline = now + 30000
             lastRebootAt = now
             attempts = 0
-            frames = -1
             checkAppForReboot = false
             watchingExisting = false
-            live = false
-            linkState = "Waiting for app traffic"
+            clearTraffic()
         } else {
-            if (b[0] === 0x11) ++page
+            if (b[0] === cmd.otaPage) ++page
             sendPage()
         }
     }
@@ -443,8 +818,10 @@ Rectangle {
         target: VescIf
         function onPortConnectedChanged() {
             root.connected = VescIf.isPortConnected()
+            root.lcmSeen = false
             root.resetLink()
-            root.selectedSlot = -1
+            root.appIdSupported = true
+            root.resetBootSlot()
             root.writeConfirmed = false
             root.lastCommit = ""
             root.pendingTx = null
@@ -463,7 +840,7 @@ Rectangle {
     Native.FileDialog {
         id: picker
         title: "Choose LCM firmware"
-        nameFilters: ["LCM updates (*.lcm)"]
+        nameFilters: Qt.platform.os === "ios" ? ["All files (*)"] : ["LCM updates (*.lcm)"]
         onAccepted: root.openImage(file)
     }
 
@@ -498,52 +875,117 @@ Rectangle {
                 disc(glow, x, y, r)
             }
 
-            var sky = c.createLinearGradient(0, 0, 0, 124)
-            sky.addColorStop(0, "#26244d")
-            sky.addColorStop(0.36, "#664982")
-            sky.addColorStop(0.68, "#d87789")
-            sky.addColorStop(0.94, "#ffc28e")
+            // Match CutOut's sunset. Use a fixed seed so resizing the tab
+            // leaves every star and ridge in the same place.
+            var seed = 727
+            function random() {
+                seed = seed * 16807 % 2147483647
+                return seed / 2147483647
+            }
+            var sky = c.createLinearGradient(0, 0, 0, 148)
+            sky.addColorStop(0, "#151322")
+            sky.addColorStop(0.28, "#49335d")
+            sky.addColorStop(0.52, "#b75d76")
+            sky.addColorStop(0.68, "#ffae75")
             c.fillStyle = sky
             c.fillRect(0, 0, 400, 156)
-            beam(314, 65, 121, "#ff9364")
-            for (var i = 1; i <= 48; ++i)
-                disc("#a5fff5e5", i * 137 % 397, i * i * 31 % 71, i % 5 ? 0.55 : 1)
-            var sun = c.createLinearGradient(0, 21, 0, 97)
-            sun.addColorStop(0, "#fff4bf")
-            sun.addColorStop(1, "#ff9c6b")
-            disc(sun, 315, 64, 39)
-            shape("#8cf59b91", [266,52, 351,50, 378,52])
-            shape("#adfcaf98", [243,62, 316,59, 369,62])
-            shape("#ffae8d", [268,73, 318,71, 364,73])
+            for (var i = 0; i < 112; i++)
+                disc("#99fff1da", random()*400, random()*79, 0.22 + random()*0.48)
 
-            // Backlit ridgelines and forest.
-            shape("#9e5b80", [0,80, 93,72, 134,88, 163,76, 179,80, 235,48, 246,56,
-                  253,55, 274,71, 286,73, 298,80, 337,58, 346,60, 400,31, 400,156, 0,156])
-            shape("#e2928e", [235,48, 246,56, 253,55, 274,71, 256,63, 247,64, 241,59, 231,64])
-            shape("#674578", [0,58, 35,75, 59,68, 100,85, 122,83, 169,103, 228,78,
-                  250,84, 260,81, 287,92, 335,73, 359,52, 372,54, 400,41, 400,156, 0,156])
-            shape("#413563", [0,65, 53,89, 67,86, 133,109, 201,115, 282,105, 333,89,
-                  365,84, 400,61, 400,156, 0,156])
-            function fir(x, y, h, fill) {
-                var w = h * 0.2
-                shape(fill, [x,y-h, x+w*0.56,y-h*0.52, x+w*0.27,y-h*0.56,
-                    x+w*0.8,y-h*0.27, x+w*0.44,y-h*0.32, x+w,y, x-w,y,
-                    x-w*0.44,y-h*0.32, x-w*0.8,y-h*0.27, x-w*0.27,y-h*0.56, x-w*0.56,y-h*0.52])
+            c.save()
+            c.scale(1.32, 1)
+            var glow = c.createRadialGradient(205, 87, 0, 205, 87, 93)
+            glow.addColorStop(0, "#ffda92")
+            glow.addColorStop(0.65, "#50ff9d6c")
+            glow.addColorStop(1, "#00ff8d60")
+            disc(glow, 205, 87, 93)
+            c.restore()
+            disc("#fff1be", 267, 85, 24)
+            c.fillStyle = "#55ffecce"
+            c.fillRect(192, 61, 45, 0.8)
+            c.fillRect(218, 65, 32, 0.8)
+            c.fillRect(231, 74, 14, 0.8)
+            c.fillRect(307, 57, 45, 0.8)
+            c.fillRect(338, 61, 38, 0.8)
+
+            // Sample each ridgeline at equal intervals. Small variations
+            // break up the silhouettes without shipping a bitmap.
+            function ridge(color, heights) {
+                c.beginPath()
+                c.moveTo(0,156)
+                var step = 400 / (heights.length - 1)
+                for (var x = 0; x < 400; x++) {
+                    var k = Math.floor(x/step)
+                    var y = heights[k] + (heights[k+1]-heights[k]) * (x/step-k)
+                    y += Math.sin(x*0.32 + heights[0]) + 0.6*Math.sin(x*0.83) + 1.8*random()
+                    c.lineTo(x,y)
+                }
+                c.lineTo(400,heights[heights.length-1])
+                c.lineTo(400,156)
+                c.fillStyle = color
+                c.fill()
             }
-            for (i = 0; i < 92; ++i) {
-                var x = i * 4.5
-                fir(x, 128 - Math.abs(x-190)*0.22, 7 + (i*17)%14, "#302a50")
+            ridge("#d57268", [72,66,71,59,67,81,71,80,78,62,76,85,91,94,92,86,78,65,74,70,57])
+            ridge("#9a4d64", [75,74,71,79,81,74,85,83,91,85,78,91,97,103,97,94,85,83,79,72,63])
+            ridge("#663952", [67,72,75,83,87,81,89,94,98,90,94,101,108,106,103,99,92,89,85,77,74])
+            ridge("#39253f", [72,80,83,89,86,90,98,101,96,104,108,109,113,112,108,105,101,94,96,86,81])
+            ridge("#191422", [86,89,95,97,100,98,102,107,110,112,117,119,120,118,116,114,109,105,102,97,92])
+
+            var dusk = c.createLinearGradient(0,0,236,0)
+            dusk.addColorStop(0, "#ba151322")
+            dusk.addColorStop(0.7, "#50151322")
+            dusk.addColorStop(1, "#00151322")
+            c.fillStyle = dusk
+            c.fillRect(0,0,236,156)
+
+            // The switchbacks start in the pass and widen toward the rider.
+            function trail() {
+                c.beginPath()
+                c.moveTo(269,108)
+                c.bezierCurveTo(239,112,296,114,262,119)
+                c.bezierCurveTo(208,126,216,129,254,133)
+                c.bezierCurveTo(296,139,269,147,220,156)
             }
-            shape("#201e3a", [0,75, 69,108, 140,128, 244,125, 324,100, 400,76, 400,156, 0,156])
-            for (i = 0; i < 10; ++i) {
-                fir(i*12, 116+i*3, 35 + (i*19)%35 - i*3, "#17182d")
-                fir(403-i*11, 92+i*5, 54 + (i*13)%27 - i*5, "#17182d")
+            c.lineCap = "round"
+            for (i = 0; i < 5; i++) {
+                trail()
+                c.lineWidth = 15 - i*3
+                c.strokeStyle = "#12ff895d"
+                c.stroke()
             }
-            shape("#101120", [0,118, 44,130, 104,137, 194,140, 304,122, 370,102, 400,99, 400,156, 0,156])
-            shape("#604562", [126,144, 215,136, 254,129, 327,117, 359,107, 311,125, 258,132, 223,142])
+            var road = c.createLinearGradient(0,108,0,156)
+            road.addColorStop(0, "#ffefc1")
+            road.addColorStop(0.65, "#ffae75")
+            road.addColorStop(1, "#fa755e")
+            trail()
+            c.lineTo(236,156)
+            c.bezierCurveTo(290,146,301,137,254,131)
+            c.bezierCurveTo(223,128,217,127,262,120)
+            c.bezierCurveTo(299,114,241,112,269,108)
+            c.fillStyle = road
+            c.fill()
+
+            for (i = 0; i < 29; i++) {
+                var x = 192 + random()*208
+                var y = 116 + random()*29 - Math.abs(x-260)*0.08
+                beam(x,y,2.1,"#9fffbb59")
+                disc("#ffdf9c",x,y,0.34 + random()*0.38)
+            }
+            var shade = c.createLinearGradient(0,136,0,156)
+            shade.addColorStop(0, "#00151322")
+            shade.addColorStop(1, "#151322")
+            c.fillStyle = shade
+            c.fillRect(0,136,400,20)
+
+            c.save()
+            c.translate(112,142)
+            c.scale(1, 0.07)
+            beam(0, 0, 91, "#bb080715")
+            c.restore()
 
             // Rail, tire, hub and lights, pitched up the trail.
-            c.translate(210, 107)
+            c.translate(112, 117)
+            c.scale(0.76, 0.76)
             c.rotate(-0.105)
             shape("#0b0c18", [-115,-10, -107,-15, -38,-12, -25,-6, 25,-6, 38,-12,
                   107,-15, 115,-10, 110,1, 70,11, -70,11, -110,1])
@@ -602,7 +1044,6 @@ Rectangle {
     readonly property color good: dark ? "#75e5c1" : "#087353"
     readonly property color warning: dark ? "#ffb08c" : "#a33411"
     readonly property bool transferring: phase === "upload" || phase === "flash"
-    readonly property bool checking: phase === "check"
     readonly property int margin: width < 360 ? 16 : 20
 
     component Copy: Text {
@@ -738,7 +1179,7 @@ Rectangle {
                                 Layout.fillWidth: true
                                 font.pixelSize: 16
                                 font.weight: Font.DemiBold
-                                text: !root.connected ? "Disconnected" : root.checking ? "Checking app"
+                                text: !root.connected ? "Disconnected"
                                       : root.transferring ? "Updating LCM" : root.linkState
                             }
                         }
@@ -747,14 +1188,19 @@ Rectangle {
                             color: root.secondary
                             font.pixelSize: 12
                             text: !root.bridgeReady ? "Connect to the LCM bridge"
-                                  : root.frames < 0 ? "UART ready" : "UART ready  ·  " + root.frames + " frames"
+                                  : root.seenFrames + (root.seenFrames === 1 ? " frame" : " frames")
                         }
-                    }
-                    Action {
-                        text: root.checking ? "Checking…" : "Run check"
-                        symbol: "pulse"
-                        enabled: root.connected && root.bridgeReady && !root.busy && !root.confirming
-                        onClicked: root.startCheck()
+                        Copy {
+                            objectName: "runningAppIdentity"
+                            Layout.fillWidth: true
+                            opacity: root.runningSlot >= 0 && root.runningVersion > 0 ? 1 : 0
+                            color: root.good
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            text: root.runningSlot >= 0 && root.runningVersion > 0
+                                  ? "Running v" + root.runningVersion + "  ·  " + root.slotLabel(root.runningSlot)
+                                  : " "
+                        }
                     }
                 }
                 Copy {
@@ -765,10 +1211,9 @@ Rectangle {
                 }
                 RowLayout {
                     id: progress
-                    visible: root.transferring || root.checking
+                    visible: root.transferring
                     spacing: 10
-                    readonly property real fraction: root.checking ? (root.samples ? Math.min(1, (root.lastSample-root.firstSample)/4000) : 0)
-                                                     : Math.min(1, (root.phase === "upload" ? root.page : root.writes)/32)
+                    readonly property real fraction: Math.min(1, (root.phase === "upload" ? root.page : root.writes)/32)
                     Rectangle {
                         Layout.fillWidth: true
                         height: 6; radius: 3
@@ -776,13 +1221,12 @@ Rectangle {
                         Rectangle {
                             height: parent.height; radius: 3
                             width: parent.width * progress.fraction
-                            color: root.checking ? root.good : root.peach
+                            color: root.peach
                         }
                     }
                     Copy {
                         font.weight: Font.DemiBold
-                        text: root.checking ? Math.floor(progress.fraction * 4) + " / 4 s"
-                              : root.phase === "upload" ? root.page + " / 32" : root.writes + " sent"
+                        text: root.phase === "upload" ? root.page + " / 32" : root.writes + " sent"
                     }
                 }
                 Rectangle { Layout.fillWidth: true; height: 1; color: root.line; Layout.topMargin: 3 }
@@ -797,6 +1241,33 @@ Rectangle {
                         text: "Last write   " + root.lastCommit
                         font.pixelSize: 12
                         color: root.secondary
+                    }
+                }
+                RowLayout {
+                    objectName: "firstInstallWarning"
+                    visible: root.showInstallHint && !root.busy && !root.confirming
+                    Layout.fillWidth: true
+                    spacing: 10
+                    Rectangle {
+                        implicitWidth: 3
+                        Layout.fillHeight: true
+                        radius: 1.5
+                        color: root.warning
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 3
+                        Copy {
+                            Layout.fillWidth: true
+                            text: "First install requires an ST-Link"
+                            color: root.warning
+                            font.pixelSize: 15
+                            font.weight: Font.Bold
+                        }
+                        Copy {
+                            Layout.fillWidth: true
+                            text: "No LCM response. If Ferrous Wheel is already installed, check the UART connection."
+                        }
                     }
                 }
                 Rectangle {
@@ -845,10 +1316,10 @@ Rectangle {
                 }
                 Copy {
                     Layout.fillWidth: true
-                    visible: !root.image || root.confirming
+                    visible: root.confirming || !!root.fileError
                     color: root.fileError ? root.warning : root.secondary
-                    text: root.confirming ? "Install v" + root.version + "? Use a trusted file for this board. Keep power on through restart."
-                          : root.fileError || "Choose an .lcm file for this board. The loader selects the inactive slot."
+                    text: root.confirming ? "Only install trusted firmware for this board. Keep power on until it restarts."
+                          : root.fileError
                 }
                 RowLayout {
                     visible: !root.busy && root.bridgeTxState >= 2
@@ -890,7 +1361,7 @@ Rectangle {
                         objectName: "chooseOrConfirm"
                         Layout.fillWidth: true
                         visible: !root.image || root.confirming
-                        text: root.confirming ? "Confirm install" : "Choose firmware"
+                        text: root.confirming ? "Install v" + root.version : "Choose firmware"
                         symbol: root.confirming ? "upload" : "folder"
                         primary: true
                         onClicked: root.confirming ? root.startUpload() : picker.open()
@@ -914,12 +1385,13 @@ Rectangle {
                     ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 4
-                        Copy { text: "Next boot"; font.pixelSize: 16; font.weight: Font.DemiBold }
+                        Copy { Layout.fillWidth: true; text: "Next boot"; font.pixelSize: 16; font.weight: Font.DemiBold }
                         Copy {
                             Layout.fillWidth: true
-                            color: root.secondary
+                            color: root.bootSlotError ? root.warning : root.selectedSlot >= 0 && !root.busy ? root.good : root.secondary
                             font.pixelSize: 12
-                            text: root.selectedSlot < 0 ? "Preview only" : "Slot " + root.slotName(root.selectedSlot) + " preview only"
+                            visible: !!root.bootSlotNotice
+                            text: root.bootSlotNotice
                         }
                     }
                     Rectangle {
@@ -935,16 +1407,54 @@ Rectangle {
                                 Action {
                                     width: 70; height: 40
                                     text: "Slot " + root.slotName(index)
-                                    enabled: !root.busy
+                                    enabled: !root.busy && root.connected && root.bridgeReady && !root.confirming && !root.bootSlotInvalid(index)
                                     flat: !primary
                                     Accessible.checkable: true
                                     Accessible.checked: primary
-                                    primary: root.selectedSlot === index
+                                    primary: (root.bootSlotConfirm >= 0 ? root.bootSlotConfirm
+                                              : root.selectedSlot >= 0 ? root.selectedSlot
+                                              : root.runningSlot) === index
                                     objectName: "bootSlot" + root.slotName(index)
                                     onClicked: root.selectSlot(index)
                                 }
                             }
                         }
+                    }
+                }
+                RowLayout {
+                    objectName: "bootSlotConfirmRow"
+                    visible: root.bootSlotConfirm >= 0 && !root.busy && !root.confirming
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Item { Layout.fillWidth: true }
+                    Action {
+                        objectName: "bootSlotCancel"
+                        text: "Cancel"
+                        flat: true
+                        onClicked: root.cancelSlotConfirm()
+                    }
+                    Action {
+                        objectName: "bootSlotConfirmButton"
+                        text: "Switch"
+                        primary: true
+                        onClicked: root.confirmSlotChange()
+                    }
+                }
+                RowLayout {
+                    objectName: "bootSlotRebootRow"
+                    visible: root.bootSlotOfferReboot && !root.busy && !root.confirming && root.connected && root.bridgeReady
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Copy {
+                        Layout.fillWidth: true
+                        font.pixelSize: 12
+                        color: root.secondary
+                        text: "Older app? Restart back to newest, or power-cycle."
+                    }
+                    Action {
+                        objectName: "rebootNewestButton"
+                        text: "Restart to newest"
+                        onClicked: root.startRebootNewest()
                     }
                 }
             }

@@ -115,7 +115,7 @@ xtask          Firmware builds, size reports and update commands
 1. **Dual-slot boot**: `lcm-loader` checks `RCC_CSR`, initializes clocks and
    peripherals, keeps `PC5` LOW and `PB5`/`PD5` intact, and selects the newest
    verified slot using wrapping 32-bit versions (`1..=u32::MAX`, forward window
-   `1..=2^31 - 1`).
+   `1..=2^31 - 1`). Neither the loader nor the apps touch data EEPROM.
 2. **IWDG auto-fallback**: when a fallback slot exists, the loader arms the
    independent watchdog (~3 s at `PR = /256`, `RLR = 1335`). If `IWDGRSTF` is
    set on the next reset, the loader boots the older slot without arming `IWDG`.
@@ -148,6 +148,18 @@ xtask          Firmware builds, size reports and update commands
 - Short click on `PC3` (`1..12` ticks, ~50–900 ms) toggles headlights on release.
 - With no telemetry (or after 20 missed polls), the bar runs a soft teal
   standby sweep and headlights use the standby level (25%).
+- On `APP_ID_QUERY_FRAME`, the running app verifies its own flash slot and
+  manifest (read-only, no loader change needed) and replies with its slot
+  and nonzero version. Generic polls never grant identity or shutdown safety.
+- In `bench-ota` builds only, `BOOT_SLOT_SWITCH_A_FRAME` and
+  `BOOT_SLOT_SWITCH_B_FRAME` verify both flash slots and RFC 1982 version
+  ordering, reply with `BootSlotAck`, and leave flash, EEPROM, `RCC_CSR`, and
+  `IWDG` configuration untouched. Requesting the running slot is a no-op;
+  invalid or single-slot targets are rejected; switching to the newest valid
+  slot triggers `SYSRESETREQ`; switching to the older valid slot waits up to
+  5 s without petting `IWDG` so an already-armed watchdog resets into the
+  older slot while an unarmed watchdog recovers cleanly to the foreground loop.
+  Production builds ignore switch frames completely.
 - With Refloat telemetry, `Display` drives direction/brightness, battery or
   duty bar, fault red bar, and alarm buzzer cadence.
 - Shutdown requires releasing `PC3` and then holding it through 31 consecutive

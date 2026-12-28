@@ -105,6 +105,44 @@ TestCase {
         compare(ui.writes, 14)
         request(0x13)
     }
+    function test_firstInstallWarning() {
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        var warning = findChild(ui, "firstInstallWarning")
+        var picker = findChild(ui, "chooseOrConfirm")
+        verify(!warning.visible)
+        function sample(time, frames, frame) {
+            ui.statusReply(new Uint8Array(status(frames, frame)), time)
+        }
+        // A cached poll is not evidence of traffic on this connection.
+        sample(1000, 42, poll)
+        sample(3999, 42, poll)
+        verify(!warning.visible)
+        sample(4000, 42, poll)
+        tryVerify(function() { return warning && warning.visible && warning.height > 0
+            && picker.mapToItem(ui, 0, picker.height).y <= ui.height })
+        verify(warning.mapToItem(ui, 0, warning.height).y <= picker.mapToItem(ui, 0, 0).y)
+        choose(firmware())
+        verify(warning.visible)
+        sample(4750, 43, poll)
+        verify(ui.live && !warning.visible)
+        sample(9000, 43, poll)
+        verify(!ui.live && !warning.visible)
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        verify(!warning.visible)
+        VescIf.connected = true
+        VescIf.portConnectedChanged()
+        sample(10000, 0, [])
+        verify(!warning.visible)
+        sample(13000, 0, [])
+        verify(warning.visible)
+        sample(13750, 1, loader(1, 6))
+        verify(!warning.visible)
+        compare(VescIf.sent.length, 0)
+        visible = false
+    }
     function test_confirmAndCancel() {
         choose(firmware())
         request(1)
@@ -131,9 +169,8 @@ TestCase {
         var review = findChild(ui, "installOrCancel")
         var confirm = findChild(ui, "chooseOrConfirm")
         var slot = findChild(ui, "bootSlotB")
-        tryVerify(function() { return review.visible && slot.visible && slot.width > 0 })
-        mouseClick(slot)
-        compare(ui.selectedSlot, 1)
+        tryVerify(function() { return review.visible && slot.visible && slot.width > 0
+            && slot.mapToItem(ui, 0, slot.height).y <= ui.height })
         mouseClick(review)
         tryVerify(function() { return ui.confirming && confirm.visible && confirm.width > 0 })
         verify(confirm.mapToItem(ui, 0, 0).y + confirm.height <= ui.height)
@@ -142,15 +179,210 @@ TestCase {
         compare(VescIf.sent.length, 0)
         visible = false
     }
-    function test_previewOnly() {
-        var requested = []
-        ui.bootSlotRequested.connect(function(slot) { requested.push(slot) })
+    function test_bootSlotConfirmAndFreshIdentityVerification() {
+        request(1)
+        reply(status(1, poll))
         compare(ui.selectedSlot, -1)
-        ui.selectSlot(0)
+        // Selecting a slot requires explicit confirmation before sending anything.
         ui.selectSlot(1)
-        compare(requested, [0,1])
-        compare(ui.selectedSlot, 1)
+        compare(ui.phase, "idle")
+        compare(ui.bootSlotConfirm, 1)
         compare(VescIf.sent.length, 0)
+        ui.cancelSlotConfirm()
+        compare(ui.bootSlotConfirm, -1)
+        compare(VescIf.sent.length, 0)
+        ui.selectSlot(1)
+        ui.confirmSlotChange()
+        compare(ui.phase, "bootSlot")
+        compare(ui.selectedSlot, -1)
+        compare(Array.from(request(0x20)), [0x20, 1])
+        reply([0x20, 0, 3])
+        // Armed (1) waits for the app's poll — must NOT send BENCH_REBOOT_FRAME!
+        request(0x21)
+        reply([0x21, 1, 1, 3, 0xff, 0])
+        compare(VescIf.sent.length, 0)
+        request(0x21)
+        reply([0x21, 2, 1, 3, 0xff, 0])
+        verify(ui.bootSlotSeenApp)
+        compare(ui.selectedSlot, -1)
+        // Stale seq must be rejected cleanly and send cancel (0x22).
+        request(0x21)
+        reply([0x21, 3, 1, 2, 0, 3])
+        compare(VescIf.sent.shift()[0], 0x22)
+        compare(ui.phase, "idle")
+        verify(ui.bootSlotError)
+        compare(ui.selectedSlot, -1)
+        // Switching confirmation (ack_status=0) must NOT mark success until fresh AppIdentity matches!
+        ui.selectSlot(0)
+        ui.confirmSlotChange()
+        compare(Array.from(request(0x20)), [0x20, 0])
+        reply([0x20, 0, 4])
+        request(0x21)
+        reply([0x21, 3, 0, 4, 0, 3])
+        compare(ui.phase, "bootSlotVerify")
+        verify(ui.busy)
+        compare(ui.selectedSlot, -1)
+        compare(ui.bootSlotValidMask, 3)
+        // Cached status (same frames count) is not fresh post-restart traffic yet.
+        var t = ui.nextPoll + 10
+        ui.tick(t)
+        compare(VescIf.sent.shift()[0], 1)
+        reply(status(5, poll))
+        verify(ui.bootSlotVerifyNeedApp)
+        // Fresh app traffic after restart triggers 0x23/0x24 verification.
+        ui.tick(ui.nextPoll + 10)
+        compare(VescIf.sent.shift()[0], 1)
+        reply(status(6, poll))
+        verify(!ui.bootSlotVerifyNeedApp)
+        request(0x23)
+        reply([0x23, 0])
+        ui.tick(Math.max(ui.nextPoll, ui.nextAppIdPoll))
+        compare(VescIf.sent.shift()[0], 0x24)
+        reply([0x24, 1, 0, 1, 5, 0, 0, 0])
+        compare(ui.phase, "idle")
+        compare(ui.selectedSlot, 0)
+        compare(ui.runningSlot, 0)
+        verify(!ui.bootSlotError)
+        compare(ui.bootSlotNotice, "Slot A running")
+
+        // AlreadyRunning (ack_status=1) also verifies fresh running identity before success.
+        ui.selectSlot(0)
+        ui.confirmSlotChange()
+        request(0x20); reply([0x20, 0, 5])
+        request(0x21); reply([0x21, 3, 0, 5, 1, 3])
+        compare(ui.phase, "bootSlotVerify")
+        compare(ui.selectedSlot, -1)
+        request(0x23); reply([0x23, 0])
+        ui.tick(Math.max(ui.nextPoll, ui.nextAppIdPoll))
+        compare(VescIf.sent.shift()[0], 0x24)
+        reply([0x24, 1, 0, 2, 5, 0, 0, 0])
+        compare(ui.phase, "idle")
+        compare(ui.selectedSlot, 0)
+        verify(!ui.bootSlotError)
+    }
+    function test_bootSlotMismatchUnverifiedInvalidAndRebootNewestRecovery() {
+        request(1)
+        reply(status(1, poll))
+        // 1. Switch accepted, but post-restart identity reports wrong slot (e.g. unarmed IWDG).
+        ui.selectSlot(0); ui.confirmSlotChange()
+        request(0x20); reply([0x20, 0, 1])
+        request(0x21); reply([0x21, 3, 0, 1, 0, 3])
+        request(1); reply(status(2, poll))
+        request(1); reply(status(3, poll))
+        request(0x23); reply([0x23, 0])
+        ui.tick(Math.max(ui.nextPoll, ui.nextAppIdPoll))
+        compare(VescIf.sent.shift()[0], 0x24)
+        reply([0x24, 1, 1, 1, 9, 0, 0, 0])
+        compare(ui.phase, "idle")
+        verify(ui.bootSlotError)
+        compare(ui.selectedSlot, -1)
+        compare(ui.bootSlotNotice, "Switch failed: Slot B running")
+
+        // 2. Switch restarted into an older app that does not answer 0x23: no false success,
+        // reports unverified error, and offers "Restart to newest".
+        ui.selectSlot(0); ui.confirmSlotChange()
+        request(0x20); reply([0x20, 0, 2])
+        request(0x21); reply([0x21, 3, 0, 2, 0, 3])
+        request(1); reply(status(4, poll))
+        request(1); reply(status(5, poll))
+        request(0x23); reply([0x23, 0])
+        ui.tick(Math.max(ui.nextPoll, ui.appIdPollUntil + 1))
+        compare(ui.phase, "idle")
+        verify(ui.bootSlotError)
+        compare(ui.selectedSlot, -1)
+        compare(ui.bootSlotNotice, "Restarted, but running slot unverified")
+        verify(ui.bootSlotOfferReboot)
+
+        // 3. InvalidSlot (ack_status=2) with only Slot A valid (mask 1) disables Slot B.
+        ui.selectSlot(1); ui.confirmSlotChange()
+        request(0x20); reply([0x20, 0, 3])
+        request(0x21); reply([0x21, 4, 1, 3, 2, 1])
+        compare(VescIf.sent.shift()[0], 0x22)
+        verify(ui.bootSlotError)
+        compare(ui.selectedSlot, -1)
+        compare(ui.bootSlotValidMask, 1)
+        compare(ui.bootSlotNotice, "Slot B invalid")
+        verify(!findChild(ui, "bootSlotB").enabled)
+        verify(findChild(ui, "bootSlotA").enabled)
+
+        // 4. Unsupported app (state=5) offers "Restart to newest", which sends BENCH_REBOOT_FRAME
+        // and verifies fresh running identity to confirm safe return to newest!
+        ui.selectSlot(0); ui.confirmSlotChange()
+        request(0x20); reply([0x20, 0, 4])
+        request(0x21); reply([0x21, 5, 0, 4, 0xff, 0])
+        compare(VescIf.sent.shift()[0], 0x22)
+        verify(ui.bootSlotError)
+        compare(ui.bootSlotNotice, "App does not support slot switch")
+        verify(ui.bootSlotOfferReboot)
+        // User clicks "Restart to newest": mutually excludes OTA while busy.
+        ui.startRebootNewest()
+        compare(ui.phase, "rebootNewest")
+        verify(ui.busy)
+        compare(Array.from(request(2)), [2,2,5,36,245,80,86,254,86,188,3])
+        reply([2, 10])
+        // Must NOT send a second reboot at 2.5 s while the loader's ~3 s poll window may still be active.
+        ui.nextPoll = 0
+        ui.tick(ui.sentAt + 2600)
+        verify(VescIf.sent[0][0] !== 2)
+        compare(VescIf.sent.shift()[0], 0x23)
+        reply([0x23, 0])
+        ui.tick(Math.max(ui.nextPoll, ui.nextAppIdPoll))
+        compare(VescIf.sent.shift()[0], 0x24)
+        // Stale pre-reboot identity must not flicker runningSlot back onto screen.
+        ui.bootSlotPrevSlot = 0
+        reply([0x24, 1, 0, 1, 7, 0, 0, 0])
+        compare(ui.phase, "rebootNewest")
+        compare(ui.runningSlot, -1)
+        // New slot identity completes cleanly.
+        request(0x23); reply([0x23, 0])
+        ui.tick(Math.max(ui.nextPoll, ui.nextAppIdPoll))
+        compare(VescIf.sent.shift()[0], 0x24)
+        reply([0x24, 1, 1, 2, 9, 0, 0, 0])
+        compare(ui.phase, "idle")
+        verify(!ui.bootSlotError)
+        verify(!ui.bootSlotOfferReboot)
+        compare(ui.selectedSlot, 1)
+        compare(ui.bootSlotNotice, "Running Slot B")
+
+        // 5. If "Restart to newest" never confirms a reboot (e.g. stock app), guides power-cycle.
+        ui.bootSlotOfferReboot = true
+        ui.startRebootNewest()
+        compare(Array.from(request(2)), [2,2,5,36,245,80,86,254,86,188,3])
+        reply([2, 10])
+        ui.tick(ui.deadline)
+        compare(ui.phase, "idle")
+        verify(ui.bootSlotError)
+        verify(ui.bootSlotOfferReboot)
+        compare(ui.bootSlotNotice, "No restart confirmed. Power-cycle board for newest.")
+    }
+    function test_bootSlotUnsupportedBridgeAndTimeouts() {
+        request(1)
+        reply(status(1, poll))
+        // Older bridge drops 0x20 but still responds to 0x01.
+        ui.selectSlot(0); ui.confirmSlotChange()
+        request(0x20)
+        ui.tick(ui.sentAt + 3001)
+        compare(VescIf.sent.shift()[0], 1)
+        reply(status(2, poll))
+        verify(ui.bootSlotError)
+        verify(ui.bridgeReady)
+        compare(ui.bootSlotNotice, "Update bridge package")
+        // Timeout before seeing app poll sends best-effort cancel (0x22).
+        ui.selectSlot(0); ui.confirmSlotChange()
+        request(0x20); reply([0x20, 0, 1])
+        request(0x21); reply([0x21, 1, 0, 1, 0xff, 0])
+        ui.tick(ui.deadline)
+        compare(VescIf.sent.shift()[0], 0x22)
+        verify(ui.bootSlotError)
+        compare(ui.bootSlotNotice, "No app traffic")
+        // Timeout after app poll was seen sends best-effort cancel (0x22).
+        ui.selectSlot(0); ui.confirmSlotChange()
+        request(0x20); reply([0x20, 0, 2])
+        request(0x21); reply([0x21, 2, 0, 2, 0xff, 0])
+        ui.tick(ui.deadline)
+        compare(VescIf.sent.shift()[0], 0x22)
+        verify(ui.bootSlotError)
+        compare(ui.bootSlotNotice, "App ack timed out")
     }
     function test_rejectCorruptionAndFactory() {
         compare(ui.crc([49,50,51,52,53,54,55,56,57], 0, 9, 0), 0x31c3)
@@ -165,10 +397,11 @@ TestCase {
         compare(VescIf.sent.length, 0)
     }
     function test_uploadAndCheck() {
-        ui.selectSlot(1)
         upload(0)
         reply(ota(4, 0, 32, 7))
-        compare(ui.phase, "check")
+        compare(ui.phase, "idle")
+        compare(ui.seenFrames, 0)
+        compare(ui.linkState, "Waiting for LCM")
         verify(ui.lastCommit.indexOf("Slot A") >= 0)
         verify(!findChild(ui, "installOrCancel").enabled)
         verify(ui.writeConfirmed)
@@ -176,11 +409,14 @@ TestCase {
         for (var i = 0; i < 6; ++i)
             ui.statusReply(new Uint8Array(status(i, poll)), start + i * 1000)
         compare(ui.phase, "idle")
+        compare(ui.seenFrames, 5)
+        compare(ui.linkState, "LCM connected")
         verify(ui.live && !ui.failed)
         verify(!findChild(ui, "installOrCancel").enabled)
         VescIf.connected = false
         VescIf.portConnectedChanged()
         verify(!ui.writeConfirmed)
+        compare(ui.seenFrames, 0)
     }
     function test_rejectWrongConfirmation() {
         upload(1)
@@ -193,8 +429,10 @@ TestCase {
         reply(ota(4, 1, 32, 7))
         for (var i = 0; i < 8; ++i)
             ui.statusReply(new Uint8Array(status(10, poll)), Date.now() + i * 800)
-        ui.tick(ui.deadline)
-        verify(ui.failed && !ui.live)
+        compare(ui.phase, "idle")
+        verify(!ui.live)
+        compare(ui.seenFrames, 0)
+        compare(ui.linkState, "Waiting for LCM")
         verify(ui.lastCommit.length > 0)
     }
     function test_noOverwriteOfArmedBridge() {
@@ -232,6 +470,124 @@ TestCase {
         ui.tick(ui.sentAt + 3001)
         verify(!ui.bridgeReady && !ui.live)
     }
+    function test_refreshRunningIdentity() {
+        var t = Date.now()
+        ui.statusReply(new Uint8Array(status(1, poll)), t)
+        ui.statusReply(new Uint8Array(status(2, poll)), t + 100)
+        ui.tick(t + 200)
+        compare(VescIf.sent.shift()[0], 0x23)
+        reply([0x23, 0])
+        request(0x24)
+        reply([0x24, 1, 1, 1, 7, 0, 0, 0])
+        var first = ui.runningSeenAt
+        ui.statusReply(new Uint8Array(status(90, poll)), first + 8000)
+        ui.tick(first + 8100)
+        compare(VescIf.sent.shift()[0], 0x23)
+        compare(ui.runningSlot, 1)
+        reply([0x23, 0])
+        request(0x24)
+        reply([0x24, 1, 0, 2, 5, 0, 0, 0])
+        compare(ui.runningSlot, 0)
+        compare(ui.runningVersion, 5)
+        ui.statusReply(new Uint8Array(status(91, loader(0, 9))), first + 9000)
+        compare(ui.runningSlot, -1)
+        ui.statusReply(new Uint8Array(status(92, poll)), first + 10000)
+        ui.tick(first + 10100)
+        compare(VescIf.sent.shift()[0], 0x23)
+    }
+    function test_runningAppIdentityLifecycle() {
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        var line = findChild(ui, "runningAppIdentity")
+        verify(line)
+        compare(line.opacity, 0)
+        // Fresh app traffic triggers a single read-only 0x23 query.
+        var t = Date.now()
+        ui.statusReply(new Uint8Array(status(1, poll)), t)
+        ui.statusReply(new Uint8Array(status(2, poll)), t + 100)
+        verify(ui.live)
+        compare(ui.runningSlot, -1)
+        compare(ui.selectedSlot, -1)
+        ui.nextPoll = 0
+        ui.tick(t + 200)
+        compare(Array.from(VescIf.sent.shift()), [0x23])
+        reply([0x23, 0])
+        // Poll 0x24 -> valid Slot B v7 reply.
+        ui.tick(Math.max(ui.nextPoll, ui.nextAppIdPoll))
+        compare(VescIf.sent.shift()[0], 0x24)
+        reply([0x24, 1, 1, 1, 7, 0, 0, 0])
+        compare(ui.runningSlot, 1)
+        compare(ui.runningVersion, 7)
+        compare(ui.selectedSlot, -1)
+        verify(findChild(ui, "bootSlotB").primary)
+        verify(!findChild(ui, "bootSlotA").primary)
+        ui.selectSlot(0)
+        verify(findChild(ui, "bootSlotA").primary)
+        verify(!findChild(ui, "bootSlotB").primary)
+        verify(findChild(ui, "bootSlotConfirmRow").visible)
+        ui.cancelSlotConfirm()
+        verify(findChild(ui, "bootSlotB").primary)
+        verify(!findChild(ui, "bootSlotA").primary)
+        compare(ui.lastCommit, "")
+        compare(line.opacity, 1)
+        compare(line.text, "Running v7  ·  Slot B")
+        // Malformed 0x24 (zero version) clears unknown identity.
+        ui.appIdReply(new Uint8Array([0x24, 1, 1, 2, 0, 0, 0, 0]), Date.now())
+        compare(ui.runningSlot, -1)
+        compare(line.opacity, 0)
+        // Fresh reply followed by loss of freshness clears identity.
+        var t0 = Date.now()
+        ui.appIdReply(new Uint8Array([0x24, 1, 0, 3, 5, 0, 0, 0]), t0)
+        compare(line.text, "Running v5  ·  Slot A")
+        ui.tick(t0 + 10000)
+        compare(ui.runningSlot, -1)
+        compare(line.opacity, 0)
+        // Loader frame clears cached running identity.
+        ui.appIdReply(new Uint8Array([0x24, 1, 1, 4, 9, 0, 0, 0]), Date.now())
+        compare(line.opacity, 1)
+        ui.statusReply(new Uint8Array(status(3, loader(0, 9))), Date.now())
+        compare(ui.runningSlot, -1)
+        compare(line.opacity, 0)
+        // Legacy/stock firmware: stops polling after the 2 s window and stays unknown.
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        VescIf.connected = true
+        VescIf.portConnectedChanged()
+        ui.nextPoll = Date.now() + 60000
+        VescIf.sent = []
+        t = Date.now()
+        ui.statusReply(new Uint8Array(status(1, poll)), t)
+        ui.statusReply(new Uint8Array(status(2, poll)), t + 100)
+        ui.nextPoll = 0
+        ui.tick(t + 200)
+        compare(VescIf.sent.shift()[0], 0x23)
+        reply([0x23, 0])
+        ui.tick(Math.max(ui.nextPoll, ui.appIdPollUntil + 1))
+        compare(VescIf.sent.shift()[0], 0x24)
+        reply([0x24, 0, 0xff, 0, 0, 0, 0, 0])
+        verify(!ui.appIdPolling)
+        compare(ui.runningSlot, -1)
+        compare(line.opacity, 0)
+        // Older bridge timing out on 0x23 disables identity without dropping bridgeReady.
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        VescIf.connected = true
+        VescIf.portConnectedChanged()
+        ui.nextPoll = Date.now() + 60000
+        VescIf.sent = []
+        t = Date.now()
+        ui.statusReply(new Uint8Array(status(1, poll)), t)
+        ui.statusReply(new Uint8Array(status(2, poll)), t + 100)
+        ui.nextPoll = 0
+        ui.tick(t + 200)
+        compare(VescIf.sent.shift()[0], 0x23)
+        ui.tick(ui.sentAt + 3001)
+        verify(ui.bridgeReady)
+        verify(!ui.appIdSupported)
+        compare(ui.runningSlot, -1)
+        visible = false
+    }
     function test_timeoutReconcilesDone() {
         probe(0, 6)
         request(0x10)
@@ -251,7 +607,8 @@ TestCase {
         ui.startUpload()
         request(0x13)
         reply(ota(4, 0, 32, 7))
-        compare(ui.phase, "check")
+        compare(ui.phase, "idle")
+        compare(ui.seenFrames, 0)
         verify(ui.writeConfirmed)
         verify(ui.pendingTx === null)
         verify(ui.lastCommit.indexOf("Slot A") >= 0)
@@ -343,7 +700,8 @@ TestCase {
         verify(ui.watchingExisting)
         request(0x13)
         reply(ota(4, 1, 32, 9))
-        compare(ui.phase, "check")
+        compare(ui.phase, "idle")
+        compare(ui.seenFrames, 0)
         verify(!ui.writeConfirmed)
         verify(ui.lastCommit.indexOf("Slot B") >= 0)
         verify(ui.lastCommit.indexOf("v9") >= 0)
@@ -416,5 +774,28 @@ TestCase {
         compare(ui.attempts, 1)
         verify(!ui.checkAppForReboot)
         request(0x13)
+    }
+    function test_stageBeforeRebootWhenIdentityKnown() {
+        choose(firmware())
+        request(1)
+        reply(status(1, poll))
+        ui.runningSlot = 1
+        ui.runningVersion = 6
+        ui.confirming = true
+        ui.startUpload()
+        request(0x13)
+        reply(ota(0, 1, 0, 0))
+        // Should skip probe/reboot and stage Slot A (1 - runningSlot) directly.
+        compare(ui.phase, "upload")
+        compare(ui.targetSlot, 0)
+        compare(Array.from(request(0x10)), [0x10,0,7,0,0,0])
+        reply([0x10,0])
+        for (var i = 0; i < 32; ++i) {
+            request(0x11)
+            reply([0x11,i])
+        }
+        request(0x12)
+        reply([0x12,0])
+        compare(ui.phase, "flash")
     }
 }
