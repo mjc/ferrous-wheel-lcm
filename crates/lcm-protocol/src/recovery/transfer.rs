@@ -1,8 +1,7 @@
 //! Loader-side inactive-slot recovery transfer state machine.
 
 use super::{
-    CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_DATA_OFFSET, Key, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN,
-    Storage,
+    CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_DATA_OFFSET, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN, Storage,
     frame::{Confirmation, encode_raw_header_into, match_response_page},
     layout::{BodyPage, ImageVersion, PageIndex, RequestedPage, SlotId},
     manifest::{
@@ -11,9 +10,6 @@ use super::{
     },
     seal_frame,
 };
-
-#[cfg(not(target_os = "none"))]
-use super::{FRAME_PREFIX_OFFSET, FRAME_TAG_OFFSET, authenticated, provisioned};
 
 /// Outcome of feeding one host response frame into [`Transfer::accept`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,8 +66,8 @@ impl Transfer {
     ///
     /// Call once after physical maintenance authorization.
     #[must_use]
-    pub fn start(key: &Key, slots: &Slots) -> Option<Self> {
-        Self::start_with_protected(key, slots, None)
+    pub fn start(slots: &Slots) -> Option<Self> {
+        Self::start_with_protected(slots, None)
     }
 
     /// Start an update targeting the inactive slot while optionally protecting
@@ -83,17 +79,9 @@ impl Transfer {
     /// newest installed image and `protected_slot`'s version so non-transitive
     /// RFC 1982 half-space wraparound cannot invert slot ranking on commit.
     #[must_use]
-    pub fn start_with_protected(
-        key: &Key,
-        slots: &Slots,
-        protected_slot: Option<SlotId>,
-    ) -> Option<Self> {
-        #[cfg(not(target_os = "none"))]
-        if !provisioned(key) {
-            return None;
-        }
+    pub fn start_with_protected(slots: &Slots, protected_slot: Option<SlotId>) -> Option<Self> {
         let (destination, previous, protected_version) =
-            match (inspect_slots(key, slots), protected_slot) {
+            match (inspect_slots(slots), protected_slot) {
                 (BootCandidates::Empty, _) => (SlotId::A, None, None),
                 (BootCandidates::One(active), _) => {
                     (active.id().other(), Some(active.version()), None)
@@ -174,10 +162,8 @@ impl Transfer {
         out
     }
 
-    /// Write a CRC-framed completion frame into `out` after flash commit and
-    /// readback. Tag bytes are zeroed because the bootloader omits HMAC.
-    pub fn confirm_into(&self, key: &Key, out: &mut [u8; CONFIRM_LEN]) -> bool {
-        let _ = key;
+    /// Write a CRC-framed completion frame into `out` after flash commit and readback.
+    pub fn confirm_into(&self, out: &mut [u8; CONFIRM_LEN]) -> bool {
         match self.installed() {
             Some(confirm) => {
                 confirm.encode_into(out);
@@ -189,27 +175,22 @@ impl Transfer {
 
     /// Build a CRC-framed completion frame after flash commit and readback.
     #[must_use]
-    pub fn confirm(&self, key: &Key) -> Option<[u8; CONFIRM_LEN]> {
+    pub fn confirm(&self) -> Option<[u8; CONFIRM_LEN]> {
         let mut out = [0u8; CONFIRM_LEN];
-        self.confirm_into(key, &mut out).then_some(out)
+        self.confirm_into(&mut out).then_some(out)
     }
 
     /// Validate `frame` against the current slot, version, page, and CRC
-    /// before touching flash. Host builds also verify the frame HMAC.
+    /// before touching flash.
     ///
     /// Once [`Step::Failed`] is returned, the session enters terminal failure and
     /// every subsequent call returns [`Step::Failed`] without touching flash.
-    pub fn accept(
-        &mut self,
-        key: &Key,
-        flash: &mut impl Storage,
-        frame: &[u8; RESPONSE_LEN],
-    ) -> Step {
-        match self.accept_body(key, flash, frame) {
+    pub fn accept(&mut self, flash: &mut impl Storage, frame: &[u8; RESPONSE_LEN]) -> Step {
+        match self.accept_body(flash, frame) {
             AcceptOutcome::Done(step) => step,
             AcceptOutcome::Commit(version) => {
                 let mut scratch = [0xff; PAGE_SIZE];
-                self.finish_commit(key, flash, version, &mut scratch)
+                self.finish_commit(flash, version, &mut scratch)
             }
         }
     }
@@ -218,25 +199,23 @@ impl Transfer {
     /// as scratch storage when committing the manifest page to flash.
     pub fn accept_in_place(
         &mut self,
-        key: &Key,
         flash: &mut impl Storage,
         frame: &mut [u8; RESPONSE_LEN],
     ) -> Step {
-        match self.accept_body(key, flash, frame) {
+        match self.accept_body(flash, frame) {
             AcceptOutcome::Done(step) => step,
             AcceptOutcome::Commit(version) => {
                 let Some(scratch) = frame.first_chunk_mut::<PAGE_SIZE>() else {
                     self.phase = Phase::Failed;
                     return Step::Failed;
                 };
-                self.finish_commit(key, flash, version, scratch)
+                self.finish_commit(flash, version, scratch)
             }
         }
     }
 
     fn accept_body(
         &mut self,
-        key: &Key,
         flash: &mut impl Storage,
         frame: &[u8; RESPONSE_LEN],
     ) -> AcceptOutcome {
@@ -251,25 +230,6 @@ impl Transfer {
         else {
             return AcceptOutcome::Done(Step::Retry);
         };
-        #[cfg(not(target_os = "none"))]
-        {
-            let context = match &self.phase {
-                Phase::AwaitManifest => &[][..],
-                Phase::Receiving { manifest, .. } => manifest.tag().as_slice(),
-                Phase::Installed(_) | Phase::Failed => return AcceptOutcome::Done(Step::Retry),
-            };
-            let tag: &[u8; 32] = &frame[FRAME_TAG_OFFSET..FRAME_TAG_OFFSET + 32]
-                .try_into()
-                .unwrap();
-            if !authenticated(
-                key,
-                &frame[FRAME_PREFIX_OFFSET..FRAME_TAG_OFFSET],
-                context,
-                tag,
-            ) {
-                return AcceptOutcome::Done(Step::Retry);
-            }
-        }
         match &mut self.phase {
             Phase::AwaitManifest => {
                 let pending = PendingManifest::from_page(page_bytes);
@@ -299,7 +259,7 @@ impl Transfer {
                     return AcceptOutcome::Done(Step::Next);
                 }
                 let body = SlotView::from_slots(flash.slots(), self.destination).body();
-                let Some(version) = verify_pending(key, self.destination, body, manifest) else {
+                let Some(version) = verify_pending(self.destination, body, manifest) else {
                     self.phase = Phase::Failed;
                     return AcceptOutcome::Done(Step::Failed);
                 };
@@ -311,7 +271,6 @@ impl Transfer {
 
     fn finish_commit(
         &mut self,
-        key: &Key,
         flash: &mut impl Storage,
         version: ImageVersion,
         scratch: &mut [u8; PAGE_SIZE],
@@ -325,7 +284,7 @@ impl Transfer {
             self.phase = Phase::Failed;
             return Step::Failed;
         }
-        let confirmed = inspect_slots(key, flash.slots())
+        let confirmed = inspect_slots(flash.slots())
             .primary()
             .is_some_and(|slot| slot.id() == self.destination && slot.version() == version);
         if !confirmed {

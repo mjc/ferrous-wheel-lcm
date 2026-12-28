@@ -1,15 +1,12 @@
 //! Borrowed slot/manifest views and single-pass boot verification.
 
 use super::{
-    APP_BODY_SIZE, APP_BODY_SIZE_U32, INITIAL_MSP, Key, MANIFEST_FIELDS_LEN, MANIFEST_LEN,
+    APP_BODY_SIZE, APP_BODY_SIZE_U32, INITIAL_MSP, MANIFEST_FIELDS_LEN, MANIFEST_LEN,
     MANIFEST_MAGIC, MANIFEST_SIZE_OFFSET, MANIFEST_SLOT_BASE_OFFSET, MANIFEST_VERSION_OFFSET,
     MIN_APP_LEN_U32, PAGE_SIZE, RESET_VECTOR_OFFSET, SLOT_SIZE, Slots, VECTORS_LEN_U32,
     layout::{ImageVersion, PageIndex, SlotId},
     read_u32_le_from_array,
 };
-
-#[cfg(not(target_os = "none"))]
-use super::{MANIFEST_HEADER_LEN, ProvisionedKey, authenticated, provisioned};
 
 /// Borrowed view of a 4 KiB slot split into its body and manifest page without copying.
 #[derive(Clone, Copy)]
@@ -76,14 +73,9 @@ impl<'a> SlotView<'a> {
 }
 
 /// Borrowed view of a 128-byte manifest page.
-///
-/// Target builds expose only the 20 fixed header bytes and trailing commit CRC;
-/// host builds additionally expose the 32-byte HMAC-SHA256 tag.
 #[derive(Clone, Copy)]
 pub struct ManifestView<'a> {
     fields: &'a [u8; MANIFEST_FIELDS_LEN],
-    #[cfg(not(target_os = "none"))]
-    tag: &'a [u8; 32],
     commit_crc: u16,
 }
 
@@ -91,25 +83,14 @@ impl<'a> ManifestView<'a> {
     /// Parse a borrowed 128-byte manifest page without copying.
     #[must_use]
     pub const fn from_page(page: &'a [u8; PAGE_SIZE]) -> Self {
-        let Some((fields, rest)) = page.split_first_chunk::<MANIFEST_FIELDS_LEN>() else {
+        let Some((fields, _)) = page.split_first_chunk::<MANIFEST_FIELDS_LEN>() else {
             unreachable!()
         };
-        #[cfg(not(target_os = "none"))]
-        let tag = {
-            let Some((tag, _)) = rest.split_first_chunk::<32>() else {
-                unreachable!()
-            };
-            tag
-        };
-        #[cfg(target_os = "none")]
-        let _ = rest;
         let Some((_, crc_bytes)) = page.split_last_chunk::<2>() else {
             unreachable!()
         };
         Self {
             fields,
-            #[cfg(not(target_os = "none"))]
-            tag,
             commit_crc: u16::from_be_bytes(*crc_bytes),
         }
     }
@@ -120,13 +101,6 @@ impl<'a> ManifestView<'a> {
         self.fields
     }
 
-    /// Return the 32-byte host HMAC-SHA256 tag embedded in bytes `20..52`.
-    #[cfg(not(target_os = "none"))]
-    #[must_use]
-    pub const fn tag(&self) -> &'a [u8; 32] {
-        self.tag
-    }
-
     /// Return the big-endian commit CRC-16 stored at bytes `126..128`.
     #[must_use]
     pub const fn commit_crc(&self) -> u16 {
@@ -135,10 +109,6 @@ impl<'a> ManifestView<'a> {
 }
 
 /// Compact manifest header retained in RAM between loader maintenance polls.
-///
-/// Target builds retain only the 20 fixed header bytes and 2-byte commit CRC;
-/// host builds additionally retain the 32-byte HMAC-SHA256 tag to authenticate
-/// subsequent body pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingManifest {
     fields: [u8; MANIFEST_LEN],
@@ -164,23 +134,7 @@ impl PendingManifest {
     /// Return the fixed 20-byte manifest header fields.
     #[must_use]
     pub const fn header_fields(&self) -> &[u8; MANIFEST_FIELDS_LEN] {
-        let Some((fields, _)) = self.fields.split_first_chunk::<MANIFEST_FIELDS_LEN>() else {
-            unreachable!()
-        };
-        fields
-    }
-
-    /// Return the host 32-byte HMAC-SHA256 tag for authenticating body pages.
-    #[cfg(not(target_os = "none"))]
-    #[must_use]
-    pub const fn tag(&self) -> &[u8; 32] {
-        let Some((_, rest)) = self.fields.split_first_chunk::<MANIFEST_FIELDS_LEN>() else {
-            unreachable!()
-        };
-        let Some((tag, _)) = rest.split_first_chunk::<32>() else {
-            unreachable!()
-        };
-        tag
+        &self.fields
     }
 
     /// Return the trailing big-endian commit CRC-16.
@@ -235,7 +189,7 @@ impl VerifiedSlot {
 /// Single-pass verification outcome across both application slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootCandidates {
-    /// Neither slot holds a valid image (or host key is unprovisioned).
+    /// Neither slot holds a valid image.
     Empty,
     /// Exactly one slot holds a valid image; no fallback slot exists.
     One(VerifiedSlot),
@@ -292,67 +246,42 @@ pub(crate) fn image_crc(fields: &[u8; MANIFEST_FIELDS_LEN], body: &[u8; APP_BODY
 
 #[inline(never)]
 pub(crate) fn verify_components(
-    key: &Key,
     slot: SlotId,
     body: &[u8; APP_BODY_SIZE],
     manifest: &[u8; MANIFEST_LEN],
     commit_crc: u16,
 ) -> Option<ImageVersion> {
-    #[cfg(target_os = "none")]
-    let _ = key;
-    let (fields, _) = manifest.split_first_chunk::<MANIFEST_FIELDS_LEN>()?;
-    let (version, size) = parse_manifest_header(slot, fields)?;
-    let base = read_u32_le_from_array::<MANIFEST_FIELDS_LEN, MANIFEST_SLOT_BASE_OFFSET>(fields);
+    let (version, size) = parse_manifest_header(slot, manifest)?;
+    let base = read_u32_le_from_array::<MANIFEST_FIELDS_LEN, MANIFEST_SLOT_BASE_OFFSET>(manifest);
     let msp = read_u32_le_from_array::<APP_BODY_SIZE, 0>(body);
     let reset = read_u32_le_from_array::<APP_BODY_SIZE, RESET_VECTOR_OFFSET>(body);
     let reset_offset = (reset & !1).wrapping_sub(base);
     if msp != INITIAL_MSP
         || reset & 1 == 0
         || !(VECTORS_LEN_U32..=size - 2).contains(&reset_offset)
-        || image_crc(fields, body) != commit_crc
+        || image_crc(manifest, body) != commit_crc
     {
         return None;
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        let tag: &[u8; 32] = manifest[MANIFEST_FIELDS_LEN..MANIFEST_HEADER_LEN]
-            .try_into()
-            .ok()?;
-        if !authenticated(key, fields, body, tag) {
-            return None;
-        }
     }
     Some(version)
 }
 
 pub(crate) fn verify_pending(
-    key: &Key,
     slot: SlotId,
     body: &[u8; APP_BODY_SIZE],
     pending: &PendingManifest,
 ) -> Option<ImageVersion> {
-    verify_components(key, slot, body, &pending.fields, pending.commit_crc)
+    verify_components(slot, body, &pending.fields, pending.commit_crc)
 }
 
-pub(crate) fn verify_slot_view(
-    key: &Key,
-    slot: SlotId,
-    view: SlotView<'_>,
-) -> Option<ImageVersion> {
+pub(crate) fn verify_slot_view(slot: SlotId, view: SlotView<'_>) -> Option<ImageVersion> {
     let (manifest, _) = view.manifest_page().split_first_chunk::<MANIFEST_LEN>()?;
     let (_, crc_bytes) = view.manifest_page().split_last_chunk::<2>()?;
-    verify_components(
-        key,
-        slot,
-        view.body(),
-        manifest,
-        u16::from_be_bytes(*crc_bytes),
-    )
+    verify_components(slot, view.body(), manifest, u16::from_be_bytes(*crc_bytes))
 }
 
 #[cfg(not(target_os = "none"))]
 pub(crate) fn verify_manifest_and_body(
-    key: &ProvisionedKey,
     slot: SlotId,
     body: &[u8],
     manifest: &[u8],
@@ -361,13 +290,7 @@ pub(crate) fn verify_manifest_and_body(
     let page: &[u8; PAGE_SIZE] = manifest.try_into().ok()?;
     let (hdr, _) = page.split_first_chunk::<MANIFEST_LEN>()?;
     let (_, crc_bytes) = page.split_last_chunk::<2>()?;
-    verify_components(
-        key.as_bytes(),
-        slot,
-        body,
-        hdr,
-        u16::from_be_bytes(*crc_bytes),
-    )
+    verify_components(slot, body, hdr, u16::from_be_bytes(*crc_bytes))
 }
 
 /// Verify both application slots in a single pass and classify the boot candidates.
@@ -375,22 +298,16 @@ pub(crate) fn verify_manifest_and_body(
 /// Always re-read flash after maintenance rather than reusing a scan captured
 /// before an update attempt.
 #[must_use]
-pub fn inspect_slots(key: &Key, slots: &Slots) -> BootCandidates {
-    #[cfg(not(target_os = "none"))]
-    if !provisioned(key) {
-        return BootCandidates::Empty;
-    }
+pub fn inspect_slots(slots: &Slots) -> BootCandidates {
     let [slot_a, slot_b] = slots;
-    let a =
-        verify_slot_view(key, SlotId::A, SlotView::from_slot(slot_a)).map(|version| VerifiedSlot {
-            id: SlotId::A,
-            version,
-        });
-    let b =
-        verify_slot_view(key, SlotId::B, SlotView::from_slot(slot_b)).map(|version| VerifiedSlot {
-            id: SlotId::B,
-            version,
-        });
+    let a = verify_slot_view(SlotId::A, SlotView::from_slot(slot_a)).map(|version| VerifiedSlot {
+        id: SlotId::A,
+        version,
+    });
+    let b = verify_slot_view(SlotId::B, SlotView::from_slot(slot_b)).map(|version| VerifiedSlot {
+        id: SlotId::B,
+        version,
+    });
     match (a, b) {
         (None, None) => BootCandidates::Empty,
         (Some(only), None) | (None, Some(only)) => BootCandidates::One(only),

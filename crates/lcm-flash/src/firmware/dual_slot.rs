@@ -4,9 +4,9 @@ use crate::chip::{FLASH_BASE, FLASH_SIZE, INITIAL_MSP, LOADER_SIZE};
 use crate::firmware::audit::{self, Policy};
 use anyhow::{Context, Result, bail, ensure};
 use lcm_protocol::recovery::{
-    APP_BODY_SIZE, BootCandidates, ImageVersion, KEY_OFFSET, Key, LOADER_SIZE_U32,
-    MANIFEST_HEADER_LEN, PAGE_SIZE, ProvisionedKey, SLOT_SIZE, SLOTS_BASE, SlotId, SlotView, Slots,
-    VECTORS_LEN, inspect_slots, package_slot,
+    APP_BODY_SIZE, BootCandidates, ImageVersion, KEY_OFFSET, LOADER_SIZE_U32, MANIFEST_HEADER_LEN,
+    PAGE_SIZE, SLOT_SIZE, SLOTS_BASE, SlotId, SlotView, Slots, VECTORS_LEN, inspect_slots,
+    package_slot,
 };
 pub use lcm_protocol::recovery::{APP_MARKER, LOADER_MARKER};
 use vesc_protocol::LeReader;
@@ -94,56 +94,46 @@ fn validate_app(slot: SlotId, app: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn build_slot(
-    key: &ProvisionedKey,
-    slot: SlotId,
-    version: ImageVersion,
-    app: &[u8],
-) -> Result<[u8; SLOT_SIZE]> {
+fn build_slot(slot: SlotId, version: ImageVersion, app: &[u8]) -> Result<[u8; SLOT_SIZE]> {
     validate_app(slot, app)?;
-    package_slot(key, slot, version, app)
+    package_slot(slot, version, app)
         .ok_or_else(|| anyhow::anyhow!("invalid slot {} image", slot.as_u8()))
 }
 
-/// Package slot-specific LCM applications signed with the device key.
+/// Package slot-specific LCM applications with manifest headers and commit CRC-16.
 ///
 /// # Errors
 ///
 /// Returns an error if either application image fails validation or static audit.
-pub fn package(key: &ProvisionedKey, version: ImageVersion, a: &[u8], b: &[u8]) -> Result<Slots> {
+pub fn package(version: ImageVersion, a: &[u8], b: &[u8]) -> Result<Slots> {
     Ok([
-        build_slot(key, SlotId::A, version, a)?,
-        build_slot(key, SlotId::B, version, b)?,
+        build_slot(SlotId::A, version, a)?,
+        build_slot(SlotId::B, version, b)?,
     ])
 }
 
-/// Build a 16 KiB dual-slot bundle with a fresh device key, slot A, and erased slot B.
+/// Build a 16 KiB dual-slot image containing the loader, slot A, and erased slot B.
 ///
 /// # Errors
 ///
-/// Returns an error if the loader or apps fail validation or random key generation fails.
+/// Returns an error if the loader or apps fail validation or static audit.
 pub fn create_bundle(loader: &[u8], version: ImageVersion, a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
     validate_loader(loader)?;
-
-    let mut raw = [0u8; 32];
-    getrandom::fill(&mut raw).map_err(|_| anyhow::anyhow!("device key generation failed"))?;
-    let key = ProvisionedKey::try_new(raw).context("generated key was unprovisioned")?;
-    let images = package(&key, version, a, b)?;
+    let images = package(version, a, b)?;
 
     let mut out = vec![0xffu8; FLASH_SIZE];
     out[..loader.len()].copy_from_slice(loader);
-    out[KEY_OFFSET..LOADER_SIZE].copy_from_slice(key.as_bytes());
     out[LOADER_SIZE..SLOT_B_OFFSET].copy_from_slice(&images[0]);
     Ok(out)
 }
 
-/// Validate a 16 KiB dual-slot bundle and return its embedded device key.
+/// Validate a 16 KiB dual-slot image (loader, erased slot B, slot A manifest/CRC/audit).
 ///
 /// # Errors
 ///
-/// Returns an error if the bundle size, loader, key, slot B erasure, slot A
+/// Returns an error if the image size, loader, slot B erasure, slot A
 /// verification, padding, or manifest tail checks fail.
-pub fn validate_bundle(bundle: &[u8]) -> Result<ProvisionedKey> {
+pub fn validate_bundle(bundle: &[u8]) -> Result<()> {
     ensure!(bundle.len() == FLASH_SIZE, "invalid bundle image size");
     validate_vectors_and_marker(
         &bundle[..KEY_OFFSET],
@@ -153,10 +143,6 @@ pub fn validate_bundle(bundle: &[u8]) -> Result<ProvisionedKey> {
         "bundle loader",
     )?;
     audit::verify_binary(Policy::Standalone, FLASH_BASE, &bundle[..KEY_OFFSET])?;
-    let raw_key: Key = bundle[KEY_OFFSET..LOADER_SIZE]
-        .try_into()
-        .context("invalid bundle key length")?;
-    let key = ProvisionedKey::try_new(raw_key).context("bundle device key is unprovisioned")?;
 
     let slot_a: &[u8; SLOT_SIZE] = bundle[LOADER_SIZE..SLOT_B_OFFSET]
         .try_into()
@@ -170,7 +156,7 @@ pub fn validate_bundle(bundle: &[u8]) -> Result<ProvisionedKey> {
     );
 
     let slots: Slots = [*slot_a, *slot_b];
-    match inspect_slots(key.as_bytes(), &slots) {
+    match inspect_slots(&slots) {
         BootCandidates::One(verified) if verified.id() == SlotId::A => {}
         _ => bail!("bundle slot A verification failed"),
     }
@@ -205,7 +191,7 @@ pub fn validate_bundle(bundle: &[u8]) -> Result<ProvisionedKey> {
             .all(|&byte| byte == 0xff),
         "bundle slot A manifest tail is not erased"
     );
-    Ok(key)
+    Ok(())
 }
 
 #[cfg(test)]

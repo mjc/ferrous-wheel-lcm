@@ -4,7 +4,7 @@
 //!
 //! | Region | Address range | Size |
 //! |---|---|---|
-//! | Loader + provisioned key | `0x0800_0000..0x0800_2000` | 8 KiB (`LOADER_SIZE`) |
+//! | Loader (32 B tail reserved) | `0x0800_0000..0x0800_2000` | 8 KiB (`LOADER_SIZE`) |
 //! | Application slot A (0) | `0x0800_2000..0x0800_3000` | 4 KiB (`SLOT_SIZE`) |
 //! | Application slot B (1) | `0x0800_3000..0x0800_4000` | 4 KiB (`SLOT_SIZE`) |
 //!
@@ -15,23 +15,18 @@
 //!
 //! ## Wire compatibility (`PV` / `PINTV001`)
 //!
-//! The wire frame prefix (`[36, 0xf5, b'P', b'V', 1]`) and manifest magic
-//! (`b"PINTV001"`) retain their original PintV tags purely for on-wire
-//! compatibility with already-deployed loaders. The protocol itself does not
-//! depend on board-specific pinout or lighting policy.
+//! The wire frame prefix (`[36, 0xf5, b'P', b'V', 1]`), manifest magic
+//! (`b"PINTV001"`), and zeroed 32-byte reserved field in manifests/responses
+//! retain their original layout for compatibility with already-installed
+//! loaders. The protocol itself does not depend on board-specific pinout or
+//! lighting policy.
 //!
-//! ## Host vs. target verification
+//! ## Verification
 //!
-//! Host builds (`not(target_os = "none")`) retain HMAC-SHA256 for factory
-//! bundle packaging and host-side checks. The Cortex-M0 bootloader omits
-//! SHA-256 and HMAC to fit in flash and RAM; instead it checks CRC-16/XMODEM
-//! framing, manifest fields, Cortex-M0 reset vector bounds, RFC 1982 version
-//! ordering, flash readback, and the manifest page's trailing CRC-16.
-
-#[cfg(not(target_os = "none"))]
-use hmac::{Hmac, Mac};
-#[cfg(not(target_os = "none"))]
-use sha2::Sha256;
+//! Both host tools and the Cortex-M0 bootloader verify CRC-16/XMODEM framing,
+//! manifest fields, Cortex-M0 reset vector bounds, RFC 1982 version ordering,
+//! flash readback, and the manifest page's trailing CRC-16. No device key,
+//! SHA-256, or HMAC is used anywhere in the protocol.
 
 pub use hk32f030m::memory::{
     FLASH_BASE, FLASH_SIZE, INITIAL_MSP, PAGE_SIZE, PAGE_SIZE_U32, VECTORS_LEN, VECTORS_LEN_U32,
@@ -52,7 +47,7 @@ pub const APP_BODY_SIZE_U32: u32 = SLOT_SIZE_U32 - PAGE_SIZE_U32;
 /// Maximum application image length inside a slot, including its vector table.
 /// The final [`PAGE_SIZE`] bytes of each slot hold the manifest page.
 pub const APP_BODY_SIZE: usize = SLOT_SIZE - PAGE_SIZE;
-/// Byte offset of the 32-byte device key at the end of the loader region.
+/// Byte offset of the reserved 32-byte tail at the end of the loader region.
 pub const KEY_OFFSET: usize = LOADER_SIZE - 32;
 /// Minimum valid application length in bytes (`u32`).
 pub const MIN_APP_LEN_U32: u32 = VECTORS_LEN_U32 + 2;
@@ -63,7 +58,7 @@ const _: () = assert!(LOADER_SIZE == 8192 && LOADER_SIZE_U32 == 8192);
 const _: () = assert!(SLOT_SIZE == 4096 && SLOT_SIZE_U32 == 4096);
 const _: () = assert!(APP_BODY_SIZE == 3968 && APP_BODY_SIZE_U32 == 3968);
 const _: () = assert!(MIN_APP_LEN == 194 && MIN_APP_LEN_U32 == 194);
-/// Length of the fixed manifest header fields before the HMAC tag.
+/// Length of the fixed manifest header fields before the reserved 32-byte field.
 pub(crate) const MANIFEST_FIELDS_LEN: usize = 20;
 /// Manifest header offset of the expected slot base address (`u32` LE).
 pub(crate) const MANIFEST_SLOT_BASE_OFFSET: usize = 8;
@@ -75,13 +70,13 @@ pub(crate) const MANIFEST_SIZE_OFFSET: usize = 16;
 const RESET_VECTOR_OFFSET: usize = 4;
 /// Byte offset of the short-frame payload prefix (`[36, 0xf5, b'P', b'V', 1]`).
 pub(crate) const FRAME_PREFIX_OFFSET: usize = 2;
-/// Byte offset of the page payload (or confirm tag) inside a recovery frame.
+/// Byte offset of the page payload (or reserved confirm bytes) inside a recovery frame.
 pub(crate) const FRAME_DATA_OFFSET: usize = 13;
-/// Byte offset of the trailing HMAC-SHA256 tag inside a response frame.
+/// Byte offset of the trailing 32-byte reserved field inside a response frame.
 pub(crate) const FRAME_TAG_OFFSET: usize = FRAME_DATA_OFFSET + PAGE_SIZE;
 /// Strict half-space bound for RFC 1982 32-bit serial comparisons.
 const VERSION_HALF_SPACE: u32 = 0x7fff_ffff;
-/// Total host manifest header length including the 32-byte HMAC-SHA256 tag.
+/// Total manifest header length including the 32-byte reserved (0xff-padded) field.
 pub const MANIFEST_HEADER_LEN: usize = MANIFEST_FIELDS_LEN + 32;
 /// VESC short-frame start delimiter (`0x02`).
 pub const FRAME_START: u8 = vesc_protocol::SHORT_FRAME_START;
@@ -89,9 +84,9 @@ pub const FRAME_START: u8 = vesc_protocol::SHORT_FRAME_START;
 pub const FRAME_END: u8 = vesc_protocol::SHORT_FRAME_END;
 /// Total wire length of a loader page-request frame.
 pub const REQUEST_LEN: usize = 16;
-/// Total wire length of a host page-response frame (`REQUEST_LEN` + page + 32-byte HMAC tag).
+/// Total wire length of a host page-response frame (`REQUEST_LEN` + page + 32 reserved zero bytes).
 pub const RESPONSE_LEN: usize = REQUEST_LEN + PAGE_SIZE + 32;
-/// Total wire length of the loader's commit-completion frame (`REQUEST_LEN` + 32 zero/tag bytes).
+/// Total wire length of the loader's commit-completion frame (`REQUEST_LEN` + 32 zero bytes).
 pub const CONFIRM_LEN: usize = REQUEST_LEN + 32;
 /// Identity marker embedded immediately after `.vectors` in dual-slot loader binaries.
 pub const LOADER_MARKER: &[u8; 8] = b"PVLDR001";
@@ -109,50 +104,15 @@ pub const BENCH_REBOOT_FRAME: [u8; 10] = {
     assert!(vesc_protocol::seal_short_frame(&mut frame));
     frame
 };
-// Keep only the required manifest header fields in RAM between polls. The
-// target bootloader omits the 32-byte HMAC tag and checks a trailing CRC-16
-// stored in the last two bytes of the manifest page so torn writes are caught.
-#[cfg(target_os = "none")]
+// Keep only the 20 fixed manifest header fields in RAM between polls. The
+// last two bytes of the manifest page hold the CRC-16/XMODEM commit guard.
 const MANIFEST_LEN: usize = MANIFEST_FIELDS_LEN;
-#[cfg(not(target_os = "none"))]
-const MANIFEST_LEN: usize = MANIFEST_HEADER_LEN;
 #[cfg(not(target_os = "none"))]
 const COMMIT_CRC_OFFSET: usize = PAGE_SIZE - 2;
 // Original `PINTV001` magic retained for wire compatibility with deployed loaders.
 const MANIFEST_MAGIC: &[u8; 8] = b"PINTV001";
 
 const _: () = assert!(FLASH_SIZE == LOADER_SIZE + 2 * SLOT_SIZE);
-
-#[cfg(not(target_os = "none"))]
-type Auth = Hmac<Sha256>;
-/// Device-specific 32-byte HMAC key provisioned into the loader. Never send over UART.
-pub type Key = [u8; 32];
-
-/// Validated 32-byte device HMAC key proven to be neither blank (`0x00`) nor
-/// erased (`0xaa` / `0xff`).
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ProvisionedKey(Key);
-
-impl ProvisionedKey {
-    /// Construct a validated key if `key` passes [`provisioned`].
-    #[must_use]
-    pub fn try_new(key: Key) -> Option<Self> {
-        provisioned(&key).then_some(Self(key))
-    }
-
-    /// Borrow the underlying 32-byte key material.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &Key {
-        &self.0
-    }
-}
-
-impl core::fmt::Debug for ProvisionedKey {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("ProvisionedKey([REDACTED])")
-    }
-}
 
 /// Full contents of both 4 KiB application slots (slot 0 = A, slot 1 = B).
 pub type Slots = [[u8; SLOT_SIZE]; 2];
@@ -219,38 +179,13 @@ pub const fn slot_base(slot: u8) -> u32 {
     SLOTS_BASE + u32::from_le_bytes([slot, 0, 0, 0]) * SLOT_SIZE_U32
 }
 
-#[cfg(not(target_os = "none"))]
-fn sign(key: &Key, first: &[u8], second: &[u8]) -> [u8; 32] {
-    let mut h = Auth::new_from_slice(key).unwrap();
-    h.update(first);
-    h.update(second);
-    h.finalize().into_bytes().into()
-}
-
-#[cfg(not(target_os = "none"))]
-fn authenticated(key: &Key, first: &[u8], second: &[u8], tag: &[u8; 32]) -> bool {
-    let mut h = Auth::new_from_slice(key).unwrap();
-    h.update(first);
-    h.update(second);
-    h.verify_slice(tag).is_ok()
-}
-
-/// Return `true` when `key` is neither erased (`0xff` / `0xaa`) nor all zeroes.
-#[must_use]
-pub fn provisioned(key: &Key) -> bool {
-    // Also reject the erased-byte pattern declared in HKMicroChip DFP 1.0.17.
-    let first = key[0];
-    let is_blank = first == 0x00 || first == 0xaa || first == 0xff;
-    !is_blank || key.iter().any(|&b| b != first)
-}
-
 /// Choose the slot holding the newest valid application image, returning `(slot, version)`.
 ///
 /// Prefer [`inspect_slots`] when both primary and fallback candidates are needed so
 /// each slot is verified only once. Always recheck at reset rather than trusting cached state.
 #[must_use]
-pub fn selected(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
-    inspect_slots(key, slots)
+pub fn selected(slots: &Slots) -> Option<(u8, u32)> {
+    inspect_slots(slots)
         .primary()
         .map(|slot| (slot.id().as_u8(), slot.version().get()))
 }
@@ -260,8 +195,8 @@ pub fn selected(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
 /// Prefer [`inspect_slots`] when both primary and fallback candidates are needed so
 /// each slot is verified only once.
 #[must_use]
-pub fn fallback(key: &Key, slots: &Slots) -> Option<(u8, u32)> {
-    inspect_slots(key, slots)
+pub fn fallback(slots: &Slots) -> Option<(u8, u32)> {
+    inspect_slots(slots)
         .fallback()
         .map(|slot| (slot.id().as_u8(), slot.version().get()))
 }

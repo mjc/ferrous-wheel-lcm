@@ -1,5 +1,5 @@
-/* The loader ends before the 32-byte device key. Each app ends before its
- * authenticated manifest. The build script supplies origin and length. */
+/* The loader ends before the reserved 32-byte tail. Each app ends before its
+ * CRC-16 manifest page. The build script supplies origin and length. */
 ENTRY(Reset)
 MEMORY {
     ROM (rx) : ORIGIN = image_base, LENGTH = image_size

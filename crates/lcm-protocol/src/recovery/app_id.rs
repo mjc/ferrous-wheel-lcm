@@ -117,19 +117,15 @@ pub fn decode_app_id_reply(frame: &[u8; APP_ID_REPLY_LEN]) -> Option<AppIdentity
 /// Verify a slot's full manifest + body + CRC-16 (and HMAC on host builds) and
 /// return its [`AppIdentity`].
 #[must_use]
-pub fn verify_slot_identity(
-    key: &super::Key,
-    slot: SlotId,
-    slot_bytes: &[u8; SLOT_SIZE],
-) -> Option<AppIdentity> {
-    let version = verify_slot_view(key, slot, SlotView::from_slot(slot_bytes))?;
+pub fn verify_slot_identity(slot: SlotId, slot_bytes: &[u8; SLOT_SIZE]) -> Option<AppIdentity> {
+    let version = verify_slot_view(slot, SlotView::from_slot(slot_bytes))?;
     Some(AppIdentity { slot, version })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recovery::{ProvisionedKey, package_slot};
+    use crate::recovery::package_slot;
 
     #[test]
     fn app_id_query_and_reply_roundtrip_and_reject_invalid() {
@@ -172,32 +168,24 @@ mod tests {
 
     #[test]
     fn verify_slot_identity_checks_slot_binding_and_corruption() {
-        let key = ProvisionedKey::try_new([0x33; 32]).unwrap();
         let mut app = [0u8; 256];
         app[0..4].copy_from_slice(&crate::recovery::INITIAL_MSP.to_le_bytes());
         let reset = SlotId::A.base() + 201;
         app[4..8].copy_from_slice(&reset.to_le_bytes());
-        let slot_a =
-            package_slot(&key, SlotId::A, ImageVersion::try_new(7).unwrap(), &app).unwrap();
+        let slot_a = package_slot(SlotId::A, ImageVersion::try_new(7).unwrap(), &app).unwrap();
 
         assert_eq!(
-            verify_slot_identity(key.as_bytes(), SlotId::A, &slot_a),
+            verify_slot_identity(SlotId::A, &slot_a),
             Some(AppIdentity {
                 slot: SlotId::A,
                 version: ImageVersion::try_new(7).unwrap(),
             })
         );
         // Wrong slot base must fail.
-        assert_eq!(
-            verify_slot_identity(key.as_bytes(), SlotId::B, &slot_a),
-            None
-        );
+        assert_eq!(verify_slot_identity(SlotId::B, &slot_a), None);
         // Corrupt body must fail.
         let mut corrupt = slot_a;
         corrupt[200] ^= 1;
-        assert_eq!(
-            verify_slot_identity(key.as_bytes(), SlotId::A, &corrupt),
-            None
-        );
+        assert_eq!(verify_slot_identity(SlotId::A, &corrupt), None);
     }
 }
