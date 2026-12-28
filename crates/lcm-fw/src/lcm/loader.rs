@@ -12,6 +12,7 @@ mod target {
         BASE, CONFIRM, PAGE, REQUEST, RESPONSE, SLOT, Slots, Step, Storage, Transfer, selected,
     };
 
+    const B: usize = A + 0x400;
     const D: usize = A + 0xc00;
     const RCC: usize = 0x4002_1000;
     const FLASH: usize = 0x4002_2000;
@@ -41,7 +42,8 @@ mod target {
     fn init() {
         // SAFETY: reset path only. SysTick and UART are polled throughout.
         unsafe { asm!("cpsid i", options(nostack, nomem)) }
-        field(RCC + 0x14, 0, 0x1a0000);
+        // Enable GPIOA, GPIOB (SWCLK PB5), GPIOC, GPIOD clocks so all ports can be locked.
+        field(RCC + 0x14, 0, 0x1e0000);
         field(RCC + 0x18, 0, 1 << 14);
         field(C + 12, 3 << 6, 1 << 6);
         field(C, 3 << 6, 0);
@@ -228,6 +230,7 @@ mod target {
         if let Some((slot, _)) = selected(key, flash.slots()) {
             // Freeze GPIO pin modes, alternate functions, and pulls until reset.
             lock_gpio(A);
+            lock_gpio(B);
             lock_gpio(C);
             lock_gpio(D);
             let address = BASE + u32::from(slot) * SLOT as u32;

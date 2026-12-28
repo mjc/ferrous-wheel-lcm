@@ -58,7 +58,7 @@ def run(image, expected, sender=None, cut=False, protected=True):
     app_minimum = sp
     ticks = polls = writes = confirms = 0
     leds, tx, rx = [], bytearray(), bytearray()
-    lckr = {GPIO + 0x1C: [], GPIO + 0x81C: [], GPIO + 0xC1C: []}
+    lckr = {GPIO + 0x1C: [], GPIO + 0x41C: [], GPIO + 0x81C: [], GPIO + 0xC1C: []}
     lckr_read = set()
     on = off = False
     held = 4000 if sender is not None else 1

@@ -67,9 +67,10 @@ the key can authorize firmware. Flash write protection does not provide secrecy.
 The loader requires a four-second startup hold followed by release and expects
 FLASH_WRPR to read 0xffff0000 (lower 64 pages protected). It never changes
 option bytes and refuses to program if `FLASH_CR` has `LOCK`, `OPTWRE`, `OPTER`,
-or `OPTPG` set. Before jumping to the selected app it locks `GPIOA`, `GPIOC`,
-and `GPIOD` via `GPIOx_LCKR` so pin configuration stays frozen until reset
-(confirm `GPIOx_LCKR` behavior on the physical HK32F030M spare). Verify this
+or `OPTPG` set. Before jumping to the selected app it locks `GPIOA`, `GPIOB`, `GPIOC`,
+and `GPIOD` via `GPIOx_LCKR` so pin configuration (including `PB5` SWCLK and
+`PD5` SWDIO) stays frozen until reset (confirm `GPIOx_LCKR` behavior on the
+physical HK32F030M spare). Verify this
 mapping on the spare before attempting any write.
 Updates use a direct, exclusive UART connection. Stock Refloat handles normal
 telemetry only. A VESC update bridge remains future work.

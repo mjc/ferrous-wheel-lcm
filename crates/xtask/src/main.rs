@@ -203,8 +203,24 @@ fn run_lcm(root: &Path) -> Result<(), String> {
         Command::new(cargo_program())
             .current_dir(root)
             .args(["build", "--locked", "-p", "lcm-flash", "--target-dir"])
-            .arg(target_dir),
-    )
+            .arg(&target_dir),
+    )?;
+    let tool = target_dir.join("debug").join("lcm-flash");
+    command_status(
+        Command::new(&tool)
+            .current_dir(root)
+            .arg("audit")
+            .arg(dir.join("lcm-loader.bin")),
+    )?;
+    for (name, slot) in [("lcm-a.bin", "0"), ("lcm-b.bin", "1")] {
+        command_status(
+            Command::new(&tool)
+                .current_dir(root)
+                .args(["audit", "--slot", slot])
+                .arg(dir.join(name)),
+        )?;
+    }
+    Ok(())
 }
 
 fn command_status(cmd: &mut Command) -> Result<(), String> {
