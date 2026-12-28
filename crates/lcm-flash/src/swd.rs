@@ -169,6 +169,8 @@ impl crate::Device for StLink {
         options.do_chip_erase = false;
         options.skip_erase = false;
         options.keep_unwritten_bytes = false;
+        // Finish each page before reusing SRAM over SWD.
+        options.disable_double_buffering = true;
         options.verify = true;
         options.dry_run = false;
         options.preferred_algos = vec![FLASH_ALGO_NAME.to_owned()];
@@ -181,6 +183,16 @@ impl crate::Device for StLink {
 
         result
     }
+
+    fn reset_after_verify(&mut self) -> Result<()> {
+        // Drop can release the halt. Leave PC at the verified reset vector
+        // instead of the SRAM programming algorithm's breakpoint.
+        self.session
+            .core(self.core_index)?
+            .reset_and_halt(HALT_TIMEOUT)?;
+        eprintln!("Reset after verification. The target may run on detach.");
+        Ok(())
+    }
 }
 
 fn ensure_halted(session: &mut Session, core_index: usize) {
@@ -192,7 +204,7 @@ fn ensure_halted(session: &mut Session, core_index: usize) {
         }
     });
     if let Err(err) = result {
-        eprintln!("warning: could not leave core halted after programming: {err}");
+        eprintln!("warning: could not halt core for readback: {err}");
     }
 }
 

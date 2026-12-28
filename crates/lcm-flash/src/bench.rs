@@ -10,6 +10,7 @@ pub trait Device {
     fn read_flash(&mut self) -> Result<Vec<u8>>;
     fn protection(&mut self) -> Result<u32>;
     fn program(&mut self, image: &[u8]) -> Result<()>;
+    fn reset_after_verify(&mut self) -> Result<()>;
 }
 
 pub fn digest(bytes: &[u8]) -> String {
@@ -18,20 +19,17 @@ pub fn digest(bytes: &[u8]) -> String {
 
 pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() == SIZE, "expected a full 16 KiB image");
-    let mut options = fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("cannot create new private file {}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
-    ensure!(fs::read(path)? == bytes, "file readback differs");
+    file.as_file().sync_all()?;
+    ensure!(fs::read(file.path())? == bytes, "file readback differs");
+    file.persist_noclobber(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("cannot create new private file {}", path.display()))?;
     Ok(())
 }
 
@@ -71,6 +69,9 @@ pub fn replace(device: &mut impl Device, expected: &[u8], new: &[u8]) -> Result<
         .context("programming failed. Keep the spare isolated and retain the backup")?;
     verify(device, new).context("post-write readback failed")?;
     println!("Verified all 16 KiB. SHA-256 {}", digest(new));
+    device
+        .reset_after_verify()
+        .context("flash verified, target reset failed")?;
     Ok(())
 }
 #[cfg(test)]
@@ -81,6 +82,7 @@ mod tests {
         bytes: Vec<u8>,
         protection: u32,
         writes: usize,
+        resets: usize,
         reads: usize,
         corrupt_at: Option<usize>,
     }
@@ -90,6 +92,7 @@ mod tests {
                 bytes: vec![0x45; SIZE],
                 protection: u32::MAX,
                 writes: 0,
+                resets: 0,
                 reads: 0,
                 corrupt_at: None,
             }
@@ -105,6 +108,10 @@ mod tests {
         }
         fn protection(&mut self) -> Result<u32> {
             Ok(self.protection)
+        }
+        fn reset_after_verify(&mut self) -> Result<()> {
+            self.resets += 1;
+            Ok(())
         }
         fn program(&mut self, image: &[u8]) -> Result<()> {
             self.writes += 1;
@@ -162,11 +169,13 @@ mod tests {
         let after = vec![2; SIZE];
         replace(&mut device, &before, &after)?;
         assert_eq!(device.writes, 1);
+        assert_eq!(device.resets, 1);
         assert_eq!(device.bytes, after);
         assert!(device.reads >= 2);
         device.corrupt_at = Some(device.reads + 2);
         assert!(replace(&mut device, &after, &before).is_err());
         assert_eq!(device.writes, 2);
+        assert_eq!(device.resets, 1);
         Ok(())
     }
 }

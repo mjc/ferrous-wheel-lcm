@@ -53,7 +53,8 @@ fn authenticated(key: &Key, first: &[u8], second: &[u8], tag: &[u8]) -> bool {
 
 /// Reject unprovisioned loaders.
 pub fn provisioned(key: &Key) -> bool {
-    key != &[0xff; 32] && key != &[0; 32]
+    // Also reject the erased-byte pattern declared in HKMicroChip DFP 1.0.17.
+    key != &[0xff; 32] && key != &[0; 32] && key != &[0xaa; 32]
 }
 
 fn header(slot: u8, meta: &[u8]) -> Option<u32> {

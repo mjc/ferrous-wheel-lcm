@@ -16,6 +16,4 @@ lcm-fw = { path = "../lcm-fw" }
 probe-rs = { version = "=0.32.0", default-features = false, features = ["builtin-targets"] }
 serialport = { version = "4.8", default-features = false }
 sha2 = "0.10.9"
-
-[dev-dependencies]
 tempfile = "3"

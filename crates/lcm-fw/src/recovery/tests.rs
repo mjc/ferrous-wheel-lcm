@@ -99,7 +99,7 @@ fn bad_key_replay_corruption_or_old_version_cannot_start_writes() {
         writes: 0,
         cut: 0,
     };
-    for key in [[0xff; 32], [0; 32]] {
+    for key in [[0xff; 32], [0; 32], [0xaa; 32]] {
         assert!(Transfer::start(&key, &flash.slots).is_none());
     }
     let mut t = Transfer::start(&KEY, &flash.slots).unwrap();

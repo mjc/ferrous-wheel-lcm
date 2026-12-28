@@ -58,8 +58,9 @@ the original firmware cannot be read or the restore path is unproven.
 
 `install` and `restore` replace **all main flash**. Both require `--write`, an
 unprotected target and a `--current` file matching the current main flash
-byte for byte. They use sector erase, request verification and read back the
-entire image. Neither grants mass erase permission or changes option bytes.
+byte for byte. They use sector erase, program one page at a time and read back the
+entire image. After a verified write the tool resets the target. It may run
+as soon as the probe disconnects. Neither grants mass erase permission or changes option bytes.
 See `"$TOOL" install --help` and `"$TOOL" restore --help` for the required
 arguments. For a restore, first back up the current contents to a new file.
 Pass that file as `--current` and the original backup's recorded digest as
