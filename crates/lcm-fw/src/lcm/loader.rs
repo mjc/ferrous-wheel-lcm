@@ -9,8 +9,8 @@ mod target {
     use super::hw::*;
     use core::arch::asm;
     use lcm_fw::recovery::{
-        BASE, CONFIRM, PAGE, REQUEST, RESPONSE, SLOT, Slots, Step, Storage, Transfer, fallback,
-        selected,
+        CONFIRM_LEN, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE, SLOTS_BASE, Slots, Step,
+        Storage, Transfer, fallback, selected,
     };
 
     const B: usize = A + 0x400;
@@ -137,15 +137,15 @@ mod target {
         fn slots(&self) -> &Slots {
             // SAFETY: two contiguous 4 KiB slots in memory-mapped internal flash.
             // The exclusive replace borrow prevents reads across a write.
-            unsafe { &*(BASE as *const Slots) }
+            unsafe { &*(SLOTS_BASE as *const Slots) }
         }
-        fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE]) -> bool {
+        fn replace(&mut self, slot: u8, page: u8, data: &[u8; PAGE_SIZE]) -> bool {
             let wrpr_ok = cfg!(feature = "bench-ota") || read(FLASH + 32) == LOADER_ONLY;
-            if slot > 1 || usize::from(page) >= SLOT / PAGE || !wrpr_ok {
+            if slot > 1 || usize::from(page) >= SLOT_SIZE / PAGE_SIZE || !wrpr_ok {
                 return false;
             }
-            let offset = usize::from(page) * PAGE;
-            let dest = BASE as usize + usize::from(slot) * SLOT + offset;
+            let offset = usize::from(page) * PAGE_SIZE;
+            let dest = SLOTS_BASE as usize + usize::from(slot) * SLOT_SIZE + offset;
             // SAFETY: page is aligned, range checked, and never in the loader.
             // Input is in RAM. No interrupts execute from flash during programming.
             if !unsafe { program(dest, data) } {
@@ -163,7 +163,7 @@ mod target {
     // helpers must have no calls or constant data references into busy flash.
     #[inline(never)]
     #[unsafe(link_section = ".ramcode")]
-    unsafe fn program(dest: usize, data: &[u8; PAGE]) -> bool {
+    unsafe fn program(dest: usize, data: &[u8; PAGE_SIZE]) -> bool {
         const CR: usize = FLASH + 16;
         const SR: usize = FLASH + 12;
         #[inline(always)]
@@ -228,16 +228,16 @@ mod target {
         let Some(mut session) = Transfer::start(key, flash.slots()) else {
             return;
         };
-        let mut rx = [0; RESPONSE];
+        let mut rx = [0; RESPONSE_LEN];
         let mut limit = initial_polls;
         let mut count = 0u16;
         while count < limit {
             led(count & 1 == 0);
-            let req: &mut [u8; REQUEST] = (&mut rx[..REQUEST]).try_into().unwrap();
+            let req: &mut [u8; REQUEST_LEN] = (&mut rx[..REQUEST_LEN]).try_into().unwrap();
             session.request_into(req);
             tx(req);
             count += 1;
-            if receive(&mut rx, 150) != Some(RESPONSE) {
+            if receive(&mut rx, 150) != Some(RESPONSE_LEN) {
                 continue;
             }
             match session.accept(key, flash, &rx) {
@@ -245,7 +245,8 @@ mod target {
                 Step::Retry => (),
                 Step::Failed => return,
                 Step::Installed => {
-                    let frame: &mut [u8; CONFIRM] = (&mut rx[..CONFIRM]).try_into().unwrap();
+                    let frame: &mut [u8; CONFIRM_LEN] =
+                        (&mut rx[..CONFIRM_LEN]).try_into().unwrap();
                     if session.confirm_into(key, frame) {
                         for _ in 0..3 {
                             tx(frame);
@@ -306,7 +307,7 @@ mod target {
         if watch {
             start_watchdog();
         }
-        let address = BASE + u32::from(slot) * SLOT as u32;
+        let address = SLOTS_BASE + u32::from(slot) * SLOT_SIZE as u32;
         // SAFETY: selected/fallback verified the slot and checked both vectors.
         // Reset MSP immediately before the non-returning branch.
         unsafe {

@@ -82,7 +82,7 @@ vectors are checked against the manifest's trailing CRC-16/XMODEM (stored in
 bytes `126..128` of the manifest page to reject torn commits), and the manifest
 is committed last. After commit and readback it sends the 48-byte completion
 frame three times (separated by 10 ms). That frame reports commit and readback
-only, not that the new app started. If all pages were sent and `lcm-flash uart`
+only, not that the new app started. If all pages were sent and `lcm-flash ota uart`
 exits with a timeout, the loader may have already committed the new slot and
 dropped the completion frame; re-running the same version then fails with
 `wrong page or non-increasing version`. Confirm the running firmware separately

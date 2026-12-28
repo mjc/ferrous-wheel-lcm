@@ -212,7 +212,7 @@ def update_over_socket(tmp, tool, factory, a, b, current, version, target, cut):
     server.bind(path)
     server.listen()
     server.settimeout(3)
-    command = [tool, "uart", factory, str(version), a, b, "unix:" + path]
+    command = [tool, "ota", "uart", factory, str(version), a, b, "unix:" + path]
     with subprocess.Popen(
         command, stderr=subprocess.DEVNULL if cut else None
     ) as child:
@@ -232,7 +232,7 @@ def update_over_socket(tmp, tool, factory, a, b, current, version, target, cut):
 def main(tool, loader, a, b):
     with tempfile.TemporaryDirectory() as tmp:
         factory = Path(tmp) / "private.bin"
-        subprocess.run([tool, "factory", loader, "1", a, b, factory], check=True)
+        subprocess.run([tool, "bundle", "create", loader, "1", a, b, factory], check=True)
         original = factory.read_bytes()
         initial = run(original, 0, expect_iwdg=False)
         assert initial == original
@@ -254,7 +254,8 @@ def main(tool, loader, a, b):
         # Exercise u32::MAX -> 1 wraparound update and reboot selection.
         max_factory = Path(tmp) / "max.bin"
         subprocess.run(
-            [tool, "factory", loader, str(0xFFFF_FFFF), a, b, max_factory], check=True
+            [tool, "bundle", "create", loader, str(0xFFFF_FFFF), a, b, max_factory],
+            check=True,
         )
         max_current = max_factory.read_bytes()
         wrapped = update_over_socket(

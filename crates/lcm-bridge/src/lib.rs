@@ -44,7 +44,9 @@ extern crate std;
 
 use core::time::Duration;
 
-use lcm_protocol::recovery::{CONFIRM, FRAME_END, FRAME_START, PAGE, REQUEST, RESPONSE, SLOT};
+use lcm_protocol::recovery::{
+    CONFIRM_LEN, FRAME_END, FRAME_START, PAGE_SIZE, REQUEST_LEN, RESPONSE_LEN, SLOT_SIZE,
+};
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::{BaudRate, UartDuplexMode, UartError, UartSession};
 
@@ -74,7 +76,7 @@ pub const MAX_CAPTURED_FRAME: usize = 64;
 /// Maximum reply size returned by any command handler.
 pub const MAX_REPLY_LEN: usize = 2 + RX_RING_CAP;
 
-const PAGES_PER_SLOT: usize = SLOT / PAGE;
+const PAGES_PER_SLOT: usize = SLOT_SIZE / PAGE_SIZE;
 const RECOVERY_PREFIX: [u8; 5] = [36, 0xf5, b'P', b'V', 1];
 const RECOVERY_DONE: u8 = 0xff;
 
@@ -244,7 +246,7 @@ pub struct BridgeState {
     ota_last_req_page: u8,
     ota_last_req_ver: u32,
     ota_confirm_ver: u32,
-    ota_slot_buf: [u8; SLOT],
+    ota_slot_buf: [u8; SLOT_SIZE],
 }
 
 impl Default for BridgeState {
@@ -309,13 +311,13 @@ impl BridgeState {
             ota_last_req_page: 0xff,
             ota_last_req_ver: 0,
             ota_confirm_ver: 0,
-            ota_slot_buf: [0xff; SLOT],
+            ota_slot_buf: [0xff; SLOT_SIZE],
         }
     }
 
     /// Record one received byte from the LCM UART. Returns an immediate OTA
-    /// `RESPONSE` frame if an armed/sending transfer matched a loader `REQUEST`.
-    pub fn push_rx_byte(&mut self, byte: u8, ota_reply: &mut [u8; RESPONSE]) -> bool {
+    /// `RESPONSE_LEN` frame if an armed/sending transfer matched a loader `REQUEST`.
+    pub fn push_rx_byte(&mut self, byte: u8, ota_reply: &mut [u8; RESPONSE_LEN]) -> bool {
         self.rx_bytes = self.rx_bytes.wrapping_add(1);
         let tail = self
             .rx_head
@@ -349,7 +351,11 @@ impl BridgeState {
         false
     }
 
-    fn handle_recovery_frame(&mut self, frame_len: usize, ota_reply: &mut [u8; RESPONSE]) -> bool {
+    fn handle_recovery_frame(
+        &mut self,
+        frame_len: usize,
+        ota_reply: &mut [u8; RESPONSE_LEN],
+    ) -> bool {
         let Some(frame) = self.last_frame.get(..frame_len) else {
             return false;
         };
@@ -370,7 +376,7 @@ impl BridgeState {
         };
         let req_ver = u32::from_le_bytes(ver_bytes);
 
-        if frame_len == CONFIRM && req_page == RECOVERY_DONE {
+        if frame_len == CONFIRM_LEN && req_page == RECOVERY_DONE {
             if matches!(self.ota_state, OtaState::Armed | OtaState::Sending)
                 && req_slot == self.ota_slot
                 && req_ver == self.ota_version
@@ -381,7 +387,7 @@ impl BridgeState {
             return false;
         }
 
-        if frame_len != REQUEST {
+        if frame_len != REQUEST_LEN {
             return false;
         }
 
@@ -397,10 +403,10 @@ impl BridgeState {
             return false;
         }
 
-        let Some(offset) = usize::from(req_page).checked_mul(PAGE) else {
+        let Some(offset) = usize::from(req_page).checked_mul(PAGE_SIZE) else {
             return false;
         };
-        let Some(end) = offset.checked_add(PAGE) else {
+        let Some(end) = offset.checked_add(PAGE_SIZE) else {
             return false;
         };
         let Some(page_bytes) = self.ota_slot_buf.get(offset..end) else {
@@ -411,7 +417,7 @@ impl BridgeState {
         };
 
         ota_reply.fill(0);
-        let Ok(payload_len) = u8::try_from(RESPONSE.saturating_sub(5)) else {
+        let Ok(payload_len) = u8::try_from(RESPONSE_LEN.saturating_sub(5)) else {
             return false;
         };
         if let Some(first) = ota_reply.first_mut() {
@@ -518,13 +524,13 @@ impl BridgeState {
         if self.ota_state != OtaState::Loading || usize::from(page) >= PAGES_PER_SLOT {
             return 0xff;
         }
-        if data.len() != PAGE {
+        if data.len() != PAGE_SIZE {
             return 0xfe;
         }
-        let Some(offset) = usize::from(page).checked_mul(PAGE) else {
+        let Some(offset) = usize::from(page).checked_mul(PAGE_SIZE) else {
             return 0xff;
         };
-        let Some(end) = offset.checked_add(PAGE) else {
+        let Some(end) = offset.checked_add(PAGE_SIZE) else {
             return 0xff;
         };
         let Some(dst) = self.ota_slot_buf.get_mut(offset..end) else {
@@ -692,7 +698,7 @@ impl Worker for LcmBridgeWorker {
             }
         }
 
-        let mut ota_reply = [0_u8; RESPONSE];
+        let mut ota_reply = [0_u8; RESPONSE_LEN];
         let mut tx_chunk = [0_u8; MAX_TX_CHUNK];
         let (send_ota, tx_n, fast) = ctx.with_state_mut(|state| {
             let mut should_send_ota = false;
@@ -786,7 +792,7 @@ mod tests {
     fn captures_valid_short_vesc_frame_and_reports_status() {
         let mut state = BridgeState::new();
         state.uart_status = UartStatus::Ready;
-        let mut ota_reply = [0_u8; RESPONSE];
+        let mut ota_reply = [0_u8; RESPONSE_LEN];
         let payload = [36_u8, 101, 24];
         let crc = lcm_protocol::crc(&payload).to_be_bytes();
         let frame = [
@@ -811,9 +817,9 @@ mod tests {
     fn buffered_ota_serves_page_and_completes_on_confirm() {
         let mut state = BridgeState::new();
         let mut reply = [0_u8; MAX_REPLY_LEN];
-        let mut slot_img = [0xaa_u8; SLOT];
+        let mut slot_img = [0xaa_u8; SLOT_SIZE];
         slot_img[0] = 0x11;
-        slot_img[SLOT - 1] = 0x99;
+        slot_img[SLOT_SIZE - 1] = 0x99;
 
         // Begin slot 1, version 2
         let mut begin = [0_u8; 6];
@@ -825,10 +831,10 @@ mod tests {
 
         // Upload all 32 pages
         for page in 0..PAGES_PER_SLOT {
-            let mut pkt = [0_u8; 2 + PAGE];
+            let mut pkt = [0_u8; 2 + PAGE_SIZE];
             pkt[0] = CMD_OTA_PAGE;
             pkt[1] = u8::try_from(page).unwrap();
-            pkt[2..].copy_from_slice(&slot_img[page * PAGE..(page + 1) * PAGE]);
+            pkt[2..].copy_from_slice(&slot_img[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]);
             assert_eq!(handle_command(&mut state, &pkt, &mut reply), Some(2));
             assert_eq!(&reply[..2], &[CMD_OTA_PAGE, u8::try_from(page).unwrap()]);
         }
@@ -842,7 +848,7 @@ mod tests {
         assert_eq!(&reply[..2], &[CMD_OTA_ARM, 0]);
 
         // Simulate loader REQUEST for slot 1, page 31 (manifest), current version 1
-        let mut req = [0_u8; REQUEST];
+        let mut req = [0_u8; REQUEST_LEN];
         req[0] = FRAME_START;
         req[1] = 11;
         req[2..7].copy_from_slice(&RECOVERY_PREFIX);
@@ -853,7 +859,7 @@ mod tests {
         req[13..15].copy_from_slice(&req_crc);
         req[15] = FRAME_END;
 
-        let mut ota_reply = [0_u8; RESPONSE];
+        let mut ota_reply = [0_u8; RESPONSE_LEN];
         let mut triggered = false;
         for b in req {
             if state.push_rx_byte(b, &mut ota_reply) {
@@ -862,9 +868,12 @@ mod tests {
         }
         assert!(triggered);
         assert_eq!(ota_reply[0], FRAME_START);
-        assert_eq!(ota_reply[1], u8::try_from(RESPONSE - 5).unwrap());
+        assert_eq!(ota_reply[1], u8::try_from(RESPONSE_LEN - 5).unwrap());
         assert_eq!(&ota_reply[2..13], &req[2..13]);
-        assert_eq!(&ota_reply[13..141], &slot_img[31 * PAGE..32 * PAGE]);
+        assert_eq!(
+            &ota_reply[13..141],
+            &slot_img[31 * PAGE_SIZE..32 * PAGE_SIZE]
+        );
         assert_eq!(
             u16::from_be_bytes([ota_reply[173], ota_reply[174]]),
             lcm_protocol::crc(&ota_reply[2..173])
@@ -872,7 +881,7 @@ mod tests {
         assert_eq!(ota_reply[175], FRAME_END);
 
         // Simulate loader CONFIRM for slot 1, version 2
-        let mut confirm = [0_u8; CONFIRM];
+        let mut confirm = [0_u8; CONFIRM_LEN];
         confirm[0] = FRAME_START;
         confirm[1] = 43;
         confirm[2..7].copy_from_slice(&RECOVERY_PREFIX);
