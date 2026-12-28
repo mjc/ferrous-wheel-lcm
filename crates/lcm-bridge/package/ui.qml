@@ -807,7 +807,7 @@ Rectangle {
     Native.FileDialog {
         id: picker
         title: "Choose LCM firmware"
-        nameFilters: ["LCM updates (*.lcm)"]
+        nameFilters: Qt.platform.os === "ios" ? ["All files (*)"] : ["LCM updates (*.lcm)"]
         onAccepted: root.openImage(file)
     }
 
