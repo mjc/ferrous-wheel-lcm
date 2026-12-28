@@ -8,7 +8,7 @@ import Vedder.vesc.utility 1.0
 Rectangle {
     id: root
     anchors.fill: parent
-    color: dark ? "#101120" : "#f6f5fa"
+    color: dark ? "#151322" : "#f6f5fa"
     property string tabTitle: "Ferrous Wheel"
     readonly property var commands: VescIf.commands()
     property bool connected: VescIf.isPortConnected()
@@ -365,52 +365,117 @@ Rectangle {
                 disc(glow, x, y, r)
             }
 
-            var sky = c.createLinearGradient(0, 0, 0, 124)
-            sky.addColorStop(0, "#26244d")
-            sky.addColorStop(0.36, "#664982")
-            sky.addColorStop(0.68, "#d87789")
-            sky.addColorStop(0.94, "#ffc28e")
+            // Match CutOut's sunset. Use a fixed seed so resizing the tab
+            // leaves every star and ridge in the same place.
+            var seed = 727
+            function random() {
+                seed = seed * 16807 % 2147483647
+                return seed / 2147483647
+            }
+            var sky = c.createLinearGradient(0, 0, 0, 148)
+            sky.addColorStop(0, "#151322")
+            sky.addColorStop(0.28, "#49335d")
+            sky.addColorStop(0.52, "#b75d76")
+            sky.addColorStop(0.68, "#ffae75")
             c.fillStyle = sky
             c.fillRect(0, 0, 400, 156)
-            beam(314, 65, 121, "#ff9364")
-            for (var i = 1; i <= 48; ++i)
-                disc("#a5fff5e5", i * 137 % 397, i * i * 31 % 71, i % 5 ? 0.55 : 1)
-            var sun = c.createLinearGradient(0, 21, 0, 97)
-            sun.addColorStop(0, "#fff4bf")
-            sun.addColorStop(1, "#ff9c6b")
-            disc(sun, 315, 64, 39)
-            shape("#8cf59b91", [266,52, 351,50, 378,52])
-            shape("#adfcaf98", [243,62, 316,59, 369,62])
-            shape("#ffae8d", [268,73, 318,71, 364,73])
+            for (var i = 0; i < 112; i++)
+                disc("#99fff1da", random()*400, random()*79, 0.22 + random()*0.48)
 
-            // Backlit ridgelines and forest.
-            shape("#9e5b80", [0,80, 93,72, 134,88, 163,76, 179,80, 235,48, 246,56,
-                  253,55, 274,71, 286,73, 298,80, 337,58, 346,60, 400,31, 400,156, 0,156])
-            shape("#e2928e", [235,48, 246,56, 253,55, 274,71, 256,63, 247,64, 241,59, 231,64])
-            shape("#674578", [0,58, 35,75, 59,68, 100,85, 122,83, 169,103, 228,78,
-                  250,84, 260,81, 287,92, 335,73, 359,52, 372,54, 400,41, 400,156, 0,156])
-            shape("#413563", [0,65, 53,89, 67,86, 133,109, 201,115, 282,105, 333,89,
-                  365,84, 400,61, 400,156, 0,156])
-            function fir(x, y, h, fill) {
-                var w = h * 0.2
-                shape(fill, [x,y-h, x+w*0.56,y-h*0.52, x+w*0.27,y-h*0.56,
-                    x+w*0.8,y-h*0.27, x+w*0.44,y-h*0.32, x+w,y, x-w,y,
-                    x-w*0.44,y-h*0.32, x-w*0.8,y-h*0.27, x-w*0.27,y-h*0.56, x-w*0.56,y-h*0.52])
+            c.save()
+            c.scale(1.32, 1)
+            var glow = c.createRadialGradient(205, 87, 0, 205, 87, 93)
+            glow.addColorStop(0, "#ffda92")
+            glow.addColorStop(0.65, "#50ff9d6c")
+            glow.addColorStop(1, "#00ff8d60")
+            disc(glow, 205, 87, 93)
+            c.restore()
+            disc("#fff1be", 267, 85, 24)
+            c.fillStyle = "#55ffecce"
+            c.fillRect(192, 61, 45, 0.8)
+            c.fillRect(218, 65, 32, 0.8)
+            c.fillRect(231, 74, 14, 0.8)
+            c.fillRect(307, 57, 45, 0.8)
+            c.fillRect(338, 61, 38, 0.8)
+
+            // Sample each ridgeline at equal intervals. Small variations
+            // break up the silhouettes without shipping a bitmap.
+            function ridge(color, heights) {
+                c.beginPath()
+                c.moveTo(0,156)
+                var step = 400 / (heights.length - 1)
+                for (var x = 0; x < 400; x++) {
+                    var k = Math.floor(x/step)
+                    var y = heights[k] + (heights[k+1]-heights[k]) * (x/step-k)
+                    y += Math.sin(x*0.32 + heights[0]) + 0.6*Math.sin(x*0.83) + 1.8*random()
+                    c.lineTo(x,y)
+                }
+                c.lineTo(400,heights[heights.length-1])
+                c.lineTo(400,156)
+                c.fillStyle = color
+                c.fill()
             }
-            for (i = 0; i < 92; ++i) {
-                var x = i * 4.5
-                fir(x, 128 - Math.abs(x-190)*0.22, 7 + (i*17)%14, "#302a50")
+            ridge("#d57268", [72,66,71,59,67,81,71,80,78,62,76,85,91,94,92,86,78,65,74,70,57])
+            ridge("#9a4d64", [75,74,71,79,81,74,85,83,91,85,78,91,97,103,97,94,85,83,79,72,63])
+            ridge("#663952", [67,72,75,83,87,81,89,94,98,90,94,101,108,106,103,99,92,89,85,77,74])
+            ridge("#39253f", [72,80,83,89,86,90,98,101,96,104,108,109,113,112,108,105,101,94,96,86,81])
+            ridge("#191422", [86,89,95,97,100,98,102,107,110,112,117,119,120,118,116,114,109,105,102,97,92])
+
+            var dusk = c.createLinearGradient(0,0,236,0)
+            dusk.addColorStop(0, "#ba151322")
+            dusk.addColorStop(0.7, "#50151322")
+            dusk.addColorStop(1, "#00151322")
+            c.fillStyle = dusk
+            c.fillRect(0,0,236,156)
+
+            // The switchbacks start in the pass and widen toward the rider.
+            function trail() {
+                c.beginPath()
+                c.moveTo(269,108)
+                c.bezierCurveTo(239,112,296,114,262,119)
+                c.bezierCurveTo(208,126,216,129,254,133)
+                c.bezierCurveTo(296,139,269,147,220,156)
             }
-            shape("#201e3a", [0,75, 69,108, 140,128, 244,125, 324,100, 400,76, 400,156, 0,156])
-            for (i = 0; i < 10; ++i) {
-                fir(i*12, 116+i*3, 35 + (i*19)%35 - i*3, "#17182d")
-                fir(403-i*11, 92+i*5, 54 + (i*13)%27 - i*5, "#17182d")
+            c.lineCap = "round"
+            for (i = 0; i < 5; i++) {
+                trail()
+                c.lineWidth = 15 - i*3
+                c.strokeStyle = "#12ff895d"
+                c.stroke()
             }
-            shape("#101120", [0,118, 44,130, 104,137, 194,140, 304,122, 370,102, 400,99, 400,156, 0,156])
-            shape("#604562", [126,144, 215,136, 254,129, 327,117, 359,107, 311,125, 258,132, 223,142])
+            var road = c.createLinearGradient(0,108,0,156)
+            road.addColorStop(0, "#ffefc1")
+            road.addColorStop(0.65, "#ffae75")
+            road.addColorStop(1, "#fa755e")
+            trail()
+            c.lineTo(236,156)
+            c.bezierCurveTo(290,146,301,137,254,131)
+            c.bezierCurveTo(223,128,217,127,262,120)
+            c.bezierCurveTo(299,114,241,112,269,108)
+            c.fillStyle = road
+            c.fill()
+
+            for (i = 0; i < 29; i++) {
+                var x = 192 + random()*208
+                var y = 116 + random()*29 - Math.abs(x-260)*0.08
+                beam(x,y,2.1,"#9fffbb59")
+                disc("#ffdf9c",x,y,0.34 + random()*0.38)
+            }
+            var shade = c.createLinearGradient(0,136,0,156)
+            shade.addColorStop(0, "#00151322")
+            shade.addColorStop(1, "#151322")
+            c.fillStyle = shade
+            c.fillRect(0,136,400,20)
+
+            c.save()
+            c.translate(112,142)
+            c.scale(1, 0.07)
+            beam(0, 0, 91, "#bb080715")
+            c.restore()
 
             // Rail, tire, hub and lights, pitched up the trail.
-            c.translate(210, 107)
+            c.translate(112, 117)
+            c.scale(0.76, 0.76)
             c.rotate(-0.105)
             shape("#0b0c18", [-115,-10, -107,-15, -38,-12, -25,-6, 25,-6, 38,-12,
                   107,-15, 115,-10, 110,1, 70,11, -70,11, -110,1])
