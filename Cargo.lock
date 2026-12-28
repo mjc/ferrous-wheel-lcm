@@ -1100,6 +1100,7 @@ name = "lcm-bridge"
 version = "0.1.0"
 dependencies = [
  "lcm-protocol",
+ "vesc-protocol",
  "vescpkg-build-support",
  "vescpkg-rs",
 ]
