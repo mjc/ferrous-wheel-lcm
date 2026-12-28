@@ -25,6 +25,8 @@ from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_SP, UC_CPU_ARM_CORTEX_M0
 
 ROM = 0x08000000
 RAM = 0x20000000
+IWDG = 0x40003000
+RCC_CSR = 0x40021024
 FLASH = 0x40022000
 UART = 0x40013800
 GPIO = 0x48000000
@@ -37,14 +39,24 @@ def packet(data):
     )
 
 
-def run(image, expected, sender=None, cut=False, protected=True):
+def run(
+    image,
+    expected,
+    sender=None,
+    cut=False,
+    protected=True,
+    iwdg_reset=False,
+    hold_ms=None,
+    expect_iwdg=None,
+):
     cpu = Uc(UC_ARCH_ARM, UC_MODE_MCLASS | UC_MODE_THUMB)
     cpu.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M0)
     for start, size in [
         (ROM, 16384),
         (RAM, 4096),
         (0x1FFFF000, 4096),
-        (0x40013000, 4096),
+        (0x40003000, 4096),
+        (0x40012000, 8192),
         (0x40021000, 8192),
         (GPIO, 4096),
         (0xE000E000, 4096),
@@ -57,11 +69,14 @@ def run(image, expected, sender=None, cut=False, protected=True):
     minimum = sp
     app_minimum = sp
     ticks = polls = writes = confirms = 0
+    iwdg_enabled = False
+    iwdg_pets = 0
+    csr_cleared = False
     leds, tx, rx = [], bytearray(), bytearray()
     lckr = {GPIO + 0x1C: [], GPIO + 0x41C: [], GPIO + 0x81C: [], GPIO + 0xC1C: []}
     lckr_read = set()
     on = off = False
-    held = 4000 if sender is not None else 1
+    held = hold_ms if hold_ms is not None else (4000 if sender is not None else 1)
 
     def put(addr, value):
         cpu.mem_write(addr, struct.pack("<I", value))
@@ -70,6 +85,8 @@ def run(image, expected, sender=None, cut=False, protected=True):
         return int.from_bytes(cpu.mem_read(addr, 4), "little")
 
     put(0x40021000, 3)
+    if iwdg_reset:
+        put(RCC_CSR, 1 << 29)
     put(FLASH + 32, 0xFFFF0000 if protected else 0xFFFFFFFF)
 
     def read(_, access, addr, size, value, user):
@@ -91,11 +108,20 @@ def run(image, expected, sender=None, cut=False, protected=True):
 
     def write(_, access, addr, size, value, user):
         nonlocal minimum, app_minimum, polls, writes, confirms, on, off
+        nonlocal iwdg_enabled, iwdg_pets, csr_cleared
         if RAM <= addr < RAM + 4096:
             minimum = min(minimum, cpu.reg_read(UC_ARM_REG_SP))
             if ROM + 8192 <= cpu.reg_read(UC_ARM_REG_PC) < ROM + 16384:
                 app_minimum = min(app_minimum, cpu.reg_read(UC_ARM_REG_SP))
             assert addr + size <= RAM + 2048 and minimum >= RAM + 256, hex(minimum)
+        elif addr == RCC_CSR and (value & (1 << 24)):
+            csr_cleared = True
+        elif addr == IWDG:
+            if ROM <= cpu.reg_read(UC_ARM_REG_PC) < ROM + 8192 and value == 0xCCCC:
+                iwdg_enabled = True
+            elif ROM + 8192 <= cpu.reg_read(UC_ARM_REG_PC) < ROM + 16384:
+                assert value == 0xAAAA, hex(value)
+                iwdg_pets += 1
         elif addr == FLASH + 16 and value == 0x42:
             dest = word(FLASH + 20)
             assert ROM + 8192 + 4096 * expected <= dest < ROM + 12288 + 4096 * expected
@@ -157,12 +183,17 @@ def run(image, expected, sender=None, cut=False, protected=True):
     cpu.emu_start(pc, 0, count=30000000)
     print(
         f"slot {expected}, polls {polls}, halfword writes {writes}, "
+        f"iwdg {int(iwdg_enabled)} (pets {iwdg_pets}), "
         f"observed stack {sp - minimum} B, app {sp - app_minimum} B"
     )
     if cut:
         assert writes == 2001
     else:
         assert on and off
+        assert csr_cleared
+        if expect_iwdg is not None:
+            assert iwdg_enabled == expect_iwdg, (iwdg_enabled, expect_iwdg)
+        assert iwdg_pets >= polls
         for reg, seq in lckr.items():
             assert seq == [0x0001FFFF, 0x0000FFFF, 0x0001FFFF], (hex(reg), seq)
             assert reg in lckr_read, hex(reg)
@@ -203,17 +234,22 @@ def main(tool, loader, a, b):
         factory = Path(tmp) / "private.bin"
         subprocess.run([tool, "factory", loader, "1", a, b, factory], check=True)
         original = factory.read_bytes()
-        initial = run(original, 0)
+        initial = run(original, 0, expect_iwdg=False)
         assert initial == original
-        unprotected = run(original, 0, sender=-1, protected=False)
+        unprotected = run(original, 0, sender=-1, protected=False, expect_iwdg=False)
         assert unprotected == original
         current = original
         for version, target, cut in [(2, 1, True), (2, 1, False), (3, 0, False)]:
             current = update_over_socket(
                 tmp, tool, factory, a, b, current, version, target, cut
             )
-            rebooted = run(current, 0 if cut else target)
+            rebooted = run(current, 0 if cut else target, expect_iwdg=not cut)
             assert rebooted == current
+
+        # With both slot 0 (v3) and slot 1 (v2) valid, IWDG crash reset and
+        # 1.5..3.5s button hold both fall back to older slot 1 without IWDG.
+        assert run(current, 1, iwdg_reset=True, expect_iwdg=False) == current
+        assert run(current, 1, hold_ms=2000, expect_iwdg=False) == current
 
         # Exercise u32::MAX -> 1 wraparound update and reboot selection.
         max_factory = Path(tmp) / "max.bin"
@@ -224,7 +260,7 @@ def main(tool, loader, a, b):
         wrapped = update_over_socket(
             tmp, tool, max_factory, a, b, max_current, 1, 1, False
         )
-        rebooted = run(wrapped, 1)
+        rebooted = run(wrapped, 1, expect_iwdg=True)
         assert rebooted == wrapped
 
 

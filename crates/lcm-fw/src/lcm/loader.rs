@@ -9,7 +9,8 @@ mod target {
     use super::hw::*;
     use core::arch::asm;
     use lcm_fw::recovery::{
-        BASE, CONFIRM, PAGE, REQUEST, RESPONSE, SLOT, Slots, Step, Storage, Transfer, selected,
+        BASE, CONFIRM, PAGE, REQUEST, RESPONSE, SLOT, Slots, Step, Storage, Transfer, fallback,
+        selected,
     };
 
     const B: usize = A + 0x400;
@@ -19,6 +20,11 @@ mod target {
     // One active-low bit per four pages. Protect pages 0..64 and leave the
     // two application slots writable. This firmware never alters option bytes.
     const LOADER_ONLY: u32 = 0xffff0000;
+    // RCC_CSR flags (hk32f030m.h): RMVF=1<<24, SFTRSTF=1<<28, IWDGRSTF=1<<29.
+    const RCC_CSR: usize = RCC + 0x24;
+    const CSR_RMVF: u32 = 1 << 24;
+    const CSR_SFTRSTF: u32 = 1 << 28;
+    const CSR_IWDGRSTF: u32 = 1 << 29;
     #[inline(never)]
     fn field(reg: usize, mask: u32, value: u32) {
         write(reg, (read(reg) & !mask) | value)
@@ -39,24 +45,46 @@ mod target {
         write(port + LCKR, 0x0001_ffff);
         let _ = read(port + LCKR);
     }
-    fn init() {
+    /// Arm HK32F030M software IWDG (~3.0 s at ~114 kHz LSI: /256 * 1335).
+    /// Software-only via IWDG_KR; never touches Option Bytes.
+    #[inline(never)]
+    fn start_watchdog() {
+        write(IWDG, 0x5555); // write access enable
+        write(IWDG + 0x04, 6); // PR = /256
+        write(IWDG + 0x08, 1335); // RLR (~3.0 s at 114 kHz LSI)
+        write(IWDG, 0xaaaa); // reload counter
+        write(IWDG, 0xcccc); // enable IWDG
+    }
+    fn init() -> bool {
         // SAFETY: reset path only. SysTick and UART are polled throughout.
         unsafe { asm!("cpsid i", options(nostack, nomem)) }
-        // Enable GPIOA, GPIOB (SWCLK PB5), GPIOC, GPIOD clocks so all ports can be locked.
+        let csr = read(RCC_CSR);
+        write(RCC_CSR, csr | CSR_RMVF);
+        let iwdg_reset = csr & CSR_IWDGRSTF != 0;
+        let warm_reset = csr & (CSR_SFTRSTF | CSR_IWDGRSTF) != 0;
+        // Enable GPIOA..D clocks and APB2 clocks (USART1, TIM1, ADC1) so all
+        // LCM peripherals are ready before GPIOx_LCKR locks pin modes.
         field(RCC + 0x14, 0, 0x1e0000);
-        field(RCC + 0x18, 0, 1 << 14);
+        field(RCC + 0x18, 0, (1 << 14) | (1 << 11) | (1 << 9));
+        // PC3: power button (pull-up input); PC4: ADC1 (AF7 analog);
+        // PC5: charge MOSFET (LOW); PC6/PC7: front/rear lights (LOW).
         field(C + 12, 3 << 6, 1 << 6);
-        field(C, 3 << 6, 0);
-        // Latch PA2 high only on a physical start (or immediately on bench-ota).
-        // Never enable charging (PC5).
         write(C + 0x28, 0xe0);
-        field(C, 0xfc00, 0x5400);
+        field(C + 0x20, 0x000f_0000, 0x0007_0000);
+        field(C, 0xffc0, 0x5700);
+        // Latch PA2 high on physical start, warm/watchdog reset, or bench-ota.
+        // PA1: status LED off; PA3: buzzer silent. Never enable charging (PC5).
         #[cfg(not(feature = "bench-ota"))]
-        while !pressed() {
-            core::hint::spin_loop()
+        if !warm_reset {
+            while !pressed() {
+                core::hint::spin_loop()
+            }
         }
+        #[cfg(feature = "bench-ota")]
+        let _ = warm_reset;
+        write(A + 0x28, 1 << 3);
         write(A + 0x18, 6);
-        field(A, 0x3c, 0x14);
+        field(A, 0xfc, 0x54);
 
         // Vendor SystemInit uses HSI32, HCLK=PCLK, flash interface clock /8.
         field(FLASH, 7, 2);
@@ -70,15 +98,32 @@ mod target {
         field(RCC + 0xe8, 0x7800, 7 << 11);
         field(RCC + 4, 0x7f3, 0);
         field(RCC + 0x30, 3, 0);
-        field(D + 0x20, 0x0f00_00f0, 0x0100_0010);
+        // PB4: TIM1_CH2 (AF3) for headlight/taillight brightness PWM (PB5 SWCLK untouched).
+        field(B + 0x20, 0x000f_0000, 0x0003_0000);
+        field(B, 0x0000_0300, 0x0000_0200);
+        write(TIM1 + 0x28, 31); // 32 MHz / 32 = 1 MHz
+        write(TIM1 + 0x2c, 9999); // 100 Hz period
+        write(TIM1 + 0x38, 9999); // CCR2 = 9999 (lights off at boot)
+        write(TIM1 + 0x18, 0x7000); // OC2M = PWM2
+        write(TIM1 + 0x04, 0x0400); // OIS2 = Set, OIS2N = Reset
+        write(TIM1 + 0x20, 0x00f0); // CC2E | CC2P(Low) | CC2NE | CC2NP(Low)
+        write(TIM1 + 0x44, 0x8000); // BDTR MOE
+        write(TIM1 + 0x14, 1); // EGR UG
+        write(TIM1, 1); // CR1 CEN
+        // PD1/PD6: USART1 (AF1); PD2/PD3: ADC1 (AF7 analog); PD4: WS2812 output LOW.
+        // PD5 (SWDIO) is strictly preserved.
+        write(D + 0x28, 1 << 4);
+        field(D + 0x20, 0x0f00_fff0, 0x0100_7710);
         field(D + 4, 0x42, 0x40);
-        field(D, 0x300c, 0x2008);
+        field(D + 8, 0x0300, 0x0100);
+        field(D, 0x33fc, 0x21f8);
         write(UART, 0);
         write(UART + 12, 278); // 32 MHz / 115200
         write(UART, 13);
         write(TICK + 4, 31999);
         write(TICK + 8, 0);
         write(TICK, 5);
+        iwdg_reset
     }
 
     // SAFETY: unique fixed marker checked by the factory packaging tool.
@@ -216,45 +261,59 @@ mod target {
     // SAFETY: unique reset target. No mutable statics require initialization.
     #[unsafe(no_mangle)]
     pub extern "C" fn Reset() -> ! {
-        init();
+        let iwdg_reset = init();
         prepare_ram();
         let mut flash = Flash;
         let key = &[0u8; 32];
-        let mut held = 0;
+        let mut held = 0u16;
         while pressed() && held < 4000 {
+            if held >= 1500 {
+                // Fast green blink signals release here to boot the older slot.
+                led(held & 64 == 0);
+            }
             wait(1);
-            held += 1
+            held += 1;
         }
         let wrpr_ok = cfg!(feature = "bench-ota") || read(FLASH + 32) == LOADER_ONLY;
+        let mut use_fallback = iwdg_reset || (1500..4000).contains(&held);
         if held == 4000 {
             led(true);
             while pressed() {
                 core::hint::spin_loop()
             }
             if wrpr_ok {
-                maintenance(&mut flash, 600)
+                maintenance(&mut flash, 600);
+                use_fallback = false;
             }
-        } else if cfg!(feature = "bench-ota") {
+        } else if cfg!(feature = "bench-ota") && !use_fallback {
             // Brief bench-only boot poll window (~3 s) so an armed BLE bridge
             // can deliver an update immediately after reset without holding PC3.
             maintenance(&mut flash, 20)
         }
-        if let Some((slot, _)) = selected(key, flash.slots()) {
-            // Freeze GPIO pin modes, alternate functions, and pulls until reset.
-            lock_gpio(A);
-            lock_gpio(B);
-            lock_gpio(C);
-            lock_gpio(D);
-            let address = BASE + u32::from(slot) * SLOT as u32;
-            // SAFETY: selected authenticated the slot and checked both vectors.
-            // Reset MSP immediately before the non-returning branch.
-            unsafe {
-                core::arch::asm!(
-                    "ldr r1, [r0, #4]","ldr r0, [r0]","msr msp, r0","bx r1",
-                    in("r0") address,options(noreturn)
-                )
-            }
+        let primary = selected(key, flash.slots());
+        let prev = fallback(key, flash.slots());
+        let (slot, watch) = match (use_fallback, prev, primary) {
+            (true, Some((old, _)), _) => (old, false),
+            (_, Some(_), Some((new, _))) => (new, true),
+            (_, None, Some((only, _))) => (only, false),
+            (_, _, None) => off(),
+        };
+        // Freeze GPIO pin modes, alternate functions, and pulls until reset.
+        lock_gpio(A);
+        lock_gpio(B);
+        lock_gpio(C);
+        lock_gpio(D);
+        if watch {
+            start_watchdog();
         }
-        off()
+        let address = BASE + u32::from(slot) * SLOT as u32;
+        // SAFETY: selected/fallback verified the slot and checked both vectors.
+        // Reset MSP immediately before the non-returning branch.
+        unsafe {
+            core::arch::asm!(
+                "ldr r1, [r0, #4]","ldr r0, [r0]","msr msp, r0","bx r1",
+                in("r0") address,options(noreturn)
+            )
+        }
     }
 }

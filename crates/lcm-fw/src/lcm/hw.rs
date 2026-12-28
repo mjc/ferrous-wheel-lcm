@@ -69,11 +69,10 @@ pub unsafe extern "C" fn __aeabi_memclr8(dst: *mut u8, n: usize) {
 #[cfg(any(
     feature = "xrv",
     feature = "gtv",
-    feature = "adv2",
     feature = "adv-p42a",
     feature = "adv-dg40"
 ))]
-compile_error!("the LCM binaries require only the pintv board feature");
+compile_error!("the LCM binaries currently support pintv and adv2 board features");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -112,9 +111,23 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 
 pub const A: usize = 0x4800_0000;
 pub const C: usize = A + 0x800;
+#[allow(dead_code)]
+pub const D: usize = A + 0xc00;
 
+#[allow(dead_code)]
+pub const IWDG: usize = 0x4000_3000;
+#[allow(dead_code)]
+pub const TIM1: usize = 0x4001_2c00;
 pub const UART: usize = 0x4001_3800;
 pub const TICK: usize = 0xe000_e010;
+
+/// Reload the HK32F030M independent watchdog (`IWDG_KR = 0xAAAA`).
+/// Harmless no-op if the loader did not arm IWDG for this boot.
+#[inline(always)]
+#[allow(dead_code)]
+pub fn pet_watchdog() {
+    write(IWDG, 0xaaaa);
+}
 
 // Only private register constants and the factory trim word reach these helpers.
 #[inline(always)]
@@ -134,9 +147,81 @@ pub fn pressed() -> bool {
 pub fn led(on: bool) {
     write(if on { A + 0x28 } else { A + 0x18 }, 2)
 }
+#[allow(dead_code)]
+pub fn buzzer(on: bool) {
+    write(if on { A + 0x18 } else { A + 0x28 }, 1 << 3)
+}
+/// Set headlight/taillight direction (`PC6`/`PC7`) and `TIM1_CH2` brightness (`PB4`).
+/// Matches Floatwheel `Set_Headlights_Brightness` polarity: `CCR2 = 9999` is off, `0` is max.
+#[allow(dead_code)]
+pub fn set_headlights(level: i8) {
+    #[inline(never)]
+    fn enable_forward() {
+        write(C + 0x18, 1 << 7);
+    }
+    #[inline(never)]
+    fn enable_reverse() {
+        write(C + 0x18, 1 << 6);
+    }
+    write(C + 0x28, 0xc0);
+    if level == 0 {
+        write(TIM1 + 0x38, 9999);
+        return;
+    }
+    if level > 0 {
+        enable_forward();
+    } else {
+        enable_reverse();
+    }
+    let pct = u32::from(level.unsigned_abs().min(100));
+    write(TIM1 + 0x38, 9999 - pct * 99);
+}
+/// Bitbang 10 RGB pixels (GRB wire order) onto `PD4` at 32 MHz HSI (interrupts masked).
+#[allow(dead_code)]
+#[inline(never)]
+pub fn ws2812_show(pixels: &[[u8; 3]; 10]) {
+    #[inline(never)]
+    fn send_byte(mut byte: u8) {
+        let mut bits = 8u8;
+        while bits != 0 {
+            if byte & 0x80 != 0 {
+                // ~750 ns high (8 volatile writes at 32 MHz, matching Floatwheel io_ws2812.c)
+                write(D + 0x18, 1 << 4);
+                write(D + 0x18, 1 << 4);
+                write(D + 0x18, 1 << 4);
+                write(D + 0x18, 1 << 4);
+                write(D + 0x18, 1 << 4);
+                write(D + 0x18, 1 << 4);
+                write(D + 0x18, 1 << 4);
+                write(D + 0x18, 1 << 4);
+            } else {
+                // ~250 ns high (3 volatile writes at 32 MHz)
+                write(D + 0x18, 1 << 4);
+                write(D + 0x18, 1 << 4);
+                write(D + 0x18, 1 << 4);
+            }
+            write(D + 0x28, 1 << 4);
+            byte <<= 1;
+            bits -= 1;
+        }
+    }
+    // Reset pulse (>80 us low) before latching new frame. Avoid spin_loop()
+    // because Unicorn's Cortex-M0 model rejects Thumb `yield` (0xbf10).
+    for _ in 0..512 {
+        write(D + 0x28, 1 << 4);
+    }
+    for &[r, g, b] in pixels {
+        send_byte(g);
+        send_byte(r);
+        send_byte(b);
+    }
+    write(D + 0x28, 1 << 4);
+}
 #[inline(always)]
 pub fn off() -> ! {
     led(false);
+    buzzer(false);
+    set_headlights(0);
     write(A + 0x28, 4);
     Halt()
 }
