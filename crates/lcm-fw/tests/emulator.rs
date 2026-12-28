@@ -2571,31 +2571,255 @@ fn eeprom_torn_corrupt_write_error_and_recovery_overrides() {
     );
     assert!(!stuck_st.flash_unlocked && stuck_st.flash_ecr == 0);
 
-    // 4. IWDG reset and manual 2 s fallback override a pending Slot B EEPROM byte without erasing it.
+    // 4. Manual 2 s fallback overrides a pending Slot B EEPROM byte without erasing it.
     let mut pending_b = [0x5au8; EEPROM_BYTES];
     pending_b[pref_idx] = encode_boot_pref(SlotId::B);
-    for (iwdg_reset, hold_ms) in [(true, None), (false, Some(2000))] {
-        let (rec_st, _) = run_emulation_inner(
+    let (manual_st, _) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 0,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: Some(2000),
+            expect_iwdg: false,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            eeprom_init: Some(pending_b),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(manual_st.eeprom_erases, 0);
+    assert_eq!(manual_st.eeprom_writes, 0);
+    assert_eq!(manual_st.eeprom_out[pref_idx], encode_boot_pref(SlotId::B));
+}
+
+#[test]
+fn watchdog_recovery_discards_stale_eeprom_pref_and_rejects_boot_slot_set() {
+    let (loader, app_a, app_b) = load_or_build_binaries();
+    let mut dual = build_factory_image(&loader, 1, &app_a);
+    let slot_a_v1 = dual[LOADER_SIZE..LOADER_SIZE + SLOT_SIZE].to_vec();
+    let slot_b_v2 = pkg(SlotId::B, 2, &app_b);
+    dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b_v2);
+    let pref_idx = BOOT_PREF_OFFSET as usize;
+
+    // 1. Immediate watchdog reset with stale pending A or B boots fallback Slot A,
+    // discards the pending byte (for both 0xFF and 0xAA erased values), preserves
+    // lower 447 bytes, and ensures the next normal cold boot uses newest Slot B.
+    for pending_slot in [SlotId::A, SlotId::B] {
+        for erased_byte in [0xffu8, 0xaa] {
+            let mut eeprom = [0x5au8; EEPROM_BYTES];
+            eeprom[pref_idx] = encode_boot_pref(pending_slot);
+            let (wd_st, _) = run_emulation_inner(
+                &dual,
+                RunConfig {
+                    expected_slot: 0,
+                    update_images: None,
+                    cut_at_halfword: None,
+                    protected: true,
+                    iwdg_reset: true,
+                    hold_ms: None,
+                    expect_iwdg: false,
+                    uart_fault_trace: false,
+                },
+                FaultInjection {
+                    eeprom_init: Some(eeprom),
+                    eeprom_erased_byte: Some(erased_byte),
+                    ..FaultInjection::default()
+                },
+            );
+            assert_eq!(wd_st.eeprom_erases, 1);
+            assert_eq!(wd_st.eeprom_writes, 0);
+            assert!(!wd_st.flash_unlocked && wd_st.flash_ecr == 0);
+            assert_eq!(&wd_st.eeprom_out[..pref_idx], &eeprom[..pref_idx]);
+            assert_eq!(wd_st.eeprom_out[pref_idx], erased_byte);
+            assert_eq!(decode_boot_pref(wd_st.eeprom_out[pref_idx]), None);
+
+            // Next normal cold boot uses newest Slot B with IWDG armed and 0 EEPROM writes.
+            let (cold_st, _) = run_emulation_inner(
+                &dual,
+                RunConfig {
+                    expected_slot: 1,
+                    update_images: None,
+                    cut_at_halfword: None,
+                    protected: true,
+                    iwdg_reset: false,
+                    hold_ms: None,
+                    expect_iwdg: true,
+                    uart_fault_trace: false,
+                },
+                FaultInjection {
+                    eeprom_init: Some(wd_st.eeprom_out),
+                    eeprom_erased_byte: Some(erased_byte),
+                    ..FaultInjection::default()
+                },
+            );
+            assert_eq!(cold_st.eeprom_erases, 0);
+            assert_eq!(cold_st.eeprom_writes, 0);
+        }
+    }
+
+    // 2. Watchdog reset with an already-erased byte (0xFF or 0xAA) performs zero EEPROM writes/erases.
+    for erased_byte in [0xffu8, 0xaa] {
+        let mut clean = [0x5au8; EEPROM_BYTES];
+        clean[pref_idx] = erased_byte;
+        let (clean_st, _) = run_emulation_inner(
             &dual,
             RunConfig {
                 expected_slot: 0,
                 update_images: None,
                 cut_at_halfword: None,
                 protected: true,
-                iwdg_reset,
-                hold_ms,
+                iwdg_reset: true,
+                hold_ms: None,
                 expect_iwdg: false,
                 uart_fault_trace: false,
             },
             FaultInjection {
-                eeprom_init: Some(pending_b),
+                eeprom_init: Some(clean),
+                eeprom_erased_byte: Some(erased_byte),
                 ..FaultInjection::default()
             },
         );
-        assert_eq!(rec_st.eeprom_erases, 0);
-        assert_eq!(rec_st.eeprom_writes, 0);
-        assert_eq!(rec_st.eeprom_out[pref_idx], encode_boot_pref(SlotId::B));
+        assert_eq!(clean_st.eeprom_erases, 0);
+        assert_eq!(clean_st.eeprom_writes, 0);
     }
+
+    // 3. Watchdog reset with erase failure or unprotected WRPR never honors the stale pref
+    // and still boots fallback Slot A without IWDG.
+    let mut stale_b = [0x5au8; EEPROM_BYTES];
+    stale_b[pref_idx] = encode_boot_pref(SlotId::B);
+    let (fail_er_st, _) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 0,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: true,
+            hold_ms: None,
+            expect_iwdg: false,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            eeprom_init: Some(stale_b),
+            eeprom_fail_erase: true,
+            ..FaultInjection::default()
+        },
+    );
+    assert!(!fail_er_st.flash_unlocked && fail_er_st.flash_ecr == 0);
+    assert_eq!(fail_er_st.eeprom_writes, 0);
+
+    let (unprot_st, _) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 0,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: false,
+            iwdg_reset: true,
+            hold_ms: None,
+            expect_iwdg: false,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            eeprom_init: Some(stale_b),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(unprot_st.eeprom_erases, 0);
+    assert_eq!(unprot_st.eeprom_writes, 0);
+
+    // 4. Watchdog maintenance with injected BOOT_SLOT_SET (trying to force failed primary B
+    // or fallback A) explicitly rejects with WriteProtected, writes nothing to EEPROM,
+    // discards the stale pending preference on timeout, and boots fallback Slot A.
+    let mut stale_a = [0x5au8; EEPROM_BYTES];
+    stale_a[pref_idx] = encode_boot_pref(SlotId::A);
+    let (wd_maint_st, after_maint) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 0,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: true,
+            hold_ms: Some(4000),
+            expect_iwdg: false,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            eeprom_init: Some(stale_a),
+            boot_slot_reqs: vec![
+                BootSlotSet { slot: 1, seq: 21 },
+                BootSlotSet { slot: 0, seq: 22 },
+            ],
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(after_maint, dual);
+    assert_eq!(wd_maint_st.eeprom_writes, 0);
+    assert_eq!(wd_maint_st.eeprom_erases, 1);
+    assert_eq!(decode_boot_pref(wd_maint_st.eeprom_out[pref_idx]), None);
+    assert_eq!(&wd_maint_st.eeprom_out[..pref_idx], &stale_a[..pref_idx]);
+    assert_eq!(wd_maint_st.boot_slot_acks.len(), 6);
+    assert!(
+        wd_maint_st
+            .boot_slot_acks
+            .iter()
+            .all(|ack| ack.status == BootSlotStatus::WriteProtected && ack.valid_mask == 0b11)
+    );
+
+    // Subsequent normal cold boot after watchdog maintenance timeout boots newest Slot B cleanly.
+    let (after_wd_cold, _) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 1,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: None,
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            eeprom_init: Some(wd_maint_st.eeprom_out),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(after_wd_cold.eeprom_erases, 0);
+    assert_eq!(after_wd_cold.eeprom_writes, 0);
+
+    // 5. Watchdog maintenance OTA still protects fallback Slot A while installing v3 into Slot B
+    // and discarding any stale pending preference.
+    let v3_slots: Slots = [pkg(SlotId::A, 3, &app_a), pkg(SlotId::B, 3, &app_b)];
+    let (ota_wd_st, updated) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 1,
+            update_images: Some(&v3_slots),
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: true,
+            hold_ms: Some(4000),
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            eeprom_init: Some(stale_a),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(ota_wd_st.writes, 2048);
+    assert_eq!(ota_wd_st.eeprom_erases, 1);
+    assert_eq!(ota_wd_st.eeprom_writes, 0);
+    assert_eq!(decode_boot_pref(ota_wd_st.eeprom_out[pref_idx]), None);
+    assert_eq!(
+        &updated[LOADER_SIZE..LOADER_SIZE + SLOT_SIZE],
+        slot_a_v1.as_slice()
+    );
 }
 
 #[test]

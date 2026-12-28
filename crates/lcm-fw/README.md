@@ -129,7 +129,10 @@ xtask          Firmware builds, size reports and update commands
    on production builds. Apps never unlock flash or touch `FLASH_ECR`.
    An invalid/missing target, torn/corrupt byte, un-clearable erase error,
    OTA install, `IWDGRSTF` reset, or manual 1.5–4.0 s fallback all revert
-   safely to default newest/fallback boot selection.
+   safely to default newest/fallback boot selection. On `IWDGRSTF` recovery,
+   the loader ignores and discards any pending EEPROM byte (when authorized)
+   and rejects `BOOT_SLOT_SET` requests during watchdog maintenance; manual
+   1.5–4.0 s fallback overrides it for that boot without erasing it.
 2. **IWDG auto-fallback**: when a fallback slot exists, the loader arms the
    independent watchdog (~3 s at `PR = /256`, `RLR = 1335`). If `IWDGRSTF` is
    set on the next reset, the loader boots the older slot without arming `IWDG`.

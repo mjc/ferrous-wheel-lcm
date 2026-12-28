@@ -209,6 +209,7 @@ mod target {
     #[inline(never)]
     fn maintenance(
         mut flash: Option<&mut OtaFlash>,
+        watchdog_recovery: bool,
         uart: &Uart1Ready,
         tick: &MillisecondTick,
         initial_polls: u16,
@@ -235,7 +236,13 @@ mod target {
             count += 1;
             match receive_short_frame(uart, tick, &mut rx, POLL_TIMEOUT_MS) {
                 Some(BOOT_SLOT_SET_LEN) => {
-                    match handle_boot_slot_set(key, flash.is_some(), uart, tick, &mut rx) {
+                    match handle_boot_slot_set(
+                        key,
+                        flash.is_some() && !watchdog_recovery,
+                        uart,
+                        tick,
+                        &mut rx,
+                    ) {
                         Some(BootSlotStatus::Ok) => return MaintenanceOutcome::BootSlotSelected,
                         Some(BootSlotStatus::WriteFailed) => return MaintenanceOutcome::None,
                         Some(BootSlotStatus::InvalidSlot | BootSlotStatus::WriteProtected)
@@ -288,23 +295,24 @@ mod target {
             held += 1;
         }
 
+        let watchdog_recovery = cause.is_watchdog();
         let selection = if held == MAINTENANCE_HOLD_MS {
             BootSelection::Maintenance
-        } else if cause.is_watchdog() || (FALLBACK_HOLD_MIN_MS..MAINTENANCE_HOLD_MS).contains(&held)
-        {
+        } else if watchdog_recovery || (FALLBACK_HOLD_MIN_MS..MAINTENANCE_HOLD_MS).contains(&held) {
             BootSelection::Fallback
         } else {
             BootSelection::Primary
         };
         // Watchdog-fallback protection is keyed off the immediate `IWDG` reset
-        // cause. EEPROM holds only an explicit one-boot slot preference written
-        // by this loader during maintenance and consumed on the next normal boot.
+        // cause. Watchdog recovery ignores and discards any pending EEPROM
+        // selection (when write-authorized) and refuses `BOOT_SLOT_SET` writes
+        // during watchdog maintenance so a stale or injected request cannot
+        // replay or force the failed primary slot.
         let (prefer_fallback, installed) = if selection == BootSelection::Fallback {
             (true, false)
         } else {
             let (polls, protected_slot) = if selection == BootSelection::Maintenance {
-                let protected = cause
-                    .is_watchdog()
+                let protected = watchdog_recovery
                     .then(|| {
                         inspect_slots(key, flash_slots())
                             .fallback()
@@ -326,6 +334,7 @@ mod target {
             if polls != 0 {
                 match maintenance(
                     ota_flash.as_mut(),
+                    watchdog_recovery,
                     &periph.uart1,
                     &periph.tick,
                     polls,
@@ -340,7 +349,7 @@ mod target {
             }
         };
 
-        let one_boot = if !prefer_fallback && ota_flash.is_some() {
+        let one_boot = if ota_flash.is_some() && (!prefer_fallback || watchdog_recovery) {
             match read_boot_pref() {
                 Some(slot)
                     if unsafe {
@@ -348,7 +357,9 @@ mod target {
                         // `ota_flash.is_some()` proves write authorization, and
                         // `BOOT_PREF_ADDR` is the final byte of data EEPROM.
                         flash::eeprom_erase_byte(BOOT_PREF_ADDR)
-                    } && !installed =>
+                    } && !prefer_fallback
+                        && !watchdog_recovery
+                        && !installed =>
                 {
                     Some(slot)
                 }
