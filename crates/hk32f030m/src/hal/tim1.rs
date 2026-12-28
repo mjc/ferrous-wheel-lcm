@@ -1,12 +1,13 @@
 //! `TIM1_CH2` 100 Hz PWM driver implementing `embedded-hal::pwm::SetDutyCycle`.
 
+use super::clock::Hsi32Clocks;
 use super::mmio::write;
 use crate::regs::{TIM1_BASE, tim1};
 use core::convert::Infallible;
 use embedded_hal::pwm::{ErrorType, SetDutyCycle};
 
 /// Auto-reload value (`9999`) for a 100 Hz PWM period at a 1 MHz timer tick.
-pub const TIM1_PERIOD: u32 = 9999;
+pub const TIM1_PERIOD: u32 = tim1::PERIOD_100HZ;
 
 /// `TIM1` channel 2 PWM output (`PB4` `AF3`) with Floatwheel inverted polarity:
 /// `CCR2 = 9999` is off (`0%`), `CCR2 = 99` is `100%` (matching
@@ -16,7 +17,10 @@ pub struct Tim1Ch2Pwm;
 
 impl Tim1Ch2Pwm {
     /// Initialize `TIM1_CH2` for 100 Hz PWM at 32 MHz `PCLK` with output off.
-    pub fn init_100hz() {
+    ///
+    /// Requires `&Hsi32Clocks` to guarantee `PCLK = 32 MHz` before programming
+    /// `TIM1_PSC = 31` (1 MHz timer tick).
+    pub fn init_100hz(_clocks: &Hsi32Clocks) {
         // SAFETY: loader-only `TIM1` initialization after `TIM1EN` clock gate.
         unsafe {
             write(TIM1_BASE + tim1::PSC, tim1::PSC_DIV_32);
@@ -53,13 +57,7 @@ impl SetDutyCycle for Tim1Ch2Pwm {
 
     #[inline]
     fn set_duty_cycle(&mut self, duty: u16) -> Result<(), Self::Error> {
-        let pct = u32::from(duty.min(100));
-        let ccr2 = if pct == 0 {
-            TIM1_PERIOD
-        } else {
-            TIM1_PERIOD - pct * 99
-        };
-        Self::set_compare(ccr2);
+        Self::set_compare(tim1::duty_to_ccr2(duty));
         Ok(())
     }
 }

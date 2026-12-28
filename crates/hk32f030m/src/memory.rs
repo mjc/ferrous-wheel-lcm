@@ -6,11 +6,11 @@ use core::fmt;
 
 /// Start address of HK32F030MF4P6 main flash (`0x0800_0000`).
 pub const FLASH_BASE: u32 = 0x0800_0000;
+const FLASH_SIZE_U32: u32 = 16_384;
 /// Total HK32F030MF4P6 main flash size (16 KiB).
-pub const FLASH_SIZE: usize = 16_384;
+pub const FLASH_SIZE: usize = FLASH_SIZE_U32 as usize;
 /// Exclusive end address of the 16 KiB main flash (`0x0800_4000`).
-#[allow(clippy::cast_possible_truncation)]
-pub const FLASH_END: u32 = FLASH_BASE + FLASH_SIZE as u32;
+pub const FLASH_END: u32 = FLASH_BASE + FLASH_SIZE_U32;
 /// Size of one HK32F030M flash erase/program page (128 bytes).
 pub const PAGE_SIZE: usize = 128;
 
@@ -123,4 +123,46 @@ pub const fn classify_range(start: u64, end: u64) -> MemoryArea {
         return MemoryArea::MainFlash;
     }
     MemoryArea::OutsideFlash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_range_enforces_option_bytes_precedence_and_bounds() {
+        assert_eq!(
+            classify_range(u64::from(FLASH_BASE), u64::from(FLASH_END)),
+            MemoryArea::MainFlash
+        );
+        assert_eq!(
+            classify_range(u64::from(OPT_BYTES_BASE), u64::from(OPT_BYTES_WORD_END)),
+            MemoryArea::OptionBytes
+        );
+        // Factory calibration immediately after OB5 is SystemMemory, not OptionBytes.
+        assert_eq!(
+            classify_range(u64::from(HSI_TRIM_ADDR), u64::from(HSI_TRIM_ADDR + 4)),
+            MemoryArea::SystemMemory
+        );
+        assert_eq!(
+            classify_range(u64::from(EEPROM_START), u64::from(EEPROM_END)),
+            MemoryArea::Eeprom
+        );
+        assert_eq!(
+            classify_range(u64::from(PERIPH_START), u64::from(PERIPH_START + 4)),
+            MemoryArea::Peripherals
+        );
+        assert_eq!(
+            classify_range(u64::from(SRAM_BASE), u64::from(SRAM_END)),
+            MemoryArea::OutsideFlash
+        );
+    }
+
+    #[test]
+    fn half_open_overlaps_treat_touching_endpoints_as_disjoint() {
+        assert!(!overlaps_u32(0, 4, 4, 8));
+        assert!(overlaps_u32(0, 5, 4, 8));
+        assert!(!overlaps_u64(0, 4, 4, 8));
+        assert!(overlaps_u64(3, 5, 4, 8));
+    }
 }

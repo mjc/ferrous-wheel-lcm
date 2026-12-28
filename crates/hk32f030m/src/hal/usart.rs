@@ -1,6 +1,8 @@
 //! Polled `USART1` driver implementing `embedded-io::Write`.
 
+use super::clock::Hsi32Clocks;
 use super::mmio::{read, write};
+pub use crate::regs::BaudDivider;
 use crate::regs::{USART1_BASE, usart1};
 use core::convert::Infallible;
 use embedded_io::{ErrorType, Write};
@@ -21,12 +23,14 @@ pub enum RxPoll {
 pub struct Usart1;
 
 impl Usart1 {
-    /// Configure `USART1` at `brr` (`278` = 115200 baud at 32 MHz PCLK) 8N1 TX+RX.
-    pub fn init(brr: u32) {
+    /// Configure `USART1` at a validated [`BaudDivider`] (`8N1` TX+RX).
+    ///
+    /// Requires `&Hsi32Clocks` so `PCLK = 32 MHz` is active before programming `BRR`.
+    pub fn init(_clocks: &Hsi32Clocks, brr: BaudDivider) {
         // SAFETY: loader-only `USART1` initialization after `USART1EN` clock gate.
         unsafe {
             write(USART1_BASE + usart1::CR1, 0);
-            write(USART1_BASE + usart1::BRR, brr);
+            write(USART1_BASE + usart1::BRR, brr.raw());
             write(USART1_BASE + usart1::CR1, usart1::CR1_ENABLE_TX_RX);
         }
     }

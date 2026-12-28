@@ -2,6 +2,7 @@
 
 use super::mmio::write;
 use crate::regs::{IWDG_BASE, IWDG_KEY_RELOAD, IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_KR, iwdg};
+pub use crate::regs::{IwdgPrescaler, IwdgReload};
 
 /// Software-controlled HK32F030M Independent Watchdog.
 ///
@@ -10,17 +11,18 @@ use crate::regs::{IWDG_BASE, IWDG_KEY_RELOAD, IWDG_KEY_START, IWDG_KEY_UNLOCK, I
 pub struct Watchdog;
 
 impl Watchdog {
-    /// Arm the software watchdog with `prescaler` (e.g. `iwdg::PR_DIV256`) and
-    /// 12-bit `reload` counter (e.g. `1335` for ~3.0 s at HK32's ~114 kHz LSI).
+    /// Arm the software watchdog with a validated [`IwdgPrescaler`] and
+    /// 12-bit [`IwdgReload`] counter (e.g. `Div256` + `1335` for ~3.0 s at
+    /// HK32's ~114 kHz LSI).
     ///
     /// Loader-only: dual-slot apps must only call [`Self::pet`].
     #[inline(never)]
-    pub fn start(prescaler: u32, reload: u32) {
+    pub fn start(prescaler: IwdgPrescaler, reload: IwdgReload) {
         // SAFETY: configures IWDG via documented software key sequence only.
         unsafe {
             write(IWDG_KR, IWDG_KEY_UNLOCK);
-            write(IWDG_BASE + iwdg::PR, prescaler);
-            write(IWDG_BASE + iwdg::RLR, reload);
+            write(IWDG_BASE + iwdg::PR, prescaler.raw());
+            write(IWDG_BASE + iwdg::RLR, reload.raw());
             write(IWDG_KR, IWDG_KEY_RELOAD);
             write(IWDG_KR, IWDG_KEY_START);
         }

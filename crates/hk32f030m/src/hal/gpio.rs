@@ -11,14 +11,29 @@ use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
 
 /// Zero-sized digital input pin (`PORT` = `GPIOx_BASE`, `PIN` in `0..=15`).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Input<const PORT: u32, const PIN: u8>;
 
 impl<const PORT: u32, const PIN: u8> Input<PORT, PIN> {
-    /// Construct a handle to this input pin.
+    const fn assert_valid() {
+        assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
+        assert!(PIN < 16, "GPIO pin index must be in 0..=15");
+    }
+
+    /// Construct a handle to this input pin (compile-time validated port & pin).
     #[must_use]
     pub const fn new() -> Self {
+        const {
+            Self::assert_valid();
+        }
         Self
+    }
+}
+
+impl<const PORT: u32, const PIN: u8> Default for Input<PORT, PIN> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -29,26 +44,52 @@ impl<const PORT: u32, const PIN: u8> ErrorType for Input<PORT, PIN> {
 impl<const PORT: u32, const PIN: u8> InputPin for Input<PORT, PIN> {
     #[inline]
     fn is_high(&mut self) -> Result<bool, Self::Error> {
-        // SAFETY: `PORT + GPIO_IDR` is a valid read-only GPIO input register.
+        const {
+            Self::assert_valid();
+        }
+        // SAFETY: `PORT + GPIO_IDR` is a compile-time validated read-only GPIO register.
         Ok(unsafe { read(PORT + GPIO_IDR) } & (1 << PIN) != 0)
     }
 
     #[inline]
     fn is_low(&mut self) -> Result<bool, Self::Error> {
-        // SAFETY: `PORT + GPIO_IDR` is a valid read-only GPIO input register.
+        const {
+            Self::assert_valid();
+        }
+        // SAFETY: `PORT + GPIO_IDR` is a compile-time validated read-only GPIO register.
         Ok(unsafe { read(PORT + GPIO_IDR) } & (1 << PIN) == 0)
     }
 }
 
-/// Zero-sized digital output pin (`PORT` = `GPIOx_BASE`, `PIN` in `0..=15`).
-#[derive(Clone, Copy, Debug, Default)]
+/// Zero-sized digital output pin (`PORT` = `GPIOx_BASE`, `PIN` in `0..=15`),
+/// compile-time guarded against protected SWD pins (`PB5`, `PD5`, `PA13`/`PA14`).
+#[derive(Clone, Copy, Debug)]
 pub struct Output<const PORT: u32, const PIN: u8>;
 
 impl<const PORT: u32, const PIN: u8> Output<PORT, PIN> {
-    /// Construct a handle to this output pin.
+    const fn assert_valid_non_swd() {
+        assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
+        assert!(PIN < 16, "GPIO pin index must be in 0..=15");
+        assert!(
+            is_swd_safe_1bit(PORT, 1 << PIN, 0),
+            "refusing to drive protected SWD pin as GPIO output"
+        );
+    }
+
+    /// Construct a handle to this output pin (compile-time checked against SWD pins).
     #[must_use]
     pub const fn new() -> Self {
+        const {
+            Self::assert_valid_non_swd();
+        }
         Self
+    }
+}
+
+impl<const PORT: u32, const PIN: u8> Default for Output<PORT, PIN> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -59,38 +100,52 @@ impl<const PORT: u32, const PIN: u8> ErrorType for Output<PORT, PIN> {
 impl<const PORT: u32, const PIN: u8> OutputPin for Output<PORT, PIN> {
     #[inline]
     fn set_low(&mut self) -> Result<(), Self::Error> {
-        // SAFETY: `PORT + GPIO_BRR` atomically resets only `PIN`.
+        const {
+            Self::assert_valid_non_swd();
+        }
+        // SAFETY: `PORT + GPIO_BRR` atomically resets only non-SWD `PIN`.
         unsafe { write(PORT + GPIO_BRR, 1 << PIN) };
         Ok(())
     }
 
     #[inline]
     fn set_high(&mut self) -> Result<(), Self::Error> {
-        // SAFETY: `PORT + GPIO_BSRR` atomically sets only `PIN`.
+        const {
+            Self::assert_valid_non_swd();
+        }
+        // SAFETY: `PORT + GPIO_BSRR` atomically sets only non-SWD `PIN`.
         unsafe { write(PORT + GPIO_BSRR, 1 << PIN) };
         Ok(())
     }
 }
 
-/// Atomically drive the pins in `MASK` (bits `0..=15`) high via `GPIOx_BSRR`.
+/// Atomically drive the non-SWD pins in `MASK` (bits `0..=15`) high via `GPIOx_BSRR`.
 #[inline]
 pub fn set_pins<const PORT: u32, const MASK: u32>() {
     const {
         assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
         assert!(MASK <= 0xffff, "BSRR set mask must only touch pins 0..=15");
+        assert!(
+            is_swd_safe_1bit(PORT, MASK, 0),
+            "refusing to set protected SWD pin via GPIOx_BSRR"
+        );
     }
-    // SAFETY: `PORT` is validated at compile time; `BSRR` sets only bits in `MASK`.
+    // SAFETY: `PORT` and SWD safety are validated at compile time.
     unsafe { write(PORT + GPIO_BSRR, MASK) };
 }
 
-/// Atomically drive the pins in `MASK` (bits `0..=15`) low via `GPIOx_BRR`.
+/// Atomically drive the non-SWD pins in `MASK` (bits `0..=15`) low via `GPIOx_BRR`.
 #[inline]
 pub fn reset_pins<const PORT: u32, const MASK: u32>() {
     const {
         assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
         assert!(MASK <= 0xffff, "BRR reset mask must only touch pins 0..=15");
+        assert!(
+            is_swd_safe_1bit(PORT, MASK, 0),
+            "refusing to reset protected SWD pin via GPIOx_BRR"
+        );
     }
-    // SAFETY: `PORT` is validated at compile time; `BRR` resets only bits in `MASK`.
+    // SAFETY: `PORT` and SWD safety are validated at compile time.
     unsafe { write(PORT + GPIO_BRR, MASK) };
 }
 

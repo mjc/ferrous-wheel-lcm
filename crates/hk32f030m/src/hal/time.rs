@@ -1,18 +1,22 @@
 //! Cortex-M0 `SysTick` 1 ms timer implementing `embedded-hal::delay::DelayNs`.
 
+use super::clock::Hsi32Clocks;
+pub use crate::regs::SysTickReload;
 use cortex_m::peripheral::SYST;
 use embedded_hal::delay::DelayNs;
 
 const SYST_CSR_COUNTFLAG: u32 = 1 << 16;
 const SYST_CSR_ENABLE_PROCESSOR_CLK: u32 = (1 << 2) | (1 << 0);
 
-/// Configure the Cortex-M0 `SysTick` timer with `reload` (e.g. `31_999` for 1 ms
-/// ticks at 32 MHz HSI) using the processor clock and no `SysTick` interrupt.
-pub fn init_systick(reload: u32) {
+/// Configure the Cortex-M0 `SysTick` timer with a validated 24-bit [`SysTickReload`]
+/// using the processor clock and no `SysTick` interrupt.
+///
+/// Requires `&Hsi32Clocks` so the reload divider matches the active 32 MHz `HCLK`.
+pub fn init_systick(_clocks: &Hsi32Clocks, reload: SysTickReload) {
     // SAFETY: single-owner bare-metal initialization of the Cortex-M0 SysTick block.
     unsafe {
         let syst = &*SYST::PTR;
-        syst.rvr.write(reload);
+        syst.rvr.write(reload.raw());
         syst.cvr.write(0);
         syst.csr.write(SYST_CSR_ENABLE_PROCESSOR_CLK);
     }

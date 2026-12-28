@@ -8,6 +8,7 @@ pub mod clock;
 pub mod flash;
 pub mod gpio;
 pub mod iwdg;
+#[doc(hidden)]
 pub mod mmio;
 pub mod system;
 pub mod tim1;
