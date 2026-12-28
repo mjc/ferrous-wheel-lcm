@@ -13,8 +13,8 @@
 //! - `0x11 [page: u8 (0..32), 128 B page]`: Upload one 128-byte page of the slot
 //! - `0x12 [crc16_be: 2 B]`: Verify all 32 pages + CRC-16 and arm local UART OTA
 //! - `0x13`: Query OTA progress (`[0x13, state, slot, pages_sent, req_slot, req_page, req_ver(4), confirm_ver(4)]`)
-//! - `0x20 [slot: u8]`: Arm a one-boot EEPROM slot request (`[0x20, status, seq]`)
-//! - `0x21`: Query boot-slot request state (`[0x21, state, slot, seq, ack_status, valid_mask]`)
+//! - `0x20 [slot: u8]`: Arm an app-side diagnostic slot switch (`[0x20, status, seq]`)
+//! - `0x21`: Query slot switch state (`[0x21, state, slot, seq, ack_status, valid_mask]`)
 //! - `0x22`: Cancel any armed or pending boot-slot request (`[0x22, 0]`)
 //! - `0x23`: Queue one read-only running-app identity query (`[0x23, status]`)
 //! - `0x24`: Query cached running-app identity (`[0x24, valid, slot, seq, version_le(4)]`)
@@ -56,7 +56,7 @@ mod state;
 
 use core::time::Duration;
 
-use lcm_protocol::recovery::{BOOT_SLOT_SET_LEN, RESPONSE_LEN};
+use lcm_protocol::recovery::{BOOT_SLOT_SWITCH_LEN, RESPONSE_LEN};
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::{BaudRate, UartDuplexMode, UartSession};
 
@@ -168,7 +168,7 @@ impl Worker for LcmBridgeWorker {
                     }
                 }
                 TxAction::BootSlot { seq } => {
-                    if let Some(frame) = tx_buf.get(..BOOT_SLOT_SET_LEN)
+                    if let Some(frame) = tx_buf.get(..BOOT_SLOT_SWITCH_LEN)
                         && let Ok(written) = uart.write(frame)
                     {
                         let _ = ctx.with_state_mut(|state| {
@@ -735,7 +735,8 @@ mod tests {
     #[test]
     fn boot_slot_commands_roundtrip() {
         use lcm_protocol::recovery::{
-            BOOT_SLOT_SET_LEN, BootSlotAck, BootSlotStatus, decode_boot_slot_set,
+            BOOT_SLOT_SWITCH_LEN, BootSlotAck, BootSlotStatus, SlotId,
+            decode_boot_slot_switch_slice,
         };
 
         let mut state = BridgeState::new();
@@ -772,10 +773,15 @@ mod tests {
         );
         assert_eq!(&reply[..3], &[CMD_BOOT_SLOT_SET, 0, 1]);
 
-        // Fresh app poll must NOT trigger BOOT_SLOT_SET
+        // Loader REQUEST must NOT trigger app-side BOOT_SLOT_SWITCH
         let mut tx = [0_u8; RESPONSE_LEN];
-        let app_poll = [0x02_u8, 1, 4, 0x40, 0x84, 3];
-        for b in app_poll {
+        let mut req = [0_u8; REQUEST_LEN];
+        req[2..7].copy_from_slice(&FRAME_PREFIX);
+        req[7] = 0;
+        req[8] = 31;
+        req[9..13].copy_from_slice(&3_u32.to_le_bytes());
+        assert!(seal_short_frame(&mut req));
+        for b in req {
             assert!(!state.push_rx_byte(b, &mut tx));
         }
         assert_eq!(
@@ -784,30 +790,23 @@ mod tests {
         );
         assert_eq!(reply[1], BootSlotState::Armed.id());
 
-        // Fresh loader REQUEST sends BOOT_SLOT_SET with matching slot & seq
-        let mut req = [0_u8; REQUEST_LEN];
-        req[2..7].copy_from_slice(&FRAME_PREFIX);
-        req[7] = 0;
-        req[8] = 31;
-        req[9..13].copy_from_slice(&3_u32.to_le_bytes());
-        assert!(seal_short_frame(&mut req));
+        // Fresh app poll sends BOOT_SLOT_SWITCH_B_FRAME inside the app's RX window
+        let app_poll = [0x02_u8, 1, 4, 0x40, 0x84, 3];
         let mut sent = false;
-        for b in req {
+        for b in app_poll {
             if state.push_rx_byte(b, &mut tx) {
                 sent = true;
             }
         }
         assert!(sent);
-        let frame: &[u8; BOOT_SLOT_SET_LEN] = tx[..BOOT_SLOT_SET_LEN].try_into().unwrap();
-        let decoded = decode_boot_slot_set(frame).expect("valid BOOT_SLOT_SET frame");
-        assert_eq!(decoded.slot, 1);
-        assert_eq!(decoded.seq, 1);
+        let decoded = decode_boot_slot_switch_slice(&tx[..BOOT_SLOT_SWITCH_LEN])
+            .expect("valid BOOT_SLOT_SWITCH frame");
+        assert_eq!(decoded, SlotId::B);
 
-        // Matching BOOT_SLOT_ACK confirms with valid_mask
+        // Matching BOOT_SLOT_ACK confirms with status=Switching and valid_mask
         let ack = BootSlotAck {
-            slot: 1,
-            seq: 1,
-            status: BootSlotStatus::Ok,
+            slot: SlotId::B,
+            status: BootSlotStatus::Switching,
             valid_mask: 0b11,
         }
         .encode();
@@ -825,10 +824,15 @@ mod tests {
                 BootSlotState::Confirmed.id(),
                 1,
                 1,
-                BootSlotStatus::Ok.as_u8(),
+                BootSlotStatus::Switching.as_u8(),
                 0b11
             ]
         );
+
+        // Subsequent app poll must NOT replay BOOT_SLOT_SWITCH once Confirmed.
+        for b in app_poll {
+            assert!(!state.push_rx_byte(b, &mut tx));
+        }
     }
 
     #[test]

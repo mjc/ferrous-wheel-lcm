@@ -21,11 +21,12 @@
 //! - `PD4`: 10-LED WS2812 status bar (GRB order)
 //! - `PD5`: `SWDIO` (strictly preserved)
 
-use crate::app::{App, AppPeripherals, AppPlatform, AppStep};
+use crate::app::{App, AppControl, AppPeripherals, AppPlatform, AppStep, SlotSwitchAction};
 #[cfg(not(feature = "bench-ota"))]
 use crate::signal::ActiveInput;
 use crate::signal::{ActiveHigh, ActiveLow, ActiveOutput};
 use core::convert::Infallible;
+use embedded_hal::delay::DelayNs;
 use embedded_hal::digital::{ErrorType, OutputPin};
 use hk32f030m::hal::{
     clock::{self, InheritedPeripherals, ResetCause},
@@ -39,8 +40,15 @@ use hk32f030m::hal::{
 };
 use hk32f030m::regs::{GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, Pin, PortConfig};
 use hk32f030m::{AhbClocks, AlternateFunction, Apb2Clocks, OutputSpeed, OutputType, PinMode, Pull};
-use lcm_core::{Headlight, HeadlightDrive, MAX_FRAME};
-use lcm_protocol::recovery::{APP_ID_REPLY_LEN, SLOT_SIZE, SlotId, verify_slot_identity};
+use lcm_core::{Headlight, MAX_FRAME};
+#[cfg(not(feature = "bench-ota"))]
+use lcm_protocol::recovery::SLOT_SIZE;
+#[cfg(feature = "bench-ota")]
+use lcm_protocol::recovery::{
+    APP_ID_FRAME_PREFIX, BOOT_SLOT_ACK_LEN, BOOT_SLOT_FRAME_PREFIX, BootSlotStatus, ImageVersion,
+    SLOTS_BASE, Slots,
+};
+use lcm_protocol::recovery::{APP_ID_REPLY_LEN, SlotId, verify_slot_identity};
 use vesc_protocol::push_short_frame_byte;
 
 #[cfg(any(
@@ -216,16 +224,15 @@ pub fn set_headlights(pwm: &Pwm100Hz, level: Headlight) {
     }
 
     gpio::reset_pins::<GPIOC_BASE, { PC6.bit() | PC7.bit() }>();
-    let duty = match level.drive() {
-        HeadlightDrive::Off => 0,
-        HeadlightDrive::Forward(pct) => {
-            enable_forward();
-            u16::from(pct.get())
-        }
-        HeadlightDrive::Reverse(pct) => {
-            enable_reverse();
-            u16::from(pct.get())
-        }
+    let pct = level.signed_percent();
+    let duty = if pct > 0 {
+        enable_forward();
+        u16::from(pct.unsigned_abs())
+    } else if pct < 0 {
+        enable_reverse();
+        u16::from(pct.unsigned_abs())
+    } else {
+        0
     };
     pwm.set_legacy_floatwheel_percent(duty);
 }
@@ -389,14 +396,35 @@ struct LcmBoard<'a> {
     slot: SlotId,
 }
 
+/// Bounded wait (`ms`) for an already-armed IWDG (~3.0 s nominal) to expire on
+/// a deliberate `bench-ota` switch to the older slot before recovering cleanly.
+#[cfg(feature = "bench-ota")]
+const WATCHDOG_FALLBACK_WAIT_MS: u32 = 5_000;
+
+#[cfg(feature = "bench-ota")]
+#[inline(never)]
+fn verify_flash_slot(slot: SlotId) -> Option<ImageVersion> {
+    #[expect(
+        unsafe_code,
+        reason = "read read-only dual-slot flash images and manifests"
+    )]
+    // SAFETY: `SLOTS_BASE..SLOTS_BASE + 2 * SLOT_SIZE` is mapped read-only
+    // internal flash holding application slots A and B and their manifests.
+    let slots = unsafe {
+        &*core::ptr::without_provenance::<Slots>(hk32f030m::hal::mmio::addr_to_usize(SLOTS_BASE))
+    };
+    verify_slot_identity(&[0u8; 32], slot, &slots[slot.index()]).map(|id| id.version)
+}
+
+#[cfg(not(feature = "bench-ota"))]
 #[inline(never)]
 fn read_own_slot_identity(slot: SlotId) -> Option<[u8; APP_ID_REPLY_LEN]> {
     #[expect(
         unsafe_code,
-        reason = "read this app's own read-only flash slot and manifest"
+        reason = "read this application slot's read-only flash body and manifest"
     )]
     // SAFETY: `slot.base()..slot.base() + SLOT_SIZE` is mapped read-only internal
-    // flash holding this executing application image and its manifest page.
+    // flash holding this running application slot and its manifest page.
     let slot_bytes = unsafe {
         &*core::ptr::without_provenance::<[u8; SLOT_SIZE]>(hk32f030m::hal::mmio::addr_to_usize(
             slot.base(),
@@ -437,9 +465,73 @@ impl AppPlatform for LcmBoard<'_> {
     }
 
     #[inline(never)]
-    fn send_app_identity(&mut self) {
-        if let Some(reply) = read_own_slot_identity(self.slot) {
-            let _ = write_bytes_timeout(&self.uart, self.tick, &reply, TX_TIMEOUT_MS);
+    fn handle_control(&mut self, control: AppControl) -> SlotSwitchAction {
+        #[cfg(not(feature = "bench-ota"))]
+        {
+            if matches!(control, AppControl::QueryIdentity)
+                && let Some(reply) = read_own_slot_identity(self.slot)
+            {
+                let _ = write_bytes_timeout(&self.uart, self.tick, &reply, TX_TIMEOUT_MS);
+            }
+            SlotSwitchAction::Continue
+        }
+        #[cfg(feature = "bench-ota")]
+        {
+            let mut reply = [0u8; APP_ID_REPLY_LEN];
+            reply[2] = APP_ID_FRAME_PREFIX[0];
+            reply[3] = APP_ID_FRAME_PREFIX[1];
+            reply[4] = APP_ID_FRAME_PREFIX[2];
+            reply[5] = APP_ID_FRAME_PREFIX[3];
+            let cur = verify_flash_slot(self.slot);
+            let (len, action) = match control {
+                AppControl::QueryIdentity => {
+                    let Some(version) = cur else {
+                        return SlotSwitchAction::Continue;
+                    };
+                    reply[6] = APP_ID_FRAME_PREFIX[4];
+                    reply[7] = self.slot.as_u8();
+                    reply[8..12].copy_from_slice(&version.to_le_bytes());
+                    (APP_ID_REPLY_LEN, SlotSwitchAction::Continue)
+                }
+                AppControl::SwitchSlot(target) => {
+                    let other = verify_flash_slot(self.slot.other());
+                    let valid_mask = (u8::from(cur.is_some()) << self.slot.as_u8())
+                        | (u8::from(other.is_some()) << self.slot.other().as_u8());
+                    let (status, action) = match cur {
+                        Some(_) if target == self.slot => {
+                            (BootSlotStatus::AlreadyRunning, SlotSwitchAction::Continue)
+                        }
+                        Some(c) => match other {
+                            Some(o) => {
+                                let target_is_newest = match self.slot {
+                                    SlotId::A => o.is_newer_than(Some(c)),
+                                    SlotId::B => !c.is_newer_than(Some(o)),
+                                };
+                                (
+                                    BootSlotStatus::Switching,
+                                    if target_is_newest {
+                                        SlotSwitchAction::SoftReset
+                                    } else {
+                                        SlotSwitchAction::WatchdogFallback
+                                    },
+                                )
+                            }
+                            None => (BootSlotStatus::InvalidSlot, SlotSwitchAction::Continue),
+                        },
+                        None => (BootSlotStatus::InvalidSlot, SlotSwitchAction::Continue),
+                    };
+                    reply[6] = BOOT_SLOT_FRAME_PREFIX[4];
+                    reply[7] = target.as_u8();
+                    reply[8] = status.as_u8();
+                    reply[9] = valid_mask;
+                    (BOOT_SLOT_ACK_LEN, action)
+                }
+            };
+            if let Some(frame) = reply.get_mut(..len) {
+                let _ = vesc_protocol::seal_short_frame(frame);
+                let _ = write_bytes_timeout(&self.uart, self.tick, frame, TX_TIMEOUT_MS);
+            }
+            action
         }
     }
 }
@@ -486,7 +578,15 @@ fn run_app_for_slot(slot: SlotId) -> ! {
         match app.step(&mut board, &mut io, &mut frame) {
             AppStep::Continue => {}
             AppStep::Shutdown => power_off(&board.pwm),
-            AppStep::SoftReset => system::sys_reset(),
+            AppStep::SoftReset => {
+                // Allow the final UART reply bytes to finish shifting out before reset.
+                io.delay.delay_ms(2);
+                system::sys_reset()
+            }
+            AppStep::WatchdogFallback => {
+                #[cfg(feature = "bench-ota")]
+                io.delay.delay_ms(WATCHDOG_FALLBACK_WAIT_MS);
+            }
         }
     }
 }

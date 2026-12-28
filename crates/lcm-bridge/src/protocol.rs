@@ -30,9 +30,9 @@ pub const CMD_OTA_PAGE: u8 = 0x11;
 pub const CMD_OTA_ARM: u8 = 0x12;
 /// Command ID: query local UART OTA state and counters.
 pub const CMD_OTA_STATUS: u8 = 0x13;
-/// Command ID: arm a one-boot slot preference (`[0x20, slot: u8]`).
+/// Command ID: arm an app-side diagnostic slot switch (`[0x20, slot: u8]`).
 pub const CMD_BOOT_SLOT_SET: u8 = 0x20;
-/// Command ID: query one-boot slot selection state
+/// Command ID: query slot switch state
 /// (`[0x21, state, slot, seq, ack_status, valid_mask]`).
 pub const CMD_BOOT_SLOT_STATUS: u8 = 0x21;
 /// Command ID: cancel any armed or pending boot-slot request (`[0x22]`).
@@ -268,7 +268,7 @@ pub(crate) enum RecoveryEvent {
     InvalidRequest(RawHeader),
     /// Valid loader completion confirmation after committing and verifying the slot.
     Confirm(Confirmation),
-    /// Valid loader acknowledgement for a one-boot EEPROM slot request.
+    /// Valid `bench-ota` app acknowledgement for a diagnostic slot switch request.
     BootSlotAck(BootSlotAck),
     /// Valid running-app identity reply carrying verified manifest version and slot.
     AppId(AppIdentity),

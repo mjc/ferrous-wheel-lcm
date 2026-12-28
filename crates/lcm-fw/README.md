@@ -111,28 +111,11 @@ xtask          Firmware builds, size reports and update commands
 | Loader (`lcm-loader`) | `0x0800_0000` | 8192 B | last 32 B key | <= 8160 B |
 | Slot A (`lcm-a`) | `0x0800_2000` | 4096 B | last 128 B manifest | <= 3968 B |
 | Slot B (`lcm-b`) | `0x0800_3000` | 4096 B | last 128 B manifest | <= 3968 B |
-| Data EEPROM boot pref | `0x0C00_01BF` | 1 B | final byte of 448 B EEPROM | 1 B |
 
 1. **Dual-slot boot**: `lcm-loader` checks `RCC_CSR`, initializes clocks and
    peripherals, keeps `PC5` LOW and `PB5`/`PD5` intact, and selects the newest
    verified slot using wrapping 32-bit versions (`1..=u32::MAX`, forward window
-   `1..=2^31 - 1`).
-   A 1-byte high-Hamming-distance one-boot code (`0x3C` = Slot A, `0xC3` =
-   Slot B, all other 254 values default) at `0x0C00_01BF` is consumed via erase
-   on normal boot only; the lower 447 bytes (`0x0C00_0000..0x0C00_01BF`, e.g.
-   ALCM settings) stay untouched.
-   Only `lcm-loader` writes EEPROM (via `FLASH->ECR` `EEPROM_ER`/`EEPROM_BPG`,
-   verified against `surfdado/floatwheel` `5e64fdc21` `HK32F030Mxx_Library_V1.1.6`),
-   skipping unchanged duplicate writes, erasing and verifying an erased NVM
-   value (`0xFF` or `0xAA`) before programming a new code, confirming via
-   readback before ACK, and refusing writes when `FLASH_WRPR != 0xFFFF_0000`
-   on production builds. Apps never unlock flash or touch `FLASH_ECR`.
-   An invalid/missing target, torn/corrupt byte, un-clearable erase error,
-   OTA install, `IWDGRSTF` reset, or manual 1.5–4.0 s fallback all revert
-   safely to default newest/fallback boot selection. On `IWDGRSTF` recovery,
-   the loader ignores and discards any pending EEPROM byte (when authorized)
-   and rejects `BOOT_SLOT_SET` requests during watchdog maintenance; manual
-   1.5–4.0 s fallback overrides it for that boot without erasing it.
+   `1..=2^31 - 1`). Neither the loader nor the apps touch data EEPROM.
 2. **IWDG auto-fallback**: when a fallback slot exists, the loader arms the
    independent watchdog (~3 s at `PR = /256`, `RLR = 1335`). If `IWDGRSTF` is
    set on the next reset, the loader boots the older slot without arming `IWDG`.
@@ -168,6 +151,15 @@ xtask          Firmware builds, size reports and update commands
 - On `APP_ID_QUERY_FRAME`, the running app verifies its own flash slot and
   manifest (read-only, no loader change needed) and replies with its slot
   and nonzero version. Generic polls never grant identity or shutdown safety.
+- In `bench-ota` builds only, `BOOT_SLOT_SWITCH_A_FRAME` and
+  `BOOT_SLOT_SWITCH_B_FRAME` verify both flash slots and RFC 1982 version
+  ordering, reply with `BootSlotAck`, and leave flash, EEPROM, `RCC_CSR`, and
+  `IWDG` configuration untouched. Requesting the running slot is a no-op;
+  invalid or single-slot targets are rejected; switching to the newest valid
+  slot triggers `SYSRESETREQ`; switching to the older valid slot waits up to
+  5 s without petting `IWDG` so an already-armed watchdog resets into the
+  older slot while an unarmed watchdog recovers cleanly to the foreground loop.
+  Production builds ignore switch frames completely.
 - With Refloat telemetry, `Display` drives direction/brightness, battery or
   duty bar, fault red bar, and alarm buzzer cadence.
 - Shutdown requires releasing `PC3` and then holding it through 31 consecutive

@@ -1,31 +1,33 @@
-//! Bridge state machine for loader-backed one-boot A/B slot selection.
+//! Bridge state machine for app-driven diagnostic `bench-ota` A/B slot switching.
 
-use lcm_protocol::recovery::{BOOT_SLOT_SET_LEN, BootSlotAck, BootSlotSet, BootSlotStatus, SlotId};
+use lcm_protocol::recovery::{
+    BOOT_SLOT_SWITCH_LEN, BootSlotAck, BootSlotStatus, SlotId, boot_slot_switch_frame,
+};
 use vesc_protocol::wire_enum;
 use vescpkg_rs::SystemInstant;
 
 const UNSET_SLOT: u8 = 0xff;
 const UNSET_STATUS: u8 = 0xff;
-/// Maximum `BOOT_SLOT_SET` transmissions on consecutive fresh loader polls
-/// before concluding the loader does not support boot-slot selection.
+/// Maximum `BOOT_SLOT_SWITCH` transmissions on consecutive fresh app polls
+/// before concluding the running app does not support slot switching.
 const MAX_BOOT_SLOT_ATTEMPTS: u8 = 3;
 /// Maximum lifetime of an armed or in-flight boot-slot request on the bridge (seconds).
 pub(crate) const BOOT_SLOT_TTL_SECS: f32 = 15.0;
 
 wire_enum! {
-    /// State of the bridge's one-boot slot selection request.
+    /// State of the bridge's app-side slot switch request.
     pub enum BootSlotState {
         /// No boot-slot request active.
         Idle = 0,
-        /// Armed; waiting for a fresh `lcm-loader` `REQUEST` poll.
+        /// Armed; waiting for a fresh CRC-checked app poll.
         Armed = 1,
-        /// Sent `BOOT_SLOT_SET` on UART; waiting for matching `BOOT_SLOT_ACK`.
+        /// Sent `BOOT_SLOT_SWITCH` on UART; waiting for matching `BOOT_SLOT_ACK`.
         Sent = 2,
-        /// Loader confirmed EEPROM write and readback (`BootSlotStatus::Ok`).
+        /// App accepted the request (`Switching` or `AlreadyRunning`).
         Confirmed = 3,
-        /// Loader rejected the request (`InvalidSlot`, `WriteProtected`, or `WriteFailed`).
+        /// App rejected the request (`InvalidSlot`).
         Rejected = 4,
-        /// Loader sent multiple `REQUEST` polls after `BOOT_SLOT_SET` with no ack.
+        /// App sent multiple polls after `BOOT_SLOT_SWITCH` with no ack.
         Unsupported = 5,
     }
 }
@@ -37,7 +39,7 @@ impl BootSlotState {
         self.id()
     }
 
-    /// Return `true` while waiting for a loader poll or acknowledgement.
+    /// Return `true` while waiting for an app poll or acknowledgement.
     #[must_use]
     pub const fn is_active(self) -> bool {
         match self {
@@ -47,7 +49,7 @@ impl BootSlotState {
     }
 }
 
-/// Compact mutable phase for one-boot slot selection.
+/// Compact mutable phase for app-side slot switching.
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum BootSlotPhase {
@@ -66,6 +68,7 @@ enum BootSlotPhase {
     Confirmed {
         slot: SlotId,
         seq: u8,
+        status: BootSlotStatus,
         valid_mask: u8,
     },
     Rejected {
@@ -90,7 +93,7 @@ pub(crate) struct BootSlotSnapshot {
     pub(crate) valid_mask: u8,
 }
 
-/// Loader-backed one-boot slot request controller.
+/// App-poll-driven diagnostic slot switch controller.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct BootSlotRequest {
     phase: BootSlotPhase,
@@ -117,7 +120,7 @@ impl BootSlotRequest {
         })
     }
 
-    /// Return `true` while actively waiting for a loader poll or ack.
+    /// Return `true` while actively waiting for an app poll or ack.
     #[must_use]
     pub(crate) const fn is_active(&self) -> bool {
         match self.phase {
@@ -155,7 +158,7 @@ impl BootSlotRequest {
         self.phase = BootSlotPhase::Idle;
     }
 
-    /// Arm a new one-boot slot selection request, returning its nonzero sequence byte.
+    /// Arm a new app-side slot switch request, returning its nonzero sequence byte.
     pub(crate) fn arm(&mut self, slot: SlotId, armed_at: SystemInstant) -> u8 {
         let mut seq = self.next_seq.wrapping_add(1);
         if seq == 0 {
@@ -198,12 +201,13 @@ impl BootSlotRequest {
             BootSlotPhase::Confirmed {
                 slot,
                 seq,
+                status,
                 valid_mask,
             } => BootSlotSnapshot {
                 state: BootSlotState::Confirmed,
                 slot: slot.as_u8(),
                 seq,
-                ack_status: BootSlotStatus::Ok.as_u8(),
+                ack_status: status.as_u8(),
                 valid_mask,
             },
             BootSlotPhase::Rejected {
@@ -228,12 +232,12 @@ impl BootSlotRequest {
         }
     }
 
-    /// Called on a freshly decoded `lcm-loader` `REQUEST` poll when no OTA is active.
+    /// Called on a freshly decoded CRC-checked app poll when no OTA is active.
     ///
-    /// Encodes a 12-byte `BOOT_SLOT_SET` frame into `tx_buf` and returns its `seq`
-    /// for deferred transmission accounting, or marks the loader `Unsupported` after
-    /// [`MAX_BOOT_SLOT_ATTEMPTS`] unanswered polls.
-    pub(crate) fn on_loader_request(&mut self, tx_buf: &mut [u8]) -> Option<u8> {
+    /// Copies the pre-sealed 10-byte `BOOT_SLOT_SWITCH` frame into `tx_buf` and
+    /// returns its `seq` for deferred transmission accounting, or marks the app
+    /// `Unsupported` after [`MAX_BOOT_SLOT_ATTEMPTS`] unanswered polls.
+    pub(crate) fn on_app_poll(&mut self, tx_buf: &mut [u8]) -> Option<u8> {
         let (slot, seq) = match self.phase {
             BootSlotPhase::Armed { slot, seq, .. } => (slot, seq),
             BootSlotPhase::Sent {
@@ -253,19 +257,15 @@ impl BootSlotRequest {
             | BootSlotPhase::Rejected { .. }
             | BootSlotPhase::Unsupported { .. } => return None,
         };
-        let (frame, _) = tx_buf.split_first_chunk_mut::<BOOT_SLOT_SET_LEN>()?;
-        BootSlotSet {
-            slot: slot.as_u8(),
-            seq,
-        }
-        .encode_into(frame);
+        let (frame, _) = tx_buf.split_first_chunk_mut::<BOOT_SLOT_SWITCH_LEN>()?;
+        frame.copy_from_slice(boot_slot_switch_frame(slot));
         Some(seq)
     }
 
-    /// Record a completed UART write of `BOOT_SLOT_SET` for `seq`.
+    /// Record a completed UART write of `BOOT_SLOT_SWITCH` for `seq`.
     /// Stale completions are ignored.
     pub(crate) fn record_sent(&mut self, seq: u8, written: usize) {
-        if written != BOOT_SLOT_SET_LEN {
+        if written != BOOT_SLOT_SWITCH_LEN {
             return;
         }
         self.phase = match self.phase {
@@ -294,7 +294,7 @@ impl BootSlotRequest {
         };
     }
 
-    /// Process a freshly decoded `BOOT_SLOT_ACK` frame from `lcm-loader`.
+    /// Process a freshly decoded `BOOT_SLOT_ACK` frame from a `bench-ota` app.
     pub(crate) fn on_ack(&mut self, ack: BootSlotAck) {
         let (slot, seq) = match self.phase {
             BootSlotPhase::Sent { slot, seq, .. } => (slot, seq),
@@ -304,19 +304,22 @@ impl BootSlotRequest {
             | BootSlotPhase::Rejected { .. }
             | BootSlotPhase::Unsupported { .. } => return,
         };
-        if ack.seq != seq || ack.slot != slot.as_u8() {
+        if ack.slot != slot {
             return;
         }
         self.phase = match ack.status {
-            BootSlotStatus::Ok => BootSlotPhase::Confirmed {
+            BootSlotStatus::Switching | BootSlotStatus::AlreadyRunning => {
+                BootSlotPhase::Confirmed {
+                    slot,
+                    seq,
+                    status: ack.status,
+                    valid_mask: ack.valid_mask,
+                }
+            }
+            BootSlotStatus::InvalidSlot => BootSlotPhase::Rejected {
                 slot,
                 seq,
-                valid_mask: ack.valid_mask,
-            },
-            status => BootSlotPhase::Rejected {
-                slot,
-                seq,
-                status,
+                status: ack.status,
                 valid_mask: ack.valid_mask,
             },
         };
@@ -326,10 +329,10 @@ impl BootSlotRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lcm_protocol::recovery::{RESPONSE_LEN, decode_boot_slot_set};
+    use lcm_protocol::recovery::{RESPONSE_LEN, decode_boot_slot_switch_slice};
 
     #[test]
-    fn arms_retries_and_marks_unresponsive_loader_unsupported() {
+    fn arms_retries_and_marks_unresponsive_app_unsupported() {
         let now = SystemInstant::from_ticks(10);
         let mut req = BootSlotRequest::new();
         let seq = req.arm(SlotId::B, now);
@@ -339,13 +342,12 @@ mod tests {
 
         let mut tx = [0_u8; RESPONSE_LEN];
         for expected_attempt in 1..=MAX_BOOT_SLOT_ATTEMPTS {
-            let out_seq = req.on_loader_request(&mut tx).expect("should transmit");
+            let out_seq = req.on_app_poll(&mut tx).expect("should transmit");
             assert_eq!(out_seq, seq);
-            let frame: &[u8; BOOT_SLOT_SET_LEN] = tx[..BOOT_SLOT_SET_LEN].try_into().unwrap();
-            let decoded = decode_boot_slot_set(frame).expect("valid BOOT_SLOT_SET");
-            assert_eq!(decoded.slot, 1);
-            assert_eq!(decoded.seq, seq);
-            req.record_sent(out_seq, BOOT_SLOT_SET_LEN);
+            let decoded = decode_boot_slot_switch_slice(&tx[..BOOT_SLOT_SWITCH_LEN])
+                .expect("valid BOOT_SLOT_SWITCH");
+            assert_eq!(decoded, SlotId::B);
+            req.record_sent(out_seq, BOOT_SLOT_SWITCH_LEN);
             assert_eq!(req.snapshot().state, BootSlotState::Sent);
             assert!(matches!(
                 req.phase,
@@ -353,8 +355,8 @@ mod tests {
             ));
         }
 
-        // Next fresh loader poll with no ack concludes loader is unsupported.
-        assert_eq!(req.on_loader_request(&mut tx), None);
+        // Next fresh app poll with no ack concludes app does not support slot switching.
+        assert_eq!(req.on_app_poll(&mut tx), None);
         assert_eq!(req.snapshot().state, BootSlotState::Unsupported);
     }
 
@@ -368,76 +370,81 @@ mod tests {
         req.expire_if_stale(BOOT_SLOT_TTL_SECS);
         assert_eq!(req.snapshot().state, BootSlotState::Idle);
         let mut tx = [0_u8; RESPONSE_LEN];
-        assert_eq!(req.on_loader_request(&mut tx), None);
+        assert_eq!(req.on_app_poll(&mut tx), None);
 
         // Next request after expiry uses a fresh sequence number.
         let seq2 = req.arm(SlotId::A, now);
         assert_eq!(seq2, seq + 1);
-        assert_eq!(req.on_loader_request(&mut tx), Some(seq2));
-        req.record_sent(seq2, BOOT_SLOT_SET_LEN);
+        assert_eq!(req.on_app_poll(&mut tx), Some(seq2));
+        req.record_sent(seq2, BOOT_SLOT_SWITCH_LEN);
         req.expire_if_stale(BOOT_SLOT_TTL_SECS + 1.0);
         assert_eq!(req.snapshot().state, BootSlotState::Idle);
     }
 
     #[test]
-    fn ignores_stale_seq_and_records_confirmed_and_rejected_acks() {
+    fn ignores_unsolicited_or_wrong_slot_acks_and_records_switching_noop_and_invalid() {
         let mut req = BootSlotRequest::new();
         let seq1 = req.arm(SlotId::A, SystemInstant::from_ticks(0));
         let mut tx = [0_u8; RESPONSE_LEN];
+        // Unsolicited ACK while still Armed is ignored.
         req.on_ack(BootSlotAck {
-            slot: 0,
-            seq: seq1,
-            status: BootSlotStatus::Ok,
+            slot: SlotId::A,
+            status: BootSlotStatus::Switching,
             valid_mask: 0b11,
         });
         assert_eq!(req.snapshot().state, BootSlotState::Armed);
-        assert_eq!(req.on_loader_request(&mut tx), Some(seq1));
-        req.record_sent(seq1, BOOT_SLOT_SET_LEN);
+        assert_eq!(req.on_app_poll(&mut tx), Some(seq1));
+        req.record_sent(seq1, BOOT_SLOT_SWITCH_LEN);
 
-        // Wrong seq or wrong slot is ignored.
+        // Wrong slot is ignored.
         req.on_ack(BootSlotAck {
-            slot: 0,
-            seq: seq1.wrapping_add(1),
-            status: BootSlotStatus::Ok,
-            valid_mask: 0b11,
-        });
-        req.on_ack(BootSlotAck {
-            slot: 1,
-            seq: seq1,
-            status: BootSlotStatus::Ok,
+            slot: SlotId::B,
+            status: BootSlotStatus::Switching,
             valid_mask: 0b11,
         });
         assert_eq!(req.snapshot().state, BootSlotState::Sent);
 
-        // Matching Ok confirms with valid_mask.
+        // Matching Switching confirms and stops further retransmissions.
         req.on_ack(BootSlotAck {
-            slot: 0,
-            seq: seq1,
-            status: BootSlotStatus::Ok,
+            slot: SlotId::A,
+            status: BootSlotStatus::Switching,
             valid_mask: 0b11,
         });
         let snap = req.snapshot();
         assert_eq!(snap.state, BootSlotState::Confirmed);
         assert_eq!(snap.slot, 0);
         assert_eq!(snap.seq, seq1);
-        assert_eq!(snap.ack_status, BootSlotStatus::Ok.as_u8());
+        assert_eq!(snap.ack_status, BootSlotStatus::Switching.as_u8());
         assert_eq!(snap.valid_mask, 0b11);
+        assert_eq!(req.on_app_poll(&mut tx), None);
 
-        // Next request increments seq and records rejection cleanly.
-        let seq2 = req.arm(SlotId::B, SystemInstant::from_ticks(1));
-        assert_ne!(seq2, seq1);
-        assert_eq!(req.on_loader_request(&mut tx), Some(seq2));
-        req.record_sent(seq2, BOOT_SLOT_SET_LEN);
+        // AlreadyRunning also transitions to Confirmed with ack_status=AlreadyRunning.
+        let seq2 = req.arm(SlotId::A, SystemInstant::from_ticks(1));
+        assert_eq!(req.on_app_poll(&mut tx), Some(seq2));
+        req.record_sent(seq2, BOOT_SLOT_SWITCH_LEN);
         req.on_ack(BootSlotAck {
-            slot: 1,
-            seq: seq2,
+            slot: SlotId::A,
+            status: BootSlotStatus::AlreadyRunning,
+            valid_mask: 0b11,
+        });
+        let snap2 = req.snapshot();
+        assert_eq!(snap2.state, BootSlotState::Confirmed);
+        assert_eq!(snap2.ack_status, BootSlotStatus::AlreadyRunning.as_u8());
+        assert_eq!(snap2.valid_mask, 0b11);
+
+        // InvalidSlot transitions to Rejected with valid_mask.
+        let seq3 = req.arm(SlotId::B, SystemInstant::from_ticks(2));
+        assert_eq!(req.on_app_poll(&mut tx), Some(seq3));
+        req.record_sent(seq3, BOOT_SLOT_SWITCH_LEN);
+        req.on_ack(BootSlotAck {
+            slot: SlotId::B,
             status: BootSlotStatus::InvalidSlot,
             valid_mask: 0b01,
         });
-        let snap2 = req.snapshot();
-        assert_eq!(snap2.state, BootSlotState::Rejected);
-        assert_eq!(snap2.ack_status, BootSlotStatus::InvalidSlot.as_u8());
-        assert_eq!(snap2.valid_mask, 0b01);
+        let snap3 = req.snapshot();
+        assert_eq!(snap3.state, BootSlotState::Rejected);
+        assert_eq!(snap3.ack_status, BootSlotStatus::InvalidSlot.as_u8());
+        assert_eq!(snap3.valid_mask, 0b01);
     }
 
     #[test]
@@ -445,7 +452,7 @@ mod tests {
         let mut req = BootSlotRequest::new();
         let seq1 = req.arm(SlotId::A, SystemInstant::from_ticks(0));
         let mut tx = [0_u8; RESPONSE_LEN];
-        assert_eq!(req.on_loader_request(&mut tx), Some(seq1));
+        assert_eq!(req.on_app_poll(&mut tx), Some(seq1));
         req.record_sent(seq1, 0);
         assert_eq!(req.snapshot().state, BootSlotState::Armed);
 

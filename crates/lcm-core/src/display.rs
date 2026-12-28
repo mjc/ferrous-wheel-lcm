@@ -104,30 +104,27 @@ fn scale_q16_nonzero(intensity: u8, scale_q16: u16) -> u8 {
     if intensity == 0 || scale_q16 == 0 {
         return 0;
     }
-    // `(u8 * u16) >> 16 <= (255 * 65_535) >> 16 == 254`, so `try_from` is
-    // infallible by bit width and LLVM elides the fallback branch.
-    u8::try_from((u32::from(intensity) * u32::from(scale_q16)) >> 16)
-        .unwrap_or(u8::MAX)
-        .max(1)
+    // `(u8 * u16) >> 16 <= (255 * 65_535) >> 16 == 254`, always fits in `u8`.
+    ((u32::from(intensity) * u32::from(scale_q16)) >> 16).to_le_bytes()[0].max(1)
 }
 
 /// Scale an 8-bit color channel by `scale` with exact endpoints (`scale_channel(x, 255) == x`).
 #[inline(always)]
 fn scale_channel(value: u8, scale: u8) -> u8 {
     let factor = u16::from(scale) + u16::from(scale >> 7);
-    u8::try_from((u16::from(value) * factor) >> 8).unwrap_or(u8::MAX)
+    ((u16::from(value) * factor) >> 8).to_le_bytes()[0]
 }
 
 /// Exact `value / 10` for `u8` without triggering `__aeabi_uidiv` on Cortex-M0.
 #[inline(always)]
 fn div_by_10(value: u8) -> u8 {
-    u8::try_from((u32::from(value) * 205) >> 11).unwrap_or(u8::MAX)
+    ((u32::from(value) * 205) >> 11).to_le_bytes()[0]
 }
 
 /// Exact `value / 3` for `u8` without triggering `__aeabi_uidiv` on Cortex-M0.
 #[inline(always)]
 fn div_by_3(value: u8) -> u8 {
-    u8::try_from((u32::from(value) * 171) >> 9).unwrap_or(u8::MAX)
+    ((u32::from(value) * 171) >> 9).to_le_bytes()[0]
 }
 
 /// Validated brightness levels derived from one telemetry frame.
@@ -145,8 +142,8 @@ impl Brightness {
         Self {
             ride: b.riding(),
             idle: b.idle(),
-            bar_intensity: u8::try_from((u32::from(b.status().get()) * 5_223) >> 11)
-                .unwrap_or(u8::MAX),
+            // `b.status().get() <= 100`, so `(status * 5_223) >> 11 <= 255`.
+            bar_intensity: ((u32::from(b.status().get()) * 5_223) >> 11).to_le_bytes()[0],
         }
     }
 }
@@ -225,13 +222,19 @@ impl BarPattern {
             } => paint_gauge(pixels, count, lead_q16, color, intensity),
             Self::Footpads { pads, color, scale } => {
                 let rgb = color.to_rgb(scale_channel(intensity, scale));
-                let (start, end) = match pads {
-                    FootpadState::None => return,
-                    FootpadState::Left => (0, HALF_BAR_PIXELS),
-                    FootpadState::Right => (HALF_BAR_PIXELS, BAR_PIXELS),
-                    FootpadState::Both => (0, BAR_PIXELS),
+                let start = if matches!(pads, FootpadState::Right) {
+                    HALF_BAR_PIXELS
+                } else {
+                    0
                 };
-                if let Some(slice) = pixels.get_mut(start..end) {
+                let end = if matches!(pads, FootpadState::Left) {
+                    HALF_BAR_PIXELS
+                } else {
+                    BAR_PIXELS
+                };
+                if !pads.is_clear()
+                    && let Some(slice) = pixels.get_mut(start..end)
+                {
                     slice.fill(rgb);
                 }
             }
@@ -261,11 +264,12 @@ fn footpad_fade_scale(motion: Motion, erpm: i32) -> Option<u8> {
     if abs_erpm <= FOOTPAD_FADE_START_ERPM {
         return Some(255);
     }
-    // Exact `(abs_erpm - 250) / 25` without `__aeabi_uidiv` on Cortex-M0.
-    (abs_erpm < FOOTPAD_FADE_END_ERPM)
-        .then(|| usize::try_from(((abs_erpm - FOOTPAD_FADE_START_ERPM) * 5_243) >> 17).ok())
-        .flatten()
-        .and_then(|step| FOOTPAD_FADE_RECIP.get(step).copied())
+    // Exact `(abs_erpm - 250) / 25` (`0..=8`) without `__aeabi_uidiv` on Cortex-M0.
+    if abs_erpm >= FOOTPAD_FADE_END_ERPM {
+        return None;
+    }
+    let step = (((abs_erpm - FOOTPAD_FADE_START_ERPM) * 5_243) >> 17).to_le_bytes()[0];
+    FOOTPAD_FADE_RECIP.get(usize::from(step)).copied()
 }
 
 /// Select the fractional leading-LED battery bar from the exact pack percentage

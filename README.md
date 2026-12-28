@@ -108,14 +108,16 @@ so the last confirmed write alone cannot tell you which slot is running.
 Updated apps also answer a read-only identity query (`Running vN · Slot A/B`)
 from their own verified flash manifest without updating the loader. Legacy
 and stock firmware ignore the query and stay unknown.
-**Next boot** writes a one-boot code (`0x3C`/`0xC3`) to the last byte of
-the HK32 data EEPROM (`0x0C00_01BF`), leaving the lower 447 bytes untouched.
-It requires both the updated `lcm-loader` (flashed via ST-Link) and the
-updated `lcm-bridge` `.vescpkg` on the controller. Older loaders or bridges
-report that an update is needed. The choice requires confirmation, expires
-after 15 s if no loader replies, is confirmed only after loader readback,
-consumed on that single boot, and overridden by OTA updates, watchdog
-fallback, or manual button fallback.
+**Next boot** switches between two valid slots on `bench-ota` apps without
+upgrading `lcm-loader` or writing flash or EEPROM. After you confirm, the
+bridge asks the running app at its next poll. The app verifies both slots
+and their wrapping version order: switching to the newest slot issues a
+normal reset (`SYSRESETREQ`), and switching to the older slot stops petting
+the already-armed watchdog (with a 5 s bounded wait so it recovers cleanly
+if the watchdog is not armed). The tab confirms the switch only after a
+fresh identity reply matches the target slot. Production apps ignore the
+switch frame. If an older slot runs an app without switch support, use
+**Restart to newest** or power-cycle the board to return to the newest slot.
 
 To test the tab without hardware, use Qt Quick Test with the VESC mocks
 in this repository. With `qmltestrunner` on your path, run

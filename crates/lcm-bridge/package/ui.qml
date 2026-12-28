@@ -13,15 +13,21 @@ Rectangle {
     readonly property var commands: VescIf.commands()
     property bool connected: VescIf.isPortConnected()
 
-    // Next boot sends CMD_BOOT_SLOT_SET/STATUS; selectedSlot updates only on
-    // loader readback confirmation, never on app polls or optimistic clicks.
+    // Next boot asks a bench-ota app via CMD_BOOT_SLOT_SET/STATUS; selectedSlot
+    // updates only after a fresh verified AppIdentity confirms the target slot.
     property int selectedSlot: -1
     property int bootSlotConfirm: -1
     property int bootSlotTarget: -1
     property int bootSlotSeq: 0
     property int bootSlotValidMask: -1
+    property int bootSlotPrevSlot: -1
+    property bool bootSlotSeenApp: false
     property bool bootSlotSeenLoader: false
     property bool bootSlotPing: false
+    property bool bootSlotVerifyNeedApp: false
+    property bool bootSlotVerifyIsSwitching: false
+    property bool bootSlotOfferReboot: false
+    property bool rebootNewestSent: false
     property string bootSlotNotice
     property bool bootSlotError: false
     property double nextRebootAt: 0
@@ -43,13 +49,18 @@ Rectangle {
         if (busy || !connected || !bridgeReady || confirming || (slot !== 0 && slot !== 1)) return
         if (bootSlotInvalid(slot)) return
         bootSlotConfirm = -1
+        bootSlotPrevSlot = runningSlot
         selectedSlot = -1
         clearAppId()
         phase = "bootSlot"
         bootSlotTarget = slot
         bootSlotSeq = 0
+        bootSlotSeenApp = false
         bootSlotSeenLoader = false
         bootSlotPing = false
+        bootSlotVerifyNeedApp = false
+        bootSlotVerifyIsSwitching = false
+        bootSlotOfferReboot = false
         bootSlotError = false
         bootSlotNotice = "Sending…"
         attempts = 0
@@ -59,14 +70,43 @@ Rectangle {
         deadline = Date.now() + 15000
         nextPoll = 0
     }
-    function finishBootSlot(text, error) {
+    function startRebootNewest() {
+        if (busy || !connected || !bridgeReady || confirming) return
+        bootSlotConfirm = -1
+        bootSlotPrevSlot = runningSlot
+        selectedSlot = -1
+        clearAppId()
+        phase = "rebootNewest"
+        bootSlotTarget = -1
+        bootSlotSeq = 0
+        bootSlotSeenLoader = false
+        rebootNewestSent = false
+        bootSlotError = false
+        bootSlotNotice = "Restarting to newest…"
+        attempts = 0
+        nextRebootAt = 0
+        frames = -1
+        live = false
+        lastApp = 0
+        failed = false
+        message = ""
+        deadline = Date.now() + 15000
+        nextPoll = 0
+    }
+    function finishBootSlot(text, error, offerReboot) {
         var shouldCancel = phase === "bootSlot" && bootSlotSeq > 0 && error
         phase = "idle"
         pending = 0
         bootSlotSeq = 0
         bootSlotTarget = -1
+        bootSlotSeenApp = false
         bootSlotSeenLoader = false
         bootSlotPing = false
+        bootSlotVerifyNeedApp = false
+        bootSlotVerifyIsSwitching = false
+        rebootNewestSent = false
+        appIdPolling = false
+        if (offerReboot !== undefined) bootSlotOfferReboot = offerReboot
         bootSlotNotice = text
         bootSlotError = error
         failed = false
@@ -99,8 +139,14 @@ Rectangle {
         bootSlotTarget = -1
         bootSlotSeq = 0
         bootSlotValidMask = -1
+        bootSlotPrevSlot = -1
+        bootSlotSeenApp = false
         bootSlotSeenLoader = false
         bootSlotPing = false
+        bootSlotVerifyNeedApp = false
+        bootSlotVerifyIsSwitching = false
+        bootSlotOfferReboot = false
+        rebootNewestSent = false
         bootSlotNotice = ""
         bootSlotError = false
         nextRebootAt = 0
@@ -258,7 +304,19 @@ Rectangle {
             if (phase === "check") finish("App check failed. Check UART wiring.", true)
             else if (phase === "probe") finish("No loader reply. Start in maintenance mode and retry.", true)
             else if (phase === "bootSlot")
-                finishBootSlot(bootSlotSeenLoader ? "Loader ack timed out" : "No loader reply", true)
+                finishBootSlot(bootSlotSeenApp ? "App ack timed out" : "No app traffic", true)
+            else if (phase === "bootSlotVerify")
+                finishBootSlot(
+                    bootSlotVerifyNeedApp
+                        ? "No app after restart"
+                        : bootSlotVerifyIsSwitching
+                            ? "Restarted, but running slot unverified"
+                            : "Running slot unverified",
+                    true,
+                    bootSlotVerifyIsSwitching
+                )
+            else if (phase === "rebootNewest")
+                finishBootSlot("No restart confirmed. Power-cycle board for newest.", true, true)
             else finish("Update unconfirmed. Keep power on and check the bridge.", true)
             return
         }
@@ -268,6 +326,10 @@ Rectangle {
                     appIdSupported = false
                     appIdPolling = false
                     pending = 0
+                    if (phase === "bootSlotVerify")
+                        finishBootSlot("Switch unverified (update bridge)", true)
+                    else if (phase === "rebootNewest")
+                        finishBootSlot("Restart unverified (update bridge)", true, true)
                     return
                 }
                 if (phase === "bootSlot" && pending === 0x20 && !bootSlotPing) {
@@ -277,7 +339,8 @@ Rectangle {
                     return
                 }
                 resetLink()
-                if (phase === "bootSlot") finishBootSlot("No bridge reply", true)
+                if (phase === "bootSlot" || phase === "bootSlotVerify" || phase === "rebootNewest")
+                    finishBootSlot("No bridge reply", true)
                 else finish(busy ? "No bridge reply. Keep power on." : "", true)
             }
             return
@@ -288,6 +351,56 @@ Rectangle {
             if (bootSlotPing) send([1])
             else if (!bootSlotSeq) send([0x20, bootSlotTarget])
             else send([0x21])
+        } else if (phase === "bootSlotVerify") {
+            if (bootSlotVerifyNeedApp) {
+                send([1])
+            } else if (!appIdSupported) {
+                finishBootSlot("Switch unverified (update bridge)", true)
+            } else if (!appIdPolling) {
+                appIdPolling = true
+                appIdPollUntil = now + 2500
+                nextPoll = nextAppIdPoll = now + 250
+                send([0x23])
+            } else if (now >= nextAppIdPoll) {
+                if (now >= appIdPollUntil) {
+                    finishBootSlot(
+                        bootSlotVerifyIsSwitching
+                            ? "Restarted, but running slot unverified"
+                            : "Running slot unverified",
+                        true,
+                        bootSlotVerifyIsSwitching
+                    )
+                } else {
+                    nextAppIdPoll = now + 500
+                    nextPoll = now + 100
+                    send([0x24])
+                }
+            } else {
+                send([1])
+            }
+        } else if (phase === "rebootNewest") {
+            if (attempts < 4 && now >= nextRebootAt && !appIdPolling) {
+                nextRebootAt = now + 2500
+                rebootNewestSent = true
+                nextPoll = now + 500
+                reboot()
+            } else if (rebootNewestSent && !appIdPolling && appIdSupported) {
+                appIdPolling = true
+                appIdPollUntil = now + 1500
+                nextPoll = nextAppIdPoll = now + 250
+                send([0x23])
+            } else if (appIdPolling && now >= nextAppIdPoll) {
+                if (now >= appIdPollUntil) {
+                    appIdPolling = false
+                    nextPoll = now + 100
+                } else {
+                    nextAppIdPoll = now + 500
+                    nextPoll = now + 100
+                    send([0x24])
+                }
+            } else {
+                send([1])
+            }
         } else if (!busy && bridgeReady && appIdSupported) {
             // Refresh identified apps before expiry. Legacy apps get one probe.
             if (live && !appIdPolling && (!appIdQueried
@@ -346,7 +459,12 @@ Rectangle {
         live = app && lastApp > 0 && now - lastApp < 1500
         if (!live && runningSlot >= 0) clearAppId()
         linkState = live ? "App responding" : loader && fresh ? "Loader ready" : "Waiting for app"
-        if (phase === "check") {
+        if (phase === "bootSlotVerify" && fresh && app && bootSlotVerifyNeedApp) {
+            bootSlotVerifyNeedApp = false
+            nextPoll = 0
+        } else if (phase === "rebootNewest" && fresh && loader) {
+            bootSlotSeenLoader = true
+        } else if (phase === "check") {
             if (!fresh || !app || (samples && now - lastSample > 1500)) {
                 samples = firstSample = 0
             } else {
@@ -427,9 +545,8 @@ Rectangle {
             }
             if (b[1] === 0 && b[2] > 0) {
                 bootSlotSeq = b[2]
-                bootSlotNotice = "Waiting for loader…"
+                bootSlotNotice = "Waiting for app…"
                 nextPoll = 0
-                nextRebootAt = 0
             } else if (b[1] === 1) {
                 finishBootSlot("Invalid slot", true)
             } else if (b[1] === 2) {
@@ -446,44 +563,58 @@ Rectangle {
         var state = b[1]
         var slot = b[2]
         if (state === 1) {
-            bootSlotNotice = "Waiting for loader…"
-            if (attempts < 6 && now >= nextRebootAt) {
-                nextRebootAt = now + 1500
-                reboot()
-            }
+            bootSlotNotice = "Waiting for app…"
         } else if (state === 2) {
-            bootSlotSeenLoader = true
-            bootSlotNotice = "Confirming Slot " + slotName(slot) + "…"
+            bootSlotSeenApp = true
+            bootSlotNotice = "Switching to Slot " + slotName(slot) + "…"
         } else if (state === 3) {
-            if (b[4] !== 0 || !(b[5] & (1 << slot))) {
+            if ((b[4] !== 0 && b[4] !== 1) || !(b[5] & (1 << slot))) {
                 finishBootSlot("Unexpected confirmation", true)
                 return
             }
-            selectedSlot = slot
+            var switching = b[4] === 0
             bootSlotValidMask = b[5]
-            live = false
-            lastApp = 0
-            linkState = "Waiting for app"
-            finishBootSlot("Confirmed for next boot", false)
+            phase = "bootSlotVerify"
+            bootSlotSeq = 0
+            bootSlotSeenApp = false
+            bootSlotVerifyIsSwitching = switching
+            bootSlotVerifyNeedApp = switching
+            clearAppId()
+            if (switching) {
+                frames = -1
+                live = false
+                lastApp = 0
+                linkState = "Waiting for app"
+            }
+            deadline = now + (switching ? 12000 : 5000)
+            bootSlotNotice = switching
+                ? "Restarting into Slot " + slotName(slot) + "…"
+                : "Verifying Slot " + slotName(slot) + "…"
+            nextPoll = switching ? now + 500 : 0
         } else if (state === 4) {
             bootSlotValidMask = b[5]
-            if (b[4] === 1) finishBootSlot("Slot " + slotName(slot) + " invalid", true)
-            else if (b[4] === 2) finishBootSlot("Loader write-protected", true)
-            else if (b[4] === 3) finishBootSlot("EEPROM write failed", true)
+            if (b[4] === 2) finishBootSlot("Slot " + slotName(slot) + " invalid", true)
             else finishBootSlot("Slot change rejected", true)
         } else if (state === 5) {
-            finishBootSlot("Update loader first", true)
+            finishBootSlot("App does not support slot switch", true, true)
         }
     }
     function appIdReply(b, now) {
-        if (busy) return
+        var verifying = phase === "bootSlotVerify" || phase === "rebootNewest"
+        if (busy && !verifying) return
         if (b[0] === 0x23) {
             if (b.length !== 2 || b[1] !== 0) {
-                if (b.length !== 2 || b[1] > 2) appIdSupported = false
+                if (b.length !== 2 || b[1] > 2) {
+                    appIdSupported = false
+                    if (phase === "bootSlotVerify")
+                        finishBootSlot("Switch unverified (update bridge)", true)
+                    else if (phase === "rebootNewest")
+                        finishBootSlot("Restart unverified (update bridge)", true, true)
+                }
                 appIdPolling = false
             } else {
                 appIdPolling = true
-                appIdPollUntil = now + 2000
+                appIdPollUntil = now + (phase === "rebootNewest" ? 1500 : 2500)
                 nextPoll = nextAppIdPoll = now + 250
             }
             return
@@ -507,6 +638,24 @@ Rectangle {
         runningSlot = b[2]
         runningVersion = ver
         runningSeenAt = now
+        appIdPolling = false
+        if (phase === "bootSlotVerify") {
+            if (runningSlot === bootSlotTarget) {
+                selectedSlot = runningSlot
+                finishBootSlot("Slot " + slotName(runningSlot) + " running", false, false)
+            } else {
+                selectedSlot = -1
+                finishBootSlot("Switch failed: Slot " + slotName(runningSlot) + " running", true)
+            }
+            return
+        }
+        if (phase === "rebootNewest") {
+            if (bootSlotPrevSlot < 0 || runningSlot !== bootSlotPrevSlot || bootSlotSeenLoader) {
+                selectedSlot = runningSlot
+                finishBootSlot("Running Slot " + slotName(runningSlot), false, false)
+            }
+            return
+        }
         if (selectedSlot >= 0) {
             bootSlotError = runningSlot !== selectedSlot
             bootSlotNotice = bootSlotError
@@ -514,7 +663,6 @@ Rectangle {
                     : ""
             selectedSlot = -1
         }
-        appIdPolling = false
     }
     function receive(data) {
         var b = new Uint8Array(data)
@@ -531,7 +679,7 @@ Rectangle {
         if (b[0] === 0x22) return
         var expected = b[0] === 2 ? 10 : b[0] === 0x11 ? page : 0
         if (b.length !== 2 || b[1] !== expected) {
-            if (phase === "bootSlot" && b[0] === 2) return
+            if ((phase === "bootSlot" || phase === "rebootNewest") && b[0] === 2) return
             finish("Bridge rejected the request. Reconnect and retry.", true)
             return
         }
@@ -1142,7 +1290,7 @@ Rectangle {
                         font.pixelSize: 12
                         color: root.secondary
                         text: root.bootSlotConfirm >= 0
-                              ? "May restart board into Slot " + root.slotName(root.bootSlotConfirm) + " for one boot."
+                              ? "Restarts into Slot " + root.slotName(root.bootSlotConfirm) + " (bench-ota)."
                               : ""
                     }
                     Action {
@@ -1156,6 +1304,23 @@ Rectangle {
                         text: "Switch"
                         primary: true
                         onClicked: root.confirmSlotChange()
+                    }
+                }
+                RowLayout {
+                    objectName: "bootSlotRebootRow"
+                    visible: root.bootSlotOfferReboot && !root.busy && !root.confirming && root.connected && root.bridgeReady
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Copy {
+                        Layout.fillWidth: true
+                        font.pixelSize: 12
+                        color: root.secondary
+                        text: "Older app? Restart back to newest, or power-cycle."
+                    }
+                    Action {
+                        objectName: "rebootNewestButton"
+                        text: "Restart to newest"
+                        onClicked: root.startRebootNewest()
                     }
                 }
             }

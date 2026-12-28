@@ -14,7 +14,10 @@ use embedded_hal::delay::DelayNs;
 use lcm_core::{
     Board, BoardProfile, Display, Headlight, Lights, Link, MAX_FRAME, Percent, Telemetry,
 };
-use lcm_protocol::recovery::{APP_ID_QUERY_FRAME, BENCH_REBOOT_FRAME};
+use lcm_protocol::recovery::{
+    APP_ID_QUERY_FRAME, BENCH_REBOOT_FRAME, BOOT_SLOT_SWITCH_A_FRAME, BOOT_SLOT_SWITCH_B_FRAME,
+    SlotId,
+};
 
 /// Frame receive timeout per Refloat poll (`ms`).
 pub const POLL_TIMEOUT_MS: u32 = 25;
@@ -133,7 +136,7 @@ impl BuzzerController {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn step(&mut self, target: Option<AlarmTone>, trigger_ack: bool) -> bool {
         match target {
             Some(tone) => {
@@ -160,6 +163,54 @@ impl BuzzerController {
     }
 }
 
+const CONTROL_FRAMES: [[u8; 10]; 4] = [
+    BOOT_SLOT_SWITCH_A_FRAME,
+    BOOT_SLOT_SWITCH_B_FRAME,
+    APP_ID_QUERY_FRAME,
+    BENCH_REBOOT_FRAME,
+];
+
+/// Decoded read-only or `bench-ota` control request addressed to [`AppPlatform`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppControl {
+    /// Reply with this slot's verified manifest identity.
+    QueryIdentity,
+    /// Switch to `SlotId::A` or `SlotId::B` (`bench-ota` diagnostic mode only).
+    SwitchSlot(SlotId),
+}
+
+#[inline(always)]
+fn match_control_frame<const BENCH_OTA: bool>(bytes: &[u8]) -> Option<u8> {
+    if bytes.len() != 10 {
+        return None;
+    }
+    let start = if BENCH_OTA { 0u8 } else { 2u8 };
+    let end = if BENCH_OTA { 4u8 } else { 3u8 };
+    let mut i = start;
+    while i < end {
+        if bytes
+            .iter()
+            .zip(&CONTROL_FRAMES[usize::from(i)])
+            .all(|(&a, &b)| a == b)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Action returned by [`AppPlatform::handle_control`] after processing a control request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotSwitchAction {
+    /// Keep running normally (identity reply, same slot, invalid target, or unsupported mode).
+    Continue,
+    /// Target slot is the newest verified image; perform a normal `SYSRESETREQ`.
+    SoftReset,
+    /// Target slot is the older verified image; wait bounded without petting IWDG.
+    WatchdogFallback,
+}
+
 /// Board-level operations used by [`App`] alongside standard `embedded-hal` pins.
 pub trait AppPlatform {
     /// Pet the independent watchdog (`IWDG_KR = 0xAAAA`).
@@ -175,9 +226,11 @@ pub trait AppPlatform {
     fn set_headlights(&mut self, level: Headlight);
     /// Push 10 RGB pixels to the WS2812 status bar.
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]);
-    /// Reply over UART with this app's verified flash-manifest identity, if valid.
+    /// Handle an [`AppControl`] query or diagnostic `bench-ota` slot switch.
     #[inline(always)]
-    fn send_app_identity(&mut self) {}
+    fn handle_control(&mut self, _control: AppControl) -> SlotSwitchAction {
+        SlotSwitchAction::Continue
+    }
 }
 
 /// Standard `embedded-hal` 1.0 peripherals owned by the LCM application loop.
@@ -199,8 +252,10 @@ pub enum AppStep {
     Continue,
     /// Guarded button-hold shutdown requested (buzzer chirped and LEDs cleared).
     Shutdown,
-    /// Bench-only UART OTA reboot frame received; caller should trigger `SYSRESETREQ`.
+    /// Bench-only UART reboot or switch-to-newest requested; caller triggers `SYSRESETREQ`.
     SoftReset,
+    /// Bench-only switch-to-older requested; caller waits bounded without petting IWDG.
+    WatchdogFallback,
 }
 
 /// Result of sampling the power button for one loop tick.
@@ -243,7 +298,6 @@ impl ButtonTracker {
         }
     }
 
-    #[inline(always)]
     fn sample(&mut self, pressed: bool) -> ButtonSample {
         let short_click = if pressed {
             self.state = match self.state {
@@ -325,7 +379,9 @@ impl TelemetryCache {
                 self.last_lights.alarm = false;
                 self.last_lights.pixels.as_flattened_mut().fill(0);
                 if let Some(pixel) = self.last_lights.pixels.get_mut(clock.standby_pixel_index()) {
-                    *pixel = STANDBY_PIXEL_RGB;
+                    const { assert!(STANDBY_PIXEL_RGB[0] == 0) };
+                    pixel[1] = STANDBY_PIXEL_RGB[1];
+                    pixel[2] = STANDBY_PIXEL_RGB[2];
                 }
                 (&self.last_lights, false)
             }
@@ -406,7 +462,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
     /// Poll one link frame and update cached telemetry, returning shutdown evidence
     /// or `Err(AppStep::SoftReset)` on a `bench-ota` reboot trigger.
-    #[inline(always)]
     fn poll_evidence<P: AppPlatform>(
         &mut self,
         platform: &mut P,
@@ -417,17 +472,20 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             .exchange_frame(req, frame, POLL_TIMEOUT_MS)
             .and_then(|n| frame.get(..n))
         {
-            if BENCH_OTA
-                && bytes.len() == BENCH_REBOOT_FRAME.len()
-                && bytes.iter().zip(&BENCH_REBOOT_FRAME).all(|(&a, &b)| a == b)
-            {
-                return Err(AppStep::SoftReset);
-            }
-            if bytes.len() == APP_ID_QUERY_FRAME.len()
-                && bytes.iter().zip(&APP_ID_QUERY_FRAME).all(|(&a, &b)| a == b)
-            {
-                platform.send_app_identity();
-                return Ok(ShutdownEvidence::Missing);
+            if let Some(cmd) = match_control_frame::<BENCH_OTA>(bytes) {
+                if BENCH_OTA && cmd == 3 {
+                    return Err(AppStep::SoftReset);
+                }
+                let control = match cmd {
+                    0 => AppControl::SwitchSlot(SlotId::A),
+                    1 => AppControl::SwitchSlot(SlotId::B),
+                    _ => AppControl::QueryIdentity,
+                };
+                return match platform.handle_control(control) {
+                    SlotSwitchAction::Continue => Ok(ShutdownEvidence::Missing),
+                    SlotSwitchAction::SoftReset => Err(AppStep::SoftReset),
+                    SlotSwitchAction::WatchdogFallback => Err(AppStep::WatchdogFallback),
+                };
             }
             match self.link.receive(bytes) {
                 Ok(Some(ref sample)) => {

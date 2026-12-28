@@ -861,6 +861,7 @@ Commands:
             let base_label = match step {
                 AppStep::Shutdown => "Shutdown",
                 AppStep::SoftReset => "SoftReset",
+                AppStep::WatchdogFallback => "WatchdogFallback",
                 AppStep::Continue => override_label.unwrap_or(&self.label),
             };
             let full_label = match (step, self.platform.last_link_note) {

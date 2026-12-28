@@ -217,10 +217,16 @@ impl BridgeState {
                 self.last_frame.as_slice(),
                 [2, 1, 4, _, _, 3] | [2, _, 36, 101, 24, .., 3]
             )
-            && !self.is_ota_active()
-            && let Some(len) = self.app_id.take_query_into(ota_reply)
+            && !self.ota.is_active()
         {
-            return TxAction::Raw { len };
+            if let Some(seq) = self.boot_slot.on_app_poll(ota_reply) {
+                return TxAction::BootSlot { seq };
+            }
+            if !self.boot_slot.is_active()
+                && let Some(len) = self.app_id.take_query_into(ota_reply)
+            {
+                return TxAction::Raw { len };
+            }
         }
         let Some(event) = recorded
             .then(|| RecoveryEvent::parse_verified_short_frame(self.last_frame.as_slice()))
@@ -232,22 +238,19 @@ impl BridgeState {
             self.app_id.record(identity, now);
             return TxAction::None;
         }
-        // Any loader frame indicates a transition out of the running app.
-        self.app_id.clear();
         if let RecoveryEvent::BootSlotAck(ack) = event {
+            if ack.status == lcm_protocol::recovery::BootSlotStatus::Switching {
+                self.app_id.clear();
+            }
             self.boot_slot.on_ack(ack);
             return TxAction::None;
         }
+        // Any loader frame indicates a transition out of the running app.
+        self.app_id.clear();
         if self.ota.handle_recovery_event(event, ota_reply) {
             return TxAction::Recovery {
                 generation: self.ota.generation(),
             };
-        }
-        if matches!(event, RecoveryEvent::Request(_))
-            && !self.ota.is_active()
-            && let Some(seq) = self.boot_slot.on_loader_request(ota_reply)
-        {
-            return TxAction::BootSlot { seq };
         }
         TxAction::None
     }
@@ -263,7 +266,7 @@ impl BridgeState {
             }
             TxAction::BootSlot { seq } => {
                 self.boot_slot
-                    .record_sent(seq, lcm_protocol::recovery::BOOT_SLOT_SET_LEN);
+                    .record_sent(seq, lcm_protocol::recovery::BOOT_SLOT_SWITCH_LEN);
                 true
             }
             TxAction::None | TxAction::Raw { .. } => false,

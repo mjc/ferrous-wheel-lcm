@@ -45,10 +45,8 @@ mod target {
         receive_short_frame, write_bytes_timeout,
     };
     use lcm_fw::recovery::{
-        BOOT_PREF_ADDR, BOOT_SLOT_ACK_LEN, BOOT_SLOT_SET_LEN, BootCandidates, BootSlotStatus,
-        CONFIRM_LEN, LOADER_MARKER, PageIndex, REQUEST_LEN, RESPONSE_LEN, SLOTS_BASE, SlotId,
-        Slots, Step, Storage, Transfer, decode_boot_pref, encode_boot_pref, inspect_slots,
-        reply_boot_slot_set_in_place, valid_slot_mask,
+        BootCandidates, CONFIRM_LEN, LOADER_MARKER, PageIndex, REQUEST_LEN, RESPONSE_LEN,
+        SLOTS_BASE, SlotId, Slots, Step, Storage, Transfer, inspect_slots,
     };
     use lcm_fw::signal::{ActiveInput, ActiveOutput};
 
@@ -74,23 +72,12 @@ mod target {
     /// Startup boot target chosen from the reset cause and `PC3` button hold time.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum BootSelection {
-        /// Boot the newest verified slot normally (honoring any one-boot EEPROM choice).
+        /// Boot the newest verified slot normally.
         Primary,
         /// Boot the older fallback slot for this boot only.
         Fallback,
         /// Enter inactive-slot UART maintenance mode before booting.
         Maintenance,
-    }
-
-    /// Outcome of a loader maintenance / boot-poll session.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum MaintenanceOutcome {
-        /// No OTA install or boot-slot update completed.
-        None,
-        /// A new firmware image was installed and confirmed.
-        Installed,
-        /// A valid one-boot slot selection was written, read back, and acknowledged.
-        BootSlotSelected,
     }
 
     hk32f030m::boot_image!(marker = LOADER_MARKER, entry = loader_main);
@@ -157,68 +144,18 @@ mod target {
         StatusLed::default().set_active(on);
     }
 
-    #[inline(always)]
-    fn read_boot_pref() -> Option<SlotId> {
-        flash::eeprom_read_byte(BOOT_PREF_ADDR).and_then(decode_boot_pref)
-    }
-
-    #[inline(never)]
-    fn emit_repeat(uart: &Uart1Ready, tick: &MillisecondTick, frame: &[u8]) {
-        for _ in 0..CONFIRM_REPEAT_COUNT {
-            if !write_bytes_timeout(uart, tick, frame, TX_TIMEOUT_MS) {
-                return;
-            }
-            tick.wait_ms_at_least(CONFIRM_GAP_MS);
-        }
-    }
-
-    #[inline(never)]
-    fn handle_boot_slot_set(
-        key: &[u8; 32],
-        writable: bool,
-        uart: &Uart1Ready,
-        tick: &MillisecondTick,
-        rx: &mut [u8; RESPONSE_LEN],
-    ) -> Option<BootSlotStatus> {
-        let (buf, _) = rx.split_first_chunk_mut::<BOOT_SLOT_ACK_LEN>()?;
-        let status = reply_boot_slot_set_in_place(buf, |req| {
-            let valid_mask = valid_slot_mask(inspect_slots(key, flash_slots()));
-            let status = match req.slot_id() {
-                Some(slot) if (valid_mask & (1u8 << slot.as_u8())) != 0 => {
-                    if !writable {
-                        BootSlotStatus::WriteProtected
-                    } else if unsafe {
-                        // SAFETY: interrupts are masked inside `lcm-loader`, `writable`
-                        // proves `OtaFlash` / `WRPR == LOADER_PROTECTED` authorization,
-                        // and `BOOT_PREF_ADDR` is the final byte of data EEPROM.
-                        flash::eeprom_write_byte(BOOT_PREF_ADDR, encode_boot_pref(slot))
-                    } {
-                        BootSlotStatus::Ok
-                    } else {
-                        BootSlotStatus::WriteFailed
-                    }
-                }
-                _ => BootSlotStatus::InvalidSlot,
-            };
-            (status, valid_mask)
-        })?;
-        emit_repeat(uart, tick, buf);
-        Some(status)
-    }
-
     #[inline(never)]
     fn maintenance(
-        mut flash: Option<&mut OtaFlash>,
-        watchdog_recovery: bool,
+        flash: &mut OtaFlash,
         uart: &Uart1Ready,
         tick: &MillisecondTick,
         initial_polls: u16,
         protected_slot: Option<SlotId>,
-    ) -> MaintenanceOutcome {
+    ) -> bool {
         let key = &[0u8; 32];
-        let Some(mut session) = Transfer::start_with_protected(key, flash_slots(), protected_slot)
+        let Some(mut session) = Transfer::start_with_protected(key, flash.slots(), protected_slot)
         else {
-            return MaintenanceOutcome::None;
+            return false;
         };
         let mut rx = [0; RESPONSE_LEN];
         let mut limit = initial_polls;
@@ -226,51 +163,37 @@ mod target {
         while count < limit {
             set_led(count & 1 == 0);
             let Some((req, _)) = rx.split_first_chunk_mut::<REQUEST_LEN>() else {
-                return MaintenanceOutcome::None;
+                return false;
             };
             session.request_into(req);
             drain_rx(uart);
             if !write_bytes_timeout(uart, tick, req, TX_TIMEOUT_MS) {
-                return MaintenanceOutcome::None;
+                return false;
             }
             count += 1;
-            match receive_short_frame(uart, tick, &mut rx, POLL_TIMEOUT_MS) {
-                Some(BOOT_SLOT_SET_LEN) => {
-                    match handle_boot_slot_set(
-                        key,
-                        flash.is_some() && !watchdog_recovery,
-                        uart,
-                        tick,
-                        &mut rx,
-                    ) {
-                        Some(BootSlotStatus::Ok) => return MaintenanceOutcome::BootSlotSelected,
-                        Some(BootSlotStatus::WriteFailed) => return MaintenanceOutcome::None,
-                        Some(BootSlotStatus::InvalidSlot | BootSlotStatus::WriteProtected)
-                        | None => {
-                            continue;
-                        }
-                    }
-                }
-                Some(RESPONSE_LEN) => {}
-                _ => continue,
+            if receive_short_frame(uart, tick, &mut rx, POLL_TIMEOUT_MS) != Some(RESPONSE_LEN) {
+                continue;
             }
-            let Some(flash_mut) = flash.as_deref_mut() else {
-                return MaintenanceOutcome::None;
-            };
-            match session.accept_in_place(key, flash_mut, &mut rx) {
+            match session.accept_in_place(key, flash, &mut rx) {
                 Step::Next => limit = MAINTENANCE_MAX_POLLS,
                 Step::Retry => (),
-                Step::Failed => return MaintenanceOutcome::None,
+                Step::Failed => return false,
                 Step::Installed(confirm) => {
-                    if let Some((frame, _)) = rx.split_first_chunk_mut::<CONFIRM_LEN>() {
-                        confirm.encode_into(frame);
-                        emit_repeat(uart, tick, frame);
+                    let Some((frame, _)) = rx.split_first_chunk_mut::<CONFIRM_LEN>() else {
+                        return true;
+                    };
+                    confirm.encode_into(frame);
+                    for _ in 0..CONFIRM_REPEAT_COUNT {
+                        if !write_bytes_timeout(uart, tick, frame, TX_TIMEOUT_MS) {
+                            return true;
+                        }
+                        tick.wait_ms_at_least(CONFIRM_GAP_MS);
                     }
-                    return MaintenanceOutcome::Installed;
+                    return true;
                 }
             }
         }
-        MaintenanceOutcome::None
+        false
     }
 
     fn loader_main() -> ! {
@@ -279,7 +202,6 @@ mod target {
         let (cause, periph) = init_loader_hardware(&mut gpio);
         // SAFETY: `lcm.ld` reserves disjoint ROM/SRAM `.ramcode` regions.
         let ramcode = unsafe { flash::copy_ramcode() };
-        let mut ota_flash = OtaFlash::try_new(ramcode);
 
         let key = &[0u8; 32];
         let mut held = 0u16;
@@ -295,24 +217,21 @@ mod target {
             held += 1;
         }
 
-        let watchdog_recovery = cause.is_watchdog();
         let selection = if held == MAINTENANCE_HOLD_MS {
             BootSelection::Maintenance
-        } else if watchdog_recovery || (FALLBACK_HOLD_MIN_MS..MAINTENANCE_HOLD_MS).contains(&held) {
+        } else if cause.is_watchdog() || (FALLBACK_HOLD_MIN_MS..MAINTENANCE_HOLD_MS).contains(&held)
+        {
             BootSelection::Fallback
         } else {
             BootSelection::Primary
         };
         // Watchdog-fallback protection is keyed off the immediate `IWDG` reset
-        // cause. Watchdog recovery ignores and discards any pending EEPROM
-        // selection (when write-authorized) and refuses `BOOT_SLOT_SET` writes
-        // during watchdog maintenance so a stale or injected request cannot
-        // replay or force the failed primary slot.
-        let (prefer_fallback, installed) = if selection == BootSelection::Fallback {
-            (true, false)
-        } else {
-            let (polls, protected_slot) = if selection == BootSelection::Maintenance {
-                let protected = watchdog_recovery
+        // cause (avoiding persistent flash/Option Byte markers before explicit
+        // maintenance and keeping `lcm-loader` inside its 8 KiB flash budget).
+        let prefer_fallback = match selection {
+            BootSelection::Maintenance => {
+                let protected_slot = cause
+                    .is_watchdog()
                     .then(|| {
                         inspect_slots(key, flash_slots())
                             .fallback()
@@ -323,54 +242,38 @@ mod target {
                 while button_pressed() {
                     hk32f030m::cortex_m::asm::nop();
                 }
-                (MAINTENANCE_MAX_POLLS, protected)
-            } else if cfg!(feature = "bench-ota") {
-                // Brief bench-only boot poll window (~3 s) so an armed BLE bridge
-                // can deliver an update or boot-slot change after reset without holding PC3.
-                (BENCH_BOOT_POLLS, None)
-            } else {
-                (0, None)
-            };
-            if polls != 0 {
-                match maintenance(
-                    ota_flash.as_mut(),
-                    watchdog_recovery,
-                    &periph.uart1,
-                    &periph.tick,
-                    polls,
-                    protected_slot,
-                ) {
-                    MaintenanceOutcome::Installed => (false, true),
-                    MaintenanceOutcome::BootSlotSelected => (false, false),
-                    MaintenanceOutcome::None => (protected_slot.is_some(), false),
-                }
-            } else {
-                (false, false)
+                let installed = OtaFlash::try_new(ramcode).is_some_and(|mut flash| {
+                    maintenance(
+                        &mut flash,
+                        &periph.uart1,
+                        &periph.tick,
+                        MAINTENANCE_MAX_POLLS,
+                        protected_slot,
+                    )
+                });
+                !installed && protected_slot.is_some()
             }
-        };
-
-        let one_boot = if ota_flash.is_some() && (!prefer_fallback || watchdog_recovery) {
-            match read_boot_pref() {
-                Some(slot)
-                    if unsafe {
-                        // SAFETY: interrupts are masked inside `lcm-loader`,
-                        // `ota_flash.is_some()` proves write authorization, and
-                        // `BOOT_PREF_ADDR` is the final byte of data EEPROM.
-                        flash::eeprom_erase_byte(BOOT_PREF_ADDR)
-                    } && !prefer_fallback
-                        && !watchdog_recovery
-                        && !installed =>
-                {
-                    Some(slot)
+            BootSelection::Fallback => true,
+            BootSelection::Primary => {
+                if cfg!(feature = "bench-ota") {
+                    // Brief bench-only boot poll window (~3 s) so an armed BLE bridge
+                    // can deliver an update immediately after reset without holding PC3.
+                    let _ = OtaFlash::try_new(ramcode).is_some_and(|mut flash| {
+                        maintenance(
+                            &mut flash,
+                            &periph.uart1,
+                            &periph.tick,
+                            BENCH_BOOT_POLLS,
+                            None,
+                        )
+                    });
                 }
-                _ => None,
+                false
             }
-        } else {
-            None
         };
 
         // Always re-read flash after maintenance rather than reusing a pre-maintenance scan.
-        let target = select_boot_target(key, prefer_fallback, one_boot);
+        let target = select_boot_target(key, prefer_fallback);
         // Freeze GPIOA/GPIOB pin modes (and attempt C/D where supported) until reset.
         // Fail closed to `power_off()` if `GPIOA`/`GPIOB` fail `LCKK` verification.
         if let Some((slot, arm_watchdog, locked)) = target.and_then(|(slot, arm_watchdog)| {
@@ -384,19 +287,10 @@ mod target {
     }
 
     #[inline(never)]
-    fn select_boot_target(
-        key: &[u8; 32],
-        prefer_fallback: bool,
-        one_boot: Option<SlotId>,
-    ) -> Option<(SlotId, bool)> {
+    fn select_boot_target(key: &[u8; 32], prefer_fallback: bool) -> Option<(SlotId, bool)> {
         match inspect_slots(key, flash_slots()) {
-            BootCandidates::Two { primary, fallback } => {
-                if prefer_fallback || one_boot.is_some_and(|slot| slot == fallback.id()) {
-                    Some((fallback.id(), false))
-                } else {
-                    Some((primary.id(), true))
-                }
-            }
+            BootCandidates::Two { fallback, .. } if prefer_fallback => Some((fallback.id(), false)),
+            BootCandidates::Two { primary, .. } => Some((primary.id(), true)),
             BootCandidates::One(primary) => Some((primary.id(), false)),
             BootCandidates::Empty => None,
         }

@@ -159,6 +159,25 @@ fn frame_body(frame: &[u8]) -> Result<&[u8], Error> {
     vesc_protocol::parse_short_frame(frame).ok_or(Error::Frame)
 }
 
+#[inline(never)]
+fn read_be_i32(word: &[u8; 4]) -> i32 {
+    i32::from_be_bytes(*word)
+}
+
+#[inline(always)]
+fn read_be_i32_from_array<const N: usize, const OFFSET: usize>(bytes: &[u8; N]) -> i32 {
+    const {
+        assert!(OFFSET + 4 <= N);
+    }
+    let Some((_, rest)) = bytes.split_first_chunk::<OFFSET>() else {
+        unreachable!()
+    };
+    let Some((word, _)) = rest.split_first_chunk::<4>() else {
+        unreachable!()
+    };
+    read_be_i32(word)
+}
+
 #[inline(always)]
 fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
     // Through the fault byte of the full GET_VALUES response. Later firmware
@@ -168,12 +187,12 @@ fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
     if permille > 1000 {
         return Err(Error::Payload);
     }
-    // Exact for permille in 0..=1000 without linking 32-bit division.
-    let duty = u8::try_from((u32::from(permille) * 205) >> 11).unwrap_or(u8::MAX);
+    // Exact for permille in 0..=1000 without linking 32-bit division (`<= 100`).
+    let duty = ((u32::from(permille) * 205) >> 11).to_le_bytes()[0];
     let voltage = Decivolts::from_wire_i16(i16::from_be_bytes([bytes[27], bytes[28]]))
         .ok_or(Error::Payload)?;
-    let input_centiamps = i32::from_be_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
-    let erpm = i32::from_be_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
+    let input_centiamps = read_be_i32_from_array::<54, 9>(bytes);
+    let erpm = read_be_i32_from_array::<54, 23>(bytes);
     let motion = if erpm.unsigned_abs() > 100 || input_centiamps.unsigned_abs() > 100 {
         Motion::Riding {
             duty,
@@ -304,7 +323,6 @@ impl Link {
         }
     }
 
-    #[inline(always)]
     fn accept_source(&mut self, source: PendingSource, disabled: bool) -> Result<(), Error> {
         if self.pending != Some(source) {
             return Err(Error::Unexpected);
