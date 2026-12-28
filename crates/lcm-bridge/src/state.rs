@@ -4,7 +4,9 @@ use core::num::NonZeroU8;
 
 use lcm_protocol::recovery::RESPONSE_LEN;
 use vesc_protocol::ShortFrameDecoder;
+use vescpkg_rs::SystemInstant;
 
+use crate::app_id::AppIdState;
 use crate::boot_slot::BootSlotRequest;
 use crate::ota::{OtaTransfer, SessionGen};
 use crate::protocol::{MAX_CAPTURED_FRAME, MAX_TX_CHUNK, RX_RING_CAP, RecoveryEvent, UartStatus};
@@ -146,6 +148,7 @@ pub struct BridgeState {
     pending_tx: PendingTx,
     ota: OtaTransfer,
     boot_slot: BootSlotRequest,
+    app_id: AppIdState,
 }
 
 #[cfg(test)]
@@ -171,6 +174,7 @@ impl BridgeState {
             pending_tx: PendingTx::init_in_place(),
             ota: OtaTransfer::init_in_place(),
             boot_slot: BootSlotRequest::init_in_place(),
+            app_id: AppIdState::init_in_place(),
         })
     }
 
@@ -189,10 +193,16 @@ impl BridgeState {
             pending_tx: PendingTx::new(),
             ota: OtaTransfer::new(),
             boot_slot: BootSlotRequest::new(),
+            app_id: AppIdState::new(),
         }
     }
 
-    fn push_rx_byte_deferred(&mut self, byte: u8, ota_reply: &mut [u8; RESPONSE_LEN]) -> TxAction {
+    fn push_rx_byte_deferred(
+        &mut self,
+        byte: u8,
+        now: SystemInstant,
+        ota_reply: &mut [u8; RESPONSE_LEN],
+    ) -> TxAction {
         self.rx_bytes = self.rx_bytes.wrapping_add(1);
         self.rx_ring.push(byte);
         let Ok(Some(frame)) = self.parser.push(byte) else {
@@ -206,6 +216,12 @@ impl BridgeState {
         else {
             return TxAction::None;
         };
+        if let RecoveryEvent::AppId(identity) = event {
+            self.app_id.record(identity, now);
+            return TxAction::None;
+        }
+        // Any loader frame indicates a transition out of the running app.
+        self.app_id.clear();
         if let RecoveryEvent::BootSlotAck(ack) = event {
             self.boot_slot.on_ack(ack);
             return TxAction::None;
@@ -228,7 +244,7 @@ impl BridgeState {
     /// `RESPONSE_LEN` frame if an armed/sending transfer matched a loader `REQUEST`.
     #[cfg(test)]
     pub fn push_rx_byte(&mut self, byte: u8, ota_reply: &mut [u8; RESPONSE_LEN]) -> bool {
-        match self.push_rx_byte_deferred(byte, ota_reply) {
+        match self.push_rx_byte_deferred(byte, SystemInstant::from_ticks(0), ota_reply) {
             TxAction::Recovery { generation } => {
                 self.ota.record_response_sent(generation);
                 true
@@ -249,6 +265,7 @@ impl BridgeState {
         &mut self,
         chunk: &[u8],
         offset: &mut usize,
+        now: SystemInstant,
         tx_buf: &mut [u8; RESPONSE_LEN],
     ) -> TxAction {
         let Some(remaining) = chunk.get(*offset..) else {
@@ -256,7 +273,7 @@ impl BridgeState {
         };
         for &byte in remaining {
             *offset = offset.saturating_add(1);
-            let action = self.push_rx_byte_deferred(byte, tx_buf);
+            let action = self.push_rx_byte_deferred(byte, now, tx_buf);
             if !matches!(action, TxAction::None) {
                 return action;
             }
@@ -290,10 +307,15 @@ impl BridgeState {
     }
 
     pub(crate) fn take_pending_tx_action(&mut self, out: &mut [u8; RESPONSE_LEN]) -> TxAction {
-        match self.pending_tx.take_into(out) {
-            Some(len) => TxAction::Raw { len },
-            None => TxAction::None,
+        if let Some(len) = self.pending_tx.take_into(out) {
+            return TxAction::Raw { len };
         }
+        if !self.is_ota_active()
+            && let Some(len) = self.app_id.take_query_into(out)
+        {
+            return TxAction::Raw { len };
+        }
+        TxAction::None
     }
 
     #[cfg(test)]
@@ -315,6 +337,7 @@ impl BridgeState {
         self.pending_tx.clear();
         self.ota.reset();
         self.boot_slot.clear();
+        self.app_id.clear();
     }
 
     pub(crate) const fn is_ota_active(&self) -> bool {
@@ -345,6 +368,14 @@ impl BridgeState {
 
     pub(crate) fn boot_slot_mut(&mut self) -> &mut BootSlotRequest {
         &mut self.boot_slot
+    }
+
+    pub(crate) const fn app_id(&self) -> &AppIdState {
+        &self.app_id
+    }
+
+    pub(crate) fn app_id_mut(&mut self) -> &mut AppIdState {
+        &mut self.app_id
     }
 }
 
@@ -455,7 +486,12 @@ mod tests {
         let mut tx_buf = [0xa5_u8; RESPONSE_LEN];
 
         // First request prepared at offset 16; counter not yet incremented.
-        let action1 = state.process_rx_until_action(&chunk, &mut offset, &mut tx_buf);
+        let action1 = state.process_rx_until_action(
+            &chunk,
+            &mut offset,
+            SystemInstant::from_ticks(0),
+            &mut tx_buf,
+        );
         assert_eq!(offset, REQUEST_LEN);
         let TxAction::Recovery { generation: gen1 } = action1 else {
             panic!("expected recovery action 1, got {action1:?}");
@@ -477,7 +513,12 @@ mod tests {
         );
 
         // Second request prepared at offset 32.
-        let action2 = state.process_rx_until_action(&chunk, &mut offset, &mut tx_buf);
+        let action2 = state.process_rx_until_action(
+            &chunk,
+            &mut offset,
+            SystemInstant::from_ticks(0),
+            &mut tx_buf,
+        );
         assert_eq!(offset, 2 * REQUEST_LEN);
         let TxAction::Recovery { generation: gen2 } = action2 else {
             panic!("expected recovery action 2, got {action2:?}");
@@ -496,7 +537,12 @@ mod tests {
         let _ = gen2;
 
         // Remaining bytes in chunk produce no action and preserve offset progression.
-        let action3 = state.process_rx_until_action(&chunk, &mut offset, &mut tx_buf);
+        let action3 = state.process_rx_until_action(
+            &chunk,
+            &mut offset,
+            SystemInstant::from_ticks(0),
+            &mut tx_buf,
+        );
         assert_eq!(action3, TxAction::None);
         assert_eq!(offset, chunk.len());
     }

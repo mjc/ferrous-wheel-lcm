@@ -1,13 +1,15 @@
 //! Wire protocol types, BLE command parser, reply encoder, and UART recovery codec.
 
 use lcm_protocol::recovery::{
-    BOOT_SLOT_ACK_PAYLOAD_LEN, BootSlotAck, CONFIRM_PAYLOAD_LEN, Confirmation, ImageVersion,
-    PageIndex, REQUEST_PAYLOAD_LEN, RawHeader, RequestHeader, SlotId, decode_boot_slot_ack_payload,
+    APP_ID_REPLY_PAYLOAD_LEN, AppIdentity, BENCH_REBOOT_FRAME, BOOT_SLOT_ACK_PAYLOAD_LEN,
+    BootSlotAck, CONFIRM_PAYLOAD_LEN, Confirmation, ImageVersion, PageIndex, REQUEST_PAYLOAD_LEN,
+    RawHeader, RequestHeader, SlotId, decode_app_id_reply_payload, decode_boot_slot_ack_payload,
     decode_confirmation_from_validated_payload, decode_request_from_validated_payload,
 };
 use vesc_protocol::{LeReader, LeWriter, SHORT_FRAME_OVERHEAD, wire_enum};
 use vescpkg_rs::{SystemInstant, UartError};
 
+use crate::app_id::AppIdSnapshot;
 use crate::boot_slot::BootSlotSnapshot;
 use crate::ota::OtaSnapshot;
 use crate::state::{BridgeState, StatusSnapshot};
@@ -35,6 +37,11 @@ pub const CMD_BOOT_SLOT_SET: u8 = 0x20;
 pub const CMD_BOOT_SLOT_STATUS: u8 = 0x21;
 /// Command ID: cancel any armed or pending boot-slot request (`[0x22]`).
 pub const CMD_BOOT_SLOT_CANCEL: u8 = 0x22;
+/// Command ID: queue one read-only running-app identity query (`[0x23]`).
+pub const CMD_APP_ID_QUERY: u8 = 0x23;
+/// Command ID: query cached running-app identity
+/// (`[0x24, valid, slot, seq, version_le(4)]`).
+pub const CMD_APP_ID_STATUS: u8 = 0x24;
 
 /// Maximum raw TX chunk queued in a single `CMD_SEND_RAW` call.
 pub const MAX_TX_CHUNK: usize = 160;
@@ -48,6 +55,7 @@ pub const MAX_REPLY_LEN: usize = 2 + RX_RING_CAP;
 const ACK_LEN: usize = 2;
 const BOOT_SLOT_ACK_LEN: usize = 3;
 const BOOT_SLOT_STATUS_LEN: usize = 6;
+const APP_ID_STATUS_LEN: usize = 8;
 const STATUS_HEADER_LEN: usize = 15;
 const OTA_STATUS_LEN: usize = 14;
 
@@ -198,6 +206,8 @@ pub(crate) enum Command<'a> {
     BootSlotSet(Option<SlotId>),
     BootSlotStatus,
     BootSlotCancel,
+    AppIdQuery,
+    AppIdStatus,
 }
 
 impl<'a> Command<'a> {
@@ -241,6 +251,8 @@ impl<'a> Command<'a> {
             }
             CMD_BOOT_SLOT_STATUS => reader.is_empty().then_some(Self::BootSlotStatus),
             CMD_BOOT_SLOT_CANCEL => reader.is_empty().then_some(Self::BootSlotCancel),
+            CMD_APP_ID_QUERY => reader.is_empty().then_some(Self::AppIdQuery),
+            CMD_APP_ID_STATUS => reader.is_empty().then_some(Self::AppIdStatus),
             _ => None,
         }
     }
@@ -258,6 +270,8 @@ pub(crate) enum RecoveryEvent {
     Confirm(Confirmation),
     /// Valid loader acknowledgement for a one-boot EEPROM slot request.
     BootSlotAck(BootSlotAck),
+    /// Valid running-app identity reply carrying verified manifest version and slot.
+    AppId(AppIdentity),
 }
 
 impl RecoveryEvent {
@@ -278,6 +292,9 @@ impl RecoveryEvent {
         }
         if let Ok(ack) = <&[u8; BOOT_SLOT_ACK_PAYLOAD_LEN]>::try_from(payload) {
             return decode_boot_slot_ack_payload(ack).map(Self::BootSlotAck);
+        }
+        if let Ok(id) = <&[u8; APP_ID_REPLY_PAYLOAD_LEN]>::try_from(payload) {
+            return decode_app_id_reply_payload(id).map(Self::AppId);
         }
         None
     }
@@ -346,6 +363,17 @@ fn encode_boot_slot_status(reply: &mut [u8], status: BootSlotSnapshot) -> Option
     Some(BOOT_SLOT_STATUS_LEN)
 }
 
+fn encode_app_id_status(reply: &mut [u8], id: AppIdSnapshot) -> Option<usize> {
+    let (dst, _) = reply.split_first_chunk_mut::<APP_ID_STATUS_LEN>()?;
+    let mut writer = LeWriter::new(dst);
+    writer.write_u8(CMD_APP_ID_STATUS).ok()?;
+    writer.write_u8(u8::from(id.valid)).ok()?;
+    writer.write_u8(id.slot).ok()?;
+    writer.write_u8(id.seq).ok()?;
+    writer.write_u32(id.version).ok()?;
+    Some(writer.written())
+}
+
 /// Handle one BLE `COMM_CUSTOM_APP_DATA` command against [`BridgeState`].
 #[cfg(test)]
 pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) -> Option<usize> {
@@ -368,6 +396,9 @@ pub fn handle_command_at(
         Command::SendRaw(payload) => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             let status_byte = state.queue_tx(payload).unwrap_or(0xff);
+            if status_byte != 0xff && payload == BENCH_REBOOT_FRAME {
+                state.app_id_mut().clear();
+            }
             Some(encode_ack(ack, CMD_SEND_RAW, status_byte))
         }
         Command::DrainRx => {
@@ -387,6 +418,7 @@ pub fn handle_command_at(
             let status_byte = match args {
                 Ok((slot, version)) => {
                     state.boot_slot_mut().clear();
+                    state.app_id_mut().clear();
                     state.ota_mut().begin(slot, version);
                     0
                 }
@@ -426,6 +458,7 @@ pub fn handle_command_at(
                 *ack = [CMD_BOOT_SLOT_SET, 2, 0];
                 return Some(BOOT_SLOT_ACK_LEN);
             }
+            state.app_id_mut().clear();
             let seq = state.boot_slot_mut().arm(slot, now);
             *ack = [CMD_BOOT_SLOT_SET, 0, seq];
             Some(BOOT_SLOT_ACK_LEN)
@@ -438,6 +471,19 @@ pub fn handle_command_at(
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             state.boot_slot_mut().clear();
             Some(encode_ack(ack, CMD_BOOT_SLOT_CANCEL, 0))
+        }
+        Command::AppIdQuery => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            let status = if state.is_ota_active() {
+                2
+            } else {
+                u8::from(!state.app_id_mut().request_query())
+            };
+            Some(encode_ack(ack, CMD_APP_ID_QUERY, status))
+        }
+        Command::AppIdStatus => {
+            let id = state.app_id().snapshot();
+            encode_app_id_status(reply, id)
         }
     }
 }

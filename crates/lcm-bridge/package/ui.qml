@@ -76,6 +76,24 @@ Rectangle {
             commands.sendCustomAppData(new Uint8Array([0x22]).buffer)
         }
     }
+    property int runningSlot: -1
+    property double runningVersion: 0
+    property double runningSeenAt: 0
+    property bool appIdQueried: false
+    property bool appIdPolling: false
+    property double appIdPollUntil: 0
+    property double nextAppIdPoll: 0
+    property bool appIdSupported: true
+    property int appIdSeq: 0
+    function clearAppId() {
+        runningSlot = -1
+        runningVersion = 0
+        runningSeenAt = 0
+        appIdPolling = false
+        appIdPollUntil = 0
+        nextAppIdPoll = 0
+        appIdSeq = 0
+    }
     function resetBootSlot() {
         selectedSlot = -1
         bootSlotConfirm = -1
@@ -88,6 +106,9 @@ Rectangle {
         bootSlotNotice = ""
         bootSlotError = false
         nextRebootAt = 0
+        clearAppId()
+        appIdQueried = false
+        appIdSupported = true
     }
 
     property var image: null
@@ -192,6 +213,8 @@ Rectangle {
     function resetLink() {
         confirming = bridgeReady = live = false
         showInstallHint = false
+        clearAppId()
+        appIdQueried = false
         frames = -1
         lastApp = 0
         linkState = "Waiting for bridge"
@@ -203,6 +226,8 @@ Rectangle {
     }
     function startCheck() {
         confirming = false
+        clearAppId()
+        appIdQueried = false
         phase = "check"
         samples = firstSample = 0
         frames = -1
@@ -217,6 +242,7 @@ Rectangle {
         if (busy || !connected || !bridgeReady || !image || writeConfirmed || !confirming) return
         confirming = false
         bootSlotConfirm = -1
+        clearAppId()
         phase = "preflight"
         page = writes = attempts = 0
         targetSlot = -1
@@ -234,6 +260,11 @@ Rectangle {
             live = false
             linkState = "Waiting for app"
         }
+        if (runningSlot >= 0 && now - runningSeenAt >= 10000) {
+            runningSlot = -1
+            runningVersion = 0
+            runningSeenAt = 0
+        }
         if (busy && now >= deadline) {
             if (phase === "check") finish("App check failed. Check UART wiring.", true)
             else if (phase === "probe") finish("No loader reply. Start in maintenance mode and retry.", true)
@@ -244,6 +275,12 @@ Rectangle {
         }
         if (pending) {
             if (now - sentAt >= 3000) {
+                if (pending === 0x23 || pending === 0x24) {
+                    appIdSupported = false
+                    appIdPolling = false
+                    pending = 0
+                    return
+                }
                 if (phase === "bootSlot" && pending === 0x20 && !bootSlotPing) {
                     bootSlotPing = true
                     pending = 0
@@ -262,11 +299,26 @@ Rectangle {
             if (bootSlotPing) send([1])
             else if (!bootSlotSeq) send([0x20, bootSlotTarget])
             else send([0x21])
+        } else if (!busy && bridgeReady && appIdSupported) {
+            if (live && !appIdQueried) {
+                appIdQueried = true
+                appIdPolling = true
+                appIdPollUntil = now + 2000
+                nextAppIdPoll = now + 250
+                send([0x23])
+            } else if (appIdPolling && now >= nextAppIdPoll) {
+                if (now >= appIdPollUntil) appIdPolling = false
+                else nextAppIdPoll = now + 750
+                send([0x24])
+            } else {
+                send([1])
+            }
         } else {
             send([phase === "flash" || phase === "preflight" ? 0x13 : 1])
         }
     }
     function reboot() {
+        clearAppId()
         ++attempts
         send([2, 2, 5, 36, 245, 80, 86, 254, 0x56, 0xbc, 3])
     }
@@ -298,6 +350,7 @@ Rectangle {
         if (fresh && (app || loader)) lcmSeen = true
         showInstallHint = !lcmSeen && now - listeningSince >= 3000
         if (fresh && app) lastApp = now
+        if (fresh && loader) clearAppId()
         live = app && lastApp > 0 && now - lastApp < 1500
         linkState = live ? "App responding" : loader && fresh ? "Loader ready" : "Waiting for app"
         if (phase === "check") {
@@ -426,6 +479,39 @@ Rectangle {
             finishBootSlot("Update loader first", true)
         }
     }
+    function appIdReply(b, now) {
+        if (b[0] === 0x23) {
+            if (b.length !== 2 || b[1] > 2) appIdSupported = false
+            else if (b[1] === 0) {
+                appIdPolling = true
+                appIdPollUntil = now + 2000
+                nextAppIdPoll = now + 250
+            }
+            return
+        }
+        if (b.length !== 8 || b[1] > 1) {
+            appIdPolling = false
+            return
+        }
+        if (b[1] === 0) {
+            runningSlot = -1
+            runningVersion = 0
+            runningSeenAt = 0
+            return
+        }
+        var ver = u32(b, 4)
+        if (b[2] > 1 || ver === 0) {
+            runningSlot = -1
+            runningVersion = 0
+            runningSeenAt = 0
+            return
+        }
+        runningSlot = b[2]
+        runningVersion = ver
+        runningSeenAt = now
+        appIdSeq = b[3]
+        appIdPolling = false
+    }
     function receive(data) {
         var b = new Uint8Array(data)
         if (!pending || b[0] !== pending) return
@@ -437,6 +523,8 @@ Rectangle {
         if (b[0] === 1) return statusReply(b, Date.now())
         if (b[0] === 0x13) return progressReply(b)
         if (b[0] === 0x20 || b[0] === 0x21) return bootSlotReply(b, Date.now())
+        if (b[0] === 0x23 || b[0] === 0x24) return appIdReply(b, Date.now())
+        if (b[0] === 0x22) return
         var expected = b[0] === 2 ? 10 : b[0] === 0x11 ? page : 0
         if (b.length !== 2 || b[1] !== expected) {
             if (phase === "bootSlot" && b[0] === 2) return
@@ -833,6 +921,17 @@ Rectangle {
                             font.pixelSize: 12
                             text: !root.bridgeReady ? "Connect to the LCM bridge"
                                   : root.frames < 0 ? "UART ready" : "UART ready  ·  " + root.frames + " frames"
+                        }
+                        Copy {
+                            objectName: "runningAppIdentity"
+                            Layout.fillWidth: true
+                            visible: root.runningSlot >= 0 && root.runningVersion > 0
+                            color: root.good
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            text: root.runningSlot >= 0 && root.runningVersion > 0
+                                  ? "Running v" + root.runningVersion + "  ·  Slot " + root.slotName(root.runningSlot)
+                                  : ""
                         }
                     }
                     Action {

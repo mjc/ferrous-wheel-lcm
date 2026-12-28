@@ -16,6 +16,8 @@
 //! - `0x20 [slot: u8]`: Arm a one-boot EEPROM slot request (`[0x20, status, seq]`)
 //! - `0x21`: Query boot-slot request state (`[0x21, state, slot, seq, ack_status, valid_mask]`)
 //! - `0x22`: Cancel any armed or pending boot-slot request (`[0x22, 0]`)
+//! - `0x23`: Queue one read-only running-app identity query (`[0x23, status]`)
+//! - `0x24`: Query cached running-app identity (`[0x24, valid, slot, seq, version_le(4)]`)
 
 #![no_std]
 #![deny(warnings, clippy::pedantic)]
@@ -45,6 +47,7 @@
 #[cfg(test)]
 extern crate std;
 
+mod app_id;
 mod boot_slot;
 mod ota;
 mod protocol;
@@ -61,10 +64,10 @@ pub use boot_slot::BootSlotState;
 #[cfg(test)]
 pub use protocol::handle_command;
 pub use protocol::{
-    CMD_BOOT_SLOT_CANCEL, CMD_BOOT_SLOT_SET, CMD_BOOT_SLOT_STATUS, CMD_DRAIN_RX, CMD_OTA_ARM,
-    CMD_OTA_BEGIN, CMD_OTA_PAGE, CMD_OTA_STATUS, CMD_RESET, CMD_SEND_RAW, CMD_STATUS,
-    MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState, RX_RING_CAP, UartStatus,
-    handle_command_at,
+    CMD_APP_ID_QUERY, CMD_APP_ID_STATUS, CMD_BOOT_SLOT_CANCEL, CMD_BOOT_SLOT_SET,
+    CMD_BOOT_SLOT_STATUS, CMD_DRAIN_RX, CMD_OTA_ARM, CMD_OTA_BEGIN, CMD_OTA_PAGE, CMD_OTA_STATUS,
+    CMD_RESET, CMD_SEND_RAW, CMD_STATUS, MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState,
+    RX_RING_CAP, UartStatus, handle_command_at,
 };
 pub use state::BridgeState;
 use state::TxAction;
@@ -139,17 +142,22 @@ impl Worker for LcmBridgeWorker {
                 let age = clock.age(armed_at).as_seconds();
                 state.boot_slot_mut().expire_if_stale(age);
             }
+            if let Some(seen_at) = state.app_id().seen_at() {
+                let age = clock.age(seen_at).as_seconds();
+                state.app_id_mut().expire_if_stale(age);
+            }
         })?;
 
         let mut rx_chunk = [0_u8; UART_RX_CHUNK_LEN];
         let rx_n = Self::read_uart_chunk(uart, &mut rx_chunk);
         let mut tx_buf = [0_u8; RESPONSE_LEN];
 
+        let now = clock.now();
         let mut rx_offset = 0_usize;
         let rx_slice = rx_chunk.get(..rx_n).unwrap_or(&[]);
         while rx_offset < rx_n {
             let action = ctx.with_state_mut(|state| {
-                state.process_rx_until_action(rx_slice, &mut rx_offset, &mut tx_buf)
+                state.process_rx_until_action(rx_slice, &mut rx_offset, now, &mut tx_buf)
             })?;
             match action {
                 TxAction::Recovery { generation } => {
@@ -853,5 +861,99 @@ mod tests {
             Some(6)
         );
         assert_eq!(reply[1], BootSlotState::Idle.id());
+    }
+
+    #[test]
+    fn app_id_commands_capture_clear_on_loader_or_reboot_and_ignore_polls() {
+        use lcm_protocol::recovery::{
+            APP_ID_QUERY_FRAME, AppIdentity, BENCH_REBOOT_FRAME, ImageVersion, SlotId,
+        };
+
+        let mut state = BridgeState::new();
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+        let mut tx = [0_u8; RESPONSE_LEN];
+
+        // Unknown initially.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_APP_ID_STATUS], &mut reply),
+            Some(8)
+        );
+        assert_eq!(&reply[..8], &[CMD_APP_ID_STATUS, 0, 0xff, 0, 0, 0, 0, 0]);
+
+        // Generic app poll must NEVER populate app identity.
+        for b in [0x02_u8, 1, 4, 0x40, 0x84, 3] {
+            assert!(!state.push_rx_byte(b, &mut tx));
+        }
+        assert_eq!(
+            handle_command(&mut state, &[CMD_APP_ID_STATUS], &mut reply),
+            Some(8)
+        );
+        assert_eq!(reply[1], 0);
+
+        // One-shot query queues APP_ID_QUERY_FRAME cleanly.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_APP_ID_QUERY], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_APP_ID_QUERY, 0]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_APP_ID_QUERY], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_APP_ID_QUERY, 1]);
+        match state.take_pending_tx_action(&mut tx) {
+            TxAction::Raw { len } => assert_eq!(&tx[..usize::from(len.get())], &APP_ID_QUERY_FRAME),
+            _ => panic!("expected queued APP_ID_QUERY_FRAME"),
+        }
+
+        // Valid APP_ID_REPLY populates slot + version.
+        let id = AppIdentity {
+            slot: SlotId::B,
+            version: ImageVersion::try_new(7).unwrap(),
+        }
+        .encode();
+        for b in id {
+            assert!(!state.push_rx_byte(b, &mut tx));
+        }
+        assert_eq!(
+            handle_command(&mut state, &[CMD_APP_ID_STATUS], &mut reply),
+            Some(8)
+        );
+        assert_eq!(&reply[..8], &[CMD_APP_ID_STATUS, 1, 1, 1, 7, 0, 0, 0]);
+
+        // Loader REQUEST clears running-app identity.
+        let mut req = [0_u8; REQUEST_LEN];
+        req[2..7].copy_from_slice(&FRAME_PREFIX);
+        req[7] = 0;
+        req[8] = 31;
+        req[9..13].copy_from_slice(&7_u32.to_le_bytes());
+        assert!(seal_short_frame(&mut req));
+        for b in req {
+            let _ = state.push_rx_byte(b, &mut tx);
+        }
+        assert_eq!(
+            handle_command(&mut state, &[CMD_APP_ID_STATUS], &mut reply),
+            Some(8)
+        );
+        assert_eq!(reply[1], 0);
+
+        // Sending BENCH_REBOOT_FRAME also clears cached identity.
+        for b in id {
+            assert!(!state.push_rx_byte(b, &mut tx));
+        }
+        assert_eq!(
+            handle_command(&mut state, &[CMD_APP_ID_STATUS], &mut reply),
+            Some(8)
+        );
+        assert_eq!(reply[1], 1);
+        let mut raw_reboot = [0_u8; 1 + BENCH_REBOOT_FRAME.len()];
+        raw_reboot[0] = CMD_SEND_RAW;
+        raw_reboot[1..].copy_from_slice(&BENCH_REBOOT_FRAME);
+        assert_eq!(handle_command(&mut state, &raw_reboot, &mut reply), Some(2));
+        assert_eq!(
+            handle_command(&mut state, &[CMD_APP_ID_STATUS], &mut reply),
+            Some(8)
+        );
+        assert_eq!(reply[1], 0);
     }
 }

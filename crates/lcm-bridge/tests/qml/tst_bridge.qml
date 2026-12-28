@@ -372,4 +372,88 @@ TestCase {
         ui.tick(ui.sentAt + 3001)
         verify(!ui.bridgeReady && !ui.live)
     }
+    function test_runningAppIdentityLifecycle() {
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        var line = findChild(ui, "runningAppIdentity")
+        verify(line)
+        verify(!line.visible)
+        // Fresh app traffic triggers a single read-only 0x23 query.
+        var t = Date.now()
+        ui.statusReply(new Uint8Array(status(1, poll)), t)
+        ui.statusReply(new Uint8Array(status(2, poll)), t + 100)
+        verify(ui.live)
+        compare(ui.runningSlot, -1)
+        compare(ui.selectedSlot, -1)
+        ui.nextPoll = 0
+        ui.tick(t + 200)
+        compare(Array.from(VescIf.sent.shift()), [0x23])
+        reply([0x23, 0])
+        // Poll 0x24 -> valid Slot B v7 reply.
+        ui.tick(Math.max(ui.nextPoll, ui.nextAppIdPoll))
+        compare(VescIf.sent.shift()[0], 0x24)
+        reply([0x24, 1, 1, 1, 7, 0, 0, 0])
+        compare(ui.runningSlot, 1)
+        compare(ui.runningVersion, 7)
+        compare(ui.selectedSlot, -1)
+        compare(ui.lastCommit, "")
+        verify(line.visible)
+        compare(line.text, "Running v7  ·  Slot B")
+        // Malformed 0x24 (zero version) clears unknown identity.
+        ui.appIdReply(new Uint8Array([0x24, 1, 1, 2, 0, 0, 0, 0]), Date.now())
+        compare(ui.runningSlot, -1)
+        verify(!line.visible)
+        // Fresh reply followed by loss of freshness clears identity.
+        var t0 = Date.now()
+        ui.appIdReply(new Uint8Array([0x24, 1, 0, 3, 5, 0, 0, 0]), t0)
+        compare(line.text, "Running v5  ·  Slot A")
+        ui.tick(t0 + 10000)
+        compare(ui.runningSlot, -1)
+        verify(!line.visible)
+        // Loader frame clears cached running identity.
+        ui.appIdReply(new Uint8Array([0x24, 1, 1, 4, 9, 0, 0, 0]), Date.now())
+        verify(line.visible)
+        ui.statusReply(new Uint8Array(status(3, loader(0, 9))), Date.now())
+        compare(ui.runningSlot, -1)
+        verify(!line.visible)
+        // Legacy/stock firmware: stops polling after the 2 s window and stays unknown.
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        VescIf.connected = true
+        VescIf.portConnectedChanged()
+        ui.nextPoll = Date.now() + 60000
+        VescIf.sent = []
+        t = Date.now()
+        ui.statusReply(new Uint8Array(status(1, poll)), t)
+        ui.statusReply(new Uint8Array(status(2, poll)), t + 100)
+        ui.nextPoll = 0
+        ui.tick(t + 200)
+        compare(VescIf.sent.shift()[0], 0x23)
+        reply([0x23, 0])
+        ui.tick(Math.max(ui.nextPoll, ui.appIdPollUntil + 1))
+        compare(VescIf.sent.shift()[0], 0x24)
+        reply([0x24, 0, 0xff, 0, 0, 0, 0, 0])
+        verify(!ui.appIdPolling)
+        compare(ui.runningSlot, -1)
+        verify(!line.visible)
+        // Older bridge timing out on 0x23 disables identity without dropping bridgeReady.
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        VescIf.connected = true
+        VescIf.portConnectedChanged()
+        ui.nextPoll = Date.now() + 60000
+        VescIf.sent = []
+        t = Date.now()
+        ui.statusReply(new Uint8Array(status(1, poll)), t)
+        ui.statusReply(new Uint8Array(status(2, poll)), t + 100)
+        ui.nextPoll = 0
+        ui.tick(t + 200)
+        compare(VescIf.sent.shift()[0], 0x23)
+        ui.tick(ui.sentAt + 3001)
+        verify(ui.bridgeReady)
+        verify(!ui.appIdSupported)
+        compare(ui.runningSlot, -1)
+        visible = false
+    }
 }
