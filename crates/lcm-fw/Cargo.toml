@@ -35,10 +35,6 @@ version = "0.10.9"
 default-features = false
 features = ["force-soft"]
 
-[target.'cfg(not(target_os = "none"))'.dev-dependencies]
-getrandom = "0.4"
-serialport = { version = "4.8", default-features = false }
-
 [[bin]]
 name = "pintv-loader"
 path = "src/pintv/loader.rs"

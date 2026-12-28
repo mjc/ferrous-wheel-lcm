@@ -13,7 +13,14 @@ Run these commands in the project devenv on Unix.
 ```sh
 cargo xtask pintv
 B="$CARGO_TARGET_DIR/thumbv6m-none-eabi/release"
-TOOL="$CARGO_TARGET_DIR/debug/examples/pintv"
+TOOL="$CARGO_TARGET_DIR/debug/lcm-flash"
+"$TOOL" --help
+```
+
+The [Rust flasher](../lcm-flash/README.md) uses probe-rs for ST-Link access.
+Only the optional emulator test below uses Python.
+
+```sh
 uv run --no-project --with unicorn==2.1.4 python scripts/test-pintv.py \
     "$TOOL" "$B/pintv-loader.bin" "$B/pintv-a.bin" "$B/pintv-b.bin"
 ```
@@ -39,18 +46,14 @@ qualifying Refloat telemetry the button cannot turn the board off.
 
 ## Recovery and provisioning
 
-The three build outputs are inputs to the packager. None is a provisioned
-device image. The first installation needs a separate programmer. The host
-tool takes these arguments in order.
-
-```text
-pintv factory LOADER_BIN VERSION APP_A_BIN APP_B_BIN NEW_PRIVATE_BIN
-pintv uart PRIVATE_BIN HIGHER_VERSION APP_A_BIN APP_B_BIN SERIAL_PORT
-```
+The three binaries are packager inputs. Follow the [bench workflow](../lcm-flash/README.md)
+to create a private image, plan the transfer offline and back up the original
+main flash. First installation needs an ST-Link. The flasher leaves option bytes
+unchanged, so installing the image alone does **not** enable UART updates.
 
 Use positive, increasing 32-bit versions. Factory packaging creates a new 16 KiB
-image containing the loader, a random per-device HMAC key, slot A and an erased
-slot B. Keep this file private, offline and outside the checkout. Anyone with
+image containing the loader, a random per-device HMAC key, slot A and an empty
+slot B padded with `0xff`. Keep this file private, offline and outside the checkout. Anyone with
 the key can authorize firmware. Flash write protection does not provide secrecy.
 
 | Region | Start | Capacity | Reserved |

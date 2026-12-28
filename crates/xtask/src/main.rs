@@ -106,15 +106,7 @@ fn run_pintv(root: &Path) -> Result<(), String> {
     command_status(
         Command::new(cargo_program())
             .current_dir(root)
-            .args([
-                "build",
-                "--locked",
-                "-p",
-                "lcm-fw",
-                "--example",
-                "pintv",
-                "--target-dir",
-            ])
+            .args(["build", "--locked", "-p", "lcm-flash", "--target-dir"])
             .arg(target_dir),
     )
 }
