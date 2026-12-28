@@ -83,6 +83,25 @@ macro_rules! flash_ramcode {
             })
         }
 
+        /// Erase, program, and read-back verify one validated 128-byte main-flash page.
+        ///
+        /// # Safety
+        ///
+        /// - `page` proves physical alignment and main-flash bounds only; callers
+        ///   must still prove `page` belongs to an inactive writable app slot
+        ///   (never the bootloader or active slot).
+        /// - `data` must live in SRAM and interrupts must be masked.
+        #[allow(dead_code)]
+        unsafe fn program_and_verify_main_page(
+            ready: &$crate::hal::flash::RamcodeReady,
+            page: $crate::MainFlashPage,
+            data: &[u8; $crate::PAGE_SIZE],
+        ) -> bool {
+            // SAFETY: `page` is 128-byte aligned inside main flash; caller
+            // guarantees it belongs to a writable inactive app slot.
+            unsafe { program_and_verify_page(ready, page.address() as usize, data) }
+        }
+
         // SAFETY: copied into executable SRAM (`.ramcode`) before use. This function
         // and inlined helpers must have no calls or constant data references into busy flash.
         #[inline(never)]

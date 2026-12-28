@@ -52,18 +52,61 @@ pub const HSI_TRIM_ADDR: u32 = 0x1fff_f820;
 /// Start of memory-mapped peripheral register space (`0x4000_0000`).
 pub const PERIPH_START: u32 = 0x4000_0000;
 
+/// Validated 128-byte-aligned page base address fully inside HK32F030MF4P6
+/// main flash (`0x0800_0000..0x0800_4000`).
+///
+/// `MainFlashPage` proves physical alignment and flash bounds only; it does
+/// **not** authorize erasing or programming a page. Recovery code remains
+/// responsible for proving the page belongs to the inactive application slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct MainFlashPage(u32);
+
+impl MainFlashPage {
+    /// Validate that `address` is 128-byte aligned and `address..address + 128`
+    /// lies completely within main flash without arithmetic overflow.
+    #[must_use]
+    pub const fn try_new(address: u32) -> Option<Self> {
+        #[allow(clippy::cast_possible_truncation)]
+        let page_size = PAGE_SIZE as u32;
+        const {
+            assert!(PAGE_SIZE.is_power_of_two());
+        }
+        if address & (page_size - 1) != 0 {
+            return None;
+        }
+        let Some(end) = address.checked_add(page_size) else {
+            return None;
+        };
+        if address < FLASH_BASE || end > FLASH_END {
+            return None;
+        }
+        Some(Self(address))
+    }
+
+    /// Return the validated 128-byte-aligned page start address.
+    #[must_use]
+    pub const fn address(self) -> u32 {
+        self.0
+    }
+}
+
 /// Half-open interval overlap check for `u32` address ranges.
+///
+/// Empty or reversed ranges (`start >= end`) never overlap any range.
 #[inline]
 #[must_use]
 pub const fn overlaps_u32(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
-    a_start < b_end && a_end > b_start
+    a_start < a_end && b_start < b_end && a_start < b_end && a_end > b_start
 }
 
 /// Half-open interval overlap check for `u64` address ranges.
+///
+/// Empty or reversed ranges (`start >= end`) never overlap any range.
 #[inline]
 #[must_use]
 pub const fn overlaps_u64(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
-    a_start < b_end && a_end > b_start
+    a_start < a_end && b_start < b_end && a_start < b_end && a_end > b_start
 }
 
 /// Coarse region classification for `HK32F030MF4P6` address ranges.
@@ -105,8 +148,13 @@ impl fmt::Display for MemoryArea {
 }
 
 /// Classify a half-open `start..end` address range against the `HK32F030MF4P6` memory map.
+///
+/// Empty or reversed ranges (`start >= end`) fail closed as [`MemoryArea::OutsideFlash`].
 #[must_use]
 pub const fn classify_range(start: u64, end: u64) -> MemoryArea {
+    if start >= end {
+        return MemoryArea::OutsideFlash;
+    }
     if overlaps_u64(start, end, OPT_BYTES_BASE as u64, OPT_BYTES_WORD_END as u64) {
         return MemoryArea::OptionBytes;
     }
@@ -164,5 +212,65 @@ mod tests {
         assert!(overlaps_u32(0, 5, 4, 8));
         assert!(!overlaps_u64(0, 4, 4, 8));
         assert!(overlaps_u64(3, 5, 4, 8));
+    }
+
+    #[test]
+    fn empty_and_reversed_ranges_fail_closed() {
+        assert!(!overlaps_u32(5, 5, 0, 20));
+        assert!(!overlaps_u32(10, 5, 0, 20));
+        assert!(!overlaps_u32(0, 20, 5, 5));
+        assert!(!overlaps_u32(0, 20, 10, 5));
+        assert!(!overlaps_u64(5, 5, 0, 20));
+        assert!(!overlaps_u64(10, 5, 0, 20));
+        assert!(!overlaps_u64(0, 20, 5, 5));
+        assert!(!overlaps_u64(0, 20, 10, 5));
+
+        for addr in [
+            FLASH_BASE,
+            FLASH_BASE + 128,
+            OPT_BYTES_BASE,
+            SYSTEM_MEM_START,
+            EEPROM_START,
+            PERIPH_START,
+            SRAM_BASE,
+        ] {
+            let a = u64::from(addr);
+            assert_eq!(classify_range(a, a), MemoryArea::OutsideFlash);
+            assert_eq!(classify_range(a + 16, a), MemoryArea::OutsideFlash);
+        }
+        assert_eq!(classify_range(u64::MAX, u64::MAX), MemoryArea::OutsideFlash);
+        assert_eq!(classify_range(u64::MAX, 0), MemoryArea::OutsideFlash);
+    }
+
+    #[test]
+    fn main_flash_page_checks_alignment_bounds_and_overflow() {
+        let page_size = u32::try_from(PAGE_SIZE).unwrap();
+        let page_count = u32::try_from(FLASH_SIZE / PAGE_SIZE).unwrap();
+        for idx in 0..page_count {
+            let addr = FLASH_BASE + idx * page_size;
+            assert_eq!(
+                MainFlashPage::try_new(addr).map(MainFlashPage::address),
+                Some(addr)
+            );
+        }
+
+        // Just before and after main flash.
+        assert_eq!(MainFlashPage::try_new(FLASH_BASE - page_size), None);
+        assert_eq!(MainFlashPage::try_new(FLASH_END), None);
+        assert_eq!(MainFlashPage::try_new(FLASH_END - page_size / 2), None);
+        assert_eq!(MainFlashPage::try_new(0), None);
+        assert_eq!(MainFlashPage::try_new(SRAM_BASE), None);
+        assert_eq!(MainFlashPage::try_new(OPT_BYTES_BASE), None);
+
+        // Misaligned addresses inside main flash.
+        for offset in [1, 2, 4, 63, 64, 127] {
+            assert_eq!(MainFlashPage::try_new(FLASH_BASE + offset), None);
+            assert_eq!(MainFlashPage::try_new(FLASH_END - page_size + offset), None);
+        }
+
+        // Arithmetic overflow near u32::MAX (both aligned and unaligned).
+        assert_eq!(MainFlashPage::try_new(u32::MAX), None);
+        assert_eq!(MainFlashPage::try_new(u32::MAX - page_size + 1), None);
+        assert_eq!(MainFlashPage::try_new(0xffff_ff80), None);
     }
 }

@@ -189,3 +189,177 @@ fn validated_peripheral_configs_match_hardware_equations() {
     assert_eq!(tim1::duty_to_ccr2(100), 99);
     assert_eq!(tim1::duty_to_ccr2(250), 99);
 }
+
+#[test]
+fn flash_and_usart_guard_constants_are_derived_and_complete() {
+    assert_eq!(usart1::ISR_TC, 1 << 6);
+    assert_eq!(FLASH_CR_FORBIDDEN_MASK, 0x2230);
+    assert_eq!(
+        flash::CR_UNSAFE_AFTER_UNLOCK,
+        flash::CR_LOCK | FLASH_CR_FORBIDDEN_MASK
+    );
+    assert_eq!(flash::CR_UNSAFE_AFTER_UNLOCK, 0x22b0);
+}
+
+#[test]
+fn register_update_enforces_field_bounds_and_disjoint_merges() {
+    assert!(RegisterUpdate::EMPTY.is_empty());
+    assert_eq!(RegisterUpdate::try_new(0x00c0, 0x0100), None);
+    let first = RegisterUpdate::new(0x00c0, 0x0040);
+    assert!(!first.is_empty());
+    assert_eq!((first.clear(), first.set()), (0x00c0, 0x0040));
+
+    let merged = first.merge(0x0300, 0x0200);
+    assert_eq!((merged.clear(), merged.set()), (0x03c0, 0x0240));
+
+    assert_eq!(first.try_merge(0x00c0, 0x0080), None);
+    assert_eq!(first.try_merge(0x0080, 0x0080), None);
+    assert_eq!(first.try_merge(0x0300, 0x0400), None);
+}
+
+#[test]
+fn port_config_matches_all_board_init_masks() {
+    const PORTA: PortConfig<GPIOA_BASE> = PortConfig::empty()
+        .mode::<1>(PinMode::Output)
+        .mode::<2>(PinMode::Output)
+        .mode::<3>(PinMode::Output);
+    const PORTB: PortConfig<GPIOB_BASE> = PortConfig::empty()
+        .alternate::<4>(AlternateFunction::Af3)
+        .mode::<4>(PinMode::AlternateFunction);
+    const PORTC: PortConfig<GPIOC_BASE> = PortConfig::empty()
+        .pull::<3>(Pull::Up)
+        .alternate::<4>(AlternateFunction::Af7)
+        .mode::<3>(PinMode::Input)
+        .mode::<4>(PinMode::Analog)
+        .mode::<5>(PinMode::Output)
+        .mode::<6>(PinMode::Output)
+        .mode::<7>(PinMode::Output);
+    const PORTD: PortConfig<GPIOD_BASE> = PortConfig::empty()
+        .alternate::<1>(AlternateFunction::Af1)
+        .alternate::<2>(AlternateFunction::Af7)
+        .alternate::<3>(AlternateFunction::Af7)
+        .alternate::<6>(AlternateFunction::Af1)
+        .otype::<1>(OutputType::PushPull)
+        .otype::<6>(OutputType::OpenDrain)
+        .speed::<4>(OutputSpeed::Medium)
+        .mode::<1>(PinMode::AlternateFunction)
+        .mode::<2>(PinMode::Analog)
+        .mode::<3>(PinMode::Analog)
+        .mode::<4>(PinMode::Output)
+        .mode::<6>(PinMode::AlternateFunction);
+
+    assert_eq!(
+        (PORTA.moder().clear(), PORTA.moder().set()),
+        (0x00fc, 0x0054)
+    );
+    assert!(PORTA.otyper().is_empty());
+    assert!(PORTA.afrl().is_empty());
+    assert!(PORTA.afrh().is_empty());
+
+    assert_eq!(
+        (PORTB.afrl().clear(), PORTB.afrl().set()),
+        (0x000f_0000, 0x0003_0000)
+    );
+    assert_eq!(
+        (PORTB.moder().clear(), PORTB.moder().set()),
+        (0x0300, 0x0200)
+    );
+    assert!(PORTB.afrh().is_empty());
+
+    assert_eq!(
+        (PORTC.pupdr().clear(), PORTC.pupdr().set()),
+        (0x00c0, 0x0040)
+    );
+    assert_eq!(
+        (PORTC.afrl().clear(), PORTC.afrl().set()),
+        (0x000f_0000, 0x0007_0000)
+    );
+    assert_eq!(
+        (PORTC.moder().clear(), PORTC.moder().set()),
+        (0xffc0, 0x5700)
+    );
+    assert!(PORTC.afrh().is_empty());
+
+    assert_eq!(
+        (PORTD.afrl().clear(), PORTD.afrl().set()),
+        (0x0f00_fff0, 0x0100_7710)
+    );
+    assert_eq!((PORTD.otyper().clear(), PORTD.otyper().set()), (0x42, 0x40));
+    assert_eq!(
+        (PORTD.ospeedr().clear(), PORTD.ospeedr().set()),
+        (0x0300, 0x0100)
+    );
+    assert_eq!(
+        (PORTD.moder().clear(), PORTD.moder().set()),
+        (0x33fc, 0x21f8)
+    );
+    assert!(PORTD.afrh().is_empty());
+}
+
+#[test]
+fn pin_and_port_config_cover_all_60_non_swd_pins() {
+    macro_rules! check_pins {
+        ($port:expr => $($pin:literal),+ $(,)?) => {
+            $(
+                {
+                    const PIN: Pin<$port, $pin> = Pin::new();
+                    const CFG: PortConfig<$port> = PortConfig::empty()
+                        .mode::<$pin>(PinMode::AlternateFunction)
+                        .otype::<$pin>(OutputType::OpenDrain)
+                        .speed::<$pin>(OutputSpeed::High)
+                        .pull::<$pin>(Pull::Up)
+                        .alternate::<$pin>(AlternateFunction::Af5);
+
+                    assert_eq!(PIN.index(), $pin);
+                    assert_eq!(PIN.bit(), 1_u32 << $pin);
+                    assert_eq!(PIN.mode_mask(), 0b11_u32 << ($pin * 2));
+                    assert_eq!(PIN.afr_mask(), 0b1111_u32 << (($pin % 8) * 4));
+                    assert_eq!(PIN.uses_afrl(), $pin < 8);
+
+                    assert_eq!(CFG.moder().clear(), PIN.mode_mask());
+                    assert_eq!(CFG.moder().set(), PIN.mode(PinMode::AlternateFunction));
+                    assert_eq!(CFG.otyper().clear(), PIN.bit());
+                    assert_eq!(CFG.otyper().set(), PIN.otype(OutputType::OpenDrain));
+                    assert_eq!(CFG.ospeedr().clear(), PIN.mode_mask());
+                    assert_eq!(CFG.ospeedr().set(), PIN.speed(OutputSpeed::High));
+                    assert_eq!(CFG.pupdr().clear(), PIN.mode_mask());
+                    assert_eq!(CFG.pupdr().set(), PIN.pull(Pull::Up));
+
+                    if $pin < 8 {
+                        assert_eq!(CFG.afrl().clear(), PIN.afr_mask());
+                        assert_eq!(CFG.afrl().set(), PIN.afr(AlternateFunction::Af5));
+                        assert!(CFG.afrh().is_empty());
+                    } else {
+                        assert!(CFG.afrl().is_empty());
+                        assert_eq!(CFG.afrh().clear(), PIN.afr_mask());
+                        assert_eq!(CFG.afrh().set(), PIN.afr(AlternateFunction::Af5));
+                    }
+                }
+            )+
+        };
+    }
+
+    // All 4 ports x 16 pins = 64 pairs: 60 non-SWD verified here as `const`
+    // (including PC5, which is board policy rather than platform policy);
+    // the 4 SWD pins (PA13, PA14, PB5, PD5) are rejected by compile_fail doctests.
+    check_pins!(GPIOA_BASE => 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15);
+    check_pins!(GPIOB_BASE => 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    check_pins!(GPIOC_BASE => 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    check_pins!(GPIOD_BASE => 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+}
+
+#[test]
+#[should_panic(expected = "conflicting assignment")]
+fn port_config_rejects_conflicting_field_assignment() {
+    let _ = PortConfig::<GPIOC_BASE>::empty()
+        .mode::<3>(PinMode::Input)
+        .mode::<3>(PinMode::Output);
+}
+
+#[test]
+#[should_panic(expected = "conflicting assignment")]
+fn port_config_rejects_conflicting_afr_assignment() {
+    let _ = PortConfig::<GPIOC_BASE>::empty()
+        .alternate::<4>(AlternateFunction::Af1)
+        .alternate::<4>(AlternateFunction::Af7);
+}

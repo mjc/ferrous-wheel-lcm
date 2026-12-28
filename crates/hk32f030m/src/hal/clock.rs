@@ -1,6 +1,9 @@
 //! HK32F030M RCC reset-cause inspection and HSI 32 MHz clock initialization.
 
 use super::mmio::{modify, read, write};
+use super::tim1::{Pwm100Hz, Tim1Ch2Pwm};
+use super::time::{self, MillisecondTick};
+use super::usart::{Uart1Ready, Usart1};
 use crate::memory::HSI_TRIM_ADDR;
 pub use crate::regs::{AhbClocks, Apb2Clocks, ResetCause};
 use crate::regs::{BaudDivider, FLASH_CTRL_BASE, RCC_BASE, SysTickReload, flash, rcc};
@@ -8,17 +11,58 @@ use crate::regs::{BaudDivider, FLASH_CTRL_BASE, RCC_BASE, SysTickReload, flash, 
 /// Zero-sized proof that the HK32F030M system clock (`HCLK = PCLK`) is running
 /// on trimmed 32 MHz HSI with 2 flash wait states.
 ///
-/// Required by [`crate::hal::tim1::Tim1Ch2Pwm::init_100hz`],
-/// [`crate::hal::usart::Usart1::init`], and [`crate::hal::time::init_systick`]
-/// so baud rates and timer periods cannot be initialized before 32 MHz clock setup.
+/// Required by [`Self::start_millisecond_tick`], [`Self::start_uart1`],
+/// [`Self::start_pwm100hz`], [`Tim1Ch2Pwm::init_100hz`], [`Usart1::init`], and
+/// [`time::init_systick`] so baud rates and timer periods cannot be initialized
+/// before 32 MHz clock setup.
 #[derive(Debug)]
 pub struct Hsi32Clocks {
     _private: (),
 }
 
+/// Zero-sized facade representing peripherals inherited by a separately linked
+/// application after the bootloader finishes cold-boot initialization and locks
+/// `GPIOA..D`.
+///
+/// Applications cannot receive Rust capability tokens across the boot jump;
+/// [`Self::from_bootloader`] makes that boot-contract assumption explicit
+/// rather than faking ownership through public `Default` implementations.
+#[derive(Debug)]
+pub struct InheritedPeripherals {
+    /// Free-running 1 ms `SysTick` timer configured by the bootloader.
+    pub tick: MillisecondTick,
+    /// `USART1` configured for 8N1 polling by the bootloader.
+    pub uart1: Uart1Ready,
+    /// `TIM1_CH2` 100 Hz inverted PWM channel configured by the bootloader.
+    pub pwm: Pwm100Hz,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<Hsi32Clocks>() == 0);
+    assert!(core::mem::size_of::<InheritedPeripherals>() == 0);
 };
+
+impl InheritedPeripherals {
+    /// Claim handles to peripherals already initialized by the bootloader.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called in an application image launched after the
+    /// bootloader initialized trimmed 32 MHz HSI, 1 ms `SysTick`, `USART1`, and
+    /// `TIM1_CH2` 100 Hz PWM, and locked `GPIOA..D` via `GPIOx_LCKR`. Callers
+    /// must not alias peripherals initialized or owned elsewhere.
+    #[must_use]
+    pub const unsafe fn from_bootloader() -> Self {
+        // SAFETY: caller upholds the bootloader peripheral-init contract.
+        unsafe {
+            Self {
+                tick: MillisecondTick::inherited(),
+                uart1: Uart1Ready::inherited(),
+                pwm: Pwm100Hz::inherited(),
+            }
+        }
+    }
+}
 
 impl Hsi32Clocks {
     /// Configured `SYSCLK`, `HCLK`, and `PCLK` frequency (32 MHz).
@@ -38,6 +82,30 @@ impl Hsi32Clocks {
     #[allow(clippy::unused_self)] // typestate token proves 32 MHz HCLK
     pub const fn systick_reload_hz<const HZ: u32>(&self) -> SysTickReload {
         const { SysTickReload::from_hz(Self::SYSCLK_HZ, HZ) }
+    }
+
+    /// Configure `SysTick` for a 1 kHz (1 ms) polling tick at 32 MHz `HCLK`
+    /// and return [`MillisecondTick`].
+    #[must_use]
+    pub fn start_millisecond_tick(&self) -> MillisecondTick {
+        time::init_systick(self, self.systick_reload_hz::<1_000>());
+        MillisecondTick::new_unchecked()
+    }
+
+    /// Configure `USART1` (`8N1`, TX+RX) at compile-time validated `BAUD`
+    /// (with 32 MHz `PCLK`) and return [`Uart1Ready`].
+    #[must_use]
+    pub fn start_uart1<const BAUD: u32>(&self) -> Uart1Ready {
+        Usart1::init(self, self.baud_divider::<BAUD>());
+        Uart1Ready::new_unchecked()
+    }
+
+    /// Configure `TIM1_CH2` for 100 Hz inverted PWM at 32 MHz `PCLK` (starting
+    /// off) and return [`Pwm100Hz`].
+    #[must_use]
+    pub fn start_pwm100hz(&self) -> Pwm100Hz {
+        Tim1Ch2Pwm::init_100hz(self);
+        Pwm100Hz::new_unchecked()
     }
 }
 

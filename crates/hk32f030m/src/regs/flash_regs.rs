@@ -55,8 +55,9 @@ pub mod flash {
     pub const CR_STRT: u32 = 1 << 6;
     /// `FLASH_CR.LOCK`: lock main flash controller.
     pub const CR_LOCK: u32 = 1 << 7;
-    /// `FLASH_CR` guard mask checked right after unlock: `LOCK | OPTWRE | OPTER | OPTPG`.
-    pub const CR_UNSAFE_AFTER_UNLOCK: u32 = CR_LOCK | (1 << 9) | (1 << 5) | (1 << 4);
+    /// `FLASH_CR` guard mask checked right after unlock:
+    /// `LOCK | OPTWRE | OPTER | OPTPG | OBL_LAUNCH`.
+    pub const CR_UNSAFE_AFTER_UNLOCK: u32 = CR_LOCK | super::FLASH_CR_FORBIDDEN_MASK;
 }
 
 bitflags! {

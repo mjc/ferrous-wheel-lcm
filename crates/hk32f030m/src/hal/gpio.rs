@@ -193,6 +193,10 @@ impl UnlockedGpio {
         const {
             assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
             assert!(
+                SET & !CLEAR == 0,
+                "set bits must be contained within field clear mask"
+            );
+            assert!(
                 is_swd_safe_2bit(PORT, CLEAR, SET),
                 "refusing to modify protected SWD pin in GPIOx_MODER"
             );
@@ -207,6 +211,10 @@ impl UnlockedGpio {
     pub fn configure_otyper<const PORT: u32, const CLEAR: u32, const SET: u32>(&mut self) {
         const {
             assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
+            assert!(
+                SET & !CLEAR == 0,
+                "set bits must be contained within field clear mask"
+            );
             assert!(
                 is_swd_safe_1bit(PORT, CLEAR, SET),
                 "refusing to modify protected SWD pin in GPIOx_OTYPER"
@@ -223,6 +231,10 @@ impl UnlockedGpio {
         const {
             assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
             assert!(
+                SET & !CLEAR == 0,
+                "set bits must be contained within field clear mask"
+            );
+            assert!(
                 is_swd_safe_2bit(PORT, CLEAR, SET),
                 "refusing to modify protected SWD pin in GPIOx_OSPEEDR"
             );
@@ -237,6 +249,10 @@ impl UnlockedGpio {
     pub fn configure_pupdr<const PORT: u32, const CLEAR: u32, const SET: u32>(&mut self) {
         const {
             assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
+            assert!(
+                SET & !CLEAR == 0,
+                "set bits must be contained within field clear mask"
+            );
             assert!(
                 is_swd_safe_2bit(PORT, CLEAR, SET),
                 "refusing to modify protected SWD pin in GPIOx_PUPDR"
@@ -253,6 +269,10 @@ impl UnlockedGpio {
         const {
             assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
             assert!(
+                SET & !CLEAR == 0,
+                "set bits must be contained within field clear mask"
+            );
+            assert!(
                 is_swd_safe_afrl(PORT, CLEAR, SET),
                 "refusing to modify protected SWD pin in GPIOx_AFRL"
             );
@@ -267,6 +287,10 @@ impl UnlockedGpio {
     pub fn configure_afrh<const PORT: u32, const CLEAR: u32, const SET: u32>(&mut self) {
         const {
             assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
+            assert!(
+                SET & !CLEAR == 0,
+                "set bits must be contained within field clear mask"
+            );
             assert!(
                 is_swd_safe_afrh(PORT, CLEAR, SET),
                 "refusing to modify protected SWD pin in GPIOx_AFRH"

@@ -18,6 +18,81 @@ pub enum RxPoll {
     Error,
 }
 
+/// Zero-sized capability proving `USART1` has been configured for `8N1` polling.
+///
+/// Obtained from [`Hsi32Clocks::start_uart1`] in a cold-boot loader, or
+/// explicitly via [`Self::inherited`] in a separately linked application
+/// inheriting the loader's configuration.
+#[derive(Debug)]
+pub struct Uart1Ready {
+    _private: (),
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Uart1Ready>() == 0);
+};
+
+impl Uart1Ready {
+    #[inline]
+    pub(crate) const fn new_unchecked() -> Self {
+        Self { _private: () }
+    }
+
+    /// Construct a handle for `USART1` already initialized by the bootloader.
+    ///
+    /// # Safety
+    ///
+    /// Caller must guarantee `USART1EN` is enabled and `USART1` is configured
+    /// for `8N1` TX+RX at the expected baud rate.
+    #[must_use]
+    pub const unsafe fn inherited() -> Self {
+        Self { _private: () }
+    }
+
+    /// Block until `TXE` is set and write `bytes`.
+    #[inline]
+    #[allow(clippy::unused_self)] // typestate token proves USART1 init
+    pub fn write_bytes(&self, bytes: &[u8]) {
+        Usart1::write_bytes(bytes);
+    }
+
+    /// Poll `USART1_ISR` once without blocking.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::unused_self)] // typestate token proves USART1 init
+    pub fn poll_rx(&self) -> RxPoll {
+        Usart1::poll_rx()
+    }
+
+    /// Block until `USART1_ISR.TC` signals transmission completion.
+    ///
+    /// Requires `USART1` to be clocked and enabled (`TC` resets to `1` on
+    /// HK32F030M/STM32F0 hardware and clears while shifting out a frame). Host
+    /// emulators mocking `USART1_ISR` must assert [`usart1::ISR_TC`] if calling
+    /// `flush`.
+    #[inline]
+    #[allow(clippy::unused_self)] // typestate token proves USART1 init
+    pub fn flush(&self) {
+        Usart1::flush_tc();
+    }
+}
+
+impl ErrorType for Uart1Ready {
+    type Error = Infallible;
+}
+
+impl Write for Uart1Ready {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        self.write_bytes(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        Uart1Ready::flush(self);
+        Ok(())
+    }
+}
+
 /// Polled `USART1` peripheral (`PD1` TX / `PD6` RX on HK32F030M LCM boards).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usart1;
@@ -45,6 +120,19 @@ impl Usart1 {
                 write(USART1_BASE + usart1::TDR, u32::from(b));
             }
         }
+    }
+
+    /// Block until `USART1_ISR.TC` (bit 6) signals that the last frame has
+    /// left the shift register.
+    ///
+    /// Only call after `USART1` is clocked and enabled; `TC` resets to `1` on
+    /// real hardware so calling this before any write returns immediately. Host
+    /// emulators mocking `USART1_ISR` must assert [`usart1::ISR_TC`] if calling
+    /// `flush`.
+    #[inline]
+    pub fn flush_tc() {
+        // SAFETY: polling read-only `USART1_ISR.TC` on enabled `USART1`.
+        unsafe { while read(USART1_BASE + usart1::ISR) & usart1::ISR_TC == 0 {} }
     }
 
     /// Poll `USART1_ISR` once without blocking.
@@ -78,6 +166,7 @@ impl Write for Usart1 {
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
+        Self::flush_tc();
         Ok(())
     }
 }

@@ -9,6 +9,63 @@ use embedded_hal::pwm::{ErrorType, SetDutyCycle};
 /// Auto-reload value (`9999`) for a 100 Hz PWM period at a 1 MHz timer tick.
 pub const TIM1_PERIOD: u32 = tim1::PERIOD_100HZ;
 
+/// Zero-sized capability proving `TIM1_CH2` is configured for 100 Hz inverted PWM.
+///
+/// Obtained from [`Hsi32Clocks::start_pwm100hz`] in a cold-boot loader, or
+/// explicitly via [`Self::inherited`] in a separately linked application
+/// inheriting the loader's configuration. Exposes clamped percentage control
+/// rather than raw `TIM1_CCR2` writes.
+#[derive(Debug)]
+pub struct Pwm100Hz {
+    _private: (),
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Pwm100Hz>() == 0);
+};
+
+impl Pwm100Hz {
+    #[inline]
+    pub(crate) const fn new_unchecked() -> Self {
+        Self { _private: () }
+    }
+
+    /// Construct a handle for `TIM1_CH2` 100 Hz PWM already initialized by the bootloader.
+    ///
+    /// # Safety
+    ///
+    /// Caller must guarantee `TIM1EN` is enabled and `TIM1_CH2` is configured
+    /// for 100 Hz inverted PWM (`PSC = 31`, `ARR = 9999`).
+    #[must_use]
+    pub const unsafe fn inherited() -> Self {
+        Self { _private: () }
+    }
+
+    /// Set headlight/taillight brightness as a percentage (`0..=100`, clamped).
+    #[inline]
+    #[allow(clippy::unused_self)] // typestate token proves TIM1_CH2 init
+    pub fn set_percent(&self, duty_pct: u16) {
+        Tim1Ch2Pwm::set_compare(tim1::duty_to_ccr2(duty_pct));
+    }
+}
+
+impl ErrorType for Pwm100Hz {
+    type Error = Infallible;
+}
+
+impl SetDutyCycle for Pwm100Hz {
+    #[inline]
+    fn max_duty_cycle(&self) -> u16 {
+        100
+    }
+
+    #[inline]
+    fn set_duty_cycle(&mut self, duty: u16) -> Result<(), Self::Error> {
+        self.set_percent(duty);
+        Ok(())
+    }
+}
+
 /// `TIM1` channel 2 PWM output (`PB4` `AF3`) with Floatwheel inverted polarity:
 /// `CCR2 = 9999` is off (`0%`), `CCR2 = 99` is `100%` (matching
 /// `Set_Headlights_Brightness`).

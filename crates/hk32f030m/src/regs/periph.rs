@@ -172,6 +172,8 @@ pub mod usart1 {
     pub const ISR_ERRORS: u32 = 0x0f;
     /// `USART1_ISR.RXNE`: receive data register not empty (bit 5).
     pub const ISR_RXNE: u32 = 1 << 5;
+    /// `USART1_ISR.TC`: transmission complete (bit 6).
+    pub const ISR_TC: u32 = 1 << 6;
     /// `USART1_ISR.TXE`: transmit data register empty (bit 7).
     pub const ISR_TXE: u32 = 1 << 7;
 }

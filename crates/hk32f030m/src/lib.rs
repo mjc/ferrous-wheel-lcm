@@ -24,9 +24,9 @@ pub use cortex_m;
 
 pub use memory::{
     EEPROM_END, EEPROM_START, FLASH_BASE, FLASH_END, FLASH_SIZE, HSI_TRIM_ADDR, INITIAL_MSP,
-    MemoryArea, OPT_BYTES_BASE, OPT_BYTES_END, OPT_BYTES_WORD_END, PAGE_SIZE, PERIPH_START,
-    SRAM_BASE, SRAM_END, SYSTEM_MEM_END, SYSTEM_MEM_START, VECTORS_LEN, classify_range,
-    overlaps_u32, overlaps_u64,
+    MainFlashPage, MemoryArea, OPT_BYTES_BASE, OPT_BYTES_END, OPT_BYTES_WORD_END, PAGE_SIZE,
+    PERIPH_START, SRAM_BASE, SRAM_END, SYSTEM_MEM_END, SYSTEM_MEM_START, VECTORS_LEN,
+    classify_range, overlaps_u32, overlaps_u64,
 };
 pub use regs::{
     AhbClocks, AlternateFunction, Apb2Clocks, BaudDivider, FLASH_CR, FLASH_CR_FORBIDDEN_MASK,
@@ -37,9 +37,10 @@ pub use regs::{
     GpioPort, GpioRegister, HK32_SWD_AFRL_MASK, HK32_SWD_MOD_MASK, HK32_SWD_MODER_AF,
     HK32_SWD_OTYPE_MASK, IWDG_BASE, IWDG_END, IWDG_KEY_RELOAD, IWDG_KEY_START, IWDG_KEY_UNLOCK,
     IWDG_KR, IwdgPrescaler, IwdgReload, LOADER_PROTECTED, OBR_OPTERR, OBR_RDPRT1, OBR_RDPRT2,
-    OPT_KEY1, OPT_KEY2, OutputSpeed, OutputType, PinMode, Pull, RCC_BASE, RCC_END,
-    RDP_UNLOCKED_HALFWORD, ResetCause, STM32_SWCLK_PIN, STM32_SWDIO_PIN, SWCLK_PIN, SWD_AFRH_MASK,
-    SWD_MOD_MASK, SWD_MODER_AF, SWD_OTYPE_MASK, SWDIO_PIN, SYSCFG_BASE, SYSCFG_END, SysTickReload,
-    TIM1_BASE, USART1_BASE, is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrh, is_swd_safe_afrl,
-    is_valid_gpio_port, swd_1bit_mask, swd_2bit_mask, swd_afrh_mask, swd_afrl_mask,
+    OPT_KEY1, OPT_KEY2, OutputSpeed, OutputType, Pin, PinMode, PortConfig, Pull, RCC_BASE, RCC_END,
+    RDP_UNLOCKED_HALFWORD, RegisterUpdate, ResetCause, STM32_SWCLK_PIN, STM32_SWDIO_PIN, SWCLK_PIN,
+    SWD_AFRH_MASK, SWD_MOD_MASK, SWD_MODER_AF, SWD_OTYPE_MASK, SWDIO_PIN, SYSCFG_BASE, SYSCFG_END,
+    SysTickReload, TIM1_BASE, USART1_BASE, is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrh,
+    is_swd_safe_afrl, is_valid_gpio_port, swd_1bit_mask, swd_2bit_mask, swd_afrh_mask,
+    swd_afrl_mask,
 };
