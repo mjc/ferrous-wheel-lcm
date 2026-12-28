@@ -1058,6 +1058,7 @@ name = "lcm-flash"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitflags 2.13.2",
  "clap",
  "getrandom",
  "hex",
@@ -1069,6 +1070,7 @@ dependencies = [
  "serialport",
  "sha2",
  "tempfile",
+ "thiserror",
  "vescpkg-client",
 ]
 

@@ -83,7 +83,8 @@ pub fn validate_loader(loader: &[u8]) -> Result<()> {
         loader.len()
     );
     validate_vectors_and_marker(loader, FLASH_BASE, loader.len(), *LOADER_MARKER, "loader")?;
-    audit::verify_binary(Policy::Standalone, FLASH_BASE, loader)
+    audit::verify_binary(Policy::Standalone, FLASH_BASE, loader)?;
+    Ok(())
 }
 
 fn validate_app(slot: u8, app: &[u8]) -> Result<()> {
@@ -98,7 +99,8 @@ fn validate_app(slot: u8, app: &[u8]) -> Result<()> {
         app.len()
     );
     validate_vectors_and_marker(app, slot_base(slot), app.len(), *APP_MARKER, label)?;
-    audit::verify_binary(Policy::App, slot_base(slot), app)
+    audit::verify_binary(Policy::App, slot_base(slot), app)?;
+    Ok(())
 }
 
 fn build_slot(key: &Key, slot: u8, version: u32, app: &[u8]) -> Result<[u8; SLOT_SIZE]> {

@@ -1,7 +1,6 @@
 //! Firmware loading, dual-slot bundle packaging, and static Thumb-1 safety
 //! verification for `HK32F030MF4P6` images.
 
-#[allow(clippy::missing_errors_doc)]
 pub mod audit;
 pub mod dual_slot;
 mod thumb;
