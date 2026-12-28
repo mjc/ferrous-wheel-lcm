@@ -12,7 +12,7 @@ workspace = true
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
-lcm-fw = { path = "../lcm-fw" }
+lcm-protocol = { path = "../lcm-protocol" }
 probe-rs = { version = "=0.32.0", default-features = false, features = ["builtin-targets"] }
 serialport = { version = "4.8", default-features = false }
 sha2 = "0.10.9"

@@ -1,6 +1,6 @@
 //! Direct bench UART and Unix-socket updater for the LCM recovery loader.
 use anyhow::{Context, bail, ensure};
-use lcm_fw::recovery::{Key, REQUEST, SendStep, Sender, Slots, provisioned};
+use lcm_protocol::recovery::{Key, REQUEST, SendStep, Sender, Slots, provisioned};
 use std::{
     io::{ErrorKind, Read, Write},
     time::{Duration, Instant},
@@ -86,7 +86,7 @@ pub fn update(port: &str, key: &Key, images: &Slots) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lcm_fw::recovery::{
+    use lcm_protocol::recovery::{
         BASE, PAGE, RESPONSE, SLOT, Step, Storage, Transfer, image, reply, selected,
     };
     use std::collections::VecDeque;

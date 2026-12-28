@@ -1,6 +1,6 @@
 //! Offline LCM factory image creation, validation, and slot packaging.
 use anyhow::{Context, bail, ensure};
-use lcm_fw::recovery::{
+use lcm_protocol::recovery::{
     BASE, BODY, KEY_OFFSET, Key, PAGE, SLOT, Slots, image, provisioned, selected,
 };
 

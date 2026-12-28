@@ -975,7 +975,7 @@ dependencies = [
  "anyhow",
  "clap",
  "getrandom",
- "lcm-fw",
+ "lcm-protocol",
  "probe-rs",
  "serialport",
  "sha2",
@@ -988,6 +988,14 @@ version = "0.1.0"
 dependencies = [
  "hmac",
  "lcm-core",
+ "sha2",
+]
+
+[[package]]
+name = "lcm-protocol"
+version = "0.1.0"
+dependencies = [
+ "hmac",
  "sha2",
 ]
 

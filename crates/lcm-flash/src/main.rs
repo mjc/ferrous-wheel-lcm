@@ -9,7 +9,7 @@ mod uart;
 use anyhow::{Context, Result, ensure};
 use bench::Device;
 use clap::{Args, Parser, Subcommand};
-use lcm_fw::recovery::KEY_OFFSET;
+use lcm_protocol::recovery::KEY_OFFSET;
 use std::{
     fs,
     path::{Path, PathBuf},
