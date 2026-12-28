@@ -19,15 +19,15 @@ impl Tim1Ch2Pwm {
     pub fn init_100hz() {
         // SAFETY: loader-only `TIM1` initialization after `TIM1EN` clock gate.
         unsafe {
-            write(TIM1_BASE + tim1::PSC, 31); // 32 MHz / 32 = 1 MHz
+            write(TIM1_BASE + tim1::PSC, tim1::PSC_DIV_32);
             write(TIM1_BASE + tim1::ARR, TIM1_PERIOD); // 100 Hz period
             write(TIM1_BASE + tim1::CCR2, TIM1_PERIOD); // lights off at boot
-            write(TIM1_BASE + tim1::CCMR1, 0x7000); // OC2M = PWM2
-            write(TIM1_BASE + tim1::CR2, 0x0400); // OIS2 = Set, OIS2N = Reset
-            write(TIM1_BASE + tim1::CCER, 0x00f0); // CC2E | CC2P(Low) | CC2NE | CC2NP(Low)
-            write(TIM1_BASE + tim1::BDTR, 0x8000); // MOE
-            write(TIM1_BASE + tim1::EGR, 1); // UG
-            write(TIM1_BASE + tim1::CR1, 1); // CEN
+            write(TIM1_BASE + tim1::CCMR1, tim1::CCMR1_OC2M_PWM2);
+            write(TIM1_BASE + tim1::CR2, tim1::CR2_OIS2_SET);
+            write(TIM1_BASE + tim1::CCER, tim1::CCER_CH2_ACTIVE_LOW);
+            write(TIM1_BASE + tim1::BDTR, tim1::BDTR_MOE);
+            write(TIM1_BASE + tim1::EGR, tim1::EGR_UG);
+            write(TIM1_BASE + tim1::CR1, tim1::CR1_CEN);
         }
     }
 

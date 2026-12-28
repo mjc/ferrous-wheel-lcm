@@ -44,16 +44,28 @@ pub fn enable_clocks(ahb_mask: u32, apb2_mask: u32) {
 pub fn init_hsi32() {
     // SAFETY: loader-only clock initialization before flash or UART use.
     unsafe {
-        modify(FLASH_CTRL_BASE + flash::ACR, 0x7, 2);
+        modify(
+            FLASH_CTRL_BASE + flash::ACR,
+            flash::FLASH_ACR_LATENCY_MASK,
+            flash::FLASH_ACR_LATENCY_2WS,
+        );
         let trim = read(HSI_TRIM_ADDR);
         if trim & (trim >> 16) == 0 {
-            modify(RCC_BASE + rcc::CR, 0x3ff8, (trim & 0x7ff) << 3);
+            modify(
+                RCC_BASE + rcc::CR,
+                rcc::CR_HSITRIM_MASK,
+                (trim & rcc::CR_HSITRIM_VALUE_MASK) << rcc::CR_HSITRIM_SHIFT,
+            );
         }
         while read(RCC_BASE + rcc::CR) & rcc::CR_HSIRDY == 0 {
             cortex_m::asm::nop();
         }
-        modify(RCC_BASE + rcc::FLASH_CLK_DIV, 0x7800, 7 << 11);
-        modify(RCC_BASE + rcc::CFGR, 0x7f3, 0);
-        modify(RCC_BASE + rcc::CFGR3, 0x3, 0);
+        modify(
+            RCC_BASE + rcc::FLASH_CLK_DIV,
+            rcc::FLASH_CLK_DIV_MASK,
+            rcc::FLASH_CLK_DIV_8,
+        );
+        modify(RCC_BASE + rcc::CFGR, rcc::CFGR_HSI_PRESCALER_MASK, 0);
+        modify(RCC_BASE + rcc::CFGR3, rcc::CFGR3_USART1SW_MASK, 0);
     }
 }
