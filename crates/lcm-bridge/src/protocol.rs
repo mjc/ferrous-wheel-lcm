@@ -1,13 +1,14 @@
 //! Wire protocol types, BLE command parser, reply encoder, and UART recovery codec.
 
 use lcm_protocol::recovery::{
-    CONFIRM_PAYLOAD_LEN, Confirmation, ImageVersion, PageIndex, REQUEST_PAYLOAD_LEN, RawHeader,
-    RequestHeader, SlotId, decode_confirmation_from_validated_payload,
-    decode_request_from_validated_payload,
+    BOOT_SLOT_ACK_PAYLOAD_LEN, BootSlotAck, CONFIRM_PAYLOAD_LEN, Confirmation, ImageVersion,
+    PageIndex, REQUEST_PAYLOAD_LEN, RawHeader, RequestHeader, SlotId, decode_boot_slot_ack_payload,
+    decode_confirmation_from_validated_payload, decode_request_from_validated_payload,
 };
 use vesc_protocol::{LeReader, LeWriter, SHORT_FRAME_OVERHEAD, wire_enum};
-use vescpkg_rs::UartError;
+use vescpkg_rs::{SystemInstant, UartError};
 
+use crate::boot_slot::BootSlotSnapshot;
 use crate::ota::OtaSnapshot;
 use crate::state::{BridgeState, StatusSnapshot};
 
@@ -27,6 +28,13 @@ pub const CMD_OTA_PAGE: u8 = 0x11;
 pub const CMD_OTA_ARM: u8 = 0x12;
 /// Command ID: query local UART OTA state and counters.
 pub const CMD_OTA_STATUS: u8 = 0x13;
+/// Command ID: arm a one-boot slot preference (`[0x20, slot: u8]`).
+pub const CMD_BOOT_SLOT_SET: u8 = 0x20;
+/// Command ID: query one-boot slot selection state
+/// (`[0x21, state, slot, seq, ack_status, valid_mask]`).
+pub const CMD_BOOT_SLOT_STATUS: u8 = 0x21;
+/// Command ID: cancel any armed or pending boot-slot request (`[0x22]`).
+pub const CMD_BOOT_SLOT_CANCEL: u8 = 0x22;
 
 /// Maximum raw TX chunk queued in a single `CMD_SEND_RAW` call.
 pub const MAX_TX_CHUNK: usize = 160;
@@ -38,6 +46,8 @@ pub const MAX_CAPTURED_FRAME: usize = 64;
 pub const MAX_REPLY_LEN: usize = 2 + RX_RING_CAP;
 
 const ACK_LEN: usize = 2;
+const BOOT_SLOT_ACK_LEN: usize = 3;
+const BOOT_SLOT_STATUS_LEN: usize = 6;
 const STATUS_HEADER_LEN: usize = 15;
 const OTA_STATUS_LEN: usize = 14;
 
@@ -185,6 +195,9 @@ pub(crate) enum Command<'a> {
         expected_crc: u16,
     },
     OtaStatus,
+    BootSlotSet(Option<SlotId>),
+    BootSlotStatus,
+    BootSlotCancel,
 }
 
 impl<'a> Command<'a> {
@@ -220,6 +233,14 @@ impl<'a> Command<'a> {
                 })
             }
             CMD_OTA_STATUS => reader.is_empty().then_some(Self::OtaStatus),
+            CMD_BOOT_SLOT_SET => {
+                let slot = reader.read_u8().ok()?;
+                reader
+                    .is_empty()
+                    .then_some(Self::BootSlotSet(SlotId::try_from_u8(slot)))
+            }
+            CMD_BOOT_SLOT_STATUS => reader.is_empty().then_some(Self::BootSlotStatus),
+            CMD_BOOT_SLOT_CANCEL => reader.is_empty().then_some(Self::BootSlotCancel),
             _ => None,
         }
     }
@@ -235,6 +256,8 @@ pub(crate) enum RecoveryEvent {
     InvalidRequest(RawHeader),
     /// Valid loader completion confirmation after committing and verifying the slot.
     Confirm(Confirmation),
+    /// Valid loader acknowledgement for a one-boot EEPROM slot request.
+    BootSlotAck(BootSlotAck),
 }
 
 impl RecoveryEvent {
@@ -252,6 +275,9 @@ impl RecoveryEvent {
             return decode_confirmation_from_validated_payload(confirm)
                 .ok()
                 .map(Self::Confirm);
+        }
+        if let Ok(ack) = <&[u8; BOOT_SLOT_ACK_PAYLOAD_LEN]>::try_from(payload) {
+            return decode_boot_slot_ack_payload(ack).map(Self::BootSlotAck);
         }
         None
     }
@@ -307,8 +333,32 @@ fn encode_ota_status(reply: &mut [u8], ota: &OtaSnapshot) -> Option<usize> {
     Some(writer.written())
 }
 
+fn encode_boot_slot_status(reply: &mut [u8], status: BootSlotSnapshot) -> Option<usize> {
+    let (dst, _) = reply.split_first_chunk_mut::<BOOT_SLOT_STATUS_LEN>()?;
+    *dst = [
+        CMD_BOOT_SLOT_STATUS,
+        status.state.id(),
+        status.slot,
+        status.seq,
+        status.ack_status,
+        status.valid_mask,
+    ];
+    Some(BOOT_SLOT_STATUS_LEN)
+}
+
 /// Handle one BLE `COMM_CUSTOM_APP_DATA` command against [`BridgeState`].
+#[cfg(test)]
 pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) -> Option<usize> {
+    handle_command_at(state, packet, reply, SystemInstant::from_ticks(0))
+}
+
+/// Handle one BLE `COMM_CUSTOM_APP_DATA` command using the firmware clock instant `now`.
+pub fn handle_command_at(
+    state: &mut BridgeState,
+    packet: &[u8],
+    reply: &mut [u8],
+    now: SystemInstant,
+) -> Option<usize> {
     let command = Command::parse(packet)?;
     match command {
         Command::Status => {
@@ -336,6 +386,7 @@ pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) 
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             let status_byte = match args {
                 Ok((slot, version)) => {
+                    state.boot_slot_mut().clear();
                     state.ota_mut().begin(slot, version);
                     0
                 }
@@ -363,6 +414,30 @@ pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) 
         Command::OtaStatus => {
             let ota = state.ota().snapshot();
             encode_ota_status(reply, &ota)
+        }
+        Command::BootSlotSet(slot_opt) => {
+            let (ack, _) = reply.split_first_chunk_mut::<BOOT_SLOT_ACK_LEN>()?;
+            let Some(slot) = slot_opt else {
+                *ack = [CMD_BOOT_SLOT_SET, 1, 0];
+                return Some(BOOT_SLOT_ACK_LEN);
+            };
+            let ota_state = state.ota().snapshot().state;
+            if ota_state == OtaState::Loading || ota_state.is_active() {
+                *ack = [CMD_BOOT_SLOT_SET, 2, 0];
+                return Some(BOOT_SLOT_ACK_LEN);
+            }
+            let seq = state.boot_slot_mut().arm(slot, now);
+            *ack = [CMD_BOOT_SLOT_SET, 0, seq];
+            Some(BOOT_SLOT_ACK_LEN)
+        }
+        Command::BootSlotStatus => {
+            let status = state.boot_slot().snapshot();
+            encode_boot_slot_status(reply, status)
+        }
+        Command::BootSlotCancel => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            state.boot_slot_mut().clear();
+            Some(encode_ack(ack, CMD_BOOT_SLOT_CANCEL, 0))
         }
     }
 }

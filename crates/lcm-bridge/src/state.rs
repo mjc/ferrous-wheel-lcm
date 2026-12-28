@@ -5,6 +5,7 @@ use core::num::NonZeroU8;
 use lcm_protocol::recovery::RESPONSE_LEN;
 use vesc_protocol::ShortFrameDecoder;
 
+use crate::boot_slot::BootSlotRequest;
 use crate::ota::{OtaTransfer, SessionGen};
 use crate::protocol::{MAX_CAPTURED_FRAME, MAX_TX_CHUNK, RX_RING_CAP, RecoveryEvent, UartStatus};
 use crate::ring::RingBuffer;
@@ -118,6 +119,7 @@ impl PendingTx {
 pub(crate) enum TxAction {
     None,
     Recovery { generation: SessionGen },
+    BootSlot { seq: u8 },
     Raw { len: NonZeroU8 },
 }
 
@@ -143,6 +145,7 @@ pub struct BridgeState {
     rx_ring: RingBuffer<RX_RING_CAP>,
     pending_tx: PendingTx,
     ota: OtaTransfer,
+    boot_slot: BootSlotRequest,
 }
 
 #[cfg(test)]
@@ -167,6 +170,7 @@ impl BridgeState {
             rx_ring: RingBuffer::init_in_place(),
             pending_tx: PendingTx::init_in_place(),
             ota: OtaTransfer::init_in_place(),
+            boot_slot: BootSlotRequest::init_in_place(),
         })
     }
 
@@ -184,26 +188,15 @@ impl BridgeState {
             rx_ring: RingBuffer::new(),
             pending_tx: PendingTx::new(),
             ota: OtaTransfer::new(),
+            boot_slot: BootSlotRequest::new(),
         }
     }
 
-    /// Record one received byte from the LCM UART. Returns an immediate OTA
-    /// `RESPONSE_LEN` frame if an armed/sending transfer matched a loader `REQUEST`.
-    pub fn push_rx_byte(&mut self, byte: u8, ota_reply: &mut [u8; RESPONSE_LEN]) -> bool {
-        if self.push_rx_byte_deferred(byte, ota_reply) {
-            let generation = self.ota.generation();
-            self.ota.record_response_sent(generation);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn push_rx_byte_deferred(&mut self, byte: u8, ota_reply: &mut [u8; RESPONSE_LEN]) -> bool {
+    fn push_rx_byte_deferred(&mut self, byte: u8, ota_reply: &mut [u8; RESPONSE_LEN]) -> TxAction {
         self.rx_bytes = self.rx_bytes.wrapping_add(1);
         self.rx_ring.push(byte);
         let Ok(Some(frame)) = self.parser.push(byte) else {
-            return false;
+            return TxAction::None;
         };
         self.rx_frames = self.rx_frames.wrapping_add(1);
         let recorded = self.last_frame.record(frame);
@@ -211,9 +204,42 @@ impl BridgeState {
             .then(|| RecoveryEvent::parse_verified_short_frame(self.last_frame.as_slice()))
             .flatten()
         else {
-            return false;
+            return TxAction::None;
         };
-        self.ota.handle_recovery_event(event, ota_reply)
+        if let RecoveryEvent::BootSlotAck(ack) = event {
+            self.boot_slot.on_ack(ack);
+            return TxAction::None;
+        }
+        if self.ota.handle_recovery_event(event, ota_reply) {
+            return TxAction::Recovery {
+                generation: self.ota.generation(),
+            };
+        }
+        if matches!(event, RecoveryEvent::Request(_))
+            && !self.ota.is_active()
+            && let Some(seq) = self.boot_slot.on_loader_request(ota_reply)
+        {
+            return TxAction::BootSlot { seq };
+        }
+        TxAction::None
+    }
+
+    /// Record one received byte from the LCM UART. Returns an immediate OTA
+    /// `RESPONSE_LEN` frame if an armed/sending transfer matched a loader `REQUEST`.
+    #[cfg(test)]
+    pub fn push_rx_byte(&mut self, byte: u8, ota_reply: &mut [u8; RESPONSE_LEN]) -> bool {
+        match self.push_rx_byte_deferred(byte, ota_reply) {
+            TxAction::Recovery { generation } => {
+                self.ota.record_response_sent(generation);
+                true
+            }
+            TxAction::BootSlot { seq } => {
+                self.boot_slot
+                    .record_sent(seq, lcm_protocol::recovery::BOOT_SLOT_SET_LEN);
+                true
+            }
+            TxAction::None | TxAction::Raw { .. } => false,
+        }
     }
 
     /// Advance through `chunk[*offset..]` until a recovery response is prepared
@@ -230,10 +256,9 @@ impl BridgeState {
         };
         for &byte in remaining {
             *offset = offset.saturating_add(1);
-            if self.push_rx_byte_deferred(byte, tx_buf) {
-                return TxAction::Recovery {
-                    generation: self.ota.generation(),
-                };
+            let action = self.push_rx_byte_deferred(byte, tx_buf);
+            if !matches!(action, TxAction::None) {
+                return action;
             }
         }
         TxAction::None
@@ -257,6 +282,11 @@ impl BridgeState {
     pub(crate) fn record_recovery_sent(&mut self, generation: SessionGen, written: usize) {
         self.record_tx_bytes(written);
         self.ota.record_response_sent(generation);
+    }
+
+    pub(crate) fn record_boot_slot_sent(&mut self, seq: u8, written: usize) {
+        self.record_tx_bytes(written);
+        self.boot_slot.record_sent(seq, written);
     }
 
     pub(crate) fn take_pending_tx_action(&mut self, out: &mut [u8; RESPONSE_LEN]) -> TxAction {
@@ -284,10 +314,11 @@ impl BridgeState {
         self.rx_ring.clear();
         self.pending_tx.clear();
         self.ota.reset();
+        self.boot_slot.clear();
     }
 
     pub(crate) const fn is_ota_active(&self) -> bool {
-        self.ota.is_active()
+        self.ota.is_active() || self.boot_slot.is_active()
     }
 
     pub(crate) fn status_snapshot(&self) -> StatusSnapshot<'_> {
@@ -306,6 +337,14 @@ impl BridgeState {
 
     pub(crate) fn ota_mut(&mut self) -> &mut OtaTransfer {
         &mut self.ota
+    }
+
+    pub(crate) const fn boot_slot(&self) -> &BootSlotRequest {
+        &self.boot_slot
+    }
+
+    pub(crate) fn boot_slot_mut(&mut self) -> &mut BootSlotRequest {
+        &mut self.boot_slot
     }
 }
 

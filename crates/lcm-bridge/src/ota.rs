@@ -280,6 +280,7 @@ impl OtaTransfer {
         ota_reply: &mut [u8; RESPONSE_LEN],
     ) -> bool {
         match event {
+            RecoveryEvent::BootSlotAck(_) => false,
             RecoveryEvent::Confirm(confirm) => {
                 match self.phase {
                     OtaPhase::Armed { image } | OtaPhase::Sending { image, .. }

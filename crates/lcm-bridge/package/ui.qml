@@ -13,13 +13,81 @@ Rectangle {
     readonly property var commands: VescIf.commands()
     property bool connected: VescIf.isPortConnected()
 
-    // The boot preference is independent of the loader's upload destination.
-    signal bootSlotRequested(int slot)
+    // Next boot sends CMD_BOOT_SLOT_SET/STATUS; selectedSlot updates only on
+    // loader readback confirmation, never on app polls or optimistic clicks.
     property int selectedSlot: -1
+    property int bootSlotConfirm: -1
+    property int bootSlotTarget: -1
+    property int bootSlotSeq: 0
+    property int bootSlotValidMask: -1
+    property bool bootSlotSeenLoader: false
+    property bool bootSlotPing: false
+    property bool bootSlotCancelling: false
+    property string bootSlotNotice
+    property bool bootSlotError: false
+    property double nextRebootAt: 0
+    function bootSlotInvalid(slot) {
+        return bootSlotValidMask >= 0 && ((bootSlotValidMask & (1 << slot)) === 0)
+    }
     function selectSlot(slot) {
-        if (busy || (slot !== 0 && slot !== 1)) return
-        selectedSlot = slot
-        bootSlotRequested(slot)
+        if (busy || !connected || !bridgeReady || confirming || (slot !== 0 && slot !== 1)) return
+        if (bootSlotInvalid(slot)) return
+        bootSlotConfirm = slot
+        bootSlotError = false
+    }
+    function cancelSlotConfirm() {
+        bootSlotConfirm = -1
+    }
+    function confirmSlotChange() {
+        var slot = bootSlotConfirm
+        if (busy || !connected || !bridgeReady || confirming || (slot !== 0 && slot !== 1)) return
+        if (bootSlotInvalid(slot)) return
+        bootSlotConfirm = -1
+        phase = "bootSlot"
+        bootSlotTarget = slot
+        bootSlotSeq = 0
+        bootSlotSeenLoader = false
+        bootSlotPing = false
+        bootSlotCancelling = false
+        bootSlotError = false
+        bootSlotNotice = "Sending…"
+        attempts = 0
+        nextRebootAt = 0
+        failed = false
+        message = ""
+        deadline = Date.now() + 15000
+        nextPoll = 0
+    }
+    function finishBootSlot(text, error) {
+        var shouldCancel = phase === "bootSlot" && bootSlotSeq > 0 && error && !bootSlotCancelling
+        phase = "idle"
+        pending = 0
+        bootSlotSeq = 0
+        bootSlotTarget = -1
+        bootSlotSeenLoader = false
+        bootSlotPing = false
+        bootSlotCancelling = false
+        bootSlotNotice = text
+        bootSlotError = error
+        failed = false
+        message = ""
+        nextPoll = 0
+        if (shouldCancel && connected) {
+            commands.sendCustomAppData(new Uint8Array([0x22]).buffer)
+        }
+    }
+    function resetBootSlot() {
+        selectedSlot = -1
+        bootSlotConfirm = -1
+        bootSlotTarget = -1
+        bootSlotSeq = 0
+        bootSlotValidMask = -1
+        bootSlotSeenLoader = false
+        bootSlotPing = false
+        bootSlotCancelling = false
+        bootSlotNotice = ""
+        bootSlotError = false
+        nextRebootAt = 0
     }
 
     property var image: null
@@ -148,6 +216,7 @@ Rectangle {
     function startUpload() {
         if (busy || !connected || !bridgeReady || !image || writeConfirmed || !confirming) return
         confirming = false
+        bootSlotConfirm = -1
         phase = "preflight"
         page = writes = attempts = 0
         targetSlot = -1
@@ -168,19 +237,34 @@ Rectangle {
         if (busy && now >= deadline) {
             if (phase === "check") finish("App check failed. Check UART wiring.", true)
             else if (phase === "probe") finish("No loader reply. Start in maintenance mode and retry.", true)
+            else if (phase === "bootSlot")
+                finishBootSlot(bootSlotSeenLoader ? "Loader ack timed out" : "No loader reply", true)
             else finish("Update unconfirmed. Keep power on and check the bridge.", true)
             return
         }
         if (pending) {
             if (now - sentAt >= 3000) {
+                if (phase === "bootSlot" && pending === 0x20 && !bootSlotPing) {
+                    bootSlotPing = true
+                    pending = 0
+                    send([1])
+                    return
+                }
                 resetLink()
-                finish(busy ? "No bridge reply. Keep power on." : "", true)
+                if (phase === "bootSlot") finishBootSlot("No bridge reply", true)
+                else finish(busy ? "No bridge reply. Keep power on." : "", true)
             }
             return
         }
         if (now < nextPoll) return
         nextPoll = now + (busy ? 200 : 750)
-        send([phase === "flash" || phase === "preflight" ? 0x13 : 1])
+        if (phase === "bootSlot") {
+            if (bootSlotPing) send([1])
+            else if (!bootSlotSeq) send([0x20, bootSlotTarget])
+            else send([0x21])
+        } else {
+            send([phase === "flash" || phase === "preflight" ? 0x13 : 1])
+        }
     }
     function reboot() {
         ++attempts
@@ -195,6 +279,10 @@ Rectangle {
         }
         if (!bridgeReady) listeningSince = now
         bridgeReady = true
+        if (phase === "bootSlot" && bootSlotPing) {
+            finishBootSlot("Update bridge package", true)
+            return
+        }
         var n = u32(b, 10)
         var fresh = frames >= 0 && n > frames
         frames = n
@@ -285,6 +373,59 @@ Rectangle {
             startCheck()
         } else if (state === 2 && !writes && attempts < 6) reboot()
     }
+    function bootSlotReply(b, now) {
+        if (b[0] === 0x20) {
+            if (b.length !== 3) {
+                finishBootSlot("Unexpected bridge reply", true)
+                return
+            }
+            if (b[1] === 0 && b[2] > 0) {
+                bootSlotSeq = b[2]
+                bootSlotNotice = "Waiting for loader…"
+                nextPoll = 0
+                nextRebootAt = 0
+            } else if (b[1] === 1) {
+                finishBootSlot("Invalid slot", true)
+            } else if (b[1] === 2) {
+                finishBootSlot("Update in progress", true)
+            } else {
+                finishBootSlot("Bridge rejected request", true)
+            }
+            return
+        }
+        if (b.length !== 6 || b[1] > 5 || b[2] !== bootSlotTarget || b[3] !== bootSlotSeq) {
+            finishBootSlot("Unexpected bridge status", true)
+            return
+        }
+        var state = b[1]
+        var slot = b[2]
+        if (state === 1) {
+            bootSlotNotice = "Waiting for loader…"
+            if (attempts < 6 && now >= nextRebootAt) {
+                nextRebootAt = now + 1500
+                reboot()
+            }
+        } else if (state === 2) {
+            bootSlotSeenLoader = true
+            bootSlotNotice = "Confirming Slot " + slotName(slot) + "…"
+        } else if (state === 3) {
+            if (b[4] !== 0) {
+                finishBootSlot("Unexpected confirmation", true)
+                return
+            }
+            selectedSlot = slot
+            bootSlotValidMask = b[5]
+            finishBootSlot("Confirmed for next boot", false)
+        } else if (state === 4) {
+            bootSlotValidMask = b[5]
+            if (b[4] === 1) finishBootSlot("Slot " + slotName(slot) + " invalid", true)
+            else if (b[4] === 2) finishBootSlot("Loader write-protected", true)
+            else if (b[4] === 3) finishBootSlot("EEPROM write failed", true)
+            else finishBootSlot("Slot change rejected", true)
+        } else if (state === 5) {
+            finishBootSlot("Update loader first", true)
+        }
+    }
     function receive(data) {
         var b = new Uint8Array(data)
         if (!pending || b[0] !== pending) return
@@ -295,8 +436,10 @@ Rectangle {
         pending = 0
         if (b[0] === 1) return statusReply(b, Date.now())
         if (b[0] === 0x13) return progressReply(b)
+        if (b[0] === 0x20 || b[0] === 0x21) return bootSlotReply(b, Date.now())
         var expected = b[0] === 2 ? 10 : b[0] === 0x11 ? page : 0
         if (b.length !== 2 || b[1] !== expected) {
+            if (phase === "bootSlot" && b[0] === 2) return
             finish("Bridge rejected the request. Reconnect and retry.", true)
             return
         }
@@ -324,7 +467,7 @@ Rectangle {
             root.connected = VescIf.isPortConnected()
             root.lcmSeen = false
             root.resetLink()
-            root.selectedSlot = -1
+            root.resetBootSlot()
             root.writeConfirmed = false
             root.lastCommit = ""
             root.confirming = false
@@ -854,10 +997,10 @@ Rectangle {
                         Copy { Layout.fillWidth: true; text: "Next boot"; font.pixelSize: 16; font.weight: Font.DemiBold }
                         Copy {
                             Layout.fillWidth: true
-                            color: root.secondary
+                            color: root.bootSlotError ? root.warning : root.selectedSlot >= 0 && !root.busy ? root.good : root.secondary
                             font.pixelSize: 12
-                            visible: root.selectedSlot >= 0
-                            text: "Not saved"
+                            visible: !!root.bootSlotNotice
+                            text: root.bootSlotNotice
                         }
                     }
                     Rectangle {
@@ -873,7 +1016,7 @@ Rectangle {
                                 Action {
                                     width: 70; height: 40
                                     text: "Slot " + root.slotName(index)
-                                    enabled: !root.busy
+                                    enabled: !root.busy && root.connected && root.bridgeReady && !root.confirming && !root.bootSlotInvalid(index)
                                     flat: !primary
                                     Accessible.checkable: true
                                     Accessible.checked: primary
@@ -883,6 +1026,32 @@ Rectangle {
                                 }
                             }
                         }
+                    }
+                }
+                RowLayout {
+                    objectName: "bootSlotConfirmRow"
+                    visible: root.bootSlotConfirm >= 0 && !root.busy && !root.confirming
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Copy {
+                        Layout.fillWidth: true
+                        font.pixelSize: 12
+                        color: root.secondary
+                        text: root.bootSlotConfirm >= 0
+                              ? "May restart board into Slot " + root.slotName(root.bootSlotConfirm) + " for one boot."
+                              : ""
+                    }
+                    Action {
+                        objectName: "bootSlotCancel"
+                        text: "Cancel"
+                        flat: true
+                        onClicked: root.cancelSlotConfirm()
+                    }
+                    Action {
+                        objectName: "bootSlotConfirmButton"
+                        text: "Switch"
+                        primary: true
+                        onClicked: root.confirmSlotChange()
                     }
                 }
             }

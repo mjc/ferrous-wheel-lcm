@@ -13,6 +13,9 @@
 //! - `0x11 [page: u8 (0..32), 128 B page]`: Upload one 128-byte page of the slot
 //! - `0x12 [crc16_be: 2 B]`: Verify all 32 pages + CRC-16 and arm local UART OTA
 //! - `0x13`: Query OTA progress (`[0x13, state, slot, pages_sent, req_slot, req_page, req_ver(4), confirm_ver(4)]`)
+//! - `0x20 [slot: u8]`: Arm a one-boot EEPROM slot request (`[0x20, status, seq]`)
+//! - `0x21`: Query boot-slot request state (`[0x21, state, slot, seq, ack_status, valid_mask]`)
+//! - `0x22`: Cancel any armed or pending boot-slot request (`[0x22, 0]`)
 
 #![no_std]
 #![deny(warnings, clippy::pedantic)]
@@ -42,6 +45,7 @@
 #[cfg(test)]
 extern crate std;
 
+mod boot_slot;
 mod ota;
 mod protocol;
 mod ring;
@@ -49,14 +53,18 @@ mod state;
 
 use core::time::Duration;
 
-use lcm_protocol::recovery::RESPONSE_LEN;
+use lcm_protocol::recovery::{BOOT_SLOT_SET_LEN, RESPONSE_LEN};
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::{BaudRate, UartDuplexMode, UartSession};
 
+pub use boot_slot::BootSlotState;
+#[cfg(test)]
+pub use protocol::handle_command;
 pub use protocol::{
-    CMD_DRAIN_RX, CMD_OTA_ARM, CMD_OTA_BEGIN, CMD_OTA_PAGE, CMD_OTA_STATUS, CMD_RESET,
-    CMD_SEND_RAW, CMD_STATUS, MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState,
-    RX_RING_CAP, UartStatus, handle_command,
+    CMD_BOOT_SLOT_CANCEL, CMD_BOOT_SLOT_SET, CMD_BOOT_SLOT_STATUS, CMD_DRAIN_RX, CMD_OTA_ARM,
+    CMD_OTA_BEGIN, CMD_OTA_PAGE, CMD_OTA_STATUS, CMD_RESET, CMD_SEND_RAW, CMD_STATUS,
+    MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState, RX_RING_CAP, UartStatus,
+    handle_command_at,
 };
 pub use state::BridgeState;
 use state::TxAction;
@@ -125,6 +133,14 @@ impl Worker for LcmBridgeWorker {
             return Some(UNAVAILABLE_POLL_INTERVAL);
         };
 
+        let clock = ctx.firmware().clock();
+        ctx.with_state_mut(|state| {
+            if let Some(armed_at) = state.boot_slot().armed_at() {
+                let age = clock.age(armed_at).as_seconds();
+                state.boot_slot_mut().expire_if_stale(age);
+            }
+        })?;
+
         let mut rx_chunk = [0_u8; UART_RX_CHUNK_LEN];
         let rx_n = Self::read_uart_chunk(uart, &mut rx_chunk);
         let mut tx_buf = [0_u8; RESPONSE_LEN];
@@ -140,6 +156,15 @@ impl Worker for LcmBridgeWorker {
                     if let Ok(written) = uart.write(&tx_buf) {
                         let _ = ctx.with_state_mut(|state| {
                             state.record_recovery_sent(generation, written);
+                        });
+                    }
+                }
+                TxAction::BootSlot { seq } => {
+                    if let Some(frame) = tx_buf.get(..BOOT_SLOT_SET_LEN)
+                        && let Ok(written) = uart.write(frame)
+                    {
+                        let _ = ctx.with_state_mut(|state| {
+                            state.record_boot_slot_sent(seq, written);
                         });
                     }
                 }
@@ -159,7 +184,7 @@ impl Worker for LcmBridgeWorker {
                     Self::write_uart_and_count(uart, ctx, bytes);
                 }
             }
-            TxAction::None | TxAction::Recovery { .. } => {}
+            TxAction::None | TxAction::Recovery { .. } | TxAction::BootSlot { .. } => {}
         }
 
         Some(if ota_active {
@@ -180,8 +205,9 @@ impl AppDataHandler for LcmBridgeAppData {
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
     ) {
+        let now = context.firmware().clock().now();
         let _ = reply.write_with_scratch::<MAX_REPLY_LEN>(|bytes| {
-            context.with_state_mut(|state| handle_command(state, packet.as_bytes(), bytes))
+            context.with_state_mut(|state| handle_command_at(state, packet.as_bytes(), bytes, now))
         });
     }
 }
@@ -691,5 +717,141 @@ mod tests {
         let ota = pkg.dispatch_app_data(&[CMD_OTA_STATUS]).unwrap();
         assert_eq!(ota.as_bytes().map(<[u8]>::len), Some(14));
         assert!(pkg.stop());
+    }
+
+    #[test]
+    fn boot_slot_commands_roundtrip_and_block_during_ota() {
+        use lcm_protocol::recovery::{
+            BOOT_SLOT_SET_LEN, BootSlotAck, BootSlotStatus, decode_boot_slot_set,
+        };
+
+        let mut state = BridgeState::new();
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+
+        // Idle status
+        assert_eq!(
+            handle_command(&mut state, &[CMD_BOOT_SLOT_STATUS], &mut reply),
+            Some(6)
+        );
+        assert_eq!(
+            &reply[..6],
+            &[
+                CMD_BOOT_SLOT_STATUS,
+                BootSlotState::Idle.id(),
+                0xff,
+                0,
+                0xff,
+                0
+            ]
+        );
+
+        // Invalid slot rejected
+        assert_eq!(
+            handle_command(&mut state, &[CMD_BOOT_SLOT_SET, 2], &mut reply),
+            Some(3)
+        );
+        assert_eq!(&reply[..3], &[CMD_BOOT_SLOT_SET, 1, 0]);
+
+        // Valid arm returns seq=1
+        assert_eq!(
+            handle_command(&mut state, &[CMD_BOOT_SLOT_SET, 1], &mut reply),
+            Some(3)
+        );
+        assert_eq!(&reply[..3], &[CMD_BOOT_SLOT_SET, 0, 1]);
+
+        // Fresh app poll must NOT trigger BOOT_SLOT_SET
+        let mut tx = [0_u8; RESPONSE_LEN];
+        let app_poll = [0x02_u8, 1, 4, 0x40, 0x84, 3];
+        for b in app_poll {
+            assert!(!state.push_rx_byte(b, &mut tx));
+        }
+        assert_eq!(
+            handle_command(&mut state, &[CMD_BOOT_SLOT_STATUS], &mut reply),
+            Some(6)
+        );
+        assert_eq!(reply[1], BootSlotState::Armed.id());
+
+        // Fresh loader REQUEST sends BOOT_SLOT_SET with matching slot & seq
+        let mut req = [0_u8; REQUEST_LEN];
+        req[2..7].copy_from_slice(&FRAME_PREFIX);
+        req[7] = 0;
+        req[8] = 31;
+        req[9..13].copy_from_slice(&3_u32.to_le_bytes());
+        assert!(seal_short_frame(&mut req));
+        let mut sent = false;
+        for b in req {
+            if state.push_rx_byte(b, &mut tx) {
+                sent = true;
+            }
+        }
+        assert!(sent);
+        let frame: &[u8; BOOT_SLOT_SET_LEN] = tx[..BOOT_SLOT_SET_LEN].try_into().unwrap();
+        let decoded = decode_boot_slot_set(frame).expect("valid BOOT_SLOT_SET frame");
+        assert_eq!(decoded.slot, 1);
+        assert_eq!(decoded.seq, 1);
+
+        // Matching BOOT_SLOT_ACK confirms with valid_mask
+        let ack = BootSlotAck {
+            slot: 1,
+            seq: 1,
+            status: BootSlotStatus::Ok,
+            valid_mask: 0b11,
+        }
+        .encode();
+        for b in ack {
+            assert!(!state.push_rx_byte(b, &mut tx));
+        }
+        assert_eq!(
+            handle_command(&mut state, &[CMD_BOOT_SLOT_STATUS], &mut reply),
+            Some(6)
+        );
+        assert_eq!(
+            &reply[..6],
+            &[
+                CMD_BOOT_SLOT_STATUS,
+                BootSlotState::Confirmed.id(),
+                1,
+                1,
+                BootSlotStatus::Ok.as_u8(),
+                0b11
+            ]
+        );
+
+        // OTA_BEGIN clears boot_slot and blocks CMD_BOOT_SLOT_SET while Loading
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_BEGIN, 0, 5, 0, 0, 0], &mut reply),
+            Some(2)
+        );
+        assert_eq!(
+            handle_command(&mut state, &[CMD_BOOT_SLOT_SET, 0], &mut reply),
+            Some(3)
+        );
+        assert_eq!(&reply[..3], &[CMD_BOOT_SLOT_SET, 2, 0]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_BOOT_SLOT_STATUS], &mut reply),
+            Some(6)
+        );
+        assert_eq!(reply[1], BootSlotState::Idle.id());
+
+        // Cancel clears an armed request immediately while preserving monotonic seq.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_RESET], &mut reply),
+            Some(2)
+        );
+        assert_eq!(
+            handle_command(&mut state, &[CMD_BOOT_SLOT_SET, 0], &mut reply),
+            Some(3)
+        );
+        assert_eq!(&reply[..3], &[CMD_BOOT_SLOT_SET, 0, 2]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_BOOT_SLOT_CANCEL], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_BOOT_SLOT_CANCEL, 0]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_BOOT_SLOT_STATUS], &mut reply),
+            Some(6)
+        );
+        assert_eq!(reply[1], BootSlotState::Idle.id());
     }
 }
