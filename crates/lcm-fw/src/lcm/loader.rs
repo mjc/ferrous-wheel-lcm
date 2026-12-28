@@ -170,8 +170,12 @@ mod target {
                 Step::Next | Step::Retry => (),
                 Step::Failed => return,
                 Step::Installed => {
-                    send(&session.request());
-                    delay(10);
+                    if let Some(frame) = session.confirm(key) {
+                        for _ in 0..3 {
+                            send(&frame);
+                            delay(10);
+                        }
+                    }
                     return;
                 }
             }

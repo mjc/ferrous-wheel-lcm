@@ -56,7 +56,7 @@ def run(image, expected, sender=None, cut=False, protected=True):
     cpu.reg_write(UC_ARM_REG_SP, sp)
     minimum = sp
     app_minimum = sp
-    ticks = polls = writes = 0
+    ticks = polls = writes = confirms = 0
     leds, tx, rx = [], bytearray(), bytearray()
     on = off = False
     held = 4000 if sender is not None else 1
@@ -85,7 +85,7 @@ def run(image, expected, sender=None, cut=False, protected=True):
             put(addr, 0)
 
     def write(_, access, addr, size, value, user):
-        nonlocal minimum, app_minimum, polls, writes, on, off
+        nonlocal minimum, app_minimum, polls, writes, confirms, on, off
         if RAM <= addr < RAM + 4096:
             minimum = min(minimum, cpu.reg_read(UC_ARM_REG_SP))
             if ROM + 8192 <= cpu.reg_read(UC_ARM_REG_PC) < ROM + 16384:
@@ -127,8 +127,16 @@ def run(image, expected, sender=None, cut=False, protected=True):
                 )
             else:
                 assert sender is not None and tx[2:7] == b"\x24\xf5PV\x01"
-                os.write(sender, tx)
-                if tx[8] != 255:
+                if tx[8] == 255:
+                    assert len(tx) == 48, len(tx)
+                    confirms += 1
+                    try:
+                        os.write(sender, tx)
+                    except BrokenPipeError:
+                        pass
+                else:
+                    assert len(tx) == 16, len(tx)
+                    os.write(sender, tx)
                     while len(rx) < 176:
                         assert select.select([sender], [], [], 2)[0], "sender timeout"
                         data = os.read(sender, 176 - len(rx))
@@ -152,7 +160,31 @@ def run(image, expected, sender=None, cut=False, protected=True):
         ]
         assert leds[-1] == GPIO + 24
         assert writes == (2048 if sender is not None and protected else 0)
+        assert confirms == (3 if sender is not None and protected else 0)
     return bytes(cpu.mem_read(ROM, 16384))
+
+
+def update_over_socket(tmp, tool, factory, a, b, current, version, target, cut):
+    path = f"{tmp}/s{version}_{int(cut)}"
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(path)
+    server.listen()
+    server.settimeout(3)
+    command = [tool, "uart", factory, str(version), a, b, "unix:" + path]
+    with subprocess.Popen(
+        command, stderr=subprocess.DEVNULL if cut else None
+    ) as child:
+        try:
+            conn, _ = server.accept()
+            with conn:
+                updated = run(current, target, conn.fileno(), cut)
+            result = child.wait(timeout=3)
+            assert (result != 0) == cut
+        finally:
+            server.close()
+            if child.poll() is None:
+                child.terminate()
+    return updated
 
 
 def main(tool, loader, a, b):
@@ -166,27 +198,23 @@ def main(tool, loader, a, b):
         assert unprotected == original
         current = original
         for version, target, cut in [(2, 1, True), (2, 1, False), (3, 0, False)]:
-            path = f"{tmp}/s{version}{int(cut)}"
-            server = socket.socket(socket.AF_UNIX)
-            server.bind(path)
-            server.listen()
-            server.settimeout(3)
-            command = [tool, "uart", factory, str(version), a, b, "unix:" + path]
-            with subprocess.Popen(
-                command, stderr=subprocess.DEVNULL if cut else None
-            ) as child:
-                try:
-                    conn, _ = server.accept()
-                    with conn:
-                        current = run(current, target, conn.fileno(), cut)
-                    result = child.wait(timeout=3)
-                    assert (result != 0) == cut
-                finally:
-                    server.close()
-                    if child.poll() is None:
-                        child.terminate()
+            current = update_over_socket(
+                tmp, tool, factory, a, b, current, version, target, cut
+            )
             rebooted = run(current, 0 if cut else target)
             assert rebooted == current
+
+        # Exercise u32::MAX -> 1 wraparound update and reboot selection.
+        max_factory = Path(tmp) / "max.bin"
+        subprocess.run(
+            [tool, "factory", loader, str(0xFFFF_FFFF), a, b, max_factory], check=True
+        )
+        max_current = max_factory.read_bytes()
+        wrapped = update_over_socket(
+            tmp, tool, max_factory, a, b, max_current, 1, 1, False
+        )
+        rebooted = run(wrapped, 1)
+        assert rebooted == wrapped
 
 
 if __name__ == "__main__":

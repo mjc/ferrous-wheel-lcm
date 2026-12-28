@@ -1,6 +1,6 @@
 //! Host build commands for the light controller.
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,10 +26,13 @@ fn cargo_program() -> OsString {
     env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
 }
 
+fn lcm_target_dir(root: &Path, target_dir: Option<&OsStr>) -> PathBuf {
+    target_dir.map_or_else(|| root.join("target"), |dir| root.join(dir))
+}
+
 fn run_lcm_size(root: &Path) -> Result<(), String> {
     const TARGET: &str = "thumbv6m-none-eabi";
-    let target_dir =
-        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), |dir| root.join(dir));
+    let target_dir = lcm_target_dir(root, env::var_os("CARGO_TARGET_DIR").as_deref());
     let elf = target_dir.join(TARGET).join("release/lcm-size");
     for board in ["pintv", "xrv", "gtv", "adv-p42a", "adv-dg40", "adv2"] {
         eprintln!("Checking LCM budget for {board}");
@@ -64,8 +67,7 @@ fn run_lcm_size(root: &Path) -> Result<(), String> {
 
 fn run_lcm(root: &Path) -> Result<(), String> {
     const TARGET: &str = "thumbv6m-none-eabi";
-    let target_dir =
-        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), |dir| root.join(dir));
+    let target_dir = lcm_target_dir(root, env::var_os("CARGO_TARGET_DIR").as_deref());
     let dir = target_dir.join(TARGET).join("release");
     for name in ["lcm-loader", "lcm-a", "lcm-b"] {
         // Tune inlining only for these final Cortex-M0 binaries. With the pinned
