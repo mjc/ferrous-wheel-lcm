@@ -26,10 +26,12 @@ use hk32f030m::regs::{
     swd_2bit_mask, swd_afrh_mask, swd_afrl_mask, tim1, usart1,
 };
 use lcm_protocol::recovery::{
-    BOOT_PREF_ADDR, BOOT_PREF_LEN, BOOT_PREF_OFFSET, BOOT_SLOT_ACK_LEN, BOOT_SLOT_FRAME_PREFIX,
-    BootSlotAck, BootSlotSet, BootSlotStatus, CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX,
-    ImageVersion, KEY_OFFSET, Key, LOADER_SIZE, ProvisionedKey, REQUEST_LEN, SLOT_SIZE, SendStep,
-    Sender, SlotId, Slots, decode_boot_pref, decode_boot_slot_ack, encode_boot_pref, package_slot,
+    APP_ID_FRAME_PREFIX, APP_ID_QUERY_FRAME, APP_ID_REPLY_LEN, AppIdentity, BOOT_PREF_ADDR,
+    BOOT_PREF_LEN, BOOT_PREF_OFFSET, BOOT_SLOT_ACK_LEN, BOOT_SLOT_FRAME_PREFIX, BootSlotAck,
+    BootSlotSet, BootSlotStatus, CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion,
+    KEY_OFFSET, Key, LOADER_SIZE, ProvisionedKey, REQUEST_LEN, SLOT_SIZE, SendStep, Sender, SlotId,
+    Slots, decode_app_id_reply, decode_boot_pref, decode_boot_slot_ack, encode_boot_pref,
+    package_slot,
 };
 use unicorn_engine::{
     RegisterARM, Unicorn,
@@ -220,6 +222,7 @@ struct FaultInjection {
     eeprom_fail_write: bool,
     eeprom_fail_erase: bool,
     eeprom_cut_after_writes: Option<usize>,
+    query_app_id_at_poll: Option<usize>,
 }
 
 struct EmuState {
@@ -273,6 +276,8 @@ struct EmuState {
     eeprom_cut_after_writes: Option<usize>,
     boot_slot_reqs: VecDeque<BootSlotSet>,
     boot_slot_acks: Vec<BootSlotAck>,
+    query_app_id_at_poll: Option<usize>,
+    app_id_replies: Vec<AppIdentity>,
     gpioc_set_masks: Vec<u32>,
     pc5_reset_seen: bool,
     pc5_output_verified: bool,
@@ -381,6 +386,7 @@ struct RunOutcome {
     eeprom_writes: usize,
     flash_ecr: u32,
     boot_slot_acks: Vec<BootSlotAck>,
+    app_id_replies: Vec<AppIdentity>,
     violation: Option<String>,
 }
 
@@ -494,6 +500,8 @@ fn run_emulation_inner(
         eeprom_cut_after_writes: faults.eeprom_cut_after_writes,
         boot_slot_reqs: faults.boot_slot_reqs.into(),
         boot_slot_acks: Vec::new(),
+        query_app_id_at_poll: faults.query_app_id_at_poll,
+        app_id_replies: Vec::new(),
         gpioc_set_masks: Vec::new(),
         pc5_reset_seen: false,
         pc5_output_verified: false,
@@ -1212,6 +1220,8 @@ fn run_emulation_inner(
                         st.uart_txe_stalled = true;
                         st.txe_stall_start_tick = Some(st.ticks);
                         st.iwdg_pets_at_txe_stall = Some(st.iwdg_pets);
+                    } else if st.query_app_id_at_poll == Some(st.polls) {
+                        st.queue_rx_bytes(&APP_ID_QUERY_FRAME);
                     } else if st.uart_fault_trace && st.polls == 2 {
                         // Inject an overrun error followed immediately by a distinct
                         // 33% parked idle-headlights reply on the SAME poll so we
@@ -1227,6 +1237,10 @@ fn run_emulation_inner(
                     } else {
                         st.queue_rx_bytes(&reply_pkt);
                     }
+                } else if frame.len() == APP_ID_REPLY_LEN && &frame[2..7] == &APP_ID_FRAME_PREFIX {
+                    let reply_frame: [u8; APP_ID_REPLY_LEN] = frame.try_into().unwrap();
+                    let id = decode_app_id_reply(&reply_frame).expect("valid APP_ID_REPLY");
+                    st.app_id_replies.push(id);
                 } else if frame.len() == BOOT_SLOT_ACK_LEN
                     && &frame[2..7] == &BOOT_SLOT_FRAME_PREFIX
                 {
@@ -1307,6 +1321,7 @@ fn run_emulation_inner(
             eeprom_writes: st.eeprom_writes,
             flash_ecr: st.flash_ecr,
             boot_slot_acks: st.boot_slot_acks.clone(),
+            app_id_replies: st.app_id_replies.clone(),
             violation: st.violation.clone(),
         };
         return (outcome, out);
@@ -1431,6 +1446,7 @@ fn run_emulation_inner(
         eeprom_writes: st.eeprom_writes,
         flash_ecr: st.flash_ecr,
         boot_slot_acks: st.boot_slot_acks.clone(),
+        app_id_replies: st.app_id_replies.clone(),
         violation: st.violation.clone(),
     };
     (outcome, out)
@@ -2407,4 +2423,70 @@ fn eeprom_torn_corrupt_write_error_and_recovery_overrides() {
         assert_eq!(rec_st.eeprom_erases, 0);
         assert_eq!(rec_st.eeprom_writes, 0);
     }
+}
+
+#[test]
+fn running_app_reports_verified_slot_and_manifest_version_including_fallback() {
+    let (loader, app_a, app_b) = load_or_build_binaries();
+    let mut dual = build_factory_image(&loader, 5, &app_a);
+    let slot_b_v9 = pkg(SlotId::B, 9, &app_b);
+    dual[LOADER_SIZE + SLOT_SIZE..LOADER_SIZE + 2 * SLOT_SIZE].copy_from_slice(&slot_b_v9);
+
+    // Normal boot runs Slot B (v9); identity query returns exact manifest slot + version.
+    let (b_st, after_b) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 1,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: None,
+            expect_iwdg: true,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            query_app_id_at_poll: Some(2),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(after_b, dual);
+    assert_eq!(b_st.eeprom_erases, 0);
+    assert_eq!(b_st.eeprom_writes, 0);
+    assert_eq!(
+        b_st.app_id_replies,
+        vec![AppIdentity {
+            slot: SlotId::B,
+            version: ImageVersion::try_new(9).unwrap(),
+        }]
+    );
+
+    // Manual 2 s fallback runs Slot A (v5); identity query reports Slot A v5.
+    let (a_st, after_a) = run_emulation_inner(
+        &dual,
+        RunConfig {
+            expected_slot: 0,
+            update_images: None,
+            cut_at_halfword: None,
+            protected: true,
+            iwdg_reset: false,
+            hold_ms: Some(2000),
+            expect_iwdg: false,
+            uart_fault_trace: false,
+        },
+        FaultInjection {
+            query_app_id_at_poll: Some(3),
+            ..FaultInjection::default()
+        },
+    );
+    assert_eq!(after_a, dual);
+    assert_eq!(a_st.eeprom_erases, 0);
+    assert_eq!(a_st.eeprom_writes, 0);
+    assert_eq!(
+        a_st.app_id_replies,
+        vec![AppIdentity {
+            slot: SlotId::A,
+            version: ImageVersion::try_new(5).unwrap(),
+        }]
+    );
 }

@@ -14,7 +14,7 @@ use embedded_hal::delay::DelayNs;
 use lcm_core::{
     Board, BoardProfile, Display, Headlight, Lights, Link, MAX_FRAME, Percent, Telemetry,
 };
-use lcm_protocol::recovery::BENCH_REBOOT_FRAME;
+use lcm_protocol::recovery::{APP_ID_QUERY_FRAME, BENCH_REBOOT_FRAME};
 
 /// Frame receive timeout per Refloat poll (`ms`).
 pub const POLL_TIMEOUT_MS: u32 = 25;
@@ -175,6 +175,9 @@ pub trait AppPlatform {
     fn set_headlights(&mut self, level: Headlight);
     /// Push 10 RGB pixels to the WS2812 status bar.
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]);
+    /// Reply over UART with this app's verified flash-manifest identity, if valid.
+    #[inline(always)]
+    fn send_app_identity(&mut self) {}
 }
 
 /// Standard `embedded-hal` 1.0 peripherals owned by the LCM application loop.
@@ -419,6 +422,12 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 && bytes.iter().zip(&BENCH_REBOOT_FRAME).all(|(&a, &b)| a == b)
             {
                 return Err(AppStep::SoftReset);
+            }
+            if bytes.len() == APP_ID_QUERY_FRAME.len()
+                && bytes.iter().zip(&APP_ID_QUERY_FRAME).all(|(&a, &b)| a == b)
+            {
+                platform.send_app_identity();
+                return Ok(ShutdownEvidence::Missing);
             }
             match self.link.receive(bytes) {
                 Ok(Some(ref sample)) => {

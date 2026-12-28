@@ -160,6 +160,9 @@ xtask          Firmware builds, size reports and update commands
 - Short click on `PC3` (`1..12` ticks, ~50–900 ms) toggles headlights on release.
 - With no telemetry (or after 20 missed polls), the bar runs a soft teal
   standby sweep and headlights use the standby level (25%).
+- On `APP_ID_QUERY_FRAME`, the running app verifies its own flash slot and
+  manifest (read-only, no loader change needed) and replies with its slot
+  and nonzero version. Generic polls never grant identity or shutdown safety.
 - With Refloat telemetry, `Display` drives direction/brightness, battery or
   duty bar, fault red bar, and alarm buzzer cadence.
 - Shutdown requires releasing `PC3` and then holding it through 31 consecutive

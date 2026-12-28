@@ -40,6 +40,7 @@ use hk32f030m::hal::{
 use hk32f030m::regs::{GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, Pin, PortConfig};
 use hk32f030m::{AhbClocks, AlternateFunction, Apb2Clocks, OutputSpeed, OutputType, PinMode, Pull};
 use lcm_core::{Headlight, HeadlightDrive, MAX_FRAME};
+use lcm_protocol::recovery::{APP_ID_REPLY_LEN, SLOT_SIZE, SlotId, verify_slot_identity};
 use vesc_protocol::push_short_frame_byte;
 
 #[cfg(any(
@@ -385,6 +386,24 @@ struct LcmBoard<'a> {
     uart: Uart1Ready,
     tick: &'a MillisecondTick,
     pwm: Pwm100Hz,
+    slot: SlotId,
+}
+
+#[inline(never)]
+fn read_own_slot_identity(slot: SlotId) -> Option<[u8; APP_ID_REPLY_LEN]> {
+    #[expect(
+        unsafe_code,
+        reason = "read this app's own read-only flash slot and manifest"
+    )]
+    // SAFETY: `slot.base()..slot.base() + SLOT_SIZE` is mapped read-only internal
+    // flash holding this executing application image and its manifest page.
+    let slot_bytes = unsafe {
+        &*core::ptr::without_provenance::<[u8; SLOT_SIZE]>(hk32f030m::hal::mmio::addr_to_usize(
+            slot.base(),
+        ))
+    };
+    let identity = verify_slot_identity(&[0u8; 32], slot, slot_bytes)?;
+    Some(identity.encode())
 }
 
 impl AppPlatform for LcmBoard<'_> {
@@ -416,10 +435,27 @@ impl AppPlatform for LcmBoard<'_> {
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]) {
         show_pixels(pixels);
     }
+
+    #[inline(never)]
+    fn send_app_identity(&mut self) {
+        if let Some(reply) = read_own_slot_identity(self.slot) {
+            let _ = write_bytes_timeout(&self.uart, self.tick, &reply, TX_TIMEOUT_MS);
+        }
+    }
 }
 
-/// Run the LCM foreground application on the physical HK32F030M board.
-pub fn run_app() -> ! {
+/// Run the LCM foreground application for Slot A (`0x0800_2000`).
+pub fn run_app_a() -> ! {
+    run_app_for_slot(SlotId::A)
+}
+
+/// Run the LCM foreground application for Slot B (`0x0800_3000`).
+pub fn run_app_b() -> ! {
+    run_app_for_slot(SlotId::B)
+}
+
+/// Run the LCM foreground application on the physical HK32F030M board for `slot`.
+fn run_app_for_slot(slot: SlotId) -> ! {
     const BENCH_OTA: bool = cfg!(feature = "bench-ota");
     #[expect(
         unsafe_code,
@@ -432,6 +468,7 @@ pub fn run_app() -> ! {
         uart: inherited.uart1,
         tick: &inherited.tick,
         pwm: inherited.pwm,
+        slot,
     };
     let mut frame = [0u8; MAX_FRAME];
     let mut io = AppPeripherals {
