@@ -964,6 +964,7 @@ dependencies = [
 name = "lcm-core"
 version = "0.1.0"
 dependencies = [
+ "lcm-protocol",
  "proptest",
  "vescpkg-client",
 ]
@@ -986,9 +987,8 @@ dependencies = [
 name = "lcm-fw"
 version = "0.1.0"
 dependencies = [
- "hmac",
  "lcm-core",
- "sha2",
+ "lcm-protocol",
 ]
 
 [[package]]

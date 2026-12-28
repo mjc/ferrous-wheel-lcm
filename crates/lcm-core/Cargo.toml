@@ -8,6 +8,9 @@ publish = false
 [lints]
 workspace = true
 
+[dependencies]
+lcm-protocol = { path = "../lcm-protocol" }
+
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 proptest.workspace = true
 vescpkg-client = { workspace = true }

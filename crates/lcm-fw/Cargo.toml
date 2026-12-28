@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 lcm-core = { path = "../lcm-core" }
+lcm-protocol = { path = "../lcm-protocol" }
 
 [features]
 default = []
@@ -25,15 +26,6 @@ name = "lcm-size"
 path = "src/main.rs"
 test = false
 bench = false
-
-[dependencies.hmac]
-version = "0.12.1"
-default-features = false
-
-[dependencies.sha2]
-version = "0.10.9"
-default-features = false
-features = ["force-soft-compact"]
 
 [[bin]]
 name = "lcm-loader"

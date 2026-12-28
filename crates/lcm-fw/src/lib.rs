@@ -59,7 +59,7 @@ impl Module {
 mod tests;
 
 /// LCM recovery protocol and boot selection.
-pub mod recovery;
+pub use lcm_protocol::recovery;
 
 /// Conservative power-off policy for the minimal bench application.
 pub mod power;

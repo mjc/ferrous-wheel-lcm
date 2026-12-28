@@ -29,7 +29,7 @@ fn cargo_program() -> OsString {
 fn run_lcm_size(root: &Path) -> Result<(), String> {
     const TARGET: &str = "thumbv6m-none-eabi";
     let target_dir =
-        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), |dir| root.join(dir));
     let elf = target_dir.join(TARGET).join("release/lcm-size");
     for board in ["pintv", "xrv", "gtv", "adv-p42a", "adv-dg40", "adv2"] {
         eprintln!("Checking LCM budget for {board}");
@@ -65,7 +65,7 @@ fn run_lcm_size(root: &Path) -> Result<(), String> {
 fn run_lcm(root: &Path) -> Result<(), String> {
     const TARGET: &str = "thumbv6m-none-eabi";
     let target_dir =
-        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), |dir| root.join(dir));
     let dir = target_dir.join(TARGET).join("release");
     for name in ["lcm-loader", "lcm-a", "lcm-b"] {
         // Tune inlining only for these final Cortex-M0 binaries. With the pinned
