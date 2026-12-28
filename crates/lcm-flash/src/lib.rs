@@ -36,7 +36,6 @@
 #![forbid(unsafe_code)]
 
 // Pre-existing pedantic/doc lints live in the sibling-owned modules below.
-#[allow(missing_docs, clippy::missing_errors_doc, clippy::must_use_candidate)]
 pub mod audit;
 #[allow(missing_docs, clippy::missing_errors_doc, clippy::must_use_candidate)]
 pub mod bench;
@@ -54,7 +53,6 @@ pub mod ble;
     clippy::must_use_candidate
 )]
 pub mod hex;
-#[allow(missing_docs, clippy::missing_errors_doc, clippy::must_use_candidate)]
 pub mod hk32;
 #[allow(missing_docs, clippy::missing_errors_doc, clippy::must_use_candidate)]
 pub mod image;
