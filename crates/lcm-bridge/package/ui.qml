@@ -42,6 +42,9 @@ Rectangle {
     property string lastCommit
     property bool writeConfirmed: false
     property bool bridgeReady: false
+    property double listeningSince: 0
+    property bool lcmSeen: false
+    property bool showInstallHint: false
     property string linkState: "Waiting for bridge"
     property double frames: -1
     property double lastApp: 0
@@ -120,6 +123,7 @@ Rectangle {
     }
     function resetLink() {
         confirming = bridgeReady = live = false
+        showInstallHint = false
         frames = -1
         lastApp = 0
         linkState = "Waiting for bridge"
@@ -189,6 +193,7 @@ Rectangle {
             if (busy) finish("Check the bridge and UART connection.", true)
             return
         }
+        if (!bridgeReady) listeningSince = now
         bridgeReady = true
         var n = u32(b, 10)
         var fresh = frames >= 0 && n > frames
@@ -200,6 +205,10 @@ Rectangle {
                      && f[4] === 80 && f[5] === 86 && f[6] === 1
         var app = framed && ((f.length === 6 && f[2] === 4)
                   || (f[2] === 36 && f[3] === 101 && f[4] === 24))
+        // Ignore cached frames. Once we see fresh traffic, treat later
+        // dropouts as link errors for the rest of this connection.
+        if (fresh && (app || loader)) lcmSeen = true
+        showInstallHint = !lcmSeen && now - listeningSince >= 3000
         if (fresh && app) lastApp = now
         live = app && lastApp > 0 && now - lastApp < 1500
         linkState = live ? "App responding" : loader && fresh ? "Loader ready" : "Waiting for app"
@@ -313,6 +322,7 @@ Rectangle {
         target: VescIf
         function onPortConnectedChanged() {
             root.connected = VescIf.isPortConnected()
+            root.lcmSeen = false
             root.resetLink()
             root.selectedSlot = -1
             root.writeConfirmed = false
@@ -733,7 +743,7 @@ Rectangle {
                 }
                 RowLayout {
                     objectName: "firstInstallWarning"
-                    visible: !root.image
+                    visible: root.showInstallHint && !root.busy && !root.confirming
                     Layout.fillWidth: true
                     spacing: 10
                     Rectangle {
@@ -754,7 +764,7 @@ Rectangle {
                         }
                         Copy {
                             Layout.fillWidth: true
-                            text: "This package can only update an LCM that already runs Ferrous Wheel."
+                            text: "No LCM response. If Ferrous Wheel is already installed, check the UART connection."
                         }
                     }
                 }

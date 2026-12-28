@@ -110,13 +110,36 @@ TestCase {
         ui.nextPoll = Date.now() + 60000
         var warning = findChild(ui, "firstInstallWarning")
         var picker = findChild(ui, "chooseOrConfirm")
+        verify(!warning.visible)
+        function sample(time, frames, frame) {
+            ui.statusReply(new Uint8Array(status(frames, frame)), time)
+        }
+        // A cached poll is not evidence of traffic on this connection.
+        sample(1000, 42, poll)
+        sample(3999, 42, poll)
+        verify(!warning.visible)
+        sample(4000, 42, poll)
         tryVerify(function() { return warning && warning.visible && warning.height > 0
             && picker.mapToItem(ui, 0, picker.height).y <= ui.height })
         verify(warning.mapToItem(ui, 0, warning.height).y <= picker.mapToItem(ui, 0, 0).y)
         choose(firmware())
-        verify(!warning.visible)
-        choose(new Uint8Array(0))
         verify(warning.visible)
+        sample(4750, 43, poll)
+        verify(ui.live && !warning.visible)
+        sample(9000, 43, poll)
+        verify(!ui.live && !warning.visible)
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        verify(!warning.visible)
+        VescIf.connected = true
+        VescIf.portConnectedChanged()
+        sample(10000, 0, [])
+        verify(!warning.visible)
+        sample(13000, 0, [])
+        verify(warning.visible)
+        sample(13750, 1, loader(1, 6))
+        verify(!warning.visible)
+        compare(VescIf.sent.length, 0)
         visible = false
     }
     function test_confirmAndCancel() {
