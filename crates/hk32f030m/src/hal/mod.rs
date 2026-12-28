@@ -22,6 +22,9 @@ pub mod ws2812;
 ///
 /// The linker script (`lcm.ld`) places `.vectors` (192 bytes) followed
 /// immediately by `.marker` (8 bytes), matching `lcm-flash`'s dual-slot format.
+///
+/// `Reset` performs no `.data`/`.bss` initialization and jumps directly to
+/// `$entry`; linked images must enforce `SIZEOF(.data) == 0 && SIZEOF(.bss) == 0`.
 #[macro_export]
 macro_rules! boot_image {
     (marker = $marker:expr, entry = $entry:path $(,)?) => {
@@ -36,6 +39,12 @@ macro_rules! boot_image {
         #[used]
         #[unsafe(link_section = ".vectors")]
         static __HK32_VECTORS: [__Hk32Vector; 48] = {
+            const {
+                assert!(
+                    core::mem::size_of::<[__Hk32Vector; 48]>() == $crate::VECTORS_LEN,
+                    "vector table size must match VECTORS_LEN"
+                );
+            }
             let mut table = [__Hk32Vector { handler: Halt }; 48];
             table[0] = __Hk32Vector {
                 sp: $crate::INITIAL_MSP,
@@ -68,11 +77,18 @@ macro_rules! boot_image {
         }
 
         // Compact ARM EABI memory helpers for this single-core Thumb target.
-        // Volatile byte accesses prevent LLVM from lowering these loops back
-        // into recursive `__aeabi_memcpy` / `__aeabi_memset` calls.
+        // Copying through `MaybeUninit<u8>` preserves uninitialized padding
+        // bytes without UB, and volatile accesses prevent LLVM from lowering
+        // these loops back into recursive `__aeabi_memcpy` / `__aeabi_memset`
+        // calls.
         #[doc(hidden)]
+        #[inline(never)]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn __aeabi_memcpy(dst: *mut u8, src: *const u8, mut n: usize) {
+        pub unsafe extern "C" fn __aeabi_memcpy(
+            dst: *mut core::mem::MaybeUninit<u8>,
+            src: *const core::mem::MaybeUninit<u8>,
+            mut n: usize,
+        ) {
             while n != 0 {
                 n -= 1;
                 // SAFETY: caller guarantees valid non-overlapping byte ranges of length n.
@@ -82,14 +98,22 @@ macro_rules! boot_image {
 
         #[doc(hidden)]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn __aeabi_memcpy4(dst: *mut u8, src: *const u8, n: usize) {
+        pub unsafe extern "C" fn __aeabi_memcpy4(
+            dst: *mut core::mem::MaybeUninit<u8>,
+            src: *const core::mem::MaybeUninit<u8>,
+            n: usize,
+        ) {
             // SAFETY: byte copy covers word-aligned inputs.
             unsafe { __aeabi_memcpy(dst, src, n) }
         }
 
         #[doc(hidden)]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn __aeabi_memcpy8(dst: *mut u8, src: *const u8, n: usize) {
+        pub unsafe extern "C" fn __aeabi_memcpy8(
+            dst: *mut core::mem::MaybeUninit<u8>,
+            src: *const core::mem::MaybeUninit<u8>,
+            n: usize,
+        ) {
             // SAFETY: byte copy covers doubleword-aligned inputs.
             unsafe { __aeabi_memcpy(dst, src, n) }
         }
@@ -98,7 +122,7 @@ macro_rules! boot_image {
         #[inline(never)]
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn __aeabi_memset(dst: *mut u8, mut n: usize, c: i32) {
-            let byte = c as u8;
+            let byte = c.to_le_bytes()[0];
             while n != 0 {
                 n -= 1;
                 // SAFETY: caller guarantees valid writable byte range of length n.

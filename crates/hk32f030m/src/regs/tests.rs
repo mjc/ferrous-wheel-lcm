@@ -96,12 +96,22 @@ fn register_bit_constants_match_datasheet() {
     assert_eq!(rcc::FLASH_CLK_DIV_8, 7 << 11);
     assert_eq!(rcc::CFGR_HSI_PRESCALER_MASK, 0x7f3);
     assert_eq!(rcc::CFGR3_USART1SW_MASK, 0x3);
+    assert_eq!(tim1::CCMR1_OC2PE, 0x0800);
     assert_eq!(tim1::CCMR1_OC2M_PWM2, 0x7000);
     assert_eq!(tim1::CR2_OIS2_SET, 0x0400);
     assert_eq!(tim1::CCER_CH2_ACTIVE_LOW, 0x00f0);
     assert_eq!(tim1::BDTR_MOE, 0x8000);
     assert_eq!(tim1::EGR_UG, 1);
+    assert_eq!(tim1::CR1_ARPE, 0x0080);
     assert_eq!(tim1::CR1_CEN, 1);
+    assert_eq!(iwdg::SR, 0x0c);
+    assert_eq!(iwdg::SR_PVU, 1 << 0);
+    assert_eq!(iwdg::SR_RVU, 1 << 1);
+    assert_eq!(IWDG_SR_ADDR, 0x4000_300c);
+    assert_eq!(GPIO_LCKR_ALL_PINS, 0x00ff);
+    assert_eq!(GPIO_LCKR_LOCK_KEY, 1 << 16);
+    assert_eq!(IOMUX_BASE, 0x4001_7c00);
+    assert_eq!(IOMUX_END, 0x4001_8000);
 }
 
 #[test]
@@ -121,6 +131,8 @@ fn swd_guards_reject_protected_pins_and_allow_all_others() {
             );
             assert_eq!(is_swd_safe_1bit(port, pin.bit(), 0), !is_swd);
             assert_eq!(is_swd_safe_1bit(port, 0, pin.bit()), !is_swd);
+            assert_eq!(is_swd_safe_bsrr(port, pin.bit()), !is_swd);
+            assert_eq!(is_swd_safe_bsrr(port, pin.bit() << 16), !is_swd);
             if pin_idx < 8 {
                 assert_eq!(is_swd_safe_afrl(port, pin.afr_mask(), 0), !is_swd);
                 assert_eq!(
@@ -137,6 +149,21 @@ fn swd_guards_reject_protected_pins_and_allow_all_others() {
         }
     }
     assert!(!is_valid_gpio_port(GPIO_END));
+    for bad_port in [0, GPIO_END, GPIOA_BASE + 4, GPIOD_BASE + 0x400] {
+        assert!(!is_swd_safe_2bit(bad_port, 0, 0));
+        assert!(!is_swd_safe_1bit(bad_port, 0, 0));
+        assert!(!is_swd_safe_afrl(bad_port, 0, 0));
+        assert!(!is_swd_safe_afrh(bad_port, 0, 0));
+        assert!(!is_swd_safe_bsrr(bad_port, 0));
+        assert!(!is_swd_safe_bsrr(bad_port, 1));
+    }
+    // Combined set + reset halves must reject protected pins in either half.
+    assert!(!is_swd_safe_bsrr(GPIOB_BASE, 1 | (1 << 21)));
+    assert!(!is_swd_safe_bsrr(GPIOD_BASE, (1 << 4) | (1 << 21)));
+    assert!(!is_swd_safe_bsrr(GPIOA_BASE, 1 | (1 << 29)));
+    assert!(!is_swd_safe_bsrr(GPIOA_BASE, 1 | (1 << 30)));
+    assert!(is_swd_safe_bsrr(GPIOB_BASE, (1 << 4) | (1 << 20)));
+    assert!(is_swd_safe_bsrr(GPIOC_BASE, 0xffff_ffff));
 }
 
 #[test]
@@ -155,6 +182,29 @@ fn reset_cause_and_clock_flags_decode_cleanly() {
     );
     assert!(ResetCause::Watchdog.is_warm());
     assert!(ResetCause::Watchdog.is_watchdog());
+
+    assert_eq!(
+        ResetCause::from_csr(rcc::CSR_WWDGRSTF),
+        ResetCause::WindowWatchdog
+    );
+    assert!(!ResetCause::WindowWatchdog.is_warm());
+    assert!(!ResetCause::WindowWatchdog.is_watchdog());
+
+    assert_eq!(
+        ResetCause::from_csr(rcc::CSR_LPWRRSTF),
+        ResetCause::LowPower
+    );
+    assert!(!ResetCause::LowPower.is_warm());
+    assert!(!ResetCause::LowPower.is_watchdog());
+
+    assert_eq!(
+        ResetCause::from_csr(rcc::CSR_WWDGRSTF | rcc::CSR_SFTRSTF),
+        ResetCause::WindowWatchdog
+    );
+    assert_eq!(
+        ResetCause::from_csr(rcc::CSR_SFTRSTF | rcc::CSR_LPWRRSTF),
+        ResetCause::Software
+    );
 
     assert_eq!(
         (AhbClocks::GPIOA | AhbClocks::GPIOB | AhbClocks::GPIOC | AhbClocks::GPIOD).bits(),
@@ -182,6 +232,17 @@ fn validated_peripheral_configs_match_hardware_equations() {
     assert_eq!(SysTickReload::try_from_hz(32_000_000, 0), None);
     assert_eq!(SysTickReload::try_from_hz(32_000_000, 32_000_000), None);
     assert_eq!(SysTickReload::try_from_hz(32_000_000, 1), None);
+    assert_eq!(SysTickReload::try_from_hz(10, 3), None);
+    assert_eq!(
+        SysTickReload::try_from_hz(10, 2).map(SysTickReload::raw),
+        Some(4)
+    );
+
+    assert_eq!(tim1::duty_to_ccr2_full_range(0), 10_000);
+    assert_eq!(tim1::duty_to_ccr2_full_range(1), 9_900);
+    assert_eq!(tim1::duty_to_ccr2_full_range(50), 5_000);
+    assert_eq!(tim1::duty_to_ccr2_full_range(100), 0);
+    assert_eq!(tim1::duty_to_ccr2_full_range(250), 0);
 
     assert_eq!(tim1::duty_to_ccr2(0), 9999);
     assert_eq!(tim1::duty_to_ccr2(1), 9900);
@@ -192,6 +253,12 @@ fn validated_peripheral_configs_match_hardware_equations() {
 
 #[test]
 fn flash_and_usart_guard_constants_are_derived_and_complete() {
+    assert_eq!(FLASH_CR, 0x4002_2010);
+    assert_eq!(FLASH_WRPR_ADDR, 0x4002_2020);
+    assert_eq!(OPT_KEY1, flash::KEY1);
+    assert_eq!(OPT_KEY2, flash::KEY2);
+    assert_eq!(OPT_KEY1, 0x4567_0123);
+    assert_eq!(OPT_KEY2, 0xcdef_89ab);
     assert_eq!(usart1::ISR_TC, 1 << 6);
     assert_eq!(FLASH_CR_FORBIDDEN_MASK, 0x2230);
     assert_eq!(
@@ -199,6 +266,28 @@ fn flash_and_usart_guard_constants_are_derived_and_complete() {
         flash::CR_LOCK | FLASH_CR_FORBIDDEN_MASK
     );
     assert_eq!(flash::CR_UNSAFE_AFTER_UNLOCK, 0x22b0);
+}
+
+#[test]
+fn hsi_trim_non_overlapping_check_covers_zero_complement_overlap_and_incomplete_pairs() {
+    // Zero `HSITRIM` value bits (`10:0`) are rejected so blank or high-bit-only
+    // words cannot wipe reset `HSITRIM`.
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x0000_0000));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0xffff_0000));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x00ff_0000));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x07ff_f800));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x0000_0800));
+    // Exact complement pairs with non-zero low `HSITRIM` pass.
+    assert!(rcc::has_non_overlapping_hsi_trim(0x55aa_aa55));
+    assert!(rcc::has_non_overlapping_hsi_trim(0xff00_00ff));
+    // Overlapping bits in low and high halfwords are rejected.
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x0001_0001));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x0100_0100));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0xffff_ffff));
+    assert!(!rcc::has_non_overlapping_hsi_trim(0x8000_8000));
+    // Incomplete (non-complement) pairs with non-zero `bits 10:0` pass.
+    assert!(rcc::has_non_overlapping_hsi_trim(0x0000_00ff));
+    assert!(rcc::has_non_overlapping_hsi_trim(0x0001_0002));
 }
 
 #[test]

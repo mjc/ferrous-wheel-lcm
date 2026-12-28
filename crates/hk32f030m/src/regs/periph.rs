@@ -7,6 +7,8 @@ pub const IWDG_BASE: u32 = 0x4000_3000;
 pub const IWDG_END: u32 = 0x4000_3400;
 /// Watchdog key register (`IWDG_KR`, `0x4000_3000`).
 pub const IWDG_KR: u32 = IWDG_BASE;
+/// Watchdog status register (`IWDG_SR`, `0x4000_300C`).
+pub const IWDG_SR_ADDR: u32 = IWDG_BASE + iwdg::SR;
 /// Magic value written to `IWDG_KR` to reload ("pet") the watchdog counter.
 ///
 /// Dual-slot apps may write only this value to `IWDG_KR` to keep the chip from
@@ -25,6 +27,12 @@ pub mod iwdg {
     pub const PR: u32 = 0x04;
     /// `IWDG_RLR` offset (`+0x08`): 12-bit reload value.
     pub const RLR: u32 = 0x08;
+    /// `IWDG_SR` offset (`+0x0C`): prescaler/reload update status flags.
+    pub const SR: u32 = 0x0c;
+    /// `IWDG_SR.PVU` (bit 0): prescaler value update in progress.
+    pub const SR_PVU: u32 = 1 << 0;
+    /// `IWDG_SR.RVU` (bit 1): reload counter value update in progress.
+    pub const SR_RVU: u32 = 1 << 1;
     /// Prescaler divider `/256` (~445 Hz tick at HK32's ~114 kHz LSI).
     pub const PR_DIV256: u32 = 6;
     /// Maximum 12-bit `IWDG_RLR` reload value (`0x0FFF`).
@@ -71,8 +79,7 @@ impl IwdgReload {
     /// Panics if `ticks > 0x0FFF`.
     #[must_use]
     pub const fn new(ticks: u16) -> Self {
-        assert!(ticks <= iwdg::MAX_RELOAD, "IWDG_RLR must fit in 12 bits");
-        Self(ticks)
+        Self::try_new(ticks).expect("IWDG_RLR must fit in 12 bits")
     }
 
     /// Fallible constructor for runtime-computed watchdog reload values.
@@ -116,35 +123,60 @@ pub mod tim1 {
     /// `TIM1_BDTR` (`+0x44`): break and dead-time (`MOE`).
     pub const BDTR: u32 = 0x44;
 
-    /// Auto-reload value (`9999`) for a 100 Hz PWM period at a 1 MHz timer tick.
+    /// Auto-reload value (`9999`) for a 100 Hz PWM period (`10_000` ticks at 1 MHz).
     pub const PERIOD_100HZ: u32 = 9999;
+    /// Full cycle tick count (`PERIOD_100HZ + 1 = 10_000`).
+    ///
+    /// In PWM mode 2, setting `CCR2 = FULL_PERIOD_TICKS` keeps the output
+    /// inactive for every counter value `0..=9999` (true 0% duty).
+    pub const FULL_PERIOD_TICKS: u32 = PERIOD_100HZ + 1;
     /// `TIM1_PSC` value dividing 32 MHz `PCLK` down to a 1 MHz timer tick.
     pub const PSC_DIV_32: u32 = 31;
     /// `TIM1_CR1.CEN`: counter enable (bit 0).
     pub const CR1_CEN: u32 = 1 << 0;
+    /// `TIM1_CR1.ARPE`: auto-reload preload enable (bit 7).
+    pub const CR1_ARPE: u32 = 1 << 7;
     /// `TIM1_CR2.OIS2`: output idle state 2 high, `OIS2N` low (bit 10).
+    ///
+    /// On HK32F030MF4P6 TSSOP-20, `PB4 AF3` is **`TIM1_CH2N`** (complementary output).
     pub const CR2_OIS2_SET: u32 = 1 << 10;
     /// `TIM1_EGR.UG`: update generation (bit 0).
     pub const EGR_UG: u32 = 1 << 0;
+    /// `TIM1_CCMR1.OC2PE`: output compare 2 preload enable (bit 11).
+    pub const CCMR1_OC2PE: u32 = 1 << 11;
     /// `TIM1_CCMR1.OC2M`: PWM mode 2 (`0b111` at bits `14:12`).
     pub const CCMR1_OC2M_PWM2: u32 = 0b111 << 12;
-    /// `TIM1_CCER`: channel 2 and complementary output enabled, active low
-    /// (`CC2E | CC2P | CC2NE | CC2NP`, bits `7:4`).
+    /// `TIM1_CCER`: channel 2 main and complementary (`TIM1_CH2N`) outputs
+    /// enabled, active low (`CC2E | CC2P | CC2NE | CC2NP`, bits `7:4`).
+    ///
+    /// Matches the original Floatwheel configuration; `PB4 AF3` drives `CH2N`.
     pub const CCER_CH2_ACTIVE_LOW: u32 = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7);
     /// `TIM1_BDTR.MOE`: main output enable (bit 15).
     pub const BDTR_MOE: u32 = 1 << 15;
 
+    const fn clamp_percent(duty_pct: u16) -> u32 {
+        if duty_pct > 100 { 100 } else { duty_pct as u32 }
+    }
+
+    /// Convert a `0..=100` percentage into a true full-range PWM-mode-2
+    /// `TIM1_CCR2` compare value (`10_000` = 0% active, `0` = 100% active).
+    #[inline]
+    #[must_use]
+    pub const fn duty_to_ccr2_full_range(duty_pct: u16) -> u32 {
+        FULL_PERIOD_TICKS - clamp_percent(duty_pct) * 100
+    }
+
     /// Convert a `0..=100` headlight brightness percentage into Floatwheel's
-    /// inverted `TIM1_CCR2` compare value (`9999` = off, `99` = 100%).
+    /// legacy inverted `TIM1_CCR2` curve (`9999` = off, `99` = 100%).
+    ///
+    /// Note that `9999` and `99` leave switching intervals at both endpoints;
+    /// generic `embedded_hal::pwm::SetDutyCycle` callers should use
+    /// [`duty_to_ccr2_full_range`] instead. Board-specific Floatwheel curves
+    /// belong in board code (`lcm-fw`).
     #[inline]
     #[must_use]
     pub const fn duty_to_ccr2(duty_pct: u16) -> u32 {
-        let clamped = if duty_pct > 100 { 100 } else { duty_pct } as u32;
-        if clamped == 0 {
-            PERIOD_100HZ
-        } else {
-            PERIOD_100HZ - clamped * 99
-        }
+        PERIOD_100HZ - clamp_percent(duty_pct) * 99
     }
 }
 
@@ -204,10 +236,7 @@ impl BaudDivider {
     /// Panics if `baud == 0` or the rounded divider falls outside `16..=65535`.
     #[must_use]
     pub const fn from_pclk(pclk_hz: u32, baud: u32) -> Self {
-        let Some(div) = Self::try_from_pclk(pclk_hz, baud) else {
-            panic!("USART baud divider out of 16..=65535 range");
-        };
-        div
+        Self::try_from_pclk(pclk_hz, baud).expect("USART baud divider out of 16..=65535 range")
     }
 
     /// Fallible rounded `USART1_BRR` calculation for `(pclk_hz, baud)`.
@@ -257,19 +286,21 @@ impl SysTickReload {
     ///
     /// # Panics
     ///
-    /// Panics if `tick_hz == 0`, `sysclk_hz < 2 * tick_hz`, or the reload exceeds 24 bits.
+    /// Panics if `tick_hz == 0`, `sysclk_hz` is not evenly divisible by
+    /// `tick_hz`, `sysclk_hz < 2 * tick_hz`, or the reload exceeds 24 bits.
     #[must_use]
     pub const fn from_hz(sysclk_hz: u32, tick_hz: u32) -> Self {
-        let Some(reload) = Self::try_from_hz(sysclk_hz, tick_hz) else {
-            panic!("SysTick reload out of 24-bit range");
-        };
-        reload
+        Self::try_from_hz(sysclk_hz, tick_hz)
+            .expect("SysTick reload invalid (check non-zero exact divisor and 24-bit range)")
     }
 
-    /// Fallible `SYST_RVR` calculation for `(sysclk_hz, tick_hz)`.
+    /// Fallible exact `SYST_RVR` calculation for `(sysclk_hz, tick_hz)`.
+    ///
+    /// Returns `None` if `tick_hz == 0`, `sysclk_hz` is not evenly divisible
+    /// by `tick_hz`, `sysclk_hz / tick_hz < 2`, or the reload exceeds 24 bits.
     #[must_use]
     pub const fn try_from_hz(sysclk_hz: u32, tick_hz: u32) -> Option<Self> {
-        if tick_hz == 0 {
+        if tick_hz == 0 || !sysclk_hz.is_multiple_of(tick_hz) {
             return None;
         }
         let ticks = sysclk_hz / tick_hz;

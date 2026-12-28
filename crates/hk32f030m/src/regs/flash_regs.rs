@@ -9,11 +9,11 @@ pub const FLASH_CTRL_END: u32 = 0x4002_2400;
 /// Flash Option Byte unlock key register (`FLASH_OPTKEYR`, `0x4002_2008`).
 pub const FLASH_OPTKEYR: u32 = 0x4002_2008;
 /// Flash control register (`FLASH_CR`, `0x4002_2010`).
-pub const FLASH_CR: u32 = 0x4002_2010;
+pub const FLASH_CR: u32 = FLASH_CTRL_BASE + flash::CR;
 /// Flash Option Byte status register (`FLASH_OBR`, `0x4002_201C`).
 pub const FLASH_OBR_ADDR: u32 = 0x4002_201c;
 /// Flash write-protection status register (`FLASH_WRPR`, `0x4002_2020`).
-pub const FLASH_WRPR_ADDR: u32 = 0x4002_2020;
+pub const FLASH_WRPR_ADDR: u32 = FLASH_CTRL_BASE + flash::WRPR;
 
 /// Flash controller register offsets and constants.
 pub mod flash {
@@ -37,14 +37,23 @@ pub mod flash {
 
     /// `FLASH_SR.BSY`: operation in progress.
     pub const SR_BSY: u32 = 1 << 0;
-    /// `FLASH_SR` programming and write-protection error flags (`PGERR | WRPRTERR`).
-    pub const SR_ERR_MASK: u32 = (1 << 2) | (1 << 4);
-    /// `FLASH_SR` clearable status flags (`PGERR | WRPRTERR | EOP`).
-    pub const SR_CLEAR_ALL: u32 = (1 << 2) | (1 << 4) | (1 << 5);
+    /// `FLASH_SR` write-protection error flag (`WRPRTERR`, bit 4).
+    ///
+    /// Matches HK32F030M CMSIS header and the pinned 780-byte vendor flash
+    /// algorithm (no `PGERR` bit 2 is defined on HK32F030M).
+    pub const SR_ERR_MASK: u32 = 1 << 4;
+    /// `FLASH_SR` clearable status flags (`WRPRTERR | EOP`, bits 4 and 5).
+    pub const SR_CLEAR_ALL: u32 = (1 << 4) | (1 << 5);
 
     /// `FLASH_ACR` latency field mask (`bits 2:0`).
     pub const FLASH_ACR_LATENCY_MASK: u32 = 0b111;
-    /// `FLASH_ACR` latency setting: 2 wait states for 32 MHz HSI.
+    /// `FLASH_ACR` latency setting: `0b010` used by vendor `SetSysClockToHSI_32M`.
+    ///
+    /// Note: HK32F030M User Manual §3.5.1 documents `0b001` (1 wait state) for
+    /// 32 MHz and marks `0b010` reserved, whereas Hangshun's SPL `SetSysClockToHSI_32M`
+    /// (`system_hk32f030m.c`), shipped Floatwheel firmware, and ALCM (including
+    /// cycle-sensitive `ws2812.s`) all execute with `0b010`. Retained defensively
+    /// until `1 WS` + WS2812 timing is characterized on an exposed bench chip.
     pub const FLASH_ACR_LATENCY_2WS: u32 = 2;
 
     /// `FLASH_CR.PG`: halfword programming enable.
@@ -74,6 +83,9 @@ bitflags! {
         /// Option byte write unlock flag (`OPTWRE`, bit 9).
         const OPTWRE = 1 << 9;
         /// Reload Option Bytes from flash and reset the chip (`OBL_LAUNCH`, bit 13).
+        ///
+        /// `FLASH_CR[13]` is reserved in the HK32F030M RM (unlike STM32F0);
+        /// defensively retained in [`FLASH_CR_FORBIDDEN_MASK`].
         const OBL_LAUNCH = 1 << 13;
     }
 }
@@ -92,6 +104,12 @@ pub const OBR_RDPRT2: u32 = 1 << 2;
 pub const RDP_UNLOCKED_HALFWORD: u32 = 0x55aa;
 
 /// First magic word required to unlock Option Byte writes via `FLASH_OPTKEYR`.
-pub const OPT_KEY1: u32 = 0x0819_2a3b;
+///
+/// HK32F030M reuses the main-flash unlock key pair (`0x4567_0123` / `0xCDEF_89AB`)
+/// and distinguishes `FLASH_KEYR` vs `FLASH_OPTKEYR` by register address.
+pub const OPT_KEY1: u32 = flash::KEY1;
 /// Second magic word required to unlock Option Byte writes via `FLASH_OPTKEYR`.
-pub const OPT_KEY2: u32 = 0x4c5d_6e7f;
+///
+/// HK32F030M reuses the main-flash unlock key pair (`0x4567_0123` / `0xCDEF_89AB`)
+/// and distinguishes `FLASH_KEYR` vs `FLASH_OPTKEYR` by register address.
+pub const OPT_KEY2: u32 = flash::KEY2;

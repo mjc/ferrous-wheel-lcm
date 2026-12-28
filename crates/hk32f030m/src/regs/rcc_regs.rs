@@ -1,11 +1,17 @@
-//! HK32F030M Reset and Clock Control (`RCC`) and `SYSCFG` definitions.
+//! HK32F030M Reset and Clock Control (`RCC`), `SYSCFG`, and `IOMUX` definitions.
 
 use bitflags::bitflags;
 
-/// Base address of System Configuration / pin-mux controller (`SYSCFG`/`IOMUX`).
+/// Base address of System Configuration controller (`SYSCFG`, `0x4001_0000`).
 pub const SYSCFG_BASE: u32 = 0x4001_0000;
-/// Exclusive end of `SYSCFG`/`IOMUX`.
+/// Exclusive end of `SYSCFG` (`0x4001_0400`).
 pub const SYSCFG_END: u32 = 0x4001_0400;
+
+/// Base address of the pin-mux controller (`IOMUX`, containing `PKG_PIN_SEL` /
+/// `PIN_FUNC_SEL` for `PB5`/`PD5`, `0x4001_7C00`).
+pub const IOMUX_BASE: u32 = 0x4001_7c00;
+/// Exclusive end of `IOMUX` (`0x4001_8000`).
+pub const IOMUX_END: u32 = 0x4001_8000;
 
 /// Base address of Reset and Clock Control (`RCC`, `0x4002_1000`).
 pub const RCC_BASE: u32 = 0x4002_1000;
@@ -29,6 +35,8 @@ pub mod rcc {
     /// HK32-specific `RCC_CFGR4`/flash interface divider register (`+0xE8`).
     pub const FLASH_CLK_DIV: u32 = 0xe8;
 
+    /// `RCC_CR.HSION` (bit 0): internal 32 MHz oscillator enable.
+    pub const CR_HSION: u32 = 1 << 0;
     /// `RCC_CR.HSIRDY` (bit 1).
     pub const CR_HSIRDY: u32 = 1 << 1;
     /// `RCC_CR.HSITRIM` bit shift (`bits 13:3`).
@@ -40,6 +48,10 @@ pub mod rcc {
     /// `RCC_CFGR` mask for `SW[1:0] | HPRE[3:0] | PPRE[2:0]` (`0x7F3`).
     /// Clearing selects HSI with `/1` AHB and APB prescalers.
     pub const CFGR_HSI_PRESCALER_MASK: u32 = 0b11 | (0b1111 << 4) | (0b111 << 8);
+    /// `RCC_CFGR.SWS` system clock switch status field mask (`bits 3:2`).
+    pub const CFGR_SWS_MASK: u32 = 0b11 << 2;
+    /// `RCC_CFGR.SWS` value indicating HSI is the active system clock (`0b00`).
+    pub const CFGR_SWS_HSI: u32 = 0b00 << 2;
     /// `RCC_CFGR3.USART1SW` field mask (`bits 1:0`); clearing selects `PCLK`.
     pub const CFGR3_USART1SW_MASK: u32 = 0b11;
     /// Bit shift for the HK32 flash interface clock divider in `FLASH_CLK_DIV`.
@@ -54,6 +66,10 @@ pub mod rcc {
     pub const CSR_SFTRSTF: u32 = 1 << 28;
     /// `RCC_CSR.IWDGRSTF` (bit 29): independent watchdog reset flag.
     pub const CSR_IWDGRSTF: u32 = 1 << 29;
+    /// `RCC_CSR.WWDGRSTF` (bit 30): window watchdog reset flag.
+    pub const CSR_WWDGRSTF: u32 = 1 << 30;
+    /// `RCC_CSR.LPWRRSTF` (bit 31): low-power management reset flag.
+    pub const CSR_LPWRRSTF: u32 = 1 << 31;
 
     /// `RCC_AHBENR` mask enabling `GPIOA | GPIOB | GPIOC | GPIOD` clocks.
     pub const AHBENR_GPIOA_TO_D: u32 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
@@ -63,6 +79,21 @@ pub mod rcc {
     pub const APB2ENR_TIM1: u32 = 1 << 11;
     /// `RCC_APB2ENR.USART1EN` (bit 14).
     pub const APB2ENR_USART1: u32 = 1 << 14;
+
+    /// Return `true` when the factory HSI trim word (`0x1FFF_F820`) has a
+    /// non-zero 11-bit `HSITRIM` value (`CR_HSITRIM_VALUE_MASK = 0x7FF`) and no
+    /// overlapping set bits between its low and high halfwords
+    /// (`(trim & CR_HSITRIM_VALUE_MASK) != 0 && (trim & (trim >> 16)) == 0`).
+    ///
+    /// Rejects blank `0x0000_0000` words and words whose active `bits 10:0` are
+    /// zero (such as `0x07FF_F800`) so callers never wipe the reset default
+    /// `HSITRIM` bits to zero. Note: this checks non-overlapping halfwords only
+    /// rather than exact bitwise complement
+    /// (`(trim ^ (trim >> 16)) & 0xffff == 0xffff`).
+    #[must_use]
+    pub const fn has_non_overlapping_hsi_trim(trim: u32) -> bool {
+        (trim & CR_HSITRIM_VALUE_MASK) != 0 && (trim & (trim >> 16)) == 0
+    }
 }
 
 bitflags! {
@@ -98,25 +129,34 @@ bitflags! {
 /// Reset cause decoded from `RCC_CSR` before clearing reset flags (`RMVF`).
 ///
 /// Encoding the cause as an enum prevents impossible combinations such as an
-/// independent watchdog reset that is not also a warm reset.
+/// independent watchdog reset that is not also a warm reset, while preserving
+/// window-watchdog (`WWDGRSTF`) and low-power (`LPWRRSTF`) reset flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetCause {
-    /// Cold power-on or external pin reset.
+    /// Cold power-on, external pin, or unflagged reset.
     Cold,
     /// Software reset (`RCC_CSR.SFTRSTF`).
     Software,
     /// Independent watchdog reset (`RCC_CSR.IWDGRSTF`).
     Watchdog,
+    /// Window watchdog reset (`RCC_CSR.WWDGRSTF`).
+    WindowWatchdog,
+    /// Low-power management reset (`RCC_CSR.LPWRRSTF`).
+    LowPower,
 }
 
 impl ResetCause {
-    /// Decode `RCC_CSR` reset flags (watchdog takes precedence over software reset).
+    /// Decode `RCC_CSR` reset flags (precedence: `IWDG`, `WWDG`, `SFT`, `LPWR`).
     #[must_use]
     pub const fn from_csr(csr: u32) -> Self {
         if csr & rcc::CSR_IWDGRSTF != 0 {
             Self::Watchdog
+        } else if csr & rcc::CSR_WWDGRSTF != 0 {
+            Self::WindowWatchdog
         } else if csr & rcc::CSR_SFTRSTF != 0 {
             Self::Software
+        } else if csr & rcc::CSR_LPWRRSTF != 0 {
+            Self::LowPower
         } else {
             Self::Cold
         }
@@ -127,16 +167,16 @@ impl ResetCause {
     pub const fn is_watchdog(self) -> bool {
         match self {
             Self::Watchdog => true,
-            Self::Cold | Self::Software => false,
+            Self::Cold | Self::Software | Self::WindowWatchdog | Self::LowPower => false,
         }
     }
 
-    /// Return `true` for warm resets (`Software` or `Watchdog`).
+    /// Return `true` for loader warm resets (`Software` or `IWDG` `Watchdog`).
     #[must_use]
     pub const fn is_warm(self) -> bool {
         match self {
             Self::Software | Self::Watchdog => true,
-            Self::Cold => false,
+            Self::Cold | Self::WindowWatchdog | Self::LowPower => false,
         }
     }
 }

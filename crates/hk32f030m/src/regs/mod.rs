@@ -24,13 +24,15 @@ pub use gpio::{
     HK32_SWD_OTYPE_MASK, OutputSpeed, OutputType, Pin, PinMode, PortConfig, Pull, RegisterUpdate,
     STM32_SWCLK_PIN, STM32_SWDIO_PIN, SWCLK_PIN, SWD_AFRH_MASK, SWD_MOD_MASK, SWD_MODER_AF,
     SWD_OTYPE_MASK, SWDIO_PIN, is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrh,
-    is_swd_safe_afrl, is_valid_gpio_port, swd_1bit_mask, swd_2bit_mask, swd_afrh_mask,
-    swd_afrl_mask,
+    is_swd_safe_afrl, is_swd_safe_bsrr, is_valid_gpio_port, swd_1bit_mask, swd_2bit_mask,
+    swd_afrh_mask, swd_afrl_mask,
 };
 pub use periph::{
     BaudDivider, IWDG_BASE, IWDG_END, IWDG_KEY_RELOAD, IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_KR,
-    IwdgPrescaler, IwdgReload, SysTickReload, TIM1_BASE, USART1_BASE, iwdg, tim1, usart1,
+    IWDG_SR_ADDR, IwdgPrescaler, IwdgReload, SysTickReload, TIM1_BASE, USART1_BASE, iwdg, tim1,
+    usart1,
 };
 pub use rcc_regs::{
-    AhbClocks, Apb2Clocks, RCC_BASE, RCC_END, ResetCause, SYSCFG_BASE, SYSCFG_END, rcc,
+    AhbClocks, Apb2Clocks, IOMUX_BASE, IOMUX_END, RCC_BASE, RCC_END, ResetCause, SYSCFG_BASE,
+    SYSCFG_END, rcc,
 };
