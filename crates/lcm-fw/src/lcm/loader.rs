@@ -9,7 +9,7 @@ mod target {
     use super::hw::*;
     use core::arch::asm;
     use lcm_fw::recovery::{
-        BASE, KEY_OFFSET, Key, PAGE, RESPONSE, SLOT, Slots, Step, Storage, Transfer, selected,
+        BASE, CONFIRM, PAGE, REQUEST, RESPONSE, SLOT, Slots, Step, Storage, Transfer, selected,
     };
 
     const D: usize = A + 0xc00;
@@ -18,14 +18,23 @@ mod target {
     // One active-low bit per four pages. Protect pages 0..64 and leave the
     // two application slots writable. This firmware never alters option bytes.
     const LOADER_ONLY: u32 = 0xffff0000;
+    #[inline(never)]
     fn field(reg: usize, mask: u32, value: u32) {
         write(reg, (read(reg) & !mask) | value)
+    }
+    #[inline(never)]
+    fn tx(data: &[u8]) {
+        send(data)
+    }
+    #[inline(never)]
+    fn wait(ms: u32) {
+        delay(ms)
     }
     fn init() {
         // SAFETY: reset path only. SysTick and UART are polled throughout.
         unsafe { asm!("cpsid i", options(nostack, nomem)) }
-        write(RCC + 0x14, read(RCC + 0x14) | 0x1a0000);
-        write(RCC + 0x18, read(RCC + 0x18) | (1 << 14));
+        field(RCC + 0x14, 0, 0x1a0000);
+        field(RCC + 0x18, 0, 1 << 14);
         field(C + 12, 3 << 6, 1 << 6);
         field(C, 3 << 6, 0);
         // Latch PA2 high only on a physical start. Never enable charging (PC5).
@@ -155,14 +164,17 @@ mod target {
     }
 
     #[inline(never)]
-    fn maintenance(key: &Key, flash: &mut Flash) {
+    fn maintenance(flash: &mut Flash) {
+        let key = &[0u8; 32];
         let Some(mut session) = Transfer::start(key, flash.slots()) else {
             return;
         };
         let mut rx = [0; RESPONSE];
         for count in 0..600 {
-            led(count % 2 == 0);
-            send(&session.request());
+            led(count & 1 == 0);
+            let req: &mut [u8; REQUEST] = (&mut rx[..REQUEST]).try_into().unwrap();
+            session.request_into(req);
+            tx(req);
             if receive(&mut rx, 150) != Some(RESPONSE) {
                 continue;
             }
@@ -170,10 +182,11 @@ mod target {
                 Step::Next | Step::Retry => (),
                 Step::Failed => return,
                 Step::Installed => {
-                    if let Some(frame) = session.confirm(key) {
+                    let frame: &mut [u8; CONFIRM] = (&mut rx[..CONFIRM]).try_into().unwrap();
+                    if session.confirm_into(key, frame) {
                         for _ in 0..3 {
-                            send(&frame);
-                            delay(10);
+                            tx(frame);
+                            wait(10);
                         }
                     }
                     return;
@@ -188,11 +201,10 @@ mod target {
         init();
         prepare_ram();
         let mut flash = Flash;
-        // SAFETY: immutable reserved bytes at the end of the protected loader.
-        let key = unsafe { &*((0x0800_0000 + KEY_OFFSET) as *const Key) };
+        let key = &[0u8; 32];
         let mut held = 0;
         while pressed() && held < 4000 {
-            delay(1);
+            wait(1);
             held += 1
         }
         if held == 4000 {
@@ -201,7 +213,7 @@ mod target {
                 core::hint::spin_loop()
             }
             if read(FLASH + 32) == LOADER_ONLY {
-                maintenance(key, &mut flash)
+                maintenance(&mut flash)
             }
         }
         if let Some((slot, _)) = selected(key, flash.slots()) {
