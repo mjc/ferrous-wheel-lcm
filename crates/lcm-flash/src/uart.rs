@@ -19,33 +19,31 @@ fn transfer(
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     let mut request = [0u8; REQUEST];
-    let mut used = 0usize;
     let mut sender = Sender::default();
 
     while Instant::now() < deadline {
-        match port.read_exact(&mut request[used..=used]) {
+        // A payload byte (e.g. version 2) can look like a start delimiter.
+        // Keep overlapping candidates until a complete poll passes its CRC.
+        request.rotate_left(1);
+        match port.read_exact(&mut request[REQUEST - 1..]) {
             Ok(()) => {}
             Err(err)
                 if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
             {
-                used = 0;
+                request.fill(0);
                 continue;
             }
             Err(err) => return Err(err).context("failed reading loader request"),
         }
-        if used == 0 && request[0] != START_BYTE {
+        if request[0] != START_BYTE {
             continue;
         }
-        used += 1;
-        if used < REQUEST {
-            continue;
-        }
-        used = 0;
         match sender.respond(key, images, &request) {
             Err(reason) => bail!("{reason}"),
             Ok(SendStep::Confirmed) => return Ok(()),
             Ok(SendStep::Ignore) => continue,
             Ok(SendStep::Write(frame)) => {
+                request.fill(0);
                 port.write_all(&frame)
                     .context("failed writing loader response")?;
                 port.flush().context("failed flushing loader response")?;
@@ -208,6 +206,36 @@ mod tests {
         let port = ScriptedPort { rx, tx: Vec::new() };
         let err = transfer(port, &TEST_KEY, &images, Duration::from_millis(40)).unwrap_err();
         assert!(err.to_string().contains("timeout"));
+    }
+
+    #[test]
+    fn resyncs_from_any_partial_v2_poll_without_waiting_for_idle() {
+        let previous = make_images(2);
+        let target = make_images(3);
+        let poll = Transfer::start(&TEST_KEY, &previous).unwrap().request();
+        assert_eq!(poll[9], START_BYTE);
+        let expected = reply(&TEST_KEY, &target, &poll).unwrap().unwrap();
+        for offset in 1..REQUEST {
+            let rx = poll[offset..]
+                .iter()
+                .chain(&poll)
+                .chain(&poll)
+                .copied()
+                .map(Chunk::Byte)
+                .chain([Chunk::End])
+                .collect();
+            let mut port = ScriptedPort { rx, tx: Vec::new() };
+            // The stream ends after the two full polls, before a DONE.
+            assert!(transfer(&mut port, &TEST_KEY, &target, Duration::from_secs(2)).is_err());
+            assert_eq!(port.tx.len(), 2 * RESPONSE, "offset {offset}");
+            assert!(
+                port.tx
+                    .as_chunks::<RESPONSE>()
+                    .0
+                    .iter()
+                    .all(|frame| *frame == expected)
+            );
+        }
     }
 
     #[test]
