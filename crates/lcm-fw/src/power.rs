@@ -6,6 +6,109 @@ use lcm_core::Telemetry;
 
 /// Number of consecutive fresh parked samples required after button release.
 const SHUTDOWN_HOLD_SAMPLES: u8 = 31;
+/// Nominal foreground loop period (`POLL_TIMEOUT_MS` + `LOOP_DELAY_MS`, in `ms`).
+pub const IDLE_TICK_MS: u32 = 76;
+/// Duration in [`IdleMode::Active`] before entering [`IdleMode::Default`] (~4 s).
+pub const IDLE_ACTIVE_TICKS: u16 = 53;
+/// Duration in [`IdleMode::Default`] before entering [`IdleMode::Dozing`] (~2 min).
+pub const IDLE_DEFAULT_TICKS: u16 = 1_579;
+/// Duration in [`IdleMode::Dozing`] before entering [`IdleMode::ShuttingDown`] (~8 min).
+pub const IDLE_DOZING_TICKS: u16 = 6_304;
+/// Duration of the abortable [`IdleMode::ShuttingDown`] warning before [`IdleMode::Off`] (~1 s).
+pub const IDLE_SHUTDOWN_WARN_TICKS: u16 = 13;
+
+/// Cumulative tick threshold entering [`IdleMode::Default`].
+pub const IDLE_DEFAULT_AT: u16 = IDLE_ACTIVE_TICKS;
+/// Cumulative tick threshold entering [`IdleMode::Dozing`] (`51 << 5`, Thumb-1 immediate).
+pub const IDLE_DOZING_AT: u16 = IDLE_DEFAULT_AT + IDLE_DEFAULT_TICKS;
+/// Cumulative tick threshold entering [`IdleMode::ShuttingDown`] (`248 << 5`, Thumb-1 immediate).
+pub const IDLE_SHUTDOWN_AT: u16 = IDLE_DOZING_AT + IDLE_DOZING_TICKS;
+/// Cumulative tick threshold entering [`IdleMode::Off`].
+pub const IDLE_OFF_AT: u16 = IDLE_SHUTDOWN_AT + IDLE_SHUTDOWN_WARN_TICKS;
+
+const _: () = {
+    assert!(IDLE_DOZING_AT == 51 << 5);
+    assert!(IDLE_SHUTDOWN_AT == 248 << 5);
+};
+
+/// Tiered idle auto-shutdown mode (`Active -> Default -> Dozing -> ShuttingDown -> Off`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IdleMode {
+    /// Recently active or riding; full lighting and status bar.
+    #[default]
+    Active,
+    /// Parked past 4 s; normal idle lighting.
+    Default,
+    /// Parked past 2 min 4 s; dimmed headlights and status bar.
+    Dozing,
+    /// Parked past 10 min 4 s; ~1 s abortable warning chirp and flash.
+    ShuttingDown,
+    /// Warning elapsed while continuously parked; drop `PA2` power latch.
+    Off,
+}
+
+/// Pure host-testable tiered idle auto-shutdown timer backed by a single `u16` tick counter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleTimer {
+    ticks: u16,
+}
+
+impl IdleTimer {
+    /// Create a fresh idle timer in [`IdleMode::Active`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { ticks: 0 }
+    }
+
+    /// Return the current [`IdleMode`] derived from the elapsed parked tick count.
+    #[inline(always)]
+    #[must_use]
+    pub const fn mode(self) -> IdleMode {
+        if self.ticks < IDLE_DEFAULT_AT {
+            IdleMode::Active
+        } else if self.ticks < IDLE_DOZING_AT {
+            IdleMode::Default
+        } else if self.ticks < IDLE_SHUTDOWN_AT {
+            IdleMode::Dozing
+        } else if self.ticks < IDLE_OFF_AT {
+            IdleMode::ShuttingDown
+        } else {
+            IdleMode::Off
+        }
+    }
+
+    /// Return the elapsed parked tick count.
+    #[inline(always)]
+    #[must_use]
+    pub const fn ticks(self) -> u16 {
+        self.ticks
+    }
+
+    /// Advance the idle timer for one foreground tick.
+    ///
+    /// - A button press or [`ShutdownEvidence::Unsafe`] (riding, charging, active
+    ///   footpads, handtest, motion, or VESC fallback) immediately resets to [`IdleMode::Active`].
+    /// - [`ShutdownEvidence::Parked`] advances through all tiers to [`IdleMode::Off`].
+    /// - [`ShutdownEvidence::Missing`] never advances and clamps below
+    ///   [`IdleMode::ShuttingDown`] so lost telemetry can never finish an automatic shutdown.
+    pub fn update(&mut self, pressed: bool, evidence: ShutdownEvidence) -> IdleMode {
+        if pressed {
+            self.ticks = 0;
+        } else {
+            match evidence {
+                ShutdownEvidence::Unsafe => self.ticks = 0,
+                ShutdownEvidence::Parked if self.ticks < IDLE_OFF_AT => self.ticks += 1,
+                ShutdownEvidence::Parked => {}
+                ShutdownEvidence::Missing if self.ticks >= IDLE_SHUTDOWN_AT => {
+                    self.ticks = IDLE_SHUTDOWN_AT - 1;
+                }
+                ShutdownEvidence::Missing => {}
+            }
+        }
+        self.mode()
+    }
+}
 
 /// Armed/disarmed state of the guarded shutdown hold counter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

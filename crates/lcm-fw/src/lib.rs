@@ -20,12 +20,19 @@
 
 /// Hardware-agnostic LCM application controller driven by `embedded-hal` 1.0 traits.
 pub mod app;
+pub mod buzzer;
+pub mod charging;
+pub mod full_app;
+pub mod input;
+pub mod menu;
 /// Single-owner UART and lighting state machine.
 pub mod module;
 /// Conservative power-off policy for the LCM application.
 pub mod power;
 /// Zero-sized electrical polarity wrappers (`ActiveLow` / `ActiveHigh`).
 pub mod signal;
+#[cfg(target_os = "none")]
+pub mod stage1_board;
 
 /// Bare-metal PintV / ADV2 LCM board support package (HK32F030MF4P6).
 #[cfg(all(target_os = "none", feature = "pintv"))]

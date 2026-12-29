@@ -59,7 +59,30 @@ required-features = ["pintv"]
 test = false
 bench = false
 
+[[bin]]
+name = "lcm-stage0"
+path = "src/bin/lcm-stage0.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "lcm-stage1-app"
+path = "src/bin/lcm-stage1-app.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "lcm-stage0-migrate"
+path = "src/bin/lcm-stage0-migrate.rs"
+test = false
+bench = false
+
 [[test]]
 name = "emulator"
 path = "tests/emulator.rs"
+required-features = ["emulator"]
+
+[[test]]
+name = "stage0_emulator"
+path = "tests/stage0_emulator.rs"
 required-features = ["emulator"]

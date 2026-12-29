@@ -1,0 +1,311 @@
+//! Integer-only melody and duty-alert buzzer engine.
+#![forbid(unsafe_code)]
+
+use lcm_core::prefs::DutyAlertThreshold;
+
+/// Tone patterns use MSB-first 16-tick bitmasks; a one bit drives the pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToneId {
+    /// Power-up acknowledgement.
+    Startup,
+    /// Short acknowledgement.
+    Ack,
+    /// Mute enabled confirmation.
+    MuteOn,
+    /// Mute disabled confirmation.
+    MuteOff,
+    /// Lock action inhibited.
+    LockInhibited,
+    /// Menu navigation tick.
+    MenuTick,
+    /// Menu selection confirmation.
+    MenuConfirm,
+    /// Factory reset warning melody.
+    FactoryReset,
+    /// Repeating fault warning.
+    Fault,
+    /// Shutdown warning melody.
+    Shutdown,
+    /// Duty-dependent alert.
+    DutyWarn,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pattern {
+    bits: u16,
+    ticks: u8,
+    critical: bool,
+}
+
+const fn pattern(id: ToneId) -> Pattern {
+    match id {
+        ToneId::Startup => Pattern {
+            bits: 0b1110_1000_1110_0000,
+            ticks: 16,
+            critical: false,
+        },
+        ToneId::Ack => Pattern {
+            bits: 0b1000_0000_0000_0000,
+            ticks: 5,
+            critical: false,
+        },
+        ToneId::MuteOn => Pattern {
+            bits: 0b1111_0000_0000_0000,
+            ticks: 8,
+            critical: false,
+        },
+        ToneId::MuteOff => Pattern {
+            bits: 0b1000_1111_0000_0000,
+            ticks: 8,
+            critical: false,
+        },
+        ToneId::LockInhibited => Pattern {
+            bits: 0b1010_1010_0000_0000,
+            ticks: 8,
+            critical: false,
+        },
+        ToneId::MenuTick => Pattern {
+            bits: 0b1000_0000_0000_0000,
+            ticks: 3,
+            critical: false,
+        },
+        ToneId::MenuConfirm => Pattern {
+            bits: 0b1100_1111_0000_0000,
+            ticks: 8,
+            critical: false,
+        },
+        ToneId::FactoryReset => Pattern {
+            bits: 0b1111_0011_1100_1111,
+            ticks: 16,
+            critical: true,
+        },
+        ToneId::Fault => Pattern {
+            bits: 0b1111_0000_1111_0000,
+            ticks: 16,
+            critical: true,
+        },
+        ToneId::Shutdown => Pattern {
+            bits: 0b1111_1100_1111_1100,
+            ticks: 16,
+            critical: true,
+        },
+        ToneId::DutyWarn => Pattern {
+            bits: 0b1000_0000_0000_0000,
+            ticks: 16,
+            critical: false,
+        },
+    }
+}
+
+/// Stateful tone player and duty-warning cadence generator.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuzzerEngine {
+    active: Option<ActiveTone>,
+    duty_phase: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveTone {
+    id: ToneId,
+    tick: u8,
+}
+
+impl BuzzerEngine {
+    /// Create a silent engine.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            active: None,
+            duty_phase: 0,
+        }
+    }
+
+    /// Advance one ~76 ms tick and return whether the active buzzer pin is high.
+    /// Fault, shutdown, and factory-reset signals override mute. All other melodies
+    /// are muted when requested. Duty warning cadence uses thresholds only.
+    pub fn step(
+        &mut self,
+        duty: u8,
+        duty_alert_pct: DutyAlertThreshold,
+        fault_active: bool,
+        muted: bool,
+        trigger: Option<ToneId>,
+    ) -> bool {
+        if fault_active {
+            self.active = Some(ActiveTone {
+                id: ToneId::Fault,
+                tick: 0,
+            });
+        } else if let Some(id) = trigger {
+            self.active = Some(ActiveTone { id, tick: 0 });
+        }
+        if duty >= duty_alert_pct.get() {
+            let severity = if duty >= 98 {
+                0
+            } else if duty >= 96 {
+                1
+            } else if duty >= 93 {
+                2
+            } else if duty >= 90 {
+                3
+            } else if duty >= 87 {
+                4
+            } else {
+                5
+            };
+            let mask = match severity {
+                0 => 0b0011_1111,
+                1 => 0b0001_1111,
+                2 => 0b0000_1111,
+                3 => 0b0000_0111,
+                4 => 0b0000_0011,
+                _ => 0b0000_0001,
+            };
+            self.duty_phase = self.duty_phase.wrapping_add(1) & 0x07;
+            let cadence = self.duty_phase & mask != 0;
+            if duty >= 98 {
+                return !muted;
+            }
+            if cadence && !muted {
+                return true;
+            }
+        }
+        let Some(active) = self.active else {
+            return false;
+        };
+        let id = active.id;
+        let tick = active.tick;
+        let p = pattern(id);
+        let enabled = p.critical || !muted;
+        let on = enabled && (p.bits & (1_u16 << (15 - tick)) != 0);
+        let next = tick.saturating_add(1);
+        if next >= p.ticks {
+            self.active = None;
+        } else {
+            self.active = Some(ActiveTone { id, tick: next });
+        }
+        on
+    }
+
+    /// Cancel the current melody immediately.
+    pub fn stop(&mut self) {
+        self.active = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn patterns_play_msb_first_and_finish() {
+        let mut b = BuzzerEngine::new();
+        assert!(b.step(
+            0,
+            DutyAlertThreshold::try_new(85).unwrap(),
+            false,
+            false,
+            Some(ToneId::MuteOn)
+        ));
+        assert!(b.step(
+            0,
+            DutyAlertThreshold::try_new(85).unwrap(),
+            false,
+            false,
+            None
+        ));
+        assert!(b.step(
+            0,
+            DutyAlertThreshold::try_new(85).unwrap(),
+            false,
+            false,
+            None
+        ));
+        assert!(b.step(
+            0,
+            DutyAlertThreshold::try_new(85).unwrap(),
+            false,
+            false,
+            None
+        ));
+        for _ in 0..5 {
+            let _ = b.step(
+                0,
+                DutyAlertThreshold::try_new(85).unwrap(),
+                false,
+                false,
+                None,
+            );
+        }
+        assert!(!b.step(
+            0,
+            DutyAlertThreshold::try_new(85).unwrap(),
+            false,
+            false,
+            None
+        ));
+    }
+    #[test]
+    fn noncritical_tones_obey_mute_but_fault_overrides_it() {
+        let mut b = BuzzerEngine::new();
+        assert!(!b.step(
+            0,
+            DutyAlertThreshold::try_new(85).unwrap(),
+            false,
+            true,
+            Some(ToneId::Ack)
+        ));
+        b.stop();
+        assert!(b.step(
+            0,
+            DutyAlertThreshold::try_new(85).unwrap(),
+            true,
+            true,
+            None
+        ));
+    }
+    #[test]
+    fn duty_alert_gets_faster_as_duty_rises() {
+        let count = |duty| {
+            let mut b = BuzzerEngine::new();
+            (0..8)
+                .filter(|_| {
+                    b.step(
+                        duty,
+                        DutyAlertThreshold::try_new(85).unwrap(),
+                        false,
+                        false,
+                        None,
+                    )
+                })
+                .count()
+        };
+        assert!(count(98) > count(95));
+        assert!(count(95) > count(88));
+        assert_eq!(count(84), 0);
+    }
+    #[test]
+    fn critical_factory_reset_is_audible_while_muted() {
+        let mut b = BuzzerEngine::new();
+        assert!(b.step(
+            0,
+            DutyAlertThreshold::try_new(85).unwrap(),
+            false,
+            true,
+            Some(ToneId::FactoryReset)
+        ));
+    }
+
+    #[test]
+    fn duty_warning_obeys_user_mute() {
+        let mut b = BuzzerEngine::new();
+        for _ in 0..16 {
+            assert!(!b.step(
+                100,
+                DutyAlertThreshold::try_new(85).unwrap(),
+                false,
+                true,
+                None
+            ));
+        }
+    }
+}
