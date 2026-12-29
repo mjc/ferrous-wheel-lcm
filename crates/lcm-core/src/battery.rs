@@ -97,6 +97,13 @@ const fn series_and_resistance(board: Board) -> (u8, u16) {
 impl BatteryEstimator {
     /// Update from terminal pack voltage and signed battery current (centiamps).
     /// Positive current is discharge. Compensation uses `I * R` in tenths of a volt.
+    ///
+    /// Note: built-in Floatwheel curves (`surfdado/floatwheel` `task.c`) do not
+    /// document a rest/discharge rate. Compared against C/32 pseudo-OCV on P42A,
+    /// the Floatwheel curve sits `33–98 mV/cell` lower across `10–90%` (`~4–12%`
+    /// SoC midband, `~4–6%` at `10–30%`), so full `I * R` compensation modestly
+    /// over-corrects by that baseline offset while still dominating live sag at
+    /// high current (for example, `240 mV/cell` at `20 A` on `20S` `240 mΩ`).
     pub fn update(
         &mut self,
         board: Board,

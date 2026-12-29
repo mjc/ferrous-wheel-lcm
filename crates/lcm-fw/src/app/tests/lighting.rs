@@ -156,3 +156,85 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert_eq!(p.pixels, expected_duty);
 }
+
+#[test]
+fn status_bar_uses_battery_estimator_and_custom_curve_instead_of_raw_voltage() {
+    // Custom 15S curve shifted far below built-in VTC6 so raw voltage and
+    // CustomCurve disagree visibly on the ordinary status bar.
+    let curve = lcm_core::battery::CustomCurve::try_new(
+        15,
+        [3200, 3300, 3400, 3500, 3600, 3700, 3800, 3900, 4000, 4200],
+    )
+    .unwrap();
+    let prefs = Preferences::defaults();
+    let mut telemetry = safe_telemetry();
+    telemetry.decivolts = lcm_core::Decivolts::try_new(560).unwrap();
+
+    // First verify CustomCurve drives the ordinary parked status bar.
+    let mut p = Mock::default();
+    let mut lighting = super::super::lighting::Lighting::new(Some(curve));
+    lighting.render(
+        &mut p,
+        super::super::lighting::LightingInput {
+            board: Board::PintV,
+            telemetry: Some(telemetry),
+            prefs: &prefs,
+            mode: IdleMode::Active,
+            menu_status: MenuStatus::Closed,
+            safe: true,
+            imu_lifted: false,
+            imu_rolled_on_side: false,
+            tick: 1,
+        },
+    );
+    let mut expected_custom = [[0; 3]; lcm_core::anim::BAR_PIXELS];
+    let custom_pct = lcm_core::battery::BatteryEstimator::default()
+        .update(Board::PintV, telemetry.decivolts, 0, Some(&curve))
+        .percent;
+    Display::status_bar_for_percent(custom_pct, &telemetry, &mut expected_custom);
+    let mut raw_builtin = [[0; 3]; lcm_core::anim::BAR_PIXELS];
+    Display::status_bar(Board::PintV, &telemetry, &mut raw_builtin);
+    assert_ne!(expected_custom, raw_builtin);
+    assert_eq!(p.pixels, expected_custom);
+
+    // Next verify IR-compensated riding voltage drives the status bar when raw
+    // terminal voltage would sit in a different zone.
+    let mut sagged = safe_telemetry();
+    sagged.source = Source::Refloat {
+        state: lcm_core::RefloatState::Running,
+        handtest: false,
+        brightness: None,
+    };
+    sagged.motion = Motion::Riding {
+        duty: 20,
+        inverted: false,
+    };
+    sagged.decivolts = lcm_core::Decivolts::try_new(520).unwrap();
+    sagged.input_centiamps = 1500;
+    let mut ride_prefs = prefs;
+    ride_prefs.set_animation(AnimSlot::Ride, Effect::Battery);
+    let mut sag_lighting = super::super::lighting::Lighting::new(None);
+    sag_lighting.render(
+        &mut p,
+        super::super::lighting::LightingInput {
+            board: Board::PintV,
+            telemetry: Some(sagged),
+            prefs: &ride_prefs,
+            mode: IdleMode::Active,
+            menu_status: MenuStatus::Closed,
+            safe: false,
+            imu_lifted: false,
+            imu_rolled_on_side: false,
+            tick: 2,
+        },
+    );
+    let compensated = lcm_core::battery::BatteryEstimator::default()
+        .update(Board::PintV, sagged.decivolts, sagged.input_centiamps, None)
+        .percent;
+    let mut expected_compensated = [[0; 3]; lcm_core::anim::BAR_PIXELS];
+    Display::status_bar_for_percent(compensated, &sagged, &mut expected_compensated);
+    let mut raw_sagged = [[0; 3]; lcm_core::anim::BAR_PIXELS];
+    Display::status_bar(Board::PintV, &sagged, &mut raw_sagged);
+    assert_ne!(expected_compensated, raw_sagged);
+    assert_eq!(p.pixels, expected_compensated);
+}

@@ -1,7 +1,7 @@
 //! Pure display targets. Hardware PWM, LED timing and beeper cadence are separate.
 use core::num::{NonZeroU8, NonZeroU16};
 
-use crate::{Board, Decivolts, FootpadState, LcmBrightness, Motion, Percent, Source, Telemetry};
+use crate::{Board, FootpadState, LcmBrightness, Motion, Percent, Source, Telemetry};
 
 use crate::anim::{BAR_PIXELS, div_by_10, scale_u8};
 
@@ -253,15 +253,15 @@ fn footpad_fade_scale(motion: Motion, erpm: i32) -> Option<u8> {
     FOOTPAD_FADE_RECIP.get(usize::from(step)).copied()
 }
 
-/// Select the fractional leading-LED battery bar from the exact pack percentage
-/// curve (`0..=100`).
+/// Select the fractional leading-LED battery bar from an already-computed pack
+/// percentage (`0..=100`).
 ///
 /// `0%` renders 1 solid red pixel so a depleted pack stays visible both parked
 /// and while riding. `1..=20%` is red, `21..=40%` is amber, and `> 40%` is
 /// white when parked or off while riding.
 #[inline(always)]
-fn classify_battery_bar(board: Board, decivolts: Decivolts, parked: bool) -> BarPattern {
-    let percent = board.battery(decivolts.get());
+fn classify_battery_bar(percent: Percent, parked: bool) -> BarPattern {
+    let percent = percent.get();
     if percent > BATTERY_AMBER_MAX_PCT && !parked {
         return BarPattern::Off;
     }
@@ -304,9 +304,10 @@ fn active_footpad_scale(t: &Telemetry, bar_intensity: u8) -> Option<u8> {
     (scale_u8(bar_intensity, scale) > 0).then_some(scale)
 }
 
-/// Select the highest-priority status-bar pattern for one telemetry sample.
+/// Select the highest-priority status-bar pattern for one telemetry sample
+/// using an already-computed battery percentage.
 #[inline(always)]
-fn classify_bar(board: Board, t: &Telemetry, bar_intensity: u8) -> BarPattern {
+fn classify_bar(percent: Percent, t: &Telemetry, bar_intensity: u8) -> BarPattern {
     if t.fault.is_some() {
         return BarPattern::Gauge {
             count: BAR_PIXELS,
@@ -340,7 +341,7 @@ fn classify_bar(board: Board, t: &Telemetry, bar_intensity: u8) -> BarPattern {
             scale,
         };
     }
-    classify_battery_bar(board, t.decivolts, is_parked(t.motion))
+    classify_battery_bar(percent, is_parked(t.motion))
 }
 
 /// Logical ten-pixel status bar. Each pixel is RGB, prior to GRB serialization.
@@ -368,11 +369,24 @@ impl Display {
             .0
     }
 
-    /// Paint the standard status bar when no other scene has priority.
-    pub fn status_bar(board: Board, t: &Telemetry, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
+    /// Paint the standard status bar using an already-computed battery percentage
+    /// so callers sharing a [`crate::battery::BatteryEstimator`] stay consistent
+    /// across the bar, charging view, and critical-battery alert.
+    pub fn status_bar_for_percent(
+        percent: Percent,
+        t: &Telemetry,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
         let intensity = Brightness::from_raw(t.brightness()).bar_intensity;
         pixels.fill([0; 3]);
-        classify_bar(board, t, intensity).paint(pixels, intensity);
+        classify_bar(percent, t, intensity).paint(pixels, intensity);
+    }
+
+    /// Paint the standard status bar from raw terminal voltage when no other
+    /// scene has priority.
+    pub fn status_bar(board: Board, t: &Telemetry, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
+        let percent = Percent::try_new(board.battery(t.decivolts.get())).unwrap_or(Percent::MAX);
+        Self::status_bar_for_percent(percent, t, pixels);
     }
 
     /// Compute a target from a fresh sample. A missing sample must not be
@@ -427,7 +441,7 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RefloatState;
+    use crate::{Decivolts, RefloatState};
     fn brightness(raw: [u8; 3]) -> LcmBrightness {
         LcmBrightness::parse(raw).expect("valid brightness")
     }
@@ -503,8 +517,9 @@ mod tests {
             inverted: false,
         });
         t.fault = NonZeroU8::new(3);
+        let full_pct = Percent::MAX;
         assert_eq!(
-            classify_bar(Board::PintV, &t, bar_intensity),
+            classify_bar(full_pct, &t, bar_intensity),
             BarPattern::Gauge {
                 count: 10,
                 lead_q16: None,
@@ -514,7 +529,7 @@ mod tests {
 
         t.fault = None;
         assert_eq!(
-            classify_bar(Board::PintV, &t, bar_intensity),
+            classify_bar(full_pct, &t, bar_intensity),
             BarPattern::Gauge {
                 count: 9,
                 lead_q16: None,
@@ -527,7 +542,7 @@ mod tests {
             inverted: false,
         };
         assert_eq!(
-            classify_bar(Board::PintV, &t, bar_intensity),
+            classify_bar(full_pct, &t, bar_intensity),
             BarPattern::Gauge {
                 count: 7,
                 lead_q16: None,
@@ -538,7 +553,7 @@ mod tests {
         t.motion = Motion::Parked { pitch: 0 };
         t.pads = FootpadState::Both;
         assert_eq!(
-            classify_bar(Board::PintV, &t, bar_intensity),
+            classify_bar(full_pct, &t, bar_intensity),
             BarPattern::Footpads {
                 pads: FootpadState::Both,
                 color: BarColor::Teal,

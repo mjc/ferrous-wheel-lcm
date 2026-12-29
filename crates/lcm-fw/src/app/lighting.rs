@@ -137,7 +137,7 @@ impl Lighting {
                 base.advance(&mut self.animator);
                 self.render_overlay(scene, input.prefs.personal_color_hue, input.tick, pixels);
             }
-            None => self.render_base(base, &input, t, pixels),
+            None => self.render_base(base, &input, t, estimate.percent, pixels),
         }
         platform.show_pixels(pixels);
     }
@@ -215,6 +215,7 @@ impl Lighting {
         scene: BaseScene,
         input: &LightingInput<'_>,
         t: Telemetry,
+        battery_percent: Percent,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         let LightingInput { prefs, tick, .. } = *input;
@@ -237,7 +238,7 @@ impl Lighting {
                 self.animator
                     .render_lock_breathe(LOCK_BREATHE_INTENSITY, pixels);
             }
-            BaseScene::StatusBar => Display::status_bar(input.board, &t, pixels),
+            BaseScene::StatusBar => Display::status_bar_for_percent(battery_percent, &t, pixels),
             BaseScene::Off => pixels.fill([0; 3]),
             BaseScene::Effect { effect, intensity } => {
                 self.animator
