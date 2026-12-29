@@ -209,8 +209,14 @@ impl FullPlatform for Platform {
         self.pwm.set_percent(0);
         let mut latch = ActiveHigh::new(BoardOutput::<GPIOA_BASE, 2>::new());
         latch.deactivate();
+        let mut released = false;
         loop {
             Watchdog::pet();
+            if !self.button_pressed() {
+                released = true;
+            } else if released {
+                system::sys_reset();
+            }
             hk32f030m::cortex_m::asm::nop();
         }
     }

@@ -100,23 +100,42 @@ macro_rules! flash_ramcode {
                 page: $crate::MainFlashPage,
                 data: &[u8; $crate::PAGE_SIZE],
             ) -> bool {
-                use $crate::hal::mmio::{read, write};
+                use $crate::hal::mmio::{addr_to_usize, read, write};
+                use $crate::memory::{SRAM_BASE, SRAM_END};
                 use $crate::regs::{FLASH_CTRL_BASE, flash};
 
                 const CR: u32 = FLASH_CTRL_BASE + flash::CR;
                 const SR: u32 = FLASH_CTRL_BASE + flash::SR;
+                const BSY_TIMEOUT: u32 = 250_000;
+
+                // Enforce the SRAM-source contract at the RAM execution boundary so
+                // flash programming can never read source bytes from busy main flash.
+                let src_addr = data.as_ptr().addr();
+                if src_addr < addr_to_usize(SRAM_BASE)
+                    || src_addr > addr_to_usize(SRAM_END) - $crate::PAGE_SIZE
+                {
+                    return false;
+                }
 
                 #[inline(always)]
-                unsafe fn wait_idle() {
-                    // SAFETY: polling `FLASH_SR.BSY` during flash erase/program;
-                    // volatile MMIO reads cannot be elided, so no `nop` is needed.
-                    unsafe { while read(SR) & flash::SR_BSY != 0 {} }
+                unsafe fn wait_idle() -> bool {
+                    let mut remaining = BSY_TIMEOUT;
+                    // SAFETY: polling `FLASH_SR.BSY` during flash erase/program.
+                    while unsafe { read(SR) } & flash::SR_BSY != 0 {
+                        if remaining == 0 {
+                            return false;
+                        }
+                        remaining = remaining.wrapping_sub(1);
+                    }
+                    true
                 }
 
                 let dest = page.address();
                 // SAFETY: accesses main-flash control registers and validated 128-byte page.
                 unsafe {
-                    wait_idle();
+                    if !wait_idle() {
+                        return false;
+                    }
                     // Clear any stale sticky status flags before unlocking so a
                     // prior failed operation cannot brick subsequent attempts.
                     write(SR, flash::SR_CLEAR_ALL);
@@ -132,7 +151,10 @@ macro_rules! flash_ramcode {
                         write(CR, flash::CR_PER);
                         write(FLASH_CTRL_BASE + flash::AR, dest);
                         write(CR, flash::CR_PER | flash::CR_STRT);
-                        wait_idle();
+                        if !wait_idle() {
+                            write(CR, 0);
+                            break 'flash false;
+                        }
                         let sr = read(SR);
                         write(CR, 0);
                         if (sr & flash::SR_ERR_MASK) != 0 {
@@ -146,16 +168,17 @@ macro_rules! flash_ramcode {
                             write(CR, flash::CR_PG);
                             // SAFETY: `PAGE_SIZE` is even and `offset` advances by 2
                             // while `offset < PAGE_SIZE`, so `offset` and `offset + 1`
-                            // are in bounds; raw reads eliminate slice bounds checks in
-                            // release builds, while unoptimized debug/overflow-checked
-                            // builds remain unsupported inside `.ramcode`.
+                            // are in bounds inside verified SRAM.
                             let p = data.as_ptr().add(offset);
                             let word = u16::from_le_bytes([*p, *p.add(1)]);
                             core::ptr::without_provenance_mut::<u16>(
-                                $crate::hal::mmio::addr_to_usize(dest).wrapping_add(offset),
+                                addr_to_usize(dest).wrapping_add(offset),
                             )
                             .write_volatile(word);
-                            wait_idle();
+                            if !wait_idle() {
+                                write(CR, 0);
+                                break 'flash false;
+                            }
                             let sr = read(SR);
                             write(CR, 0);
                             if (sr & flash::SR_ERR_MASK) != 0 {

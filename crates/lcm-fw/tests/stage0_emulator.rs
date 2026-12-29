@@ -251,8 +251,9 @@ fn build_flash_image(stage0: &[u8], app_slot: &[u8; APP_SLOT_SIZE]) -> [u8; FLAS
 fn body(seed: u8) -> Vec<u8> {
     let mut b = vec![0xff; VECTORS_LEN + 96];
     b[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
-    b[4..8].copy_from_slice(&((APP_BASE + VECTORS_LEN as u32 + 1) | 1).to_le_bytes());
-    for (i, x) in b[VECTORS_LEN..].iter_mut().enumerate() {
+    b[4..8].copy_from_slice(&((APP_BASE + VECTORS_LEN as u32 + 8 + 1) | 1).to_le_bytes());
+    b[VECTORS_LEN..VECTORS_LEN + 8].copy_from_slice(lcm_protocol::stage0::STAGE1_APP_MARKER);
+    for (i, x) in b[VECTORS_LEN + 8..].iter_mut().enumerate() {
         *x = seed.wrapping_add(i as u8);
     }
     b
@@ -375,6 +376,7 @@ enum StopReason {
     PowerOff,
     SysResetReq,
     PowerCut,
+    IwdgExpired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,6 +401,8 @@ struct EmuConfig {
     inject_enter_ota_at_poll: Option<usize>,
     adc_charge_raw: u16,
     adc_batt_raw: u16,
+    iwdg_already_armed: bool,
+    stop_on_iwdg_expire: bool,
     max_insns: usize,
 }
 
@@ -417,6 +421,8 @@ impl EmuConfig {
             inject_enter_ota_at_poll: None,
             adc_charge_raw: 0,
             adc_batt_raw: 3_200,
+            iwdg_already_armed: false,
+            stop_on_iwdg_expire: false,
             max_insns: 40_000_000,
         }
     }
@@ -435,6 +441,8 @@ impl EmuConfig {
             inject_enter_ota_at_poll: None,
             adc_charge_raw: 0,
             adc_batt_raw: 3_200,
+            iwdg_already_armed: false,
+            stop_on_iwdg_expire: false,
             max_insns: 10_000_000,
         }
     }
@@ -465,6 +473,7 @@ struct EmuState {
     csr_cleared: bool,
     // Watchdog state
     iwdg_enabled: bool,
+    stop_on_iwdg_expire: bool,
     iwdg_unlocked: bool,
     iwdg_prescaler: Option<u32>,
     iwdg_reload: Option<u32>,
@@ -636,6 +645,11 @@ fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState>, countflag: bool) -> bool {
     st.ticks += 1;
     if countflag && st.iwdg_enabled {
         if st.iwdg_ticks_remaining == 0 {
+            if st.stop_on_iwdg_expire {
+                st.stop_reason = Some(StopReason::IwdgExpired);
+                let _ = uc.emu_stop();
+                return false;
+            }
             return fail_hook(uc, "IWDG counter expired (warm reset triggered)".to_owned());
         }
         st.iwdg_ticks_remaining -= 1;
@@ -680,7 +694,8 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         rcc_ahbenr: 0,
         rcc_apb2enr: 0,
         csr_cleared: false,
-        iwdg_enabled: false,
+        iwdg_enabled: cfg.iwdg_already_armed,
+        stop_on_iwdg_expire: cfg.stop_on_iwdg_expire,
         iwdg_unlocked: false,
         iwdg_prescaler: None,
         iwdg_reload: None,
@@ -793,6 +808,27 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         },
     )
     .expect("add option-byte read hook");
+
+    // Hardware safety trap: `.ramcode` executing in SRAM must NEVER read main flash
+    // (catches LLVM substituting a flash pointer for the SRAM page buffer).
+    cpu.add_mem_hook(
+        HookType::MEM_READ,
+        ROM,
+        ROM + FLASH_SIZE as u64 - 1,
+        |uc, _mem_type, addr, _size, _value| {
+            let pc_now = uc.reg_read(RegisterARM::PC).expect("read PC");
+            if (RAM..RAM + SRAM_BYTES as u64).contains(&pc_now) {
+                return fail_hook(
+                    uc,
+                    format!(
+                        "forbidden main-flash data read at {addr:#x} from SRAM .ramcode pc={pc_now:#x}"
+                    ),
+                );
+            }
+            true
+        },
+    )
+    .expect("add ramcode flash-read trap");
 
     // Track EEPROM reads and forbid out-of-range EEPROM accesses.
     cpu.add_mem_hook(
@@ -2426,6 +2462,33 @@ fn unicorn_stage0_one_shot_migration_from_legacy_slot_a() {
         boot_res.stage0_stack_bytes,
         boot_res.stage1_stack_bytes,
     );
+}
+
+#[test]
+fn unicorn_stage0_migrator_wrpr_protected_lets_iwdg_fire_without_erasing() {
+    let (_stage0, _stage1, migrator, _) = build_stage0_bins();
+    let slot_a_off = (LEGACY_SLOT_A_BASE - ROM) as usize;
+    let mut legacy_flash = [0xffu8; FLASH_SIZE];
+    legacy_flash[..STAGE0_SIZE].fill(0x55);
+    legacy_flash[slot_a_off..slot_a_off + migrator.len()].copy_from_slice(&migrator);
+
+    let mut cfg = EmuConfig::migrator();
+    cfg.wrpr = STAGE0_WRPR_PROTECTED;
+    cfg.allow_flash_writes = false;
+    cfg.iwdg_already_armed = true;
+    cfg.max_insns = 50_000;
+    let res = run_unicorn(&legacy_flash, cfg);
+    assert_eq!(
+        res.stop_reason, None,
+        "pre-erase abort must spin waiting for IWDG"
+    );
+    assert_eq!(res.erase_count, 0, "protected WRPR must not erase flash");
+    assert_eq!(res.halfword_writes, 0);
+    assert_eq!(
+        res.migrator_iwdg_pets, 0,
+        "pre-erase abort must not pet IWDG so legacy loader can fall back"
+    );
+    assert_eq!(&res.flash[..STAGE0_SIZE], &[0x55u8; STAGE0_SIZE]);
 }
 
 #[test]

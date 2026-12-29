@@ -46,6 +46,8 @@ mod target {
     const MAINTENANCE_POLLS: u32 = 600;
     const BENCH_POLLS: u32 = 20;
     const HOLD_MS: u32 = 4_000;
+    const RELEASE_WAIT_MS: u32 = 10_000;
+    const CLOCK_WAIT_LIMIT: u32 = 100_000;
     const RX_TIMEOUT_MS: u32 = 150;
     const MAX_DRAIN_POLLS: u32 = 64;
     const CONFIRM_COUNT: u32 = 3;
@@ -55,7 +57,8 @@ mod target {
     const CRC_OFFSET: usize = PAGE_SIZE - 2;
     const DATA_OFFSET: usize = 13;
     const VECTORS_LEN_U32: u32 = 192;
-    const MIN_APP_LEN_U32: u32 = 194;
+    const CODE_OFFSET_U32: u32 = VECTORS_LEN_U32 + 8;
+    const MIN_APP_LEN_U32: u32 = CODE_OFFSET_U32 + 2;
     const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
     const BOOT_PAGE: MainFlashPage = Stage0PageIndex::FIRST.flash_page();
     const AF1: AlternateFunction = AlternateFunction::Af1;
@@ -70,7 +73,7 @@ mod target {
 
     const _: () = {
         assert!(VECTORS_LEN == 192);
-        assert!(MIN_APP_LEN == 194);
+        assert!(MIN_APP_LEN == 202);
         assert!(11 + HDR_W1_RX_DELTA == 139);
     };
 
@@ -559,11 +562,15 @@ mod target {
             let body = unsafe {
                 &*core::ptr::without_provenance::<[u8; APP_BODY_SIZE]>(mmio::addr_to_usize(base))
             };
-            if read_u32_le::<APP_BODY_SIZE, 0>(body) != INITIAL_MSP {
+            if read_u32_le::<APP_BODY_SIZE, 0>(body) != INITIAL_MSP
+                || read_u32_le::<APP_BODY_SIZE, 192>(body) != MAGIC_LO
+                || read_u32_le::<APP_BODY_SIZE, 196>(body) != MAGIC_HI
+            {
                 return None;
             }
             let reset = read_u32_le::<APP_BODY_SIZE, 4>(body);
-            if reset & 1 == 0 || reset <= APP_BASE + VECTORS_LEN_U32 || reset >= APP_BASE + size {
+            if reset & 1 == 0 || reset < APP_BASE + CODE_OFFSET_U32 + 1 || reset >= APP_BASE + size
+            {
                 return None;
             }
             let crc = vesc_protocol::crc16_update(vesc_protocol::crc16_update(0, fields), body);
@@ -608,14 +615,14 @@ mod target {
         }
 
         #[inline(always)]
-        const fn is_soft_only(self) -> bool {
-            self.0 == Self::SFT
+        const fn is_soft_reset(self) -> bool {
+            (self.0 & Self::SFT) != 0 && !self.is_iwdg()
         }
 
         #[cfg(not(feature = "bench-ota"))]
         #[inline(always)]
         const fn is_cold_boot(self) -> bool {
-            !self.is_iwdg() && !self.is_soft_only()
+            !self.is_iwdg() && !self.is_soft_reset()
         }
     }
 
@@ -727,18 +734,21 @@ mod target {
         reset_flags: ResetFlags,
     ) -> bool {
         let mut can_boot = !reset_flags.is_iwdg();
-        let mut remaining = if reset_flags.is_soft_only() || cfg!(feature = "bench-ota") {
+        let mut remaining = if reset_flags.is_soft_reset() || cfg!(feature = "bench-ota") {
             BENCH_POLLS
         } else {
             0
         };
         let mut held = 0u32;
-        while !cfg!(feature = "bench-ota") && button_pressed() && held < HOLD_MS {
+        while button_pressed() && held < HOLD_MS {
             held += u32::from(tick.tick());
         }
-        if !cfg!(feature = "bench-ota") && held == HOLD_MS {
+        if held == HOLD_MS {
             led(true);
-            while button_pressed() {}
+            let mut release_wait = 0u32;
+            while button_pressed() && release_wait < RELEASE_WAIT_MS {
+                release_wait += u32::from(tick.tick());
+            }
             remaining = MAINTENANCE_POLLS;
         }
         let initial = verify_flash_app();
@@ -835,8 +845,15 @@ mod target {
         gpio::reset_pins::<GPIOA_BASE, 0x000c>();
         gpio::set_pins::<GPIOA_BASE, 0x0002>();
         gpio::reset_pins::<GPIOC_BASE, 0x00e0>();
+        // If an external rail keeps VDD up after PA2 drops, allow a fresh button press to reboot.
+        let mut released = false;
         loop {
             Watchdog::pet();
+            if !button_pressed() {
+                released = true;
+            } else if released {
+                system::sys_reset();
+            }
         }
     }
 
@@ -870,9 +887,17 @@ mod target {
                 cr = (cr & !rcc::CR_HSITRIM_MASK) | trimmed;
             }
             mmio::write(RCC_BASE + rcc::CR, cr);
-            while mmio::read(RCC_BASE + rcc::CR) & rcc::CR_HSIRDY == 0 {}
+            let mut wait = CLOCK_WAIT_LIMIT;
+            while mmio::read(RCC_BASE + rcc::CR) & rcc::CR_HSIRDY == 0 && wait != 0 {
+                wait -= 1;
+            }
             apply_reg_ops(RCC_OPS_START, RCC_BASE);
-            while mmio::read(RCC_BASE + rcc::CFGR) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI {}
+            wait = CLOCK_WAIT_LIMIT;
+            while mmio::read(RCC_BASE + rcc::CFGR) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI
+                && wait != 0
+            {
+                wait -= 1;
+            }
             mmio::write(SYST_CSR, 0);
             mmio::write(SYST_RVR, SYST_RELOAD_1KHZ);
             mmio::write(SYST_CVR, 0);

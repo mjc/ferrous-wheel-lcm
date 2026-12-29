@@ -48,8 +48,8 @@ pub const APP_PAGES_U8: u8 = 128 - STAGE0_PAGES_U8;
 pub const MANIFEST_PAGE_INDEX: u8 = APP_PAGES_U8 - 1;
 /// Completion page sentinel.
 pub const DONE_PAGE_INDEX: u8 = 0xff;
-/// Minimum body size: vector table plus one Thumb instruction.
-pub const MIN_APP_LEN: usize = VECTORS_LEN + 2;
+/// Minimum body size: vector table, 8-byte marker, plus one Thumb instruction.
+pub const MIN_APP_LEN: usize = VECTORS_LEN + 8 + 2;
 /// Stage 0 binary identity marker.
 pub const STAGE0_MARKER: &[u8; 8] = b"PVSTG003";
 /// Stage 1 and application identity marker.
@@ -78,7 +78,8 @@ const CRC_OFFSET: usize = PAGE_SIZE - 2;
 const RESET_VECTOR_OFFSET: usize = 4;
 const DATA_OFFSET: usize = 13;
 const VECTORS_LEN_U32: u32 = 192;
-const MIN_APP_LEN_U32: u32 = VECTORS_LEN_U32 + 2;
+const CODE_OFFSET_U32: u32 = VECTORS_LEN_U32 + 8;
+const MIN_APP_LEN_U32: u32 = CODE_OFFSET_U32 + 2;
 const RESPONSE_HEADER: [u8; 8] = [
     2,
     139,
@@ -276,10 +277,19 @@ fn verify_components(
     if read_u32_le_from_array::<APP_BODY_SIZE, 0>(body) != INITIAL_MSP {
         return false;
     }
+    let Some((_, after_vectors)) = body.split_first_chunk::<VECTORS_LEN>() else {
+        return false;
+    };
+    let Some((marker, _)) = after_vectors.split_first_chunk::<8>() else {
+        return false;
+    };
+    if !eq_bytes(marker, STAGE1_APP_MARKER) {
+        return false;
+    }
     let reset = read_u32_le_from_array::<APP_BODY_SIZE, RESET_VECTOR_OFFSET>(body);
     let reset_offset = (reset & !1).wrapping_sub(APP_BASE);
     if reset & 1 == 0
-        || reset_offset < VECTORS_LEN_U32
+        || reset_offset < CODE_OFFSET_U32
         || reset_offset > u32::from(size).wrapping_sub(2)
     {
         return false;
@@ -767,8 +777,11 @@ mod tests {
     fn body() -> [u8; MIN_APP_LEN] {
         let mut b = [0xff; MIN_APP_LEN];
         b[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
-        b[4..8]
-            .copy_from_slice(&(APP_BASE + u32::try_from(VECTORS_LEN + 1).unwrap()).to_le_bytes());
+        b[4..8].copy_from_slice(
+            &(APP_BASE + u32::try_from(VECTORS_LEN + 8 + 1).unwrap()).to_le_bytes(),
+        );
+        b[VECTORS_LEN..VECTORS_LEN + 8].copy_from_slice(STAGE1_APP_MARKER);
+        b[VECTORS_LEN + 8..].copy_from_slice(&[0xfe, 0xe7]);
         b
     }
     fn request(page: u8) -> [u8; REQUEST_LEN] {
