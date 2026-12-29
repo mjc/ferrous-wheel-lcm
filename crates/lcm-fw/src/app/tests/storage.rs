@@ -66,3 +66,81 @@ fn failed_second_write_preserves_new_copy_on_retry() {
     store.flush(&mut mock);
     assert_eq!(mock.writes, [64, 0, 0, 64]);
 }
+
+/// Replay the actual write order, rebooting after each byte erase and program.
+/// The HAL skips unchanged cells. This models cuts between operations only.
+fn check_cuts(store: &mut PrefsStore, board: &mut Mock, next: Preferences) -> usize {
+    let mut reboot = Mock {
+        storage: board.storage,
+        ..Mock::default()
+    };
+    let old = PrefsStore::load(&mut reboot).0.prefs;
+    let primary = reboot
+        .storage
+        .as_ref()
+        .and_then(|bytes| Preferences::decode(bytes[..PREFS_BYTES].try_into().unwrap()));
+    board.writes.clear();
+    store.prefs = next;
+    store.mark_dirty();
+    store.flush(board);
+
+    let mut changed = 0;
+    for (copy, &offset) in board.writes.iter().enumerate() {
+        for (i, value) in next.encode().into_iter().enumerate() {
+            let address = offset + i;
+            let bytes = reboot.storage.get_or_insert([0xff; hk32f030m::EEPROM_SIZE]);
+            if bytes[address] == value {
+                continue;
+            }
+            changed += 1;
+            for byte in [0xff, value] {
+                reboot.storage.as_mut().unwrap()[address] = byte;
+                let saved = PrefsStore::load(&mut reboot).0.prefs;
+                assert!([old, next].contains(&saved), "torn record at {address}");
+            }
+        }
+        // There is no generation number. If both copies pass CRC, primary wins.
+        let expected = if copy == 0 && offset == 64 {
+            primary.unwrap_or(next)
+        } else {
+            next
+        };
+        assert_eq!(PrefsStore::load(&mut reboot).0.prefs, expected);
+    }
+    assert_eq!(reboot.storage, board.storage);
+    assert_eq!(PrefsStore::load(board).0.prefs, next);
+    changed
+}
+
+#[test]
+fn every_interrupted_mirror_write_recovers_a_complete_record() {
+    let mut a = Preferences::defaults();
+    a.personal_color_hue = 0xff;
+    let mut b = a;
+    b.enable_headlights = !a.enable_headlights;
+    let mut c = b;
+    c.personal_color_hue = 42;
+    c.idle_timeout_enabled = !b.idle_timeout_enabled;
+
+    let mut board = Mock::default();
+    let (mut store, _) = PrefsStore::load(&mut board);
+    check_cuts(&mut store, &mut board, a);
+    // A flag and both checksum bytes change on each copy.
+    assert_eq!(check_cuts(&mut store, &mut board, b), 6);
+    assert_eq!(board.writes, [0, 64]);
+    assert_eq!(check_cuts(&mut store, &mut board, b), 0);
+
+    // A divergent backup must never supersede the valid primary.
+    let bytes = board.storage.as_mut().unwrap();
+    bytes[64..64 + PREFS_BYTES].copy_from_slice(&a.encode());
+    let (mut store, _) = PrefsStore::load(&mut board);
+    assert_eq!(store.prefs, b);
+    check_cuts(&mut store, &mut board, c);
+    assert_eq!(board.writes, [64, 0]);
+
+    board.storage.as_mut().unwrap()[0] ^= 1;
+    let (mut store, _) = PrefsStore::load(&mut board);
+    assert_eq!(store.prefs, c);
+    check_cuts(&mut store, &mut board, a);
+    assert_eq!(board.writes, [0, 64]);
+}
