@@ -14,8 +14,8 @@ pub const IDLE_ACTIVE_TICKS: u16 = 53;
 pub const IDLE_PARKED_TICKS: u16 = 1_579;
 /// Duration in [`IdleMode::Dozing`] before entering [`IdleMode::ShuttingDown`] (~8 min).
 pub const IDLE_DOZING_TICKS: u16 = 6_304;
-/// Duration of the abortable [`IdleMode::ShuttingDown`] warning before [`IdleMode::Off`] (~1 s).
-pub const IDLE_SHUTDOWN_WARN_TICKS: u16 = 13;
+/// Duration of the abortable [`IdleMode::ShuttingDown`] warning before [`IdleMode::Off`] (>= 1 s).
+pub const IDLE_SHUTDOWN_WARN_TICKS: u16 = 14;
 
 /// Cumulative tick threshold entering [`IdleMode::Parked`].
 pub const IDLE_PARKED_AT: u16 = IDLE_ACTIVE_TICKS;
@@ -29,6 +29,13 @@ pub const IDLE_OFF_AT: u16 = IDLE_SHUTDOWN_AT + IDLE_SHUTDOWN_WARN_TICKS;
 const _: () = {
     assert!(IDLE_DOZING_AT == 51 << 5);
     assert!(IDLE_SHUTDOWN_AT == 248 << 5);
+    let mut warn_ms = 0u32;
+    let mut i = 0u16;
+    while i < IDLE_SHUTDOWN_WARN_TICKS {
+        warn_ms += IDLE_TICK_MS;
+        i += 1;
+    }
+    assert!(warn_ms >= 1_000);
 };
 
 /// Tiered idle auto-shutdown mode (`Active -> Parked -> Dozing -> ShuttingDown -> Off`).
@@ -91,6 +98,33 @@ impl IdleTimer {
     pub fn observe_button_without_poll(&mut self, pressed: bool) -> IdleMode {
         if pressed {
             self.ticks = 0;
+        }
+        self.mode()
+    }
+
+    /// Advance the idle timer on a scheduled non-telemetry slot (e.g. IMU poll)
+    /// using button state and whether the last telemetry poll was fresh and parked.
+    ///
+    /// - A button press immediately resets to [`IdleMode::Active`].
+    /// - With `last_fresh_parked == true`, elapsed time advances by one slot so
+    ///   7-poll + 1-IMU cadences track real 76 ms intervals, while never starting
+    ///   a new [`IdleMode::ShuttingDown`] warning (holds at `IDLE_SHUTDOWN_AT - 1`)
+    ///   and never finishing automatic shutdown or returning [`IdleMode::Off`]
+    ///   (holds/clamps at `IDLE_OFF_AT - 1`).
+    /// - With `last_fresh_parked == false` (missing, stale, unsafe, or non-parked
+    ///   control/telemetry), time never advances and any warning/shutdown state
+    ///   clamps back below [`IdleMode::ShuttingDown`].
+    pub fn observe_imu_slot(&mut self, pressed: bool, last_fresh_parked: bool) -> IdleMode {
+        if pressed {
+            self.ticks = 0;
+        } else if !last_fresh_parked {
+            if self.ticks >= IDLE_SHUTDOWN_AT {
+                self.ticks = IDLE_SHUTDOWN_AT - 1;
+            }
+        } else if self.ticks >= IDLE_OFF_AT {
+            self.ticks = IDLE_OFF_AT - 1;
+        } else if self.ticks != IDLE_SHUTDOWN_AT - 1 && self.ticks != IDLE_OFF_AT - 1 {
+            self.ticks += 1;
         }
         self.mode()
     }

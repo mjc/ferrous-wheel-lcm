@@ -255,3 +255,226 @@ fn idle_timer_aborts_on_button_or_unsafe_and_holds_safe_on_missing() {
     }
     assert_eq!(warn.update(false, ShutdownEvidence::Parked), IdleMode::Off);
 }
+
+#[test]
+fn idle_tier_durations_match_76ms_slot_targets() {
+    assert_eq!(IDLE_TICK_MS, 76);
+
+    let active_ms = u32::from(IDLE_ACTIVE_TICKS) * IDLE_TICK_MS;
+    let parked_ms = u32::from(IDLE_PARKED_TICKS) * IDLE_TICK_MS;
+    let dozing_ms = u32::from(IDLE_DOZING_TICKS) * IDLE_TICK_MS;
+    let warn_ms = u32::from(IDLE_SHUTDOWN_WARN_TICKS) * IDLE_TICK_MS;
+
+    assert!((4_000..=4_100).contains(&active_ms), "active={active_ms}ms");
+    assert!(
+        (119_500..=120_500).contains(&parked_ms),
+        "parked={parked_ms}ms"
+    );
+    assert!(
+        (478_000..=481_000).contains(&dozing_ms),
+        "dozing={dozing_ms}ms"
+    );
+    assert!(
+        (1_000..=1_200).contains(&warn_ms),
+        "warn must be >= 1s, got {warn_ms}ms"
+    );
+}
+
+#[test]
+fn real_cadence_seven_polls_plus_one_imu_tracks_76ms_targets() {
+    for phase in 0u32..8 {
+        let mut timer = IdleTimer::new();
+        let mut first_parked = None;
+        let mut first_dozing = None;
+        let mut first_warn = None;
+        let mut first_off = None;
+
+        for slot in 1u32..=9_000 {
+            let is_imu = (slot + phase) & 7 == 0;
+            let mode = if is_imu {
+                timer.observe_imu_slot(false, true)
+            } else {
+                timer.update(false, ShutdownEvidence::Parked)
+            };
+            match mode {
+                IdleMode::Active => {}
+                IdleMode::Parked => {
+                    first_parked.get_or_insert(slot);
+                }
+                IdleMode::Dozing => {
+                    first_dozing.get_or_insert(slot);
+                }
+                IdleMode::ShuttingDown => {
+                    if first_warn.is_none() {
+                        assert!(
+                            !is_imu,
+                            "phase {phase}: IMU slot {slot} must not start warning"
+                        );
+                        first_warn = Some(slot);
+                    }
+                }
+                IdleMode::Off => {
+                    assert!(
+                        !is_imu,
+                        "phase {phase}: IMU slot {slot} must not finish shutdown"
+                    );
+                    first_off = Some(slot);
+                    break;
+                }
+            }
+        }
+
+        let parked_slot = first_parked.expect("reached Parked");
+        let dozing_slot = first_dozing.expect("reached Dozing");
+        let warn_slot = first_warn.expect("reached ShuttingDown");
+        let off_slot = first_off.expect("reached Off");
+
+        let active_ms = parked_slot * IDLE_TICK_MS;
+        let parked_ms = (dozing_slot - parked_slot) * IDLE_TICK_MS;
+        let dozing_ms = (warn_slot - dozing_slot) * IDLE_TICK_MS;
+        let warn_ms = (off_slot - warn_slot) * IDLE_TICK_MS;
+
+        assert!(
+            (4_000..=4_200).contains(&active_ms),
+            "phase {phase}: active={active_ms}ms"
+        );
+        assert!(
+            (119_500..=120_500).contains(&parked_ms),
+            "phase {phase}: parked={parked_ms}ms"
+        );
+        assert!(
+            (478_000..=481_000).contains(&dozing_ms),
+            "phase {phase}: dozing={dozing_ms}ms"
+        );
+        assert!(
+            (1_000..=1_200).contains(&warn_ms),
+            "phase {phase}: warn={warn_ms}ms"
+        );
+    }
+}
+
+#[test]
+fn imu_slot_never_starts_warning_or_issues_off_even_with_fresh_parked() {
+    // At the exact boundary before ShuttingDown, IMU slots hold in Dozing.
+    let mut before_warn = IdleTimer::new();
+    for _ in 0..(IDLE_SHUTDOWN_AT - 1) {
+        before_warn.update(false, ShutdownEvidence::Parked);
+    }
+    assert_eq!(before_warn.mode(), IdleMode::Dozing);
+    for _ in 0..16 {
+        assert_eq!(before_warn.observe_imu_slot(false, true), IdleMode::Dozing);
+        assert_eq!(before_warn.ticks(), IDLE_SHUTDOWN_AT - 1);
+    }
+
+    // A fresh parked poll then starts the warning.
+    assert_eq!(
+        before_warn.update(false, ShutdownEvidence::Parked),
+        IdleMode::ShuttingDown
+    );
+    assert_eq!(before_warn.ticks(), IDLE_SHUTDOWN_AT);
+
+    // Inside ShuttingDown, IMU slots advance elapsed warning time but hold at IDLE_OFF_AT - 1.
+    for _ in 0..(IDLE_SHUTDOWN_WARN_TICKS * 2) {
+        assert_eq!(
+            before_warn.observe_imu_slot(false, true),
+            IdleMode::ShuttingDown
+        );
+    }
+    assert_eq!(before_warn.ticks(), IDLE_OFF_AT - 1);
+
+    // Only a fresh parked poll can transition to Off.
+    assert_eq!(
+        before_warn.update(false, ShutdownEvidence::Parked),
+        IdleMode::Off
+    );
+    assert_eq!(before_warn.ticks(), IDLE_OFF_AT);
+
+    // Even if somehow already Off, an IMU slot must never return Off.
+    assert_eq!(
+        before_warn.observe_imu_slot(false, true),
+        IdleMode::ShuttingDown
+    );
+    assert_eq!(before_warn.ticks(), IDLE_OFF_AT - 1);
+    assert_eq!(
+        before_warn.update(false, ShutdownEvidence::Parked),
+        IdleMode::Off
+    );
+    assert_eq!(before_warn.observe_imu_slot(false, false), IdleMode::Dozing);
+    assert_eq!(before_warn.ticks(), IDLE_SHUTDOWN_AT - 1);
+}
+
+#[test]
+fn imu_slot_with_missing_or_stale_telemetry_is_conservative() {
+    // Missing/stale/non-parked evidence never advances in Active, Parked, or Dozing.
+    for target in [0, IDLE_PARKED_AT, IDLE_DOZING_AT, IDLE_SHUTDOWN_AT - 1] {
+        let mut timer = IdleTimer::new();
+        for _ in 0..target {
+            timer.update(false, ShutdownEvidence::Parked);
+        }
+        let before = timer.mode();
+        for _ in 0..16 {
+            assert_eq!(timer.observe_imu_slot(false, false), before);
+            assert_eq!(timer.ticks(), target);
+        }
+    }
+
+    // Missing/stale evidence during ShuttingDown cancels the warning and clamps to Dozing.
+    for target in [IDLE_SHUTDOWN_AT, IDLE_OFF_AT - 1] {
+        let mut timer = IdleTimer::new();
+        for _ in 0..target {
+            timer.update(false, ShutdownEvidence::Parked);
+        }
+        assert_eq!(timer.mode(), IdleMode::ShuttingDown);
+        assert_eq!(timer.observe_imu_slot(false, false), IdleMode::Dozing);
+        assert_eq!(timer.ticks(), IDLE_SHUTDOWN_AT - 1);
+
+        // Resuming fresh parked polls requires the full warning window again.
+        assert_eq!(
+            timer.update(false, ShutdownEvidence::Parked),
+            IdleMode::ShuttingDown
+        );
+        for _ in 1..IDLE_SHUTDOWN_WARN_TICKS {
+            assert_eq!(
+                timer.update(false, ShutdownEvidence::Parked),
+                IdleMode::ShuttingDown
+            );
+        }
+        assert_eq!(timer.update(false, ShutdownEvidence::Parked), IdleMode::Off);
+    }
+
+    // Simulated missed poll followed immediately by an IMU slot never advances or warns.
+    let mut timer = IdleTimer::new();
+    for _ in 0..(IDLE_SHUTDOWN_AT - 1) {
+        timer.update(false, ShutdownEvidence::Parked);
+    }
+    assert_eq!(
+        timer.update(false, ShutdownEvidence::Missing),
+        IdleMode::Dozing
+    );
+    assert_eq!(timer.observe_imu_slot(false, false), IdleMode::Dozing);
+    assert_eq!(timer.ticks(), IDLE_SHUTDOWN_AT - 1);
+}
+
+#[test]
+fn imu_slot_button_press_resets_from_every_tier() {
+    for target in [
+        0,
+        IDLE_PARKED_AT,
+        IDLE_DOZING_AT,
+        IDLE_SHUTDOWN_AT,
+        IDLE_OFF_AT - 1,
+        IDLE_OFF_AT,
+    ] {
+        for last_fresh_parked in [false, true] {
+            let mut timer = IdleTimer::new();
+            for _ in 0..target {
+                timer.update(false, ShutdownEvidence::Parked);
+            }
+            assert_eq!(
+                timer.observe_imu_slot(true, last_fresh_parked),
+                IdleMode::Active
+            );
+            assert_eq!(timer.ticks(), 0);
+        }
+    }
+}
