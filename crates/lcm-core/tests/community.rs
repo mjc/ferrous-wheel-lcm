@@ -3,13 +3,16 @@ use lcm_core::{
     Board, Error, FootpadState, LcmBrightness, Link, MAX_FRAME, Motion, Reply, Source, decode,
     encode_charge,
 };
+use refloat_protocol::{LCM_POLL_HEADER, encode_lcm_poll_frame};
 use std::num::NonZeroU8;
+use vesc_protocol::telemetry::{
+    COMM_GET_VALUES, IMU_ROLL_PITCH_REQUEST_FRAME, VALUES_REQUEST_FRAME,
+};
 
 const RUN: [u8; 20] = [
     2, 15, 36, 101, 24, 177, 0, 91, 251, 46, 255, 249, 2, 88, 90, 15, 50, 100, 15, 3,
 ];
 const DISABLED: [u8; 8] = [2, 3, 36, 101, 24, 61, 224, 3];
-const VALUES: [u8; 6] = [2, 1, 4, 64, 132, 3];
 
 fn frame(payload: &[u8]) -> Vec<u8> {
     let mut out = vec![2, payload.len() as u8];
@@ -96,7 +99,7 @@ fn all_profiles_poll_with_their_exact_identity_without_a_tx_buffer() {
         (Board::Adv2, "ADV2"),
     ] {
         let mut link = Link::default();
-        let mut payload = vec![36, 101, 24];
+        let mut payload = LCM_POLL_HEADER.to_vec();
         payload.extend(format!("{name}_0_1_0\0").bytes());
         assert_eq!(link.request(board), frame(&payload));
         link.receive(&RUN).unwrap();
@@ -115,7 +118,7 @@ fn detect_external_mode_and_reprobe_after_fallback() {
     link.receive(&RUN).unwrap().unwrap();
     assert_eq!(link.request(Board::PintV), DISABLED);
     assert_eq!(link.receive(&DISABLED), Ok(None));
-    assert_eq!(link.request(Board::PintV), VALUES);
+    assert_eq!(link.request(Board::PintV), VALUES_REQUEST_FRAME);
     assert!(link.receive(&RUN).is_err());
     assert!((0..50).any(|_| link.request(Board::PintV) == id));
     assert!(link.receive(&RUN).unwrap().is_some());
@@ -126,9 +129,9 @@ fn detect_external_mode_and_reprobe_after_fallback() {
 fn no_reply_eventually_polls_vesc_and_rejects_late_replies() {
     let mut link = Link::default();
     assert!(link.receive(&RUN).is_err());
-    assert!((0..10).any(|_| link.request(Board::PintV) == VALUES));
+    assert!((0..10).any(|_| link.request(Board::PintV) == VALUES_REQUEST_FRAME));
     let mut p = [0; 74];
-    p[0] = 4;
+    p[0] = COMM_GET_VALUES;
     p[9..13].copy_from_slice(&(-230i32).to_be_bytes());
     p[21..23].copy_from_slice(&(-875i16).to_be_bytes());
     p[23..27].copy_from_slice(&(-72000i32).to_be_bytes());
@@ -156,6 +159,22 @@ fn charge_notification_uses_magic_and_tenths() {
     assert_eq!(
         encode_charge(true, 820, 24),
         [2, 9, 36, 101, 28, 151, 1, 3, 52, 0, 24, 38, 49, 3]
+    );
+}
+
+#[test]
+fn sdk_request_frames_match_golden_bytes() {
+    assert_eq!(VALUES_REQUEST_FRAME, [2, 1, 4, 64, 132, 3]);
+    assert_eq!(
+        IMU_ROLL_PITCH_REQUEST_FRAME,
+        [2, 3, 65, 0, 3, 0x1a, 0xfe, 3]
+    );
+    assert_eq!(encode_lcm_poll_frame::<8>(b""), DISABLED);
+    assert_eq!(
+        encode_lcm_poll_frame::<20>(b"PintV_0_1_0\0"),
+        [
+            2, 15, 36, 101, 24, 80, 105, 110, 116, 86, 95, 48, 95, 49, 95, 48, 0, 73, 242, 3,
+        ]
     );
 }
 
@@ -310,7 +329,8 @@ fn receive_parked_matches_full_receive_validation_and_fallback() {
     }
 
     let make_refloat = |flags: u8, level: u8, erpm: i16, amps: i16, mv10: i16, tail: &[u8]| {
-        let mut p = vec![36, 101, 24, flags, 0, level];
+        let mut p = LCM_POLL_HEADER.to_vec();
+        p.extend([flags, 0, level]);
         p.extend(erpm.to_be_bytes());
         p.extend(amps.to_be_bytes());
         p.extend(mv10.to_be_bytes());
@@ -319,7 +339,7 @@ fn receive_parked_matches_full_receive_validation_and_fallback() {
     };
     let make_values = |permille: i16, mv10: i16, len: usize| {
         let mut p = vec![0u8; len];
-        p[0] = 4;
+        p[0] = COMM_GET_VALUES;
         if len >= 29 {
             p[21..23].copy_from_slice(&permille.to_be_bytes());
             p[27..29].copy_from_slice(&mv10.to_be_bytes());
@@ -365,7 +385,7 @@ fn receive_parked_matches_full_receive_validation_and_fallback() {
         make_values(0, 0, 54),
         make_values(0, 600, 53),
         vec![2, 0, 0, 1, 3],
-        vec![2, 1, 4, 0, 0, 3],
+        vec![2, 1, COMM_GET_VALUES, 0, 0, 3],
     ];
 
     // Check parity in both Refloat-pending and Vesc-pending states.
@@ -395,18 +415,22 @@ fn receive_parked_matches_full_receive_validation_and_fallback() {
 fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
     let mut link = Link::default();
     let identity = link.request(Board::PintV);
-    assert_ne!(identity, &VALUES);
+    assert_ne!(identity, &VALUES_REQUEST_FRAME);
     assert_ne!(identity, &DISABLED);
     for _ in 0..2 {
         assert_eq!(link.request(Board::PintV), identity);
     }
 
     let mut values_payload = [0; 54];
-    values_payload[0] = 4;
+    values_payload[0] = COMM_GET_VALUES;
     values_payload[27..29].copy_from_slice(&600_i16.to_be_bytes());
     let values_reply = frame(&values_payload);
     for slot in 0..49 {
-        assert_eq!(link.request(Board::PintV), VALUES, "fallback slot {slot}");
+        assert_eq!(
+            link.request(Board::PintV),
+            VALUES_REQUEST_FRAME,
+            "fallback slot {slot}"
+        );
         // A late disabled reply must not consume the VESC request or restart fallback.
         assert_eq!(link.receive(&DISABLED), Err(Error::Unexpected));
         let sample = link.receive(&values_reply).unwrap().unwrap();
@@ -423,7 +447,7 @@ fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
     for _ in 0..3 {
         assert_eq!(link.request(Board::PintV), DISABLED);
     }
-    assert_eq!(link.request(Board::PintV), VALUES);
+    assert_eq!(link.request(Board::PintV), VALUES_REQUEST_FRAME);
 }
 
 #[test]

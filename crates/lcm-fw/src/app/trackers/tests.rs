@@ -6,6 +6,10 @@ use lcm_core::{
     Board, Decivolts, FootpadState, LcmBrightness, Motion, Percent, RefloatFlags, RefloatState,
     Source, Telemetry, relay::RelayCommand,
 };
+use refloat_protocol::{
+    LCM_POLL_HEADER, LcmExtension, LcmPollReply, LcmSample, Relay, encode_lcm_poll_reply,
+};
+use vesc_protocol::telemetry::{COMM_GET_VALUES, IMU_ROLL_PITCH_REQUEST, VALUES_REQUEST_FRAME};
 
 use super::{
     IMU_STALE_MISSES, ImuTracker, STALE_TIMEOUT_TICKS, TelemetryAccess, TelemetryTracker,
@@ -45,35 +49,34 @@ impl Default for RefloatSpec<'_> {
 }
 
 fn refloat_payload(spec: RefloatSpec<'_>) -> ([u8; 24], usize) {
-    let mut payload = [0u8; 24];
-    payload[0] = 36;
-    payload[1] = 101;
-    payload[2] = 24;
-    payload[3] = RefloatFlags {
+    let flags = RefloatFlags {
         state: spec.state,
         footpad: spec.pads,
         handtest: spec.handtest,
-    }
-    .encode();
-    payload[4] = spec.fault;
-    payload[5] = spec.duty_or_pitch.to_le_bytes()[0];
-    payload[6..8].copy_from_slice(&spec.erpm.to_be_bytes());
-    payload[8..10].copy_from_slice(&spec.input_amps.to_be_bytes());
-    payload[10..12].copy_from_slice(&i16::try_from(spec.decivolts).unwrap().to_be_bytes());
-    let mut len = 12;
-    if let Some(b) = spec.brightness {
-        payload[len] = b.riding().get();
-        payload[len + 1] = b.idle().get();
-        payload[len + 2] = b.status().get();
-        len += 3;
-    } else if !spec.relay.is_empty() {
-        payload[len] = 100;
-        payload[len + 1] = 100;
-        payload[len + 2] = 20;
-        len += 3;
-    }
-    payload[len..len + spec.relay.len()].copy_from_slice(spec.relay);
-    len += spec.relay.len();
+    };
+    let extension = match (spec.brightness, spec.relay.is_empty()) {
+        (Some(brightness), _) => LcmExtension::Lighting {
+            brightness,
+            relay: Relay::try_new(spec.relay).unwrap(),
+        },
+        (None, false) => LcmExtension::Lighting {
+            brightness: LcmBrightness::parse([100, 100, 20]).unwrap(),
+            relay: Relay::try_new(spec.relay).unwrap(),
+        },
+        (None, true) => LcmExtension::None,
+    };
+    let sample = LcmSample::try_new(
+        flags,
+        spec.fault,
+        spec.duty_or_pitch.to_le_bytes()[0],
+        spec.erpm,
+        spec.input_amps,
+        Decivolts::try_new(spec.decivolts).unwrap(),
+        extension,
+    )
+    .unwrap();
+    let mut payload = [0u8; 24];
+    let len = encode_lcm_poll_reply(&LcmPollReply::Active(sample), &mut payload).unwrap();
     (payload, len)
 }
 
@@ -112,7 +115,7 @@ fn disabled_refloat_sample_payload() -> [u8; 12] {
 
 fn vesc_values_payload(fault: u8, erpm: i32, input_centiamps: i32) -> [u8; 54] {
     let mut payload = [0u8; 54];
-    payload[0] = 4; // COMM_GET_VALUES
+    payload[0] = COMM_GET_VALUES;
     payload[9..13].copy_from_slice(&input_centiamps.to_be_bytes());
     payload[21..23].copy_from_slice(&0i16.to_be_bytes()); // duty permille
     payload[23..27].copy_from_slice(&erpm.to_be_bytes());
@@ -122,13 +125,12 @@ fn vesc_values_payload(fault: u8, erpm: i32, input_centiamps: i32) -> [u8; 54] {
 }
 
 fn disabled_header_payload() -> [u8; 3] {
-    [36, 101, 24]
+    LCM_POLL_HEADER
 }
 
 fn imu_payload(roll_bits: u32, pitch_bits: u32) -> [u8; 11] {
     let mut payload = [0u8; 11];
-    payload[0] = 65;
-    payload[2] = 3;
+    payload[..3].copy_from_slice(&IMU_ROLL_PITCH_REQUEST);
     payload[3..7].copy_from_slice(&roll_bits.to_be_bytes());
     payload[7..11].copy_from_slice(&pitch_bits.to_be_bytes());
     payload
@@ -344,9 +346,9 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     assert!(!tracker.allows_enter_ota::<false>());
     assert!(tracker.allows_enter_ota::<true>());
 
-    // Next request switches straight to VESC GET_VALUES (command 4).
+    // Next request switches straight to VESC GET_VALUES.
     let tx = tracker.request(Board::PintV);
-    assert_eq!(tx[2], 4);
+    assert_eq!(tx, VALUES_REQUEST_FRAME);
     let vesc_ok = vesc_values_payload(3, 0, 0);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
@@ -480,7 +482,7 @@ fn sticky_bench_guard_persists_across_expiry_disabled_errors_and_vesc_until_park
 
     // VESC fallback sample does not clear the guard.
     let tx = tracker.request(Board::PintV);
-    assert_eq!(tx[2], 4);
+    assert_eq!(tx, VALUES_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
         (ShutdownEvidence::Unsafe, None)
@@ -503,7 +505,7 @@ fn sticky_bench_guard_persists_across_expiry_disabled_errors_and_vesc_until_park
     let mut cleared = false;
     for _ in 0..60 {
         let tx = tracker.request(Board::PintV);
-        if tx[2] == 36 {
+        if tx.get(2..5) == Some(LCM_POLL_HEADER.as_slice()) {
             assert_eq!(
                 tracker.observe_poll(Some(&left_pad)),
                 (ShutdownEvidence::Unsafe, None)
@@ -540,7 +542,7 @@ fn sticky_bench_guard_persists_across_expiry_disabled_errors_and_vesc_until_park
     // Entering VESC fallback and receiving a parked VESC sample sets the guard again.
     enter_vesc_fallback(&mut tracker);
     let tx = tracker.request(Board::PintV);
-    assert_eq!(tx[2], 4);
+    assert_eq!(tx, VALUES_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
         (ShutdownEvidence::Unsafe, None)

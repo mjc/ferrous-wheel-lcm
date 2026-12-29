@@ -43,6 +43,10 @@ use lcm_protocol::update::{
 use lcm_protocol::update::{InstallStep, Installer, Message, PageIndex, Sender, Storage};
 
 use lcm_protocol::update::{decode_request_payload, package_app, verify_app};
+use refloat_protocol::{
+    Decivolts, FootpadState, LcmBrightness, LcmExtension, LcmFlags, LcmPollReply, LcmSample,
+    RefloatState, Relay, encode_lcm_poll_reply_frame_into,
+};
 use unicorn_engine::unicorn_const::{Arch, ArmCpuModel, HookType, Mode, Prot};
 use unicorn_engine::{RegisterARM, Unicorn};
 use vesc_protocol::SHORT_FRAME_OVERHEAD;
@@ -200,8 +204,30 @@ fn vesc_packet(payload: &[u8]) -> Vec<u8> {
 }
 
 fn parked_refloat_reply(voltage: u16) -> Vec<u8> {
-    let [hi, lo] = voltage.to_be_bytes();
-    vesc_packet(&[36, 101, 24, 11, 0, 0, 0, 0, 0, 0, hi, lo, 90, 15, 50])
+    let flags = LcmFlags {
+        state: RefloatState::FaultStartup,
+        footpad: FootpadState::None,
+        handtest: false,
+    };
+    let brightness = LcmBrightness::parse([90, 15, 50]).expect("valid brightness");
+    let sample = LcmSample::try_new(
+        flags,
+        0,
+        0,
+        0,
+        0,
+        Decivolts::try_new(voltage).expect("valid voltage"),
+        LcmExtension::Lighting {
+            brightness,
+            relay: Relay::EMPTY,
+        },
+    )
+    .expect("valid sample");
+    let reply = LcmPollReply::Active(sample);
+    let mut out = vec![0u8; reply.encoded_frame_len()];
+    let written = encode_lcm_poll_reply_frame_into(&reply, &mut out).expect("encode poll reply");
+    assert_eq!(written, out.len());
+    out
 }
 
 fn build_flash_image(bootloader: &[u8], app_slot: &[u8; APP_SLOT_SIZE]) -> [u8; FLASH_SIZE] {

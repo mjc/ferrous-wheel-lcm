@@ -36,16 +36,17 @@ mod sim {
         Adv2, Board, BoardProfile, Headlight, HeadlightDrive, MAX_FRAME, PintV, RefloatState,
     };
     use lcm_fw::app::{App, AppAction, Platform};
+    use refloat_protocol::{
+        FootpadState, LCM_POLL_HEADER, LcmFlags, LcmPollReply, LcmPollTelemetry,
+        encode_lcm_poll_reply_frame_into,
+    };
     use std::io::{self, BufRead, Write};
     use std::process::ExitCode;
     use std::thread;
     use std::time::Duration;
+    use vesc_protocol::telemetry::{COMM_GET_VALUES, VALUES_REQUEST_FRAME};
     use vesc_protocol::{parse_short_frame, seal_short_frame};
 
-    const COMM_GET_VALUES: u8 = 4;
-    const COMM_CUSTOM_APP_DATA: u8 = 36;
-    const REFLOAT_PACKAGE_ID: u8 = 101;
-    const COMMAND_LCM_POLL: u8 = 24;
     const VESC_VALUES_BODY_LEN: usize = 54;
     const DEFAULT_BRIGHTNESS: [u8; 3] = [85, 25, 100];
     const DEFAULT_DEMO_DELAY_MS: u64 = 80;
@@ -231,29 +232,22 @@ Commands:
 
         pub(crate) fn encode_frame(self) -> [u8; 20] {
             let mut frame = [0u8; 20];
-            let flags =
-                self.state.id() | ((self.pads & 0b11) << 4) | if self.handtest { 0x80 } else { 0 };
-            let [erpm_hi, erpm_lo] = self.erpm.to_be_bytes();
-            let [amps_hi, amps_lo] = self.input_amps.to_be_bytes();
-            let [dv_hi, dv_lo] = self.decivolts.to_be_bytes();
-            let [ride, idle, bar] = self.brightness;
-            frame[2..17].copy_from_slice(&[
-                COMM_CUSTOM_APP_DATA,
-                REFLOAT_PACKAGE_ID,
-                COMMAND_LCM_POLL,
-                flags,
-                self.fault,
-                self.level,
-                erpm_hi,
-                erpm_lo,
-                amps_hi,
-                amps_lo,
-                dv_hi,
-                dv_lo,
-                ride,
-                idle,
-                bar,
-            ]);
+            let flags = LcmFlags {
+                state: self.state,
+                footpad: FootpadState::from_wire_id(self.pads & 0b11).unwrap_or(FootpadState::None),
+                handtest: self.handtest,
+            };
+            let app_data = LcmPollTelemetry {
+                flags: flags.encode(),
+                fault: self.fault,
+                level: self.level,
+                erpm: self.erpm,
+                input_amps: self.input_amps,
+                decivolts: self.decivolts.cast_signed(),
+            }
+            .with_brightness(self.brightness);
+            frame[2] = LCM_POLL_HEADER[0];
+            frame[3..3 + app_data.len()].copy_from_slice(&app_data);
             let sealed = seal_short_frame(&mut frame);
             debug_assert!(sealed);
             frame
@@ -301,9 +295,8 @@ Commands:
     /// Encode the short Refloat reply announcing the external LCM module is disabled.
     pub(crate) fn encode_refloat_disabled_frame() -> [u8; 8] {
         let mut frame = [0u8; 8];
-        frame[2..5].copy_from_slice(&[COMM_CUSTOM_APP_DATA, REFLOAT_PACKAGE_ID, COMMAND_LCM_POLL]);
-        let sealed = seal_short_frame(&mut frame);
-        debug_assert!(sealed);
+        let written = encode_lcm_poll_reply_frame_into(&LcmPollReply::Disabled, &mut frame);
+        debug_assert_eq!(written, Ok(frame.len()));
         frame
     }
 
@@ -393,9 +386,8 @@ Commands:
         fn exchange_uart_frame(&mut self, request: &[u8], rx: &mut [u8]) -> Option<usize> {
             self.last_link_note = None;
             let req_body = parse_short_frame(request)?;
-            let is_refloat_poll =
-                req_body.starts_with(&[COMM_CUSTOM_APP_DATA, REFLOAT_PACKAGE_ID, COMMAND_LCM_POLL]);
-            let is_vesc_values = req_body == [COMM_GET_VALUES];
+            let is_refloat_poll = req_body.starts_with(&LCM_POLL_HEADER);
+            let is_vesc_values = request == VALUES_REQUEST_FRAME;
 
             match self.source {
                 TelemetrySource::Standby => None,

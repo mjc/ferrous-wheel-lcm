@@ -9,8 +9,11 @@ use lcm_core::anim::{Animator, Effect};
 use lcm_core::battery::BatteryEstimator;
 use lcm_core::prefs::{AnimSlot, PREFS_BYTES};
 use lcm_core::{Board, Display, FootpadState, Percent, Source, Telemetry};
+use refloat_protocol::{
+    LcmExtension, LcmFlags, LcmPollReply, LcmSample, Relay, encode_lcm_poll_reply_frame_into,
+};
 use std::vec::Vec;
-use vesc_protocol::seal_short_frame;
+use vesc_protocol::{SHORT_FRAME_OVERHEAD, seal_short_frame};
 #[derive(Default)]
 struct Mock {
     reply: Option<[u8; 24]>,
@@ -84,11 +87,8 @@ impl Platform for Mock {
 }
 fn frame(payload: &[u8]) -> [u8; 24] {
     let mut out = [0; 24];
-    let len = payload.len() + 5;
-    out[0] = vesc_protocol::SHORT_FRAME_START;
-    out[1] = u8::try_from(payload.len()).unwrap_or(0);
+    let len = payload.len() + SHORT_FRAME_OVERHEAD;
     out[2..2 + payload.len()].copy_from_slice(payload);
-    out[len - 1] = vesc_protocol::SHORT_FRAME_END;
     assert!(seal_short_frame(&mut out[..len]));
     out
 }
@@ -100,33 +100,41 @@ fn refloat_frame(
     brightness: Option<LcmBrightness>,
     relay: &[u8],
 ) -> [u8; 24] {
-    let mut payload = [0u8; 19];
-    payload[0] = 36;
-    payload[1] = 101;
-    payload[2] = 24;
-    let flags = (state.as_u8() & 0x0f) | ((pads.id() & 0x03) << 4);
-    payload[3] = flags;
-    payload[4] = 0; // fault
-    payload[5] = duty_or_pitch.to_le_bytes()[0];
-    // erpm=0 (6..8), input_amps=0 (8..10), voltage_be (10..12)
-    let v = i16::try_from(decivolts).unwrap().to_be_bytes();
-    payload[10] = v[0];
-    payload[11] = v[1];
-    let mut len = 12;
-    if let Some(b) = brightness {
-        payload[len] = b.riding().get();
-        payload[len + 1] = b.idle().get();
-        payload[len + 2] = b.status().get();
-        len += 3;
+    let flags = LcmFlags {
+        state,
+        footpad: pads,
+        handtest: false,
+    };
+    let extension = if let Some(brightness) = brightness {
+        LcmExtension::Lighting {
+            brightness,
+            relay: Relay::try_new(relay).unwrap(),
+        }
     } else if !relay.is_empty() {
-        payload[len] = 100;
-        payload[len + 1] = 100;
-        payload[len + 2] = 20;
-        len += 3;
-    }
-    payload[len..len + relay.len()].copy_from_slice(relay);
-    len += relay.len();
-    frame(&payload[..len])
+        LcmExtension::Lighting {
+            brightness: LcmBrightness::new(
+                Percent::MAX,
+                Percent::MAX,
+                Percent::try_new(20).unwrap(),
+            ),
+            relay: Relay::try_new(relay).unwrap(),
+        }
+    } else {
+        LcmExtension::None
+    };
+    let sample = LcmSample::try_new(
+        flags,
+        0,
+        u8::try_from(duty_or_pitch).unwrap(),
+        0,
+        0,
+        lcm_core::Decivolts::try_new(decivolts).unwrap(),
+        extension,
+    )
+    .unwrap();
+    let mut out = [0u8; 24];
+    encode_lcm_poll_reply_frame_into(&LcmPollReply::Active(sample), &mut out).unwrap();
+    out
 }
 fn parked_frame() -> [u8; 24] {
     refloat_frame(

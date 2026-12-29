@@ -1212,6 +1212,7 @@ dependencies = [
  "hk32f030m",
  "lcm-core",
  "lcm-protocol",
+ "refloat-protocol",
  "unicorn-engine",
  "vesc-protocol",
 ]
