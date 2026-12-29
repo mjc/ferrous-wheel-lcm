@@ -25,3 +25,6 @@ pub const fn crc(bytes: &[u8]) -> u16 {
 
 /// LCM recovery protocol and boot selection.
 pub mod recovery;
+
+/// Single-slot Stage 0 recovery protocol.
+pub mod stage0;

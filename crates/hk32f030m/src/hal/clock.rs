@@ -1,5 +1,6 @@
 //! HK32F030M RCC reset-cause inspection and HSI 32 MHz clock initialization.
 
+use super::adc::Adc1Ready;
 use super::mmio::{modify, read, write};
 use super::tim1::Pwm100Hz;
 use super::time::{self, MillisecondTick};
@@ -45,9 +46,22 @@ pub struct InheritedPeripherals {
     pub pwm: Pwm100Hz,
 }
 
+/// Zero-sized Stage 0 peripheral handles inherited by Stage 1 or an application.
+///
+/// This minimal contract covers only the millisecond tick and `USART1`; it does
+/// not assume that `TIM1` or `ADC1` clocks or registers were initialized.
+#[derive(Debug)]
+pub struct InheritedStage0Peripherals {
+    /// Free-running 1 ms `SysTick` timer configured by Stage 0.
+    pub tick: MillisecondTick,
+    /// `USART1` configured for 8N1 polling by Stage 0.
+    pub uart1: Uart1Ready,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<Hsi32Clocks>() == 0);
     assert!(core::mem::size_of::<InheritedPeripherals>() == 0);
+    assert!(core::mem::size_of::<InheritedStage0Peripherals>() == 0);
 };
 
 impl InheritedPeripherals {
@@ -69,6 +83,37 @@ impl InheritedPeripherals {
                 pwm: Pwm100Hz::inherited(),
             }
         }
+    }
+}
+
+impl InheritedStage0Peripherals {
+    /// Claim handles to the minimal peripherals initialized by Stage 0.
+    ///
+    /// # Safety
+    ///
+    /// Call only after Stage 0 initialized 32 MHz HSI, 1 ms `SysTick`, and
+    /// `USART1` for 8N1 polling. Callers must not alias these peripherals.
+    #[must_use]
+    pub const unsafe fn from_bootloader() -> Self {
+        // SAFETY: caller upholds the Stage 0 peripheral-init contract.
+        unsafe {
+            Self {
+                tick: MillisecondTick::inherited(),
+                uart1: Uart1Ready::inherited(),
+            }
+        }
+    }
+
+    /// Enable `TIM1` and `ADC1`, then initialize Stage 1 PWM and ADC peripherals.
+    ///
+    /// Stage 0 already configured 32 MHz HSI. This method only enables the
+    /// peripheral gates and initializes these peripherals; it does not modify
+    /// RCC clock source, HSI, trim, prescaler, or flash clock registers.
+    #[must_use]
+    pub fn start_stage1_peripherals(&self) -> Option<(Pwm100Hz, Adc1Ready)> {
+        enable_clocks(AhbClocks::empty(), Apb2Clocks::TIM1 | Apb2Clocks::ADC1);
+        let pwm = Pwm100Hz::init_100hz();
+        Adc1Ready::start_adc1().map(|adc| (pwm, adc))
     }
 }
 
@@ -112,13 +157,42 @@ impl Hsi32Clocks {
         Uart1Ready::init(self, self.baud_divider::<BAUD>())
     }
 
+    /// Initialize the minimal Stage 0 set: `GPIOA..D`, `USART1`, and `SysTick`.
+    ///
+    /// This path intentionally does not enable or initialize `TIM1` or `ADC1`.
+    #[must_use]
+    pub fn start_stage0<const BAUD: u32>(&self) -> InheritedStage0Peripherals {
+        // SAFETY: Stage 0 owns the GPIO clocks before it configures pins.
+        unsafe { modify(RCC_BASE + rcc::AHBENR, 0, rcc::AHBENR_GPIOA_TO_D) };
+        InheritedStage0Peripherals {
+            tick: self.start_millisecond_tick(),
+            uart1: self.start_uart1::<BAUD>(),
+        }
+    }
+
     /// Enable `TIM1EN`, configure `TIM1_CH2N` (`PB4 AF3`) for 100 Hz inverted
     /// PWM at 32 MHz `PCLK` (starting off), and return [`Pwm100Hz`].
     #[must_use]
     pub fn start_pwm100hz(&self) -> Pwm100Hz {
         // SAFETY: enabling `TIM1EN` in `RCC_APB2ENR` before touching `TIM1`.
         unsafe { modify(RCC_BASE + rcc::APB2ENR, 0, rcc::APB2ENR_TIM1) };
-        Pwm100Hz::init_100hz(self)
+        Pwm100Hz::init_100hz()
+    }
+
+    /// Enable APB2 `TIM1` and `ADC1` for Stage 1 peripherals.
+    ///
+    /// Stage 0 should omit this call to avoid initializing peripherals it does
+    /// not use. Stage 1 can use the returned ready ADC and start PWM separately.
+    #[must_use]
+    pub fn start_stage1_adc(&self) -> Option<Adc1Ready> {
+        Adc1Ready::start_adc1()
+    }
+
+    /// Start the Stage 1 PWM and ADC1 peripherals after the minimal Stage 0 path.
+    #[must_use]
+    pub fn start_stage1_peripherals(&self) -> Option<(Pwm100Hz, Adc1Ready)> {
+        let pwm = self.start_pwm100hz();
+        self.start_stage1_adc().map(|adc| (pwm, adc))
     }
 }
 

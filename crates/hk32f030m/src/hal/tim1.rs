@@ -11,7 +11,6 @@
 //! - Both `CC2E | CC2P` and `CC2NE | CC2NP` are currently enabled for parity
 //!   with the original Floatwheel firmware; `PB4 AF3` drives `TIM1_CH2N`.
 
-use super::clock::Hsi32Clocks;
 use super::mmio::write;
 use crate::regs::{TIM1_BASE, tim1};
 use core::convert::Infallible;
@@ -39,9 +38,9 @@ impl Pwm100Hz {
     /// Configure `TIM1_CH2N` (`PB4 AF3`) for 100 Hz inverted PWM at 32 MHz
     /// `PCLK` with output fully inactive (`CCR2 = 10_000`).
     ///
-    /// Caller (`Hsi32Clocks::start_pwm100hz`) enables `TIM1EN` first.
-    pub(crate) fn init_100hz(_clocks: &Hsi32Clocks) -> Self {
-        // SAFETY: loader-only `TIM1` initialization after `TIM1EN` clock gate.
+    /// Caller enables `TIM1EN` and proves the 32 MHz `PCLK` contract first.
+    pub(crate) fn init_100hz() -> Self {
+        // SAFETY: caller establishes the clock contract and `TIM1EN` gate.
         unsafe {
             write(TIM1_BASE + tim1::PSC, tim1::PSC_DIV_32);
             write(TIM1_BASE + tim1::ARR, TIM1_PERIOD); // 100 Hz period

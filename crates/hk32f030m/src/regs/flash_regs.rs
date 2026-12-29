@@ -29,6 +29,8 @@ pub mod flash {
     pub const AR: u32 = 0x14;
     /// `FLASH_WRPR` offset (`+0x20`): active-low write protection bitmap.
     pub const WRPR: u32 = 0x20;
+    /// `FLASH_ECR` offset (`+0x70`): data EEPROM byte operation control.
+    pub const ECR: u32 = 0x70;
 
     /// First main-flash unlock key written to `FLASH_KEYR`.
     pub const KEY1: u32 = 0x4567_0123;
@@ -64,6 +66,12 @@ pub mod flash {
     pub const CR_STRT: u32 = 1 << 6;
     /// `FLASH_CR.LOCK`: lock main flash controller.
     pub const CR_LOCK: u32 = 1 << 7;
+    /// `FLASH_ECR.BPG` (bit 0): main-flash byte program mode.
+    pub const ECR_BPG: u32 = 1 << 0;
+    /// `FLASH_ECR.EEPROM_ER` (bit 1): data EEPROM byte erase mode.
+    pub const ECR_EEPROM_ER: u32 = 1 << 1;
+    /// `FLASH_ECR.EEPROM_BPG` (bit 2): data EEPROM byte program mode.
+    pub const ECR_EEPROM_BPG: u32 = 1 << 2;
     /// `FLASH_CR` guard mask checked right after unlock:
     /// `LOCK | OPTWRE | OPTER | OPTPG | OBL_LAUNCH`.
     pub const CR_UNSAFE_AFTER_UNLOCK: u32 = CR_LOCK | super::FLASH_CR_FORBIDDEN_MASK;

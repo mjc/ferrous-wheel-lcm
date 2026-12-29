@@ -171,6 +171,12 @@ impl ResetCause {
         }
     }
 
+    /// Return `true` if the previous reset was triggered by software.
+    #[must_use]
+    pub const fn is_soft_reset(self) -> bool {
+        matches!(self, Self::Software)
+    }
+
     /// Return `true` for loader warm resets (`Software` or `IWDG` `Watchdog`).
     #[must_use]
     pub const fn is_warm(self) -> bool {

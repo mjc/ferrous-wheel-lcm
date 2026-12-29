@@ -1,6 +1,49 @@
 //! HK32F030M `IWDG`, `TIM1`, `USART1`, and `SysTick` register definitions and
 //! validated configuration newtypes.
 
+/// Base address of the ADC1 peripheral (`0x4001_2400`).
+#[allow(dead_code)] // HAL is target-only; host tools still compile the register crate.
+pub const ADC1_BASE: u32 = 0x4001_2400;
+
+/// ADC1 register offsets and control/status bits.
+#[allow(dead_code)] // HAL is target-only; host tools still compile the register crate.
+pub mod adc1 {
+    /// `ADC_ISR` offset (`+0x00`): interrupt and status flags.
+    pub const ISR: u32 = 0x00;
+    /// `ADC_CR` offset (`+0x08`): converter control.
+    pub const CR: u32 = 0x08;
+    /// `ADC_CFGR1` offset (`+0x0C`): conversion configuration.
+    pub const CFGR1: u32 = 0x0c;
+    /// `ADC_SMPR` offset (`+0x14`): sample time selection.
+    pub const SMPR: u32 = 0x14;
+    /// `ADC_CHSELR` offset (`+0x28`): channel selection.
+    pub const CHSELR: u32 = 0x28;
+    /// `ADC_DR` offset (`+0x40`): conversion result.
+    pub const DR: u32 = 0x40;
+    /// `ADC_ISR.ADRDY` (bit 0): ADC ready flag.
+    pub const ISR_ADRDY: u32 = 1 << 0;
+    /// `ADC_ISR.EOC` (bit 2): conversion complete flag.
+    pub const ISR_EOC: u32 = 1 << 2;
+    /// `ADC_CR.ADEN` (bit 0): ADC enable.
+    pub const CR_ADEN: u32 = 1 << 0;
+    /// `ADC_CR.ADDIS` (bit 1): ADC disable request.
+    pub const CR_ADDIS: u32 = 1 << 1;
+    /// `ADC_CR.ADSTART` (bit 2): start regular conversion.
+    pub const CR_ADSTART: u32 = 1 << 2;
+    /// `ADC_CR.ADCAL` (bit 31): start calibration.
+    pub const CR_ADCAL: u32 = 1 << 31;
+    /// `ADC_CFGR1.CONT` (bit 13): continuous conversion mode.
+    pub const CFGR1_CONT: u32 = 1 << 13;
+    /// `ADC_SMPR.SMP` (bits 2:0): longest 239.5-cycle sample time.
+    pub const SMPR_239_5_CYCLES: u32 = 0b111;
+    /// Channel selection bit for ADC channel 2 (`PD2` in the board mapping).
+    pub const CHSEL_2: u32 = 1 << 2;
+    /// Channel selection bit for ADC channel 3 (`PD3` in the board mapping).
+    pub const CHSEL_3: u32 = 1 << 3;
+    /// Channel selection bit for ADC channel 4 (`PC4` in the board mapping).
+    pub const CHSEL_4: u32 = 1 << 4;
+}
+
 /// Base address of the Independent Watchdog (`IWDG`, `0x4000_3000`).
 pub const IWDG_BASE: u32 = 0x4000_3000;
 /// Exclusive end of the `IWDG` register block (`0x4000_3400`).
