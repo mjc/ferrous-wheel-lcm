@@ -121,57 +121,75 @@ type FirmwareBinaries = (Vec<u8>, Vec<u8>);
 
 fn build_firmware() -> FirmwareBinaries {
     static BINS: OnceLock<FirmwareBinaries> = OnceLock::new();
+    BINS.get_or_init(|| compile_firmware("lcm-bootloader-emu-cache", "pintv", "pintv"))
+        .clone()
+}
+
+fn build_adv2_bench_firmware() -> FirmwareBinaries {
+    static BINS: OnceLock<FirmwareBinaries> = OnceLock::new();
     BINS.get_or_init(|| {
-        let root = target_root();
-        let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref())
-            .join("lcm-bootloader-emu-cache");
-        for name in ["lcm-bootloader", "lcm-app"] {
-            let status = Command::new("cargo")
-                .current_dir(&root)
-                .args([
-                    "rustc",
-                    "--locked",
-                    "-p",
-                    "lcm-fw",
-                    "--target",
-                    "thumbv6m-none-eabi",
-                    "--release",
-                    "--no-default-features",
-                    "--features",
-                    "pintv",
-                    "--bin",
-                    name,
-                    "--target-dir",
-                ])
-                .arg(&cache)
-                .args(["--", "-Cllvm-args=-inline-threshold=40"])
-                .status()
-                .expect("run cargo rustc for bootloader firmware");
-            assert!(status.success(), "failed to build {name}");
-        }
-        let release = cache.join("thumbv6m-none-eabi/release");
-        for name in ["lcm-bootloader", "lcm-app"] {
-            let elf = release.join(name);
-            let bin = release.join(format!("{name}.bin"));
-            let status = Command::new("arm-none-eabi-objcopy")
-                .args(["-O", "binary"])
-                .arg(&elf)
-                .arg(&bin)
-                .status()
-                .expect("run arm-none-eabi-objcopy");
-            assert!(status.success(), "objcopy failed for {name}");
-        }
-        let bootloader =
-            fs::read(release.join("lcm-bootloader.bin")).expect("read bootloader binary");
-        let app = fs::read(release.join("lcm-app.bin")).expect("read app binary");
-        assert!(
-            bootloader.len() <= BOOTLOADER_SIZE,
-            "lcm-bootloader.bin ({} B) exceeds BOOTLOADER_SIZE ({BOOTLOADER_SIZE} B)",
-            bootloader.len()
-        );
-        (bootloader, app)
+        compile_firmware(
+            "lcm-bootloader-emu-adv2-bench-cache",
+            "pintv,bench-ota",
+            "adv2,bench-ota",
+        )
     })
     .clone()
+}
+
+fn build_adv2_firmware() -> FirmwareBinaries {
+    static BINS: OnceLock<FirmwareBinaries> = OnceLock::new();
+    BINS.get_or_init(|| compile_firmware("lcm-bootloader-emu-adv2-cache", "pintv", "adv2"))
+        .clone()
+}
+
+fn compile_firmware(cache_name: &str, loader: &str, app: &str) -> FirmwareBinaries {
+    let root = target_root();
+    let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref()).join(cache_name);
+    for (name, features) in [("lcm-bootloader", loader), ("lcm-app", app)] {
+        let status = Command::new("cargo")
+            .current_dir(&root)
+            .args([
+                "rustc",
+                "--locked",
+                "-p",
+                "lcm-fw",
+                "--target",
+                "thumbv6m-none-eabi",
+                "--release",
+                "--no-default-features",
+                "--features",
+                features,
+                "--bin",
+                name,
+                "--target-dir",
+            ])
+            .arg(&cache)
+            .args(["--", "-Cllvm-args=-inline-threshold=40"])
+            .status()
+            .expect("run cargo rustc for bootloader firmware");
+        assert!(status.success(), "failed to build {name}");
+    }
+    let release = cache.join("thumbv6m-none-eabi/release");
+    for name in ["lcm-bootloader", "lcm-app"] {
+        let elf = release.join(name);
+        let bin = release.join(format!("{name}.bin"));
+        let status = Command::new("arm-none-eabi-objcopy")
+            .args(["-O", "binary"])
+            .arg(&elf)
+            .arg(&bin)
+            .status()
+            .expect("run arm-none-eabi-objcopy");
+        assert!(status.success(), "objcopy failed for {name}");
+    }
+    let bootloader = fs::read(release.join("lcm-bootloader.bin")).expect("read bootloader binary");
+    let app = fs::read(release.join("lcm-app.bin")).expect("read app binary");
+    assert!(
+        bootloader.len() <= BOOTLOADER_SIZE,
+        "lcm-bootloader.bin ({} B) exceeds BOOTLOADER_SIZE ({BOOTLOADER_SIZE} B)",
+        bootloader.len()
+    );
+    (bootloader, app)
 }
 
 fn vesc_packet(payload: &[u8]) -> Vec<u8> {
@@ -181,8 +199,9 @@ fn vesc_packet(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn parked_refloat_reply() -> Vec<u8> {
-    vesc_packet(&[36, 101, 24, 11, 0, 0, 0, 0, 0, 0, 2, 88, 90, 15, 50])
+fn parked_refloat_reply(voltage: u16) -> Vec<u8> {
+    let [hi, lo] = voltage.to_be_bytes();
+    vesc_packet(&[36, 101, 24, 11, 0, 0, 0, 0, 0, 0, hi, lo, 90, 15, 50])
 }
 
 fn build_flash_image(bootloader: &[u8], app_slot: &[u8; APP_SLOT_SIZE]) -> [u8; FLASH_SIZE] {
@@ -192,57 +211,7 @@ fn build_flash_image(bootloader: &[u8], app_slot: &[u8; APP_SLOT_SIZE]) -> [u8; 
     flash
 }
 
-fn build_adv2_bench_firmware() -> FirmwareBinaries {
-    static BINS: OnceLock<FirmwareBinaries> = OnceLock::new();
-    BINS.get_or_init(|| {
-        let root = target_root();
-        let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref())
-            .join("lcm-bootloader-emu-adv2-bench-cache");
-        for (name, features) in [
-            ("lcm-bootloader", "pintv,bench-ota"),
-            ("lcm-app", "adv2,bench-ota"),
-        ] {
-            let status = Command::new("cargo")
-                .current_dir(&root)
-                .args([
-                    "rustc",
-                    "--locked",
-                    "-p",
-                    "lcm-fw",
-                    "--target",
-                    "thumbv6m-none-eabi",
-                    "--release",
-                    "--no-default-features",
-                    "--features",
-                    features,
-                    "--bin",
-                    name,
-                    "--target-dir",
-                ])
-                .arg(&cache)
-                .args(["--", "-Cllvm-args=-inline-threshold=40"])
-                .status()
-                .expect("run cargo rustc for bench-ota bootloader firmware");
-            assert!(status.success(), "failed to build {name} ({features})");
-        }
-        let release = cache.join("thumbv6m-none-eabi/release");
-        for name in ["lcm-bootloader", "lcm-app"] {
-            let status = Command::new("arm-none-eabi-objcopy")
-                .args(["-O", "binary"])
-                .arg(release.join(name))
-                .arg(release.join(format!("{name}.bin")))
-                .status()
-                .expect("run arm-none-eabi-objcopy");
-            assert!(status.success(), "objcopy failed for {name}");
-        }
-        let bootloader =
-            fs::read(release.join("lcm-bootloader.bin")).expect("read bench bootloader");
-        let app = fs::read(release.join("lcm-app.bin")).expect("read ADV2 bench app");
-        (bootloader, app)
-    })
-    .clone()
-}
-
 mod boot_tests;
+mod display_tests;
 mod machine;
 mod sim_tests;

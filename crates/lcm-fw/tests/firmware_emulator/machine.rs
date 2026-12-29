@@ -22,7 +22,8 @@ pub(super) struct EmuConfig {
     pub(super) reset_csr: u32,
     pub(super) wrpr: u32,
     pub(super) hold_ms: u32,
-    pub(super) app_click_at_poll: Option<usize>,
+    pub(super) app_clicks: &'static [usize],
+    pub(super) decivolts: u16,
     pub(super) eeprom: [u8; EEPROM_BYTES],
     pub(super) sender_image: Option<[u8; APP_SLOT_SIZE]>,
     pub(super) allow_flash_writes: bool,
@@ -43,7 +44,8 @@ impl EmuConfig {
             reset_csr: 0,
             wrpr: BOOTLOADER_WRPR_PROTECTED,
             hold_ms: 1,
-            app_click_at_poll: None,
+            app_clicks: &[],
+            decivolts: 600,
             eeprom: [0xff; EEPROM_BYTES],
             sender_image: None,
             allow_flash_writes: false,
@@ -67,7 +69,11 @@ struct EmuState {
     cut: Option<FlashCut>,
     cut_hit: bool,
     held_ticks: u32,
-    app_click_at_poll: Option<usize>,
+    app_clicks: &'static [usize],
+    decivolts: u16,
+    high_writes: u8,
+    grb: Vec<u8>,
+    bit_count: usize,
     ticks: u32,
     in_app: bool,
     bootloader_min_sp: u64,
@@ -145,6 +151,22 @@ struct EmuState {
 }
 
 impl EmuState {
+    fn finish_pulse(&mut self) {
+        // The driver emits 3 or 8 high writes per bit and holds low to latch.
+        let bit = match std::mem::take(&mut self.high_writes) {
+            0 => return,
+            3 => 0,
+            8 => 1,
+            n => panic!("unexpected WS2812 pulse length {n}"),
+        };
+        if self.bit_count.is_multiple_of(8) {
+            self.grb.push(0);
+        }
+        let byte = self.grb.last_mut().unwrap();
+        *byte = (*byte << 1) | bit;
+        self.bit_count += 1;
+    }
+
     fn queue_rx_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if self.rdr.is_none() {
@@ -183,6 +205,7 @@ pub(super) struct EmuResult {
     pub(super) tim1_ccr2_values: Vec<u32>,
     pub(super) headlight_enables: usize,
     pub(super) ws2812_writes: usize,
+    pub(super) grb: Vec<u8>,
     pub(super) app_led_on_writes: usize,
     pub(super) adc_reads: usize,
     pub(super) eeprom_reads: usize,
@@ -283,7 +306,11 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         cut: cfg.cut,
         cut_hit: false,
         held_ticks: cfg.hold_ms,
-        app_click_at_poll: cfg.app_click_at_poll,
+        app_clicks: cfg.app_clicks,
+        decivolts: cfg.decivolts,
+        high_writes: 0,
+        grb: Vec::new(),
+        bit_count: 0,
         ticks: 0,
         in_app: false,
         bootloader_min_sp: u64::from(sp),
@@ -473,7 +500,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                 return advance_sim_tick(uc, flag & 0x1_0000 != 0);
             } else if addr == u64::from(GPIOC_BASE + GPIO_IDR) {
                 let pressed = if st.in_app {
-                    st.app_click_at_poll == Some(st.refloat_polls)
+                    st.app_clicks.contains(&st.refloat_polls)
                 } else {
                     st.ticks < st.held_ticks
                 };
@@ -782,7 +809,9 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                                 st.app_led_on_writes += 1;
                             }
                         } else if port == GPIOD_BASE && in_app && set_mask & PD4_BIT != 0 {
-                            uc.get_data_mut().ws2812_writes += 1;
+                            let st = uc.get_data_mut();
+                            st.high_writes += 1;
+                            st.ws2812_writes += 1;
                         }
                     }
                     GPIO_BRR => {
@@ -809,7 +838,9 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                                 st.app_led_on_writes += 1;
                             }
                         } else if port == GPIOD_BASE && in_app && val32 & PD4_BIT != 0 {
-                            uc.get_data_mut().ws2812_writes += 1;
+                            let st = uc.get_data_mut();
+                            st.ws2812_writes += 1;
+                            st.finish_pulse();
                         }
                     }
                     GPIO_LCKR => {
@@ -1310,7 +1341,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                     if st.inject_enter_ota_at_poll == Some(st.refloat_polls) {
                         st.queue_rx_bytes(&ENTER_OTA_FRAME);
                     } else {
-                        let reply = parked_refloat_reply();
+                        let reply = parked_refloat_reply(st.decivolts);
                         st.queue_rx_bytes(&reply);
                     }
                     if st.stop_after_refloat_polls == Some(st.refloat_polls) {
@@ -1419,6 +1450,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         tim1_ccr2_values: st.tim1_ccr2_values.clone(),
         headlight_enables: st.headlight_enables,
         ws2812_writes: st.ws2812_writes,
+        grb: st.grb.clone(),
         app_led_on_writes: st.app_led_on_writes,
         adc_reads: st.adc_reads,
         eeprom_reads: st.eeprom_reads,

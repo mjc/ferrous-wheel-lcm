@@ -375,7 +375,7 @@ fn unicorn_click_persists_both_preferences_and_reboot_only_programs_changes() {
         let result = run_unicorn(
             &flash,
             EmuConfig {
-                app_click_at_poll: Some(3),
+                app_clicks: &[3],
                 stop_after_refloat_polls: Some(14),
                 eeprom,
                 ..EmuConfig::cold_boot()
