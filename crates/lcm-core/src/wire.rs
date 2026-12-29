@@ -130,15 +130,7 @@ impl Telemetry {
     #[inline(always)]
     #[must_use]
     pub const fn is_safe_parked_for_shutdown(&self) -> bool {
-        let Source::Refloat {
-            state, handtest, ..
-        } = self.source
-        else {
-            return false;
-        };
-        is_safe_parked_flags(state, self.motion, self.pads.is_clear(), handtest)
-            && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
-            && self.input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
+        self.is_stationary_for_menu() && self.pads.is_clear()
     }
 
     /// Return `true` when this sample is a fresh, stationary Refloat reading

@@ -200,19 +200,26 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         }
 
         let gesture = self.gestures.sample(pressed).event;
-        let fresh = self.telemetry.is_fresh();
-        let locked = self.telemetry.is_locked();
-        let safe = self.telemetry.is_safe_parked();
-        let menu_parked = self.telemetry.is_menu_parked();
-        let (left, right) = self.telemetry.current().filter(|_| fresh).map_or_else(
-            || platform.footpads(),
-            |t| match t.pads {
-                FootpadState::None => (false, false),
-                FootpadState::Left => (true, false),
-                FootpadState::Right => (false, true),
-                FootpadState::Both => (true, true),
-            },
-        );
+        let (locked, safe, menu_parked, fresh_fault, (left, right)) =
+            match self.telemetry.fresh_current() {
+                Some(t) => {
+                    let menu_parked = t.is_stationary_for_menu();
+                    let pads = match t.pads {
+                        FootpadState::None => (false, false),
+                        FootpadState::Left => (true, false),
+                        FootpadState::Right => (false, true),
+                        FootpadState::Both => (true, true),
+                    };
+                    (
+                        is_disabled_refloat(t),
+                        menu_parked && t.pads.is_clear(),
+                        menu_parked,
+                        t.fault.is_some(),
+                        pads,
+                    )
+                }
+                None => (false, false, false, false, platform.footpads()),
+            };
         let mode = if !self.store.prefs.idle_timeout_enabled {
             IdleMode::Active
         } else if imu_poll {
@@ -355,7 +362,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         let buzz = self.buzzer.step(
             duty,
             self.store.prefs.duty_alert_pct,
-            fresh && self.telemetry.current().is_some_and(|t| t.fault.is_some()),
+            fresh_fault,
             self.muted || !self.store.prefs.enable_beep,
             tone,
         );

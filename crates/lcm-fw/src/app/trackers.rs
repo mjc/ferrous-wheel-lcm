@@ -37,35 +37,20 @@ impl TelemetryTracker {
         self.current
     }
 
-    pub(super) const fn is_fresh(&self) -> bool {
-        self.misses == 0
+    pub(super) const fn fresh_current(&self) -> Option<Telemetry> {
+        if self.misses == 0 {
+            self.current
+        } else {
+            None
+        }
     }
 
     /// Return whether an OTA control frame may be accepted right now.
     pub(super) fn allows_enter_ota<const BENCH_OTA: bool>(&self) -> bool {
-        let fresh_parked = self.is_fresh()
-            && self
-                .current
-                .is_some_and(|t| t.is_safe_parked_for_shutdown());
+        let fresh_parked = self
+            .fresh_current()
+            .is_some_and(|t| t.is_safe_parked_for_shutdown());
         fresh_parked || (BENCH_OTA && !self.last_unsafe)
-    }
-
-    /// Return whether the latest fresh telemetry proves Refloat is disabled (locked).
-    pub(super) fn is_locked(&self) -> bool {
-        self.is_fresh() && self.current.is_some_and(is_disabled_refloat)
-    }
-
-    /// Return whether the latest fresh telemetry qualifies for parked button actions.
-    pub(super) fn is_safe_parked(&self) -> bool {
-        self.is_fresh()
-            && self
-                .current
-                .is_some_and(|t| t.is_safe_parked_for_shutdown())
-    }
-
-    /// Return whether the latest fresh telemetry qualifies for stationary menu access.
-    pub(super) fn is_menu_parked(&self) -> bool {
-        self.is_fresh() && self.current.is_some_and(|t| t.is_stationary_for_menu())
     }
 
     /// Ingest one non-IMU poll payload, returning shutdown evidence and any relay command.
