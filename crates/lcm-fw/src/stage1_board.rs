@@ -179,12 +179,12 @@ impl FullPlatform for Platform {
     }
     fn read_adc_channels(&mut self) -> Option<(u16, u16)> {
         let adc = self.adc.as_ref()?;
-        let (a, b) = if cfg!(feature = "adv2") {
-            (AdcChannel::Pd3, AdcChannel::Pc4)
+        let secondary = if cfg!(feature = "adv2") {
+            AdcChannel::Pd3
         } else {
-            (AdcChannel::Pd2, AdcChannel::Pc4)
+            AdcChannel::Pd2
         };
-        Some((adc.read_raw(a)?, adc.read_raw(b)?))
+        Some((adc.read_raw(AdcChannel::Pc4)?, adc.read_raw(secondary)?))
     }
     fn read_eeprom(&mut self, o: u16, b: &mut [u8]) -> bool {
         eeprom::read_bytes(o, b).is_ok()

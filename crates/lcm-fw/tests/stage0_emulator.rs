@@ -494,6 +494,7 @@ struct EmuState {
     tim1_ccr2_values: Vec<u32>,
     // ADC1 state
     adc_cr: u32,
+    adc_cfgr2: u32,
     adc_chselr: u32,
     adc_charge_raw: u16,
     adc_batt_raw: u16,
@@ -571,6 +572,7 @@ struct EmuResult {
     headlight_enables: usize,
     ws2812_writes: usize,
     stage1_led_on_writes: usize,
+    adc_cfgr2: u32,
     adc_calibrated: bool,
     adc_enabled: bool,
     adc_reads: usize,
@@ -705,6 +707,7 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         tim1_enabled: false,
         tim1_ccr2_values: Vec::new(),
         adc_cr: 0,
+        adc_cfgr2: 0,
         adc_chselr: 0,
         adc_charge_raw: cfg.adc_charge_raw,
         adc_batt_raw: cfg.adc_batt_raw,
@@ -859,12 +862,15 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
             } else if addr == ADC1 + u64::from(adc1::CR) {
                 let cr = st.adc_cr;
                 put_u32(uc, addr, cr);
+            } else if addr == ADC1 + u64::from(adc1::CFGR2) {
+                let cfgr2 = st.adc_cfgr2;
+                put_u32(uc, addr, cfgr2);
             } else if addr == ADC1 + u64::from(adc1::DR) {
                 st.adc_reads += 1;
-                let sample = if st.adc_chselr & adc1::CHSEL_4 != 0 {
-                    st.adc_batt_raw
-                } else {
+                let sample = if st.adc_chselr & adc1::CHSEL_2 != 0 {
                     st.adc_charge_raw
+                } else {
+                    st.adc_batt_raw
                 };
                 put_u32(uc, addr, u32::from(sample & 0x0fff));
             } else if addr == FLASH + u64::from(flash::SR) {
@@ -1358,14 +1364,40 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 }
                 let st = uc.get_data_mut();
                 match (addr - ADC1) as u32 {
+                    adc1::CFGR2 => {
+                        if st.adc_cr & adc1::CR_ADEN != 0 {
+                            return fail_hook(
+                                uc,
+                                format!("ADC_CFGR2 written while ADEN=1: {val32:#x}"),
+                            );
+                        }
+                        st.adc_cfgr2 = val32;
+                    }
                     adc1::CR => {
+                        if val32 & adc1::CR_ADDIS != 0 {
+                            st.adc_cr &= !adc1::CR_ADEN;
+                        }
                         if val32 & adc1::CR_ADCAL != 0 {
+                            if st.adc_cr & adc1::CR_ADEN != 0 {
+                                return fail_hook(
+                                    uc,
+                                    "ADC_CR.ADCAL started while ADEN=1".to_owned(),
+                                );
+                            }
+                            if st.adc_cfgr2 & adc1::CFGR2_CKMODE_MASK == 0 {
+                                return fail_hook(
+                                    uc,
+                                    "ADC_CR.ADCAL started without synchronous CKMODE clock"
+                                        .to_owned(),
+                                );
+                            }
                             st.adc_calibrated = true;
                         }
                         if val32 & adc1::CR_ADEN != 0 {
                             st.adc_enabled = true;
+                            st.adc_cr |= adc1::CR_ADEN;
                         }
-                        st.adc_cr = val32 & !(adc1::CR_ADCAL | adc1::CR_ADSTART);
+                        st.adc_cr &= !(adc1::CR_ADCAL | adc1::CR_ADSTART | adc1::CR_ADDIS);
                     }
                     adc1::CHSELR => st.adc_chselr = val32,
                     _ => {}
@@ -1753,6 +1785,7 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         headlight_enables: st.headlight_enables,
         ws2812_writes: st.ws2812_writes,
         stage1_led_on_writes: st.stage1_led_on_writes,
+        adc_cfgr2: st.adc_cfgr2,
         adc_calibrated: st.adc_calibrated,
         adc_enabled: st.adc_enabled,
         adc_reads: st.adc_reads,
@@ -1822,6 +1855,11 @@ fn assert_stage1_running_cleanly(res: &EmuResult) {
     assert!(
         res.stage1_led_on_writes > 0,
         "Stage 1 did not drive status LED PA1"
+    );
+    assert_eq!(
+        res.adc_cfgr2 & adc1::CFGR2_CKMODE_MASK,
+        adc1::CFGR2_CKMODE_PCLK_DIV4,
+        "Stage 1 must configure ADC1 synchronous PCLK/4 clock before calibration"
     );
     assert!(
         res.adc_calibrated && res.adc_enabled,

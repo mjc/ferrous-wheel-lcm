@@ -11,23 +11,23 @@ pub struct Adc1Ready {
     _private: (),
 }
 
-/// A supported single-ended ADC1 input channel.
+/// A supported single-ended ADC1 input channel on HK32F030MF4P6 TSSOP-20.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdcChannel {
-    /// ADC channel 2, mapped to `PD2` by the board.
-    Pd2,
-    /// ADC channel 3, mapped to `PD3` by the board.
-    Pd3,
-    /// ADC channel 4, mapped to `PC4` by the board.
+    /// ADC channel 2 (`AIN2`), mapped to `PC4` (TSSOP-20 pin 14).
     Pc4,
+    /// ADC channel 3 (`AIN3`), mapped to `PD3` (TSSOP-20 pin 20).
+    Pd3,
+    /// ADC channel 4 (`AIN4`), mapped to `PD2` (TSSOP-20 pin 19).
+    Pd2,
 }
 
 impl AdcChannel {
     const fn selection(self) -> u32 {
         match self {
-            Self::Pd2 => adc1::CHSEL_2,
+            Self::Pc4 => adc1::CHSEL_2,
             Self::Pd3 => adc1::CHSEL_3,
-            Self::Pc4 => adc1::CHSEL_4,
+            Self::Pd2 => adc1::CHSEL_4,
         }
     }
 }
@@ -39,10 +39,29 @@ impl Adc1Ready {
         // SAFETY: enable ADC1's APB2 clock before accessing its register block.
         unsafe { modify(RCC_BASE + rcc::APB2ENR, 0, rcc::APB2ENR_ADC1) };
         let cr = ADC1_BASE + adc1::CR;
-        // Clear any stale enable state and calibrate while disabled.
+        // Disable an already-enabled converter via `ADDIS` (clearing `ADEN` directly is a no-op).
         // SAFETY: ADC1_CR belongs to this initialization path.
+        if unsafe { read(cr) } & adc1::CR_ADEN != 0 {
+            // SAFETY: writing ADDIS requests a hardware disable when ADEN == 1.
+            unsafe { modify(cr, 0, adc1::CR_ADDIS) };
+            let mut remaining = ADC_TIMEOUT;
+            // SAFETY: ADC1_CR.ADEN clears in hardware once the disable finishes.
+            while unsafe { read(cr) } & adc1::CR_ADEN != 0 {
+                if remaining == 0 {
+                    return None;
+                }
+                remaining -= 1;
+                cortex_m::asm::nop();
+            }
+        }
+        // Select synchronous `PCLK / 4` (8 MHz at 32 MHz PCLK) while disabled, then calibrate.
+        // SAFETY: ADC1 is disabled (`ADEN == 0`), so `CFGR2.CKMODE` and `CR.ADCAL` are writable.
         unsafe {
-            modify(cr, adc1::CR_ADEN, 0);
+            modify(
+                ADC1_BASE + adc1::CFGR2,
+                adc1::CFGR2_CKMODE_MASK,
+                adc1::CFGR2_CKMODE_PCLK_DIV4,
+            );
             modify(cr, 0, adc1::CR_ADCAL);
         }
         let mut remaining = ADC_TIMEOUT;
@@ -55,13 +74,18 @@ impl Adc1Ready {
             cortex_m::asm::nop();
         }
         // Longest sample window is used for the board's external analog sources.
-        // SAFETY: ADC1 sampling-time register is valid while converter is disabled.
+        // Wait >= 4 ADC clock cycles (>= 16 HCLK cycles at PCLK/4) after ADCAL clears before ADEN.
+        // SAFETY: ADC1 sampling-time and config registers are valid while converter is disabled.
         unsafe {
             write(ADC1_BASE + adc1::SMPR, adc1::SMPR_239_5_CYCLES);
             modify(ADC1_BASE + adc1::CFGR1, adc1::CFGR1_CONT, 0);
             write(ADC1_BASE + adc1::ISR, adc1::ISR_ADRDY | adc1::ISR_EOC);
-            modify(cr, 0, adc1::CR_ADEN);
         }
+        for _ in 0..16 {
+            cortex_m::asm::nop();
+        }
+        // SAFETY: calibration finished and >= 4 ADC cycles have elapsed.
+        unsafe { modify(cr, 0, adc1::CR_ADEN) };
         remaining = ADC_TIMEOUT;
         // SAFETY: ADC1_ISR is readable and ADRDY is set once enabled.
         while unsafe { read(ADC1_BASE + adc1::ISR) } & adc1::ISR_ADRDY == 0 {
