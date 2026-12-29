@@ -7,23 +7,23 @@
 use embedded_hal::delay::DelayNs;
 use hk32f030m::EepromRegion;
 use hk32f030m::hal::{
-    clock::BootPeripherals, eeprom, iwdg::Watchdog, system, tim1::Pwm100Hz, time::MillisecondTick,
-    usart::Uart1Ready,
+    clock::BootPeripherals, eeprom, iwdg::Watchdog, system, tim1::Pwm100Hz, usart::Uart1Ready,
 };
 use lcm_core::Headlight;
 
 use crate::app::{App, AppAction, Platform};
 use crate::board::{
-    Buzzer, PowerButton, PowerLatch, SelectedBoard, StatusLed, TX_TIMEOUT_MS, drain_rx,
+    Buzzer, FrameClock, PowerButton, PowerLatch, SelectedBoard, StatusLed, TX_TIMEOUT_MS, drain_rx,
     receive_short_frame, set_headlights, show_pixels, write_bytes_timeout,
 };
 use crate::signal::{ActiveInput, ActiveOutput};
 
 const RX_TIMEOUT_MS: u32 = 30;
+const _: () = assert!(RX_TIMEOUT_MS + TX_TIMEOUT_MS < crate::power::IDLE_TICK_MS);
 
 struct BoardPlatform {
     uart: Uart1Ready,
-    tick: MillisecondTick,
+    clock: FrameClock,
     pwm: Pwm100Hz,
 }
 
@@ -34,10 +34,10 @@ impl Platform for BoardPlatform {
 
     fn exchange_uart_frame(&mut self, tx: &[u8], rx: &mut [u8]) -> Option<usize> {
         drain_rx(&self.uart);
-        if !write_bytes_timeout(&self.uart, &self.tick, tx, TX_TIMEOUT_MS) {
+        if !write_bytes_timeout(&self.uart, &mut self.clock, tx, TX_TIMEOUT_MS) {
             return None;
         }
-        receive_short_frame(&self.uart, &self.tick, rx, RX_TIMEOUT_MS)
+        receive_short_frame(&self.uart, &mut self.clock, rx, RX_TIMEOUT_MS)
     }
 
     fn set_headlights(&mut self, level: Headlight) {
@@ -52,8 +52,12 @@ impl Platform for BoardPlatform {
         StatusLed::default().set_active(on);
     }
 
+    fn finish_frame(&mut self) {
+        self.clock.finish();
+    }
+
     fn delay_ms(&mut self, ms: u32) {
-        self.tick.delay_ms(ms);
+        self.clock.tick.delay_ms(ms);
     }
 
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]) {
@@ -83,7 +87,7 @@ impl Platform for BoardPlatform {
     }
 
     fn enter_ota(&mut self) {
-        self.tick.delay_ms(2);
+        self.clock.tick.delay_ms(2);
         system::sys_reset()
     }
 
@@ -113,7 +117,7 @@ pub fn run_app() -> ! {
     let pwm = inherited.start_pwm();
     let mut platform = BoardPlatform {
         uart: inherited.uart1,
-        tick: inherited.tick,
+        clock: FrameClock::new(inherited.tick),
         pwm,
     };
     let mut app = App::<SelectedBoard, { cfg!(feature = "bench-ota") }>::new(&mut platform);

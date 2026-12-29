@@ -193,7 +193,7 @@ fn starts_and_pets_watchdog_and_delays_loop() {
         AppAction::Continue
     );
     assert_eq!(p.pets, 1);
-    assert_eq!(p.delay, LOOP_DELAY_MS);
+    assert_eq!(p.delay, crate::power::IDLE_TICK_MS);
 }
 #[test]
 fn refloat_embedded_relay_is_park_guarded_and_raw_outer_relay_is_ignored() {
@@ -527,6 +527,9 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
             }
             IdleMode::Off => {
                 assert_eq!(step, AppAction::Shutdown);
+                // Frame 7936 is an IMU slot, so warning starts on 7937.
+                // A further fourteen frames include the full warning interval.
+                assert_eq!(p.pets, 7951);
                 saw_shutdown = true;
                 break;
             }
@@ -573,7 +576,7 @@ fn preview_and_output_paths_drive_buzzer_led_and_refloat_charging_display() {
     assert!(p.pixels.iter().any(|pixel| *pixel != [0; 3]));
     assert!(p.buzz);
     assert!(p.led);
-    assert_eq!(p.delay, LOOP_DELAY_MS);
+    assert_eq!(p.delay, crate::power::IDLE_TICK_MS);
 }
 #[test]
 fn framed_remote_shutdown_is_blocked_while_riding() {

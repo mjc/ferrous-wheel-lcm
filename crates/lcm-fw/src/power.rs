@@ -6,7 +6,7 @@ use lcm_core::Telemetry;
 
 /// Number of consecutive fresh parked samples required after button release.
 const SHUTDOWN_HOLD_SAMPLES: u8 = 31;
-/// Nominal foreground loop period (`POLL_TIMEOUT_MS` + `LOOP_DELAY_MS`, in `ms`).
+/// Target foreground period in milliseconds, including UART waits.
 pub const IDLE_TICK_MS: u32 = 76;
 /// Duration in [`IdleMode::Active`] before entering [`IdleMode::Parked`] (~4 s).
 pub const IDLE_ACTIVE_TICKS: u16 = 53;
@@ -29,13 +29,6 @@ pub const IDLE_OFF_AT: u16 = IDLE_SHUTDOWN_AT + IDLE_SHUTDOWN_WARN_TICKS;
 const _: () = {
     assert!(IDLE_DOZING_AT == 51 << 5);
     assert!(IDLE_SHUTDOWN_AT == 248 << 5);
-    let mut warn_ms = 0u32;
-    let mut i = 0u16;
-    while i < IDLE_SHUTDOWN_WARN_TICKS {
-        warn_ms += IDLE_TICK_MS;
-        i += 1;
-    }
-    assert!(warn_ms >= 1_000);
 };
 
 /// Tiered idle auto-shutdown mode (`Active -> Parked -> Dozing -> ShuttingDown -> Off`).
@@ -90,16 +83,6 @@ impl IdleTimer {
     #[must_use]
     pub const fn ticks(self) -> u16 {
         self.ticks
-    }
-
-    /// Process button activity on a scheduled non-telemetry tick (e.g. IMU poll):
-    /// a button press immediately resets the idle timer to [`IdleMode::Active`],
-    /// while a released button pauses without advancing toward shutdown.
-    pub fn observe_button_without_poll(&mut self, pressed: bool) -> IdleMode {
-        if pressed {
-            self.ticks = 0;
-        }
-        self.mode()
     }
 
     /// Advance the idle timer on a scheduled non-telemetry slot (e.g. IMU poll)

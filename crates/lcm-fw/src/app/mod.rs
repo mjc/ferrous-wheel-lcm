@@ -26,7 +26,6 @@ use crate::{
     power::{IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
 };
 
-const LOOP_DELAY_MS: u32 = 51;
 const SHUTDOWN_CHIRP_MS: u32 = 50;
 const STALE_TIMEOUT_TICKS: u8 = 20;
 
@@ -54,7 +53,12 @@ pub trait Platform {
     fn set_buzzer(&mut self, active: bool);
     /// Set the active high status indicator LED.
     fn set_status_led(&mut self, on: bool);
-    /// Delay the foreground loop.
+    /// Wait out the part of the current period left after polling the ESC.
+    /// A simulated exchange takes no time unless the platform overrides this.
+    fn finish_frame(&mut self) {
+        self.delay_ms(crate::power::IDLE_TICK_MS);
+    }
+    /// Wait for a fixed interval, independent of the current frame.
     fn delay_ms(&mut self, ms: u32);
     /// Write ten RGB status pixels.
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]);
@@ -187,7 +191,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         let mode = if !self.store.prefs.idle_timeout_enabled {
             IdleMode::Active
         } else if imu_poll {
-            self.idle.observe_button_without_poll(pressed)
+            self.idle.observe_imu_slot(pressed, safe)
         } else {
             self.idle.update(pressed, evidence)
         };
@@ -242,7 +246,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 },
         );
         self.store.flush(platform);
-        platform.delay_ms(LOOP_DELAY_MS);
+        platform.finish_frame();
         AppAction::Continue
     }
 

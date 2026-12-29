@@ -93,6 +93,7 @@ struct EmuState {
     iwdg_initial_reload_seen: bool,
     iwdg_ticks_remaining: u32,
     app_iwdg_pets: usize,
+    periods_ms: Vec<u32>,
     power_off_iwdg_pets: usize,
     // GPIO & board state
     lckr: HashMap<u64, Vec<u32>>,
@@ -193,6 +194,7 @@ pub(super) struct EmuResult {
     pub(super) iwdg_sr_cleared_seen: bool,
     pub(super) iwdg_initial_reload_seen: bool,
     pub(super) app_iwdg_pets: usize,
+    pub(super) periods_ms: Vec<u32>,
     pub(super) power_off_iwdg_pets: usize,
     pub(super) power_latched: bool,
     pub(super) power_off_seen: bool,
@@ -329,6 +331,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         iwdg_initial_reload_seen: false,
         iwdg_ticks_remaining: IWDG_SIM_RELOAD_TICKS,
         app_iwdg_pets: 0,
+        periods_ms: Vec::new(),
         power_off_iwdg_pets: 0,
         lckr,
         lckr_reads: HashMap::new(),
@@ -922,6 +925,9 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                         }
                         st.iwdg_initial_reload_seen = true;
                     }
+                    if in_app && !st.power_off_seen && st.app_iwdg_pets > 0 {
+                        st.periods_ms.push(IWDG_SIM_RELOAD_TICKS - st.iwdg_ticks_remaining);
+                    }
                     st.iwdg_ticks_remaining = IWDG_SIM_RELOAD_TICKS;
                     if st.power_off_seen {
                         st.power_off_iwdg_pets += 1;
@@ -1438,6 +1444,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         iwdg_sr_cleared_seen: st.iwdg_sr_cleared_seen,
         iwdg_initial_reload_seen: st.iwdg_initial_reload_seen,
         app_iwdg_pets: st.app_iwdg_pets,
+        periods_ms: st.periods_ms.clone(),
         power_off_iwdg_pets: st.power_off_iwdg_pets,
         power_latched: st.power_latched,
         power_off_seen: st.power_off_seen,

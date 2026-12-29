@@ -179,13 +179,40 @@ pub fn drain_rx(uart: &Uart1Ready) {
     }
 }
 
+/// One timebase for UART deadlines and the remaining display period.
+/// COUNTFLAG only records one wrap while unpolled. Long blocking work (e.g.
+/// EEPROM programming) can lengthen a frame, never create catch-up frames.
+pub(crate) struct FrameClock {
+    pub(crate) tick: MillisecondTick,
+    elapsed: u32,
+}
+
+impl FrameClock {
+    pub(crate) fn new(tick: MillisecondTick) -> Self {
+        Self { tick, elapsed: 0 }
+    }
+
+    fn tick(&mut self) -> bool {
+        let wrapped = self.tick.tick();
+        self.elapsed += u32::from(wrapped);
+        wrapped
+    }
+
+    pub(crate) fn finish(&mut self) {
+        // Keep the phase of the inherited millisecond timer across frames.
+        self.tick
+            .wait_ms_ticks(crate::power::IDLE_TICK_MS.saturating_sub(self.elapsed));
+        self.elapsed = 0;
+    }
+}
+
 /// Transmit `bytes` over `USART1` using a bounded `SysTick` timeout.
 ///
 /// Returns `false` if `TXE` stalls past `timeout_ms` ticks.
 #[inline(never)]
-pub fn write_bytes_timeout(
+pub(crate) fn write_bytes_timeout(
     uart: &Uart1Ready,
-    tick: &MillisecondTick,
+    clock: &mut FrameClock,
     bytes: &[u8],
     mut timeout_ms: u32,
 ) -> bool {
@@ -194,7 +221,7 @@ pub fn write_bytes_timeout(
             if timeout_ms == 0 {
                 return false;
             }
-            if tick.tick() {
+            if clock.tick() {
                 timeout_ms -= 1;
             }
         }
@@ -205,9 +232,9 @@ pub fn write_bytes_timeout(
 /// Receive one short VESC frame (`0x02 <len> <payload> <crc16_be> 0x03`) from
 /// `USART1` within `timeout_ms` 1 ms SysTick ticks.
 #[inline(never)]
-pub fn receive_short_frame(
+pub(crate) fn receive_short_frame(
     uart: &Uart1Ready,
-    tick: &MillisecondTick,
+    clock: &mut FrameClock,
     buf: &mut [u8],
     mut timeout_ms: u32,
 ) -> Option<usize> {
@@ -216,7 +243,7 @@ pub fn receive_short_frame(
     }
     let mut used = 0;
     while timeout_ms != 0 {
-        if tick.tick() {
+        if clock.tick() {
             timeout_ms -= 1;
         }
         let byte = match uart.poll_rx() {
