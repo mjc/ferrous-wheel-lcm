@@ -276,7 +276,7 @@ fn classify_battery_bar(percent: Percent, parked: bool) -> BarPattern {
         BATTERY_AMBER_MIN_PCT..=BATTERY_AMBER_MAX_PCT => BarColor::Amber,
         _ => BarColor::White,
     };
-    let (full, rem) = vesc_math::div_rem_permille_by_10(u16::from(percent));
+    let (full, rem) = vesc_math::div_rem_const_u8::<10>(percent);
     BarPattern::Gauge {
         count: usize::from(full),
         lead_q16: NonZeroU16::new(u16::from(rem) * TENTH_Q16),

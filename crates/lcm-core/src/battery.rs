@@ -1,6 +1,7 @@
 //! Fixed point battery percentage and load sag estimate.
 
 use vesc_protocol::{BeReader, BeWriter};
+use vesc_units::{CentiampCurrent, MilliohmResistance};
 
 use crate::{Board, Decivolts, Percent};
 
@@ -84,14 +85,47 @@ pub struct BatteryEstimator {
     filtered_dv: Option<u16>,
 }
 
-const fn series_and_resistance(board: Board) -> (u8, u16) {
+const MAX_SAG_CURRENT_CA: u32 = 5_000;
+const R_180_MOHM: MilliohmResistance = MilliohmResistance::from_milliohms(180);
+const R_220_MOHM: MilliohmResistance = MilliohmResistance::from_milliohms(220);
+const R_240_MOHM: MilliohmResistance = MilliohmResistance::from_milliohms(240);
+const R_260_MOHM: MilliohmResistance = MilliohmResistance::from_milliohms(260);
+
+const fn u16_to_u32(v: u16) -> u32 {
+    let [lo, hi] = v.to_le_bytes();
+    u32::from_le_bytes([lo, hi, 0, 0])
+}
+
+/// Pack internal resistance used for load-sag compensation.
+#[must_use]
+pub const fn pack_resistance(board: Board) -> MilliohmResistance {
     match board {
-        Board::PintV | Board::Xrv => (15, 180),
-        Board::Gtv => (18, 220),
-        Board::AdvP42a => (20, 240),
-        Board::AdvDg40 => (20, 260),
-        Board::Adv2 => (20, 180),
+        Board::PintV | Board::Xrv | Board::Adv2 => R_180_MOHM,
+        Board::Gtv => R_220_MOHM,
+        Board::AdvP42a => R_240_MOHM,
+        Board::AdvDg40 => R_260_MOHM,
     }
+}
+
+#[inline]
+const fn sag_drop_mag_dv(board: Board, current: CentiampCurrent) -> u16 {
+    // Compile-time reduced ratios (`9/500`, `11/500`, `3/125`, `13/500`) stay
+    // well below 150 dV at 50 A while avoiding the general `u32 / 10_000` path.
+    let mag = current.abs_clamped::<MAX_SAG_CURRENT_CA>();
+    let dv = match board {
+        Board::PintV | Board::Xrv | Board::Adv2 => {
+            mag.scale_ratio_floor::<{ u16_to_u32(R_180_MOHM.as_milliohms()) }, 10_000>()
+        }
+        Board::Gtv => mag.scale_ratio_floor::<{ u16_to_u32(R_220_MOHM.as_milliohms()) }, 10_000>(),
+        Board::AdvP42a => {
+            mag.scale_ratio_floor::<{ u16_to_u32(R_240_MOHM.as_milliohms()) }, 10_000>()
+        }
+        Board::AdvDg40 => {
+            mag.scale_ratio_floor::<{ u16_to_u32(R_260_MOHM.as_milliohms()) }, 10_000>()
+        }
+    };
+    let [lo, hi, _, _] = dv.to_le_bytes();
+    u16::from_le_bytes([lo, hi])
 }
 
 const fn ema_step(current: u16, target: u16) -> u16 {
@@ -121,15 +155,16 @@ impl BatteryEstimator {
         input_centiamps: i32,
         custom_curve: Option<&CustomCurve>,
     ) -> BatteryEstimate {
-        let (_board_series, resistance_milliohms) = series_and_resistance(board);
-        let magnitude = input_centiamps.unsigned_abs().min(5000);
-        let product = magnitude * u32::from(resistance_milliohms);
-        let drop = u16::try_from(vesc_math::div_u32_by_10_000(product).min(150)).unwrap_or(150);
-        let terminal = decivolts.get();
-        let compensated = if input_centiamps >= 0 {
-            terminal.saturating_add(drop)
-        } else {
+        let current = CentiampCurrent::from_centiamps(input_centiamps);
+        let drop = sag_drop_mag_dv(board, current);
+        let terminal = decivolts
+            .as_decivolt_voltage()
+            .as_decivolts()
+            .cast_unsigned();
+        let compensated = if current.is_negative() {
             terminal.saturating_sub(drop)
+        } else {
+            terminal.saturating_add(drop)
         };
         let filtered_dv = match self.filtered_dv {
             None => compensated,
@@ -196,6 +231,35 @@ mod tests {
         let under_load = e.update(Board::PintV, dv(580), 1000, None);
         assert!(under_load.filtered_dv > 580);
         assert!(under_load.filtered_dv < first.filtered_dv);
+    }
+    #[test]
+    fn pack_resistance_and_sag_bounds_match_signed_currents() {
+        assert_eq!(pack_resistance(Board::PintV).as_milliohms(), 180);
+        assert_eq!(pack_resistance(Board::Xrv).as_milliohms(), 180);
+        assert_eq!(pack_resistance(Board::Gtv).as_milliohms(), 220);
+        assert_eq!(pack_resistance(Board::AdvP42a).as_milliohms(), 240);
+        assert_eq!(pack_resistance(Board::AdvDg40).as_milliohms(), 260);
+        assert_eq!(pack_resistance(Board::Adv2).as_milliohms(), 180);
+
+        let discharge_50a = BatteryEstimator::default()
+            .update(Board::AdvDg40, dv(600), 5_000, None)
+            .filtered_dv;
+        let discharge_clamped = BatteryEstimator::default()
+            .update(Board::AdvDg40, dv(600), i32::MAX, None)
+            .filtered_dv;
+        assert_eq!(discharge_50a, 730);
+        assert_eq!(discharge_clamped, 730);
+
+        let regen_clamped = BatteryEstimator::default()
+            .update(Board::AdvDg40, dv(600), i32::MIN, None)
+            .filtered_dv;
+        assert_eq!(regen_clamped, 470);
+        assert_eq!(
+            BatteryEstimator::default()
+                .update(Board::AdvDg40, dv(10), i32::MIN, None)
+                .filtered_dv,
+            0
+        );
     }
     #[test]
     fn custom_curve_and_alert_thresholds_are_used() {

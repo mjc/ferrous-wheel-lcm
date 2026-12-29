@@ -1157,6 +1157,7 @@ dependencies = [
  "refloat-protocol",
  "vesc-math",
  "vesc-protocol",
+ "vesc-units",
  "vescpkg-client",
 ]
 
