@@ -168,8 +168,20 @@ impl BoardProfile for Adv2 {
     const BOARD: Board = Board::Adv2;
 }
 
+/// Compact integer-only status-bar animations and special display patterns.
+pub mod anim;
+/// Voltage filtering, load-sag compensation, and custom battery curve estimation.
+pub mod battery;
 mod display;
 pub use display::{Display, Headlight, HeadlightDrive, Lights};
+/// Smooth headlight PWM fader, direction crossfade, and remote brightness tracking.
+pub mod fader;
+/// Fixed-point VESC `COMM_GET_IMU_DATA` decoder and lift/roll orientation tracking.
+pub mod imu;
+/// CRC-16-protected persistent user preferences and animation slot assignments.
+pub mod prefs;
+/// Safe Refloat light-control and remote power relay command decoder.
+pub mod relay;
 mod wire;
 pub use wire::{
     Decivolts, Error, FootpadState, LcmBrightness, Link, Motion, Percent, RefloatFlags,

@@ -341,10 +341,10 @@ impl Link {
         Ok(())
     }
 
-    /// Accept one matching reply. A corrupt packet leaves the slot pending.
-    #[inline(never)]
-    pub fn receive(&mut self, frame: &[u8]) -> Result<Option<Telemetry>, Error> {
-        let body = frame_body(frame)?;
+    /// Accept one matching short-frame payload whose framing and CRC-16 were
+    /// already verified by the caller.
+    #[inline(always)]
+    pub fn receive_body(&mut self, body: &[u8]) -> Result<Option<Telemetry>, Error> {
         if body.first() == Some(&VALUES) {
             let sample = decode_values(body)?;
             self.accept_source(PendingSource::Vesc, false)?;
@@ -360,6 +360,12 @@ impl Link {
                 Ok(Some(telemetry_from_refloat(&sample)))
             }
         }
+    }
+
+    /// Accept one matching reply. A corrupt packet leaves the slot pending.
+    #[inline(never)]
+    pub fn receive(&mut self, frame: &[u8]) -> Result<Option<Telemetry>, Error> {
+        self.receive_body(frame_body(frame)?)
     }
 
     /// Accept one matching reply and report whether it is a parked Refloat
