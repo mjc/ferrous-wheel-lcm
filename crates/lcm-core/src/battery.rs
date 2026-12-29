@@ -124,8 +124,7 @@ impl BatteryEstimator {
         let (_board_series, resistance_milliohms) = series_and_resistance(board);
         let magnitude = input_centiamps.unsigned_abs().min(5000);
         let product = magnitude * u32::from(resistance_milliohms);
-        let drop =
-            u16::try_from(vescpkg_rs_units::div_u32_by_10_000(product).min(150)).unwrap_or(150);
+        let drop = u16::try_from(vesc_math::div_u32_by_10_000(product).min(150)).unwrap_or(150);
         let terminal = decivolts.get();
         let compensated = if input_centiamps >= 0 {
             terminal.saturating_add(drop)

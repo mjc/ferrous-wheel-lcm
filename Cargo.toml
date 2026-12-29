@@ -7,12 +7,12 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 proptest = "1.12"
-vescpkg-client = { git = "https://github.com/mjc/vesc-rust", rev = "d8215ac042db8b3921b39017149e0b7acbed11ca" }
-refloat-protocol = { git = "https://github.com/mjc/vesc-rust", rev = "d8215ac042db8b3921b39017149e0b7acbed11ca" }
-vesc-protocol = { git = "https://github.com/mjc/vesc-rust", rev = "d8215ac042db8b3921b39017149e0b7acbed11ca" }
-vescpkg-build-support = { git = "https://github.com/mjc/vesc-rust", rev = "d8215ac042db8b3921b39017149e0b7acbed11ca" }
-vescpkg-rs = { git = "https://github.com/mjc/vesc-rust", rev = "d8215ac042db8b3921b39017149e0b7acbed11ca" }
-vescpkg-rs-units = { git = "https://github.com/mjc/vesc-rust", rev = "d8215ac042db8b3921b39017149e0b7acbed11ca", default-features = false }
+vescpkg-client = { git = "https://github.com/mjc/vesc-rust", rev = "0f0ba9dd313f7a03c343467dbd92ec1acf36f7db" }
+refloat-protocol = { git = "https://github.com/mjc/vesc-rust", rev = "0f0ba9dd313f7a03c343467dbd92ec1acf36f7db" }
+vesc-protocol = { git = "https://github.com/mjc/vesc-rust", rev = "0f0ba9dd313f7a03c343467dbd92ec1acf36f7db" }
+vescpkg-build-support = { git = "https://github.com/mjc/vesc-rust", rev = "0f0ba9dd313f7a03c343467dbd92ec1acf36f7db" }
+vescpkg-rs = { git = "https://github.com/mjc/vesc-rust", rev = "0f0ba9dd313f7a03c343467dbd92ec1acf36f7db" }
+vesc-math = { git = "https://github.com/mjc/vesc-rust", rev = "0f0ba9dd313f7a03c343467dbd92ec1acf36f7db", default-features = false }
 
 [workspace.lints.rust]
 missing_docs = "warn"

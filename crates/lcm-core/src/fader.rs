@@ -1,7 +1,7 @@
 //! Compact headlight ramping and remote/local brightness arbitration.
 use core::num::NonZeroU8;
 
-use vescpkg_rs_units::slew_toward_i8;
+use vesc_math::slew_toward_i8;
 
 use crate::anim::tri_wave;
 use crate::{Headlight, LcmBrightness, Percent};

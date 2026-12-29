@@ -12,7 +12,7 @@ workspace = true
 lcm-protocol = { path = "../lcm-protocol" }
 refloat-protocol = { workspace = true }
 vesc-protocol = { workspace = true }
-vescpkg-rs-units = { workspace = true }
+vesc-math = { workspace = true }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 proptest.workspace = true

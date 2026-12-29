@@ -42,17 +42,17 @@ pub fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
 
 #[inline(always)]
 pub(crate) fn div_by_10(value: u8) -> u8 {
-    vescpkg_rs_units::percent_floor_from_permille(u16::from(value))
+    vesc_math::percent_floor_from_permille(u16::from(value))
 }
 
 #[inline(always)]
 pub(super) fn rem_by_10(value: u8) -> u8 {
-    vescpkg_rs_units::div_rem_permille_by_10(u16::from(value)).1
+    vesc_math::div_rem_permille_by_10(u16::from(value)).1
 }
 
 #[inline(always)]
 pub(super) fn ceil_div_by_10(value: u8) -> u8 {
-    let (quot, rem) = vescpkg_rs_units::div_rem_permille_by_10(u16::from(value));
+    let (quot, rem) = vesc_math::div_rem_permille_by_10(u16::from(value));
     quot + u8::from(rem != 0)
 }
 
