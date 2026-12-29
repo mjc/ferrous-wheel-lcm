@@ -60,27 +60,43 @@ impl TelemetryAccess {
     }
 }
 
-/// Sticky bench-OTA guard that stays blocked after an unsafe sample until a
-/// fresh safe-parked Refloat reading arrives.
+/// Sticky safety guard across unconfirmed (`Missing`) telemetry frames.
+///
+/// - `Clear`: initial state or fresh parked Refloat/FOB telemetry; allows both
+///   bench OTA and missing-telemetry manual shutdown.
+/// - `ManualShutdownOnly`: fresh stationary generic VESC fallback (no Refloat/FOB);
+///   allows missing-telemetry manual shutdown while still blocking bench OTA.
+/// - `Blocked`: active riding, charging, footpads, handtest, or moving/loaded VESC;
+///   blocks both bench OTA and missing-telemetry manual shutdown until parked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BenchOtaGuard {
+enum SafetyGuard {
     Clear,
-    BlockedUntilParked,
+    ManualShutdownOnly,
+    Blocked,
 }
 
-impl BenchOtaGuard {
-    const fn from_access(access: TelemetryAccess) -> Self {
+impl SafetyGuard {
+    const fn from_fresh(access: TelemetryAccess, vesc_parked: bool) -> Self {
         if access.allows_parked_actions() {
             Self::Clear
+        } else if vesc_parked {
+            Self::ManualShutdownOnly
         } else {
-            Self::BlockedUntilParked
+            Self::Blocked
         }
     }
 
     const fn allows_bench_ota(self) -> bool {
         match self {
             Self::Clear => true,
-            Self::BlockedUntilParked => false,
+            Self::ManualShutdownOnly | Self::Blocked => false,
+        }
+    }
+
+    const fn allows_missing_shutdown(self) -> bool {
+        match self {
+            Self::Clear | Self::ManualShutdownOnly => true,
+            Self::Blocked => false,
         }
     }
 }
@@ -129,18 +145,17 @@ pub(super) struct FreshInput {
     pub(super) fault: bool,
 }
 
-/// Freshness-tracked Refloat/VESC telemetry with sticky bench-OTA riding guard.
+/// Freshness-tracked Refloat/VESC telemetry with sticky riding guard.
 ///
 /// Module-private invariants maintained by [`Self::observe_poll`]:
 /// - `current.is_some()` iff `freshness` is [`SampleFreshness::Fresh`] or
 ///   [`SampleFreshness::Cached`].
-/// - Whenever `freshness` is `Fresh(access)`, `guard` matches
-///   `BenchOtaGuard::from_access(access)`.
+/// - Whenever `freshness` is `Fresh(access)`, `guard` reflects that sample.
 pub(super) struct TelemetryTracker {
     link: Link,
     current: Option<Telemetry>,
     freshness: SampleFreshness,
-    guard: BenchOtaGuard,
+    guard: SafetyGuard,
 }
 
 impl TelemetryTracker {
@@ -149,7 +164,7 @@ impl TelemetryTracker {
             link: Link::default(),
             current: None,
             freshness: SampleFreshness::Unavailable,
-            guard: BenchOtaGuard::Clear,
+            guard: SafetyGuard::Clear,
         }
     }
 
@@ -184,6 +199,11 @@ impl TelemetryTracker {
         }
     }
 
+    /// Return whether a missing-telemetry poll may advance a manual shutdown hold.
+    pub(super) const fn allows_missing_shutdown(&self) -> bool {
+        self.guard.allows_missing_shutdown()
+    }
+
     /// Return whether an OTA control frame may be accepted right now.
     pub(super) fn allows_enter_ota<const BENCH_OTA: bool>(&self) -> bool {
         if BENCH_OTA {
@@ -203,10 +223,16 @@ impl TelemetryTracker {
         match payload.map(|p| self.link.receive_body_with_relay(p)) {
             Some(Ok(Some((telemetry, relay)))) => {
                 let access = TelemetryAccess::classify(telemetry);
+                let vesc_parked = telemetry.is_stationary_vesc_for_shutdown();
+                let evidence = if vesc_parked {
+                    ShutdownEvidence::VescParked
+                } else {
+                    access.shutdown_evidence()
+                };
                 self.current = Some(telemetry);
                 self.freshness = SampleFreshness::Fresh(access);
-                self.guard = BenchOtaGuard::from_access(access);
-                (access.shutdown_evidence(), relay)
+                self.guard = SafetyGuard::from_fresh(access, vesc_parked);
+                (evidence, relay)
             }
             Some(Ok(None)) => {
                 self.current = None;

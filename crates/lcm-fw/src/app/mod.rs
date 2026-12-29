@@ -151,7 +151,10 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 None
             }
             Poll::Telemetry(evidence) => {
-                if self.shutdown.update::<BENCH_OTA>(pressed, evidence) {
+                if self
+                    .shutdown
+                    .update(pressed, evidence, self.telemetry.allows_missing_shutdown())
+                {
                     return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
                 }
                 Some(evidence)

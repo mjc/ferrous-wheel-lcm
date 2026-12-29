@@ -89,50 +89,50 @@ fn unsafe_or_missing_sample_cancels_until_released() {
 }
 
 #[test]
-fn update_isolates_bench_missing_evidence_from_production() {
-    // Production rejects Missing evidence and requires re-release.
-    let mut prod = Shutdown::default();
-    assert!(!prod.update::<false>(false, ShutdownEvidence::Missing));
+fn update_allows_vesc_parked_and_gates_missing_by_allow_missing() {
+    // Disallowing Missing rejects Missing evidence and requires re-release.
+    let mut strict = Shutdown::default();
+    assert!(!strict.update(false, ShutdownEvidence::Missing, false));
     for _ in 0..30 {
-        assert!(!prod.update::<false>(true, ShutdownEvidence::Parked));
+        assert!(!strict.update(true, ShutdownEvidence::Parked, false));
     }
-    assert!(!prod.update::<false>(true, ShutdownEvidence::Missing));
+    assert!(!strict.update(true, ShutdownEvidence::Missing, false));
     for _ in 0..40 {
-        assert!(!prod.update::<false>(true, ShutdownEvidence::Parked));
+        assert!(!strict.update(true, ShutdownEvidence::Parked, false));
     }
 
-    // Bench allows Missing evidence, but still requires release and 31 samples.
-    let mut bench = Shutdown::default();
+    // Allowing Missing permits shutdown on hold, but still requires release and 31 samples.
+    let mut allow = Shutdown::default();
     for _ in 0..40 {
-        assert!(!bench.update::<true>(true, ShutdownEvidence::Missing));
+        assert!(!allow.update(true, ShutdownEvidence::Missing, true));
     }
-    assert!(!bench.update::<true>(false, ShutdownEvidence::Missing));
+    assert!(!allow.update(false, ShutdownEvidence::Missing, true));
     for _ in 0..30 {
-        assert!(!bench.update::<true>(true, ShutdownEvidence::Missing));
+        assert!(!allow.update(true, ShutdownEvidence::Missing, true));
     }
-    assert!(bench.update::<true>(true, ShutdownEvidence::Missing));
+    assert!(allow.update(true, ShutdownEvidence::Missing, true));
 
-    // Unsafe evidence always disarms both production and bench until release.
-    for is_bench in [false, true] {
+    // Stationary VESC fallback allows manual hold even when allow_missing is false.
+    let mut vesc = Shutdown::default();
+    for _ in 0..40 {
+        assert!(!vesc.update(true, ShutdownEvidence::VescParked, false));
+    }
+    assert!(!vesc.update(false, ShutdownEvidence::VescParked, false));
+    for _ in 0..30 {
+        assert!(!vesc.update(true, ShutdownEvidence::VescParked, false));
+    }
+    assert!(vesc.update(true, ShutdownEvidence::VescParked, false));
+
+    // Unsafe evidence always disarms until release regardless of allow_missing.
+    for allow_missing in [false, true] {
         let mut guard = Shutdown::default();
-        if is_bench {
-            guard.update::<true>(false, ShutdownEvidence::Parked);
-            for _ in 0..30 {
-                assert!(!guard.update::<true>(true, ShutdownEvidence::Parked));
-            }
-            assert!(!guard.update::<true>(true, ShutdownEvidence::Unsafe));
-            for _ in 0..40 {
-                assert!(!guard.update::<true>(true, ShutdownEvidence::Parked));
-            }
-        } else {
-            guard.update::<false>(false, ShutdownEvidence::Parked);
-            for _ in 0..30 {
-                assert!(!guard.update::<false>(true, ShutdownEvidence::Parked));
-            }
-            assert!(!guard.update::<false>(true, ShutdownEvidence::Unsafe));
-            for _ in 0..40 {
-                assert!(!guard.update::<false>(true, ShutdownEvidence::Parked));
-            }
+        guard.update(false, ShutdownEvidence::Parked, allow_missing);
+        for _ in 0..30 {
+            assert!(!guard.update(true, ShutdownEvidence::Parked, allow_missing));
+        }
+        assert!(!guard.update(true, ShutdownEvidence::Unsafe, allow_missing));
+        for _ in 0..40 {
+            assert!(!guard.update(true, ShutdownEvidence::Parked, allow_missing));
         }
     }
 }
@@ -204,17 +204,17 @@ fn idle_timer_aborts_on_button_or_unsafe_and_holds_safe_on_missing() {
         assert_eq!(timer.ticks(), 0);
     }
 
-    // Unsafe evidence (riding, footpads, charging, handtest, VESC fallback) resets to Active.
-    let mut timer = IdleTimer::new();
-    for _ in 0..IDLE_SHUTDOWN_AT {
-        timer.update(false, ShutdownEvidence::Parked);
+    // Unsafe and VESC fallback evidence reset to Active (never auto-shut-down).
+    for evidence in [ShutdownEvidence::Unsafe, ShutdownEvidence::VescParked] {
+        let mut timer = IdleTimer::new();
+        for _ in 0..IDLE_SHUTDOWN_AT {
+            timer.update(false, ShutdownEvidence::Parked);
+        }
+        assert_eq!(timer.mode(), IdleMode::ShuttingDown);
+        assert_eq!(timer.update(false, evidence), IdleMode::Active);
+        assert_eq!(timer.ticks(), 0);
     }
-    assert_eq!(timer.mode(), IdleMode::ShuttingDown);
-    assert_eq!(
-        timer.update(false, ShutdownEvidence::Unsafe),
-        IdleMode::Active
-    );
-    assert_eq!(timer.ticks(), 0);
+    let mut timer = IdleTimer::new();
 
     // Missing evidence never advances from Dozing.
     for _ in 0..IDLE_DOZING_AT {

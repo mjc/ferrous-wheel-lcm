@@ -235,3 +235,201 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
     );
     assert_eq!(idle_app.idle.mode(), IdleMode::Active);
 }
+
+#[derive(Default)]
+struct WideMock {
+    reply: Option<Vec<u8>>,
+    button: bool,
+    storage: Option<[u8; hk32f030m::EEPROM_SIZE]>,
+}
+
+impl Platform for WideMock {
+    fn pet_watchdog(&mut self) {}
+    fn exchange_uart_frame(&mut self, _tx: &[u8], rx: &mut [u8]) -> Option<usize> {
+        let frame = self.reply.as_ref()?;
+        let len = frame.len();
+        rx[..len].copy_from_slice(frame);
+        Some(len)
+    }
+    fn set_headlights(&mut self, _level: Headlight) {}
+    fn set_buzzer(&mut self, _active: bool) {}
+    fn set_status_led(&mut self, _on: bool) {}
+    fn delay_ms(&mut self, _ms: u32) {}
+    fn show_pixels(&mut self, _pixels: &[[u8; 3]; 10]) {}
+    type WriteError = ();
+    fn read_eeprom<const N: usize>(&mut self, region: EepromRegion<N>) -> Option<[u8; N]> {
+        self.storage.as_ref()?[region.range()].try_into().ok()
+    }
+    fn write_eeprom<const N: usize>(
+        &mut self,
+        region: EepromRegion<N>,
+        data: &[u8; N],
+    ) -> Result<(), Self::WriteError> {
+        self.storage.get_or_insert([0xff; hk32f030m::EEPROM_SIZE])[region.range()]
+            .copy_from_slice(data);
+        Ok(())
+    }
+    fn button_pressed(&self) -> bool {
+        self.button
+    }
+    fn enter_ota(&mut self) {}
+    fn power_off(&mut self) -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn vesc_values_frame(erpm: i32, input_centiamps: i32) -> Vec<u8> {
+    let mut payload = [0u8; 54];
+    payload[0] = vesc_protocol::comm::COMM_GET_VALUES;
+    payload[9..13].copy_from_slice(&input_centiamps.to_be_bytes());
+    payload[23..27].copy_from_slice(&erpm.to_be_bytes());
+    payload[27..29].copy_from_slice(&600i16.to_be_bytes());
+    let mut out = std::vec![0u8; payload.len() + SHORT_FRAME_OVERHEAD];
+    out[2..2 + payload.len()].copy_from_slice(&payload);
+    assert!(seal_short_frame(&mut out));
+    out
+}
+
+#[test]
+fn production_allows_manual_shutdown_when_no_refloat_or_vesc_responds() {
+    let mut p = WideMock::default();
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    // Holding from boot without releasing must not shut down.
+    p.button = true;
+    for _ in 0..45 {
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            AppAction::Continue
+        );
+    }
+    // Releasing and holding for 31 non-IMU polls shuts down even in production.
+    p.button = false;
+    assert_eq!(
+        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+        AppAction::Continue
+    );
+    p.button = true;
+    let mut shut_down = false;
+    for _ in 0..40 {
+        if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
+            shut_down = true;
+            break;
+        }
+    }
+    assert!(
+        shut_down,
+        "production build with no Refloat/FOB reply must shut down on hold"
+    );
+}
+
+#[test]
+fn production_allows_manual_shutdown_on_stationary_vesc_fallback_and_blocks_motion() {
+    let disabled = frame(&refloat_protocol::LCM_POLL_HEADER);
+    let disabled_len = usize::from(disabled[1]) + 5;
+    let mut p = WideMock {
+        reply: Some(disabled[..disabled_len].to_vec()),
+        ..WideMock::default()
+    };
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    // Refloat reports Disabled -> Link transitions to COMM_GET_VALUES fallback.
+    assert_eq!(
+        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+        AppAction::Continue
+    );
+    p.reply = Some(vesc_values_frame(0, 0));
+    assert_eq!(
+        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+        AppAction::Continue
+    );
+    // Stationary VESC fallback must not auto-shut-down via IdleTimer.
+    for _ in 0..50 {
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            AppAction::Continue
+        );
+        assert_eq!(app.idle.mode(), IdleMode::Active);
+    }
+    // A single dropped VESC packet mid-hold must not cancel manual shutdown.
+    p.button = true;
+    let mut shut_down = false;
+    for i in 0..45 {
+        p.reply = if i == 10 {
+            None
+        } else {
+            Some(vesc_values_frame(0, 0))
+        };
+        if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
+            shut_down = true;
+            break;
+        }
+    }
+    assert!(
+        shut_down,
+        "stationary VESC fallback must allow manual hold shutdown"
+    );
+
+    // Moving VESC fallback must block manual shutdown even on a continuous hold.
+    let mut moving_app = App::<lcm_core::PintV, false>::new(&mut p);
+    p.button = false;
+    p.reply = Some(disabled[..disabled_len].to_vec());
+    let _ = moving_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    p.reply = Some(vesc_values_frame(200, 0));
+    let _ = moving_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    p.button = true;
+    for _ in 0..45 {
+        assert_eq!(
+            moving_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            AppAction::Continue
+        );
+    }
+}
+
+#[test]
+fn missing_telemetry_after_riding_still_blocks_manual_shutdown_until_stationary() {
+    let riding = riding_frame(30);
+    let riding_len = usize::from(riding[1]) + 5;
+    let mut p = WideMock {
+        reply: Some(riding[..riding_len].to_vec()),
+        ..WideMock::default()
+    };
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    assert_eq!(
+        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+        AppAction::Continue
+    );
+    // Drop replies after riding: manual shutdown must stay blocked (mid-ride glitch guard).
+    p.button = false;
+    p.reply = None;
+    assert_eq!(
+        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+        AppAction::Continue
+    );
+    p.button = true;
+    for _ in 0..45 {
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            AppAction::Continue
+        );
+    }
+    // Once stationary VESC fallback confirms the wheel stopped, release + hold shuts down.
+    p.button = false;
+    p.reply = Some(vesc_values_frame(0, 0));
+    assert_eq!(
+        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+        AppAction::Continue
+    );
+    p.button = true;
+    let mut shut_down = false;
+    for _ in 0..45 {
+        if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
+            shut_down = true;
+            break;
+        }
+    }
+    assert!(
+        shut_down,
+        "stationary VESC fallback after riding must re-enable manual shutdown"
+    );
+}

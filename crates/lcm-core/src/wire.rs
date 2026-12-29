@@ -155,6 +155,24 @@ impl Telemetry {
     pub const fn is_stationary_for_menu(&self) -> bool {
         self.is_stationary_refloat()
     }
+
+    /// Return `true` when this sample is a fresh, stationary generic VESC
+    /// `GET_VALUES` fallback reading (no Refloat/FOB telemetry present).
+    ///
+    /// Generic VESC telemetry lacks footpad and balance state, so callers may
+    /// use it only for a deliberate manual button-hold shutdown, never for
+    /// automatic idle shutdown, menu access, or remote commands.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_stationary_vesc_for_shutdown(&self) -> bool {
+        match self.source {
+            Source::Vesc => {
+                self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
+                    && self.input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
+            }
+            Source::Refloat { .. } => false,
+        }
+    }
 }
 
 /// A disabled external module is an explicit response with no telemetry.
@@ -429,6 +447,41 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn stationary_vesc_shutdown_check_enforces_erpm_and_current_bounds() {
+        for erpm in [i32::MIN, -11, -10, 0, 10, 11, i32::MAX] {
+            for input_centiamps in [i32::MIN, -101, -100, 0, 100, 101, i32::MAX] {
+                let expected = erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
+                    && input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS;
+                let vesc = Telemetry {
+                    source: Source::Vesc,
+                    motion: Motion::Parked { pitch: 0 },
+                    pads: FootpadState::None,
+                    fault: None,
+                    erpm,
+                    input_centiamps,
+                    decivolts: Decivolts::try_new(600).unwrap(),
+                };
+                assert_eq!(
+                    vesc.is_stationary_vesc_for_shutdown(),
+                    expected,
+                    "erpm={erpm} input_centiamps={input_centiamps}"
+                );
+                assert!(!vesc.is_safe_parked_for_shutdown());
+
+                let refloat = Telemetry {
+                    source: Source::Refloat {
+                        state: RefloatState::FaultStartup,
+                        handtest: false,
+                        brightness: None,
+                    },
+                    ..vesc
+                };
+                assert!(!refloat.is_stationary_vesc_for_shutdown());
             }
         }
     }
