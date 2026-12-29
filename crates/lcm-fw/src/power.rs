@@ -98,17 +98,15 @@ impl IdleTimer {
     ///   control/telemetry), time never advances and any warning/shutdown state
     ///   clamps back below [`IdleMode::ShuttingDown`].
     pub fn observe_imu_slot(&mut self, pressed: bool, last_fresh_parked: bool) -> IdleMode {
-        if pressed {
-            self.ticks = 0;
-        } else if !last_fresh_parked {
-            if self.ticks >= IDLE_SHUTDOWN_AT {
-                self.ticks = IDLE_SHUTDOWN_AT - 1;
-            }
-        } else if self.ticks >= IDLE_OFF_AT {
-            self.ticks = IDLE_OFF_AT - 1;
-        } else if self.ticks != IDLE_SHUTDOWN_AT - 1 && self.ticks != IDLE_OFF_AT - 1 {
-            self.ticks += 1;
+        if !last_fresh_parked || pressed {
+            return self.update(pressed, ShutdownEvidence::Missing);
         }
+        let limit = if self.ticks < IDLE_SHUTDOWN_AT {
+            IDLE_SHUTDOWN_AT - 1
+        } else {
+            IDLE_OFF_AT - 1
+        };
+        self.ticks = (self.ticks + 1).min(limit);
         self.mode()
     }
 

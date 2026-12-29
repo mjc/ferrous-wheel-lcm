@@ -133,6 +133,7 @@ impl BuzzerEngine {
     /// Advance one ~76 ms tick and return whether the active buzzer pin is high.
     /// Fault, shutdown, and factory-reset signals override mute. All other melodies
     /// are muted when requested. Duty warning cadence uses thresholds only.
+    #[inline(never)]
     pub fn step(
         &mut self,
         duty: u8,

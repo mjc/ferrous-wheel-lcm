@@ -192,10 +192,9 @@ impl FrameClock {
         Self { tick, elapsed: 0 }
     }
 
-    fn tick(&mut self) -> bool {
+    fn tick(&mut self) {
         let wrapped = self.tick.tick();
         self.elapsed += u32::from(wrapped);
-        wrapped
     }
 
     pub(crate) fn finish(&mut self) {
@@ -214,16 +213,15 @@ pub(crate) fn write_bytes_timeout(
     uart: &Uart1Ready,
     clock: &mut FrameClock,
     bytes: &[u8],
-    mut timeout_ms: u32,
+    timeout_ms: u32,
 ) -> bool {
+    let deadline = clock.elapsed + timeout_ms;
     for &b in bytes {
         while !uart.try_write_byte(b) {
-            if timeout_ms == 0 {
+            if clock.elapsed == deadline {
                 return false;
             }
-            if clock.tick() {
-                timeout_ms -= 1;
-            }
+            clock.tick();
         }
     }
     true
@@ -231,21 +229,20 @@ pub(crate) fn write_bytes_timeout(
 
 /// Receive one short VESC frame (`0x02 <len> <payload> <crc16_be> 0x03`) from
 /// `USART1` within `timeout_ms` 1 ms SysTick ticks.
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn receive_short_frame(
     uart: &Uart1Ready,
     clock: &mut FrameClock,
     buf: &mut [u8],
-    mut timeout_ms: u32,
+    timeout_ms: u32,
 ) -> Option<usize> {
     if buf.len() < vesc_protocol::SHORT_FRAME_OVERHEAD {
         return None;
     }
     let mut used = 0;
-    while timeout_ms != 0 {
-        if clock.tick() {
-            timeout_ms -= 1;
-        }
+    let deadline = clock.elapsed + timeout_ms;
+    while clock.elapsed != deadline {
+        clock.tick();
         let byte = match uart.poll_rx() {
             RxPoll::Empty => continue,
             RxPoll::Error => {

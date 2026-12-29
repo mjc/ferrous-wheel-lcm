@@ -162,7 +162,7 @@ impl Animator {
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         let phase = self.phase;
-        self.advance(effect);
+        self.phase = self.phase.wrapping_add(1);
         match effect {
             Effect::Off => fill_bar(pixels, BAR_LEN, [0; 3]),
             Effect::Solid => fill_bar(pixels, BAR_LEN, hsv_to_rgb(hue, intensity)),
@@ -184,6 +184,7 @@ impl Animator {
                 });
             }
             Effect::Fire => {
+                self.next_random();
                 let flicker = self.random.to_le_bytes()[0] & 31;
                 paint(pixels, |position| {
                     let heat = intensity
@@ -214,6 +215,7 @@ impl Animator {
                 });
             }
             Effect::Sparkle => {
+                self.next_random();
                 let random = self.random.to_le_bytes()[0];
                 let solid = hsv_to_rgb(hue, intensity);
                 paint(pixels, |position| {
