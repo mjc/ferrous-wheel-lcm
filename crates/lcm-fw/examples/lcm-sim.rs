@@ -44,7 +44,8 @@ mod sim {
     use std::process::ExitCode;
     use std::thread;
     use std::time::Duration;
-    use vesc_protocol::telemetry::{COMM_GET_VALUES, VALUES_REQUEST_FRAME};
+    use vesc_protocol::comm::COMM_GET_VALUES;
+    use vesc_protocol::telemetry::VALUES_REQUEST_FRAME;
     use vesc_protocol::{parse_short_frame, seal_short_frame};
 
     const VESC_VALUES_BODY_LEN: usize = 54;

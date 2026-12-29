@@ -129,8 +129,7 @@ impl Brightness {
         Self {
             ride: b.riding(),
             idle: b.idle(),
-            // `b.status().get() <= 100`, so `(status * 5_223) >> 11 <= 255`.
-            bar_intensity: ((u32::from(b.status().get()) * 5_223) >> 11).to_le_bytes()[0],
+            bar_intensity: vescpkg_rs_units::percent_to_u8(b.status().get()),
         }
     }
 }

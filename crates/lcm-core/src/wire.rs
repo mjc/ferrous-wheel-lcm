@@ -11,8 +11,9 @@ pub use refloat_protocol::{
     RefloatState, encode_charging_state_frame as encode_charge,
 };
 use refloat_protocol::{LcmPollReply, decode_lcm_poll_payload, encode_lcm_poll_frame};
+use vesc_protocol::comm::COMM_GET_VALUES;
 use vesc_protocol::telemetry::{
-    COMM_GET_VALUES, VALUES_REQUEST_FRAME, decode_values as decode_vesc_values,
+    VALUES_REQUEST_FRAME, decode_values_view as decode_vesc_values_view,
 };
 
 /// Maximum absolute electrical RPM allowed for guarded shutdown.
@@ -175,11 +176,12 @@ fn frame_body(frame: &[u8]) -> Result<&[u8], Error> {
 
 #[inline(always)]
 fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
-    let values = decode_vesc_values(body).ok_or(Error::Payload)?;
+    let values = decode_vesc_values_view(body).ok_or(Error::Payload)?;
     let duty = values.duty_percent();
-    let voltage = Decivolts::from_wire_i16(values.decivolts).ok_or(Error::Payload)?;
-    let motion = if values.erpm.unsigned_abs() > 100 || values.input_centiamps.unsigned_abs() > 100
-    {
+    let voltage = Decivolts::from_wire_i16(values.decivolts()).ok_or(Error::Payload)?;
+    let erpm = values.erpm();
+    let input_centiamps = values.input_centiamps();
+    let motion = if erpm.unsigned_abs() > 100 || input_centiamps.unsigned_abs() > 100 {
         Motion::Riding {
             duty,
             inverted: false,
@@ -191,9 +193,9 @@ fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
         source: Source::Vesc,
         motion,
         pads: FootpadState::None,
-        fault: NonZeroU8::new(values.fault),
-        erpm: values.erpm,
-        input_centiamps: values.input_centiamps,
+        fault: NonZeroU8::new(values.fault()),
+        erpm,
+        input_centiamps,
         decivolts: voltage,
     })
 }

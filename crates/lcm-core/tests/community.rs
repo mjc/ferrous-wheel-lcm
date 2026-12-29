@@ -5,9 +5,8 @@ use lcm_core::{
 };
 use refloat_protocol::{LCM_POLL_HEADER, encode_lcm_poll_frame};
 use std::num::NonZeroU8;
-use vesc_protocol::telemetry::{
-    COMM_GET_VALUES, IMU_ROLL_PITCH_REQUEST_FRAME, VALUES_REQUEST_FRAME,
-};
+use vesc_protocol::comm::COMM_GET_VALUES;
+use vesc_protocol::telemetry::{IMU_ROLL_PITCH_REQUEST_FRAME, VALUES_REQUEST_FRAME};
 
 const RUN: [u8; 20] = [
     2, 15, 36, 101, 24, 177, 0, 91, 251, 46, 255, 249, 2, 88, 90, 15, 50, 100, 15, 3,

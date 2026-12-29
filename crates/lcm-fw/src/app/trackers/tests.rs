@@ -9,7 +9,8 @@ use lcm_core::{
 use refloat_protocol::{
     LCM_POLL_HEADER, LcmExtension, LcmPollReply, LcmSample, Relay, encode_lcm_poll_reply,
 };
-use vesc_protocol::telemetry::{COMM_GET_VALUES, IMU_ROLL_PITCH_REQUEST, VALUES_REQUEST_FRAME};
+use vesc_protocol::comm::COMM_GET_VALUES;
+use vesc_protocol::telemetry::{IMU_ROLL_PITCH_REQUEST, VALUES_REQUEST_FRAME};
 
 use super::{
     IMU_STALE_MISSES, ImuTracker, STALE_TIMEOUT_TICKS, TelemetryAccess, TelemetryTracker,
