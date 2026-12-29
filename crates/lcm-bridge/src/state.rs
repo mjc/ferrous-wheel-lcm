@@ -167,6 +167,7 @@ pub struct BridgeState {
     boot_slot: BootSlotRequest,
     app_id: AppIdState,
     stage0: Stage0Staging,
+    stage0_enter_gen: Option<Stage0SessionGen>,
     stage0_state: OtaState,
     stage0_pages_sent: u8,
     stage0_req_page: u8,
@@ -200,6 +201,7 @@ impl BridgeState {
             boot_slot: BootSlotRequest::init_in_place(),
             app_id: AppIdState::init_in_place(),
             stage0: Stage0Staging::init_in_place(),
+            stage0_enter_gen: None,
             stage0_state: OtaState::Idle,
             stage0_pages_sent: 0,
             stage0_req_page: 0xff,
@@ -226,6 +228,7 @@ impl BridgeState {
             boot_slot: BootSlotRequest::new(),
             app_id: AppIdState::new(),
             stage0: Stage0Staging::new(),
+            stage0_enter_gen: None,
             stage0_state: OtaState::Idle,
             stage0_pages_sent: 0,
             stage0_req_page: 0xff,
@@ -250,6 +253,17 @@ impl BridgeState {
         // The app drains RX before every request, then listens for just 25 ms.
         // Answer the next CRC-checked GET_VALUES or Refloat poll in this tick.
         if recorded && is_app_poll_frame(self.last_frame.as_slice()) {
+            if let Some(enter_gen) = self.stage0_enter_gen.take()
+                && self.stage0.armed_generation() == Some(enter_gen)
+                && let Some((dst, _)) = ota_reply
+                    .split_first_chunk_mut::<{ lcm_protocol::stage0::ENTER_OTA_FRAME.len() }>()
+                && let Some(len) = u8::try_from(lcm_protocol::stage0::ENTER_OTA_FRAME.len())
+                    .ok()
+                    .and_then(NonZeroU8::new)
+            {
+                dst.copy_from_slice(&lcm_protocol::stage0::ENTER_OTA_FRAME);
+                return TxAction::Raw { len };
+            }
             if self.pending_tx_wait_poll
                 && let Some(len) = self.pending_tx.take_into(ota_reply)
             {
@@ -268,38 +282,10 @@ impl BridgeState {
             }
         }
         if recorded
-            && self.stage0.armed_generation().is_some()
             && let Some(payload) = vesc_protocol::parse_short_frame(self.last_frame.as_slice())
             && let Some(stage0_event) = lcm_protocol::stage0::decode_request_payload(payload)
-            && let Some((stage0_reply, _)) =
-                ota_reply.split_first_chunk_mut::<{ lcm_protocol::stage0::RESPONSE_LEN }>()
         {
-            match stage0_event {
-                lcm_protocol::stage0::Stage0WireEvent::Request {
-                    page,
-                    current_version,
-                } => {
-                    self.stage0_req_page = page.as_u8();
-                    self.stage0_req_version = current_version;
-                    if let Stage0FrameStatus::Response { generation, .. } = self
-                        .stage0
-                        .handle_frame(self.last_frame.as_slice(), stage0_reply)
-                    {
-                        self.stage0_state = OtaState::Sending;
-                        return TxAction::Stage0Recovery { generation };
-                    }
-                }
-                lcm_protocol::stage0::Stage0WireEvent::Confirm { version } => {
-                    if let Stage0FrameStatus::Confirmed { .. } = self
-                        .stage0
-                        .handle_frame(self.last_frame.as_slice(), stage0_reply)
-                    {
-                        self.stage0_state = OtaState::Done;
-                        self.stage0_confirm_version = version.get();
-                    }
-                }
-            }
-            return TxAction::None;
+            return self.handle_stage0_rx_event(stage0_event, ota_reply);
         }
         let Some(event) = recorded
             .then(|| RecoveryEvent::parse_verified_short_frame(self.last_frame.as_slice()))
@@ -324,6 +310,53 @@ impl BridgeState {
             return TxAction::Recovery {
                 generation: self.ota.generation(),
             };
+        }
+        TxAction::None
+    }
+
+    fn handle_stage0_rx_event(
+        &mut self,
+        stage0_event: lcm_protocol::stage0::Stage0WireEvent,
+        ota_reply: &mut [u8; RESPONSE_LEN],
+    ) -> TxAction {
+        // Any Stage 0 loader frame means the LCM has already left Stage 1;
+        // cancel any pending ENTER_OTA trigger so it cannot fire after flash.
+        self.stage0_enter_gen = None;
+        if self.pending_tx_wait_poll {
+            self.pending_tx.clear();
+            self.pending_tx_wait_poll = false;
+        }
+        self.app_id.clear();
+        if self.stage0.armed_generation().is_some()
+            && let Some((stage0_reply, _)) =
+                ota_reply.split_first_chunk_mut::<{ lcm_protocol::stage0::RESPONSE_LEN }>()
+        {
+            match stage0_event {
+                lcm_protocol::stage0::Stage0WireEvent::Request {
+                    page,
+                    current_version,
+                } => {
+                    self.stage0_req_page = page.as_u8();
+                    self.stage0_req_version = current_version;
+                    if let Stage0FrameStatus::Response { generation, .. } = self
+                        .stage0
+                        .handle_frame(self.last_frame.as_slice(), stage0_reply)
+                    {
+                        self.stage0_state = OtaState::Sending;
+                        return TxAction::Stage0Recovery { generation };
+                    }
+                }
+                lcm_protocol::stage0::Stage0WireEvent::Confirm { version } => {
+                    if let Stage0FrameStatus::Confirmed { .. } = self
+                        .stage0
+                        .handle_frame(self.last_frame.as_slice(), stage0_reply)
+                    {
+                        self.stage0_state = OtaState::Done;
+                        self.stage0_pages_sent = self.stage0.served_count();
+                        self.stage0_confirm_version = version.get();
+                    }
+                }
+            }
         }
         TxAction::None
     }
@@ -411,13 +444,23 @@ impl BridgeState {
     pub(crate) fn record_stage0_sent(&mut self, generation: Stage0SessionGen, written: usize) {
         self.record_tx_bytes(written);
         if self.stage0.accept_write_completion(generation) {
-            self.stage0_pages_sent = self.stage0_pages_sent.saturating_add(1);
+            self.stage0_pages_sent = self.stage0.served_count();
         }
+    }
+
+    pub(crate) fn queue_stage0_enter_ota(&mut self) -> bool {
+        let Some(generation) = self.stage0.armed_generation() else {
+            return false;
+        };
+        self.stage0_enter_gen = Some(generation);
+        self.app_id.clear();
+        true
     }
 
     pub(crate) fn stage0_begin(&mut self) {
         self.ota.reset();
         self.stage0.begin();
+        self.stage0_enter_gen = None;
         self.stage0_state = OtaState::Loading;
         self.stage0_pages_sent = 0;
         self.stage0_req_page = 0xff;
@@ -446,6 +489,7 @@ impl BridgeState {
 
     pub(crate) fn stage0_reset(&mut self) {
         self.stage0.reset();
+        self.stage0_enter_gen = None;
         self.stage0_state = OtaState::Idle;
         self.stage0_pages_sent = 0;
         self.stage0_req_page = 0xff;
@@ -667,7 +711,15 @@ mod tests {
     #[test]
     fn armed_stage0_request_returns_a_144_byte_recovery_action() {
         let mut state = BridgeState::new();
-        let image = [0x5a_u8; lcm_protocol::stage0::APP_SLOT_SIZE];
+        let mut body = [0x5a_u8; 256];
+        body[..4].copy_from_slice(&0x2000_0800_u32.to_le_bytes());
+        body[4..8].copy_from_slice(&(lcm_protocol::stage0::APP_BASE + 201).to_le_bytes());
+        body[192..200].copy_from_slice(lcm_protocol::stage0::STAGE1_APP_MARKER);
+        let image = lcm_protocol::stage0::package_stage0_app(
+            lcm_protocol::stage0::ImageVersion::try_new(9).unwrap(),
+            &body,
+        )
+        .unwrap();
         state.stage0_begin();
         for page in 0..lcm_protocol::stage0::APP_PAGES_U8 {
             let index = lcm_protocol::stage0::Stage0PageIndex::try_new(page).unwrap();

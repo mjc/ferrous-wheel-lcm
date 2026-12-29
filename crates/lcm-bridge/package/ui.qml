@@ -288,10 +288,18 @@ Rectangle {
             var bodySize = u32(bytes, manifest + 16)
             var appCrc = crc(bytes, manifest, manifest + 20, 0)
             appCrc = crc(bytes, 0, manifest, appCrc)
-            if (!tag(bytes, manifest, "PVAPP003") || u32(bytes, manifest + 8) !== 0x08000a00
-                    || !stageVersion || bodySize < 194 || bodySize > 13696
+            var stageVectorsOk = u32(bytes, 0) === 0x20000800
+                && tag(bytes, 192, "PVAPP003")
+                && bodySize >= 202 && bodySize <= 13696
+            for (var vi = 4; stageVectorsOk && vi < 192; vi += 4) {
+                var vpc = u32(bytes, vi) - 0x08000a00
+                if (!(vpc & 1) || vpc < 201 || vpc >= bodySize) stageVectorsOk = false
+            }
+            if (!stageVectorsOk || !tag(bytes, manifest, "PVAPP003")
+                    || u32(bytes, manifest + 8) !== 0x08000a00
+                    || !stageVersion
                     || bytes[13822] * 256 + bytes[13823] !== appCrc) {
-                fileError = "Invalid Rev 3 firmware image. Export a new .bin file."
+                fileError = "Invalid Rev 3 firmware image. Export a new .lcm file."
                 return
             }
             image = bytes
@@ -397,6 +405,12 @@ Rectangle {
         if (busy || !connected || !bridgeReady || !image || writeConfirmed || !confirming) return
         confirming = false
         if (imageKind === "stage0") {
+            clearAppId()
+            clearBridgeState()
+            stage0State = 0
+            stage0PagesSent = 0
+            stage0RequestedPage = 255
+            stage0ConfirmVersion = 0
             phase = "stage0Begin"
             page = writes = 0
             failed = false
@@ -570,7 +584,7 @@ Rectangle {
         var f = b.subarray(15)
         var framed = f[0] === 2 && f[1] + 5 === f.length && f[f.length - 1] === 3
         var loader = framed && f.length === 16 && f[2] === 36 && f[3] === 245
-                     && f[4] === 80 && f[5] === 86 && f[6] === 1
+                     && f[4] === 80 && f[5] === 86 && (f[6] === 1 || f[6] === 3)
         var app = framed && ((f.length === 6 && f[2] === 4)
                   || (f[2] === 36 && f[3] === 101 && f[4] === 24))
         // Ignore cached frames. Once we see fresh traffic, treat later
@@ -851,16 +865,22 @@ Rectangle {
             stage0PagesSent = b[2]
             stage0RequestedPage = b[3]
             stage0ConfirmVersion = u32(b, 8)
-            if (phase === "stage0Wait" && stage0State === 4) {
-                if (stage0ConfirmVersion === version) {
+            var stage0Active = phase === "stage0Wait" || phase === "stage0Ready"
+            if (stage0Active && stage0State === 4) {
+                if (stage0ConfirmVersion === version && stage0PagesSent >= 108) {
                     writeConfirmed = true
                     lastCommit = "Rev 3 v" + version
                     finish("Rev 3 image installed.", false)
                 } else {
-                    finish("Rev 3 reported a different installed version.", true)
+                    finish("Rev 3 reported an incomplete or mismatched installation.", true)
                 }
-            } else if (phase === "stage0Wait" && stage0State === 3) {
-                message = "Stage 0 is receiving pages. Keep power on."
+            } else if (stage0Active && stage0State === 3) {
+                phase = "stage0Wait"
+                message = "Stage 0 is receiving pages (" + stage0PagesSent + " / 108). Keep power on."
+            } else if (stage0Active && stage0State === 5) {
+                finish("Rev 3 update failed. Check the board before retrying.", true)
+            } else if (stage0Active && (stage0State === 0 || stage0State === 1)) {
+                finish("Bridge reset before Rev 3 update completed. Retry.", true)
             } else if (phase === "stage0Wait" && stage0State === 2) {
                 phase = "stage0Ready"
                 message = "Rev 3 image armed. Enter recovery when the controller is ready."
@@ -943,6 +963,10 @@ Rectangle {
             root.lastCommit = ""
             root.pendingTx = null
             root.clearBridgeState()
+            root.stage0State = 0
+            root.stage0PagesSent = 0
+            root.stage0RequestedPage = 255
+            root.stage0ConfirmVersion = 0
             root.watchingExisting = false
             root.confirming = false
             root.finish(root.busy ? "Connection changed. Reconnect to check the bridge." : "", root.busy)

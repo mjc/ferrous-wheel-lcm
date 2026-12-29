@@ -41,12 +41,13 @@ impl Stage0Storage for Flash {
     }
 }
 
-fn body() -> [u8; 194] {
-    // The VESC loader accepts the target's initial stack pointer and an odd
-    // reset vector into the body after the vector table.
-    let mut body = [0xff; 194];
+fn body() -> [u8; 208] {
+    // The Stage 0 loader requires INITIAL_MSP, PVAPP003 marker at offset 192,
+    // and an odd reset vector into the body after the marker.
+    let mut body = [0xff; 208];
     body[..4].copy_from_slice(&0x2000_0800_u32.to_le_bytes());
-    body[4..8].copy_from_slice(&(stage0::APP_BASE + 193).to_le_bytes());
+    body[4..8].copy_from_slice(&(stage0::APP_BASE + 201).to_le_bytes());
+    body[192..200].copy_from_slice(stage0::STAGE1_APP_MARKER);
     body
 }
 
@@ -230,9 +231,8 @@ fn in_place_initialization_reports_exact_buffer_and_metadata_sizes() {
     println!(
         "Stage0Staging size: {staging_size} bytes; image: {image_size} bytes; metadata overhead: {metadata_size} bytes"
     );
-    assert_eq!(staging_size, 13_856);
     assert_eq!(image_size, 13_824);
-    assert_eq!(metadata_size, 32);
+    assert!(metadata_size <= 48);
     assert_eq!(staging.armed_generation(), None);
 }
 

@@ -579,8 +579,8 @@ fn handle_stage0_command(
 ) -> Option<usize> {
     match command {
         Stage0Command::Begin => {
-            state.stage0_begin();
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            state.stage0_begin();
             Some(encode_ack(ack, CMD_STAGE0_BEGIN, 0))
         }
         Stage0Command::Page { page, data } => {
@@ -599,23 +599,19 @@ fn handle_stage0_command(
                 Err(crate::staging::ArmError::NotLoading) => 1,
                 Err(crate::staging::ArmError::IncompletePages) => 2,
                 Err(crate::staging::ArmError::CrcMismatch) => 3,
+                Err(crate::staging::ArmError::InvalidImage) => 4,
             };
             Some(encode_ack(ack, CMD_STAGE0_ARM, status))
         }
         Stage0Command::Status => encode_stage0_status(reply, state.stage0_snapshot()),
         Stage0Command::EnterOta => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            let queued = state
-                .queue_tx(&lcm_protocol::stage0::ENTER_OTA_FRAME)
-                .is_some();
-            if queued {
-                state.app_id_mut().clear();
-            }
+            let queued = state.queue_stage0_enter_ota();
             Some(encode_ack(ack, CMD_STAGE0_ENTER_OTA, u8::from(!queued)))
         }
         Stage0Command::Reset => {
-            state.stage0_reset();
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            state.stage0_reset();
             Some(encode_ack(ack, CMD_STAGE0_RESET, 0))
         }
     }

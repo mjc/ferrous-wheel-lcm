@@ -196,13 +196,85 @@ TestCase {
         reply([0x34, 0])
         verify(ui.phase === "stage0Wait")
         compare(Array.from(request(0x33)), [0x33])
-        reply([0x33, 3, 1, 7, 5, 0, 0, 0, 0, 0, 0, 0])
+        reply([0x33, 3, 12, 7, 5, 0, 0, 0, 0, 0, 0, 0])
         compare(ui.phase, "stage0Wait")
         compare(Array.from(request(0x33)), [0x33])
-        reply([0x33, 4, 1, 7, 5, 0, 0, 0, 19, 0, 0, 0])
+        reply([0x33, 4, 108, 107, 5, 0, 0, 0, 19, 0, 0, 0])
         compare(ui.phase, "idle")
         verify(ui.writeConfirmed)
         compare(ui.lastCommit, "Rev 3 v19")
+    }
+    function test_stage0PhysicalRecoveryFromReadyAndErrors() {
+        // Invalid Rev 3 image missing PVAPP003 body marker must be rejected.
+        var bad = stage0Firmware()
+        bad[192] = 0
+        var sum = ui.crc(bad, 13696, 13716, 0)
+        sum = ui.crc(bad, 0, 13696, sum)
+        new DataView(bad.buffer).setUint16(13822, sum, false)
+        chooseStage0(bad)
+        compare(ui.image, null)
+        verify(ui.fileError.indexOf(".lcm") >= 0)
+
+        // Rev 3 Stage 0 loader frame (protocol 3) must be recognized as Loader ready.
+        var rev3Loader = [2,11,36,245,80,86,3,0,107,1,0,0,0]
+        var lcrc = ui.crc(rev3Loader, 2, rev3Loader.length, 0)
+        rev3Loader = rev3Loader.concat([lcrc >> 8, lcrc & 255, 3])
+        ui.statusReply(new Uint8Array(status(1, poll)), 1000)
+        ui.statusReply(new Uint8Array(status(2, rev3Loader)), 1100)
+        compare(ui.linkState, "Loader ready")
+
+        // Physical 4 s button hold while phase === "stage0Ready" must progress Sending -> Done!
+        chooseStage0(stage0Firmware())
+        ui.confirming = true
+        ui.startUpload()
+        request(0x30); reply([0x30, 0])
+        for (var i = 0; i < 108; ++i) { request(0x31); reply([0x31, i]) }
+        request(0x32); reply([0x32, 0])
+        request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        compare(ui.phase, "stage0Ready")
+        // Do NOT call enterStage0Recovery; simulate physical button recovery starting immediately.
+        request(0x33); reply([0x33, 3, 42, 41, 1, 0, 0, 0, 0, 0, 0, 0])
+        compare(ui.phase, "stage0Wait")
+        request(0x33); reply([0x33, 4, 108, 107, 1, 0, 0, 0, 19, 0, 0, 0])
+        compare(ui.phase, "idle")
+        verify(ui.writeConfirmed)
+        compare(ui.lastCommit, "Rev 3 v19")
+
+        // Done with < 108 pages must fail instead of claiming success.
+        chooseStage0(stage0Firmware())
+        ui.confirming = true
+        ui.startUpload()
+        request(0x30); reply([0x30, 0])
+        for (var j = 0; j < 108; ++j) { request(0x31); reply([0x31, j]) }
+        request(0x32); reply([0x32, 0])
+        request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        request(0x33); reply([0x33, 4, 5, 4, 1, 0, 0, 0, 19, 0, 0, 0])
+        compare(ui.phase, "idle")
+        verify(ui.failed)
+        verify(!ui.writeConfirmed)
+
+        // Error state (5) and unexpected Idle reset (0) while stage0Ready must fail cleanly.
+        chooseStage0(stage0Firmware())
+        ui.confirming = true
+        ui.startUpload()
+        request(0x30); reply([0x30, 0])
+        for (var k = 0; k < 108; ++k) { request(0x31); reply([0x31, k]) }
+        request(0x32); reply([0x32, 0])
+        request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        request(0x33); reply([0x33, 5, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        compare(ui.phase, "idle")
+        verify(ui.failed)
+
+        chooseStage0(stage0Firmware())
+        ui.confirming = true
+        ui.startUpload()
+        request(0x30); reply([0x30, 0])
+        for (var m = 0; m < 108; ++m) { request(0x31); reply([0x31, m]) }
+        request(0x32); reply([0x32, 0])
+        request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        compare(ui.phase, "idle")
+        verify(ui.failed)
     }
     function test_confirmAndCancel() {
         choose(firmware())
