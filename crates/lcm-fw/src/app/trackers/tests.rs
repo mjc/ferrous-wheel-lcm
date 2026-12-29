@@ -1,0 +1,638 @@
+extern crate std;
+
+use core::cell::Cell;
+use core::num::NonZeroU8;
+
+use lcm_core::{
+    relay::RelayCommand, Board, Decivolts, FootpadState, LcmBrightness, Motion, Percent,
+    RefloatFlags, RefloatState, Source, Telemetry,
+};
+
+use super::{
+    is_disabled_refloat, ImuTracker, TelemetryAccess, TelemetryTracker, IMU_STALE_MISSES,
+    STALE_TIMEOUT_TICKS,
+};
+use crate::power::ShutdownEvidence;
+
+#[derive(Clone, Copy)]
+struct RefloatSpec<'a> {
+    state: RefloatState,
+    pads: FootpadState,
+    handtest: bool,
+    fault: u8,
+    duty_or_pitch: i8,
+    erpm: i16,
+    input_amps: i16,
+    decivolts: u16,
+    brightness: Option<LcmBrightness>,
+    relay: &'a [u8],
+}
+
+impl Default for RefloatSpec<'_> {
+    fn default() -> Self {
+        Self {
+            state: RefloatState::FaultStartup,
+            pads: FootpadState::None,
+            handtest: false,
+            fault: 0,
+            duty_or_pitch: 0,
+            erpm: 0,
+            input_amps: 0,
+            decivolts: 600,
+            brightness: None,
+            relay: &[],
+        }
+    }
+}
+
+fn refloat_payload(spec: RefloatSpec<'_>) -> ([u8; 24], usize) {
+    let mut payload = [0u8; 24];
+    payload[0] = 36;
+    payload[1] = 101;
+    payload[2] = 24;
+    payload[3] = RefloatFlags {
+        state: spec.state,
+        footpad: spec.pads,
+        handtest: spec.handtest,
+    }
+    .encode();
+    payload[4] = spec.fault;
+    payload[5] = spec.duty_or_pitch.to_le_bytes()[0];
+    payload[6..8].copy_from_slice(&spec.erpm.to_be_bytes());
+    payload[8..10].copy_from_slice(&spec.input_amps.to_be_bytes());
+    payload[10..12].copy_from_slice(&i16::try_from(spec.decivolts).unwrap().to_be_bytes());
+    let mut len = 12;
+    if let Some(b) = spec.brightness {
+        payload[len] = b.riding().get();
+        payload[len + 1] = b.idle().get();
+        payload[len + 2] = b.status().get();
+        len += 3;
+    } else if !spec.relay.is_empty() {
+        payload[len] = 100;
+        payload[len + 1] = 100;
+        payload[len + 2] = 20;
+        len += 3;
+    }
+    payload[len..len + spec.relay.len()].copy_from_slice(spec.relay);
+    len += spec.relay.len();
+    (payload, len)
+}
+
+fn parked_payload() -> [u8; 12] {
+    let (buf, len) = refloat_payload(RefloatSpec::default());
+    buf[..len].try_into().unwrap()
+}
+
+fn riding_payload(duty: i8, fault: u8) -> [u8; 12] {
+    let (buf, len) = refloat_payload(RefloatSpec {
+        state: RefloatState::Running,
+        fault,
+        duty_or_pitch: duty,
+        erpm: 500,
+        input_amps: 2,
+        ..RefloatSpec::default()
+    });
+    buf[..len].try_into().unwrap()
+}
+
+fn pads_payload(pads: FootpadState) -> [u8; 12] {
+    let (buf, len) = refloat_payload(RefloatSpec {
+        pads,
+        ..RefloatSpec::default()
+    });
+    buf[..len].try_into().unwrap()
+}
+
+fn disabled_refloat_sample_payload() -> [u8; 12] {
+    let (buf, len) = refloat_payload(RefloatSpec {
+        state: RefloatState::Disabled,
+        ..RefloatSpec::default()
+    });
+    buf[..len].try_into().unwrap()
+}
+
+fn vesc_values_payload(fault: u8, erpm: i32, input_centiamps: i32) -> [u8; 54] {
+    let mut payload = [0u8; 54];
+    payload[0] = 4; // COMM_GET_VALUES
+    payload[9..13].copy_from_slice(&input_centiamps.to_be_bytes());
+    payload[21..23].copy_from_slice(&0i16.to_be_bytes()); // duty permille
+    payload[23..27].copy_from_slice(&erpm.to_be_bytes());
+    payload[27..29].copy_from_slice(&600i16.to_be_bytes()); // decivolts
+    payload[53] = fault;
+    payload
+}
+
+fn disabled_header_payload() -> [u8; 3] {
+    [36, 101, 24]
+}
+
+fn imu_payload(roll_bits: u32, pitch_bits: u32) -> [u8; 11] {
+    let mut payload = [0u8; 11];
+    payload[0] = 65;
+    payload[2] = 3;
+    payload[3..7].copy_from_slice(&roll_bits.to_be_bytes());
+    payload[7..11].copy_from_slice(&pitch_bits.to_be_bytes());
+    payload
+}
+
+const ZERO_RAD: u32 = 0x0000_0000;
+const NINETY_DEG_RAD: u32 = 0x3fc9_0fdb;
+
+fn poll_refloat(
+    tracker: &mut TelemetryTracker,
+    payload: &[u8],
+) -> (ShutdownEvidence, Option<RelayCommand>) {
+    let _ = tracker.request(Board::PintV);
+    tracker.observe_poll(Some(payload))
+}
+
+fn enter_vesc_fallback(tracker: &mut TelemetryTracker) {
+    // 3 missed Refloat probes trigger VESC GET_VALUES fallback on the 4th request.
+    for _ in 0..3 {
+        let _ = tracker.request(Board::PintV);
+        assert_eq!(
+            tracker.observe_poll(None),
+            (ShutdownEvidence::Missing, None)
+        );
+    }
+}
+
+#[test]
+fn telemetry_access_predicates_match_contract() {
+    assert!(!TelemetryAccess::Unsafe.allows_parked_actions());
+    assert!(!TelemetryAccess::Unsafe.allows_menu());
+
+    assert!(!TelemetryAccess::StationaryPadsActive.allows_parked_actions());
+    assert!(TelemetryAccess::StationaryPadsActive.allows_menu());
+
+    assert!(TelemetryAccess::SafeParked.allows_parked_actions());
+    assert!(TelemetryAccess::SafeParked.allows_menu());
+}
+
+#[test]
+fn initial_state_is_unavailable_uses_fallback_pads_and_allows_only_bench_ota() {
+    let tracker = TelemetryTracker::new();
+    assert_eq!(tracker.current(), None);
+    assert_eq!(tracker.fresh_current(), None);
+    assert!(!tracker.allows_enter_ota::<false>());
+    assert!(tracker.allows_enter_ota::<true>());
+
+    let fallback_called = Cell::new(false);
+    let input = tracker.fresh_input(|| {
+        fallback_called.set(true);
+        (true, false)
+    });
+    assert!(fallback_called.get());
+    assert_eq!(input.access, TelemetryAccess::Unsafe);
+    assert!(!input.locked);
+    assert!(!input.fault);
+    assert_eq!(input.pads, (true, false));
+}
+
+#[test]
+fn fresh_input_maps_parked_pads_riding_fault_and_relay_without_fallback() {
+    let mut tracker = TelemetryTracker::new();
+    let brightness = LcmBrightness::new(
+        Percent::try_new(80).unwrap(),
+        Percent::try_new(60).unwrap(),
+        Percent::try_new(40).unwrap(),
+    );
+    let relay = [6u8]; // ToggleMute
+    let (buf, len) = refloat_payload(RefloatSpec {
+        brightness: Some(brightness),
+        relay: &relay,
+        ..RefloatSpec::default()
+    });
+    let (evidence, cmd) = poll_refloat(&mut tracker, &buf[..len]);
+    assert_eq!(evidence, ShutdownEvidence::Parked);
+    assert_eq!(cmd, Some(RelayCommand::ToggleMute));
+    assert!(tracker.fresh_current().is_some());
+    assert_eq!(tracker.current(), tracker.fresh_current());
+    assert!(tracker.allows_enter_ota::<false>());
+    assert!(tracker.allows_enter_ota::<true>());
+
+    let input = tracker.fresh_input(|| panic!("fallback must not run on fresh telemetry"));
+    assert_eq!(input.access, TelemetryAccess::SafeParked);
+    assert!(!input.locked);
+    assert!(!input.fault);
+    assert_eq!(input.pads, (false, false));
+
+    for (pad_state, expected_tuple) in [
+        (FootpadState::Left, (true, false)),
+        (FootpadState::Right, (false, true)),
+        (FootpadState::Both, (true, true)),
+    ] {
+        let payload = pads_payload(pad_state);
+        assert_eq!(
+            poll_refloat(&mut tracker, &payload),
+            (ShutdownEvidence::Unsafe, None)
+        );
+        let input = tracker.fresh_input(|| panic!("fallback must not run on fresh telemetry"));
+        assert_eq!(input.access, TelemetryAccess::StationaryPadsActive);
+        assert!(!input.locked);
+        assert!(!input.fault);
+        assert_eq!(input.pads, expected_tuple);
+        assert!(!tracker.allows_enter_ota::<false>());
+        assert!(!tracker.allows_enter_ota::<true>());
+    }
+
+    let riding = riding_payload(35, 7);
+    assert_eq!(
+        poll_refloat(&mut tracker, &riding),
+        (ShutdownEvidence::Unsafe, None)
+    );
+    let input = tracker.fresh_input(|| panic!("fallback must not run on fresh telemetry"));
+    assert_eq!(input.access, TelemetryAccess::Unsafe);
+    assert!(!input.locked);
+    assert!(input.fault);
+    assert_eq!(input.pads, (false, false));
+    assert!(!tracker.allows_enter_ota::<false>());
+    assert!(!tracker.allows_enter_ota::<true>());
+}
+
+#[test]
+fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
+    let mut tracker = TelemetryTracker::new();
+    let (handtest, len) = refloat_payload(RefloatSpec {
+        handtest: true,
+        ..RefloatSpec::default()
+    });
+    assert_eq!(
+        poll_refloat(&mut tracker, &handtest[..len]),
+        (ShutdownEvidence::Unsafe, None)
+    );
+    let input = tracker.fresh_input(|| (true, true));
+    assert_eq!(input.access, TelemetryAccess::Unsafe);
+    assert!(!input.locked);
+    assert_eq!(input.pads, (false, false));
+    assert!(!tracker.allows_enter_ota::<true>());
+
+    // Active Refloat sample carrying RefloatState::Disabled reports locked=true.
+    let locked_payload = disabled_refloat_sample_payload();
+    let (evidence, relay) = poll_refloat(&mut tracker, &locked_payload);
+    assert_eq!(relay, None);
+    let sample = tracker.fresh_current().expect("active disabled sample");
+    assert!(is_disabled_refloat(sample));
+    let expected_parked = sample.is_safe_parked_for_shutdown();
+    assert_eq!(
+        evidence,
+        if expected_parked {
+            ShutdownEvidence::Parked
+        } else {
+            ShutdownEvidence::Unsafe
+        }
+    );
+    let input = tracker.fresh_input(|| (true, true));
+    assert!(input.locked);
+    assert_eq!(
+        input.access,
+        if expected_parked {
+            TelemetryAccess::SafeParked
+        } else {
+            TelemetryAccess::Unsafe
+        }
+    );
+    assert_eq!(tracker.allows_enter_ota::<false>(), expected_parked);
+    assert_eq!(tracker.allows_enter_ota::<true>(), expected_parked);
+}
+
+#[test]
+fn is_disabled_refloat_matches_only_refloat_disabled_source() {
+    let base = Telemetry {
+        source: Source::Vesc,
+        motion: Motion::Parked { pitch: 0 },
+        pads: FootpadState::None,
+        fault: None,
+        erpm: 0,
+        input_centiamps: 0,
+        decivolts: Decivolts::try_new(600).unwrap(),
+    };
+    assert!(!is_disabled_refloat(base));
+
+    for state in [
+        RefloatState::FaultStartup,
+        RefloatState::Running,
+        RefloatState::Charging,
+    ] {
+        let mut t = base;
+        t.source = Source::Refloat {
+            state,
+            handtest: false,
+            brightness: None,
+        };
+        assert!(!is_disabled_refloat(t));
+    }
+
+    let mut disabled = base;
+    disabled.source = Source::Refloat {
+        state: RefloatState::Disabled,
+        handtest: false,
+        brightness: None,
+    };
+    assert!(is_disabled_refloat(disabled));
+}
+
+#[test]
+fn disabled_header_differs_from_single_miss_and_preserves_guard() {
+    let mut tracker = TelemetryTracker::new();
+    let parked = parked_payload();
+    assert_eq!(
+        poll_refloat(&mut tracker, &parked),
+        (ShutdownEvidence::Parked, None)
+    );
+    let disabled = disabled_header_payload();
+    assert_eq!(
+        poll_refloat(&mut tracker, &disabled),
+        (ShutdownEvidence::Missing, None)
+    );
+    // Header-only Disabled expires cached telemetry immediately (unlike a single miss).
+    assert_eq!(tracker.current(), None);
+    assert_eq!(tracker.fresh_current(), None);
+    // Guard was Clear before Disabled, so bench OTA remains allowed and prod blocked.
+    assert!(!tracker.allows_enter_ota::<false>());
+    assert!(tracker.allows_enter_ota::<true>());
+
+    // Next request switches straight to VESC GET_VALUES (command 4).
+    let tx = tracker.request(Board::PintV);
+    assert_eq!(tx[2], 4);
+    let vesc_ok = vesc_values_payload(3, 0, 0);
+    assert_eq!(
+        tracker.observe_poll(Some(&vesc_ok)),
+        (ShutdownEvidence::Unsafe, None)
+    );
+    let sample = tracker.fresh_current().expect("vesc fallback sample");
+    assert_eq!(sample.source, Source::Vesc);
+    assert_eq!(sample.fault, NonZeroU8::new(3));
+    let input = tracker.fresh_input(|| (true, true));
+    assert_eq!(input.access, TelemetryAccess::Unsafe);
+    assert!(!input.locked);
+    assert!(input.fault);
+    assert_eq!(input.pads, (false, false));
+    // VESC fallback is unsafe, setting sticky bench riding guard.
+    assert!(!tracker.allows_enter_ota::<false>());
+    assert!(!tracker.allows_enter_ota::<true>());
+}
+
+#[test]
+fn stale_expiry_retains_cached_until_timeout_and_never_wraps() {
+    let mut tracker = TelemetryTracker::new();
+    let parked = parked_payload();
+    assert_eq!(
+        poll_refloat(&mut tracker, &parked),
+        (ShutdownEvidence::Parked, None)
+    );
+    let expected = tracker.fresh_current();
+    assert!(expected.is_some());
+
+    // Miss #1 makes fresh_current None immediately, but keeps current cached.
+    let _ = tracker.request(Board::PintV);
+    assert_eq!(
+        tracker.observe_poll(None),
+        (ShutdownEvidence::Missing, None)
+    );
+    assert_eq!(tracker.fresh_current(), None);
+    assert_eq!(tracker.current(), expected);
+
+    let fallback_called = Cell::new(false);
+    let input = tracker.fresh_input(|| {
+        fallback_called.set(true);
+        (false, true)
+    });
+    assert!(fallback_called.get());
+    assert_eq!(input.access, TelemetryAccess::Unsafe);
+    assert!(!input.locked);
+    assert!(!input.fault);
+    assert_eq!(input.pads, (false, true));
+
+    // Misses #2 through STALE_TIMEOUT_TICKS - 1 retain cached telemetry.
+    for _ in 1..usize::from(STALE_TIMEOUT_TICKS - 1) {
+        let _ = tracker.request(Board::PintV);
+        assert_eq!(
+            tracker.observe_poll(None),
+            (ShutdownEvidence::Missing, None)
+        );
+        assert_eq!(tracker.fresh_current(), None);
+        assert_eq!(tracker.current(), expected);
+    }
+
+    // Miss #STALE_TIMEOUT_TICKS clears cached telemetry.
+    let _ = tracker.request(Board::PintV);
+    assert_eq!(
+        tracker.observe_poll(None),
+        (ShutdownEvidence::Missing, None)
+    );
+    assert_eq!(tracker.current(), None);
+    assert_eq!(tracker.fresh_current(), None);
+
+    // Extra misses well past u8::MAX must never wrap back to fresh.
+    for _ in 0..270 {
+        let _ = tracker.request(Board::PintV);
+        assert_eq!(
+            tracker.observe_poll(None),
+            (ShutdownEvidence::Missing, None)
+        );
+        assert_eq!(tracker.current(), None);
+        assert_eq!(tracker.fresh_current(), None);
+    }
+}
+
+#[test]
+fn rejected_payloads_count_as_misses_without_clearing_cached_early_or_guard() {
+    let mut tracker = TelemetryTracker::new();
+    let riding = riding_payload(25, 0);
+    assert_eq!(
+        poll_refloat(&mut tracker, &riding),
+        (ShutdownEvidence::Unsafe, None)
+    );
+    let cached = tracker.fresh_current();
+    assert!(cached.is_some());
+
+    // Malformed payload counts as miss #1 (cached kept, fresh dropped, guard sticky).
+    let _ = tracker.request(Board::PintV);
+    assert_eq!(
+        tracker.observe_poll(Some(&[0xff, 0x00])),
+        (ShutdownEvidence::Missing, None)
+    );
+    assert_eq!(tracker.fresh_current(), None);
+    assert_eq!(tracker.current(), cached);
+    assert!(!tracker.allows_enter_ota::<true>());
+
+    // Unexpected VESC GET_VALUES reply to a Refloat request counts as miss #2.
+    let vesc_reply = vesc_values_payload(0, 0, 0);
+    let _ = tracker.request(Board::PintV);
+    assert_eq!(
+        tracker.observe_poll(Some(&vesc_reply)),
+        (ShutdownEvidence::Missing, None)
+    );
+    assert_eq!(tracker.fresh_current(), None);
+    assert_eq!(tracker.current(), cached);
+    assert!(!tracker.allows_enter_ota::<true>());
+}
+
+#[test]
+fn sticky_bench_guard_persists_across_expiry_disabled_errors_and_vesc_until_parked() {
+    let mut tracker = TelemetryTracker::new();
+    let riding = riding_payload(40, 0);
+    let parked = parked_payload();
+    let disabled = disabled_header_payload();
+    let vesc_ok = vesc_values_payload(0, 0, 0);
+
+    // Riding blocks both production and bench OTA.
+    assert_eq!(
+        poll_refloat(&mut tracker, &riding),
+        (ShutdownEvidence::Unsafe, None)
+    );
+    assert!(!tracker.allows_enter_ota::<false>());
+    assert!(!tracker.allows_enter_ota::<true>());
+
+    // Header-only Disabled clears current but keeps guard blocked.
+    assert_eq!(
+        poll_refloat(&mut tracker, &disabled),
+        (ShutdownEvidence::Missing, None)
+    );
+    assert_eq!(tracker.current(), None);
+    assert!(!tracker.allows_enter_ota::<true>());
+
+    // VESC fallback sample does not clear the guard.
+    let tx = tracker.request(Board::PintV);
+    assert_eq!(tx[2], 4);
+    assert_eq!(
+        tracker.observe_poll(Some(&vesc_ok)),
+        (ShutdownEvidence::Unsafe, None)
+    );
+    assert!(!tracker.allows_enter_ota::<true>());
+
+    // Misses past stale expiry and u8::MAX still do not clear the guard.
+    for _ in 0..270 {
+        let _ = tracker.request(Board::PintV);
+        assert_eq!(
+            tracker.observe_poll(None),
+            (ShutdownEvidence::Missing, None)
+        );
+        assert!(!tracker.allows_enter_ota::<true>());
+    }
+    assert_eq!(tracker.current(), None);
+
+    // Stationary with active pads is unsafe and keeps guard blocked.
+    let left_pad = pads_payload(FootpadState::Left);
+    let mut cleared = false;
+    for _ in 0..60 {
+        let tx = tracker.request(Board::PintV);
+        if tx[2] == 36 {
+            assert_eq!(
+                tracker.observe_poll(Some(&left_pad)),
+                (ShutdownEvidence::Unsafe, None)
+            );
+            cleared = true;
+            break;
+        }
+        assert_eq!(
+            tracker.observe_poll(Some(&vesc_ok)),
+            (ShutdownEvidence::Unsafe, None)
+        );
+    }
+    assert!(cleared, "expected link to reprobe Refloat");
+    assert!(!tracker.allows_enter_ota::<false>());
+    assert!(!tracker.allows_enter_ota::<true>());
+
+    // Fresh parked Refloat sample clears the sticky guard.
+    assert_eq!(
+        poll_refloat(&mut tracker, &parked),
+        (ShutdownEvidence::Parked, None)
+    );
+    assert!(tracker.allows_enter_ota::<false>());
+    assert!(tracker.allows_enter_ota::<true>());
+
+    // Missing after parked keeps bench OTA allowed, production blocked.
+    let _ = tracker.request(Board::PintV);
+    assert_eq!(
+        tracker.observe_poll(None),
+        (ShutdownEvidence::Missing, None)
+    );
+    assert!(!tracker.allows_enter_ota::<false>());
+    assert!(tracker.allows_enter_ota::<true>());
+
+    // Entering VESC fallback and receiving a parked VESC sample sets the guard again.
+    enter_vesc_fallback(&mut tracker);
+    let tx = tracker.request(Board::PintV);
+    assert_eq!(tx[2], 4);
+    assert_eq!(
+        tracker.observe_poll(Some(&vesc_ok)),
+        (ShutdownEvidence::Unsafe, None)
+    );
+    assert!(!tracker.allows_enter_ota::<false>());
+    assert!(!tracker.allows_enter_ota::<true>());
+}
+
+#[test]
+fn imu_tracker_cadence_retention_rejection_and_expiry() {
+    let mut imu = ImuTracker::new();
+    assert!(!imu.lifted());
+    assert!(!imu.rolled_on_side());
+
+    // Valid lifted sample (pitch 90, roll 0).
+    let lifted = imu_payload(ZERO_RAD, NINETY_DEG_RAD);
+    imu.observe(Some(&lifted));
+    assert!(imu.lifted());
+    assert!(!imu.rolled_on_side());
+
+    // Retained across IMU_STALE_MISSES - 1 misses / invalid payloads.
+    for _ in 0..usize::from(IMU_STALE_MISSES - 1) {
+        imu.observe(None);
+        assert!(imu.lifted());
+    }
+    // Expires on the IMU_STALE_MISSES-th consecutive miss.
+    imu.observe(Some(&[0xff]));
+    assert!(!imu.lifted());
+    assert!(!imu.rolled_on_side());
+
+    // Sustained roll requires 4 valid rolled samples; up to 3 misses preserve dwell.
+    let rolled = imu_payload(NINETY_DEG_RAD, ZERO_RAD);
+    for _ in 0..3 {
+        imu.observe(Some(&rolled));
+        assert!(!imu.rolled_on_side());
+    }
+    for _ in 0..usize::from(IMU_STALE_MISSES - 1) {
+        imu.observe(None);
+        assert!(!imu.rolled_on_side());
+    }
+    imu.observe(Some(&rolled));
+    assert!(imu.rolled_on_side());
+
+    // Level sample clears roll dwell immediately.
+    let level = imu_payload(ZERO_RAD, ZERO_RAD);
+    imu.observe(Some(&level));
+    assert!(!imu.lifted());
+    assert!(!imu.rolled_on_side());
+
+    // 4 consecutive misses after 3 rolled samples reset dwell completely.
+    for _ in 0..3 {
+        imu.observe(Some(&rolled));
+        assert!(!imu.rolled_on_side());
+    }
+    for _ in 0..usize::from(IMU_STALE_MISSES) {
+        imu.observe(None);
+    }
+    for _ in 0..3 {
+        imu.observe(Some(&rolled));
+        assert!(!imu.rolled_on_side());
+    }
+    imu.observe(Some(&rolled));
+    assert!(imu.rolled_on_side());
+
+    // First IMU_STALE_MISSES - 1 misses keep rolled_on_side true, miss IMU_STALE_MISSES clears it.
+    for _ in 0..usize::from(IMU_STALE_MISSES - 1) {
+        imu.observe(None);
+        assert!(imu.rolled_on_side());
+    }
+    imu.observe(None);
+    assert!(!imu.lifted());
+    assert!(!imu.rolled_on_side());
+
+    // Extra misses well past u8::MAX never wrap.
+    for _ in 0..270 {
+        imu.observe(None);
+        assert!(!imu.lifted());
+        assert!(!imu.rolled_on_side());
+    }
+}
