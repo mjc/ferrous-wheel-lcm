@@ -2,7 +2,7 @@
 
 use vesc_protocol::{
     BeReader,
-    buffer::{FixedBuffer, flag_if},
+    buffer::flag_if,
     crc16, wire_enum,
 };
 
@@ -184,9 +184,10 @@ impl Preferences {
             | flag_if(self.enable_status_leds, FLAG_STATUS_LEDS)
             | flag_if(self.enable_duty_alerts, FLAG_DUTY_ALERTS)
             | flag_if(self.idle_timeout_enabled, FLAG_IDLE_TIMEOUT);
-        let mut record = FixedBuffer::<PREFS_BYTES>::new();
-        record.extend(&MAGIC);
-        record.extend(&[
+        let [boot, idle, ride, doze, shutdown] = self.animations.map(Effect::id);
+        let mut record = [
+            MAGIC[0],
+            MAGIC[1],
             VERSION,
             flags,
             self.headlight_preset.id(),
@@ -194,11 +195,17 @@ impl Preferences {
             self.status_brightness.get(),
             self.personal_color_hue,
             self.duty_alert_pct.get(),
-        ]);
-        record.extend(&self.animations.map(Effect::id));
-        record.push_u16(crc16(record.as_bytes()));
-        debug_assert_eq!(record.attempted_len(), PREFS_BYTES);
-        record.into_bytes()
+            boot,
+            idle,
+            ride,
+            doze,
+            shutdown,
+            0,
+            0,
+        ];
+        let (body, checksum) = record.split_at_mut(PREFS_BYTES - 2);
+        checksum.copy_from_slice(&crc16(body).to_be_bytes());
+        record
     }
 
     /// Decode a record, rejecting unknown versions, invalid animation values, or bad CRC.
