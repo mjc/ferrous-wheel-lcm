@@ -88,14 +88,20 @@ fn directed(sign: i8, magnitude: u8) -> Headlight {
     }
 }
 
+/// Word-aligned `Option<LcmBrightness>` slot so Cortex-M0 loads it with `ldr`
+/// rather than `__aeabi_uread4`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C, align(4))]
+struct AlignedBrightness(Option<LcmBrightness>);
+
 /// Tracks Refloat brightness and a temporary local button override.
 ///
 /// Repeated phone samples equal to the last remote baseline leave a local preset
 /// active. A newly changed remote triplet becomes the baseline and clears it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BrightnessTracker {
-    baseline: Option<LcmBrightness>,
-    local_override: Option<LcmBrightness>,
+    baseline: AlignedBrightness,
+    local_override: AlignedBrightness,
 }
 
 impl BrightnessTracker {
@@ -103,43 +109,44 @@ impl BrightnessTracker {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            baseline: None,
-            local_override: None,
+            baseline: AlignedBrightness(None),
+            local_override: AlignedBrightness(None),
         }
     }
 
     /// Return the last remote brightness baseline.
     #[must_use]
     pub const fn baseline(&self) -> Option<LcmBrightness> {
-        self.baseline
+        self.baseline.0
     }
 
     /// Return the effective brightness, preferring a local override when set.
     #[must_use]
     pub const fn brightness(&self) -> Option<LcmBrightness> {
-        match self.local_override {
-            Some(value) => Some(value),
+        let selected = match self.local_override.0 {
+            Some(_) => self.local_override,
             None => self.baseline,
-        }
+        };
+        selected.0
     }
 
     /// Set a local button preset or toggle override.
     pub fn set_local(&mut self, brightness: LcmBrightness) {
-        self.local_override = Some(brightness);
+        self.local_override = AlignedBrightness(Some(brightness));
     }
 
     /// Clear the local override and return to the current remote baseline.
     pub fn clear_local(&mut self) {
-        self.local_override = None;
+        self.local_override = AlignedBrightness(None);
     }
 
     /// Observe a phone brightness sample; a changed sample takes precedence locally.
     pub fn observe_remote(&mut self, remote: Option<LcmBrightness>) -> Option<LcmBrightness> {
         if let Some(value) = remote
-            && self.baseline != Some(value)
+            && self.baseline.0 != Some(value)
         {
-            self.baseline = Some(value);
-            self.local_override = None;
+            self.baseline = AlignedBrightness(Some(value));
+            self.local_override = AlignedBrightness(None);
         }
         self.brightness()
     }

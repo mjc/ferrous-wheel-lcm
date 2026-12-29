@@ -272,6 +272,7 @@ impl ImuTracker {
         }
     }
 
+    #[inline(never)]
     pub(super) fn observe(&mut self, payload: Option<&[u8]>) {
         if let Some(sample) = payload.and_then(ImuSample::decode_payload) {
             let mut orientation = match self.state {
