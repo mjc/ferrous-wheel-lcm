@@ -132,59 +132,66 @@ impl BuzzerEngine {
         trigger: Option<ToneId>,
     ) -> bool {
         if fault_active {
-            self.active = Some(ActiveTone {
-                id: ToneId::Fault,
-                tick: 0,
-            });
+            let already_fault = match self.active {
+                Some(ActiveTone {
+                    id: ToneId::Fault, ..
+                }) => true,
+                Some(_) | None => false,
+            };
+            if !already_fault {
+                self.active = Some(ActiveTone {
+                    id: ToneId::Fault,
+                    tick: 0,
+                });
+            }
         } else if let Some(id) = trigger {
             self.active = Some(ActiveTone { id, tick: 0 });
         }
-        if duty >= duty_alert_pct.get() {
-            let severity = if duty >= 98 {
-                0
-            } else if duty >= 96 {
-                1
-            } else if duty >= 93 {
-                2
-            } else if duty >= 90 {
-                3
-            } else if duty >= 87 {
-                4
+
+        // Critical active tones (Fault, Shutdown, FactoryReset) always take priority over
+        // muteable duty alerts so a muted high duty never silences a critical warning.
+        let mut active_on = false;
+        let mut active_critical = false;
+        if let Some(active) = self.active {
+            let p = pattern(active.id);
+            active_critical = p.critical;
+            let enabled = p.critical || !muted;
+            active_on = enabled && (p.bits & (1_u16 << (15 - active.tick)) != 0);
+            let next = active.tick.saturating_add(1);
+            self.active = if next >= p.ticks {
+                None
             } else {
-                5
+                Some(ActiveTone {
+                    id: active.id,
+                    tick: next,
+                })
             };
-            let mask = match severity {
-                0 => 0b0011_1111,
-                1 => 0b0001_1111,
-                2 => 0b0000_1111,
-                3 => 0b0000_0111,
-                4 => 0b0000_0011,
-                _ => 0b0000_0001,
+        }
+        if active_critical {
+            return active_on;
+        }
+
+        if duty >= duty_alert_pct.get() {
+            let pattern: u8 = if duty >= 98 {
+                0b1111_1111
+            } else if duty >= 96 {
+                0b1111_1110
+            } else if duty >= 93 {
+                0b1110_1110
+            } else if duty >= 90 {
+                0b1010_1100
+            } else if duty >= 87 {
+                0b1010_0000
+            } else {
+                0b1000_0000
             };
+            let bit = 1_u8 << (7 - (self.duty_phase & 0x07));
             self.duty_phase = self.duty_phase.wrapping_add(1) & 0x07;
-            let cadence = self.duty_phase & mask != 0;
-            if duty >= 98 {
-                return !muted;
-            }
-            if cadence && !muted {
+            if !muted && (pattern & bit != 0) {
                 return true;
             }
         }
-        let Some(active) = self.active else {
-            return false;
-        };
-        let id = active.id;
-        let tick = active.tick;
-        let p = pattern(id);
-        let enabled = p.critical || !muted;
-        let on = enabled && (p.bits & (1_u16 << (15 - tick)) != 0);
-        let next = tick.saturating_add(1);
-        if next >= p.ticks {
-            self.active = None;
-        } else {
-            self.active = Some(ActiveTone { id, tick: next });
-        }
-        on
+        active_on
     }
 
     /// Cancel the current melody immediately.
@@ -307,5 +314,14 @@ mod tests {
                 None
             ));
         }
+    }
+
+    #[test]
+    fn persistent_fault_advances_pattern_and_overrides_muted_max_duty() {
+        let mut b = BuzzerEngine::new();
+        let threshold = DutyAlertThreshold::try_new(85).unwrap();
+        let seq: [bool; 8] = core::array::from_fn(|_| b.step(100, threshold, true, true, None));
+        // Fault pattern 0b1111_0000_1111_0000 must alternate high/low rather than sticking high.
+        assert_eq!(seq, [true, true, true, true, false, false, false, false]);
     }
 }

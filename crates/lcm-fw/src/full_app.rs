@@ -4,7 +4,7 @@
 use core::num::NonZeroU8;
 
 use crate::{
-    app::LOOP_DELAY_MS,
+    app::{LOOP_DELAY_MS, SHUTDOWN_CHIRP_MS, STALE_TIMEOUT_TICKS},
     buzzer::{BuzzerEngine, ToneId},
     charging::{ChargeConfig, ChargeMonitor, ChargeState},
     input::{GestureEvent, GestureRecognizer},
@@ -19,7 +19,7 @@ use lcm_core::{
     fader::{BrightnessTracker, HeadlightFader},
     imu::{COMM_GET_IMU_DATA_FRAME, ImuOrientation, ImuSample},
     prefs::{AnimSlot, PREFS_BYTES, Preferences},
-    relay::{RelayCommand, decode_relay_payload},
+    relay::RelayCommand,
 };
 use lcm_protocol::{recovery::BENCH_REBOOT_FRAME, stage0::ENTER_OTA_FRAME};
 use vesc_protocol::parse_short_frame;
@@ -79,6 +79,16 @@ enum RelayAction {
 
 const MAX_EEPROM_RETRIES: u8 = 3;
 const HIGH_DUTY_DISPLAY_PCT: u8 = 75;
+const IMU_STALE_MISSES: u8 = 4;
+const PREFS_PRIMARY_OFFSET: u16 = 0;
+const PREFS_BACKUP_OFFSET: u16 = 16;
+const CURVE_EEPROM_OFFSET: u16 = 32;
+
+const _: () = {
+    assert!(PREFS_BYTES == 16);
+    assert!(PREFS_BACKUP_OFFSET == 16);
+    assert!(CURVE_EEPROM_OFFSET == 32);
+};
 
 /// Combined Stage 1 + user application state machine.
 pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
@@ -100,6 +110,8 @@ pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
     charging: ChargeMonitor,
     orientation: ImuOrientation,
     telemetry: Option<Telemetry>,
+    telemetry_misses: u8,
+    imu_misses: u8,
     lifted: bool,
     rolled_on_side: bool,
     tick: u8,
@@ -108,18 +120,29 @@ pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
 }
 
 impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
-    /// Load stored preferences and initialize all application state.
+    /// Load stored preferences (falling back to the mirrored backup slot if
+    /// power dropped mid-write) and initialize all application state.
     #[must_use]
     pub fn new<P: FullPlatform>(platform: &mut P) -> Self {
         let mut raw = [0xff; PREFS_BYTES];
-        let prefs = if platform.read_eeprom(0, &mut raw) {
-            Preferences::decode(&raw).unwrap_or_else(Preferences::defaults)
+        let primary = if platform.read_eeprom(PREFS_PRIMARY_OFFSET, &mut raw) {
+            Preferences::decode(&raw)
         } else {
-            Preferences::defaults()
+            None
         };
-        let curve_offset = u16::try_from(PREFS_BYTES).unwrap_or(u16::MAX);
+        let prefs = match primary {
+            Some(p) => p,
+            None => {
+                raw = [0xff; PREFS_BYTES];
+                if platform.read_eeprom(PREFS_BACKUP_OFFSET, &mut raw) {
+                    Preferences::decode(&raw).unwrap_or_else(Preferences::defaults)
+                } else {
+                    Preferences::defaults()
+                }
+            }
+        };
         let mut curve_raw = [0xff; CustomCurve::SERIALIZED_LEN];
-        let curve = if platform.read_eeprom(curve_offset, &mut curve_raw) {
+        let curve = if platform.read_eeprom(CURVE_EEPROM_OFFSET, &mut curve_raw) {
             CustomCurve::decode(&curve_raw)
         } else {
             None
@@ -148,11 +171,29 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             }),
             orientation: ImuOrientation::default(),
             telemetry: None,
+            telemetry_misses: STALE_TIMEOUT_TICKS,
+            imu_misses: IMU_STALE_MISSES,
             lifted: false,
             rolled_on_side: false,
             tick: 0,
             preview: 0,
             muted: false,
+        }
+    }
+
+    fn flush_dirty_prefs<P: FullPlatform>(&mut self, platform: &mut P) {
+        if self.dirty_retries != 0 {
+            let mut raw = [0; PREFS_BYTES];
+            self.prefs.encode_into(&mut raw);
+            // Commit primary then mirrored backup so a power cut during either write
+            // always leaves one intact CRC-verified record in EEPROM.
+            if platform.write_eeprom(PREFS_PRIMARY_OFFSET, &raw)
+                && platform.write_eeprom(PREFS_BACKUP_OFFSET, &raw)
+            {
+                self.dirty_retries = 0;
+            } else {
+                self.dirty_retries -= 1;
+            }
         }
     }
 
@@ -167,44 +208,115 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             self.link.request(B::BOARD)
         };
         let mut relay_action = RelayAction::Continue;
-        if let Some(n) = platform.exchange_uart_frame(tx, rx)
-            && n <= rx.len()
-            && let Some(payload) = parse_short_frame(&rx[..n])
+        let mut evidence = ShutdownEvidence::Missing;
+        let payload = platform
+            .exchange_uart_frame(tx, rx)
+            .filter(|&n| n <= rx.len())
+            .and_then(|n| parse_short_frame(&rx[..n]));
+
+        if let Some(payload) = payload
+            && (is_control_payload(payload, &ENTER_OTA_FRAME)
+                || is_control_payload(payload, &BENCH_REBOOT_FRAME))
         {
-            if is_control_payload(payload, &ENTER_OTA_FRAME)
-                || is_control_payload(payload, &BENCH_REBOOT_FRAME)
-            {
-                if self
+            let fresh_parked = self.telemetry_misses == 0
+                && self
                     .telemetry
-                    .is_some_and(|t| t.is_safe_parked_for_shutdown())
-                    || BENCH_OTA
-                {
-                    return FullAppStep::EnterOta;
+                    .is_some_and(|t| t.is_safe_parked_for_shutdown());
+            let fresh_unsafe = self.telemetry_misses == 0
+                && self
+                    .telemetry
+                    .is_some_and(|t| !t.is_safe_parked_for_shutdown());
+            if fresh_parked || (BENCH_OTA && !fresh_unsafe) {
+                self.flush_dirty_prefs(platform);
+                return FullAppStep::EnterOta;
+            }
+            if !imu_poll {
+                self.telemetry_misses = self.telemetry_misses.saturating_add(1);
+                if self.telemetry_misses >= STALE_TIMEOUT_TICKS {
+                    self.telemetry = None;
                 }
-            } else if let Some(command) = decode_relay_payload(payload) {
-                relay_action = self.apply_relay(command);
-            } else if imu_poll {
-                if let Some(sample) = ImuSample::decode_payload(payload) {
-                    self.lifted = ImuOrientation::is_lifted(sample);
-                    self.rolled_on_side = self.orientation.is_rolled_on_side(sample);
+            }
+        } else if imu_poll {
+            if let Some(sample) = payload.and_then(ImuSample::decode_payload) {
+                self.imu_misses = 0;
+                self.lifted = ImuOrientation::is_lifted(sample);
+                self.rolled_on_side = self.orientation.is_rolled_on_side(sample);
+            } else {
+                self.imu_misses = self.imu_misses.saturating_add(1);
+                if self.imu_misses >= IMU_STALE_MISSES {
+                    self.lifted = false;
+                    self.rolled_on_side = false;
+                    self.orientation = ImuOrientation::default();
                 }
-            } else if let Ok(Some(t)) = self.link.receive_body(payload) {
-                self.telemetry = Some(t);
+            }
+            // Carry forward safety evidence across the intentional 1-in-8 IMU poll ONLY
+            // when the immediately preceding telemetry poll succeeded without misses.
+            if self.telemetry_misses == 0
+                && let Some(t) = self.telemetry
+            {
+                evidence = if t.is_safe_parked_for_shutdown() {
+                    ShutdownEvidence::Parked
+                } else {
+                    ShutdownEvidence::Unsafe
+                };
+            }
+        } else {
+            match payload.map(|p| self.link.receive_body_with_relay(p)) {
+                Some(Ok(Some((t, relay)))) => {
+                    self.telemetry = Some(t);
+                    self.telemetry_misses = 0;
+                    evidence = if t.is_safe_parked_for_shutdown() {
+                        ShutdownEvidence::Parked
+                    } else {
+                        ShutdownEvidence::Unsafe
+                    };
+                    if let Some(command) = relay {
+                        relay_action = self.apply_relay(command, evidence);
+                    }
+                }
+                Some(Ok(None)) => {
+                    self.telemetry = None;
+                    self.telemetry_misses = STALE_TIMEOUT_TICKS;
+                }
+                Some(Err(_)) | None => {
+                    self.telemetry_misses = self.telemetry_misses.saturating_add(1);
+                    if self.telemetry_misses >= STALE_TIMEOUT_TICKS {
+                        self.telemetry = None;
+                    }
+                }
             }
         }
         match relay_action {
-            RelayAction::EnterOta => return FullAppStep::EnterOta,
-            RelayAction::Shutdown => return FullAppStep::Shutdown,
+            RelayAction::EnterOta => {
+                self.flush_dirty_prefs(platform);
+                return FullAppStep::EnterOta;
+            }
+            RelayAction::Shutdown => {
+                self.flush_dirty_prefs(platform);
+                return FullAppStep::Shutdown;
+            }
             RelayAction::Continue => {}
         }
 
         let pressed = platform.button_pressed();
+        // Evaluate guarded physical button-hold shutdown unconditionally once per tick,
+        // independently of gesture recognition (matching main's proven App::step).
+        if self.shutdown.update::<BENCH_OTA>(pressed, evidence) {
+            platform.set_buzzer(true);
+            platform.delay_ms(SHUTDOWN_CHIRP_MS);
+            platform.set_buzzer(false);
+            platform.show_pixels(&[[0; 3]; 10]);
+            platform.set_headlights(Headlight::OFF);
+            self.flush_dirty_prefs(platform);
+            return FullAppStep::Shutdown;
+        }
+
         let gesture = self.gestures.sample(pressed).event;
-        let locked = self.telemetry.is_some_and(is_disabled_refloat);
-        let safe = self
-            .telemetry
-            .is_some_and(|t| t.is_safe_parked_for_shutdown());
-        let (left, right) = self.telemetry.map_or_else(
+        let fresh = self.telemetry_misses == 0;
+        let locked = fresh && self.telemetry.is_some_and(is_disabled_refloat);
+        let safe = evidence == ShutdownEvidence::Parked;
+        let menu_parked = fresh && self.telemetry.is_some_and(|t| t.is_stationary_for_menu());
+        let (left, right) = self.telemetry.filter(|_| fresh).map_or_else(
             || platform.footpads(),
             |t| match t.pads {
                 FootpadState::None => (false, false),
@@ -213,13 +325,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                 FootpadState::Both => (true, true),
             },
         );
-        let evidence = if safe {
-            ShutdownEvidence::Parked
-        } else if self.telemetry.is_some() {
-            ShutdownEvidence::Unsafe
-        } else {
-            ShutdownEvidence::Missing
-        };
         let mode = if self.prefs.idle_timeout_enabled {
             self.idle.update(pressed, evidence)
         } else {
@@ -236,7 +341,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                 | GestureEvent::PentaClick,
             ) if locked => {
                 tone = Some(ToneId::LockInhibited);
-                let _ = self.shutdown.update::<BENCH_OTA>(pressed, evidence);
             }
             Some(GestureEvent::SingleClick) if safe && !self.menu.is_active() => {
                 self.prefs.enable_headlights = !self.prefs.enable_headlights;
@@ -258,7 +362,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                     ToneId::MuteOff
                 });
             }
-            Some(GestureEvent::QuadClick) if safe => {
+            Some(GestureEvent::QuadClick) if menu_parked => {
                 if self.menu.is_active() {
                     self.menu.close();
                 } else {
@@ -278,14 +382,14 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                 self.dirty_retries = MAX_EEPROM_RETRIES;
                 tone = Some(ToneId::FactoryReset);
             }
-            Some(GestureEvent::LongHoldTick) => {
-                if self.shutdown.update::<BENCH_OTA>(true, evidence) {
-                    return FullAppStep::Shutdown;
-                }
-            }
-            _ => {
-                let _ = self.shutdown.update::<BENCH_OTA>(pressed, evidence);
-            }
+            Some(
+                GestureEvent::SingleClick
+                | GestureEvent::DoubleClick
+                | GestureEvent::QuadClick
+                | GestureEvent::PentaClick
+                | GestureEvent::LongHoldTick,
+            )
+            | None => {}
         }
         if self.menu.is_active() {
             let out = self.menu.update(
@@ -294,7 +398,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                     click: gesture == Some(GestureEvent::SingleClick),
                     left_pad: left,
                     right_pad: right,
-                    parked: safe,
+                    parked: menu_parked,
                 },
             );
             menu_status = out.status;
@@ -482,12 +586,13 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             platform.show_pixels(&pixels);
         }
 
-        if mode == IdleMode::Off {
+        if mode == IdleMode::Off && evidence == ShutdownEvidence::Parked {
             platform.show_pixels(&[[0; 3]; 10]);
             platform.set_headlights(Headlight::OFF);
             platform.set_buzzer(true);
             platform.delay_ms(80);
             platform.set_buzzer(false);
+            self.flush_dirty_prefs(platform);
             return FullAppStep::Shutdown;
         }
         let duty = if self.prefs.enable_duty_alerts {
@@ -501,7 +606,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
         let buzz = self.buzzer.step(
             duty,
             self.prefs.duty_alert_pct,
-            self.telemetry.is_some_and(|t| t.fault.is_some()),
+            fresh && self.telemetry.is_some_and(|t| t.fault.is_some()),
             self.muted || !self.prefs.enable_beep,
             tone,
         );
@@ -514,23 +619,13 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                     _ => self.telemetry.is_some(),
                 },
         );
-        if self.dirty_retries != 0 {
-            let mut raw = [0; PREFS_BYTES];
-            self.prefs.encode_into(&mut raw);
-            if platform.write_eeprom(0, &raw) {
-                self.dirty_retries = 0;
-            } else {
-                self.dirty_retries -= 1;
-            }
-        }
+        self.flush_dirty_prefs(platform);
         platform.delay_ms(LOOP_DELAY_MS);
         FullAppStep::Continue
     }
 
-    fn apply_relay(&mut self, command: RelayCommand) -> RelayAction {
-        let safe = self
-            .telemetry
-            .is_some_and(|t| t.is_safe_parked_for_shutdown());
+    fn apply_relay(&mut self, command: RelayCommand, evidence: ShutdownEvidence) -> RelayAction {
+        let safe = evidence == ShutdownEvidence::Parked;
         match command {
             RelayCommand::SetHeadlightBrightness(v) => {
                 self.prefs.headlight_brightness = v;
@@ -566,7 +661,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                 self.dirty_retries = MAX_EEPROM_RETRIES;
             }
             RelayCommand::RemoteShutdown if safe => return RelayAction::Shutdown,
-            RelayCommand::EnterOta if safe || BENCH_OTA => return RelayAction::EnterOta,
+            RelayCommand::EnterOta if safe => return RelayAction::EnterOta,
             RelayCommand::FactoryReset if safe => {
                 self.prefs = Preferences::defaults();
                 self.dirty_retries = MAX_EEPROM_RETRIES;
@@ -801,6 +896,62 @@ mod tests {
         assert!(seal_short_frame(&mut out[..len]));
         out
     }
+    fn refloat_frame(
+        state: lcm_core::RefloatState,
+        pads: FootpadState,
+        duty_or_pitch: i8,
+        decivolts: u16,
+        brightness: Option<LcmBrightness>,
+        relay: &[u8],
+    ) -> [u8; 24] {
+        let mut payload = [0u8; 19];
+        payload[0] = 36;
+        payload[1] = 101;
+        payload[2] = 24;
+        let flags = (state.as_u8() & 0x0f) | ((pads.id() & 0x03) << 4);
+        payload[3] = flags;
+        payload[4] = 0; // fault
+        payload[5] = duty_or_pitch.to_le_bytes()[0];
+        // erpm=0 (6..8), input_amps=0 (8..10), voltage_be (10..12)
+        let v = i16::try_from(decivolts).unwrap().to_be_bytes();
+        payload[10] = v[0];
+        payload[11] = v[1];
+        let mut len = 12;
+        if let Some(b) = brightness {
+            payload[len] = b.riding().get();
+            payload[len + 1] = b.idle().get();
+            payload[len + 2] = b.status().get();
+            len += 3;
+        } else if !relay.is_empty() {
+            payload[len] = 100;
+            payload[len + 1] = 100;
+            payload[len + 2] = 20;
+            len += 3;
+        }
+        payload[len..len + relay.len()].copy_from_slice(relay);
+        len += relay.len();
+        frame(&payload[..len])
+    }
+    fn parked_frame() -> [u8; 24] {
+        refloat_frame(
+            lcm_core::RefloatState::FaultStartup,
+            FootpadState::None,
+            0,
+            600,
+            None,
+            &[],
+        )
+    }
+    fn riding_frame(duty: i8) -> [u8; 24] {
+        refloat_frame(
+            lcm_core::RefloatState::Running,
+            FootpadState::None,
+            duty,
+            600,
+            None,
+            &[],
+        )
+    }
     fn safe_telemetry() -> Telemetry {
         use lcm_core::{Decivolts, FootpadState, RefloatState, Source};
         Telemetry {
@@ -846,21 +997,49 @@ mod tests {
         assert_eq!(p.delay, LOOP_DELAY_MS);
     }
     #[test]
-    fn framed_remote_shutdown_is_park_guarded_and_enter_ota_is_exhaustive() {
+    fn refloat_embedded_relay_is_park_guarded_and_raw_outer_relay_is_ignored() {
+        // Standalone raw `[9]` outer VESC payload must never trigger shutdown.
         let mut p = Mock {
-            reply: Some(frame(&[9])),
+            reply: Some(parked_frame()),
             ..Mock::default()
         };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        app.telemetry = Some(safe_telemetry());
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        p.reply = Some(frame(&[9]));
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+
+        // Embedded Refloat relay `[9]` in a parked poll reply triggers Shutdown.
+        p.reply = Some(refloat_frame(
+            lcm_core::RefloatState::FaultStartup,
+            FootpadState::None,
+            0,
+            600,
+            None,
+            &[9],
+        ));
         assert_eq!(
             app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
             FullAppStep::Shutdown
         );
-        let mut bench = FullApp::<lcm_core::PintV, true>::new(&mut p);
-        p.reply = Some(frame(&[10]));
+
+        // Embedded Refloat relay `[10]` in a parked poll reply triggers EnterOta.
+        let mut app2 = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        p.reply = Some(refloat_frame(
+            lcm_core::RefloatState::FaultStartup,
+            FootpadState::None,
+            0,
+            600,
+            None,
+            &[10],
+        ));
         assert_eq!(
-            bench.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            app2.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
             FullAppStep::EnterOta
         );
     }
@@ -886,41 +1065,127 @@ mod tests {
     #[test]
     fn parked_enter_ota_frame_is_accepted_and_riding_frame_is_rejected() {
         let mut p = Mock {
-            reply: Some(frame(
-                parse_short_frame(&ENTER_OTA_FRAME).expect("valid OTA control frame"),
-            )),
+            reply: Some(parked_frame()),
             ..Mock::default()
         };
         let mut parked = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        parked.telemetry = Some(safe_telemetry());
+        assert_eq!(
+            parked.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        p.reply = Some(frame(
+            parse_short_frame(&ENTER_OTA_FRAME).expect("valid OTA control frame"),
+        ));
         assert_eq!(
             parked.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
             FullAppStep::EnterOta
         );
 
-        let mut riding = safe_telemetry();
-        riding.source = Source::Refloat {
-            state: lcm_core::RefloatState::Running,
-            handtest: false,
-            brightness: None,
-        };
-        riding.motion = Motion::Riding {
-            duty: 40,
-            inverted: false,
-        };
-        let mut unsafe_app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        unsafe_app.telemetry = Some(riding);
+        // Even bench builds must reject ENTER_OTA_FRAME when fresh telemetry reports riding.
+        let mut bench = FullApp::<lcm_core::PintV, true>::new(&mut p);
+        p.reply = Some(riding_frame(40));
         assert_eq!(
-            unsafe_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            bench.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        p.reply = Some(frame(
+            parse_short_frame(&ENTER_OTA_FRAME).expect("valid OTA control frame"),
+        ));
+        assert_eq!(
+            bench.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
             FullAppStep::Continue
         );
     }
 
     #[test]
-    fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
-        let mut p = Mock::default();
+    fn continuous_button_hold_reaches_shutdown_when_parked_and_never_while_riding() {
+        // Production build with fresh parked Refloat stream reaches Shutdown at 31 held samples.
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        app.telemetry = Some(safe_telemetry());
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        p.button = true;
+        let mut shut_down = false;
+        for _ in 0..40 {
+            if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == FullAppStep::Shutdown {
+                shut_down = true;
+                break;
+            }
+        }
+        assert!(
+            shut_down,
+            "continuous 31-tick button hold while parked must shut down"
+        );
+
+        // Production build with riding telemetry must never shut down on hold.
+        p.button = false;
+        p.reply = Some(riding_frame(30));
+        let mut riding_app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        let _ = riding_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        p.button = true;
+        for _ in 0..40 {
+            assert_eq!(
+                riding_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+                FullAppStep::Continue
+            );
+        }
+
+        // Bench build with missing telemetry (bridge mode) shuts down on 31-tick hold.
+        p.button = false;
+        p.reply = None;
+        let mut bench_app = FullApp::<lcm_core::PintV, true>::new(&mut p);
+        let _ = bench_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        p.button = true;
+        let mut bench_shut_down = false;
+        for _ in 0..40 {
+            if bench_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == FullAppStep::Shutdown {
+                bench_shut_down = true;
+                break;
+            }
+        }
+        assert!(
+            bench_shut_down,
+            "bench-ota hold with missing telemetry must shut down"
+        );
+    }
+
+    #[test]
+    fn stale_parked_telemetry_never_triggers_idle_shutdown_and_expires_display() {
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        assert!(app.telemetry.is_some());
+
+        // Drop UART replies completely: idle timer must NEVER reach Shutdown and cache clears.
+        p.reply = None;
+        for _ in 0..crate::power::IDLE_OFF_AT + 10 {
+            assert_eq!(
+                app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+                FullAppStep::Continue
+            );
+        }
+        assert!(app.telemetry.is_none());
+        assert!(app.idle.mode() < IdleMode::ShuttingDown);
+    }
+
+    #[test]
+    fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
 
         click_sequence(&mut app, &mut p, 1);
         assert!(!app.prefs.enable_headlights);
@@ -943,6 +1208,20 @@ mod tests {
 
         click_sequence(&mut app, &mut p, 4);
         assert!(app.menu.is_active());
+        // Pressing one footpad while stationary must keep the menu open and edit the value.
+        let preset_before = app.prefs.headlight_preset;
+        p.reply = Some(refloat_frame(
+            lcm_core::RefloatState::FaultStartup,
+            FootpadState::Right,
+            0,
+            600,
+            None,
+            &[],
+        ));
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        assert!(app.menu.is_active());
+        assert_eq!(app.prefs.headlight_preset, preset_before.next());
+        p.reply = Some(parked_frame());
         click_sequence(&mut app, &mut p, 4);
         assert!(!app.menu.is_active());
 
@@ -960,15 +1239,18 @@ mod tests {
 
     #[test]
     fn disabled_refloat_shows_lock_indicator_and_inhibits_button_shortcut() {
-        let mut p = Mock::default();
-        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        let mut disabled = safe_telemetry();
-        disabled.source = Source::Refloat {
-            state: lcm_core::RefloatState::Disabled,
-            handtest: false,
-            brightness: None,
+        let mut p = Mock {
+            reply: Some(refloat_frame(
+                lcm_core::RefloatState::Disabled,
+                FootpadState::None,
+                0,
+                600,
+                None,
+                &[],
+            )),
+            ..Mock::default()
         };
-        app.telemetry = Some(disabled);
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
         let was_enabled = app.prefs.enable_headlights;
         click_sequence(&mut app, &mut p, 1);
         assert_eq!(app.prefs.enable_headlights, was_enabled);
@@ -981,19 +1263,28 @@ mod tests {
 
     #[test]
     fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
-        let mut p = Mock::default();
-        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        app.telemetry = Some(safe_telemetry());
         let remote = LcmBrightness::new(
             Percent::try_new(70).unwrap(),
             Percent::try_new(60).unwrap(),
             Percent::try_new(30).unwrap(),
         );
-        app.brightness.observe_remote(Some(remote));
+        let mut p = Mock {
+            reply: Some(refloat_frame(
+                lcm_core::RefloatState::FaultStartup,
+                FootpadState::None,
+                0,
+                600,
+                Some(remote),
+                &[],
+            )),
+            ..Mock::default()
+        };
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         click_sequence(&mut app, &mut p, 2);
         let local = app.brightness.brightness();
         assert_ne!(local, Some(remote));
-        app.brightness.observe_remote(Some(remote));
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         assert_eq!(app.brightness.baseline(), Some(remote));
         assert_eq!(app.brightness.brightness(), local);
         let changed = LcmBrightness::new(
@@ -1001,15 +1292,25 @@ mod tests {
             Percent::try_new(61).unwrap(),
             Percent::try_new(31).unwrap(),
         );
-        app.brightness.observe_remote(Some(changed));
+        p.reply = Some(refloat_frame(
+            lcm_core::RefloatState::FaultStartup,
+            FootpadState::None,
+            0,
+            600,
+            Some(changed),
+            &[],
+        ));
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         assert_eq!(app.brightness.brightness(), Some(changed));
     }
 
     #[test]
     fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
-        let mut p = Mock::default();
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        app.telemetry = Some(safe_telemetry());
         for tick in 1..=crate::power::IDLE_SHUTDOWN_AT {
             let step = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
             if tick == crate::power::IDLE_DEFAULT_AT {
@@ -1036,7 +1337,6 @@ mod tests {
 
         let mut no_timeout = FullApp::<lcm_core::PintV, false>::new(&mut p);
         no_timeout.prefs.idle_timeout_enabled = false;
-        no_timeout.telemetry = Some(safe_telemetry());
         for _ in 0..crate::power::IDLE_OFF_AT + 1 {
             assert_eq!(
                 no_timeout.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
@@ -1048,12 +1348,12 @@ mod tests {
     #[test]
     fn preview_and_output_paths_drive_buzzer_led_and_charging_report() {
         let mut p = Mock {
+            reply: Some(parked_frame()),
             adc: Some((1_600, 1_000)),
             ..Mock::default()
         };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
         app.prefs.enable_status_leds = true;
-        app.telemetry = Some(safe_telemetry());
         app.buzzer.step(
             0,
             app.prefs.duty_alert_pct,
@@ -1070,23 +1370,18 @@ mod tests {
     }
     #[test]
     fn framed_remote_shutdown_is_blocked_while_riding() {
-        use lcm_core::{RefloatState, Source};
         let mut p = Mock {
-            reply: Some(frame(&[9])),
+            reply: Some(refloat_frame(
+                lcm_core::RefloatState::Running,
+                FootpadState::None,
+                30,
+                600,
+                None,
+                &[9],
+            )),
             ..Mock::default()
         };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        let mut riding = safe_telemetry();
-        riding.source = Source::Refloat {
-            state: RefloatState::Running,
-            handtest: false,
-            brightness: None,
-        };
-        riding.motion = Motion::Riding {
-            duty: 30,
-            inverted: false,
-        };
-        app.telemetry = Some(riding);
         assert_eq!(
             app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
             FullAppStep::Continue
@@ -1094,30 +1389,36 @@ mod tests {
     }
     #[test]
     fn refloat_telemetry_updates_remote_brightness_baseline() {
-        let mut p = Mock::default();
-        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        let mut telemetry = safe_telemetry();
         let brightness = LcmBrightness::new(
             Percent::try_new(80).unwrap(),
             Percent::try_new(60).unwrap(),
             Percent::try_new(40).unwrap(),
         );
-        telemetry.source = Source::Refloat {
-            state: lcm_core::RefloatState::FaultStartup,
-            handtest: false,
-            brightness: Some(brightness),
+        let mut p = Mock {
+            reply: Some(refloat_frame(
+                lcm_core::RefloatState::FaultStartup,
+                FootpadState::None,
+                0,
+                600,
+                Some(brightness),
+                &[],
+            )),
+            ..Mock::default()
         };
-        app.telemetry = Some(telemetry);
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         assert_eq!(app.brightness.baseline(), Some(brightness));
     }
     #[test]
-    fn framed_imu_suppresses_lifted_light_and_tracks_side_roll() {
-        let mut p = Mock::default();
+    fn framed_imu_suppresses_lifted_light_tracks_side_roll_and_expires_on_miss() {
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        app.telemetry = Some(safe_telemetry());
         let payload = imu_payload(0x3fc9_0fdb, 0x3fc9_0fdb);
         for _ in 0..7 {
+            p.reply = Some(parked_frame());
             let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         }
         p.reply = Some(frame(&payload));
@@ -1126,12 +1427,24 @@ mod tests {
         assert_eq!(app.fader.target(), Headlight::OFF);
         for _ in 0..3 {
             for _ in 0..7 {
+                p.reply = Some(parked_frame());
                 let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
             }
             p.reply = Some(frame(&payload));
             let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         }
         assert!(app.rolled_on_side);
+        // Missed IMU polls must expire stale lifted/rolled state.
+        for _ in 0..usize::from(IMU_STALE_MISSES) {
+            for _ in 0..7 {
+                p.reply = Some(parked_frame());
+                let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+            }
+            p.reply = None;
+            let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        }
+        assert!(!app.lifted);
+        assert!(!app.rolled_on_side);
     }
     fn imu_payload(roll: u32, pitch: u32) -> [u8; 11] {
         let mut payload = [0; 11];
@@ -1143,9 +1456,11 @@ mod tests {
     }
     #[test]
     fn parked_idle_timer_reaches_off_and_returns_shutdown() {
-        let mut p = Mock::default();
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        app.telemetry = Some(safe_telemetry());
         for index in 0..crate::power::IDLE_OFF_AT {
             let step = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
             if index + 1 == crate::power::IDLE_OFF_AT {
@@ -1155,9 +1470,11 @@ mod tests {
     }
     #[test]
     fn local_gesture_toggles_headlights_and_opens_menu() {
-        let mut p = Mock::default();
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        app.telemetry = Some(safe_telemetry());
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         p.button = true;
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
@@ -1181,14 +1498,23 @@ mod tests {
 
     #[test]
     fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects() {
-        let mut p = Mock::default();
+        let mut p = Mock {
+            reply: Some(refloat_frame(
+                lcm_core::RefloatState::FaultStartup,
+                FootpadState::None,
+                0,
+                560,
+                None,
+                &[],
+            )),
+            ..Mock::default()
+        };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
 
         // Default Idle effect is Effect::Battery: must match Display::render real SOC gauge.
         let mut parked = safe_telemetry();
         parked.decivolts = lcm_core::Decivolts::try_new(560).unwrap();
         let expected_battery = Display::default().render(Board::PintV, &parked).pixels;
-        app.telemetry = Some(parked);
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         assert_eq!(p.pixels, expected_battery);
 
@@ -1198,18 +1524,30 @@ mod tests {
         let mut with_pad = safe_telemetry();
         with_pad.pads = FootpadState::Left;
         let expected_pad = Display::default().render(Board::PintV, &with_pad).pixels;
-        app.telemetry = Some(with_pad);
+        p.reply = Some(refloat_frame(
+            lcm_core::RefloatState::FaultStartup,
+            FootpadState::Left,
+            0,
+            600,
+            None,
+            &[],
+        ));
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         assert_eq!(p.pixels, expected_pad);
 
         // High riding duty (>= 75%) must win over Rainbow ride animation.
         let mut high_duty = safe_telemetry();
+        high_duty.source = Source::Refloat {
+            state: lcm_core::RefloatState::Running,
+            handtest: false,
+            brightness: None,
+        };
         high_duty.motion = Motion::Riding {
             duty: 85,
             inverted: false,
         };
         let expected_duty = Display::default().render(Board::PintV, &high_duty).pixels;
-        app.telemetry = Some(high_duty);
+        p.reply = Some(riding_frame(85));
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         assert_eq!(p.pixels, expected_duty);
     }
@@ -1217,16 +1555,76 @@ mod tests {
     #[test]
     fn failed_eeprom_write_stops_retrying_after_bound() {
         let mut p = Mock {
+            reply: Some(parked_frame()),
             fail_eeprom_writes: true,
             ..Mock::default()
         };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        app.telemetry = Some(safe_telemetry());
         click_sequence(&mut app, &mut p, 1);
         for _ in 0..10 {
             let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         }
         assert_eq!(p.eeprom_writes, usize::from(MAX_EEPROM_RETRIES));
         assert!(p.last_eeprom_write.is_none());
+    }
+
+    #[test]
+    fn corrupt_primary_eeprom_recovers_from_mirrored_backup_slot() {
+        struct SplitEepromMock {
+            primary: [u8; PREFS_BYTES],
+            backup: [u8; PREFS_BYTES],
+        }
+        impl FullPlatform for SplitEepromMock {
+            fn pet_watchdog(&mut self) {}
+            fn exchange_uart_frame(&mut self, _: &[u8], _: &mut [u8]) -> Option<usize> {
+                None
+            }
+            fn set_headlights(&mut self, _: Headlight) {}
+            fn set_buzzer(&mut self, _: bool) {}
+            fn set_status_led(&mut self, _: bool) {}
+            fn delay_ms(&mut self, _: u32) {}
+            fn send_uart_frame(&mut self, _: &[u8]) {}
+            fn show_pixels(&mut self, _: &[[u8; 3]; 10]) {}
+            fn read_adc_channels(&mut self) -> Option<(u16, u16)> {
+                None
+            }
+            fn read_eeprom(&mut self, offset: u16, bytes: &mut [u8]) -> bool {
+                if offset == PREFS_PRIMARY_OFFSET && bytes.len() == PREFS_BYTES {
+                    bytes.copy_from_slice(&self.primary);
+                    return true;
+                }
+                if offset == PREFS_BACKUP_OFFSET && bytes.len() == PREFS_BYTES {
+                    bytes.copy_from_slice(&self.backup);
+                    return true;
+                }
+                false
+            }
+            fn write_eeprom(&mut self, _: u16, _: &[u8]) -> bool {
+                false
+            }
+            fn button_pressed(&self) -> bool {
+                false
+            }
+            fn footpads(&self) -> (bool, bool) {
+                (false, false)
+            }
+            fn enter_ota(&mut self) {}
+            fn power_off(&mut self) -> ! {
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+        let mut saved = Preferences::defaults();
+        saved.idle_timeout_enabled = false;
+        saved.personal_color_hue = 123;
+        let mut backup = [0u8; PREFS_BYTES];
+        saved.encode_into(&mut backup);
+        let mut mock = SplitEepromMock {
+            primary: [0xff; PREFS_BYTES],
+            backup,
+        };
+        let app = FullApp::<lcm_core::PintV, false>::new(&mut mock);
+        assert_eq!(app.prefs, saved);
     }
 }

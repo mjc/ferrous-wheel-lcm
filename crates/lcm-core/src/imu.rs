@@ -91,8 +91,8 @@ fn radians_bits_to_degrees(bits: u32) -> Option<i16> {
 }
 
 impl ImuSample {
-    /// Decode a `COMM_GET_IMU_DATA` short-frame payload (command, mask, roll, pitch).
-    /// The optional final byte present in the ALCM 12-byte record must be zero.
+    /// Decode a `COMM_GET_IMU_DATA` short-frame payload (command, mask, roll, pitch,
+    /// plus optional trailing VESC controller ID byte).
     #[must_use]
     pub fn decode_payload(payload: &[u8]) -> Option<Self> {
         if (payload.len() != 11 && payload.len() != 12)
@@ -100,9 +100,6 @@ impl ImuSample {
             || payload[1] != 0
             || payload[2] != 3
         {
-            return None;
-        }
-        if payload.len() == 12 && payload[11] != 0 {
             return None;
         }
         let roll = u32::from_be_bytes([payload[3], payload[4], payload[5], payload[6]]);
@@ -191,6 +188,11 @@ mod tests {
     fn payload_order_and_validation() {
         let s = ImuSample::decode_payload(&sample(0x3fc9_0fdb, 0xbf49_0fdb)).unwrap();
         assert_eq!((s.roll_deg, s.pitch_deg), (90, -45));
+        let mut with_id = [0u8; 12];
+        with_id[..11].copy_from_slice(&sample(0x3fc9_0fdb, 0xbf49_0fdb));
+        with_id[11] = 42;
+        let s12 = ImuSample::decode_payload(&with_id).unwrap();
+        assert_eq!(s12, s);
     }
     #[test]
     fn lift_and_sustained_roll() {

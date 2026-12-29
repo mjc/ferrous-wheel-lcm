@@ -140,6 +140,22 @@ impl Telemetry {
             && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
             && self.input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
     }
+
+    /// Return `true` when this sample is a fresh, stationary Refloat reading
+    /// suitable for footpad-driven settings menu navigation (allows footpad contact).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_stationary_for_menu(&self) -> bool {
+        let Source::Refloat {
+            state, handtest, ..
+        } = self.source
+        else {
+            return false;
+        };
+        is_safe_parked_flags(state, self.motion, true, handtest)
+            && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
+            && self.input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
+    }
 }
 
 /// A disabled external module is an explicit response with no telemetry.
@@ -339,6 +355,31 @@ impl Link {
             };
         }
         Ok(())
+    }
+
+    /// Accept one matching short-frame payload whose framing and CRC-16 were
+    /// already verified by the caller, returning any decoded Refloat relay command.
+    #[inline(always)]
+    pub fn receive_body_with_relay(
+        &mut self,
+        body: &[u8],
+    ) -> Result<Option<(Telemetry, Option<crate::relay::RelayCommand>)>, Error> {
+        if body.first() == Some(&VALUES) {
+            let sample = decode_values(body)?;
+            self.accept_source(PendingSource::Vesc, false)?;
+            return Ok(Some((sample, None)));
+        }
+        match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
+            LcmPollReply::Disabled => {
+                self.accept_source(PendingSource::Refloat, true)?;
+                Ok(None)
+            }
+            LcmPollReply::Active(sample) => {
+                self.accept_source(PendingSource::Refloat, false)?;
+                let relay = crate::relay::decode_relay_payload(sample.relay().as_bytes());
+                Ok(Some((telemetry_from_refloat(&sample), relay)))
+            }
+        }
     }
 
     /// Accept one matching short-frame payload whose framing and CRC-16 were

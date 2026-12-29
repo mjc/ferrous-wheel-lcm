@@ -3,8 +3,8 @@
 
 use lcm_core::{Percent, encode_charge};
 
-/// Number of ticks between unchanged charging reports (~4.9 seconds).
-pub const CHARGE_REPORT_PERIOD_TICKS: u8 = 64;
+/// Number of ticks between unchanged charging reports (~1.5 s, well inside Refloat's 5 s timeout).
+pub const CHARGE_REPORT_PERIOD_TICKS: u8 = 20;
 /// Shift used by the power-of-two ADC exponential moving average.
 pub const ADC_EMA_SHIFT: u8 = 3;
 
@@ -191,8 +191,8 @@ impl ChargeMonitor {
             let decivolts = adc_scaled(charge_filtered, self.config.charge_deci_per_adc_q8);
             let deciamps = divide_by_100(current_ma);
             let active = match next {
-                ChargeState::Charging { .. } => true,
-                ChargeState::NotCharging | ChargeState::Charged => false,
+                ChargeState::Charging { .. } | ChargeState::Charged => true,
+                ChargeState::NotCharging => false,
             };
             Some(encode_charge(active, decivolts, deciamps))
         } else {
@@ -304,7 +304,10 @@ mod tests {
         let mut m = ChargeMonitor::new(
             ChargeConfig::try_new(1_556, false, 0, 1_000, 66, 2_048, -2_063).unwrap(),
         );
-        assert_eq!(m.sample(1_600, 1_000).state, ChargeState::Charged);
+        let sample = m.sample(1_600, 1_000);
+        assert_eq!(sample.state, ChargeState::Charged);
+        // Keep Refloat's charging engagement interlock asserted while plugged in at full charge.
+        assert_eq!(sample.report.unwrap()[6], 1);
     }
     #[test]
     fn report_occurs_on_change_and_periodically() {
