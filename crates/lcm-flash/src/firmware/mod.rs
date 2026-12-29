@@ -3,6 +3,7 @@
 
 pub mod audit;
 pub mod dual_slot;
+pub mod stage0;
 mod thumb;
 
 use crate::chip::{

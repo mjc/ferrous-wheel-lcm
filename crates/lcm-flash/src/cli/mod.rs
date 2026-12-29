@@ -3,6 +3,7 @@
 pub mod bundle;
 pub mod ota;
 pub mod probe;
+pub mod stage0;
 
 use crate::chip::{FLASH_BASE, FLASH_SIZE};
 use crate::firmware::{self, audit};
@@ -43,6 +44,8 @@ pub enum Command {
     Bundle(bundle::BundleArgs),
     /// Update an inactive application slot over BLE (via `lcm-bridge`) or direct UART.
     Ota(ota::OtaArgs),
+    /// Package or install Rev 3 Stage 0 firmware.
+    Stage0(stage0::Stage0Args),
 }
 
 /// Arguments for `lcm-flash audit`.
@@ -54,11 +57,14 @@ pub struct AuditArgs {
     #[arg(long)]
     pub slot: Option<u8>,
     /// Check a combined Stage 1 + App image linked at `0x0800_0A00`.
-    #[arg(long, conflicts_with_all = ["slot", "migrate"])]
+    #[arg(long, conflicts_with_all = ["slot", "migrate", "migrate_slot"])]
     pub stage1: bool,
     /// Check a one-shot Stage 0 migrator image linked at legacy Slot A (`0x0800_2000`).
-    #[arg(long, conflicts_with_all = ["slot", "stage1"])]
+    #[arg(long, conflicts_with = "stage1")]
     pub migrate: bool,
+    /// Slot for `--migrate` (`0` = legacy Slot A, `1` = Slot B; defaults to 0).
+    #[arg(long, requires = "migrate", conflicts_with = "slot")]
+    pub migrate_slot: Option<u8>,
 }
 
 /// Arguments for `lcm-flash flash`.
@@ -142,6 +148,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Probe(args) => probe::run(args),
         Command::Bundle(args) => bundle::run(args),
         Command::Ota(args) => ota::run(args),
+        Command::Stage0(args) => stage0::run(args),
     }
 }
 
@@ -159,15 +166,13 @@ fn run_audit(args: &AuditArgs) -> Result<()> {
             programmer::digest(&raw)
         );
     } else if args.migrate {
+        let slot = SlotId::try_from_u8(args.migrate_slot.or(args.slot).unwrap_or(0))
+            .context("migrate slot must be 0 or 1")?;
         let raw = read_file(&args.image)?;
-        audit::verify_binary(
-            audit::Policy::Standalone,
-            lcm_protocol::recovery::SLOTS_BASE,
-            &raw,
-        )?;
+        audit::verify_binary(audit::Policy::Standalone, slot.base(), &raw)?;
         println!(
             "Migrator audit passed at {:#010x} ({} bytes). SHA-256 {}",
-            lcm_protocol::recovery::SLOTS_BASE,
+            slot.base(),
             raw.len(),
             programmer::digest(&raw)
         );

@@ -174,3 +174,109 @@ fn ota_export_contains_only_the_two_audited_slots_and_never_overwrites() -> Resu
     assert!(!path("update.lcm").exists());
     Ok(())
 }
+
+#[test]
+fn stage0_commands_parse_and_audit_options_select_migrate_slot() {
+    for args in [
+        vec!["lcm-flash", "stage0", "export", "7", "app.bin", "out.lcm"],
+        vec![
+            "lcm-flash",
+            "stage0",
+            "bundle",
+            "loader.bin",
+            "7",
+            "app.bin",
+            "out.bin",
+        ],
+        vec![
+            "lcm-flash",
+            "stage0",
+            "uart",
+            "7",
+            "app.bin",
+            "unix:/tmp/lcm",
+        ],
+        vec!["lcm-flash", "stage0", "ble", "--usb", "7", "app.bin"],
+        vec![
+            "lcm-flash",
+            "stage0",
+            "ble",
+            "--no-reboot",
+            "--device",
+            "VES C",
+            "7",
+            "app.bin",
+        ],
+    ] {
+        Cli::try_parse_from(args).unwrap();
+    }
+    let parsed = Cli::try_parse_from([
+        "lcm-flash",
+        "audit",
+        "--migrate",
+        "--slot",
+        "1",
+        "image.bin",
+    ])
+    .unwrap();
+    let Command::Audit(args) = parsed.command else {
+        panic!("expected audit")
+    };
+    assert_eq!(args.migrate_slot, None);
+    assert_eq!(args.slot, Some(1));
+}
+
+#[test]
+fn stage0_export_and_bundle_are_offline_validated_and_never_overwrite() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let stage1 = dual_slot::test_image(
+        lcm_protocol::stage0::APP_BASE,
+        *lcm_protocol::stage0::STAGE1_APP_MARKER,
+        256,
+    );
+    let mut loader = dual_slot::test_image(FLASH_BASE, *lcm_protocol::stage0::STAGE0_MARKER, 512);
+    loader[hk32f030m::VECTORS_LEN..hk32f030m::VECTORS_LEN + 8]
+        .copy_from_slice(lcm_protocol::stage0::STAGE0_MARKER);
+    let stage1_path = dir.path().join("stage1.bin");
+    let loader_path = dir.path().join("stage0.bin");
+    fs::write(&stage1_path, &stage1)?;
+    fs::write(&loader_path, &loader)?;
+    let export_path = dir.path().join("app.lcm");
+    let export_args = || {
+        Cli::try_parse_from([
+            PathBuf::from("lcm-flash"),
+            "stage0".into(),
+            "export".into(),
+            "7".into(),
+            stage1_path.clone(),
+            export_path.clone(),
+        ])
+    };
+    dispatch(export_args()?.command)?;
+    let expected =
+        crate::firmware::stage0::package_app(ImageVersion::try_new(7).unwrap(), &stage1)?;
+    assert_eq!(fs::read(&export_path)?, expected);
+    assert!(dispatch(export_args()?.command).is_err());
+
+    let bundle_path = dir.path().join("first-install.bin");
+    let bundle_args = || {
+        Cli::try_parse_from([
+            PathBuf::from("lcm-flash"),
+            "stage0".into(),
+            "bundle".into(),
+            loader_path.clone(),
+            "7".into(),
+            stage1_path.clone(),
+            bundle_path.clone(),
+        ])
+    };
+    dispatch(bundle_args()?.command)?;
+    let bundle = fs::read(&bundle_path)?;
+    assert_eq!(bundle.len(), FLASH_SIZE);
+    assert_eq!(
+        crate::firmware::stage0::validate_bundle(&bundle)?,
+        ImageVersion::try_new(7).unwrap()
+    );
+    assert!(dispatch(bundle_args()?.command).is_err());
+    Ok(())
+}
