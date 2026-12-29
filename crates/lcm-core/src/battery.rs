@@ -1,4 +1,7 @@
 //! Fixed point battery percentage and load sag estimate.
+
+use vesc_protocol::{BeReader, BeWriter};
+
 use crate::{Board, Decivolts, Percent};
 
 /// Battery alert state for display and animation policy.
@@ -44,26 +47,23 @@ impl CustomCurve {
 
     /// Serialize into a compact representation (21 bytes, within the 24 byte budget).
     pub fn encode_into(&self, out: &mut [u8; Self::SERIALIZED_LEN]) {
-        out[0] = self.series;
-        let mut i = 0;
-        while i < 10 {
-            let bytes = self.upper_mv[i].to_be_bytes();
-            out[1 + i * 2] = bytes[0];
-            out[2 + i * 2] = bytes[1];
-            i += 1;
+        let mut writer = BeWriter::new(out);
+        let _ = writer.write_u8(self.series);
+        for mv in self.upper_mv {
+            let _ = writer.write_u16(mv);
         }
     }
 
     /// Decode and validate a custom curve.
     #[must_use]
     pub fn decode(raw: &[u8; Self::SERIALIZED_LEN]) -> Option<Self> {
+        let mut reader = BeReader::new(raw);
+        let series = reader.read_u8().ok()?;
         let mut upper_mv = [0; 10];
-        let mut i = 0;
-        while i < 10 {
-            upper_mv[i] = u16::from_be_bytes([raw[1 + i * 2], raw[2 + i * 2]]);
-            i += 1;
+        for point in &mut upper_mv {
+            *point = reader.read_u16().ok()?;
         }
-        Self::try_new(raw[0], upper_mv)
+        Self::try_new(series, upper_mv)
     }
 }
 
@@ -107,9 +107,8 @@ fn percent(series: u8, curve: &[u16; 10], dv: u16) -> u8 {
     let mv = cell_mv(dv, series);
     let mut low = 3000u32;
     let mut pct = 0u8;
-    let mut i = 0;
-    while i < 10 {
-        let high = u32::from(curve[i]);
+    for &point in curve {
+        let high = u32::from(point);
         if mv < high {
             let span = high.saturating_sub(low);
             let mut amount = mv.saturating_sub(low) * 10;
@@ -121,7 +120,6 @@ fn percent(series: u8, curve: &[u16; 10], dv: u16) -> u8 {
         }
         low = high;
         pct += 10;
-        i += 1;
     }
     100
 }

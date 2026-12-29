@@ -33,8 +33,8 @@ pub mod hal;
 pub use cortex_m;
 
 pub use memory::{
-    FLASH_BASE, FLASH_END, FLASH_SIZE, INITIAL_MSP, MainFlashPage, MemoryArea, PAGE_SIZE,
-    SRAM_BASE, SRAM_END, VECTORS_LEN,
+    EEPROM_END, EEPROM_SIZE, EEPROM_START, FLASH_BASE, FLASH_END, FLASH_SIZE, INITIAL_MSP,
+    MainFlashPage, MemoryArea, PAGE_SIZE, SRAM_BASE, SRAM_END, VECTORS_LEN,
 };
 pub use regs::{
     AhbClocks, AlternateFunction, Apb2Clocks, BaudDivider, GpioPin, GpioPort, IOMUX_BASE,

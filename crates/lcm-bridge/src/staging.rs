@@ -4,7 +4,7 @@
 //! avoids placing a 14 KiB array temporary on the `LispBM` init stack.
 
 use lcm_protocol::recovery::PAGE_SIZE;
-use lcm_protocol::stage0;
+use lcm_protocol::stage0::{self, crc32_ieee};
 
 /// Monotonic generation token used to reject stale asynchronous UART completions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,18 +365,6 @@ impl Stage0Staging {
         };
         true
     }
-}
-
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = 0_u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 #[cfg(test)]

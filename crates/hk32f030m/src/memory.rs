@@ -38,8 +38,14 @@ const _: () = assert!(VECTORS_LEN == 192 && VECTORS_LEN_U32 == 192);
 
 /// Start of on-chip EEPROM (`0x0C00_0000`).
 pub const EEPROM_START: u32 = 0x0c00_0000;
+/// Total HK32F030MF4P6 data EEPROM size in bytes (`u32`, 448 bytes).
+pub const EEPROM_SIZE_U32: u32 = 448;
+/// Total HK32F030MF4P6 data EEPROM size (448 bytes).
+pub const EEPROM_SIZE: usize = 448;
 /// Exclusive end of on-chip EEPROM (`0x0C00_01C0`).
-pub const EEPROM_END: u32 = 0x0c00_01c0;
+pub const EEPROM_END: u32 = EEPROM_START + EEPROM_SIZE_U32;
+
+const _: () = assert!(EEPROM_SIZE == 448 && EEPROM_SIZE_U32 == 448 && EEPROM_END == 0x0c00_01c0);
 /// Start of factory bootloader ROM (`0x1FFF_E000`).
 pub const SYSTEM_MEM_START: u32 = 0x1fff_e000;
 /// Exclusive end of System Memory (`0x2000_0000`).

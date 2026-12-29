@@ -8,7 +8,7 @@ use lcm_protocol::recovery::PAGE_SIZE;
 use lcm_protocol::stage0::{
     self, APP_BODY_SIZE, APP_PAGES_U8, APP_SLOT_SIZE, DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion,
     REQUEST_LEN, RESPONSE_LEN, Stage0PageIndex, Stage0Step, Stage0Storage, Stage0Transfer,
-    package_stage0_app, verify_app,
+    crc32_ieee, package_stage0_app, verify_app,
 };
 
 struct Flash {
@@ -235,16 +235,4 @@ fn in_place_initialization_reports_exact_buffer_and_metadata_sizes() {
     assert_eq!(image_size, 13_824);
     assert!(metadata_size <= 48);
     assert_eq!(staging.armed_generation(), None);
-}
-
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = 0_u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
 }

@@ -13,21 +13,9 @@ use lcm_protocol::stage0::{
     STAGE1_APP_MARKER, package_stage0_app, verify_app,
 };
 
-const MIN_CODE_LEN: usize = CODE_OFFSET + 2;
+pub use lcm_protocol::stage0::crc32_ieee;
 
-/// IEEE 802.3 CRC-32 used by the Rev 3 staging bridge.
-#[must_use]
-pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
-}
+const MIN_CODE_LEN: usize = CODE_OFFSET + 2;
 
 fn validate_role_vectors(
     raw: &[u8],

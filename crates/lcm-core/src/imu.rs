@@ -1,5 +1,11 @@
 //! Integer-only decoding and orientation tracking for VESC IMU samples.
+
 use core::num::NonZeroU8;
+
+use vesc_protocol::BeReader;
+
+const COMM_GET_IMU_DATA: u8 = 65;
+const IMU_ROLL_PITCH_MASK: u16 = 0x0003;
 
 /// Pre-sealed short VESC packet for `COMM_GET_IMU_DATA` (65), roll and pitch mask `0x0003`.
 pub const COMM_GET_IMU_DATA_FRAME: [u8; 8] = {
@@ -95,15 +101,18 @@ impl ImuSample {
     /// plus optional trailing VESC controller ID byte).
     #[must_use]
     pub fn decode_payload(payload: &[u8]) -> Option<Self> {
-        if (payload.len() != 11 && payload.len() != 12)
-            || payload[0] != 65
-            || payload[1] != 0
-            || payload[2] != 3
+        let mut reader = BeReader::new(payload);
+        if reader.read_u8().ok()? != COMM_GET_IMU_DATA
+            || reader.read_u16().ok()? != IMU_ROLL_PITCH_MASK
         {
             return None;
         }
-        let roll = u32::from_be_bytes([payload[3], payload[4], payload[5], payload[6]]);
-        let pitch = u32::from_be_bytes([payload[7], payload[8], payload[9], payload[10]]);
+        let roll = reader.read_u32().ok()?;
+        let pitch = reader.read_u32().ok()?;
+        // Upstream VESC may append a single trailing controller ID byte.
+        if reader.remaining() > 1 {
+            return None;
+        }
         Self::try_new(
             radians_bits_to_degrees(pitch)?,
             radians_bits_to_degrees(roll)?,

@@ -1,26 +1,21 @@
-//! Bounded byte access to the HK32F030MF4P6 data EEPROM.
+//! Bounded byte access to the HK32F030MF4P6 data EEPROM (`0x0C00_0000..0x0C00_01C0`).
 
 use super::mmio::{addr_to_usize, read, write};
-use crate::memory::{EEPROM_END, EEPROM_START};
+use crate::memory::{EEPROM_SIZE, EEPROM_START};
 use crate::regs::{FLASH_CR_FORBIDDEN_MASK, FLASH_CTRL_BASE, flash};
+
+const CR_ADDR: u32 = FLASH_CTRL_BASE + flash::CR;
+const SR_ADDR: u32 = FLASH_CTRL_BASE + flash::SR;
+const KEY_ADDR: u32 = FLASH_CTRL_BASE + flash::KEYR;
+const AR_ADDR: u32 = FLASH_CTRL_BASE + flash::AR;
+const ECR_ADDR: u32 = FLASH_CTRL_BASE + flash::ECR;
+const FLASH_TIMEOUT: u32 = 1_000_000;
 
 #[inline]
 unsafe fn set_bits(addr: u32, bits: u32) {
     // SAFETY: caller ensures `addr` is a valid RMW control register and `bits` are permitted.
     unsafe { write(addr, read(addr) | bits) };
 }
-
-/// HK32F030MF4P6 data EEPROM capacity in bytes.
-#[cfg(target_pointer_width = "32")]
-pub const EEPROM_SIZE: usize = usize::from_le_bytes((EEPROM_END - EEPROM_START).to_le_bytes());
-/// HK32F030MF4P6 data EEPROM capacity in bytes.
-#[cfg(target_pointer_width = "64")]
-pub const EEPROM_SIZE: usize = {
-    let [b0, b1, b2, b3] = (EEPROM_END - EEPROM_START).to_le_bytes();
-    usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-};
-
-const FLASH_TIMEOUT: u32 = 1_000_000;
 
 /// Failure returned by a bounded EEPROM operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,19 +52,20 @@ impl EepromRange {
         })
     }
 
-    fn start_address(self) -> u32 {
-        self.start
-    }
-
-    fn len(self) -> usize {
-        self.len
+    fn addresses(self) -> impl Iterator<Item = u32> {
+        let mut next = self.start;
+        (0..self.len).map(move |_| {
+            let current = next;
+            next += 1;
+            current
+        })
     }
 }
 
 fn wait_ready() -> Result<(), EepromError> {
     let mut remaining = FLASH_TIMEOUT;
     // SAFETY: FLASH_SR is a readable status register.
-    while unsafe { read(FLASH_CTRL_BASE + flash::SR) } & flash::SR_BSY != 0 {
+    while unsafe { read(SR_ADDR) } & flash::SR_BSY != 0 {
         if remaining == 0 {
             return Err(EepromError::FlashError);
         }
@@ -77,13 +73,106 @@ fn wait_ready() -> Result<(), EepromError> {
         cortex_m::asm::nop();
     }
     // SAFETY: FLASH_SR is a readable status register.
-    let status = unsafe { read(FLASH_CTRL_BASE + flash::SR) };
+    let status = unsafe { read(SR_ADDR) };
     if status & flash::SR_ERR_MASK != 0 {
         // SAFETY: writing ones clears the reported status flags.
-        unsafe { write(FLASH_CTRL_BASE + flash::SR, flash::SR_ERR_MASK) };
+        unsafe { write(SR_ADDR, flash::SR_ERR_MASK) };
         return Err(EepromError::FlashError);
     }
     Ok(())
+}
+
+/// Zero-sized typestate proof that the flash controller is unlocked for data
+/// EEPROM operations with no Option Byte control bits active.
+///
+/// Dropping this handle unconditionally clears `FLASH_ECR` and relocks `FLASH_CR`.
+struct UnlockedEepromFlash {
+    _private: (),
+}
+
+const _: () = assert!(core::mem::size_of::<UnlockedEepromFlash>() == 0);
+
+impl UnlockedEepromFlash {
+    fn unlock() -> Result<Self, EepromError> {
+        wait_ready()?;
+        // SAFETY: FLASH_CR is a readable controller register.
+        let cr = unsafe { read(CR_ADDR) };
+        if cr & FLASH_CR_FORBIDDEN_MASK != 0 {
+            return Err(EepromError::ForbiddenControlBits);
+        }
+        // Clear sticky status flags before unlocking (matches main-flash `.ramcode`).
+        // SAFETY: writing ones to FLASH_SR clears WRPRTERR | EOP.
+        unsafe { write(SR_ADDR, flash::SR_CLEAR_ALL) };
+        if cr & flash::CR_LOCK != 0 {
+            // SAFETY: these unlock the main flash controller; OPTKEYR is untouched.
+            unsafe {
+                write(KEY_ADDR, flash::KEY1);
+                write(KEY_ADDR, flash::KEY2);
+            }
+        }
+        // SAFETY: FLASH_CR is readable after unlock.
+        if unsafe { read(CR_ADDR) } & flash::CR_UNSAFE_AFTER_UNLOCK != 0 {
+            // SAFETY: relock the controller on abnormal state.
+            unsafe { set_bits(CR_ADDR, flash::CR_LOCK) };
+            return Err(EepromError::ForbiddenControlBits);
+        }
+        let unlocked = Self { _private: () };
+        wait_ready()?;
+        Ok(unlocked)
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "typestate token proves flash is unlocked for data EEPROM"
+    )]
+    fn program_byte(&self, address: u32, byte: u8) -> Result<(), EepromError> {
+        let ptr = core::ptr::without_provenance_mut::<u8>(addr_to_usize(address));
+        // Skip erase/program cycles for unchanged bytes to minimize wear and flash stall.
+        // SAFETY: caller supplies an address from a validated `EepromRange`.
+        if unsafe { ptr.read_volatile() } == byte {
+            return Ok(());
+        }
+        // Vendor EEPROM_EraseByte sequence: set EEPROM_ER, load AR, set STRT, wait, clear ECR.
+        wait_ready()?;
+        // SAFETY: address is in validated data EEPROM; control writes avoid Option Bytes.
+        unsafe {
+            write(ECR_ADDR, flash::ECR_EEPROM_ER);
+            write(AR_ADDR, address);
+            set_bits(CR_ADDR, flash::CR_STRT);
+        }
+        let erased = wait_ready();
+        // SAFETY: clear all EEPROM operation mode bits.
+        unsafe { write(ECR_ADDR, 0) };
+        erased?;
+
+        // Vendor EEPROM_ProgramByte sequence: set EEPROM_BPG, write byte, wait, clear ECR, verify.
+        wait_ready()?;
+        // SAFETY: enable EEPROM byte programming mode only (never main-flash BPG).
+        unsafe {
+            write(ECR_ADDR, flash::ECR_EEPROM_BPG);
+            ptr.write_volatile(byte);
+        }
+        let programmed = wait_ready();
+        // SAFETY: clear all EEPROM operation mode bits.
+        unsafe { write(ECR_ADDR, 0) };
+        programmed?;
+
+        // SAFETY: read back programmed byte to detect silent write failure.
+        if unsafe { ptr.read_volatile() } != byte {
+            return Err(EepromError::FlashError);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for UnlockedEepromFlash {
+    fn drop(&mut self) {
+        // SAFETY: always leave EEPROM operation bits cleared and controller locked.
+        unsafe {
+            write(ECR_ADDR, 0);
+            set_bits(CR_ADDR, flash::CR_LOCK);
+        }
+    }
 }
 
 /// Read a validated byte range from EEPROM.
@@ -96,23 +185,19 @@ fn wait_ready() -> Result<(), EepromError> {
 /// Returns [`EepromError::OutOfBounds`] if the requested interval is invalid.
 pub fn read_bytes(offset: u16, out: &mut [u8]) -> Result<(), EepromError> {
     let range = EepromRange::try_new(offset, out.len())?;
-    let mut address = range.start_address();
-    let mut index = 0;
-    while index < range.len() {
+    for (address, dst) in range.addresses().zip(out.iter_mut()) {
         let ptr = core::ptr::without_provenance::<u8>(addr_to_usize(address));
-        // SAFETY: the range proof keeps each volatile read inside data EEPROM.
-        out[index] = unsafe { ptr.read_volatile() };
-        address += 1;
-        index += 1;
+        // SAFETY: `range` proves every address lies inside data EEPROM.
+        *dst = unsafe { ptr.read_volatile() };
     }
     Ok(())
 }
 
 /// Erase and program a validated byte range in EEPROM.
 ///
-/// This routine uses only `FLASH_KEYR` and EEPROM-specific `FLASH_ECR` modes.
-/// The Option Bytes (`0x1FFF_F800..0x1FFF_F818`), `FLASH_OPTKEYR`, and forbidden
-/// Option Byte control bits are never touched.
+/// Uses only `FLASH_KEYR` and EEPROM-specific `FLASH_ECR` modes; Option Bytes
+/// (`0x1FFF_F800..0x1FFF_F818`), `FLASH_OPTKEYR`, and forbidden Option Byte
+/// control bits are never touched.
 ///
 /// # Errors
 ///
@@ -122,93 +207,14 @@ pub fn read_bytes(offset: u16, out: &mut [u8]) -> Result<(), EepromError> {
 #[inline(never)]
 pub fn write_bytes(offset: u16, data: &[u8]) -> Result<(), EepromError> {
     let range = EepromRange::try_new(offset, data.len())?;
-    if range.len() == 0 {
+    if data.is_empty() {
         return Ok(());
     }
-    let cr_addr = FLASH_CTRL_BASE + flash::CR;
-    let sr_addr = FLASH_CTRL_BASE + flash::SR;
-    let key_addr = FLASH_CTRL_BASE + flash::KEYR;
-    let ecr_addr = FLASH_CTRL_BASE + flash::ECR;
-    wait_ready()?;
-
-    // SAFETY: FLASH_CR is a readable controller register.
-    let cr = unsafe { read(cr_addr) };
-    // Refuse operation if any Option Byte control bit is already set.
-    if cr & FLASH_CR_FORBIDDEN_MASK != 0 {
-        return Err(EepromError::ForbiddenControlBits);
+    let flash = UnlockedEepromFlash::unlock()?;
+    for (address, &byte) in range.addresses().zip(data.iter()) {
+        flash.program_byte(address, byte)?;
     }
-    // Clear sticky status flags before unlocking (matches main-flash `.ramcode`).
-    // SAFETY: writing ones to FLASH_SR clears WRPRTERR | EOP.
-    unsafe { write(sr_addr, flash::SR_CLEAR_ALL) };
-    if cr & flash::CR_LOCK != 0 {
-        // SAFETY: these unlock the main flash controller; OPTKEYR is untouched.
-        unsafe {
-            write(key_addr, flash::KEY1);
-            write(key_addr, flash::KEY2);
-        }
-    }
-    // Verify unlock succeeded and no forbidden Option Byte control bit is set.
-    // SAFETY: FLASH_CR is readable after unlock.
-    if unsafe { read(cr_addr) } & flash::CR_UNSAFE_AFTER_UNLOCK != 0 {
-        // SAFETY: relock the controller on abnormal state.
-        unsafe { set_bits(cr_addr, flash::CR_LOCK) };
-        return Err(EepromError::ForbiddenControlBits);
-    }
-    let result = (|| {
-        wait_ready()?;
-        let mut address = range.start_address();
-        let mut index = 0;
-        while index < range.len() {
-            let ptr = core::ptr::without_provenance_mut::<u8>(addr_to_usize(address));
-            // Skip erase/program cycles for unchanged bytes to minimize wear and flash stall.
-            // SAFETY: range proof keeps reads inside data EEPROM.
-            if unsafe { ptr.read_volatile() } == data[index] {
-                address += 1;
-                index += 1;
-                continue;
-            }
-            // Vendor EEPROM_EraseByte sequence: set EEPROM_ER (exact constant, never BPG),
-            // load AR, set STRT, wait for completion, then clear FLASH_ECR.
-            wait_ready()?;
-            // SAFETY: address is in validated data EEPROM; control writes avoid Option Bytes.
-            unsafe {
-                write(ecr_addr, flash::ECR_EEPROM_ER);
-                write(FLASH_CTRL_BASE + flash::AR, address);
-                set_bits(cr_addr, flash::CR_STRT);
-            }
-            let erased = wait_ready();
-            // SAFETY: clear all EEPROM operation mode bits.
-            unsafe { write(ecr_addr, 0) };
-            erased?;
-
-            // Vendor EEPROM_ProgramByte sequence: set EEPROM_BPG and perform one
-            // volatile byte store, then wait, clear FLASH_ECR, and verify readback.
-            wait_ready()?;
-            // SAFETY: enable EEPROM byte programming mode only (never main-flash BPG).
-            unsafe { write(ecr_addr, flash::ECR_EEPROM_BPG) };
-            // SAFETY: range proof keeps this byte store inside EEPROM and EEPROM_BPG is enabled.
-            unsafe { ptr.write_volatile(data[index]) };
-            let programmed = wait_ready();
-            // SAFETY: clear all EEPROM operation mode bits.
-            unsafe { write(ecr_addr, 0) };
-            programmed?;
-
-            // SAFETY: read back programmed byte to detect silent write failure.
-            if unsafe { ptr.read_volatile() } != data[index] {
-                return Err(EepromError::FlashError);
-            }
-
-            address += 1;
-            index += 1;
-        }
-        Ok(())
-    })();
-    // Ensure EEPROM operation-mode bits remain disabled and relock the controller.
-    unsafe {
-        write(ecr_addr, 0);
-        set_bits(cr_addr, flash::CR_LOCK);
-    }
-    result
+    Ok(())
 }
 
 #[cfg(test)]

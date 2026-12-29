@@ -4,7 +4,6 @@
 //! `embedded-hal` 1.0, and `embedded-io` 0.6 while staying within the 16 KiB
 //! flash / 2 KiB SRAM budgets and passing `lcm-flash`'s static Thumb-1 audit.
 
-pub mod adc;
 pub mod clock;
 pub mod eeprom;
 pub mod flash;

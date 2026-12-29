@@ -1,6 +1,5 @@
 //! HK32F030M RCC reset-cause inspection and HSI 32 MHz clock initialization.
 
-use super::adc::Adc1Ready;
 use super::mmio::{modify, read, write};
 use super::tim1::Pwm100Hz;
 use super::time::{self, MillisecondTick};
@@ -107,25 +106,11 @@ impl InheritedStage0Peripherals {
     /// Enable `TIM1` and initialize Stage 1 100 Hz inverted headlight PWM.
     ///
     /// Stage 0 already configured 32 MHz HSI. This method only enables `TIM1EN`
-    /// and initializes `TIM1` without enabling `ADC1` or touching RCC clock setup.
+    /// and initializes `TIM1` without touching RCC clock setup.
     #[must_use]
     pub fn start_stage1_pwm(&self) -> Pwm100Hz {
         enable_clocks(AhbClocks::empty(), Apb2Clocks::TIM1);
         Pwm100Hz::init_100hz()
-    }
-
-    /// Enable `TIM1` and `ADC1`, then initialize Stage 1 PWM and optional ADC peripherals.
-    ///
-    /// Stage 0 already configured 32 MHz HSI. This method only enables the
-    /// peripheral gates and initializes these peripherals; it does not modify
-    /// RCC clock source, HSI, trim, prescaler, or flash clock registers.
-    /// `ADC1` calibration failure returns `None` for the ADC handle so Stage 1
-    /// can degrade gracefully without boot-looping.
-    #[must_use]
-    pub fn start_stage1_peripherals(&self) -> (Pwm100Hz, Option<Adc1Ready>) {
-        enable_clocks(AhbClocks::empty(), Apb2Clocks::TIM1 | Apb2Clocks::ADC1);
-        let pwm = Pwm100Hz::init_100hz();
-        (pwm, Adc1Ready::start_adc1())
     }
 }
 
@@ -189,22 +174,6 @@ impl Hsi32Clocks {
         // SAFETY: enabling `TIM1EN` in `RCC_APB2ENR` before touching `TIM1`.
         unsafe { modify(RCC_BASE + rcc::APB2ENR, 0, rcc::APB2ENR_TIM1) };
         Pwm100Hz::init_100hz()
-    }
-
-    /// Enable APB2 `TIM1` and `ADC1` for Stage 1 peripherals.
-    ///
-    /// Stage 0 should omit this call to avoid initializing peripherals it does
-    /// not use. Stage 1 can use the returned ready ADC and start PWM separately.
-    #[must_use]
-    pub fn start_stage1_adc(&self) -> Option<Adc1Ready> {
-        Adc1Ready::start_adc1()
-    }
-
-    /// Start the Stage 1 PWM and optional ADC1 peripherals after the minimal Stage 0 path.
-    #[must_use]
-    pub fn start_stage1_peripherals(&self) -> (Pwm100Hz, Option<Adc1Ready>) {
-        let pwm = self.start_pwm100hz();
-        (pwm, self.start_stage1_adc())
     }
 }
 

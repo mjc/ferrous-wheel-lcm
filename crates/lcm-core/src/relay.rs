@@ -1,5 +1,25 @@
 //! Strict decoder for bounded lighting relay payload commands.
+
+use vesc_protocol::{BeReader, wire_enum};
+
 use crate::{Percent, anim::Effect, prefs::AnimSlot};
+
+wire_enum! {
+    /// Wire opcodes for lighting and guarded service relay commands.
+    enum RelayOpcode {
+        SetHeadlightBrightness = 0x01,
+        SetStatusBrightness = 0x02,
+        ToggleHeadlights = 0x03,
+        CyclePreset = 0x04,
+        SetMute = 0x05,
+        ToggleMute = 0x06,
+        SetAnimation = 0x07,
+        SetPersonalColor = 0x08,
+        RemoteShutdown = 0x09,
+        EnterOta = 0x0a,
+        FactoryReset = 0x0b,
+    }
+}
 
 /// A validated lighting or guarded service command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,41 +55,38 @@ pub enum RelayCommand {
 
 /// Decode one complete relay command. Malformed, out-of-range, and unknown
 /// opcodes are rejected. The payload format is `[opcode, arguments...]`.
-///
-/// Opcode assignments: `0x01` headlight level, `0x02` status level,
-/// `0x03` toggle headlights, `0x04` cycle preset, `0x05` set mute,
-/// `0x06` toggle mute, `0x07` animation slot and id, `0x08` personal hue,
-/// `0x09` shutdown, `0x0a` OTA, and `0x0b` factory reset. No opcode controls
-/// the charge MOSFET.
+/// No opcode controls the charge MOSFET.
 #[must_use]
 pub fn decode_relay_payload(payload: &[u8]) -> Option<RelayCommand> {
-    let (&opcode, args) = payload.split_first()?;
-    match opcode {
-        0x01 if args.len() == 1 && args[0] <= 100 => Some(RelayCommand::SetHeadlightBrightness(
-            Percent::try_new(args[0])?,
-        )),
-        0x02 if args.len() == 1 && args[0] <= 100 => Some(RelayCommand::SetStatusBrightness(
-            Percent::try_new(args[0])?,
-        )),
-        0x03 if args.is_empty() => Some(RelayCommand::ToggleHeadlights),
-        0x04 if args.is_empty() => Some(RelayCommand::CyclePreset),
-        0x05 if args.len() == 1 && args[0] <= 1 => Some(RelayCommand::SetMute(args[0] != 0)),
-        0x06 if args.is_empty() => Some(RelayCommand::ToggleMute),
-        0x07 if args.len() == 2 => Some(RelayCommand::SetAnimation {
-            slot: AnimSlot::from_u8(args[0])?,
-            effect: Effect::from_u8(args[1])?,
-        }),
-        0x08 if args.len() == 1 => Some(RelayCommand::SetPersonalColor(args[0])),
-        0x09 if args.is_empty() => Some(RelayCommand::RemoteShutdown),
-        0x0a if args.is_empty() => Some(RelayCommand::EnterOta),
-        0x0b if args.is_empty() => Some(RelayCommand::FactoryReset),
-        _ => None,
-    }
+    let mut reader = BeReader::new(payload);
+    let opcode = RelayOpcode::from_wire_id(reader.read_u8().ok()?)?;
+    let cmd = match opcode {
+        RelayOpcode::SetHeadlightBrightness => {
+            RelayCommand::SetHeadlightBrightness(Percent::try_new(reader.read_u8().ok()?)?)
+        }
+        RelayOpcode::SetStatusBrightness => {
+            RelayCommand::SetStatusBrightness(Percent::try_new(reader.read_u8().ok()?)?)
+        }
+        RelayOpcode::ToggleHeadlights => RelayCommand::ToggleHeadlights,
+        RelayOpcode::CyclePreset => RelayCommand::CyclePreset,
+        RelayOpcode::SetMute => RelayCommand::SetMute(reader.read_bool().ok()?),
+        RelayOpcode::ToggleMute => RelayCommand::ToggleMute,
+        RelayOpcode::SetAnimation => RelayCommand::SetAnimation {
+            slot: AnimSlot::from_wire_id(reader.read_u8().ok()?)?,
+            effect: Effect::from_wire_id(reader.read_u8().ok()?)?,
+        },
+        RelayOpcode::SetPersonalColor => RelayCommand::SetPersonalColor(reader.read_u8().ok()?),
+        RelayOpcode::RemoteShutdown => RelayCommand::RemoteShutdown,
+        RelayOpcode::EnterOta => RelayCommand::EnterOta,
+        RelayOpcode::FactoryReset => RelayCommand::FactoryReset,
+    };
+    reader.is_empty().then_some(cmd)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn decodes_each_supported_shape() {
         assert_eq!(
@@ -113,6 +130,7 @@ mod tests {
             Some(RelayCommand::FactoryReset)
         );
     }
+
     #[test]
     fn rejects_unknown_unsafe_malformed_and_out_of_range() {
         for p in [

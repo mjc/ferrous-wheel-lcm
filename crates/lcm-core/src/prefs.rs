@@ -1,38 +1,54 @@
-//! Compact persistent lighting preferences.
-use crate::anim::Effect;
-use crate::{Percent, crc};
+//! Compact persistent lighting preferences encoded with `vesc-protocol` cursors.
 
-/// Serialized preference record size (including CRC-16/XMODEM).
+use vesc_protocol::{BeReader, BeWriter, buffer::flag_if, crc16, wire_enum};
+
+use crate::Percent;
+use crate::anim::Effect;
+
+/// Serialized preference record size (including trailing CRC-16/XMODEM).
 pub const PREFS_BYTES: usize = 16;
 const MAGIC: [u8; 2] = *b"LP";
 const VERSION: u8 = 1;
+const FLAG_BEEP: u8 = 1 << 0;
+const FLAG_HEADLIGHTS: u8 = 1 << 1;
+const FLAG_STATUS_LEDS: u8 = 1 << 2;
+const FLAG_DUTY_ALERTS: u8 = 1 << 3;
+const FLAG_IDLE_TIMEOUT: u8 = 1 << 4;
+const RESERVED_FLAGS_MASK: u8 =
+    !(FLAG_BEEP | FLAG_HEADLIGHTS | FLAG_STATUS_LEDS | FLAG_DUTY_ALERTS | FLAG_IDLE_TIMEOUT);
 
-/// Validated headlight preset index.
+/// Validated headlight preset index (`0..=3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeadlightPreset(u8);
+
 impl HeadlightPreset {
     /// Default preset (100 percent).
     pub const DEFAULT: Self = Self(0);
+
     /// Construct a preset index from 0 through 3.
     #[must_use]
     pub const fn try_new(value: u8) -> Option<Self> {
         if value <= 3 { Some(Self(value)) } else { None }
     }
+
     /// Return the preset index.
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         self.0
     }
+
     /// Advance to the next preset, wrapping at 3.
     #[must_use]
     pub const fn next(self) -> Self {
         Self(if self.0 == 3 { 0 } else { self.0 + 1 })
     }
+
     /// Return to the previous preset, wrapping at 0.
     #[must_use]
     pub const fn prev(self) -> Self {
         Self(if self.0 == 0 { 3 } else { self.0 - 1 })
     }
+
     /// Return this preset's brightness.
     #[must_use]
     pub const fn percent(self) -> Percent {
@@ -45,12 +61,14 @@ impl HeadlightPreset {
     }
 }
 
-/// Validated high-duty alert threshold.
+/// Validated high-duty alert threshold (`70..=95` percent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DutyAlertThreshold(u8);
+
 impl DutyAlertThreshold {
     /// Default threshold (90 percent).
     pub const DEFAULT: Self = Self(90);
+
     /// Construct a threshold from 70 through 95 percent.
     #[must_use]
     pub const fn try_new(value: u8) -> Option<Self> {
@@ -60,6 +78,7 @@ impl DutyAlertThreshold {
             None
         }
     }
+
     /// Return the threshold percentage.
     #[must_use]
     pub const fn get(self) -> u8 {
@@ -67,34 +86,23 @@ impl DutyAlertThreshold {
     }
 }
 
-/// Persistent animation context slot.
-#[repr(usize)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnimSlot {
-    /// Startup animation.
-    Boot = 0,
-    /// Idle animation.
-    Idle = 1,
-    /// Riding animation.
-    Ride = 2,
-    /// Dozing animation.
-    Doze = 3,
-    /// Shutdown animation.
-    Shutdown = 4,
-}
-impl AnimSlot {
-    /// Decode a persistent animation slot index.
-    #[must_use]
-    pub const fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::Boot),
-            1 => Some(Self::Idle),
-            2 => Some(Self::Ride),
-            3 => Some(Self::Doze),
-            4 => Some(Self::Shutdown),
-            _ => None,
-        }
+wire_enum! {
+    /// Persistent animation context slot.
+    pub enum AnimSlot {
+        /// Startup animation.
+        Boot = 0,
+        /// Idle animation.
+        Idle = 1,
+        /// Riding animation.
+        Ride = 2,
+        /// Dozing animation.
+        Doze = 3,
+        /// Shutdown animation.
+        Shutdown = 4,
     }
+}
+
+impl AnimSlot {
     /// Return this slot's array index.
     #[must_use]
     pub const fn index(self) -> usize {
@@ -134,6 +142,7 @@ pub struct Preferences {
     /// Effect for boot, idle, ride, doze, and shutdown slots.
     pub animations: [Effect; 5],
 }
+
 impl Preferences {
     /// Sensible enabled defaults for a community light module.
     #[must_use]
@@ -158,69 +167,78 @@ impl Preferences {
             ],
         }
     }
+
     /// Return the animation assigned to a slot.
     #[must_use]
     pub const fn animation(&self, slot: AnimSlot) -> Effect {
         self.animations[slot.index()]
     }
+
     /// Assign an animation to a slot.
     pub fn set_animation(&mut self, slot: AnimSlot, effect: Effect) {
         self.animations[slot.index()] = effect;
     }
+
     /// Encode this record into the fixed-size EEPROM wire representation.
     pub fn encode_into(&self, out: &mut [u8; PREFS_BYTES]) {
-        out[0] = MAGIC[0];
-        out[1] = MAGIC[1];
-        out[2] = VERSION;
-        out[3] = (u8::from(self.enable_beep))
-            | (u8::from(self.enable_headlights) << 1)
-            | (u8::from(self.enable_status_leds) << 2)
-            | (u8::from(self.enable_duty_alerts) << 3)
-            | (u8::from(self.idle_timeout_enabled) << 4);
-        out[4] = self.headlight_preset.as_u8();
-        out[5] = self.headlight_brightness.get();
-        out[6] = self.status_brightness.get();
-        out[7] = self.personal_color_hue;
-        out[8] = self.duty_alert_pct.get();
-        let mut i = 0;
-        while i < 5 {
-            out[9 + i] = self.animations[i].to_u8();
-            i += 1;
+        let flags = flag_if(self.enable_beep, FLAG_BEEP)
+            | flag_if(self.enable_headlights, FLAG_HEADLIGHTS)
+            | flag_if(self.enable_status_leds, FLAG_STATUS_LEDS)
+            | flag_if(self.enable_duty_alerts, FLAG_DUTY_ALERTS)
+            | flag_if(self.idle_timeout_enabled, FLAG_IDLE_TIMEOUT);
+        let (body, crc_tail) = out.split_at_mut(PREFS_BYTES - 2);
+        let mut writer = BeWriter::new(body);
+        let _ = writer.write_bytes(&MAGIC);
+        let _ = writer.write_u8(VERSION);
+        let _ = writer.write_u8(flags);
+        let _ = writer.write_u8(self.headlight_preset.as_u8());
+        let _ = writer.write_u8(self.headlight_brightness.get());
+        let _ = writer.write_u8(self.status_brightness.get());
+        let _ = writer.write_u8(self.personal_color_hue);
+        let _ = writer.write_u8(self.duty_alert_pct.get());
+        for effect in self.animations {
+            let _ = writer.write_u8(effect.id());
         }
-        let sum = crc(&out[..14]).to_be_bytes();
-        out[14] = sum[0];
-        out[15] = sum[1];
+        let mut crc_writer = BeWriter::new(crc_tail);
+        let _ = crc_writer.write_u16(crc16(body));
     }
+
     /// Decode a record, rejecting unknown versions, invalid animation values, or bad CRC.
     #[must_use]
     pub fn decode(raw: &[u8; PREFS_BYTES]) -> Option<Self> {
-        if raw[0] != MAGIC[0]
-            || raw[1] != MAGIC[1]
-            || raw[2] != VERSION
-            || crc(&raw[..14]) != u16::from_be_bytes([raw[14], raw[15]])
-        {
+        let (body, crc_tail) = raw.split_at(PREFS_BYTES - 2);
+        let mut crc_reader = BeReader::new(crc_tail);
+        if crc_reader.read_u16().ok()? != crc16(body) {
             return None;
         }
-        if raw[3] & 0xe0 != 0 {
+        let mut reader = BeReader::new(body);
+        if reader.read_array::<2>().ok()? != MAGIC || reader.read_u8().ok()? != VERSION {
             return None;
         }
+        let flags = reader.read_u8().ok()?;
+        if flags & RESERVED_FLAGS_MASK != 0 {
+            return None;
+        }
+        let headlight_preset = HeadlightPreset::try_new(reader.read_u8().ok()?)?;
+        let headlight_brightness = Percent::try_new(reader.read_u8().ok()?)?;
+        let status_brightness = Percent::try_new(reader.read_u8().ok()?)?;
+        let personal_color_hue = reader.read_u8().ok()?;
+        let duty_alert_pct = DutyAlertThreshold::try_new(reader.read_u8().ok()?)?;
         let mut animations = [Effect::Off; 5];
-        let mut i = 0;
-        while i < 5 {
-            animations[i] = Effect::from_u8(raw[9 + i])?;
-            i += 1;
+        for slot in &mut animations {
+            *slot = Effect::from_wire_id(reader.read_u8().ok()?)?;
         }
         Some(Self {
-            enable_beep: raw[3] & 1 != 0,
-            enable_headlights: raw[3] & 2 != 0,
-            enable_status_leds: raw[3] & 4 != 0,
-            enable_duty_alerts: raw[3] & 8 != 0,
-            idle_timeout_enabled: raw[3] & 16 != 0,
-            headlight_preset: HeadlightPreset::try_new(raw[4])?,
-            headlight_brightness: Percent::try_new(raw[5])?,
-            status_brightness: Percent::try_new(raw[6])?,
-            personal_color_hue: raw[7],
-            duty_alert_pct: DutyAlertThreshold::try_new(raw[8])?,
+            enable_beep: flags & FLAG_BEEP != 0,
+            enable_headlights: flags & FLAG_HEADLIGHTS != 0,
+            enable_status_leds: flags & FLAG_STATUS_LEDS != 0,
+            enable_duty_alerts: flags & FLAG_DUTY_ALERTS != 0,
+            idle_timeout_enabled: flags & FLAG_IDLE_TIMEOUT != 0,
+            headlight_preset,
+            headlight_brightness,
+            status_brightness,
+            personal_color_hue,
+            duty_alert_pct,
             animations,
         })
     }
@@ -229,6 +247,7 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn defaults_and_roundtrip() {
         let p = Preferences::defaults();
@@ -238,6 +257,7 @@ mod tests {
         assert_eq!(Effect::Off.next(), Effect::Solid);
         assert_eq!(Effect::Classic.next(), Effect::Off);
     }
+
     #[test]
     fn corruption_and_unknown_values_rejected() {
         let mut b = [0; PREFS_BYTES];
@@ -246,18 +266,19 @@ mod tests {
         assert_eq!(Preferences::decode(&b), None);
         Preferences::defaults().encode_into(&mut b);
         b[9] = 255;
-        let sum = crc(&b[..14]).to_be_bytes();
+        let sum = crc16(&b[..14]).to_be_bytes();
         b[14] = sum[0];
         b[15] = sum[1];
         assert_eq!(Preferences::decode(&b), None);
     }
+
     #[test]
     fn invalid_domain_values_are_rejected() {
         let mut b = [0; PREFS_BYTES];
         Preferences::defaults().encode_into(&mut b);
         for (index, value) in [(4, 4), (5, 101), (6, 101), (8, 69), (8, 96)] {
             b[index] = value;
-            let sum = crc(&b[..14]).to_be_bytes();
+            let sum = crc16(&b[..14]).to_be_bytes();
             b[14] = sum[0];
             b[15] = sum[1];
             assert_eq!(Preferences::decode(&b), None);
