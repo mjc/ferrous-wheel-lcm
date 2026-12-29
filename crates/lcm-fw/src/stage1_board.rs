@@ -86,17 +86,27 @@ type Profile = lcm_core::Xrv;
 )))]
 type Profile = lcm_core::PintV;
 
+const MAX_RX_DRAIN_POLLS: u8 = 64;
+
 struct Platform {
     uart: Uart1Ready,
     tick: hk32f030m::hal::time::MillisecondTick,
     pwm: Pwm100Hz,
-    adc: Adc1Ready,
+    adc: Option<Adc1Ready>,
 }
 impl FullPlatform for Platform {
     fn pet_watchdog(&mut self) {
         Watchdog::pet();
     }
     fn exchange_uart_frame(&mut self, tx: &[u8], rx: &mut [u8]) -> Option<usize> {
+        let mut drain = MAX_RX_DRAIN_POLLS;
+        while drain != 0 {
+            drain -= 1;
+            match self.uart.poll_rx() {
+                RxPoll::Empty => break,
+                RxPoll::Byte(_) | RxPoll::Error => {}
+            }
+        }
         let mut timeout = 10;
         for &byte in tx {
             while !self.uart.try_write_byte(byte) {
@@ -168,12 +178,13 @@ impl FullPlatform for Platform {
         ws2812::bitbang_10_grb::<{ hk32f030m::regs::GPIOD_BASE }, 4>(pixels);
     }
     fn read_adc_channels(&mut self) -> Option<(u16, u16)> {
+        let adc = self.adc.as_ref()?;
         let (a, b) = if cfg!(feature = "adv2") {
             (AdcChannel::Pd3, AdcChannel::Pc4)
         } else {
             (AdcChannel::Pd2, AdcChannel::Pc4)
         };
-        Some((self.adc.read_raw(a)?, self.adc.read_raw(b)?))
+        Some((adc.read_raw(a)?, adc.read_raw(b)?))
     }
     fn read_eeprom(&mut self, o: u16, b: &mut [u8]) -> bool {
         eeprom::read_bytes(o, b).is_ok()
@@ -209,9 +220,7 @@ impl FullPlatform for Platform {
 pub fn run_stage1_app() -> ! {
     #[expect(unsafe_code, reason = "claim Stage 0 initialized tick and UART")]
     let inherited = unsafe { InheritedStage0Peripherals::from_bootloader() };
-    let Some((pwm, adc)) = inherited.start_stage1_peripherals() else {
-        system::sys_reset()
-    };
+    let (pwm, adc) = inherited.start_stage1_peripherals();
     let mut platform = Platform {
         uart: inherited.uart1,
         tick: inherited.tick,

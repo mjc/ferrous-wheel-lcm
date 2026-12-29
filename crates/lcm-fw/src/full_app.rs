@@ -77,6 +77,9 @@ enum RelayAction {
     EnterOta,
 }
 
+const MAX_EEPROM_RETRIES: u8 = 3;
+const HIGH_DUTY_DISPLAY_PCT: u8 = 75;
+
 /// Combined Stage 1 + user application state machine.
 pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
     _board: core::marker::PhantomData<B>,
@@ -86,7 +89,7 @@ pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
     battery: BatteryEstimator,
     curve: Option<CustomCurve>,
     prefs: Preferences,
-    dirty: bool,
+    dirty_retries: u8,
     fader: HeadlightFader,
     brightness: BrightnessTracker,
     gestures: GestureRecognizer,
@@ -130,7 +133,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             battery: BatteryEstimator::default(),
             curve,
             prefs,
-            dirty: false,
+            dirty_retries: 0,
             fader: HeadlightFader::new(Headlight::OFF, threshold),
             brightness: BrightnessTracker::new(),
             gestures: GestureRecognizer::new(),
@@ -237,7 +240,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             }
             Some(GestureEvent::SingleClick) if safe && !self.menu.is_active() => {
                 self.prefs.enable_headlights = !self.prefs.enable_headlights;
-                self.dirty = true;
+                self.dirty_retries = MAX_EEPROM_RETRIES;
                 tone = Some(ToneId::Ack);
             }
             Some(GestureEvent::DoubleClick) if safe => {
@@ -245,7 +248,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                 let pct = self.prefs.headlight_preset.percent();
                 self.brightness.set_local(LcmBrightness::new(pct, pct, pct));
                 self.preview = 12;
-                self.dirty = true;
+                self.dirty_retries = MAX_EEPROM_RETRIES;
             }
             Some(GestureEvent::TripleClick) => {
                 self.muted = !self.muted;
@@ -272,7 +275,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             }
             Some(GestureEvent::PentaClick) if safe => {
                 self.prefs = Preferences::defaults();
-                self.dirty = true;
+                self.dirty_retries = MAX_EEPROM_RETRIES;
                 tone = Some(ToneId::FactoryReset);
             }
             Some(GestureEvent::LongHoldTick) => {
@@ -296,7 +299,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             );
             menu_status = out.status;
             if out.dirty {
-                self.dirty = true;
+                self.dirty_retries = MAX_EEPROM_RETRIES;
                 let brightness_changed = match out.status {
                     MenuStatus::Open {
                         category:
@@ -404,27 +407,38 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                 }
                 ChargeState::NotCharging => {
                     pixels = lights.pixels;
-                    let slot = if self.tick == 1 {
-                        AnimSlot::Boot
-                    } else {
-                        match mode {
-                            IdleMode::Dozing => AnimSlot::Doze,
-                            IdleMode::ShuttingDown | IdleMode::Off => AnimSlot::Shutdown,
-                            IdleMode::Active | IdleMode::Default if safe => AnimSlot::Idle,
-                            IdleMode::Active | IdleMode::Default => AnimSlot::Ride,
-                        }
+                    let high_duty = match t.motion {
+                        Motion::Riding { duty, .. } => duty >= HIGH_DUTY_DISPLAY_PCT,
+                        Motion::Parked { .. } => false,
                     };
-                    let effect: Effect = self.prefs.animation(slot);
-                    let status_brightness =
-                        effective.map_or(self.prefs.status_brightness, LcmBrightness::status);
-                    let intensity = scale_percent(status_brightness.get());
-                    render_selected_effect(
-                        effect,
-                        self.prefs.personal_color_hue,
-                        intensity,
-                        self.tick,
-                        &mut pixels,
-                    );
+                    let preserve_status_bar = t.pads != FootpadState::None || high_duty;
+                    if !self.prefs.enable_status_leds && !preserve_status_bar {
+                        pixels = [[0; 3]; 10];
+                    } else if !preserve_status_bar {
+                        let slot = if self.tick == 1 {
+                            AnimSlot::Boot
+                        } else {
+                            match mode {
+                                IdleMode::Dozing => AnimSlot::Doze,
+                                IdleMode::ShuttingDown | IdleMode::Off => AnimSlot::Shutdown,
+                                IdleMode::Active | IdleMode::Default if safe => AnimSlot::Idle,
+                                IdleMode::Active | IdleMode::Default => AnimSlot::Ride,
+                            }
+                        };
+                        let effect: Effect = self.prefs.animation(slot);
+                        if effect != Effect::Battery {
+                            let status_brightness = effective
+                                .map_or(self.prefs.status_brightness, LcmBrightness::status);
+                            let intensity = scale_percent(status_brightness.get());
+                            render_selected_effect(
+                                effect,
+                                self.prefs.personal_color_hue,
+                                intensity,
+                                self.tick,
+                                &mut pixels,
+                            );
+                        }
+                    }
                 }
             }
             if let Some(fault) = t.fault {
@@ -476,10 +490,14 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             platform.set_buzzer(false);
             return FullAppStep::Shutdown;
         }
-        let duty = self.telemetry.map_or(0, |t| match t.motion {
-            Motion::Riding { duty, .. } => duty,
-            Motion::Parked { .. } => 0,
-        });
+        let duty = if self.prefs.enable_duty_alerts {
+            self.telemetry.map_or(0, |t| match t.motion {
+                Motion::Riding { duty, .. } => duty,
+                Motion::Parked { .. } => 0,
+            })
+        } else {
+            0
+        };
         let buzz = self.buzzer.step(
             duty,
             self.prefs.duty_alert_pct,
@@ -496,11 +514,13 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                     _ => self.telemetry.is_some(),
                 },
         );
-        if self.dirty {
+        if self.dirty_retries != 0 {
             let mut raw = [0; PREFS_BYTES];
             self.prefs.encode_into(&mut raw);
             if platform.write_eeprom(0, &raw) {
-                self.dirty = false;
+                self.dirty_retries = 0;
+            } else {
+                self.dirty_retries -= 1;
             }
         }
         platform.delay_ms(LOOP_DELAY_MS);
@@ -516,40 +536,40 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                 self.prefs.headlight_brightness = v;
                 self.brightness
                     .set_local(LcmBrightness::new(v, v, self.prefs.status_brightness));
-                self.dirty = true;
+                self.dirty_retries = MAX_EEPROM_RETRIES;
             }
             RelayCommand::SetStatusBrightness(v) => {
                 self.prefs.status_brightness = v;
                 let pct = self.prefs.headlight_preset.percent();
                 self.brightness.set_local(LcmBrightness::new(pct, pct, v));
-                self.dirty = true;
+                self.dirty_retries = MAX_EEPROM_RETRIES;
             }
             RelayCommand::ToggleHeadlights => {
                 self.prefs.enable_headlights = !self.prefs.enable_headlights;
-                self.dirty = true;
+                self.dirty_retries = MAX_EEPROM_RETRIES;
             }
             RelayCommand::CyclePreset => {
                 self.prefs.headlight_preset = self.prefs.headlight_preset.next();
                 let pct = self.prefs.headlight_preset.percent();
                 self.brightness.set_local(LcmBrightness::new(pct, pct, pct));
                 self.preview = 12;
-                self.dirty = true;
+                self.dirty_retries = MAX_EEPROM_RETRIES;
             }
             RelayCommand::SetMute(v) => self.muted = v,
             RelayCommand::ToggleMute => self.muted = !self.muted,
             RelayCommand::SetAnimation { slot, effect } => {
                 self.prefs.set_animation(slot, effect);
-                self.dirty = true;
+                self.dirty_retries = MAX_EEPROM_RETRIES;
             }
             RelayCommand::SetPersonalColor(v) => {
                 self.prefs.personal_color_hue = v;
-                self.dirty = true;
+                self.dirty_retries = MAX_EEPROM_RETRIES;
             }
             RelayCommand::RemoteShutdown if safe => return RelayAction::Shutdown,
             RelayCommand::EnterOta if safe || BENCH_OTA => return RelayAction::EnterOta,
             RelayCommand::FactoryReset if safe => {
                 self.prefs = Preferences::defaults();
-                self.dirty = true;
+                self.dirty_retries = MAX_EEPROM_RETRIES;
             }
             RelayCommand::RemoteShutdown | RelayCommand::EnterOta | RelayCommand::FactoryReset => {}
         }
@@ -601,15 +621,7 @@ fn render_selected_effect(
         let color = match effect {
             Effect::Off => [0; 3],
             Effect::Solid => solid,
-            Effect::Battery => {
-                let tens = ((u16::from(intensity) * 205) >> 11).to_le_bytes()[0];
-                let count = tens + u8::from(intensity != tens.saturating_mul(10));
-                if position < count {
-                    [0, intensity, 0]
-                } else {
-                    [0; 3]
-                }
-            }
+            Effect::Battery => return,
             Effect::KnightRider | Effect::Classic => {
                 let mut head = phase >> 3;
                 if head >= 18 {
@@ -716,6 +728,7 @@ mod tests {
         adc: Option<(u16, u16)>,
         button: bool,
         eeprom_writes: usize,
+        fail_eeprom_writes: bool,
         last_eeprom_write: Option<[u8; PREFS_BYTES]>,
     }
     impl FullPlatform for Mock {
@@ -755,12 +768,15 @@ mod tests {
         }
         fn write_eeprom(&mut self, offset: u16, bytes: &[u8]) -> bool {
             if offset == 0 && bytes.len() == PREFS_BYTES {
+                self.eeprom_writes += 1;
+                if self.fail_eeprom_writes {
+                    return false;
+                }
                 let mut stored = [0; PREFS_BYTES];
                 stored.copy_from_slice(bytes);
                 self.last_eeprom_write = Some(stored);
-                self.eeprom_writes += 1;
             }
-            true
+            !self.fail_eeprom_writes
         }
         fn button_pressed(&self) -> bool {
             self.button
@@ -1161,5 +1177,56 @@ mod tests {
             let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         }
         assert!(app.menu.is_active());
+    }
+
+    #[test]
+    fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects() {
+        let mut p = Mock::default();
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+
+        // Default Idle effect is Effect::Battery: must match Display::render real SOC gauge.
+        let mut parked = safe_telemetry();
+        parked.decivolts = lcm_core::Decivolts::try_new(560).unwrap();
+        let expected_battery = Display::default().render(Board::PintV, &parked).pixels;
+        app.telemetry = Some(parked);
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        assert_eq!(p.pixels, expected_battery);
+
+        // Active footpads must win over a decorative Idle/Ride animation (Rainbow).
+        app.prefs.set_animation(AnimSlot::Idle, Effect::Rainbow);
+        app.prefs.set_animation(AnimSlot::Ride, Effect::Rainbow);
+        let mut with_pad = safe_telemetry();
+        with_pad.pads = FootpadState::Left;
+        let expected_pad = Display::default().render(Board::PintV, &with_pad).pixels;
+        app.telemetry = Some(with_pad);
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        assert_eq!(p.pixels, expected_pad);
+
+        // High riding duty (>= 75%) must win over Rainbow ride animation.
+        let mut high_duty = safe_telemetry();
+        high_duty.motion = Motion::Riding {
+            duty: 85,
+            inverted: false,
+        };
+        let expected_duty = Display::default().render(Board::PintV, &high_duty).pixels;
+        app.telemetry = Some(high_duty);
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        assert_eq!(p.pixels, expected_duty);
+    }
+
+    #[test]
+    fn failed_eeprom_write_stops_retrying_after_bound() {
+        let mut p = Mock {
+            fail_eeprom_writes: true,
+            ..Mock::default()
+        };
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        app.telemetry = Some(safe_telemetry());
+        click_sequence(&mut app, &mut p, 1);
+        for _ in 0..10 {
+            let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        }
+        assert_eq!(p.eeprom_writes, usize::from(MAX_EEPROM_RETRIES));
+        assert!(p.last_eeprom_write.is_none());
     }
 }

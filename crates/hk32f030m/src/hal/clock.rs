@@ -104,16 +104,18 @@ impl InheritedStage0Peripherals {
         }
     }
 
-    /// Enable `TIM1` and `ADC1`, then initialize Stage 1 PWM and ADC peripherals.
+    /// Enable `TIM1` and `ADC1`, then initialize Stage 1 PWM and optional ADC peripherals.
     ///
     /// Stage 0 already configured 32 MHz HSI. This method only enables the
     /// peripheral gates and initializes these peripherals; it does not modify
     /// RCC clock source, HSI, trim, prescaler, or flash clock registers.
+    /// `ADC1` calibration failure returns `None` for the ADC handle so Stage 1
+    /// can degrade gracefully without boot-looping.
     #[must_use]
-    pub fn start_stage1_peripherals(&self) -> Option<(Pwm100Hz, Adc1Ready)> {
+    pub fn start_stage1_peripherals(&self) -> (Pwm100Hz, Option<Adc1Ready>) {
         enable_clocks(AhbClocks::empty(), Apb2Clocks::TIM1 | Apb2Clocks::ADC1);
         let pwm = Pwm100Hz::init_100hz();
-        Adc1Ready::start_adc1().map(|adc| (pwm, adc))
+        (pwm, Adc1Ready::start_adc1())
     }
 }
 
@@ -188,11 +190,11 @@ impl Hsi32Clocks {
         Adc1Ready::start_adc1()
     }
 
-    /// Start the Stage 1 PWM and ADC1 peripherals after the minimal Stage 0 path.
+    /// Start the Stage 1 PWM and optional ADC1 peripherals after the minimal Stage 0 path.
     #[must_use]
-    pub fn start_stage1_peripherals(&self) -> Option<(Pwm100Hz, Adc1Ready)> {
+    pub fn start_stage1_peripherals(&self) -> (Pwm100Hz, Option<Adc1Ready>) {
         let pwm = self.start_pwm100hz();
-        self.start_stage1_adc().map(|adc| (pwm, adc))
+        (pwm, self.start_stage1_adc())
     }
 }
 
