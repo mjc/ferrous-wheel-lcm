@@ -1,6 +1,8 @@
 //! Compact headlight ramping and remote/local brightness arbitration.
 use core::num::NonZeroU8;
 
+use vescpkg_rs_units::slew_toward_i8;
+
 use crate::anim::tri_wave;
 use crate::{Headlight, LcmBrightness, Percent};
 
@@ -52,7 +54,7 @@ impl HeadlightFader {
         } else {
             target
         };
-        self.current = signed_level(approach(current, target, step));
+        self.current = signed_level(slew_toward_i8(current, target, step));
         self.phase = self.phase.wrapping_add(1);
         if dozing {
             let level = self.current.signed_percent();
@@ -62,16 +64,6 @@ impl HeadlightFader {
             return directed(level, modulated);
         }
         self.current
-    }
-}
-
-#[inline(always)]
-fn approach(current: i8, target: i8, step: u8) -> i8 {
-    let amount = step.min(current.abs_diff(target));
-    if current < target {
-        current + amount.cast_signed()
-    } else {
-        current - amount.cast_signed()
     }
 }
 

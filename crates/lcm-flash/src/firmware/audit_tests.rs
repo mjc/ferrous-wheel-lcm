@@ -726,6 +726,56 @@ fn iomux_and_opt_keys_enforced_across_policies() {
 }
 
 #[test]
+fn helper_call_ignores_non_mmio_sentinel_but_keeps_mmio_and_real_stores_checked() {
+    // `movs r2, #0; mvns r0, r2; bl +0; b .` simulates an outlined tail block receiving `0xffff_ffff`.
+    let sentinel_bl = build_thumb_image(
+        APP_BASE,
+        Some(APP_MARKER),
+        &[0x2200, 0x43d0, 0xf000, 0xf800, 0xe7fe],
+        &[],
+    );
+    verify_binary(Policy::App, APP_BASE, &sentinel_bl).unwrap();
+
+    // Synthesize `FLASH_OPTKEYR` (`FLASH_OPTKEYR - 8 + 8`) so Pass 2 literal scan does not mask Pass 3.
+    let mut optkey_insns = [ldr_lit(0, 0), 0x3008, 0xf000, 0xf800, 0xe7fe];
+    patch_literal_refs(
+        &mut optkey_insns,
+        CODE_OFFSET,
+        CODE_OFFSET + 12,
+        &[(0, 0, 0)],
+    );
+    let optkey_bl = build_thumb_image(
+        APP_BASE,
+        Some(APP_MARKER),
+        &optkey_insns,
+        &[FLASH_OPTKEYR - 8],
+    );
+    assert!(matches!(
+        verify_binary(Policy::App, APP_BASE, &optkey_bl),
+        Err(AuditError::ForbiddenOptKeyRegWrite {
+            addr: FLASH_OPTKEYR,
+            ..
+        })
+    ));
+
+    // A real `str` to `0xffff_ffff` must still be rejected as an address overflow.
+    let real_store = build_thumb_image(
+        APP_BASE,
+        Some(APP_MARKER),
+        &[0x2200, 0x43d0, str_imm(2, 0, 0), 0xe7fe],
+        &[],
+    );
+    assert!(matches!(
+        verify_binary(Policy::App, APP_BASE, &real_store),
+        Err(AuditError::StoreAddressOverflow {
+            addr: u32::MAX,
+            width: 4,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn verifies_real_built_firmware_binaries_if_present() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().and_then(|p| p.parent()).unwrap();

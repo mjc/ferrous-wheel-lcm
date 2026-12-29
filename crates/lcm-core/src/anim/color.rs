@@ -42,7 +42,7 @@ pub fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
 
 #[inline(always)]
 pub(crate) fn div_by_10(value: u8) -> u8 {
-    (((u32::from(value) * 205) >> 11).to_le_bytes())[0]
+    vescpkg_rs_units::percent_floor_from_permille(u16::from(value))
 }
 
 #[inline(always)]

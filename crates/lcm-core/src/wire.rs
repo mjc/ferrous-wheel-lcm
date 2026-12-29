@@ -11,8 +11,9 @@ pub use refloat_protocol::{
     RefloatState, encode_charging_state_frame as encode_charge,
 };
 use refloat_protocol::{LcmPollReply, decode_lcm_poll_payload, encode_lcm_poll_frame};
-
-const VALUES: u8 = 4;
+use vesc_protocol::telemetry::{
+    COMM_GET_VALUES, VALUES_REQUEST_FRAME, decode_values as decode_vesc_values,
+};
 
 /// Maximum absolute electrical RPM allowed for guarded shutdown.
 const SHUTDOWN_MAX_ERPM: u32 = 10;
@@ -172,41 +173,13 @@ fn frame_body(frame: &[u8]) -> Result<&[u8], Error> {
     vesc_protocol::parse_short_frame(frame).ok_or(Error::Frame)
 }
 
-#[inline(never)]
-fn read_be_i32(word: &[u8; 4]) -> i32 {
-    i32::from_be_bytes(*word)
-}
-
-#[inline(always)]
-fn read_be_i32_from_array<const N: usize, const OFFSET: usize>(bytes: &[u8; N]) -> i32 {
-    const {
-        assert!(OFFSET + 4 <= N);
-    }
-    let Some((_, rest)) = bytes.split_first_chunk::<OFFSET>() else {
-        unreachable!()
-    };
-    let Some((word, _)) = rest.split_first_chunk::<4>() else {
-        unreachable!()
-    };
-    read_be_i32(word)
-}
-
 #[inline(always)]
 fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
-    // Through the fault byte of the full GET_VALUES response. Later firmware
-    // appends PID, controller ID, temperatures, d/q voltages and status.
-    let bytes: &[u8; 54] = body.first_chunk().ok_or(Error::Payload)?;
-    let permille = i16::from_be_bytes([bytes[21], bytes[22]]).unsigned_abs();
-    if permille > 1000 {
-        return Err(Error::Payload);
-    }
-    // Exact for permille in 0..=1000 without linking 32-bit division (`<= 100`).
-    let duty = ((u32::from(permille) * 205) >> 11).to_le_bytes()[0];
-    let voltage = Decivolts::from_wire_i16(i16::from_be_bytes([bytes[27], bytes[28]]))
-        .ok_or(Error::Payload)?;
-    let input_centiamps = read_be_i32_from_array::<54, 9>(bytes);
-    let erpm = read_be_i32_from_array::<54, 23>(bytes);
-    let motion = if erpm.unsigned_abs() > 100 || input_centiamps.unsigned_abs() > 100 {
+    let values = decode_vesc_values(body).ok_or(Error::Payload)?;
+    let duty = values.duty_percent();
+    let voltage = Decivolts::from_wire_i16(values.decivolts).ok_or(Error::Payload)?;
+    let motion = if values.erpm.unsigned_abs() > 100 || values.input_centiamps.unsigned_abs() > 100
+    {
         Motion::Riding {
             duty,
             inverted: false,
@@ -218,9 +191,9 @@ fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
         source: Source::Vesc,
         motion,
         pads: FootpadState::None,
-        fault: NonZeroU8::new(bytes[53]),
-        erpm,
-        input_centiamps,
+        fault: NonZeroU8::new(values.fault),
+        erpm: values.erpm,
+        input_centiamps: values.input_centiamps,
         decivolts: voltage,
     })
 }
@@ -229,7 +202,7 @@ fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
 /// frames on timeout or overrun. Optional relay bytes never dispatch commands.
 pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
     let body = frame_body(frame)?;
-    if body.first() == Some(&VALUES) {
+    if body.first() == Some(&COMM_GET_VALUES) {
         return decode_values(body).map(Reply::Sample);
     }
     match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
@@ -237,12 +210,6 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
         LcmPollReply::Active(sample) => Ok(Reply::Sample(telemetry_from_refloat(&sample))),
     }
 }
-
-const GET_VALUES: [u8; 6] = {
-    let mut frame = [0, 0, VALUES, 0, 0, 0];
-    assert!(vesc_protocol::seal_short_frame(&mut frame));
-    frame
-};
 
 /// Protocol discovery and fallback state for [`Link`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,7 +278,7 @@ impl Link {
                     }
                 };
                 self.pending = Some(PendingSource::Vesc);
-                &GET_VALUES
+                &VALUES_REQUEST_FRAME
             }
             LinkPhase::Refloat {
                 identified: true, ..
@@ -361,7 +328,7 @@ impl Link {
         &mut self,
         body: &[u8],
     ) -> Result<Option<(Telemetry, Option<crate::relay::RelayCommand>)>, Error> {
-        if body.first() == Some(&VALUES) {
+        if body.first() == Some(&COMM_GET_VALUES) {
             let sample = decode_values(body)?;
             self.accept_source(PendingSource::Vesc, false)?;
             return Ok(Some((sample, None)));
@@ -383,7 +350,7 @@ impl Link {
     /// already verified by the caller.
     #[inline(always)]
     pub fn receive_body(&mut self, body: &[u8]) -> Result<Option<Telemetry>, Error> {
-        if body.first() == Some(&VALUES) {
+        if body.first() == Some(&COMM_GET_VALUES) {
             let sample = decode_values(body)?;
             self.accept_source(PendingSource::Vesc, false)?;
             return Ok(Some(sample));

@@ -173,7 +173,7 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease 0.3.0",
+ "prettyplease 0.3.1",
  "proc-macro2",
  "quote",
  "regex",
@@ -1177,6 +1177,7 @@ dependencies = [
  "refloat-protocol",
  "vesc-protocol",
  "vescpkg-client",
+ "vescpkg-rs-units",
 ]
 
 [[package]]
@@ -1558,9 +1559,9 @@ dependencies = [
 
 [[package]]
 name = "prettyplease"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
+checksum = "8028fe432c062400a200c8de24e184a5ef286b7430d4405f5bbf99d03bb1d642"
 dependencies = [
  "proc-macro2",
  "syn 3.0.10",
@@ -1712,7 +1713,7 @@ dependencies = [
 [[package]]
 name = "refloat-protocol"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=7848d4b0c6f63abd6dae9bc121d858739ab70da7#7848d4b0c6f63abd6dae9bc121d858739ab70da7"
+source = "git+https://github.com/mjc/vesc-rust?rev=d5bf4880316d2d5654d224be3526b80d087ab109#d5bf4880316d2d5654d224be3526b80d087ab109"
 dependencies = [
  "bitflags 2.13.2",
  "vesc-protocol",
@@ -2303,17 +2304,17 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vesc-protocol"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=7848d4b0c6f63abd6dae9bc121d858739ab70da7#7848d4b0c6f63abd6dae9bc121d858739ab70da7"
+source = "git+https://github.com/mjc/vesc-rust?rev=d5bf4880316d2d5654d224be3526b80d087ab109#d5bf4880316d2d5654d224be3526b80d087ab109"
 
 [[package]]
 name = "vescpkg-build-support"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=7848d4b0c6f63abd6dae9bc121d858739ab70da7#7848d4b0c6f63abd6dae9bc121d858739ab70da7"
+source = "git+https://github.com/mjc/vesc-rust?rev=d5bf4880316d2d5654d224be3526b80d087ab109#d5bf4880316d2d5654d224be3526b80d087ab109"
 
 [[package]]
 name = "vescpkg-client"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=7848d4b0c6f63abd6dae9bc121d858739ab70da7#7848d4b0c6f63abd6dae9bc121d858739ab70da7"
+source = "git+https://github.com/mjc/vesc-rust?rev=d5bf4880316d2d5654d224be3526b80d087ab109#d5bf4880316d2d5654d224be3526b80d087ab109"
 dependencies = [
  "btleplug",
  "clap",
@@ -2329,17 +2330,17 @@ dependencies = [
 [[package]]
 name = "vescpkg-derive"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=7848d4b0c6f63abd6dae9bc121d858739ab70da7#7848d4b0c6f63abd6dae9bc121d858739ab70da7"
+source = "git+https://github.com/mjc/vesc-rust?rev=d5bf4880316d2d5654d224be3526b80d087ab109#d5bf4880316d2d5654d224be3526b80d087ab109"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "vescpkg-rs"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=7848d4b0c6f63abd6dae9bc121d858739ab70da7#7848d4b0c6f63abd6dae9bc121d858739ab70da7"
+source = "git+https://github.com/mjc/vesc-rust?rev=d5bf4880316d2d5654d224be3526b80d087ab109#d5bf4880316d2d5654d224be3526b80d087ab109"
 dependencies = [
  "bitflags 2.13.2",
  "pin-init",
@@ -2352,7 +2353,7 @@ dependencies = [
 [[package]]
 name = "vescpkg-rs-sys"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=7848d4b0c6f63abd6dae9bc121d858739ab70da7#7848d4b0c6f63abd6dae9bc121d858739ab70da7"
+source = "git+https://github.com/mjc/vesc-rust?rev=d5bf4880316d2d5654d224be3526b80d087ab109#d5bf4880316d2d5654d224be3526b80d087ab109"
 dependencies = [
  "bindgen 0.73.2",
  "quote",
@@ -2362,7 +2363,7 @@ dependencies = [
 [[package]]
 name = "vescpkg-rs-units"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=7848d4b0c6f63abd6dae9bc121d858739ab70da7#7848d4b0c6f63abd6dae9bc121d858739ab70da7"
+source = "git+https://github.com/mjc/vesc-rust?rev=d5bf4880316d2d5654d224be3526b80d087ab109#d5bf4880316d2d5654d224be3526b80d087ab109"
 dependencies = [
  "fugit",
 ]

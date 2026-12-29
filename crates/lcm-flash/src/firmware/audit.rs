@@ -950,8 +950,19 @@ fn step_stmia(
 /// MMIO address:
 /// - `write_reg(addr, value)` -> `r0 = addr, r1 = value`
 /// - `update_field(addr, mask, value)` -> `r0 = addr, r1 = mask, r2 = value`
+fn is_helper_mmio_addr(addr: u32) -> bool {
+    let Some(end) = addr.checked_add(4) else {
+        return false;
+    };
+    overlaps_u32(addr, end, OPT_BYTES_BASE, OPT_BYTES_END)
+        || overlaps_u32(addr, end, 0x4000_0000, 0x6000_0000)
+        || overlaps_u32(addr, end, 0xe000_0000, 0xe010_0000)
+}
+
 fn check_helper_call(policy: Policy, pc: u32, regs: &RegFile) -> Result<(), AuditError> {
-    if let Some(addr) = regs.get(Reg::R0).as_const() {
+    if let Some(addr) = regs.get(Reg::R0).as_const()
+        && is_helper_mmio_addr(addr)
+    {
         let val = match (regs.get(Reg::R1).as_const(), regs.get(Reg::R2).as_const()) {
             (Some(mask), Some(value)) => KnownValue::ModifiedRegister(ModifiedRegister {
                 source_addr: addr,
