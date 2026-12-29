@@ -1,4 +1,4 @@
-//! Firmware update packaging and installation commands.
+//! Firmware update installation commands and first-install bundle creation.
 
 use crate::{
     firmware::update,
@@ -21,15 +21,6 @@ pub struct UpdateArgs {
 /// Build update files or install an app.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum UpdateCommand {
-    /// Export one audited 13,824-byte `.lcm` application slot.
-    Export {
-        /// New non-zero firmware version.
-        version: u32,
-        /// Raw app binary linked at `0x0800_0A00`.
-        app: PathBuf,
-        /// New `.lcm` output file.
-        output: PathBuf,
-    },
     /// Build a validated 16 KiB first-install image containing the bootloader and app.
     Bundle {
         /// Raw Rev 3 bootloader binary.
@@ -81,23 +72,6 @@ pub struct ResetArgs {
 
 pub(crate) fn run(args: UpdateArgs) -> Result<()> {
     match args.command {
-        UpdateCommand::Export {
-            version,
-            app,
-            output,
-        } => {
-            let version =
-                ImageVersion::try_new(version).context("image version must be non-zero")?;
-            let raw = std::fs::read(&app).with_context(|| format!("read {}", app.display()))?;
-            let image = update::package_app(version, &raw)?;
-            programmer::save_new_file(&output, &image)?;
-            println!(
-                "Exported {} bytes for v{} to {}",
-                image.len(),
-                version.get(),
-                output.display()
-            );
-        }
         UpdateCommand::Bundle {
             bootloader: loader_path,
             version,

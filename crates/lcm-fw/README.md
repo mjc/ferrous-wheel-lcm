@@ -1,6 +1,6 @@
 # HK32F030MF4P6 firmware
 
-`cargo xtask firmware` builds two binaries for the LCM and checks their flash and RAM sections. The [Update Bridge](../lcm-bridge) runs on the ESC.
+`cargo vesc lcm build` builds the LCM bootloader and application images, checks their flash and RAM sections, audits them, and creates update and factory images. The [Update Bridge](../lcm-bridge) runs on the ESC.
 
 | Region | Start | Bytes | Contents |
 | --- | --- | ---: | --- |
@@ -48,9 +48,9 @@ With idle timeout enabled and continuous parked telemetry, the idle timer enters
 ```sh
 cargo test --locked --workspace --all-targets
 cargo test --locked -p lcm-fw --features emulator --test firmware_emulator
-cargo xtask firmware
-cargo xtask lcm-size
+cargo vesc lcm build
+cargo vesc lcm size
 cargo run --locked -p lcm-fw --example lcm-sim -- --board adv2 --interactive
 ```
 
-The Unicorn tests execute the linked Cortex-M0 firmware, including recovery after interrupted page writes. The size probe measures a subset of the software for six board profiles. Only `cargo xtask firmware` produces the installable images.
+The Unicorn tests execute the linked Cortex-M0 firmware, including recovery after interrupted page writes. The size probe measures a subset of the software for six board profiles. Only `cargo vesc lcm build` produces the installable images.

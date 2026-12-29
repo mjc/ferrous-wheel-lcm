@@ -32,6 +32,20 @@ fn writes_require_explicit_consent_probe_and_backup() {
 
 #[test]
 fn read_commands_allow_optional_probe_and_flash_supports_dry_run() {
+    Cli::try_parse_from(["lcm-flash", "size"]).unwrap();
+    Cli::try_parse_from(["lcm-flash", "build"]).unwrap();
+    Cli::try_parse_from([
+        "lcm-flash",
+        "build",
+        "--version",
+        "3",
+        "--app",
+        "app.bin",
+        "--output",
+        "app-v3.lcm",
+    ])
+    .unwrap();
+    assert!(Cli::try_parse_from(["lcm-flash", "build", "--app", "app.bin"]).is_err());
     Cli::try_parse_from(["lcm-flash", "probe", "list"]).unwrap();
     Cli::try_parse_from(["lcm-flash", "probe", "inspect"]).unwrap();
     Cli::try_parse_from(["lcm-flash", "probe", "inspect", "--json"]).unwrap();
@@ -65,7 +79,16 @@ fn single_probe_selection_handles_zero_one_and_many() {
 #[test]
 fn update_commands_parse() {
     for args in [
-        vec!["lcm-flash", "update", "export", "7", "app.bin", "out.lcm"],
+        vec![
+            "lcm-flash",
+            "build",
+            "--version",
+            "7",
+            "--app",
+            "app.bin",
+            "--output",
+            "out.lcm",
+        ],
         vec![
             "lcm-flash",
             "update",
@@ -102,7 +125,7 @@ fn update_commands_parse() {
 }
 
 #[test]
-fn update_export_and_bundle_are_offline_validated_and_never_overwrite() -> Result<()> {
+fn build_custom_app_and_update_bundle_are_offline_validated_and_never_overwrite() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = test_image(
         lcm_protocol::update::APP_BASE,
@@ -117,20 +140,22 @@ fn update_export_and_bundle_are_offline_validated_and_never_overwrite() -> Resul
     fs::write(&app_path, &app)?;
     fs::write(&loader_path, &loader)?;
     let export_path = dir.path().join("app.lcm");
-    let export_args = || {
+    let build_args = || {
         Cli::try_parse_from([
             PathBuf::from("lcm-flash"),
-            "update".into(),
-            "export".into(),
+            "build".into(),
+            "--version".into(),
             "7".into(),
+            "--app".into(),
             app_path.clone(),
+            "--output".into(),
             export_path.clone(),
         ])
     };
-    dispatch(export_args()?.command)?;
+    dispatch(build_args()?.command)?;
     let expected = crate::firmware::update::package_app(ImageVersion::try_new(7).unwrap(), &app)?;
     assert_eq!(fs::read(&export_path)?, expected);
-    assert!(dispatch(export_args()?.command).is_err());
+    assert!(dispatch(build_args()?.command).is_err());
 
     let bundle_path = dir.path().join("first-install.bin");
     let bundle_args = || {

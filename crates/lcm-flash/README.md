@@ -1,18 +1,20 @@
 # LCM commands
 
-From the repository's devenv, use `cargo vesc lcm update`. The underlying tool is `lcm-flash`. Run `cargo vesc lcm update --help` for the available operations.
+From the repository's devenv, use `cargo vesc lcm`. The underlying tool is `lcm-flash`.
 
-## Build an update offline
+## Build firmware and update images
 
 ```sh
-cargo xtask firmware
+cargo vesc lcm build
+cargo vesc lcm size
 images="$CARGO_TARGET_DIR/thumbv6m-none-eabi/release"
 cargo vesc lcm audit --app "$images/lcm-app-adv2.bin"
-cargo vesc lcm update export 3 "$images/lcm-app-adv2.bin" adv2-v3.lcm
 cargo vesc lcm update bundle "$images/lcm-bootloader.bin" 3 "$images/lcm-app-adv2.bin" adv2-factory-v3.bin
 ```
 
-Replace `adv2` with `pintv` for PintV. The version is a nonzero integer. The app argument is the raw binary linked at `0x0800_0A00`. The export command pads it and adds the manifest. Use the resulting 13,824-byte `.lcm` file in VESC Tool. The 16,384-byte factory bundle includes the bootloader and is only for first installation or physical recovery.
+The default build audits and creates production and bench images for PintV and ADV2. `size` checks all six supported board profiles. Pass `--version 3` to set the version in generated `.lcm` and factory files. To package a custom app binary linked at `0x0800_0A00`, use `cargo vesc lcm build --version 3 --app app.bin --output custom-v3.lcm`. The 13,824-byte `.lcm` file is for VESC Tool. The 16,384-byte factory bundle includes the bootloader and is only for first installation or physical recovery.
+
+For a quick ADV2 ARM release ELF build, use `cargo build -p lcm-fw`. For PintV, use `cargo build -p lcm-fw --no-default-features --features pintv`.
 
 ## Install an app
 

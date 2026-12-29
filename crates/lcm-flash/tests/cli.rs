@@ -293,6 +293,7 @@ fn only_current_update_workflows_are_exposed() {
         &["stage0", "--help"][..],
         &["ota", "--help"],
         &["update", "migrate-ble", "--help"],
+        &["update", "export", "7", "app.bin", "out.lcm"],
         &["audit", "--slot", "0", "--help"],
     ] {
         assert!(!run(args).status.success(), "{args:?}");
@@ -300,7 +301,7 @@ fn only_current_update_workflows_are_exposed() {
 }
 
 #[test]
-fn update_help_uses_the_invoked_command() {
+fn build_help_uses_the_invoked_command() {
     for (via_cargo, name) in [(false, "lcm-flash"), (true, "cargo vesc lcm")] {
         let mut tool = lcm_flash();
         if via_cargo {
@@ -308,10 +309,8 @@ fn update_help_uses_the_invoked_command() {
         } else {
             tool.env_remove("CARGO_VESC_LCM");
         }
-        let out = tool.args(["update", "export", "--help"]).output().unwrap();
+        let out = tool.args(["build", "--help"]).output().unwrap();
         assert!(out.status.success());
-        assert!(
-            String::from_utf8_lossy(&out.stdout).contains(&format!("Usage: {name} update export "))
-        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("Usage: {name} build ")));
     }
 }

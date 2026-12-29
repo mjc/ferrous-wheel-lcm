@@ -16,12 +16,12 @@ Ferrous Wheel is experimental firmware. It runs the lights and power button on t
 From this checkout's devenv, run
 
 ```sh
-cargo xtask firmware
+cargo vesc lcm build
 cargo vescpkg build -p lcm-bridge
-cargo vesc lcm update --help
+cargo vesc lcm build --help
 ```
 
-The package build prints the path to `LCM-Update-Bridge-0.1.0.vescpkg`. Look in `$CARGO_TARGET_DIR/thumbv6m-none-eabi/release` for the firmware. Pick the board name that matches your LCM.
+The package build prints the path to `LCM-Update-Bridge-0.1.0.vescpkg`. `cargo vesc lcm build` builds, audits and exports production and bench firmware for PintV and ADV2 under `$CARGO_TARGET_DIR/thumbv6m-none-eabi/release`.
 
 | File | Use |
 | --- | --- |

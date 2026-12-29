@@ -1,5 +1,6 @@
 //! Command-line parser and dispatch for `lcm-flash`.
 
+pub mod build;
 pub mod probe;
 pub mod update;
 
@@ -31,6 +32,10 @@ pub struct Cli {
 /// Supported `lcm-flash` subcommands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
+    /// Build, audit and export LCM firmware images.
+    Build(build::BuildArgs),
+    /// Check the LCM firmware size budgets for every supported board.
+    Size,
     /// Audit any `.bin` or Intel `.hex` firmware offline for Option-Byte writes or GPIO/SWD reconfiguration.
     Audit(AuditArgs),
     /// Flash standalone HK32F030M firmware (`.bin` or Intel `.hex`) over SWD with Option-Byte and SWD-pin guards.
@@ -128,6 +133,8 @@ where
 fn dispatch(command: Command) -> Result<()> {
     match command {
         Command::Audit(args) => run_audit(&args),
+        Command::Build(args) => build::run_build(args),
+        Command::Size => build::run_size(),
         Command::Flash(args) => run_flash(&args),
         Command::Probe(args) => probe::run(args),
         Command::Update(args) => update::run(args),
