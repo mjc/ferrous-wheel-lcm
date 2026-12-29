@@ -117,12 +117,7 @@ struct EmuState {
     lckr_reads: HashMap<u64, usize>,
     locked_ports: HashMap<u32, bool>,
     pc5_policy: Pc5Policy,
-    gpioc_moder: u32,
-    gpioc_pupdr: u32,
-    gpioc_otyper: u32,
-    gpioc_ospeedr: u32,
     pc5_reset_count: usize,
-    pc5_output_verified: bool,
     gpioc_brr_count: usize,
     headlight_cleared: bool,
     headlight_enables: usize,
@@ -223,13 +218,7 @@ pub(super) struct EmuResult {
     pub(super) power_off_seen: bool,
     pub(super) gpioa_locked: bool,
     pub(super) gpiob_locked: bool,
-    pub(super) pc5_policy: Pc5Policy,
-    pub(super) gpioc_moder: u32,
-    pub(super) gpioc_pupdr: u32,
-    pub(super) gpioc_otyper: u32,
-    pub(super) gpioc_ospeedr: u32,
     pub(super) pc5_reset_count: usize,
-    pub(super) pc5_output_verified: bool,
     pub(super) gpioc_brr_count: usize,
     pub(super) tim1_enabled: bool,
     pub(super) tim1_psc: Option<u32>,
@@ -367,12 +356,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         lckr_reads: HashMap::new(),
         locked_ports: HashMap::new(),
         pc5_policy: cfg.pc5_policy,
-        gpioc_moder: 0,
-        gpioc_pupdr: 0,
-        gpioc_otyper: 0,
-        gpioc_ospeedr: 0,
         pc5_reset_count: 0,
-        pc5_output_verified: false,
         gpioc_brr_count: 0,
         headlight_cleared: false,
         headlight_enables: 0,
@@ -688,7 +672,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                 uc.get_data_mut().rcc_apb2enr = val32;
             }
 
-            // Trap 3: GPIO SWD preservation, PC5 strictly LOW, and post-LCKR lock enforcement.
+            // Trap 3: GPIO SWD preservation, board-specific PC5 mode, and post-LCKR lock enforcement.
             if let Some(port) = gpio_port_for_addr(addr) {
                 let offset = (addr as u32) - port;
                 if offset == GPIO_ODR {
@@ -735,41 +719,11 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             );
                         }
                         if port == GPIOC_BASE {
-                            let pc5_mode = (val32 >> 10) & 0b11;
-                            let st = uc.get_data_mut();
-                            st.gpioc_moder = val32;
-                            match st.pc5_policy {
-                                Pc5Policy::LowOutput => {
-                                    if pc5_mode != 0 {
-                                        if st.pc5_reset_count == 0 {
-                                            return fail_hook(
-                                                uc,
-                                                format!(
-                                                    "PC5 configured as non-input ({pc5_mode}) before being reset LOW"
-                                                ),
-                                            );
-                                        }
-                                        if pc5_mode != 0b01 {
-                                            return fail_hook(
-                                                uc,
-                                                format!(
-                                                    "PC5 configured to unexpected mode ({pc5_mode:#04b}); expected output"
-                                                ),
-                                            );
-                                        }
-                                        st.pc5_output_verified = true;
-                                    }
-                                }
-                                Pc5Policy::FloatingInput => {
-                                    if pc5_mode != 0 {
-                                        return fail_hook(
-                                            uc,
-                                            format!(
-                                                "ADV2 PC5 must stay floating input (MODER=0b00), got {pc5_mode:#04b}"
-                                            ),
-                                        );
-                                    }
-                                }
+                            let mode = (val32 >> 10) & 3;
+                            let st = uc.get_data();
+                            if mode != 0 && (st.pc5_policy != Pc5Policy::LowOutput
+                                || mode != 1 || st.pc5_reset_count == 0) {
+                                return fail_hook(uc, format!("unsafe PC5 mode {mode} before reset or on wrong profile"));
                             }
                         }
                     }
@@ -782,23 +736,10 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                                 ),
                             );
                         }
-                        if port == GPIOC_BASE {
-                            let st = uc.get_data_mut();
-                            if offset == GPIO_PUPDR {
-                                st.gpioc_pupdr = val32;
-                            } else {
-                                st.gpioc_ospeedr = val32;
-                            }
-                            if st.pc5_policy == Pc5Policy::FloatingInput
-                                && ((val32 >> 10) & 0b11) != 0
-                            {
-                                return fail_hook(
-                                    uc,
-                                    format!(
-                                        "ADV2 PC5 must stay unbiased in offset {offset:#x}: {val32:#x}"
-                                    ),
-                                );
-                            }
+                        if port == GPIOC_BASE && uc.get_data().pc5_policy == Pc5Policy::FloatingInput
+                            && (val32 >> 10) & 3 != 0
+                        {
+                            return fail_hook(uc, format!("ADV2 PC5 field changed at {offset:#x}: {val32:#x}"));
                         }
                     }
                     GPIO_OTYPER => {
@@ -808,15 +749,8 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                                 format!("SWD OTYPER field modified on port {port:#x}: {val32:#x}"),
                             );
                         }
-                        if port == GPIOC_BASE {
-                            let st = uc.get_data_mut();
-                            st.gpioc_otyper = val32;
-                            if st.pc5_policy == Pc5Policy::FloatingInput && val32 & PC5_BIT != 0 {
-                                return fail_hook(
-                                    uc,
-                                    format!("ADV2 PC5 OTYPER must stay 0: {val32:#x}"),
-                                );
-                            }
+                        if port == GPIOC_BASE && val32 & PC5_BIT != 0 {
+                            return fail_hook(uc, format!("unexpected PC5 output type: {val32:#x}"));
                         }
                     }
                     GPIO_AFRL => {
@@ -1526,6 +1460,30 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         st.violation.as_deref().unwrap_or("")
     );
 
+    // Independently read back the final registers after either exit path.
+    if st.in_app || st.power_off_seen {
+        let port_c = |offset: u32| {
+            let mut bytes = [0; 4];
+            cpu.mem_read(u64::from(GPIOC_BASE + offset), &mut bytes)
+                .unwrap();
+            u32::from_le_bytes(bytes)
+        };
+        let mode = (port_c(GPIO_MODER) >> 10) & 3;
+        assert_eq!(port_c(GPIO_OTYPER) & PC5_BIT, 0);
+        match st.pc5_policy {
+            Pc5Policy::LowOutput => {
+                assert_eq!(mode, 1);
+                assert!(st.pc5_reset_count > 0);
+            }
+            Pc5Policy::FloatingInput => {
+                assert_eq!(mode, 0);
+                assert_eq!((port_c(GPIO_PUPDR) >> 10) & 3, 0);
+                assert_eq!((port_c(GPIO_OSPEEDR) >> 10) & 3, 0);
+                assert_eq!(st.pc5_reset_count, 0);
+            }
+        }
+    }
+
     EmuResult {
         flash: flash_out,
         eeprom: eeprom_out,
@@ -1547,13 +1505,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         power_off_seen: st.power_off_seen,
         gpioa_locked: st.locked_ports.get(&GPIOA_BASE).copied().unwrap_or(false),
         gpiob_locked: st.locked_ports.get(&GPIOB_BASE).copied().unwrap_or(false),
-        pc5_policy: st.pc5_policy,
-        gpioc_moder: st.gpioc_moder,
-        gpioc_pupdr: st.gpioc_pupdr,
-        gpioc_otyper: st.gpioc_otyper,
-        gpioc_ospeedr: st.gpioc_ospeedr,
         pc5_reset_count: st.pc5_reset_count,
-        pc5_output_verified: st.pc5_output_verified,
         gpioc_brr_count: st.gpioc_brr_count,
         tim1_enabled: st.tim1_enabled,
         tim1_psc: st.tim1_psc,
@@ -1582,26 +1534,6 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
     }
 }
 
-pub(super) fn assert_pc5_state(res: &EmuResult) {
-    match res.pc5_policy {
-        Pc5Policy::LowOutput => {
-            assert!(
-                res.pc5_reset_count > 0 && res.pc5_output_verified,
-                "PC5 charge MOSFET was not safely initialized LOW as output"
-            );
-            assert_eq!((res.gpioc_moder >> 10) & 0b11, 0b01);
-        }
-        Pc5Policy::FloatingInput => {
-            assert!(!res.pc5_output_verified);
-            assert_eq!(res.pc5_reset_count, 0);
-            assert_eq!((res.gpioc_moder >> 10) & 0b11, 0b00);
-            assert_eq!((res.gpioc_pupdr >> 10) & 0b11, 0b00);
-            assert_eq!(res.gpioc_otyper & PC5_BIT, 0);
-            assert_eq!((res.gpioc_ospeedr >> 10) & 0b11, 0b00);
-        }
-    }
-}
-
 pub(super) fn assert_app_running_cleanly(res: &EmuResult) {
     assert_eq!(res.stop_reason, Some(StopReason::RefloatPollsReached));
     assert!(res.app_entered, "bootloader did not jump into app");
@@ -1613,7 +1545,6 @@ pub(super) fn assert_app_running_cleanly(res: &EmuResult) {
     assert!(!res.power_off_seen, "unexpected power-off during app run");
     assert!(res.gpioa_locked, "GPIOA_LCKR lock not verified");
     assert!(res.gpiob_locked, "GPIOB_LCKR lock not verified");
-    assert_pc5_state(res);
     assert!(res.iwdg_enabled, "IWDG was not armed before app jump");
     assert_eq!(res.iwdg_prescaler, Some(iwdg::PR_DIV256));
     assert_eq!(res.iwdg_reload, Some(1335));

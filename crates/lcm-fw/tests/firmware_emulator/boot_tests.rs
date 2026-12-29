@@ -387,7 +387,6 @@ fn unicorn_pc5_policy_matches_board_profile_on_boot_and_power_off() {
         assert!(!off_res.app_entered);
         assert!(off_res.power_off_seen);
         assert!(off_res.gpioc_brr_count >= 2);
-        assert_pc5_state(&off_res);
         if policy == Pc5Policy::LowOutput {
             assert!(off_res.pc5_reset_count >= 2);
         }
