@@ -40,7 +40,7 @@ const fn cell_mv_for_series(series: u8, decivolts: u16) -> u32 {
 
 /// Compute exact display-only battery percentage directly from a static curve
 /// reference so Cortex-M0 firmware never copies the 20-byte table to the stack.
-#[inline(always)]
+#[inline(never)]
 const fn percent_from_curve(series: u8, upper_mv: &[u16; 10], decivolts: u16) -> u8 {
     let mv = cell_mv_for_series(series, decivolts);
     let mut low = 3000u32;
@@ -218,6 +218,7 @@ impl Board {
     }
 
     /// Display-only pack estimate from tenths of a volt. Never a charge cutoff.
+    #[inline(always)]
     #[must_use]
     pub fn battery(self, decivolts: u16) -> u8 {
         let (series, curve) = match self {
