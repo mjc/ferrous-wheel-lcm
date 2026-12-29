@@ -94,6 +94,16 @@ const fn series_and_resistance(board: Board) -> (u8, u16) {
     }
 }
 
+const fn ema_step(current: u16, target: u16) -> u16 {
+    // Round toward the sample so even a one-decivolt change converges.
+    let step = current.abs_diff(target).div_ceil(4);
+    if target >= current {
+        current + step
+    } else {
+        current - step
+    }
+}
+
 impl BatteryEstimator {
     /// Update from terminal pack voltage and signed battery current (centiamps).
     /// Positive current is discharge. Compensation uses `I * R` in tenths of a volt.
@@ -122,16 +132,11 @@ impl BatteryEstimator {
         } else {
             terminal.saturating_sub(drop)
         };
-        self.filtered_dv = Some(match self.filtered_dv {
+        let filtered_dv = match self.filtered_dv {
             None => compensated,
-            Some(filtered_dv) => {
-                let old = i32::from(filtered_dv);
-                let delta = i32::from(compensated) - old;
-                u16::try_from((old + (delta >> 2)).clamp(0, i32::from(u16::MAX)))
-                    .unwrap_or(u16::MAX)
-            }
-        });
-        let filtered_dv = self.filtered_dv.unwrap_or(compensated);
+            Some(prev) => ema_step(prev, compensated),
+        };
+        self.filtered_dv = Some(filtered_dv);
         let pct = match custom_curve {
             Some(c) => crate::percent_from_curve(c.series, &c.upper_mv, filtered_dv),
             None => board.battery(filtered_dv),
@@ -204,5 +209,29 @@ mod tests {
         let result = e.update(Board::PintV, dv(460), 0, Some(&curve));
         assert_eq!(result.percent.get(), 3);
         assert_eq!(result.alert, BatteryAlert::Critical);
+    }
+
+    #[test]
+    fn filter_converges_symmetrically_in_both_directions() {
+        for delta in 0..=8 {
+            let mut up = BatteryEstimator::default();
+            let mut down = BatteryEstimator::default();
+            let sample = |filter: &mut BatteryEstimator, value| {
+                filter.update(Board::PintV, dv(value), 0, None).filtered_dv
+            };
+            sample(&mut up, 600);
+            sample(&mut down, 600);
+            for remaining in (0..=delta).rev() {
+                let rise = sample(&mut up, 600 + delta) - 600;
+                let fall = 600 - sample(&mut down, 600 - delta);
+                assert_eq!(rise, fall);
+                assert!(rise <= delta);
+                if remaining == 0 {
+                    assert_eq!(rise, delta);
+                }
+            }
+        }
+        assert_eq!(ema_step(0, u16::MAX), 16_384);
+        assert_eq!(ema_step(u16::MAX, 0), u16::MAX - 16_384);
     }
 }
