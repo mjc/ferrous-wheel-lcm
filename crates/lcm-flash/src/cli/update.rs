@@ -41,9 +41,9 @@ pub enum UpdateCommand {
         /// New full-chip image output file.
         output: PathBuf,
     },
-    /// Install the app over BLE through lcm-bridge.
+    /// Install the app through the Update Bridge over BLE or USB.
     Ble(BleArgs),
-    /// Clear an armed or failed firmware update session on lcm-bridge.
+    /// Clear an armed or failed firmware update session on the Update Bridge.
     Reset(ResetArgs),
     /// Install the app over direct UART or a `unix:` socket.
     Uart {
@@ -62,7 +62,7 @@ pub struct BleArgs {
     /// VESC BLE or USB target selector.
     #[command(flatten)]
     pub device: DeviceArgs,
-    /// Leave the loader entry trigger to an external reset/control path.
+    /// Wait for the LCM to enter recovery without requesting a restart.
     #[arg(long)]
     pub no_reboot: bool,
     /// New non-zero firmware version.

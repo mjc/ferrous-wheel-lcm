@@ -3,12 +3,12 @@ name = "lcm-bridge"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
-description = "BLE-to-UART bridge VESC package for talking to an HK32 LCM."
+description = "Stage LCM app updates on the ESC and serve them over UART."
 
 publish = false
 
 [package.metadata.vescpkg]
-name = "LCM BLE-UART Bridge"
+name = "LCM Update Bridge"
 
 [lints]
 workspace = true

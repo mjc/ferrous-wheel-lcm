@@ -757,7 +757,7 @@ Rectangle {
                             Layout.fillWidth: true
                             color: root.secondary
                             font.pixelSize: 12
-                            text: !root.bridgeReady ? "Connect to the LCM bridge"
+                            text: !root.bridgeReady ? "Connect to the Update Bridge"
                                   : root.seenFrames + (root.seenFrames === 1 ? " frame" : " frames")
                         }
                     }

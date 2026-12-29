@@ -18,7 +18,7 @@ fn unicorn_cold_boot_boots_app_and_measures_stack() {
     assert_eq!(res.eeprom, [0xffu8; EEPROM_BYTES]);
 
     println!(
-        "[unicorn_cold_boot] binaries: bootloader={} B, app={} B | Update: .ramcode={} B, stack={} B / {SRAM_BYTES} B (free={} B) | App: stack={} B / {SRAM_BYTES} B (free={} B) | polls={}, iwdg_pets={}, adc_reads={}, ws2812_writes={}",
+        "[unicorn_cold_boot] binaries: bootloader={} B, app={} B | Bootloader: .ramcode={} B, stack={} B / {SRAM_BYTES} B (free={} B) | App: stack={} B / {SRAM_BYTES} B (free={} B) | polls={}, iwdg_pets={}, adc_reads={}, ws2812_writes={}",
         bootloader.len(),
         app.len(),
         res.ramcode_bytes,

@@ -17,7 +17,7 @@
 //!   direct UART / `unix:` ([`programmer::uart`]), and VESC BLE
 //!   ([`programmer::ble`]).
 //! - [`cli`]: `clap` command-line parser, subcommand handlers (`audit`,
-//!   `flash`, `probe`, `bundle`, `ota`), and [`run_os_args`] entrypoint.
+//!   `flash`, `probe`, `update`), and [`run_os_args`] entrypoint.
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),

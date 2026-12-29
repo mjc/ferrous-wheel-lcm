@@ -227,7 +227,7 @@ impl VescPackage for LcmBridgePackage {
     ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
         let mut started = start.install_runtime_state_in_place(BridgeState::init_in_place())?;
         started.spawn_threads([ThreadSpec::worker::<LcmBridgeWorker, WORKER_STACK_BYTES>(
-            vescpkg_rs::thread_name!("LCM Bridge"),
+            vescpkg_rs::thread_name!("LCM Update"),
         )])?;
         started.register_app_data::<LcmBridgeAppData>()?;
         Ok(started)
