@@ -58,9 +58,30 @@ TestCase {
         }
         return file
     }
+    function stage0Firmware() {
+        var file = new Uint8Array(13824)
+        var view = new DataView(file.buffer)
+        var base = 0x08000a00
+        view.setUint32(0, 0x20000800, true)
+        for (var i = 4; i < 192; i += 4) view.setUint32(i, base + 201, true)
+        file.set([80,86,65,80,80,48,48,51], 192)
+        var manifest = 13696
+        file.set([80,86,65,80,80,48,48,51], manifest)
+        view.setUint32(manifest + 8, base, true)
+        view.setUint32(manifest + 12, 19, true)
+        view.setUint32(manifest + 16, 256, true)
+        var sum = ui.crc(file, manifest, manifest + 20, 0)
+        sum = ui.crc(file, 0, manifest, sum)
+        view.setUint16(13822, sum, false)
+        return file
+    }
     function choose(file) {
         Utility.contents = file.buffer
         ui.openImage("file:///tmp/test.lcm")
+    }
+    function chooseStage0(file) {
+        Utility.contents = file.buffer
+        ui.openImage("file:///tmp/rev3.bin")
     }
     function begin(state) {
         choose(firmware())
@@ -142,6 +163,46 @@ TestCase {
         verify(!warning.visible)
         compare(VescIf.sent.length, 0)
         visible = false
+    }
+    function test_stage0Rev3SingleSlotUploadArmStatusAndEnter() {
+        chooseStage0(stage0Firmware())
+        compare(ui.imageKind, "stage0")
+        compare(ui.version, 19)
+        request(1)
+        reply(status(1, poll))
+        ui.confirming = true
+        ui.startUpload()
+        compare(Array.from(request(0x30)), [0x30])
+        reply([0x30, 0])
+        for (var i = 0; i < 108; ++i) {
+            var packet = request(0x31)
+            compare(packet.length, 130)
+            compare(packet[1], i)
+            compare(packet.subarray(2), ui.image.subarray(i * 128, (i + 1) * 128))
+            reply([0x31, i])
+        }
+        var arm = request(0x32)
+        compare(Array.from(arm), [0x32, ui.crc32(ui.image) & 255,
+            (ui.crc32(ui.image) >>> 8) & 255, (ui.crc32(ui.image) >>> 16) & 255,
+            (ui.crc32(ui.image) >>> 24) & 255,
+            ui.crc(ui.image, 0, ui.image.length, 0) >> 8,
+            ui.crc(ui.image, 0, ui.image.length, 0) & 255])
+        reply([0x32, 0])
+        compare(Array.from(request(0x33)), [0x33])
+        reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        compare(ui.phase, "stage0Ready")
+        ui.enterStage0Recovery()
+        compare(Array.from(request(0x34)), [0x34])
+        reply([0x34, 0])
+        verify(ui.phase === "stage0Wait")
+        compare(Array.from(request(0x33)), [0x33])
+        reply([0x33, 3, 1, 7, 5, 0, 0, 0, 0, 0, 0, 0])
+        compare(ui.phase, "stage0Wait")
+        compare(Array.from(request(0x33)), [0x33])
+        reply([0x33, 4, 1, 7, 5, 0, 0, 0, 19, 0, 0, 0])
+        compare(ui.phase, "idle")
+        verify(ui.writeConfirmed)
+        compare(ui.lastCommit, "Rev 3 v19")
     }
     function test_confirmAndCancel() {
         choose(firmware())

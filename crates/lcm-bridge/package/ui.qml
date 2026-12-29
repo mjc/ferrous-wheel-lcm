@@ -18,7 +18,9 @@ Rectangle {
         status: 0x01, sendRaw: 0x02, reset: 0x04,
         otaBegin: 0x10, otaPage: 0x11, otaArm: 0x12, otaStatus: 0x13,
         slotSet: 0x20, slotStatus: 0x21, slotCancel: 0x22,
-        appIdQuery: 0x23, appIdStatus: 0x24
+        appIdQuery: 0x23, appIdStatus: 0x24,
+        stage0Begin: 0x30, stage0Page: 0x31, stage0Arm: 0x32,
+        stage0Status: 0x33, stage0EnterOta: 0x34, stage0Reset: 0x35
     })
 
     // Next boot asks a bench-ota app via CMD_BOOT_SLOT_SET/STATUS; selectedSlot
@@ -176,6 +178,7 @@ Rectangle {
     }
 
     property var image: null
+    property string imageKind: "legacy"
     property string filename
     property double version: 0
     property string fileError
@@ -227,6 +230,15 @@ Rectangle {
         }
         return sum
     }
+    function crc32(bytes) {
+        var sum = 0xffffffff
+        for (var i = 0; i < bytes.length; ++i) {
+            sum ^= bytes[i]
+            for (var bit = 0; bit < 8; ++bit)
+                sum = (sum >>> 1) ^ ((sum & 1) ? 0xedb88320 : 0)
+        }
+        return (~sum) >>> 0
+    }
     function tag(bytes, at, text) {
         for (var i = 0; i < text.length; ++i)
             if (bytes[at + i] !== text.charCodeAt(i)) return false
@@ -268,8 +280,28 @@ Rectangle {
         fileError = "Choose a valid .lcm file."
         var path = decodeURIComponent(url.toString()).replace(/^file:\/\//, "")
         if (Qt.platform.os === "windows") path = path.replace(/^\/([A-Za-z]:)/, "$1")
-        if (!/\.lcm$/i.test(path)) return
+        if (!/\.(lcm|bin)$/i.test(path)) return
         var bytes = new Uint8Array(Utility.readAllFromFile(path))
+        if (bytes.length === 13824) {
+            var manifest = 13696
+            var stageVersion = u32(bytes, manifest + 12)
+            var bodySize = u32(bytes, manifest + 16)
+            var appCrc = crc(bytes, manifest, manifest + 20, 0)
+            appCrc = crc(bytes, 0, manifest, appCrc)
+            if (!tag(bytes, manifest, "PVAPP003") || u32(bytes, manifest + 8) !== 0x08000a00
+                    || !stageVersion || bodySize < 194 || bodySize > 13696
+                    || bytes[13822] * 256 + bytes[13823] !== appCrc) {
+                fileError = "Invalid Rev 3 firmware image. Export a new .bin file."
+                return
+            }
+            image = bytes
+            imageKind = "stage0"
+            filename = path.split("/").pop()
+            version = stageVersion
+            fileError = ""
+            return
+        }
+        if (!/\.lcm$/i.test(path)) return
         if (bytes.length !== 8192) return
         var v = slotVersion(bytes, 0)
         if (!v || v !== slotVersion(bytes, 1)) {
@@ -281,6 +313,7 @@ Rectangle {
         fileError = ""
         filename = path.split("/").pop()
         image = bytes
+        imageKind = "legacy"
         version = v
     }
 
@@ -363,6 +396,15 @@ Rectangle {
     function startUpload() {
         if (busy || !connected || !bridgeReady || !image || writeConfirmed || !confirming) return
         confirming = false
+        if (imageKind === "stage0") {
+            phase = "stage0Begin"
+            page = writes = 0
+            failed = false
+            message = "Preparing Rev 3 single-slot upload…"
+            deadline = Date.now() + 120000
+            send([cmd.stage0Begin])
+            return
+        }
         knownSlot = runningSlot
         knownVersion = runningVersion
         resetBootSlot()
@@ -378,6 +420,31 @@ Rectangle {
         deadline = Date.now() + 15000
         nextPoll = 0
     }
+
+    function sendStage0Page() {
+        if (page >= 108) {
+            var c32 = crc32(image)
+            var c16 = crc(image, 0, image.length, 0)
+            send([cmd.stage0Arm, c32 & 255, (c32 >>> 8) & 255,
+                  (c32 >>> 16) & 255, (c32 >>> 24) & 255, c16 >> 8, c16 & 255])
+            return
+        }
+        var packet = new Uint8Array(130)
+        packet[0] = cmd.stage0Page
+        packet[1] = page
+        packet.set(image.subarray(page * 128, (page + 1) * 128), 2)
+        send(packet)
+    }
+
+    function enterStage0Recovery() {
+        if (!connected || phase !== "stage0Ready") return
+        phase = "stage0Enter"
+        send([cmd.stage0EnterOta])
+    }
+    property int stage0State: 0
+    property int stage0PagesSent: 0
+    property int stage0RequestedPage: 255
+    property double stage0ConfirmVersion: 0
 
     // One outstanding exchange. Only the loader's fresh manifest request can
     // select the image. The bridge keeps an old request in OTA_STATUS.
@@ -430,7 +497,10 @@ Rectangle {
         }
         if (now < nextPoll) return
         nextPoll = now + (busy ? 200 : 750)
-        if (phase === "bootSlot") {
+        if (phase === "stage0Wait" || phase === "stage0Ready") {
+            nextPoll = now + 1000
+            send([cmd.stage0Status])
+        } else if (phase === "bootSlot") {
             if (bootSlotPing) send([cmd.status])
             else if (!bootSlotSeq) send([cmd.slotSet, bootSlotTarget])
             else send([cmd.slotStatus])
@@ -775,12 +845,35 @@ Rectangle {
             return
         }
         pending = 0
+        if (b[0] === cmd.stage0Status) {
+            if (b.length !== 12) { finish("Unexpected Rev 3 status.", true); return }
+            stage0State = b[1]
+            stage0PagesSent = b[2]
+            stage0RequestedPage = b[3]
+            stage0ConfirmVersion = u32(b, 8)
+            if (phase === "stage0Wait" && stage0State === 4) {
+                if (stage0ConfirmVersion === version) {
+                    writeConfirmed = true
+                    lastCommit = "Rev 3 v" + version
+                    finish("Rev 3 image installed.", false)
+                } else {
+                    finish("Rev 3 reported a different installed version.", true)
+                }
+            } else if (phase === "stage0Wait" && stage0State === 3) {
+                message = "Stage 0 is receiving pages. Keep power on."
+            } else if (phase === "stage0Wait" && stage0State === 2) {
+                phase = "stage0Ready"
+                message = "Rev 3 image armed. Enter recovery when the controller is ready."
+            }
+            return
+        }
         if (b[0] === cmd.status) return statusReply(b, now)
         if (b[0] === cmd.otaStatus) return progressReply(b, now)
         if (b[0] === cmd.slotSet || b[0] === cmd.slotStatus) return bootSlotReply(b, now)
         if (b[0] === cmd.appIdQuery || b[0] === cmd.appIdStatus) return appIdReply(b, now)
         if (b[0] === cmd.slotCancel) return
-        var expected = b[0] === cmd.sendRaw ? 10 : b[0] === cmd.otaPage ? page : 0
+        var expected = b[0] === cmd.sendRaw ? 10
+                     : b[0] === cmd.otaPage || b[0] === cmd.stage0Page ? page : 0
         if (b.length !== 2 || b[1] !== expected) {
             if ((phase === "bootSlot" || phase === "rebootNewest") && b[0] === cmd.sendRaw) return
             if (b[0] === cmd.otaArm) pendingTx = null
@@ -788,6 +881,30 @@ Rectangle {
             return
         }
         if (b[0] === cmd.sendRaw) return
+        if (b[0] === cmd.stage0Begin) {
+            phase = "stage0Upload"
+            page = 0
+            sendStage0Page()
+            return
+        }
+        if (b[0] === cmd.stage0Page) {
+            ++page
+            if (page % 9 === 0) message = "Uploading Rev 3 page " + page + " / 108"
+            sendStage0Page()
+            return
+        }
+        if (b[0] === cmd.stage0Arm) {
+            phase = "stage0Wait"
+            nextPoll = now
+            send([cmd.stage0Status])
+            return
+        }
+        if (b[0] === cmd.stage0EnterOta) {
+            phase = "stage0Wait"
+            message = "Recovery request queued. Waiting for Stage 0…"
+            nextPoll = now + 1000
+            return
+        }
         if (b[0] === cmd.reset) {
             clearBridgeState()
             pendingTx = null
@@ -840,7 +957,7 @@ Rectangle {
     Native.FileDialog {
         id: picker
         title: "Choose LCM firmware"
-        nameFilters: Qt.platform.os === "ios" ? ["All files (*)"] : ["LCM updates (*.lcm)"]
+        nameFilters: Qt.platform.os === "ios" ? ["All files (*)"] : ["Firmware updates (*.lcm *.bin)"]
         onAccepted: root.openImage(file)
     }
 
@@ -1043,7 +1160,7 @@ Rectangle {
     readonly property color peach: "#ffad7e"
     readonly property color good: dark ? "#75e5c1" : "#087353"
     readonly property color warning: dark ? "#ffb08c" : "#a33411"
-    readonly property bool transferring: phase === "upload" || phase === "flash"
+    readonly property bool transferring: phase === "upload" || phase === "flash" || phase === "stage0Upload"
     readonly property int margin: width < 360 ? 16 : 20
 
     component Copy: Text {
@@ -1213,7 +1330,7 @@ Rectangle {
                     id: progress
                     visible: root.transferring
                     spacing: 10
-                    readonly property real fraction: Math.min(1, (root.phase === "upload" ? root.page : root.writes)/32)
+                    readonly property real fraction: Math.min(1, (root.phase === "stage0Upload" ? root.page : root.phase === "upload" ? root.page : root.writes)/(root.phase === "stage0Upload" ? 108 : 32))
                     Rectangle {
                         Layout.fillWidth: true
                         height: 6; radius: 3
@@ -1226,7 +1343,7 @@ Rectangle {
                     }
                     Copy {
                         font.weight: Font.DemiBold
-                        text: root.phase === "upload" ? root.page + " / 32" : root.writes + " sent"
+                        text: root.phase === "stage0Upload" ? root.page + " / 108" : root.phase === "upload" ? root.page + " / 32" : root.writes + " sent"
                     }
                 }
                 Rectangle { Layout.fillWidth: true; height: 1; color: root.line; Layout.topMargin: 3 }
@@ -1351,6 +1468,18 @@ Rectangle {
                             root.message = ""
                             root.failed = false
                         }
+                    }
+                }
+                RowLayout {
+                    visible: root.phase === "stage0Ready"
+                    Layout.fillWidth: true
+                    Action {
+                        objectName: "enterStage0Recovery"
+                        Layout.fillWidth: true
+                        primary: true
+                        text: "Enter recovery"
+                        enabled: root.connected
+                        onClicked: root.enterStage0Recovery()
                     }
                 }
                 RowLayout {

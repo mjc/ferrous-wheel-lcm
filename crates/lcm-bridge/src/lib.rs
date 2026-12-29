@@ -52,11 +52,14 @@ mod boot_slot;
 mod ota;
 mod protocol;
 mod ring;
+/// Single-image RAM staging and Stage 0 Rev 3 UART page serving.
+pub mod staging;
 mod state;
 
 use core::time::Duration;
 
 use lcm_protocol::recovery::{BOOT_SLOT_SWITCH_LEN, RESPONSE_LEN};
+use lcm_protocol::stage0;
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::{BaudRate, UartDuplexMode, UartSession};
 
@@ -66,8 +69,9 @@ pub use protocol::handle_command;
 pub use protocol::{
     CMD_APP_ID_QUERY, CMD_APP_ID_STATUS, CMD_BOOT_SLOT_CANCEL, CMD_BOOT_SLOT_SET,
     CMD_BOOT_SLOT_STATUS, CMD_DRAIN_RX, CMD_OTA_ARM, CMD_OTA_BEGIN, CMD_OTA_PAGE, CMD_OTA_STATUS,
-    CMD_RESET, CMD_SEND_RAW, CMD_STATUS, MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState,
-    RX_RING_CAP, UartStatus, handle_command_at,
+    CMD_RESET, CMD_SEND_RAW, CMD_STAGE0_ARM, CMD_STAGE0_BEGIN, CMD_STAGE0_ENTER_OTA,
+    CMD_STAGE0_PAGE, CMD_STAGE0_RESET, CMD_STAGE0_STATUS, CMD_STATUS, MAX_CAPTURED_FRAME,
+    MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState, RX_RING_CAP, UartStatus, handle_command_at,
 };
 pub use state::BridgeState;
 use state::TxAction;
@@ -176,6 +180,15 @@ impl Worker for LcmBridgeWorker {
                         });
                     }
                 }
+                TxAction::Stage0Recovery { generation } => {
+                    if let Some(frame) = tx_buf.get(..stage0::RESPONSE_LEN)
+                        && let Ok(written) = uart.write(frame)
+                    {
+                        let _ = ctx.with_state_mut(|state| {
+                            state.record_stage0_sent(generation, written);
+                        });
+                    }
+                }
                 TxAction::Raw { len } => {
                     if let Some(bytes) = tx_buf.get(..usize::from(len.get())) {
                         Self::write_uart_and_count(uart, ctx, bytes);
@@ -197,7 +210,10 @@ impl Worker for LcmBridgeWorker {
                     Self::write_uart_and_count(uart, ctx, bytes);
                 }
             }
-            TxAction::None | TxAction::Recovery { .. } | TxAction::BootSlot { .. } => {}
+            TxAction::None
+            | TxAction::Recovery { .. }
+            | TxAction::BootSlot { .. }
+            | TxAction::Stage0Recovery { .. } => {}
         }
 
         Some(if ota_active {
@@ -253,6 +269,86 @@ vescpkg_rs::vesc_package!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_state_fits_the_vesc_lisp_memory_pool_budget() {
+        let size = core::mem::size_of::<BridgeState>();
+        std::println!("BridgeState size: {size} bytes");
+        assert!(size <= 20_480);
+    }
+
+    #[test]
+    fn stage0_commands_upload_arm_status_enter_and_reset() {
+        let mut state = BridgeState::new();
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+        assert_eq!(
+            handle_command(&mut state, &[CMD_STAGE0_BEGIN], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_STAGE0_BEGIN, 0]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_STAGE0_PAGE, 0], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_STAGE0_PAGE, 0xfe]);
+        let mut invalid_page = [0_u8; 130];
+        invalid_page[0] = CMD_STAGE0_PAGE;
+        invalid_page[1] = 108;
+        assert_eq!(
+            handle_command(&mut state, &invalid_page, &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_STAGE0_PAGE, 0xff]);
+
+        let image = [0x5a_u8; lcm_protocol::stage0::APP_SLOT_SIZE];
+        for page in 0..lcm_protocol::stage0::APP_PAGES_U8 {
+            let mut packet = std::vec![CMD_STAGE0_PAGE, page];
+            packet
+                .extend_from_slice(&image[usize::from(page) * 128..(usize::from(page) + 1) * 128]);
+            assert_eq!(handle_command(&mut state, &packet, &mut reply), Some(2));
+            assert_eq!(&reply[..2], &[CMD_STAGE0_PAGE, page]);
+        }
+        let mut crc32 = u32::MAX;
+        for byte in image {
+            crc32 ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = 0_u32.wrapping_sub(crc32 & 1);
+                crc32 = (crc32 >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        let crc32 = !crc32;
+        let crc16 = lcm_protocol::crc(&image);
+        let mut arm = [CMD_STAGE0_ARM, 0, 0, 0, 0, 0, 0];
+        arm[1..5].copy_from_slice(&crc32.to_le_bytes());
+        arm[5..7].copy_from_slice(&crc16.to_be_bytes());
+        assert_eq!(handle_command(&mut state, &arm, &mut reply), Some(2));
+        assert_eq!(&reply[..2], &[CMD_STAGE0_ARM, 0]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_STAGE0_STATUS], &mut reply),
+            Some(12)
+        );
+        assert_eq!(&reply[..4], &[CMD_STAGE0_STATUS, 2, 0, 0xff]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_STAGE0_ENTER_OTA], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_STAGE0_ENTER_OTA, 0]);
+        let mut tx = [0_u8; MAX_TX_CHUNK];
+        assert_eq!(
+            state.take_pending_tx(&mut tx),
+            lcm_protocol::stage0::ENTER_OTA_FRAME.len()
+        );
+        assert_eq!(
+            &tx[..lcm_protocol::stage0::ENTER_OTA_FRAME.len()],
+            &lcm_protocol::stage0::ENTER_OTA_FRAME
+        );
+        assert_eq!(
+            handle_command(&mut state, &[CMD_STAGE0_RESET], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_STAGE0_RESET, 0]);
+        assert_eq!(state.stage0_snapshot().state, OtaState::Idle);
+    }
     use lcm_protocol::recovery::PAGES_PER_SLOT;
     use lcm_protocol::recovery::{
         CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, PAGE_SIZE, REQUEST_LEN, SLOT_SIZE,

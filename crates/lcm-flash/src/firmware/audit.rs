@@ -100,8 +100,16 @@ use crate::chip::{
     OPT_BYTES_WORD_END, OPT_KEY1, OPT_KEY2, RCC_BASE, RCC_END, SWD_AFRH_MASK, SWD_MOD_MASK,
     SWD_MODER_AF, SWD_OTYPE_MASK, SYSCFG_BASE, SYSCFG_END, VECTORS_LEN, overlaps_u32,
 };
+use hk32f030m::regs::flash;
 use std::fmt;
 use vesc_protocol::LeReader;
+
+/// `FLASH_CR` bits permitted in [`Policy::Stage1App`] for data EEPROM erase/lock.
+const STAGE1_ALLOWED_FLASH_CR_BITS: u32 = flash::CR_STRT | flash::CR_LOCK;
+/// `FLASH_ECR` (`0x4002_2070`) address.
+const FLASH_ECR: u32 = FLASH_CTRL_BASE + flash::ECR;
+/// `FLASH_ECR` bits permitted in [`Policy::Stage1App`] (data EEPROM only; excludes main-flash `ECR_BPG`).
+const STAGE1_ALLOWED_FLASH_ECR_BITS: u32 = flash::ECR_EEPROM_ER | flash::ECR_EEPROM_BPG;
 
 /// STM32F4 Option Byte unlock keys (defensively forbidden in all policies).
 const STM32F4_OPT_KEY1: u32 = 0x0819_2a3b;
@@ -124,15 +132,20 @@ pub enum Policy {
     /// writes that may set `PC5` (charge MOSFET), and any `IWDG` write other
     /// than `IWDG_KR = 0xAAAA`.
     App,
+    /// Combined Stage 1 and application image linked at `stage0::APP_BASE`.
+    ///
+    /// Allows RCC clock gates and FLASH controller accesses needed for data
+    /// EEPROM, while blocking main-flash programming and all unsafe controls.
+    Stage1App,
 }
 
 impl Policy {
-    /// Return `true` when checking a loader-launched dual-slot application.
+    /// Return `true` when checking a loader-launched application (`App` or `Stage1App`).
     #[must_use]
     pub const fn is_app(self) -> bool {
         match self {
             Self::Standalone => false,
-            Self::App => true,
+            Self::App | Self::Stage1App => true,
         }
     }
 }
@@ -556,14 +569,10 @@ fn scan_forbidden_constants(
         if word == STM32F4_OPT_KEY1 || word == STM32F4_OPT_KEY2 {
             return Err(AuditError::ForbiddenOptUnlockKeyConstant { addr, value: word });
         }
-        if policy.is_app() && (word == OPT_KEY1 || word == OPT_KEY2) {
+        if policy == Policy::App && (word == OPT_KEY1 || word == OPT_KEY2) {
             return Err(AuditError::ForbiddenOptUnlockKeyConstant { addr, value: word });
         }
-        if let Some(peripheral) = policy
-            .is_app()
-            .then_some(word)
-            .and_then(app_forbidden_peripheral_for_addr)
-        {
+        if let Some(peripheral) = forbidden_peripheral_for_policy(policy, word) {
             return Err(AuditError::ForbiddenAppPeripheralConstant {
                 peripheral,
                 addr,
@@ -575,15 +584,27 @@ fn scan_forbidden_constants(
     Ok(())
 }
 
-const fn app_forbidden_peripheral_for_addr(word: u32) -> Option<AppPeripheral> {
-    if word >= FLASH_CTRL_BASE && word < FLASH_CTRL_END {
-        Some(AppPeripheral::FlashCtrl)
-    } else if word >= RCC_BASE && word < RCC_END {
-        Some(AppPeripheral::Rcc)
-    } else if word >= SYSCFG_BASE && word < SYSCFG_END {
-        Some(AppPeripheral::Syscfg)
-    } else {
-        None
+const fn forbidden_peripheral_for_policy(policy: Policy, word: u32) -> Option<AppPeripheral> {
+    match policy {
+        Policy::Standalone => None,
+        Policy::App => {
+            if word >= FLASH_CTRL_BASE && word < FLASH_CTRL_END {
+                Some(AppPeripheral::FlashCtrl)
+            } else if word >= RCC_BASE && word < RCC_END {
+                Some(AppPeripheral::Rcc)
+            } else if word >= SYSCFG_BASE && word < SYSCFG_END {
+                Some(AppPeripheral::Syscfg)
+            } else {
+                None
+            }
+        }
+        Policy::Stage1App => {
+            if word >= SYSCFG_BASE && word < SYSCFG_END {
+                Some(AppPeripheral::Syscfg)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -988,28 +1009,112 @@ fn check_store(
         });
     }
 
-    // FLASH_CR option-byte control bits are forbidden in standalone images;
-    // apps cannot write FLASH_CR at all.
+    // FLASH_CR policy:
+    // - Standalone: forbid Option Byte control bits; allow main-flash programming.
+    // - App: forbid all FLASH_CR writes.
+    // - Stage1App: allow only known writes/RMWs restricted to CR_STRT | CR_LOCK
+    //   (needed by data EEPROM); forbid PG, PER, Option Byte bits, and unknown writes.
     if overlaps_u32(addr, end, FLASH_CR, FLASH_CR + 4) {
-        if policy.is_app() {
-            return Err(AuditError::ForbiddenAppFlashCrWrite { pc, addr });
-        }
-        let offending_raw = match val {
-            KnownValue::Constant(v) => v,
-            KnownValue::ModifiedRegister(rmw) => rmw.forced_ones,
-            KnownValue::Unknown => 0,
-        };
-        let bits = FlashCrOptionBits::from_bits_truncate(offending_raw);
-        if !bits.is_empty() {
-            return Err(AuditError::ForbiddenFlashCrOptionBits { pc, bits });
+        match policy {
+            Policy::Standalone => {
+                let offending_raw = match val {
+                    KnownValue::Constant(v) => v,
+                    KnownValue::ModifiedRegister(rmw) => rmw.forced_ones,
+                    KnownValue::Unknown => 0,
+                };
+                let bits = FlashCrOptionBits::from_bits_truncate(offending_raw);
+                if !bits.is_empty() {
+                    return Err(AuditError::ForbiddenFlashCrOptionBits { pc, bits });
+                }
+            }
+            Policy::App => {
+                return Err(AuditError::ForbiddenAppFlashCrWrite { pc, addr });
+            }
+            Policy::Stage1App => match val {
+                KnownValue::Constant(v) => {
+                    let bits = FlashCrOptionBits::from_bits_truncate(v);
+                    if !bits.is_empty() {
+                        return Err(AuditError::ForbiddenFlashCrOptionBits { pc, bits });
+                    }
+                    if (v & !STAGE1_ALLOWED_FLASH_CR_BITS) != 0 {
+                        return Err(AuditError::ForbiddenAppFlashCrWrite { pc, addr });
+                    }
+                }
+                KnownValue::ModifiedRegister(rmw) => {
+                    let bits = FlashCrOptionBits::from_bits_truncate(rmw.forced_ones);
+                    if !bits.is_empty() {
+                        return Err(AuditError::ForbiddenFlashCrOptionBits { pc, bits });
+                    }
+                    if rmw.source_addr != FLASH_CR
+                        || (rmw.modified_bits & !STAGE1_ALLOWED_FLASH_CR_BITS) != 0
+                    {
+                        return Err(AuditError::ForbiddenAppFlashCrWrite { pc, addr });
+                    }
+                }
+                KnownValue::Unknown => {
+                    return Err(AuditError::ForbiddenAppFlashCrWrite { pc, addr });
+                }
+            },
         }
     }
 
-    if policy.is_app() {
-        check_app_store(pc, addr, end, val)
-    } else {
-        check_standalone_gpio_store(pc, addr, end, val)
+    match policy {
+        Policy::Standalone => check_standalone_gpio_store(pc, addr, end, val),
+        Policy::App => check_app_store(pc, addr, end, val),
+        Policy::Stage1App => check_stage1_app_store(pc, addr, end, val),
     }
+}
+
+fn check_stage1_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Result<(), AuditError> {
+    check_standalone_gpio_store(pc, addr, end, val)?;
+    if overlaps_u32(addr, end, FLASH_ECR, FLASH_ECR + 4) {
+        let disallowed = match val {
+            KnownValue::Constant(v) => (v & !STAGE1_ALLOWED_FLASH_ECR_BITS) != 0,
+            KnownValue::ModifiedRegister(rmw) => {
+                rmw.source_addr != FLASH_ECR
+                    || (rmw.modified_bits & !STAGE1_ALLOWED_FLASH_ECR_BITS) != 0
+            }
+            KnownValue::Unknown => true,
+        };
+        if disallowed {
+            return Err(AuditError::ForbiddenAppPeripheralWrite {
+                peripheral: AppPeripheral::FlashCtrl,
+                pc,
+                addr,
+            });
+        }
+    }
+    if overlaps_u32(addr, end, SYSCFG_BASE, SYSCFG_END) {
+        return Err(AuditError::ForbiddenAppPeripheralWrite {
+            peripheral: AppPeripheral::Syscfg,
+            pc,
+            addr,
+        });
+    }
+    if overlaps_u32(addr, end, IWDG_BASE, IWDG_END)
+        && (addr != IWDG_KR || val != KnownValue::Constant(IWDG_KEY_RELOAD))
+    {
+        return Err(AuditError::ForbiddenAppIwdgWrite { pc, addr });
+    }
+    if overlaps_u32(addr, end, GPIO_BASE, GPIO_END) {
+        let gpio = GpioAddress::from_addr(addr);
+        if gpio.register.is_some_and(GpioRegister::is_configuration) {
+            return Err(AuditError::ForbiddenAppGpioConfigWrite { pc, addr });
+        }
+        if gpio.port == Some(GpioPort::C) {
+            match gpio.register {
+                Some(GpioRegister::Odr) => {
+                    return Err(AuditError::ForbiddenAppGpiocOdrWrite { pc, addr });
+                }
+                Some(GpioRegister::Bsrr) => match val {
+                    KnownValue::Constant(v) if (v & CHARGER_ENABLE_PIN.bit()) == 0 => {}
+                    _ => return Err(AuditError::ForbiddenAppGpiocBsrrWrite { pc, addr }),
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Result<(), AuditError> {

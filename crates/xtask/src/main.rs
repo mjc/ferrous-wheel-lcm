@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty() || ["-h", "--help", "help"].contains(&args[0].as_str()) {
         print_usage();
         return ExitCode::SUCCESS;
     }
@@ -27,16 +27,18 @@ fn run(args: &[String]) -> Result<(), String> {
         Task::LcmSize => run_lcm_size(&root),
         Task::LcmBuild(invocation) => run_lcm_build(&root, &invocation),
         Task::LcmOta(invocation) => run_lcm_ota(&root, &invocation),
+        Task::Stage0 => run_stage0(&root),
     }
 }
 
 fn print_usage() {
     println!(
-        "Usage: xtask <lcm|lcm-build|lcm-size|lcm-ota> [ARGS...]\n\
+        "Usage: xtask <lcm|lcm-build|lcm-size|lcm-ota|stage0> [ARGS...]\n\
  lcm: build, audit, and report PintV and ADV2 bench-OTA budgets\n\
  lcm-build [--board pintv|adv2] [--bench-ota] [--out-dir DIR]\n\
  lcm-size: link all six Cortex-M0 profiles against budget.ld\n\
- lcm-ota --slot <0|1> --version <N> --factory <PATH> [--board B] [--ble-name NAME] [--bench-ota] [--dry-run]"
+ lcm-ota --slot <0|1> --version <N> --factory <PATH> [--board B] [--ble-name NAME] [--bench-ota] [--dry-run]\n\
+ stage0: build and audit Stage 0, Stage 1 + App, and legacy migrator profiles"
     )
 }
 
@@ -54,6 +56,7 @@ enum Task {
     LcmSize,
     LcmBuild(LcmBuildInvocation),
     LcmOta(LcmOtaInvocation),
+    Stage0,
 }
 
 fn parse_args(args: &[String]) -> Result<Task, String> {
@@ -68,6 +71,10 @@ fn parse_args(args: &[String]) -> Result<Task, String> {
         )),
         "lcm-build" => parse_lcm_build(rest).map(Task::LcmBuild),
         "lcm-ota" => parse_lcm_ota(rest).map(Task::LcmOta),
+        "stage0" if rest.is_empty() => Ok(Task::Stage0),
+        "stage0" => Err(format!(
+            "task `stage0` does not accept extra arguments: {rest:?}"
+        )),
         _ => Err(format!("unknown LCM task `{command}`")),
     }
 }
@@ -107,6 +114,247 @@ fn run_lcm_size(root: &Path) -> Result<(), String> {
                 .current_dir(root)
                 .arg(&elf),
         )?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage0AuditPolicy {
+    Standalone,
+    Stage1App,
+    LegacyMigrator,
+}
+
+impl Stage0AuditPolicy {
+    const fn cli_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Standalone => None,
+            Self::Stage1App => Some("--stage1"),
+            Self::LegacyMigrator => Some("--migrate"),
+        }
+    }
+}
+
+fn run_stage0(root: &Path) -> Result<(), String> {
+    const TARGET: &str = "thumbv6m-none-eabi";
+    const STAGE0_BASE: u32 = 0x0800_0000;
+    const STAGE0_END: u32 = 0x0800_0a00;
+    const STAGE1_BASE: u32 = 0x0800_0a00;
+    const STAGE1_END: u32 = 0x0800_3f80;
+    const MIGRATE_BASE: u32 = 0x0800_2000;
+    const MIGRATE_END: u32 = 0x0800_2f80;
+    let target_dir = lcm_target_dir(root, env::var_os("CARGO_TARGET_DIR").as_deref());
+    let release = target_dir.join(TARGET).join("release");
+    let mut rows = Vec::new();
+    let mut padded_pintv = None;
+
+    for (bin, board, bench) in [
+        ("lcm-stage0", "pintv", false),
+        ("lcm-stage0", "pintv", true),
+        ("lcm-stage1-app", "pintv", false),
+        ("lcm-stage1-app", "pintv", true),
+        ("lcm-stage1-app", "adv2", false),
+        ("lcm-stage1-app", "adv2", true),
+    ] {
+        let features = if bench {
+            format!("{board},bench-ota")
+        } else {
+            board.to_owned()
+        };
+        build_stage0_bin(root, &target_dir, bin, &features, None)?;
+        let elf = release.join(bin);
+        let image = release.join(format!("{bin}-{features}.bin"));
+        objcopy_binary(&elf, &image)?;
+        let (base, end, policy) = if bin == "lcm-stage0" {
+            (STAGE0_BASE, STAGE0_END, Stage0AuditPolicy::Standalone)
+        } else {
+            (STAGE1_BASE, STAGE1_END, Stage0AuditPolicy::Stage1App)
+        };
+        verify_stage0_artifact(root, &target_dir, &elf, &image, base, end, policy)?;
+        let bytes = fs::metadata(&image)
+            .map_err(|e| format!("{}: {e}", image.display()))?
+            .len();
+        let ramcode = elf_section_size(&elf, ".ramcode")?;
+        rows.push((
+            format!("{bin} {features}"),
+            bytes,
+            ramcode,
+            2048usize.saturating_sub(ramcode),
+        ));
+        if bin == "lcm-stage0" && board == "pintv" && !bench {
+            let mut padded = vec![0xff; 2560];
+            let raw = fs::read(&image).map_err(|e| format!("{}: {e}", image.display()))?;
+            if raw.len() > padded.len() {
+                return Err(format!(
+                    "{} exceeds Stage 0 2,560 B region",
+                    image.display()
+                ));
+            }
+            padded[..raw.len()].copy_from_slice(&raw);
+            let path = release.join("lcm-stage0-pintv-padded.bin");
+            fs::write(&path, padded).map_err(|e| format!("{}: {e}", path.display()))?;
+            padded_pintv = Some(path);
+        }
+    }
+    let padded = padded_pintv.ok_or_else(|| "missing padded PintV Stage 0 image".to_owned())?;
+    let features = "pintv";
+    build_stage0_bin(
+        root,
+        &target_dir,
+        "lcm-stage0-migrate",
+        features,
+        Some(&padded),
+    )?;
+    let elf = release.join("lcm-stage0-migrate");
+    let image = release.join("lcm-stage0-migrate-pintv.bin");
+    objcopy_binary(&elf, &image)?;
+    verify_stage0_artifact(
+        root,
+        &target_dir,
+        &elf,
+        &image,
+        MIGRATE_BASE,
+        MIGRATE_END,
+        Stage0AuditPolicy::LegacyMigrator,
+    )?;
+    let bytes = fs::metadata(&image)
+        .map_err(|e| format!("{}: {e}", image.display()))?
+        .len();
+    let ramcode = elf_section_size(&elf, ".ramcode")?;
+    rows.push((
+        "lcm-stage0-migrate pintv".to_owned(),
+        bytes,
+        ramcode,
+        2048usize.saturating_sub(ramcode),
+    ));
+    print!("{}", format_stage0_budget_table(&rows));
+    Ok(())
+}
+
+fn format_stage0_budget_table(rows: &[(String, u64, usize, usize)]) -> String {
+    let mut out = String::from("Stage 0 / Stage 1 / Migrator Flash & Stack Budget Summary\n");
+    out.push_str(&format!(
+        "{:<32} {:>10} {:>12} {:>14}\n",
+        "Image", "Flash", ".ramcode", "Stack left"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(72)));
+    for (name, flash, ram, stack) in rows {
+        out.push_str(&format!(
+            "{name:<32} {flash:>8} B {ram:>10} B {stack:>12} B\n"
+        ));
+    }
+    out
+}
+
+fn build_stage0_bin(
+    root: &Path,
+    target_dir: &Path,
+    bin: &str,
+    features: &str,
+    migrate: Option<&Path>,
+) -> Result<(), String> {
+    let mut command = Command::new(cargo_program());
+    command
+        .current_dir(root)
+        .args([
+            "rustc",
+            "--locked",
+            "-p",
+            "lcm-fw",
+            "--target",
+            "thumbv6m-none-eabi",
+            "--release",
+            "--no-default-features",
+            "--features",
+            features,
+            "--bin",
+            bin,
+            "--target-dir",
+        ])
+        .arg(target_dir)
+        .args(["--", "-Cllvm-args=-inline-threshold=40"]);
+    if let Some(path) = migrate {
+        command.env("LCM_STAGE0_MIGRATE_BIN", path);
+        let flags = env::var("RUSTFLAGS").unwrap_or_default();
+        command.env(
+            "RUSTFLAGS",
+            format!("{flags} --cfg stage0_migrate_image").trim(),
+        );
+    }
+    command_status(&mut command)
+}
+
+fn objcopy_binary(elf: &Path, image: &Path) -> Result<(), String> {
+    command_status(
+        Command::new("arm-none-eabi-objcopy")
+            .args(["-O", "binary"])
+            .arg(elf)
+            .arg(image),
+    )
+}
+
+fn parse_sysv_section_size(output: &str, section: &str) -> Result<usize, String> {
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some(section) {
+            let size = fields
+                .next()
+                .ok_or_else(|| format!("missing {section} size in arm-none-eabi-size output"))?;
+            return size
+                .parse::<usize>()
+                .map_err(|e| format!("invalid {section} size `{size}`: {e}"));
+        }
+    }
+    Ok(0)
+}
+
+fn elf_section_size(elf: &Path, section: &str) -> Result<usize, String> {
+    let output = command_stdout(Command::new("arm-none-eabi-size").arg("-A").arg(elf))?;
+    parse_sysv_section_size(&output, section)
+}
+
+fn verify_stage0_artifact(
+    root: &Path,
+    target_dir: &Path,
+    elf: &Path,
+    image: &Path,
+    base: u32,
+    end: u32,
+    policy: Stage0AuditPolicy,
+) -> Result<(), String> {
+    let elf_bytes = fs::read(elf).map_err(|e| format!("{}: {e}", elf.display()))?;
+    verify_elf_pt_load_bounds(&elf_bytes, &elf.display().to_string(), base, end, true)?;
+    let ramcode = elf_section_size(elf, ".ramcode")?;
+    if ramcode > 256 {
+        return Err(format!(
+            "{} .ramcode is {ramcode} B (limit 256 B)",
+            elf.display()
+        ));
+    }
+    for section in [".data", ".bss"] {
+        let size = elf_section_size(elf, section)?;
+        if size != 0 {
+            return Err(format!(
+                "{} {section} is {size} B (must be zero)",
+                elf.display()
+            ));
+        }
+    }
+    let symbols = command_stdout(Command::new("arm-none-eabi-nm").arg("-C").arg(elf))?;
+    audit_lcm_nm_output(&symbols, &elf.display().to_string())?;
+    let mut command = Command::new(cargo_program());
+    command
+        .current_dir(root)
+        .args(["run", "--locked", "-p", "lcm-flash", "--target-dir"])
+        .arg(target_dir)
+        .arg("--")
+        .arg("audit");
+    if let Some(flag) = policy.cli_flag() {
+        command.arg(flag);
+    }
+    let output = command_stdout(command.arg(image))?;
+    if !output.contains("audit passed") {
+        return Err(format!("lcm-flash audit did not pass: {output}"));
     }
     Ok(())
 }
@@ -247,6 +495,8 @@ fn is_forbidden_lcm_symbol(normalized: &str) -> bool {
     normalized.contains("::panicking::")
         || tail.starts_with("panic_const_")
         || tail.starts_with("panic_nounwind")
+        || tail.starts_with("__aeabi_f")
+        || tail.starts_with("__aeabi_d")
         || FORBIDDEN_LCM_SYMBOLS.contains(&tail)
         || FORBIDDEN_LCM_SYMBOLS.contains(&normalized)
 }
@@ -1442,6 +1692,21 @@ fn resolve_caller_path(candidate: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::{Task, parse_args};
+    #[test]
+    fn stage0_task_parses_without_arguments() {
+        assert_eq!(parse_args(&["stage0".to_owned()]), Ok(Task::Stage0));
+        assert!(parse_args(&["stage0".to_owned(), "--extra".to_owned()]).is_err());
+    }
+    #[test]
+    fn stage0_budget_table_formats_flash_ramcode_and_stack() {
+        let table =
+            super::format_stage0_budget_table(&[("lcm-stage0 pintv".to_owned(), 2300, 192, 1856)]);
+        assert!(table.contains("Stage 0 / Stage 1 / Migrator Flash & Stack Budget Summary"));
+        assert!(table.contains("lcm-stage0 pintv"));
+        assert!(table.contains("2300 B"));
+        assert!(table.contains("192 B"));
+        assert!(table.contains("1856 B"));
+    }
     #[test]
     fn lcm_target_dir_resolves_unset_relative_and_absolute_paths() {
         let root = std::path::Path::new("/workspace/repo");

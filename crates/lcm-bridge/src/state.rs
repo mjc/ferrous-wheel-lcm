@@ -9,8 +9,15 @@ use vescpkg_rs::SystemInstant;
 use crate::app_id::AppIdState;
 use crate::boot_slot::BootSlotRequest;
 use crate::ota::{OtaTransfer, SessionGen};
-use crate::protocol::{MAX_CAPTURED_FRAME, MAX_TX_CHUNK, RX_RING_CAP, RecoveryEvent, UartStatus};
+use crate::protocol::{
+    MAX_CAPTURED_FRAME, MAX_TX_CHUNK, OtaState, RX_RING_CAP, RecoveryEvent, Stage0PageStatus,
+    UartStatus,
+};
 use crate::ring::RingBuffer;
+use crate::staging::{
+    ArmError as Stage0ArmError, FrameStatus as Stage0FrameStatus, SessionGen as Stage0SessionGen,
+    Stage0Staging, WritePageError,
+};
 
 /// Most recently captured valid short VESC frame seen on the LCM UART.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -122,7 +129,17 @@ pub(crate) enum TxAction {
     None,
     Recovery { generation: SessionGen },
     BootSlot { seq: u8 },
+    Stage0Recovery { generation: Stage0SessionGen },
     Raw { len: NonZeroU8 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stage0Snapshot {
+    pub(crate) state: OtaState,
+    pub(crate) pages_sent: u8,
+    pub(crate) req_page: u8,
+    pub(crate) req_version: u32,
+    pub(crate) confirm_version: u32,
 }
 
 /// Read-only snapshot of bridge status counters and latest captured frame for `CMD_STATUS`.
@@ -136,7 +153,6 @@ pub(crate) struct StatusSnapshot<'a> {
 }
 
 /// Shared state between the UART polling worker and BLE `COMM_CUSTOM_APP_DATA`.
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct BridgeState {
     uart_status: UartStatus,
     rx_bytes: u32,
@@ -150,6 +166,12 @@ pub struct BridgeState {
     ota: OtaTransfer,
     boot_slot: BootSlotRequest,
     app_id: AppIdState,
+    stage0: Stage0Staging,
+    stage0_state: OtaState,
+    stage0_pages_sent: u8,
+    stage0_req_page: u8,
+    stage0_req_version: u32,
+    stage0_confirm_version: u32,
 }
 
 #[cfg(test)]
@@ -177,6 +199,12 @@ impl BridgeState {
             ota: OtaTransfer::init_in_place(),
             boot_slot: BootSlotRequest::init_in_place(),
             app_id: AppIdState::init_in_place(),
+            stage0: Stage0Staging::init_in_place(),
+            stage0_state: OtaState::Idle,
+            stage0_pages_sent: 0,
+            stage0_req_page: 0xff,
+            stage0_req_version: 0,
+            stage0_confirm_version: 0,
         })
     }
 
@@ -197,6 +225,12 @@ impl BridgeState {
             ota: OtaTransfer::new(),
             boot_slot: BootSlotRequest::new(),
             app_id: AppIdState::new(),
+            stage0: Stage0Staging::new(),
+            stage0_state: OtaState::Idle,
+            stage0_pages_sent: 0,
+            stage0_req_page: 0xff,
+            stage0_req_version: 0,
+            stage0_confirm_version: 0,
         }
     }
 
@@ -237,6 +271,40 @@ impl BridgeState {
                     return TxAction::Raw { len };
                 }
             }
+        }
+        if recorded
+            && self.stage0.armed_generation().is_some()
+            && let Some(payload) = vesc_protocol::parse_short_frame(self.last_frame.as_slice())
+            && let Some(stage0_event) = lcm_protocol::stage0::decode_request_payload(payload)
+            && let Some((stage0_reply, _)) =
+                ota_reply.split_first_chunk_mut::<{ lcm_protocol::stage0::RESPONSE_LEN }>()
+        {
+            match stage0_event {
+                lcm_protocol::stage0::Stage0WireEvent::Request {
+                    page,
+                    current_version,
+                } => {
+                    self.stage0_req_page = page.as_u8();
+                    self.stage0_req_version = current_version;
+                    if let Stage0FrameStatus::Response { generation, .. } = self
+                        .stage0
+                        .handle_frame(self.last_frame.as_slice(), stage0_reply)
+                    {
+                        self.stage0_state = OtaState::Sending;
+                        return TxAction::Stage0Recovery { generation };
+                    }
+                }
+                lcm_protocol::stage0::Stage0WireEvent::Confirm { version } => {
+                    if let Stage0FrameStatus::Confirmed { .. } = self
+                        .stage0
+                        .handle_frame(self.last_frame.as_slice(), stage0_reply)
+                    {
+                        self.stage0_state = OtaState::Done;
+                        self.stage0_confirm_version = version.get();
+                    }
+                }
+            }
+            return TxAction::None;
         }
         let Some(event) = recorded
             .then(|| RecoveryEvent::parse_verified_short_frame(self.last_frame.as_slice()))
@@ -279,6 +347,10 @@ impl BridgeState {
                     .record_sent(seq, lcm_protocol::recovery::BOOT_SLOT_SWITCH_LEN);
                 true
             }
+            TxAction::Stage0Recovery { generation } => {
+                self.record_stage0_sent(generation, RESPONSE_LEN);
+                true
+            }
             TxAction::None | TxAction::Raw { .. } => false,
         }
     }
@@ -307,11 +379,13 @@ impl BridgeState {
     }
 
     /// Queue raw bytes to be sent to the LCM UART on the next worker tick.
-    /// `BENCH_REBOOT_FRAME` is held until the next CRC-checked app poll so it
-    /// lands inside the app's 25 ms receive window instead of being drained.
+    /// `BENCH_REBOOT_FRAME` and `stage0::ENTER_OTA_FRAME` are held until the
+    /// next CRC-checked app poll so they land inside the app's receive window
+    /// instead of being drained beforehand.
     pub fn queue_tx(&mut self, bytes: &[u8]) -> Option<u8> {
         let len = self.pending_tx.queue(bytes).map(NonZeroU8::get)?;
-        self.pending_tx_wait_poll = bytes == lcm_protocol::recovery::BENCH_REBOOT_FRAME;
+        self.pending_tx_wait_poll = bytes == lcm_protocol::recovery::BENCH_REBOOT_FRAME
+            || bytes == lcm_protocol::stage0::ENTER_OTA_FRAME;
         Some(len)
     }
 
@@ -333,6 +407,61 @@ impl BridgeState {
     pub(crate) fn record_boot_slot_sent(&mut self, seq: u8, written: usize) {
         self.record_tx_bytes(written);
         self.boot_slot.record_sent(seq, written);
+    }
+
+    pub(crate) fn record_stage0_sent(&mut self, generation: Stage0SessionGen, written: usize) {
+        self.record_tx_bytes(written);
+        if self.stage0.accept_write_completion(generation) {
+            self.stage0_pages_sent = self.stage0_pages_sent.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn stage0_begin(&mut self) {
+        self.ota.reset();
+        self.stage0.begin();
+        self.stage0_state = OtaState::Loading;
+        self.stage0_pages_sent = 0;
+        self.stage0_req_page = 0xff;
+        self.stage0_req_version = 0;
+        self.stage0_confirm_version = 0;
+        self.boot_slot.clear();
+        self.app_id.clear();
+    }
+
+    pub(crate) fn stage0_write_page(
+        &mut self,
+        page: lcm_protocol::stage0::Stage0PageIndex,
+        bytes: &[u8; lcm_protocol::recovery::PAGE_SIZE],
+    ) -> Stage0PageStatus {
+        match self.stage0.write_page(page, bytes) {
+            Ok(()) => Stage0PageStatus::Accepted(page),
+            Err(WritePageError::NotLoading) => Stage0PageStatus::Rejected,
+        }
+    }
+
+    pub(crate) fn stage0_arm(&mut self, crc32: u32, crc16: u16) -> Result<(), Stage0ArmError> {
+        self.stage0.arm(crc32, crc16)?;
+        self.stage0_state = OtaState::Armed;
+        Ok(())
+    }
+
+    pub(crate) fn stage0_reset(&mut self) {
+        self.stage0.reset();
+        self.stage0_state = OtaState::Idle;
+        self.stage0_pages_sent = 0;
+        self.stage0_req_page = 0xff;
+        self.stage0_req_version = 0;
+        self.stage0_confirm_version = 0;
+    }
+
+    pub(crate) const fn stage0_snapshot(&self) -> Stage0Snapshot {
+        Stage0Snapshot {
+            state: self.stage0_state,
+            pages_sent: self.stage0_pages_sent,
+            req_page: self.stage0_req_page,
+            req_version: self.stage0_req_version,
+            confirm_version: self.stage0_confirm_version,
+        }
     }
 
     pub(crate) fn take_pending_tx_action(&mut self, out: &mut [u8; RESPONSE_LEN]) -> TxAction {
@@ -367,10 +496,13 @@ impl BridgeState {
         self.ota.reset();
         self.boot_slot.clear();
         self.app_id.clear();
+        self.stage0_reset();
     }
 
     pub(crate) const fn is_ota_active(&self) -> bool {
-        self.ota.is_active() || self.boot_slot.is_active()
+        self.ota.is_active()
+            || self.boot_slot.is_active()
+            || self.stage0.armed_generation().is_some()
     }
 
     pub(crate) fn status_snapshot(&self) -> StatusSnapshot<'_> {
@@ -423,7 +555,10 @@ mod tests {
         begin[0] = crate::protocol::CMD_OTA_BEGIN;
         begin[1] = 0;
         begin[2..6].copy_from_slice(&9_u32.to_le_bytes());
-        assert_eq!(crate::handle_command(&mut state, &begin, &mut reply), Some(2));
+        assert_eq!(
+            crate::handle_command(&mut state, &begin, &mut reply),
+            Some(2)
+        );
         for page in 0..PAGES_PER_SLOT {
             let mut pkt = [0_u8; 2 + PAGE_SIZE];
             pkt[0] = crate::protocol::CMD_OTA_PAGE;
@@ -433,14 +568,21 @@ mod tests {
         }
         let crc = lcm_protocol::crc(&image).to_be_bytes();
         assert_eq!(
-            crate::handle_command(&mut state, &[crate::protocol::CMD_OTA_ARM, crc[0], crc[1]], &mut reply),
+            crate::handle_command(
+                &mut state,
+                &[crate::protocol::CMD_OTA_ARM, crc[0], crc[1]],
+                &mut reply
+            ),
             Some(2)
         );
         assert!(state.is_ota_active());
         assert_eq!(state.queue_tx(&BENCH_REBOOT_FRAME), Some(10));
         let mut tx = [0_u8; RESPONSE_LEN];
         // Held until the next CRC-checked app poll.
-        assert!(matches!(state.take_pending_tx_action(&mut tx), TxAction::None));
+        assert!(matches!(
+            state.take_pending_tx_action(&mut tx),
+            TxAction::None
+        ));
         let poll = [2_u8, 1, 4, 0x40, 0x84, 3];
         let mut offset = 0;
         assert!(matches!(
@@ -451,7 +593,12 @@ mod tests {
         // Subsequent poll sees nothing left in pending_tx.
         let mut offset = 0;
         assert!(matches!(
-            state.process_rx_until_action(&poll, &mut offset, SystemInstant::from_ticks(2), &mut tx),
+            state.process_rx_until_action(
+                &poll,
+                &mut offset,
+                SystemInstant::from_ticks(2),
+                &mut tx
+            ),
             TxAction::None
         ));
     }
@@ -499,7 +646,69 @@ mod tests {
     #[test]
     fn init_in_place_matches_new() {
         let pinned = std::boxed::Box::pin_with(BridgeState::init_in_place()).unwrap();
-        assert_eq!(*pinned, BridgeState::new());
+        let fresh = BridgeState::new();
+        assert_eq!(pinned.status_snapshot(), fresh.status_snapshot());
+        assert_eq!(pinned.stage0_snapshot(), fresh.stage0_snapshot());
+        assert_eq!(pinned.ota().snapshot(), fresh.ota().snapshot());
+    }
+
+    #[test]
+    fn armed_stage0_request_returns_a_144_byte_recovery_action() {
+        let mut state = BridgeState::new();
+        let image = [0x5a_u8; lcm_protocol::stage0::APP_SLOT_SIZE];
+        state.stage0_begin();
+        for page in 0..lcm_protocol::stage0::APP_PAGES_U8 {
+            let index = lcm_protocol::stage0::Stage0PageIndex::try_new(page).unwrap();
+            let start = usize::from(page) * lcm_protocol::recovery::PAGE_SIZE;
+            let bytes = <&[u8; lcm_protocol::recovery::PAGE_SIZE]>::try_from(
+                &image[start..start + lcm_protocol::recovery::PAGE_SIZE],
+            )
+            .unwrap();
+            assert_eq!(state.stage0.write_page(index, bytes), Ok(()));
+        }
+        let mut crc32 = u32::MAX;
+        for byte in image {
+            crc32 ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = 0_u32.wrapping_sub(crc32 & 1);
+                crc32 = (crc32 >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        assert_eq!(state.stage0_arm(!crc32, lcm_protocol::crc(&image)), Ok(()));
+
+        let mut request = [0_u8; lcm_protocol::stage0::REQUEST_LEN];
+        request[1] = 11;
+        request[2..7].copy_from_slice(&lcm_protocol::stage0::FRAME_PREFIX);
+        request[8] = 7;
+        request[9..13].copy_from_slice(&5_u32.to_le_bytes());
+        assert!(vesc_protocol::seal_short_frame(&mut request));
+        assert!(vesc_protocol::parse_short_frame(&request).is_some());
+        assert!(
+            lcm_protocol::stage0::decode_request_payload(
+                vesc_protocol::parse_short_frame(&request).unwrap()
+            )
+            .is_some()
+        );
+        assert!(state.stage0.armed_generation().is_some());
+        let mut output = [0_u8; RESPONSE_LEN];
+        let mut offset = 0;
+        let action = state.process_rx_until_action(
+            &request,
+            &mut offset,
+            SystemInstant::from_ticks(1),
+            &mut output,
+        );
+        let TxAction::Stage0Recovery { generation } = action else {
+            panic!("expected Stage 0 recovery action");
+        };
+        assert_eq!(output[1], 139);
+        assert_eq!(
+            &output[13..141],
+            &image[7 * lcm_protocol::recovery::PAGE_SIZE..8 * lcm_protocol::recovery::PAGE_SIZE]
+        );
+        state.record_stage0_sent(generation, lcm_protocol::stage0::RESPONSE_LEN);
+        assert_eq!(state.stage0_snapshot().pages_sent, 1);
+        assert!(state.is_ota_active());
     }
 
     #[test]

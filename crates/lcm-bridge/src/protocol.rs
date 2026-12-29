@@ -12,7 +12,7 @@ use vescpkg_rs::{SystemInstant, UartError};
 use crate::app_id::AppIdSnapshot;
 use crate::boot_slot::BootSlotSnapshot;
 use crate::ota::OtaSnapshot;
-use crate::state::{BridgeState, StatusSnapshot};
+use crate::state::{BridgeState, Stage0Snapshot, StatusSnapshot};
 
 /// Command ID: read bridge status and the latest valid VESC frame seen from the LCM.
 pub const CMD_STATUS: u8 = 0x01;
@@ -42,6 +42,18 @@ pub const CMD_APP_ID_QUERY: u8 = 0x23;
 /// Command ID: query cached running-app identity
 /// (`[0x24, valid, slot, seq, version_le(4)]`).
 pub const CMD_APP_ID_STATUS: u8 = 0x24;
+/// Begin loading a Rev 3 single-slot image.
+pub const CMD_STAGE0_BEGIN: u8 = 0x30;
+/// Upload one 128-byte Rev 3 application page.
+pub const CMD_STAGE0_PAGE: u8 = 0x31;
+/// Verify CRC-32 and CRC-16 and arm Rev 3 page serving.
+pub const CMD_STAGE0_ARM: u8 = 0x32;
+/// Query Rev 3 staging and recovery progress.
+pub const CMD_STAGE0_STATUS: u8 = 0x33;
+/// Queue the Rev 3 app command that enters Stage 0 recovery.
+pub const CMD_STAGE0_ENTER_OTA: u8 = 0x34;
+/// Reset Rev 3 staging state.
+pub const CMD_STAGE0_RESET: u8 = 0x35;
 
 /// Maximum raw TX chunk queued in a single `CMD_SEND_RAW` call.
 pub const MAX_TX_CHUNK: usize = 160;
@@ -58,6 +70,7 @@ const BOOT_SLOT_STATUS_LEN: usize = 6;
 const APP_ID_STATUS_LEN: usize = 8;
 const STATUS_HEADER_LEN: usize = 15;
 const OTA_STATUS_LEN: usize = 14;
+const STAGE0_STATUS_LEN: usize = 12;
 
 const _: () = assert!(MAX_TX_CHUNK <= lcm_protocol::recovery::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
 
@@ -187,6 +200,52 @@ impl OtaArmError {
     }
 }
 
+/// Wire reply code returned by `CMD_STAGE0_PAGE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage0PageStatus {
+    /// Page accepted into the Stage 0 image buffer; echoes the page index (`0..108`).
+    Accepted(lcm_protocol::stage0::Stage0PageIndex),
+    /// Payload length did not equal [`PAGE_SIZE`].
+    InvalidLength,
+    /// Bridge was not in `Loading` state or page index was out of range.
+    Rejected,
+}
+
+impl Stage0PageStatus {
+    pub(crate) const fn as_u8(self) -> u8 {
+        match self {
+            Self::Accepted(page) => page.as_u8(),
+            Self::InvalidLength => 0xfe,
+            Self::Rejected => 0xff,
+        }
+    }
+}
+
+/// Decoded Stage 0 Rev 3 command (`0x30..=0x35`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage0Command<'a> {
+    Begin,
+    Page {
+        page: Option<lcm_protocol::stage0::Stage0PageIndex>,
+        data: Option<&'a [u8; lcm_protocol::recovery::PAGE_SIZE]>,
+    },
+    Arm {
+        crc32: u32,
+        crc16: u16,
+    },
+    Status,
+    EnterOta,
+    Reset,
+}
+
+/// Decoded diagnostic boot-slot command (`0x20..=0x22`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BootSlotCommand {
+    Set(Option<SlotId>),
+    Status,
+    Cancel,
+}
+
 /// Decoded `COMM_CUSTOM_APP_DATA` bridge command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command<'a> {
@@ -203,11 +262,10 @@ pub(crate) enum Command<'a> {
         expected_crc: u16,
     },
     OtaStatus,
-    BootSlotSet(Option<SlotId>),
-    BootSlotStatus,
-    BootSlotCancel,
+    BootSlot(BootSlotCommand),
     AppIdQuery,
     AppIdStatus,
+    Stage0(Stage0Command<'a>),
 }
 
 impl<'a> Command<'a> {
@@ -247,12 +305,45 @@ impl<'a> Command<'a> {
                 let slot = reader.read_u8().ok()?;
                 reader
                     .is_empty()
-                    .then_some(Self::BootSlotSet(SlotId::try_from_u8(slot)))
+                    .then_some(Self::BootSlot(BootSlotCommand::Set(SlotId::try_from_u8(
+                        slot,
+                    ))))
             }
-            CMD_BOOT_SLOT_STATUS => reader.is_empty().then_some(Self::BootSlotStatus),
-            CMD_BOOT_SLOT_CANCEL => reader.is_empty().then_some(Self::BootSlotCancel),
+            CMD_BOOT_SLOT_STATUS => reader
+                .is_empty()
+                .then_some(Self::BootSlot(BootSlotCommand::Status)),
+            CMD_BOOT_SLOT_CANCEL => reader
+                .is_empty()
+                .then_some(Self::BootSlot(BootSlotCommand::Cancel)),
             CMD_APP_ID_QUERY => reader.is_empty().then_some(Self::AppIdQuery),
             CMD_APP_ID_STATUS => reader.is_empty().then_some(Self::AppIdStatus),
+            CMD_STAGE0_BEGIN => reader
+                .is_empty()
+                .then_some(Self::Stage0(Stage0Command::Begin)),
+            CMD_STAGE0_PAGE => {
+                let page = reader
+                    .read_u8()
+                    .ok()
+                    .and_then(lcm_protocol::stage0::Stage0PageIndex::try_new);
+                let data = <&[u8; lcm_protocol::recovery::PAGE_SIZE]>::try_from(reader.rest()).ok();
+                Some(Self::Stage0(Stage0Command::Page { page, data }))
+            }
+            CMD_STAGE0_ARM => {
+                let crc32 = reader.read_u32().ok()?;
+                let crc16 = u16::from_be_bytes(reader.read_array::<2>().ok()?);
+                reader
+                    .is_empty()
+                    .then_some(Self::Stage0(Stage0Command::Arm { crc32, crc16 }))
+            }
+            CMD_STAGE0_STATUS => reader
+                .is_empty()
+                .then_some(Self::Stage0(Stage0Command::Status)),
+            CMD_STAGE0_ENTER_OTA => reader
+                .is_empty()
+                .then_some(Self::Stage0(Stage0Command::EnterOta)),
+            CMD_STAGE0_RESET => reader
+                .is_empty()
+                .then_some(Self::Stage0(Stage0Command::Reset)),
             _ => None,
         }
     }
@@ -374,6 +465,18 @@ fn encode_app_id_status(reply: &mut [u8], id: AppIdSnapshot) -> Option<usize> {
     Some(writer.written())
 }
 
+fn encode_stage0_status(reply: &mut [u8], status: Stage0Snapshot) -> Option<usize> {
+    let (dst, _) = reply.split_first_chunk_mut::<STAGE0_STATUS_LEN>()?;
+    let mut writer = LeWriter::new(dst);
+    writer.write_u8(CMD_STAGE0_STATUS).ok()?;
+    writer.write_u8(status.state.id()).ok()?;
+    writer.write_u8(status.pages_sent).ok()?;
+    writer.write_u8(status.req_page).ok()?;
+    writer.write_u32(status.req_version).ok()?;
+    writer.write_u32(status.confirm_version).ok()?;
+    Some(writer.written())
+}
+
 /// Handle one BLE `COMM_CUSTOM_APP_DATA` command against [`BridgeState`].
 #[cfg(test)]
 pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) -> Option<usize> {
@@ -396,7 +499,10 @@ pub fn handle_command_at(
         Command::SendRaw(payload) => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             let status_byte = state.queue_tx(payload).unwrap_or(0xff);
-            if status_byte != 0xff && payload == BENCH_REBOOT_FRAME {
+            if status_byte != 0xff
+                && (payload == BENCH_REBOOT_FRAME
+                    || payload == lcm_protocol::stage0::ENTER_OTA_FRAME)
+            {
                 state.app_id_mut().clear();
             }
             Some(encode_ack(ack, CMD_SEND_RAW, status_byte))
@@ -419,6 +525,7 @@ pub fn handle_command_at(
                 Ok((slot, version)) => {
                     state.boot_slot_mut().clear();
                     state.app_id_mut().clear();
+                    state.stage0_reset();
                     state.ota_mut().begin(slot, version);
                     0
                 }
@@ -447,31 +554,7 @@ pub fn handle_command_at(
             let ota = state.ota().snapshot();
             encode_ota_status(reply, &ota)
         }
-        Command::BootSlotSet(slot_opt) => {
-            let (ack, _) = reply.split_first_chunk_mut::<BOOT_SLOT_ACK_LEN>()?;
-            let Some(slot) = slot_opt else {
-                *ack = [CMD_BOOT_SLOT_SET, 1, 0];
-                return Some(BOOT_SLOT_ACK_LEN);
-            };
-            let ota_state = state.ota().snapshot().state;
-            if ota_state == OtaState::Loading || ota_state.is_active() {
-                *ack = [CMD_BOOT_SLOT_SET, 2, 0];
-                return Some(BOOT_SLOT_ACK_LEN);
-            }
-            state.app_id_mut().clear();
-            let seq = state.boot_slot_mut().arm(slot, now);
-            *ack = [CMD_BOOT_SLOT_SET, 0, seq];
-            Some(BOOT_SLOT_ACK_LEN)
-        }
-        Command::BootSlotStatus => {
-            let status = state.boot_slot().snapshot();
-            encode_boot_slot_status(reply, status)
-        }
-        Command::BootSlotCancel => {
-            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            state.boot_slot_mut().clear();
-            Some(encode_ack(ack, CMD_BOOT_SLOT_CANCEL, 0))
-        }
+        Command::BootSlot(command) => handle_boot_slot_command(state, command, reply, now),
         Command::AppIdQuery => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             let status = if state.is_ota_active() {
@@ -484,6 +567,93 @@ pub fn handle_command_at(
         Command::AppIdStatus => {
             let id = state.app_id().snapshot();
             encode_app_id_status(reply, id)
+        }
+        Command::Stage0(command) => handle_stage0_command(state, command, reply),
+    }
+}
+
+fn handle_stage0_command(
+    state: &mut BridgeState,
+    command: Stage0Command<'_>,
+    reply: &mut [u8],
+) -> Option<usize> {
+    match command {
+        Stage0Command::Begin => {
+            state.stage0_begin();
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            Some(encode_ack(ack, CMD_STAGE0_BEGIN, 0))
+        }
+        Stage0Command::Page { page, data } => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            let status = match (page, data) {
+                (_, None) => Stage0PageStatus::InvalidLength,
+                (None, Some(_)) => Stage0PageStatus::Rejected,
+                (Some(page), Some(bytes)) => state.stage0_write_page(page, bytes),
+            };
+            Some(encode_ack(ack, CMD_STAGE0_PAGE, status.as_u8()))
+        }
+        Stage0Command::Arm { crc32, crc16 } => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            let status = match state.stage0_arm(crc32, crc16) {
+                Ok(()) => 0,
+                Err(crate::staging::ArmError::NotLoading) => 1,
+                Err(crate::staging::ArmError::IncompletePages) => 2,
+                Err(crate::staging::ArmError::CrcMismatch) => 3,
+            };
+            Some(encode_ack(ack, CMD_STAGE0_ARM, status))
+        }
+        Stage0Command::Status => encode_stage0_status(reply, state.stage0_snapshot()),
+        Stage0Command::EnterOta => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            let queued = state
+                .queue_tx(&lcm_protocol::stage0::ENTER_OTA_FRAME)
+                .is_some();
+            if queued {
+                state.app_id_mut().clear();
+            }
+            Some(encode_ack(ack, CMD_STAGE0_ENTER_OTA, u8::from(!queued)))
+        }
+        Stage0Command::Reset => {
+            state.stage0_reset();
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            Some(encode_ack(ack, CMD_STAGE0_RESET, 0))
+        }
+    }
+}
+
+fn handle_boot_slot_command(
+    state: &mut BridgeState,
+    command: BootSlotCommand,
+    reply: &mut [u8],
+    now: SystemInstant,
+) -> Option<usize> {
+    match command {
+        BootSlotCommand::Set(slot_opt) => {
+            let (ack, _) = reply.split_first_chunk_mut::<BOOT_SLOT_ACK_LEN>()?;
+            let Some(slot) = slot_opt else {
+                *ack = [CMD_BOOT_SLOT_SET, 1, 0];
+                return Some(BOOT_SLOT_ACK_LEN);
+            };
+            let ota_state = state.ota().snapshot().state;
+            let stage0_state = state.stage0_snapshot().state;
+            if ota_state == OtaState::Loading
+                || ota_state.is_active()
+                || stage0_state == OtaState::Loading
+                || state.is_ota_active()
+            {
+                *ack = [CMD_BOOT_SLOT_SET, 2, 0];
+                return Some(BOOT_SLOT_ACK_LEN);
+            }
+            state.app_id_mut().clear();
+            let seq = state.boot_slot_mut().arm(slot, now);
+            *ack = [CMD_BOOT_SLOT_SET, 0, seq];
+            Some(BOOT_SLOT_ACK_LEN)
+        }
+        BootSlotCommand::Status => encode_boot_slot_status(reply, state.boot_slot().snapshot()),
+        BootSlotCommand::Cancel => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            state.boot_slot_mut().clear();
+            Some(encode_ack(ack, CMD_BOOT_SLOT_CANCEL, 0))
         }
     }
 }
@@ -560,6 +730,66 @@ mod tests {
 
         assert_eq!(Command::parse(&[CMD_OTA_STATUS]), Some(Command::OtaStatus));
         assert_eq!(Command::parse(&[CMD_OTA_STATUS, 0]), None);
+    }
+
+    #[test]
+    fn parses_stage0_commands_and_rejects_malformed_inputs() {
+        assert_eq!(
+            Command::parse(&[CMD_STAGE0_BEGIN]),
+            Some(Command::Stage0(Stage0Command::Begin))
+        );
+        assert_eq!(Command::parse(&[CMD_STAGE0_BEGIN, 0]), None);
+        assert_eq!(
+            Command::parse(&[CMD_STAGE0_PAGE, 107, 0xaa]),
+            Some(Command::Stage0(Stage0Command::Page {
+                page: lcm_protocol::stage0::Stage0PageIndex::try_new(107),
+                data: None,
+            }))
+        );
+        let mut valid_stage0_page = [0xaa_u8; 2 + PAGE_SIZE];
+        valid_stage0_page[0] = CMD_STAGE0_PAGE;
+        valid_stage0_page[1] = 107;
+        assert_eq!(
+            Command::parse(&valid_stage0_page),
+            Some(Command::Stage0(Stage0Command::Page {
+                page: lcm_protocol::stage0::Stage0PageIndex::try_new(107),
+                data: Some(&[0xaa_u8; PAGE_SIZE]),
+            }))
+        );
+        assert_eq!(
+            Command::parse(&[CMD_STAGE0_PAGE, 108]),
+            Some(Command::Stage0(Stage0Command::Page {
+                page: None,
+                data: None,
+            }))
+        );
+        assert_eq!(
+            Command::parse(&[CMD_STAGE0_PAGE]),
+            Some(Command::Stage0(Stage0Command::Page {
+                page: None,
+                data: None,
+            }))
+        );
+        assert_eq!(
+            Command::parse(&[CMD_STAGE0_ARM, 1, 2, 3, 4, 0x12, 0x34]),
+            Some(Command::Stage0(Stage0Command::Arm {
+                crc32: 0x0403_0201,
+                crc16: 0x1234,
+            }))
+        );
+        assert_eq!(Command::parse(&[CMD_STAGE0_ARM, 1, 2]), None);
+        assert_eq!(
+            Command::parse(&[CMD_STAGE0_STATUS]),
+            Some(Command::Stage0(Stage0Command::Status))
+        );
+        assert_eq!(
+            Command::parse(&[CMD_STAGE0_ENTER_OTA]),
+            Some(Command::Stage0(Stage0Command::EnterOta))
+        );
+        assert_eq!(
+            Command::parse(&[CMD_STAGE0_RESET]),
+            Some(Command::Stage0(Stage0Command::Reset))
+        );
     }
 
     #[test]

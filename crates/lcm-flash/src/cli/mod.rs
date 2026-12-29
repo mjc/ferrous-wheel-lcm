@@ -53,6 +53,12 @@ pub struct AuditArgs {
     /// Check with the stricter dual-slot app policy (slot `0` or `1`) instead of standalone policy.
     #[arg(long)]
     pub slot: Option<u8>,
+    /// Check a combined Stage 1 + App image linked at `0x0800_0A00`.
+    #[arg(long, conflicts_with_all = ["slot", "migrate"])]
+    pub stage1: bool,
+    /// Check a one-shot Stage 0 migrator image linked at legacy Slot A (`0x0800_2000`).
+    #[arg(long, conflicts_with_all = ["slot", "stage1"])]
+    pub migrate: bool,
 }
 
 /// Arguments for `lcm-flash flash`.
@@ -140,7 +146,32 @@ fn dispatch(command: Command) -> Result<()> {
 }
 
 fn run_audit(args: &AuditArgs) -> Result<()> {
-    if let Some(slot_idx) = args.slot {
+    if args.stage1 {
+        let raw = read_file(&args.image)?;
+        audit::verify_binary(
+            audit::Policy::Stage1App,
+            lcm_protocol::stage0::APP_BASE,
+            &raw,
+        )?;
+        println!(
+            "Stage 1 + App audit passed ({} bytes). SHA-256 {}",
+            raw.len(),
+            programmer::digest(&raw)
+        );
+    } else if args.migrate {
+        let raw = read_file(&args.image)?;
+        audit::verify_binary(
+            audit::Policy::Standalone,
+            lcm_protocol::recovery::SLOTS_BASE,
+            &raw,
+        )?;
+        println!(
+            "Migrator audit passed at {:#010x} ({} bytes). SHA-256 {}",
+            lcm_protocol::recovery::SLOTS_BASE,
+            raw.len(),
+            programmer::digest(&raw)
+        );
+    } else if let Some(slot_idx) = args.slot {
         let slot = SlotId::try_from_u8(slot_idx).context("slot must be 0 or 1")?;
         let raw = read_file(&args.image)?;
         audit::verify_binary(audit::Policy::App, slot.base(), &raw)?;

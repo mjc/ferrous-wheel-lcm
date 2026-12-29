@@ -504,6 +504,125 @@ fn app_allows_iwdg_reload_only() {
 }
 
 #[test]
+fn stage1_app_allows_rcc_and_data_eeprom_but_rejects_bricking_controls() {
+    const STAGE1_BASE: u32 = lcm_protocol::stage0::APP_BASE;
+    const FLASH_ECR: u32 = FLASH_CTRL_BASE + hk32f030m::regs::flash::ECR;
+
+    // RCC_APB2ENR gate, FLASH_KEYR unlock keys, FLASH_ECR EEPROM modes (0x02/0x04),
+    // and FLASH_CR RMW setting CR_STRT (0x40) / CR_LOCK (0x80) are permitted.
+    let allowed = build_thumb_image(
+        STAGE1_BASE,
+        None,
+        &[
+            0x4805, // ldr r0, [pc, #20] -> RCC_BASE
+            0x2101, // movs r1, #1
+            0x6101, // str r1, [r0, #0x10] (RCC_BASE + 0x10)
+            0x4a05, // ldr r2, [pc, #20] -> FLASH_ECR
+            0x2302, // movs r3, #2 (ECR_EEPROM_ER)
+            0x6013, // str r3, [r2, #0]
+            0x4805, // ldr r0, [pc, #20] -> FLASH_CR
+            0x6801, // ldr r1, [r0, #0]
+            0x2240, // movs r2, #0x40 (CR_STRT)
+            0x4311, // orrs r1, r2
+            0x6001, // str r1, [r0, #0]
+            0xe7fe, // b .
+        ],
+        &[RCC_BASE, FLASH_ECR, FLASH_CR, OPT_KEY1, OPT_KEY2],
+    );
+    verify_binary(Policy::Stage1App, STAGE1_BASE, &allowed).unwrap();
+
+    let option_bytes = build_thumb_image(STAGE1_BASE, None, &[0x4800, 0xe7fe], &[OPT_BYTES_BASE]);
+    assert!(matches!(
+        verify_binary(Policy::Stage1App, STAGE1_BASE, &option_bytes),
+        Err(AuditError::ForbiddenOptionBytesConstant { .. })
+    ));
+
+    let optkeyr = build_thumb_image(STAGE1_BASE, None, &[0x4800, 0xe7fe], &[FLASH_OPTKEYR]);
+    assert!(matches!(
+        verify_binary(Policy::Stage1App, STAGE1_BASE, &optkeyr),
+        Err(AuditError::ForbiddenOptKeyRegConstant { .. })
+    ));
+
+    // FLASH_CR.PER (0x02) main-flash page erase is forbidden.
+    let main_flash_per = build_thumb_image(
+        STAGE1_BASE,
+        None,
+        &[0x4801, 0x2102, 0x6101, 0xe7fe],
+        &[FLASH_CTRL_BASE],
+    );
+    assert!(matches!(
+        verify_binary(Policy::Stage1App, STAGE1_BASE, &main_flash_per),
+        Err(AuditError::ForbiddenAppFlashCrWrite { .. })
+    ));
+
+    // FLASH_CR Option Byte bits (0x30) are forbidden.
+    let flash_cr_opt = build_thumb_image(
+        STAGE1_BASE,
+        None,
+        &[0x4801, 0x2130, 0x6101, 0xe7fe],
+        &[FLASH_CTRL_BASE],
+    );
+    assert!(matches!(
+        verify_binary(Policy::Stage1App, STAGE1_BASE, &flash_cr_opt),
+        Err(AuditError::ForbiddenFlashCrOptionBits { .. })
+    ));
+
+    // Unknown register store to FLASH_CR is forbidden.
+    let flash_cr_unknown = build_thumb_image(
+        STAGE1_BASE,
+        None,
+        &[0x4801, 0x6101, 0xe7fe, 0x46c0],
+        &[FLASH_CTRL_BASE],
+    );
+    assert!(matches!(
+        verify_binary(Policy::Stage1App, STAGE1_BASE, &flash_cr_unknown),
+        Err(AuditError::ForbiddenAppFlashCrWrite { .. })
+    ));
+
+    // FLASH_ECR.BPG (0x01, main-flash byte program) is forbidden.
+    let ecr_main_bpg = build_thumb_image(
+        STAGE1_BASE,
+        None,
+        &[0x4801, 0x2101, 0x6001, 0xe7fe],
+        &[FLASH_ECR],
+    );
+    assert!(matches!(
+        verify_binary(Policy::Stage1App, STAGE1_BASE, &ecr_main_bpg),
+        Err(AuditError::ForbiddenAppPeripheralWrite {
+            peripheral: AppPeripheral::FlashCtrl,
+            ..
+        })
+    ));
+
+    // Set PC5 through GPIOC_BSRR.
+    let pc5 = build_thumb_image(
+        STAGE1_BASE,
+        None,
+        &[0x4801, 0x2120, 0x6181, 0xe7fe],
+        &[GPIOC_BASE],
+    );
+    assert!(matches!(
+        verify_binary(Policy::Stage1App, STAGE1_BASE, &pc5),
+        Err(AuditError::ForbiddenAppGpiocBsrrWrite { .. })
+    ));
+
+    // Clear the PD5 mode bits, which would disable SWDIO.
+    let swd = build_thumb_image(
+        STAGE1_BASE,
+        None,
+        &[0x4802, 0x6801, 0x4a02, 0x4391, 0x6001, 0xe7fe],
+        &[GPIOD_BASE, 0x0000_0c00],
+    );
+    assert!(matches!(
+        verify_binary(Policy::Stage1App, STAGE1_BASE, &swd),
+        Err(AuditError::ForbiddenSwdReadModifyWrite {
+            pin_name: "PD5 (SWDIO)",
+            ..
+        })
+    ));
+}
+
+#[test]
 fn iomux_and_opt_keys_enforced_across_policies() {
     // IOMUX constants and stores are forbidden in BOTH Standalone and App policies.
     let iomux_const = build_thumb_image(FLASH_BASE, None, &[0x4800, 0xe7fe], &[IOMUX_BASE]);
