@@ -22,7 +22,7 @@ use lcm_protocol::{BENCH_REBOOT_FRAME, update::ENTER_OTA_FRAME};
 use vesc_protocol::parse_short_frame;
 
 use self::eeprom_prefs::PrefsStore;
-use self::trackers::{ImuTracker, TelemetryTracker, is_disabled_refloat};
+use self::trackers::{FreshInput, ImuTracker, TelemetryTracker, is_disabled_refloat};
 use crate::{
     buzzer::{BuzzerEngine, ToneId},
     input::{GestureEvent, GestureRecognizer},
@@ -200,26 +200,8 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         }
 
         let gesture = self.gestures.sample(pressed).event;
-        let (locked, safe, menu_parked, fresh_fault, (left, right)) =
-            match self.telemetry.fresh_current() {
-                Some(t) => {
-                    let menu_parked = t.is_stationary_for_menu();
-                    let pads = match t.pads {
-                        FootpadState::None => (false, false),
-                        FootpadState::Left => (true, false),
-                        FootpadState::Right => (false, true),
-                        FootpadState::Both => (true, true),
-                    };
-                    (
-                        is_disabled_refloat(t),
-                        menu_parked && t.pads.is_clear(),
-                        menu_parked,
-                        t.fault.is_some(),
-                        pads,
-                    )
-                }
-                None => (false, false, false, false, platform.footpads()),
-            };
+        let input = self.telemetry.fresh_input(|| platform.footpads());
+        let safe = input.access.allows_parked_actions();
         let mode = if !self.store.prefs.idle_timeout_enabled {
             IdleMode::Active
         } else if imu_poll {
@@ -227,8 +209,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         } else {
             self.idle.update(pressed, evidence)
         };
-        let (mut tone, menu_status) =
-            self.handle_gestures_and_menu(gesture, locked, safe, menu_parked, left, right);
+        let (mut tone, menu_status) = self.handle_gestures_and_menu(gesture, input);
 
         if let Some(t) = self.telemetry.current() {
             let mut lights = self.display.render(B::BOARD, &t);
@@ -362,7 +343,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         let buzz = self.buzzer.step(
             duty,
             self.store.prefs.duty_alert_pct,
-            fresh_fault,
+            input.fault,
             self.muted || !self.store.prefs.enable_beep,
             tone,
         );
@@ -394,12 +375,11 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     fn handle_gestures_and_menu(
         &mut self,
         gesture: Option<GestureEvent>,
-        locked: bool,
-        safe: bool,
-        menu_parked: bool,
-        left: bool,
-        right: bool,
+        input: FreshInput,
     ) -> (Option<ToneId>, MenuStatus) {
+        let safe = input.access.allows_parked_actions();
+        let menu_parked = input.access.allows_menu();
+        let (left, right) = input.pads;
         let mut tone = None;
         let mut menu_status = MenuStatus::Closed;
         match gesture {
@@ -409,7 +389,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 | GestureEvent::TripleClick
                 | GestureEvent::QuadClick
                 | GestureEvent::PentaClick,
-            ) if locked => {
+            ) if input.locked => {
                 tone = Some(ToneId::LockInhibited);
             }
             Some(GestureEvent::SingleClick) if safe && !self.menu.is_active() => {

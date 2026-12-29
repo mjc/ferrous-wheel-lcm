@@ -1,7 +1,7 @@
 //! Freshness-tracked telemetry and IMU orientation state for [`super::App`].
 
 use lcm_core::{
-    Board, Link, Source, Telemetry,
+    Board, FootpadState, Link, Source, Telemetry,
     imu::{ImuOrientation, ImuSample},
     relay::RelayCommand,
 };
@@ -10,6 +10,36 @@ use super::STALE_TIMEOUT_TICKS;
 use crate::power::ShutdownEvidence;
 
 pub(super) const IMU_STALE_MISSES: u8 = 4;
+
+/// Fresh telemetry legality for parked shortcuts, idle display, and menu navigation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TelemetryAccess {
+    /// Missing, stale, VESC fallback, or non-stationary Refloat reading.
+    Unsafe,
+    /// Fresh stationary Refloat reading with footpad contact (menu allowed).
+    StationaryPadsActive,
+    /// Fresh stationary Refloat reading with clear footpads (menu and parked shortcuts allowed).
+    SafeParked,
+}
+
+impl TelemetryAccess {
+    pub(super) const fn allows_parked_actions(self) -> bool {
+        matches!(self, Self::SafeParked)
+    }
+
+    pub(super) const fn allows_menu(self) -> bool {
+        matches!(self, Self::StationaryPadsActive | Self::SafeParked)
+    }
+}
+
+/// Stack-local view of fresh telemetry inputs consumed during one control tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FreshInput {
+    pub(super) access: TelemetryAccess,
+    pub(super) locked: bool,
+    pub(super) fault: bool,
+    pub(super) pads: (bool, bool),
+}
 
 /// Freshness-tracked Refloat/VESC telemetry with sticky bench-OTA riding guard.
 pub(super) struct TelemetryTracker {
@@ -42,6 +72,38 @@ impl TelemetryTracker {
             self.current
         } else {
             None
+        }
+    }
+
+    pub(super) fn fresh_input(&self, fallback_pads: impl FnOnce() -> (bool, bool)) -> FreshInput {
+        match self.fresh_current() {
+            Some(t) => {
+                let access = if !t.is_stationary_for_menu() {
+                    TelemetryAccess::Unsafe
+                } else if t.pads.is_clear() {
+                    TelemetryAccess::SafeParked
+                } else {
+                    TelemetryAccess::StationaryPadsActive
+                };
+                let pads = match t.pads {
+                    FootpadState::None => (false, false),
+                    FootpadState::Left => (true, false),
+                    FootpadState::Right => (false, true),
+                    FootpadState::Both => (true, true),
+                };
+                FreshInput {
+                    access,
+                    locked: is_disabled_refloat(t),
+                    fault: t.fault.is_some(),
+                    pads,
+                }
+            }
+            None => FreshInput {
+                access: TelemetryAccess::Unsafe,
+                locked: false,
+                fault: false,
+                pads: fallback_pads(),
+            },
         }
     }
 
