@@ -46,6 +46,29 @@ pub const EEPROM_SIZE: usize = 448;
 pub const EEPROM_END: u32 = EEPROM_START + EEPROM_SIZE_U32;
 
 const _: () = assert!(EEPROM_SIZE == 448 && EEPROM_SIZE_U32 == 448 && EEPROM_END == 0x0c00_01c0);
+
+/// A checked EEPROM byte interval whose length is also the record's array length.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EepromRegion<const N: usize>(usize);
+
+impl<const N: usize> EepromRegion<N> {
+    /// The empty interval at the exclusive end is valid.
+    #[must_use]
+    pub const fn try_new(offset: usize) -> Option<Self> {
+        if offset <= EEPROM_SIZE && N <= EEPROM_SIZE - offset {
+            Some(Self(offset))
+        } else {
+            None
+        }
+    }
+
+    /// Byte offsets relative to the start of EEPROM.
+    #[must_use]
+    pub const fn range(self) -> core::ops::Range<usize> {
+        self.0..self.0 + N
+    }
+}
+
 /// Start of factory bootloader ROM (`0x1FFF_E000`).
 pub const SYSTEM_MEM_START: u32 = 0x1fff_e000;
 /// Exclusive end of System Memory (`0x2000_0000`).
@@ -228,6 +251,24 @@ pub const fn classify_range(start: u64, end: u64) -> MemoryArea {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eeprom_regions_are_bounded_even_for_empty_or_overflowing_lengths() {
+        assert_eq!(
+            EepromRegion::<EEPROM_SIZE>::try_new(0).unwrap().range(),
+            0..EEPROM_SIZE
+        );
+        assert_eq!(
+            EepromRegion::<1>::try_new(EEPROM_SIZE - 1).unwrap().range(),
+            EEPROM_SIZE - 1..EEPROM_SIZE
+        );
+        assert!(EepromRegion::<0>::try_new(EEPROM_SIZE).is_some());
+        assert!(EepromRegion::<0>::try_new(EEPROM_SIZE + 1).is_none());
+        assert!(EepromRegion::<1>::try_new(EEPROM_SIZE).is_none());
+        assert!(EepromRegion::<{ EEPROM_SIZE + 1 }>::try_new(0).is_none());
+        assert!(EepromRegion::<{ usize::MAX }>::try_new(1).is_none());
+        assert!(EepromRegion::<16>::try_new(usize::MAX).is_none());
+    }
 
     #[test]
     fn classify_range_enforces_option_bytes_precedence_and_bounds() {

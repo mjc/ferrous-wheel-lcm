@@ -5,6 +5,7 @@
 #![cfg(target_os = "none")]
 
 use embedded_hal::delay::DelayNs;
+use hk32f030m::EepromRegion;
 use hk32f030m::hal::{
     clock::BootPeripherals, eeprom, iwdg::Watchdog, system, tim1::Pwm100Hz, time::MillisecondTick,
     usart::Uart1Ready,
@@ -59,12 +60,18 @@ impl Platform for BoardPlatform {
         show_pixels(pixels);
     }
 
-    fn read_eeprom(&mut self, offset: u16, bytes: &mut [u8]) -> bool {
-        eeprom::read_bytes(offset, bytes).is_ok()
+    type WriteError = eeprom::EepromError;
+
+    fn read_eeprom<const N: usize>(&mut self, region: EepromRegion<N>) -> Option<[u8; N]> {
+        Some(region.read())
     }
 
-    fn write_eeprom(&mut self, offset: u16, bytes: &[u8]) -> bool {
-        eeprom::write_bytes(offset, bytes).is_ok()
+    fn write_eeprom<const N: usize>(
+        &mut self,
+        region: EepromRegion<N>,
+        data: &[u8; N],
+    ) -> Result<(), Self::WriteError> {
+        region.write(data)
     }
 
     fn button_pressed(&self) -> bool {

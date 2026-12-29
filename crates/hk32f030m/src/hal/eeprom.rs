@@ -1,102 +1,106 @@
-//! Bounded byte access to the HK32F030MF4P6 data EEPROM (`0x0C00_0000..0x0C00_01C0`).
+//! Byte programming for the HK32 data EEPROM. The app owns the controller
+//! with interrupts masked. Main flash programming runs separately from SRAM.
 
 use super::mmio::{addr_to_usize, read, write};
-use crate::memory::{EEPROM_SIZE, EEPROM_START};
-use crate::regs::{FLASH_CR_FORBIDDEN_MASK, FLASH_CTRL_BASE, flash};
+use crate::{
+    EEPROM_START, EepromRegion,
+    regs::{FLASH_CR, FLASH_CR_FORBIDDEN_MASK, FLASH_CTRL_BASE, flash},
+};
 
-const CR_ADDR: u32 = FLASH_CTRL_BASE + flash::CR;
 const SR_ADDR: u32 = FLASH_CTRL_BASE + flash::SR;
 const KEY_ADDR: u32 = FLASH_CTRL_BASE + flash::KEYR;
 const AR_ADDR: u32 = FLASH_CTRL_BASE + flash::AR;
 const ECR_ADDR: u32 = FLASH_CTRL_BASE + flash::ECR;
 const FLASH_TIMEOUT: u32 = 1_000_000;
 
-#[inline]
-unsafe fn set_bits(addr: u32, bits: u32) {
-    // SAFETY: caller ensures `addr` is a valid RMW control register and `bits` are permitted.
-    unsafe { write(addr, read(addr) | bits) };
-}
-
-/// Failure returned by a bounded EEPROM operation.
+/// Failure during a data EEPROM write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EepromError {
-    /// The requested byte range exceeds the data EEPROM.
-    OutOfBounds,
-    /// The flash controller reported an error or did not become ready.
-    FlashError,
-    /// A forbidden flash control bit was already set; the request was refused.
+    /// The controller stayed busy past the poll limit.
+    Timeout,
+    /// The controller reported a write protection error.
+    WriteProtected,
+    /// The controller was in an unsafe state.
     ForbiddenControlBits,
+    /// The programmed byte did not match on readback.
+    Verify,
 }
 
-/// A byte interval validated to lie entirely in data EEPROM.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EepromRange {
-    start: u32,
-    len: usize,
-}
+impl<const N: usize> EepromRegion<N> {
+    fn cells(self) -> impl Iterator<Item = Cell> {
+        self.range()
+            .map(|offset| Cell(EEPROM_START + u32::from_ne_bytes(offset.to_ne_bytes())))
+    }
 
-impl EepromRange {
-    /// Validate `offset..offset + len` against the data EEPROM bounds.
+    /// Read exactly the bytes in this region.
+    #[must_use]
+    pub fn read(self) -> [u8; N] {
+        let mut bytes = [0; N];
+        for (dst, cell) in bytes.iter_mut().zip(self.cells()) {
+            *dst = cell.read();
+        }
+        bytes
+    }
+
+    /// Program changed bytes only. An empty region never unlocks the controller.
     ///
     /// # Errors
     ///
-    /// Returns [`EepromError::OutOfBounds`] if the interval extends past EEPROM.
-    pub fn try_new(offset: u16, len: usize) -> Result<Self, EepromError> {
-        let start = usize::from(offset);
-        if start > EEPROM_SIZE || len > EEPROM_SIZE - start {
-            return Err(EepromError::OutOfBounds);
+    /// Returns the first controller or verification failure.
+    #[inline(never)]
+    pub fn write(self, bytes: &[u8; N]) -> Result<(), EepromError> {
+        if N != 0 {
+            let mut session = Unlocked::acquire()?;
+            for (cell, &value) in self.cells().zip(bytes) {
+                if cell.read() != value {
+                    session.program(cell, value)?;
+                }
+            }
         }
-        Ok(Self {
-            start: EEPROM_START + u32::from(offset),
-            len,
-        })
+        Ok(())
+    }
+}
+
+/// Only constructed by iterating a checked region.
+#[derive(Clone, Copy)]
+struct Cell(u32);
+
+impl Cell {
+    fn ptr(self) -> *mut u8 {
+        core::ptr::without_provenance_mut(addr_to_usize(self.0))
     }
 
-    fn addresses(self) -> impl Iterator<Item = u32> {
-        let mut next = self.start;
-        (0..self.len).map(move |_| {
-            let current = next;
-            next += 1;
-            current
-        })
+    fn read(self) -> u8 {
+        // SAFETY: A Cell is a single byte in the data EEPROM mapping.
+        unsafe { self.ptr().read_volatile() }
     }
 }
 
 fn wait_ready() -> Result<(), EepromError> {
-    let mut remaining = FLASH_TIMEOUT;
-    // SAFETY: FLASH_SR is a readable status register.
-    while unsafe { read(SR_ADDR) } & flash::SR_BSY != 0 {
-        if remaining == 0 {
-            return Err(EepromError::FlashError);
+    for _ in 0..=FLASH_TIMEOUT {
+        // SAFETY: FLASH_SR is a readable status register.
+        let status = unsafe { read(SR_ADDR) };
+        if status & flash::SR_BSY == 0 {
+            if status & flash::SR_ERR_MASK == 0 {
+                return Ok(());
+            }
+            // SAFETY: writing ones clears the reported error flags.
+            unsafe { write(SR_ADDR, flash::SR_ERR_MASK) };
+            return Err(EepromError::WriteProtected);
         }
-        remaining -= 1;
         cortex_m::asm::nop();
     }
-    // SAFETY: FLASH_SR is a readable status register.
-    let status = unsafe { read(SR_ADDR) };
-    if status & flash::SR_ERR_MASK != 0 {
-        // SAFETY: writing ones clears the reported status flags.
-        unsafe { write(SR_ADDR, flash::SR_ERR_MASK) };
-        return Err(EepromError::FlashError);
-    }
-    Ok(())
+    Err(EepromError::Timeout)
 }
 
-/// Zero-sized typestate proof that the flash controller is unlocked for data
-/// EEPROM operations with no Option Byte control bits active.
-///
-/// Dropping this handle unconditionally clears `FLASH_ECR` and relocks `FLASH_CR`.
-struct UnlockedEepromFlash {
-    _private: (),
-}
+/// Relocks the controller on both success and early error returns.
+struct Unlocked;
 
-const _: () = assert!(core::mem::size_of::<UnlockedEepromFlash>() == 0);
-
-impl UnlockedEepromFlash {
-    fn unlock() -> Result<Self, EepromError> {
+impl Unlocked {
+    fn acquire() -> Result<Self, EepromError> {
         wait_ready()?;
         // SAFETY: FLASH_CR is a readable controller register.
-        let cr = unsafe { read(CR_ADDR) };
+        let cr = unsafe { read(FLASH_CR) };
         if cr & FLASH_CR_FORBIDDEN_MASK != 0 {
             return Err(EepromError::ForbiddenControlBits);
         }
@@ -111,132 +115,60 @@ impl UnlockedEepromFlash {
             }
         }
         // SAFETY: FLASH_CR is readable after unlock.
-        if unsafe { read(CR_ADDR) } & flash::CR_UNSAFE_AFTER_UNLOCK != 0 {
+        if unsafe { read(FLASH_CR) } & flash::CR_UNSAFE_AFTER_UNLOCK != 0 {
             // SAFETY: relock the controller on abnormal state.
-            unsafe { set_bits(CR_ADDR, flash::CR_LOCK) };
+            unsafe { write(FLASH_CR, flash::CR_LOCK) };
             return Err(EepromError::ForbiddenControlBits);
         }
-        let unlocked = Self { _private: () };
+        let session = Self;
         wait_ready()?;
-        Ok(unlocked)
+        Ok(session)
     }
 
+    /// End the current EEPROM operation even when the wait failed.
     #[expect(
         clippy::unused_self,
-        reason = "typestate token proves flash is unlocked for data EEPROM"
+        reason = "only the unlock guard may end an EEPROM operation"
     )]
-    fn program_byte(&self, address: u32, byte: u8) -> Result<(), EepromError> {
-        let ptr = core::ptr::without_provenance_mut::<u8>(addr_to_usize(address));
-        // Skip erase/program cycles for unchanged bytes to minimize wear and flash stall.
-        // SAFETY: caller supplies an address from a validated `EepromRange`.
-        if unsafe { ptr.read_volatile() } == byte {
-            return Ok(());
-        }
-        // Vendor EEPROM_EraseByte sequence: set EEPROM_ER, load AR, set STRT, wait, clear ECR.
+    fn finish(&mut self) -> Result<(), EepromError> {
+        let result = wait_ready();
+        // SAFETY: the session exclusively controls EEPROM mode.
+        unsafe { write(ECR_ADDR, 0) };
+        result
+    }
+
+    fn program(&mut self, cell: Cell, value: u8) -> Result<(), EepromError> {
         wait_ready()?;
-        // SAFETY: address is in validated data EEPROM; control writes avoid Option Bytes.
+        // SAFETY: the session owns the controller. Only the EEPROM erase mode
+        // and start bit are written, and Cell bounds the erase to data EEPROM.
         unsafe {
             write(ECR_ADDR, flash::ECR_EEPROM_ER);
-            write(AR_ADDR, address);
-            set_bits(CR_ADDR, flash::CR_STRT);
+            write(AR_ADDR, cell.0);
+            write(FLASH_CR, flash::CR_STRT);
         }
-        let erased = wait_ready();
-        // SAFETY: clear all EEPROM operation mode bits.
-        unsafe { write(ECR_ADDR, 0) };
-        erased?;
+        self.finish()?;
 
-        // Vendor EEPROM_ProgramByte sequence: set EEPROM_BPG, write byte, wait, clear ECR, verify.
         wait_ready()?;
-        // SAFETY: enable EEPROM byte programming mode only (never main-flash BPG).
+        // SAFETY: the controller is idle and this is a byte in data EEPROM.
         unsafe {
             write(ECR_ADDR, flash::ECR_EEPROM_BPG);
-            ptr.write_volatile(byte);
+            cell.ptr().write_volatile(value);
         }
-        let programmed = wait_ready();
-        // SAFETY: clear all EEPROM operation mode bits.
-        unsafe { write(ECR_ADDR, 0) };
-        programmed?;
-
-        // SAFETY: read back programmed byte to detect silent write failure.
-        if unsafe { ptr.read_volatile() } != byte {
-            return Err(EepromError::FlashError);
+        self.finish()?;
+        if cell.read() == value {
+            Ok(())
+        } else {
+            Err(EepromError::Verify)
         }
-        Ok(())
     }
 }
 
-impl Drop for UnlockedEepromFlash {
+impl Drop for Unlocked {
     fn drop(&mut self) {
-        // SAFETY: always leave EEPROM operation bits cleared and controller locked.
+        // SAFETY: leave EEPROM mode and lock without replaying control bits.
         unsafe {
             write(ECR_ADDR, 0);
-            set_bits(CR_ADDR, flash::CR_LOCK);
+            write(FLASH_CR, flash::CR_LOCK);
         }
-    }
-}
-
-/// Read a validated byte range from EEPROM.
-///
-/// Empty ranges at the exclusive EEPROM end are valid. The permitted physical
-/// byte addresses are `EEPROM_START..EEPROM_END`; Option Bytes are not accessed.
-///
-/// # Errors
-///
-/// Returns [`EepromError::OutOfBounds`] if the requested interval is invalid.
-pub fn read_bytes(offset: u16, out: &mut [u8]) -> Result<(), EepromError> {
-    let range = EepromRange::try_new(offset, out.len())?;
-    for (address, dst) in range.addresses().zip(out.iter_mut()) {
-        let ptr = core::ptr::without_provenance::<u8>(addr_to_usize(address));
-        // SAFETY: `range` proves every address lies inside data EEPROM.
-        *dst = unsafe { ptr.read_volatile() };
-    }
-    Ok(())
-}
-
-/// Erase and program a validated byte range in EEPROM.
-///
-/// Uses only `FLASH_KEYR` and EEPROM-specific `FLASH_ECR` modes; Option Bytes
-/// (`0x1FFF_F800..0x1FFF_F818`), `FLASH_OPTKEYR`, and forbidden Option Byte
-/// control bits are never touched.
-///
-/// # Errors
-///
-/// Returns [`EepromError::OutOfBounds`] for an invalid interval,
-/// [`EepromError::FlashError`] for controller failure, or
-/// [`EepromError::ForbiddenControlBits`] if forbidden control bits are set.
-#[inline(never)]
-pub fn write_bytes(offset: u16, data: &[u8]) -> Result<(), EepromError> {
-    let range = EepromRange::try_new(offset, data.len())?;
-    if data.is_empty() {
-        return Ok(());
-    }
-    let flash = UnlockedEepromFlash::unlock()?;
-    for (address, &byte) in range.addresses().zip(data.iter()) {
-        flash.program_byte(address, byte)?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{EEPROM_SIZE, EepromError, EepromRange};
-
-    #[test]
-    fn validates_complete_eeprom_ranges() {
-        assert!(EepromRange::try_new(0, EEPROM_SIZE).is_ok());
-        let end_offset = u16::try_from(EEPROM_SIZE).unwrap();
-        assert!(EepromRange::try_new(end_offset, 0).is_ok());
-        assert_eq!(
-            EepromRange::try_new(end_offset, 1),
-            Err(EepromError::OutOfBounds)
-        );
-        assert_eq!(
-            EepromRange::try_new(0, EEPROM_SIZE + 1),
-            Err(EepromError::OutOfBounds)
-        );
-        assert_eq!(
-            EepromRange::try_new(u16::MAX, 1),
-            Err(EepromError::OutOfBounds)
-        );
     }
 }

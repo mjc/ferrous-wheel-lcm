@@ -7,6 +7,7 @@ mod tests;
 mod trackers;
 
 use core::num::NonZeroU8;
+use hk32f030m::EepromRegion;
 
 use lcm_core::{
     BoardProfile, Display, FootpadState, Headlight, LcmBrightness, Motion, Source,
@@ -46,7 +47,7 @@ pub enum AppAction {
     EnterOta,
 }
 
-/// Narrow hardware boundary used by [`App`]. EEPROM methods return false on I/O failure.
+/// Narrow hardware boundary used by [`App`].
 pub trait Platform {
     /// Reload the independent watchdog.
     fn pet_watchdog(&mut self);
@@ -62,10 +63,19 @@ pub trait Platform {
     fn delay_ms(&mut self, ms: u32);
     /// Write ten RGB status pixels.
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]);
-    /// Read an EEPROM range.
-    fn read_eeprom(&mut self, offset: u16, bytes: &mut [u8]) -> bool;
-    /// Write an EEPROM range.
-    fn write_eeprom(&mut self, offset: u16, bytes: &[u8]) -> bool;
+    /// Platform-specific failure when storing a record.
+    type WriteError;
+    /// Read one fixed-size image, or return None when storage is unavailable.
+    fn read_eeprom<const N: usize>(&mut self, region: EepromRegion<N>) -> Option<[u8; N]>;
+    /// Store a complete image at its validated location.
+    ///
+    /// # Errors
+    /// Returns the platform error if writing or verification fails.
+    fn write_eeprom<const N: usize>(
+        &mut self,
+        region: EepromRegion<N>,
+        data: &[u8; N],
+    ) -> Result<(), Self::WriteError>;
     /// Read normalized active-low button state.
     fn button_pressed(&self) -> bool;
     /// Read local left and right footpad state.

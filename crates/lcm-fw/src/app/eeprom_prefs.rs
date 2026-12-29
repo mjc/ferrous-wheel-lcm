@@ -1,126 +1,78 @@
-//! Mirrored EEPROM persistence for lighting preferences with bounded retries.
+//! Mirrored preference records and the optional battery curve.
 
-use core::num::NonZeroU8;
-
+use hk32f030m::EepromRegion;
 use lcm_core::battery::CustomCurve;
 use lcm_core::prefs::{PREFS_BYTES, Preferences};
 
 use super::Platform;
 
-pub(super) const MAX_EEPROM_RETRIES: NonZeroU8 = NonZeroU8::new(3).unwrap();
-pub(super) const PREFS_PRIMARY_OFFSET: u16 = 0;
-pub(super) const PREFS_BACKUP_OFFSET: u16 = 64;
-pub(super) const CURVE_EEPROM_OFFSET: u16 = 128;
+pub(super) const MAX_WRITE_ATTEMPTS: u8 = 3;
+type Record = EepromRegion<PREFS_BYTES>;
+const PRIMARY: Record = Record::try_new(0).unwrap();
+const BACKUP: Record = Record::try_new(64).unwrap();
+const CURVE: EepromRegion<{ CustomCurve::SERIALIZED_LEN }> = EepromRegion::try_new(128).unwrap();
 
 const _: () = {
-    assert!(PREFS_BYTES == 16);
-    assert!(PREFS_BACKUP_OFFSET == 64);
-    assert!(CURVE_EEPROM_OFFSET == 128);
+    assert!(PRIMARY.range().end <= BACKUP.range().start);
+    assert!(BACKUP.range().end <= CURVE.range().start);
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PrefsSlot {
-    Primary,
-    Backup,
-}
-
-impl PrefsSlot {
-    const fn offset(self) -> u16 {
-        match self {
-            Self::Primary => PREFS_PRIMARY_OFFSET,
-            Self::Backup => PREFS_BACKUP_OFFSET,
-        }
-    }
-
-    const fn other(self) -> Self {
-        match self {
-            Self::Primary => Self::Backup,
-            Self::Backup => Self::Primary,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SyncState {
-    Clean,
-    Dirty { remaining: NonZeroU8 },
-}
-
-/// Manages validated preferences across two mirrored EEPROM slots so a mid-write
-/// power cut always leaves the previously valid copy intact.
 pub(super) struct PrefsStore {
     pub(super) prefs: Preferences,
-    active: PrefsSlot,
-    sync: SyncState,
+    // Write the less trusted copy first. Only change order after a verified write.
+    order: [Record; 2],
+    attempts_left: u8,
 }
 
 impl PrefsStore {
-    /// Load preferences from the primary or backup EEPROM mirror, falling back to defaults.
-    pub(super) fn load<P: Platform>(platform: &mut P) -> (Self, Option<CustomCurve>) {
-        let mut raw = [0xff; PREFS_BYTES];
-        let primary = if platform.read_eeprom(PREFS_PRIMARY_OFFSET, &mut raw) {
-            Preferences::decode(&raw)
-        } else {
-            None
+    pub(super) fn load(platform: &mut impl Platform) -> (Self, Option<CustomCurve>) {
+        let mut read = |region| {
+            platform
+                .read_eeprom(region)
+                .as_ref()
+                .and_then(Preferences::decode)
         };
-        let (prefs, active) = match primary {
-            Some(p) => (p, PrefsSlot::Primary),
-            None => {
-                raw = [0xff; PREFS_BYTES];
-                if platform.read_eeprom(PREFS_BACKUP_OFFSET, &mut raw) {
-                    match Preferences::decode(&raw) {
-                        Some(p) => (p, PrefsSlot::Backup),
-                        None => (Preferences::defaults(), PrefsSlot::Primary),
-                    }
-                } else {
-                    (Preferences::defaults(), PrefsSlot::Primary)
-                }
-            }
+        let (prefs, order) = match read(PRIMARY) {
+            Some(prefs) => (prefs, [BACKUP, PRIMARY]),
+            None => match read(BACKUP) {
+                Some(prefs) => (prefs, [PRIMARY, BACKUP]),
+                None => (Preferences::defaults(), [BACKUP, PRIMARY]),
+            },
         };
-        let mut curve_raw = [0xff; CustomCurve::SERIALIZED_LEN];
-        let curve = if platform.read_eeprom(CURVE_EEPROM_OFFSET, &mut curve_raw) {
-            CustomCurve::decode(&curve_raw)
-        } else {
-            None
-        };
+        let curve = platform
+            .read_eeprom(CURVE)
+            .as_ref()
+            .and_then(CustomCurve::decode);
         (
             Self {
                 prefs,
-                active,
-                sync: SyncState::Clean,
+                order,
+                attempts_left: 0,
             },
             curve,
         )
     }
 
-    /// Schedule up to `MAX_EEPROM_RETRIES` mirrored persistence attempts.
     pub(super) fn mark_dirty(&mut self) {
-        self.sync = SyncState::Dirty {
-            remaining: MAX_EEPROM_RETRIES,
+        self.attempts_left = MAX_WRITE_ATTEMPTS;
+    }
+
+    pub(super) fn flush(&mut self, platform: &mut impl Platform) {
+        let Some(remaining) = self.attempts_left.checked_sub(1) else {
+            return;
+        };
+        self.attempts_left = match self.write_copies(platform) {
+            Ok(()) => 0,
+            Err(_) => remaining,
         };
     }
 
-    /// Flush dirty preferences to the inactive mirror first, then mirror to the other slot.
-    pub(super) fn flush<P: Platform>(&mut self, platform: &mut P) {
-        let SyncState::Dirty { remaining } = self.sync else {
-            return;
-        };
+    fn write_copies<P: Platform>(&mut self, platform: &mut P) -> Result<(), P::WriteError> {
         let mut raw = [0; PREFS_BYTES];
         self.prefs.encode_into(&mut raw);
-        let secondary = self.active.other();
-        let committed = if platform.write_eeprom(secondary.offset(), &raw) {
-            self.active = secondary;
-            platform.write_eeprom(secondary.other().offset(), &raw)
-        } else {
-            false
-        };
-        self.sync = if committed {
-            SyncState::Clean
-        } else {
-            match NonZeroU8::new(remaining.get() - 1) {
-                Some(next) => SyncState::Dirty { remaining: next },
-                None => SyncState::Clean,
-            }
-        };
+        let [first, second] = self.order;
+        platform.write_eeprom(first, &raw)?;
+        self.order = [second, first];
+        platform.write_eeprom(second, &raw)
     }
 }

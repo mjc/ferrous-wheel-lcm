@@ -31,6 +31,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(not(target_os = "none"))]
 mod sim {
     use core::fmt::Write as _;
+    use hk32f030m::EepromRegion;
     use lcm_core::{
         Adv2, Board, BoardProfile, Headlight, HeadlightDrive, MAX_FRAME, PintV, RefloatState,
     };
@@ -375,11 +376,16 @@ Commands:
         fn footpads(&self) -> (bool, bool) {
             (false, false)
         }
-        fn read_eeprom(&mut self, _: u16, _: &mut [u8]) -> bool {
-            false
+        type WriteError = ();
+        fn read_eeprom<const N: usize>(&mut self, _: EepromRegion<N>) -> Option<[u8; N]> {
+            None
         }
-        fn write_eeprom(&mut self, _: u16, _: &[u8]) -> bool {
-            false
+        fn write_eeprom<const N: usize>(
+            &mut self,
+            _: EepromRegion<N>,
+            _: &[u8; N],
+        ) -> Result<(), Self::WriteError> {
+            Err(())
         }
         fn enter_ota(&mut self) {
             unreachable!()

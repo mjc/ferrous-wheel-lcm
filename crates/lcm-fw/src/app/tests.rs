@@ -1,8 +1,11 @@
-use super::eeprom_prefs::{MAX_EEPROM_RETRIES, PREFS_BACKUP_OFFSET, PREFS_PRIMARY_OFFSET};
+extern crate std;
+
+use super::eeprom_prefs::MAX_WRITE_ATTEMPTS;
 use super::trackers::IMU_STALE_MISSES;
 use super::*;
 use lcm_core::prefs::PREFS_BYTES;
 use lcm_core::{Board, Percent, Telemetry};
+use std::vec::Vec;
 use vesc_protocol::seal_short_frame;
 #[derive(Default)]
 struct Mock {
@@ -15,9 +18,10 @@ struct Mock {
     lights: Headlight,
     pixels: [[u8; 3]; 10],
     button: bool,
-    eeprom_writes: usize,
+    storage: Option<[u8; hk32f030m::EEPROM_SIZE]>,
+    writes: Vec<usize>,
+    fail_write: Option<usize>,
     fail_eeprom_writes: bool,
-    last_eeprom_write: Option<[u8; PREFS_BYTES]>,
 }
 impl Platform for Mock {
     fn pet_watchdog(&mut self) {
@@ -45,22 +49,24 @@ impl Platform for Mock {
     fn show_pixels(&mut self, p: &[[u8; 3]; 10]) {
         self.pixels = *p;
     }
-    fn read_eeprom(&mut self, _: u16, _: &mut [u8]) -> bool {
-        false
+    type WriteError = ();
+
+    fn read_eeprom<const N: usize>(&mut self, region: EepromRegion<N>) -> Option<[u8; N]> {
+        self.storage.as_ref()?[region.range()].try_into().ok()
     }
-    fn write_eeprom(&mut self, offset: u16, bytes: &[u8]) -> bool {
-        if (offset == PREFS_PRIMARY_OFFSET || offset == PREFS_BACKUP_OFFSET)
-            && bytes.len() == PREFS_BYTES
-        {
-            self.eeprom_writes += 1;
-            if self.fail_eeprom_writes {
-                return false;
-            }
-            let mut stored = [0; PREFS_BYTES];
-            stored.copy_from_slice(bytes);
-            self.last_eeprom_write = Some(stored);
+
+    fn write_eeprom<const N: usize>(
+        &mut self,
+        region: EepromRegion<N>,
+        data: &[u8; N],
+    ) -> Result<(), Self::WriteError> {
+        self.writes.push(region.range().start);
+        if self.fail_eeprom_writes || self.fail_write == Some(self.writes.len()) {
+            return Err(());
         }
-        !self.fail_eeprom_writes
+        self.storage.get_or_insert([0xff; hk32f030m::EEPROM_SIZE])[region.range()]
+            .copy_from_slice(data);
+        Ok(())
     }
     fn button_pressed(&self) -> bool {
         self.button
@@ -378,7 +384,7 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
 
     click_sequence(&mut app, &mut p, 1);
     assert!(!app.store.prefs.enable_headlights);
-    assert_eq!(p.eeprom_writes, 2);
+    assert_eq!(p.writes.len(), 2);
 
     let initial_preset = app.store.prefs.headlight_preset;
     click_sequence(&mut app, &mut p, 2);
@@ -418,12 +424,12 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
     app.store.prefs.personal_color_hue = 73;
     click_sequence(&mut app, &mut p, 5);
     assert_eq!(app.store.prefs, Preferences::defaults());
-    assert!(p.eeprom_writes >= 2);
-    let persisted = p.last_eeprom_write.expect("factory defaults flushed");
-    assert_eq!(
-        Preferences::decode(&persisted),
-        Some(Preferences::defaults())
-    );
+    assert!(p.writes.len() >= 2);
+    let stored = p.storage.expect("factory defaults flushed");
+    for offset in [0, 64] {
+        let record = stored[offset..offset + PREFS_BYTES].try_into().unwrap();
+        assert_eq!(Preferences::decode(record), Some(Preferences::defaults()));
+    }
 }
 
 #[test]
@@ -768,61 +774,22 @@ fn failed_eeprom_write_stops_retrying_after_bound() {
     for _ in 0..10 {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
-    assert_eq!(p.eeprom_writes, usize::from(MAX_EEPROM_RETRIES.get()));
-    assert!(p.last_eeprom_write.is_none());
+    assert_eq!(p.writes.len(), usize::from(MAX_WRITE_ATTEMPTS));
+    assert!(p.storage.is_none());
 }
 
 #[test]
 fn corrupt_primary_eeprom_recovers_from_mirrored_backup_slot() {
-    struct SplitEepromMock {
-        primary: [u8; PREFS_BYTES],
-        backup: [u8; PREFS_BYTES],
-    }
-    impl Platform for SplitEepromMock {
-        fn pet_watchdog(&mut self) {}
-        fn exchange_uart_frame(&mut self, _: &[u8], _: &mut [u8]) -> Option<usize> {
-            None
-        }
-        fn set_headlights(&mut self, _: Headlight) {}
-        fn set_buzzer(&mut self, _: bool) {}
-        fn set_status_led(&mut self, _: bool) {}
-        fn delay_ms(&mut self, _: u32) {}
-        fn show_pixels(&mut self, _: &[[u8; 3]; 10]) {}
-        fn read_eeprom(&mut self, offset: u16, bytes: &mut [u8]) -> bool {
-            if offset == PREFS_PRIMARY_OFFSET && bytes.len() == PREFS_BYTES {
-                bytes.copy_from_slice(&self.primary);
-                return true;
-            }
-            if offset == PREFS_BACKUP_OFFSET && bytes.len() == PREFS_BYTES {
-                bytes.copy_from_slice(&self.backup);
-                return true;
-            }
-            false
-        }
-        fn write_eeprom(&mut self, _: u16, _: &[u8]) -> bool {
-            false
-        }
-        fn button_pressed(&self) -> bool {
-            false
-        }
-        fn footpads(&self) -> (bool, bool) {
-            (false, false)
-        }
-        fn enter_ota(&mut self) {}
-        fn power_off(&mut self) -> ! {
-            loop {
-                core::hint::spin_loop();
-            }
-        }
-    }
     let mut saved = Preferences::defaults();
     saved.idle_timeout_enabled = false;
     saved.personal_color_hue = 123;
     let mut backup = [0u8; PREFS_BYTES];
     saved.encode_into(&mut backup);
-    let mut mock = SplitEepromMock {
-        primary: [0xff; PREFS_BYTES],
-        backup,
+    let mut storage = [0xff; hk32f030m::EEPROM_SIZE];
+    storage[64..80].copy_from_slice(&backup);
+    let mut mock = Mock {
+        storage: Some(storage),
+        ..Mock::default()
     };
     let app = App::<lcm_core::PintV, false>::new(&mut mock);
     assert_eq!(app.store.prefs, saved);
@@ -947,75 +914,35 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
 
 #[test]
 fn eeprom_mirror_updates_inactive_slot_first_preserving_valid_record() {
-    struct OrderMock {
-        writes: [u16; 8],
-        write_len: usize,
-        fail_first: bool,
-        reply: Option<[u8; 24]>,
-        button: bool,
-        backup_seed: [u8; PREFS_BYTES],
-    }
-    impl Platform for OrderMock {
-        fn pet_watchdog(&mut self) {}
-        fn exchange_uart_frame(&mut self, _: &[u8], rx: &mut [u8]) -> Option<usize> {
-            let bytes = self.reply?;
-            let len = usize::from(bytes[1]) + 5;
-            rx[..len].copy_from_slice(&bytes[..len]);
-            Some(len)
-        }
-        fn set_headlights(&mut self, _: Headlight) {}
-        fn set_buzzer(&mut self, _: bool) {}
-        fn set_status_led(&mut self, _: bool) {}
-        fn delay_ms(&mut self, _: u32) {}
-        fn show_pixels(&mut self, _: &[[u8; 3]; 10]) {}
-        fn read_eeprom(&mut self, offset: u16, bytes: &mut [u8]) -> bool {
-            if offset == PREFS_BACKUP_OFFSET && bytes.len() == PREFS_BYTES {
-                bytes.copy_from_slice(&self.backup_seed);
-                return true;
-            }
-            false
-        }
-        fn write_eeprom(&mut self, offset: u16, _: &[u8]) -> bool {
-            self.writes[self.write_len] = offset;
-            self.write_len += 1;
-            !(self.fail_first && self.write_len == 1)
-        }
-        fn button_pressed(&self) -> bool {
-            self.button
-        }
-        fn footpads(&self) -> (bool, bool) {
-            (false, false)
-        }
-        fn enter_ota(&mut self) {}
-        fn power_off(&mut self) -> ! {
-            loop {
-                core::hint::spin_loop();
-            }
-        }
-    }
-    let mut backup_seed = [0u8; PREFS_BYTES];
-    Preferences::defaults().encode_into(&mut backup_seed);
-    let mut mock = OrderMock {
-        writes: [0; 8],
-        write_len: 0,
-        fail_first: true,
-        reply: Some(parked_frame()),
-        button: false,
-        backup_seed,
+    let mut storage = [0xff; hk32f030m::EEPROM_SIZE];
+    Preferences::defaults().encode_into((&mut storage[64..80]).try_into().unwrap());
+    let mut mock = Mock {
+        storage: Some(storage),
+        fail_write: Some(1),
+        ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut mock);
-    // Active slot is Backup; first write must target Primary (inactive) so Backup stays untouched on failure!
-    app.store.mark_dirty();
-    let _ = app.step(&mut mock, &mut [0; lcm_core::MAX_FRAME]);
-    assert_eq!(&mock.writes[..mock.write_len], &[PREFS_PRIMARY_OFFSET]);
-    // Retry succeeds on Primary (flips active to Primary) then writes Backup.
-    let _ = app.step(&mut mock, &mut [0; lcm_core::MAX_FRAME]);
-    assert_eq!(
-        &mock.writes[..mock.write_len],
-        &[
-            PREFS_PRIMARY_OFFSET,
-            PREFS_PRIMARY_OFFSET,
-            PREFS_BACKUP_OFFSET
-        ]
-    );
+    let (mut store, _) = PrefsStore::load(&mut mock);
+    store.mark_dirty();
+    store.flush(&mut mock);
+    assert_eq!(mock.writes, [0]);
+    assert_eq!(mock.storage, Some(storage));
+    store.flush(&mut mock);
+    assert_eq!(mock.writes, [0, 0, 64]);
+}
+
+#[test]
+fn failed_second_write_preserves_new_copy_on_retry() {
+    let mut mock = Mock {
+        fail_write: Some(2),
+        ..Mock::default()
+    };
+    let (mut store, _) = PrefsStore::load(&mut mock);
+    store.prefs.personal_color_hue = 41;
+    store.mark_dirty();
+    store.flush(&mut mock);
+    assert_eq!(mock.writes, [64, 0]);
+    assert_eq!(PrefsStore::load(&mut mock).0.prefs, store.prefs);
+    store.flush(&mut mock);
+    store.flush(&mut mock);
+    assert_eq!(mock.writes, [64, 0, 0, 64]);
 }
