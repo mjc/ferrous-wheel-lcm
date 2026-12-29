@@ -281,9 +281,8 @@ mod tests {
             assert_eq!(handle_command(state, &packet, &mut reply), Some(2));
             assert_eq!(&reply[..2], &[CMD_UPDATE_PAGE, page]);
         }
-        let mut arm = [CMD_UPDATE_ARM, 0, 0, 0, 0, 0, 0];
-        arm[1..5].copy_from_slice(&lcm_protocol::update::crc32_ieee(image).to_le_bytes());
-        arm[5..7].copy_from_slice(&lcm_protocol::crc(image).to_be_bytes());
+        let mut arm = [CMD_UPDATE_ARM, 0, 0];
+        arm[1..3].copy_from_slice(&lcm_protocol::crc(image).to_be_bytes());
         assert_eq!(handle_command(state, &arm, &mut reply), Some(2));
         assert_eq!(&reply[..2], &[CMD_UPDATE_ARM, 0]);
     }
@@ -617,10 +616,9 @@ mod tests {
             }
             assert_eq!(handle_command(&mut state, &pkt, &mut reply), Some(2));
         }
-        let mut arm = [0u8; 7];
+        let mut arm = [0u8; 3];
         arm[0] = CMD_UPDATE_ARM;
-        arm[1..5].copy_from_slice(&update::crc32_ieee(&img).to_le_bytes());
-        arm[5..].copy_from_slice(&lcm_protocol::crc(&img).to_be_bytes());
+        arm[1..].copy_from_slice(&lcm_protocol::crc(&img).to_be_bytes());
         // Page 0 was never accepted because its reply buffer was too small.
         assert_eq!(handle_command(&mut state, &arm, &mut reply), Some(2));
         assert_eq!(&reply[..2], &[CMD_UPDATE_ARM, 2]);

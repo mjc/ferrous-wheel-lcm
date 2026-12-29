@@ -24,24 +24,3 @@ pub use layout::{
 };
 pub use manifest::verify_app;
 pub use transfer::{InstallStep, Installer, Message, decode_request_payload, encode_response_into};
-
-/// Compute bitwise IEEE 802.3 CRC-32 without a lookup table (shared by bridge and host CLI).
-#[must_use]
-pub const fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    let mut i = 0;
-    while i < bytes.len() {
-        crc ^= u32::from_le_bytes([bytes[i], 0, 0, 0]);
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        i += 1;
-    }
-    !crc
-}

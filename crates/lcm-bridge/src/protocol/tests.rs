@@ -66,13 +66,11 @@ fn parses_update_commands_and_rejects_malformed_inputs() {
         }))
     );
     assert_eq!(
-        Command::parse(&[CMD_UPDATE_ARM, 1, 2, 3, 4, 0x12, 0x34]),
-        Some(Command::Update(UpdateCommand::Arm {
-            crc32: 0x0403_0201,
-            crc16: 0x1234,
-        }))
+        Command::parse(&[CMD_UPDATE_ARM, 0x12, 0x34]),
+        Some(Command::Update(UpdateCommand::Arm { crc16: 0x1234 }))
     );
-    assert_eq!(Command::parse(&[CMD_UPDATE_ARM, 1, 2]), None);
+    assert_eq!(Command::parse(&[CMD_UPDATE_ARM, 1]), None);
+    assert_eq!(Command::parse(&[CMD_UPDATE_ARM, 1, 2, 3]), None);
     assert_eq!(
         Command::parse(&[CMD_UPDATE_STATUS]),
         Some(Command::Update(UpdateCommand::Status))

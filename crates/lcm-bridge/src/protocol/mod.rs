@@ -17,7 +17,7 @@ pub const CMD_RESET: u8 = 0x04;
 pub const CMD_UPDATE_BEGIN: u8 = 0x30;
 /// Upload one 128-byte Rev 3 application page.
 pub const CMD_UPDATE_PAGE: u8 = 0x31;
-/// Verify CRC-32 and CRC-16 and arm Rev 3 page serving.
+/// Verify CRC-16 and arm Rev 3 page serving.
 pub const CMD_UPDATE_ARM: u8 = 0x32;
 /// Query Rev 3 staging and recovery progress.
 pub const CMD_UPDATE_STATUS: u8 = 0x33;
@@ -138,7 +138,6 @@ pub(crate) enum UpdateCommand<'a> {
         data: Option<&'a [u8; lcm_protocol::PAGE_SIZE]>,
     },
     Arm {
-        crc32: u32,
         crc16: u16,
     },
     Status,
@@ -176,11 +175,10 @@ impl<'a> Command<'a> {
                 Some(Self::Update(UpdateCommand::Page { page, data }))
             }
             CMD_UPDATE_ARM => {
-                let crc32 = reader.read_u32().ok()?;
                 let crc16 = u16::from_be_bytes(reader.read_array::<2>().ok()?);
                 reader
                     .is_empty()
-                    .then_some(Self::Update(UpdateCommand::Arm { crc32, crc16 }))
+                    .then_some(Self::Update(UpdateCommand::Arm { crc16 }))
             }
             CMD_UPDATE_STATUS => reader
                 .is_empty()
@@ -282,9 +280,9 @@ fn handle_update_command(
             };
             Some(encode_ack(ack, CMD_UPDATE_PAGE, status.as_u8()))
         }
-        UpdateCommand::Arm { crc32, crc16 } => {
+        UpdateCommand::Arm { crc16 } => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            let status = match state.update_arm(crc32, crc16) {
+            let status = match state.update_arm(crc16) {
                 Ok(()) => 0,
                 Err(crate::staging::ArmError::NotLoading) => 1,
                 Err(crate::staging::ArmError::IncompletePages) => 2,

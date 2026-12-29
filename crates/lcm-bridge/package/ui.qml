@@ -60,15 +60,6 @@ Rectangle {
         }
         return sum
     }
-    function crc32(bytes) {
-        var sum = 0xffffffff
-        for (var i = 0; i < bytes.length; ++i) {
-            sum ^= bytes[i]
-            for (var bit = 0; bit < 8; ++bit)
-                sum = (sum >>> 1) ^ ((sum & 1) ? 0xedb88320 : 0)
-        }
-        return (~sum) >>> 0
-    }
     function tag(bytes, at, text) {
         for (var i = 0; i < text.length; ++i)
             if (bytes[at + i] !== text.charCodeAt(i)) return false
@@ -195,10 +186,8 @@ Rectangle {
 
     function sendPage() {
         if (page >= 108) {
-            var c32 = crc32(image)
             var c16 = crc(image, 0, image.length, 0)
-            send([cmd.updateArm, c32 & 255, (c32 >>> 8) & 255,
-                  (c32 >>> 16) & 255, (c32 >>> 24) & 255, c16 >> 8, c16 & 255])
+            send([cmd.updateArm, (c16 >> 8) & 255, c16 & 255])
             return
         }
         var packet = new Uint8Array(130)

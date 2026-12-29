@@ -47,7 +47,7 @@ fn page_mask_tracks_all_pages_and_each_missing_page_blocks_arm() {
         let mut transfer = StagedImage::new();
         upload(&mut transfer, &image, Some(missing));
         assert_eq!(
-            transfer.arm(crc32_ieee(&image), lcm_protocol::crc(&image)),
+            transfer.arm(lcm_protocol::crc(&image)),
             Err(ArmError::IncompletePages),
             "missing page {missing} must block arming"
         );
@@ -55,29 +55,18 @@ fn page_mask_tracks_all_pages_and_each_missing_page_blocks_arm() {
 }
 
 #[test]
-fn arm_checks_crc32_ieee_crc16_xmodem_and_manifest() {
-    assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+fn arm_checks_crc16_xmodem_and_manifest() {
     let image = valid_image(7, 0x5a);
     let mut transfer = StagedImage::new();
     upload(&mut transfer, &image, None);
-    assert_eq!(
-        transfer.arm(0, lcm_protocol::crc(&image)),
-        Err(ArmError::CrcMismatch)
-    );
-    assert_eq!(
-        transfer.arm(crc32_ieee(&image), 0),
-        Err(ArmError::CrcMismatch)
-    );
-    assert_eq!(
-        transfer.arm(crc32_ieee(&image), lcm_protocol::crc(&image)),
-        Ok(())
-    );
+    assert_eq!(transfer.arm(0), Err(ArmError::CrcMismatch));
+    assert_eq!(transfer.arm(lcm_protocol::crc(&image)), Ok(()));
 
     let junk = [0x5a; update::APP_SLOT_SIZE];
     let mut transfer = StagedImage::new();
     upload(&mut transfer, &junk, None);
     assert_eq!(
-        transfer.arm(crc32_ieee(&junk), lcm_protocol::crc(&junk)),
+        transfer.arm(lcm_protocol::crc(&junk)),
         Err(ArmError::InvalidImage)
     );
 }
@@ -87,9 +76,7 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
     let image = valid_image(9, 0x5a);
     let mut transfer = StagedImage::new();
     upload(&mut transfer, &image, None);
-    transfer
-        .arm(crc32_ieee(&image), lcm_protocol::crc(&image))
-        .unwrap();
+    transfer.arm(lcm_protocol::crc(&image)).unwrap();
     let generation = transfer.generation();
     let mut response = [0_u8; update::RESPONSE_LEN];
 
@@ -168,7 +155,7 @@ fn embedded_rodata_fallback_arms_and_serves_without_upload() {
     let fallback = std::boxed::Box::leak(std::boxed::Box::new(valid_image(4, 0xa6)));
     let mut transfer = StagedImage::new();
     assert_eq!(
-        transfer.arm_fallback(fallback, crc32_ieee(fallback), lcm_protocol::crc(fallback)),
+        transfer.arm_fallback(fallback, lcm_protocol::crc(fallback)),
         Ok(())
     );
     let mut response = [0_u8; update::RESPONSE_LEN];

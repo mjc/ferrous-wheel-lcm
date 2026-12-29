@@ -353,8 +353,8 @@ impl BridgeState {
         self.update.write_page(page, bytes)
     }
 
-    pub(crate) fn update_arm(&mut self, crc32: u32, crc16: u16) -> Result<(), ArmError> {
-        self.update.arm(crc32, crc16)
+    pub(crate) fn update_arm(&mut self, crc16: u16) -> Result<(), ArmError> {
+        self.update.arm(crc16)
     }
 
     pub(crate) fn update_reset(&mut self) {

@@ -7,8 +7,7 @@ use lcm_bridge::staging::{ArmError, FrameStatus, StagedImage, WritePageError};
 use lcm_protocol::PAGE_SIZE;
 use lcm_protocol::update::{
     self, APP_BODY_SIZE, APP_PAGES_U8, APP_SLOT_SIZE, DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion,
-    InstallStep, Installer, PageIndex, REQUEST_LEN, RESPONSE_LEN, Storage, crc32_ieee, package_app,
-    verify_app,
+    InstallStep, Installer, PageIndex, REQUEST_LEN, RESPONSE_LEN, Storage, package_app, verify_app,
 };
 
 struct Flash {
@@ -103,9 +102,8 @@ fn staging_constants_match_update_wire_and_flash_layout() {
 }
 
 #[test]
-fn all_pages_are_required_and_both_crcs_must_match() {
+fn all_pages_are_required_and_crc16_must_match() {
     let image = package_app(ImageVersion::try_new(3).unwrap(), &body()).unwrap();
-    let crc32 = crc32_ieee(&image);
     let crc16 = lcm_protocol::crc(&image);
 
     for missing in 0..usize::from(APP_PAGES_U8) {
@@ -117,7 +115,7 @@ fn all_pages_are_required_and_both_crcs_must_match() {
                 assert_eq!(staging.write_page(page, bytes), Ok(()));
             }
         }
-        assert_eq!(staging.arm(crc32, crc16), Err(ArmError::IncompletePages));
+        assert_eq!(staging.arm(crc16), Err(ArmError::IncompletePages));
     }
 
     let mut staging = Box::pin_with(StagedImage::init_in_place()).unwrap();
@@ -126,9 +124,8 @@ fn all_pages_are_required_and_both_crcs_must_match() {
         let page = PageIndex::try_new(page as u8).unwrap();
         assert_eq!(staging.write_page(page, bytes), Ok(()));
     }
-    assert_eq!(staging.arm(0, crc16), Err(ArmError::CrcMismatch));
-    assert_eq!(staging.arm(crc32, 0), Err(ArmError::CrcMismatch));
-    assert_eq!(staging.arm(crc32, crc16), Ok(()));
+    assert_eq!(staging.arm(0), Err(ArmError::CrcMismatch));
+    assert_eq!(staging.arm(crc16), Ok(()));
     assert_eq!(
         staging.write_page(PageIndex::FIRST, &[0; PAGE_SIZE]),
         Err(WritePageError::NotLoading)
@@ -144,10 +141,7 @@ fn full_uart_exchange_installs_and_verifies_the_image() {
         let page = PageIndex::try_new(page as u8).unwrap();
         assert_eq!(staging.write_page(page, bytes), Ok(()));
     }
-    assert_eq!(
-        staging.arm(crc32_ieee(&image), lcm_protocol::crc(&image)),
-        Ok(())
-    );
+    assert_eq!(staging.arm(lcm_protocol::crc(&image)), Ok(()));
 
     let mut flash = Flash::blank();
     assert_eq!(
@@ -166,9 +160,7 @@ fn loader_restart_at_page_50_reuses_the_armed_bridge_image() {
         let page = PageIndex::try_new(page as u8).unwrap();
         assert_eq!(staging.write_page(page, bytes), Ok(()));
     }
-    staging
-        .arm(crc32_ieee(&image), lcm_protocol::crc(&image))
-        .unwrap();
+    staging.arm(lcm_protocol::crc(&image)).unwrap();
 
     let mut flash = Flash::blank();
     let mut transfer = Installer::new(None);
@@ -197,10 +189,7 @@ fn persistent_fallback_can_install_v5_then_downgrade_to_known_good_v2() {
     let v5 = Box::leak(Box::new(v5));
     let v2 = Box::leak(Box::new(v2));
     let mut staging = Box::pin_with(StagedImage::init_in_place()).unwrap();
-    assert_eq!(
-        staging.arm_fallback(v5, crc32_ieee(v5), lcm_protocol::crc(v5)),
-        Ok(())
-    );
+    assert_eq!(staging.arm_fallback(v5, lcm_protocol::crc(v5)), Ok(()));
     let mut flash = Flash::blank();
     assert_eq!(
         install(&mut staging, &mut flash, Installer::new(None)).get(),
@@ -208,10 +197,7 @@ fn persistent_fallback_can_install_v5_then_downgrade_to_known_good_v2() {
     );
     assert_eq!(verify_app(&flash.bytes).map(ImageVersion::get), Some(5));
 
-    assert_eq!(
-        staging.arm_fallback(v2, crc32_ieee(v2), lcm_protocol::crc(v2)),
-        Ok(())
-    );
+    assert_eq!(staging.arm_fallback(v2, lcm_protocol::crc(v2)), Ok(()));
     assert_eq!(
         install(&mut staging, &mut flash, Installer::new(None)).get(),
         2

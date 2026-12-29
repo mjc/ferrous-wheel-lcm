@@ -4,7 +4,7 @@
 //! avoids placing a 14 KiB array temporary on the `LispBM` init stack.
 
 use lcm_protocol::PAGE_SIZE;
-use lcm_protocol::update::{self, crc32_ieee};
+use lcm_protocol::update;
 
 /// Monotonic generation token used to reject stale asynchronous UART completions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +93,7 @@ pub enum ArmError {
     NotLoading,
     /// At least one of the 108 pages is missing.
     IncompletePages,
-    /// IEEE CRC-32 or CRC-16/XMODEM did not match.
+    /// CRC-16/XMODEM did not match.
     CrcMismatch,
     /// Rev 3 app manifest, marker, or vector table failed verification.
     InvalidImage,
@@ -220,24 +220,22 @@ impl StagedImage {
         Ok(())
     }
 
-    /// Verify complete image CRCs, manifest, and vectors, then arm the staged RAM image.
+    /// Verify complete image CRC-16/XMODEM, manifest, and vectors, then arm the staged RAM image.
     ///
     /// # Errors
     ///
     /// Returns [`ArmError::NotLoading`] if no upload is active,
     /// [`ArmError::IncompletePages`] if any page is missing,
-    /// [`ArmError::CrcMismatch`] when either image checksum differs, or
+    /// [`ArmError::CrcMismatch`] when the image checksum differs, or
     /// [`ArmError::InvalidImage`] when the Rev 3 manifest or vectors fail verification.
-    pub fn arm(&mut self, expected_crc32: u32, expected_crc16: u16) -> Result<(), ArmError> {
+    pub fn arm(&mut self, expected_crc16: u16) -> Result<(), ArmError> {
         let Phase::Loading(received) = self.phase else {
             return Err(ArmError::NotLoading);
         };
         if !received.is_complete() {
             return Err(ArmError::IncompletePages);
         }
-        if crc32_ieee(&self.image) != expected_crc32
-            || lcm_protocol::crc(&self.image) != expected_crc16
-        {
+        if lcm_protocol::crc(&self.image) != expected_crc16 {
             return Err(ArmError::CrcMismatch);
         }
         let Some(version) = update::verify_app(&self.image) else {
@@ -255,15 +253,14 @@ impl StagedImage {
     ///
     /// # Errors
     ///
-    /// Returns [`ArmError::CrcMismatch`] when either image checksum differs, or
+    /// Returns [`ArmError::CrcMismatch`] when the image checksum differs, or
     /// [`ArmError::InvalidImage`] when the Rev 3 manifest or vectors fail verification.
     pub fn arm_fallback(
         &mut self,
         image: &'static [u8; update::APP_SLOT_SIZE],
-        expected_crc32: u32,
         expected_crc16: u16,
     ) -> Result<(), ArmError> {
-        if crc32_ieee(image) != expected_crc32 || lcm_protocol::crc(image) != expected_crc16 {
+        if lcm_protocol::crc(image) != expected_crc16 {
             return Err(ArmError::CrcMismatch);
         }
         let Some(version) = update::verify_app(image) else {

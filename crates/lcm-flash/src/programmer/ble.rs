@@ -9,7 +9,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use vesc_protocol::{BeWriter, LeReader, LeWriter, wire_enum};
+use vesc_protocol::{LeReader, LeWriter, wire_enum};
 use vescpkg_client::{
     AppDataExchangeError, AppDataReply, DeviceTarget, VescSession, open_vesc_session,
 };
@@ -89,17 +89,11 @@ impl BridgeStatus {
     }
 }
 
-/// Construct the firmware update arm command with CRC-32 little-endian and CRC-16 big-endian.
+/// Construct the firmware update arm command with CRC-16 big-endian.
 #[must_use]
-pub fn update_arm_command(image: &[u8; APP_SLOT_SIZE]) -> [u8; 7] {
-    let mut command = [0; 7];
-    let (head, tail) = command.split_at_mut(5);
-    let mut le = LeWriter::new(head);
-    let _ = le.write_u8(CMD_UPDATE_ARM);
-    let _ = le.write_u32(update::crc32_ieee(image));
-    let mut be = BeWriter::new(tail);
-    let _ = be.write_u16(lcm_protocol::crc(image));
-    command
+pub fn update_arm_command(image: &[u8; APP_SLOT_SIZE]) -> [u8; 3] {
+    let [hi, lo] = lcm_protocol::crc(image).to_be_bytes();
+    [CMD_UPDATE_ARM, hi, lo]
 }
 
 /// Construct a Rev 3 bridge page command for one validated application page.
@@ -282,15 +276,11 @@ mod update_tests {
     }
 
     #[test]
-    fn arm_command_encodes_crc32_little_endian_and_crc16_big_endian() {
+    fn arm_command_encodes_crc16_big_endian() {
         let image = [0x5a; APP_SLOT_SIZE];
         let command = update_arm_command(&image);
         assert_eq!(command[0], CMD_UPDATE_ARM);
-        assert_eq!(
-            &command[1..5],
-            &crate::firmware::update::crc32_ieee(&image).to_le_bytes()
-        );
-        assert_eq!(&command[5..7], &lcm_protocol::crc(&image).to_be_bytes());
+        assert_eq!(&command[1..3], &lcm_protocol::crc(&image).to_be_bytes());
     }
 
     #[test]

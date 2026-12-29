@@ -73,8 +73,8 @@ impl UpdateSession {
         }
     }
 
-    pub(super) fn arm(&mut self, crc32: u32, crc16: u16) -> Result<(), ArmError> {
-        self.staging.arm(crc32, crc16)?;
+    pub(super) fn arm(&mut self, crc16: u16) -> Result<(), ArmError> {
+        self.staging.arm(crc16)?;
         self.state = OtaState::Armed;
         Ok(())
     }

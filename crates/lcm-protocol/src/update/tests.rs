@@ -60,11 +60,6 @@ fn response(page: u8, ver: u32, data: &[u8; PAGE_SIZE]) -> [u8; RESPONSE_LEN] {
 }
 
 #[test]
-fn crc32_matches_ieee_check_value() {
-    assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
-}
-
-#[test]
 fn install_and_downgrade_roundtrip() {
     let b = body();
     let image = package_app(ImageVersion::try_new(4).unwrap(), &b).unwrap();

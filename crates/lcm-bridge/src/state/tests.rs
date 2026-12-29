@@ -100,13 +100,7 @@ fn armed_update_request_returns_a_144_byte_recovery_action() {
             PageStatus::Accepted(index)
         );
     }
-    assert_eq!(
-        state.update_arm(
-            lcm_protocol::update::crc32_ieee(&image),
-            lcm_protocol::crc(&image),
-        ),
-        Ok(())
-    );
+    assert_eq!(state.update_arm(lcm_protocol::crc(&image)), Ok(()));
 
     let mut request = [0_u8; lcm_protocol::update::REQUEST_LEN];
     request[1] = 11;

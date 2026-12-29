@@ -109,11 +109,8 @@ TestCase {
             reply([0x31, i])
         }
         var arm = request(0x32)
-        compare(Array.from(arm), [0x32, ui.crc32(ui.image) & 255,
-            (ui.crc32(ui.image) >>> 8) & 255, (ui.crc32(ui.image) >>> 16) & 255,
-            (ui.crc32(ui.image) >>> 24) & 255,
-            ui.crc(ui.image, 0, ui.image.length, 0) >> 8,
-            ui.crc(ui.image, 0, ui.image.length, 0) & 255])
+        var c16 = ui.crc(ui.image, 0, ui.image.length, 0)
+        compare(Array.from(arm), [0x32, (c16 >> 8) & 255, c16 & 255])
         reply([0x32, 0])
         compare(Array.from(request(0x33)), [0x33])
         reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])

@@ -9,8 +9,6 @@ use lcm_protocol::update::{
     ImageVersion, verify_app,
 };
 
-pub use lcm_protocol::update::crc32_ieee;
-
 /// Byte length of the loader/app identity marker immediately following the vector table.
 pub const MARKER_LEN: usize = BOOTLOADER_MARKER.len();
 /// Byte offset where executable Thumb code begins after the vectors and marker.
@@ -143,13 +141,4 @@ pub(crate) fn test_image(base: u32, marker: [u8; MARKER_LEN], len: usize) -> Vec
     out[VECTORS_LEN..CODE_OFFSET].copy_from_slice(&marker);
     out[CODE_OFFSET..CODE_OFFSET + 2].copy_from_slice(&[0xfe, 0xe7]);
     out
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crc_matches_ieee_check_value() {
-        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
-    }
 }
