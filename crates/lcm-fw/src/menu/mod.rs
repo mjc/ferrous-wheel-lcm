@@ -4,16 +4,19 @@
 #[cfg(test)]
 mod tests;
 
+use core::time::Duration;
+
 use lcm_core::{
     FootpadState, Percent,
     prefs::{AnimSlot, Preferences},
 };
 
-/// Menu inactivity timeout (~15 seconds at the nominal 76 ms foreground tick).
-pub const MENU_TIMEOUT_TICKS: u16 = 197;
+use crate::power::Frames;
 
-/// Number of foreground ticks (~600 ms) between auto-repeat steps on continuous values.
-const PAD_REPEAT_TICKS: u8 = 8;
+/// Menu inactivity timeout.
+pub const MENU_TIMEOUT_TICKS: u16 = Frames::nearest(Duration::from_secs(15)).count();
+/// Interval between auto-repeat steps on continuous values.
+const PAD_REPEAT_TICKS: u8 = Frames::nearest(Duration::from_millis(600)).short();
 
 /// Settings entry selected by the current menu cursor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

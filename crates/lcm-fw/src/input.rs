@@ -2,11 +2,14 @@
 #![forbid(unsafe_code)]
 
 use core::num::NonZeroU8;
+use core::time::Duration;
 
-/// Number of ticks for which a completed click sequence waits for another click.
-pub const INTER_CLICK_TICKS: u8 = 5;
-/// Number of pressed ticks at which a hold becomes a long hold (~608 ms).
-pub const LONG_HOLD_TICKS: u8 = 8;
+use crate::power::Frames;
+
+/// Gap before a click sequence is complete.
+pub const INTER_CLICK_TICKS: u8 = Frames::nearest(Duration::from_millis(380)).short();
+/// Time a button must stay pressed to become a long hold.
+pub const LONG_HOLD_TICKS: u8 = Frames::nearest(Duration::from_millis(608)).short();
 
 /// Local action recognized from a sequence of power-button samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,5 +227,11 @@ mod tests {
         g.reset();
         assert_eq!(g.sample(true).event, None);
         assert_eq!(g.sample(false).event, None);
+    }
+
+    #[test]
+    fn exact_gesture_thresholds_are_preserved() {
+        assert_eq!(INTER_CLICK_TICKS, 5);
+        assert_eq!(LONG_HOLD_TICKS, 8);
     }
 }

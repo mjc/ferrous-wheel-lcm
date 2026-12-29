@@ -2,27 +2,66 @@
 
 #![forbid(unsafe_code)]
 
+use core::time::Duration;
+
 use lcm_core::Telemetry;
+
+/// Target foreground period, including time spent waiting for UART replies.
+const FRAME: Duration = Duration::from_millis(76);
+/// Nominal foreground period in milliseconds for the board clock.
+pub const IDLE_TICK_MS: u32 = {
+    assert!(FRAME.as_secs() == 0 && FRAME.subsec_millis() > 0);
+    FRAME.subsec_millis()
+};
+
+/// Convert physical durations at compile time. Missed polls count samples separately.
+pub(crate) struct Frames(u16);
+
+impl Frames {
+    const fn checked(count: u128) -> Self {
+        assert!(count <= 65_535, "frame count exceeds u16");
+        let [lo, hi, ..] = count.to_le_bytes();
+        Self(u16::from_le_bytes([lo, hi]))
+    }
+
+    pub(crate) const fn nearest(duration: Duration) -> Self {
+        Self::checked((duration.as_nanos() + FRAME.as_nanos() / 2) / FRAME.as_nanos())
+    }
+
+    const fn at_least(duration: Duration) -> Self {
+        Self::checked(duration.as_nanos().div_ceil(FRAME.as_nanos()))
+    }
+
+    pub(crate) const fn count(self) -> u16 {
+        self.0
+    }
+
+    pub(crate) const fn short(self) -> u8 {
+        let [lo, hi] = self.0.to_le_bytes();
+        assert!(hi == 0, "frame count exceeds u8");
+        lo
+    }
+}
 
 /// Number of consecutive fresh parked samples required after button release.
 const SHUTDOWN_HOLD_SAMPLES: u8 = 31;
-/// Target foreground period in milliseconds, including UART waits.
-pub const IDLE_TICK_MS: u32 = 76;
-/// Duration in [`IdleMode::Active`] before entering [`IdleMode::Parked`] (~4 s).
-pub const IDLE_ACTIVE_TICKS: u16 = 53;
-/// Duration in [`IdleMode::Parked`] before entering [`IdleMode::Dozing`] (~2 min).
-pub const IDLE_PARKED_TICKS: u16 = 1_579;
-/// Duration in [`IdleMode::Dozing`] before entering [`IdleMode::ShuttingDown`] (~8 min).
-pub const IDLE_DOZING_TICKS: u16 = 6_304;
-/// Duration of the abortable [`IdleMode::ShuttingDown`] warning before [`IdleMode::Off`] (>= 1 s).
-pub const IDLE_SHUTDOWN_WARN_TICKS: u16 = 14;
+/// Time in Active before entering Parked.
+pub const IDLE_ACTIVE_TICKS: u16 = Frames::nearest(Duration::from_secs(4)).count();
+/// Time in Parked before entering Dozing.
+pub const IDLE_PARKED_TICKS: u16 = Frames::nearest(Duration::from_secs(120)).count();
+/// Time in Dozing before the shutdown warning.
+pub const IDLE_DOZING_TICKS: u16 = IDLE_SHUTDOWN_AT - IDLE_DOZING_AT;
+/// Give the rider at least a second to abort shutdown.
+pub const IDLE_SHUTDOWN_WARN_TICKS: u16 = Frames::at_least(Duration::from_secs(1)).count();
 
 /// Cumulative tick threshold entering [`IdleMode::Parked`].
 pub const IDLE_PARKED_AT: u16 = IDLE_ACTIVE_TICKS;
 /// Cumulative tick threshold entering [`IdleMode::Dozing`] (`51 << 5`, Thumb-1 immediate).
 pub const IDLE_DOZING_AT: u16 = IDLE_PARKED_AT + IDLE_PARKED_TICKS;
 /// Cumulative tick threshold entering [`IdleMode::ShuttingDown`] (`248 << 5`, Thumb-1 immediate).
-pub const IDLE_SHUTDOWN_AT: u16 = IDLE_DOZING_AT + IDLE_DOZING_TICKS;
+// Round down to a 32-frame boundary to retain the Thumb-1 shifted immediate.
+pub const IDLE_SHUTDOWN_AT: u16 =
+    (IDLE_DOZING_AT + Frames::nearest(Duration::from_secs(8 * 60)).count()) & !31;
 /// Cumulative tick threshold entering [`IdleMode::Off`].
 pub const IDLE_OFF_AT: u16 = IDLE_SHUTDOWN_AT + IDLE_SHUTDOWN_WARN_TICKS;
 

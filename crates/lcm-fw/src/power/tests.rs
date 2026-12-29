@@ -478,3 +478,17 @@ fn imu_slot_button_press_resets_from_every_tier() {
         }
     }
 }
+
+#[test]
+fn exact_idle_thresholds_are_preserved() {
+    assert_eq!(IDLE_TICK_MS, 76);
+    assert_eq!(IDLE_ACTIVE_TICKS, 53);
+    assert_eq!(IDLE_PARKED_TICKS, 1_579);
+    assert_eq!(IDLE_DOZING_TICKS, 6_304);
+    assert_eq!(IDLE_SHUTDOWN_WARN_TICKS, 14);
+    assert_eq!(IDLE_PARKED_AT, 53);
+    assert_eq!(IDLE_DOZING_AT, 1_632);
+    assert_eq!(IDLE_SHUTDOWN_AT, 7_936);
+    assert_eq!(IDLE_OFF_AT, 7_950);
+    assert_eq!(SHUTDOWN_HOLD_SAMPLES, 31);
+}

@@ -187,3 +187,9 @@ fn held_pad_does_not_spam_boolean_toggles_and_rate_limits_continuous_values() {
     assert_eq!(cont_dirty, 2);
     assert_eq!(p.status_brightness.get(), initial + 40);
 }
+
+#[test]
+fn exact_menu_thresholds_are_preserved() {
+    assert_eq!(MENU_TIMEOUT_TICKS, 197);
+    assert_eq!(PAD_REPEAT_TICKS, 8);
+}
