@@ -1,10 +1,6 @@
 //! Compact persistent lighting preferences encoded with `vesc-protocol` cursors.
 
-use vesc_protocol::{
-    BeReader,
-    buffer::flag_if,
-    crc16, wire_enum,
-};
+use vesc_protocol::{BeReader, buffer::flag_if, crc16, wire_enum};
 
 use crate::Percent;
 use crate::anim::Effect;

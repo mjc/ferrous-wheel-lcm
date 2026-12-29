@@ -74,11 +74,7 @@ impl TelemetryTracker {
     }
 
     pub(super) const fn fresh_current(&self) -> Option<Telemetry> {
-        if self.misses == 0 {
-            self.current
-        } else {
-            None
-        }
+        if self.misses == 0 { self.current } else { None }
     }
 
     pub(super) fn fresh_input(&self, fallback_pads: impl FnOnce() -> (bool, bool)) -> FreshInput {
