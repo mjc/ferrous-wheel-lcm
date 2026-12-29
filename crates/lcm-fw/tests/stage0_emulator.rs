@@ -582,9 +582,6 @@ struct EmuResult {
     headlight_enables: usize,
     ws2812_writes: usize,
     stage1_led_on_writes: usize,
-    adc_cfgr2: u32,
-    adc_calibrated: bool,
-    adc_enabled: bool,
     adc_reads: usize,
     eeprom_reads: usize,
     eeprom_erases: usize,
@@ -1840,9 +1837,6 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         headlight_enables: st.headlight_enables,
         ws2812_writes: st.ws2812_writes,
         stage1_led_on_writes: st.stage1_led_on_writes,
-        adc_cfgr2: st.adc_cfgr2,
-        adc_calibrated: st.adc_calibrated,
-        adc_enabled: st.adc_enabled,
         adc_reads: st.adc_reads,
         eeprom_reads: st.eeprom_reads,
         eeprom_erases: st.eeprom_erases,
@@ -2554,5 +2548,165 @@ fn unicorn_stage0_one_shot_migration_from_legacy_slot_b() {
         stage0.len(),
         boot_res.stage0_stack_bytes,
         boot_res.stage1_stack_bytes,
+    );
+}
+
+fn build_adv2_bench_stage0_bins() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    static BINS: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
+    BINS.get_or_init(|| {
+        let root = target_root();
+        let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref())
+            .join("lcm-stage0-emu-adv2-bench-cache");
+        for (name, features) in [
+            ("lcm-stage0", "pintv,bench-ota"),
+            ("lcm-stage1-app", "adv2,bench-ota"),
+        ] {
+            let status = Command::new("cargo")
+                .current_dir(&root)
+                .args([
+                    "rustc",
+                    "--locked",
+                    "-p",
+                    "lcm-fw",
+                    "--target",
+                    "thumbv6m-none-eabi",
+                    "--release",
+                    "--no-default-features",
+                    "--features",
+                    features,
+                    "--bin",
+                    name,
+                    "--target-dir",
+                ])
+                .arg(&cache)
+                .args(["--", "-Cllvm-args=-inline-threshold=40"])
+                .status()
+                .expect("run cargo rustc for bench-ota Stage 0 firmware");
+            assert!(status.success(), "failed to build {name} ({features})");
+        }
+        let release = cache.join("thumbv6m-none-eabi/release");
+        for name in ["lcm-stage0", "lcm-stage1-app"] {
+            let status = Command::new("arm-none-eabi-objcopy")
+                .args(["-O", "binary"])
+                .arg(release.join(name))
+                .arg(release.join(format!("{name}.bin")))
+                .status()
+                .expect("run arm-none-eabi-objcopy");
+            assert!(status.success(), "objcopy failed for {name}");
+        }
+        let stage0 = fs::read(release.join("lcm-stage0.bin")).expect("read bench Stage 0");
+        let stage1 = fs::read(release.join("lcm-stage1-app.bin")).expect("read ADV2 bench Stage 1");
+        let stage0_padded = pad_stage0(&stage0);
+        let stage0_padded_path = release.join("lcm-stage0-bench-padded.bin");
+        fs::write(&stage0_padded_path, stage0_padded).expect("write padded bench Stage 0");
+
+        let migrate_cache = cache.join("migrate");
+        let migrate_release = migrate_cache.join("thumbv6m-none-eabi/release");
+        let rustflags = env::var("RUSTFLAGS").unwrap_or_default();
+        let status = Command::new("cargo")
+            .current_dir(&root)
+            .args([
+                "rustc",
+                "--locked",
+                "-p",
+                "lcm-fw",
+                "--target",
+                "thumbv6m-none-eabi",
+                "--release",
+                "--no-default-features",
+                "--features",
+                "pintv",
+                "--bin",
+                "lcm-stage0-migrate-b",
+                "--target-dir",
+            ])
+            .arg(&migrate_cache)
+            .args(["--", "-Cllvm-args=-inline-threshold=40"])
+            .env("LCM_STAGE0_MIGRATE_BIN", &stage0_padded_path)
+            .env(
+                "RUSTFLAGS",
+                format!("{rustflags} --cfg stage0_migrate_image").trim(),
+            )
+            .status()
+            .expect("run bench Slot B migrator cargo rustc");
+        assert!(status.success(), "failed to build bench Slot B migrator");
+        let migrator_bin = migrate_release.join("lcm-stage0-migrate-b.bin");
+        let status = Command::new("arm-none-eabi-objcopy")
+            .args(["-O", "binary"])
+            .arg(migrate_release.join("lcm-stage0-migrate-b"))
+            .arg(&migrator_bin)
+            .status()
+            .expect("run arm-none-eabi-objcopy for bench Slot B migrator");
+        assert!(status.success(), "objcopy failed for bench Slot B migrator");
+        let migrator_b = fs::read(migrator_bin).expect("read bench Slot B migrator");
+        (stage0, stage1, migrator_b)
+    })
+    .clone()
+}
+
+#[test]
+fn unicorn_stage0_adv2_bench_ota_slot_b_cutover_and_re_ota_without_refloat() {
+    let (stage0, stage1, migrator_b) = build_adv2_bench_stage0_bins();
+    let stage0_padded = pad_stage0(&stage0);
+    let slot_b_off = (LEGACY_SLOT_B_BASE - ROM) as usize;
+    assert!(migrator_b.len() <= 3968);
+
+    // Step 1: Legacy unprotected loader boots Slot B migrator (embedding bench-ota Stage 0).
+    let mut legacy_flash = [0xffu8; FLASH_SIZE];
+    legacy_flash[..STAGE0_SIZE].fill(0x55);
+    legacy_flash[slot_b_off..slot_b_off + migrator_b.len()].copy_from_slice(&migrator_b);
+    let mig_res = run_unicorn(&legacy_flash, EmuConfig::migrator_b());
+    assert_eq!(mig_res.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(&mig_res.flash[..STAGE0_SIZE], &stage0_padded);
+
+    // Step 2: SYSRESETREQ enters bench-ota Stage 0 with no app -> auto-downloads adv2,bench-ota v1.
+    let app_v1 =
+        package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
+    let app_v2 =
+        package_stage0_app(ImageVersion::try_new(2).unwrap(), &stage1).expect("package v2");
+    let mut cfg_v1 = EmuConfig::stage0_cold_boot();
+    cfg_v1.reset_csr = rcc::CSR_SFTRSTF;
+    cfg_v1.hold_ms = 0;
+    cfg_v1.allow_flash_writes = true;
+    cfg_v1.sender_image = Some(app_v1);
+    let res_v1 = run_unicorn(&mig_res.flash, cfg_v1);
+    assert_stage1_running_cleanly(&res_v1);
+    assert_eq!(res_v1.confirms, vec![1, 1, 1]);
+    assert_eq!(
+        verify_app(res_v1.flash[STAGE0_SIZE..].try_into().unwrap()),
+        Some(ImageVersion::try_new(1).unwrap())
+    );
+
+    // Step 3: Bridge-only ESC (no Refloat telemetry ever received!) sends ENTER_OTA_FRAME on poll 1.
+    let mut cfg_enter = EmuConfig::stage0_cold_boot();
+    cfg_enter.hold_ms = 0;
+    cfg_enter.stop_after_refloat_polls = None;
+    cfg_enter.inject_enter_ota_at_poll = Some(1);
+    let res_enter = run_unicorn(&res_v1.flash, cfg_enter);
+    assert_eq!(res_enter.stop_reason, Some(StopReason::SysResetReq));
+    assert!(res_enter.stage1_entered);
+    assert_eq!(res_enter.refloat_polls, 1);
+
+    // Step 4: SYSRESETREQ into bench-ota Stage 0 -> upgrades v1 -> v2 cleanly.
+    let mut cfg_v2 = EmuConfig::stage0_cold_boot();
+    cfg_v2.reset_csr = rcc::CSR_SFTRSTF;
+    cfg_v2.hold_ms = 0;
+    cfg_v2.allow_flash_writes = true;
+    cfg_v2.sender_image = Some(app_v2);
+    let res_v2 = run_unicorn(&res_enter.flash, cfg_v2);
+    assert_stage1_running_cleanly(&res_v2);
+    assert_eq!(res_v2.confirms, vec![2, 2, 2]);
+    assert_eq!(
+        verify_app(res_v2.flash[STAGE0_SIZE..].try_into().unwrap()),
+        Some(ImageVersion::try_new(2).unwrap())
+    );
+
+    println!(
+        "[unicorn_adv2_bench_cutover] Slot B migrator={} B -> bench Stage0={} B -> adv2,bench-ota v1 ({} B) -> ENTER_OTA (no Refloat) -> v2 (stage0_stack={} B, stage1_stack={} B)",
+        migrator_b.len(),
+        stage0.len(),
+        stage1.len(),
+        res_v2.stage0_stack_bytes,
+        res_v2.stage1_stack_bytes,
     );
 }

@@ -2,6 +2,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=budget.ld");
     println!("cargo:rerun-if-changed=lcm.ld");
+    println!("cargo:rerun-if-env-changed=LCM_STAGE0_MIGRATE_BIN");
     if std::env::var("TARGET").as_deref() == Ok("thumbv6m-none-eabi") {
         let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         println!("cargo:rustc-link-arg-bin=lcm-size=-T{dir}/budget.ld");
