@@ -508,7 +508,7 @@ fn stage1_app_allows_rcc_and_data_eeprom_but_rejects_bricking_controls() {
     const STAGE1_BASE: u32 = lcm_protocol::stage0::APP_BASE;
     const FLASH_ECR: u32 = FLASH_CTRL_BASE + hk32f030m::regs::flash::ECR;
 
-    // RCC_APB2ENR gate, FLASH_KEYR unlock keys, FLASH_ECR EEPROM modes (0x02/0x04),
+    // RCC_APB2ENR gate (+0x18), FLASH_KEYR unlock keys, FLASH_ECR EEPROM modes (0x02/0x04),
     // and FLASH_CR RMW setting CR_STRT (0x40) / CR_LOCK (0x80) are permitted.
     let allowed = build_thumb_image(
         STAGE1_BASE,
@@ -516,7 +516,7 @@ fn stage1_app_allows_rcc_and_data_eeprom_but_rejects_bricking_controls() {
         &[
             0x4805, // ldr r0, [pc, #20] -> RCC_BASE
             0x2101, // movs r1, #1
-            0x6101, // str r1, [r0, #0x10] (RCC_BASE + 0x10)
+            0x6181, // str r1, [r0, #0x18] (RCC_APB2ENR)
             0x4a05, // ldr r2, [pc, #20] -> FLASH_ECR
             0x2302, // movs r3, #2 (ECR_EEPROM_ER)
             0x6013, // str r3, [r2, #0]
@@ -530,6 +530,48 @@ fn stage1_app_allows_rcc_and_data_eeprom_but_rejects_bricking_controls() {
         &[RCC_BASE, FLASH_ECR, FLASH_CR, OPT_KEY1, OPT_KEY2],
     );
     verify_binary(Policy::Stage1App, STAGE1_BASE, &allowed).unwrap();
+
+    // Writing RCC_CR (+0x00) or RCC_APB1RSTR (+0x10) is forbidden in Stage1App.
+    let rcc_cr_write = build_thumb_image(
+        STAGE1_BASE,
+        None,
+        &[0x4801, 0x2101, 0x6001, 0xe7fe],
+        &[RCC_BASE],
+    );
+    assert!(matches!(
+        verify_binary(Policy::Stage1App, STAGE1_BASE, &rcc_cr_write),
+        Err(AuditError::ForbiddenAppPeripheralWrite {
+            peripheral: AppPeripheral::Rcc,
+            ..
+        })
+    ));
+
+    // Writing FLASH_ACR (+0x00) is forbidden in Stage1App.
+    let flash_acr_write = build_thumb_image(
+        STAGE1_BASE,
+        None,
+        &[0x4801, 0x2101, 0x6001, 0xe7fe],
+        &[FLASH_CTRL_BASE],
+    );
+    assert!(matches!(
+        verify_binary(Policy::Stage1App, STAGE1_BASE, &flash_acr_write),
+        Err(AuditError::ForbiddenAppPeripheralWrite {
+            peripheral: AppPeripheral::FlashCtrl,
+            ..
+        })
+    ));
+
+    // Unknown register store to FLASH_CR is also forbidden in Standalone.
+    let standalone_unknown_flash_cr = build_thumb_image(
+        FLASH_BASE,
+        None,
+        &[0x4801, 0x6101, 0xe7fe, 0x46c0],
+        &[FLASH_CTRL_BASE],
+    );
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &standalone_unknown_flash_cr),
+        Err(AuditError::ForbiddenFlashCrOptionBits { .. })
+    ));
 
     let option_bytes = build_thumb_image(STAGE1_BASE, None, &[0x4800, 0xe7fe], &[OPT_BYTES_BASE]);
     assert!(matches!(

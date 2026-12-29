@@ -182,6 +182,15 @@ fn stage0_commands_parse_and_audit_options_select_migrate_slot() {
         vec![
             "lcm-flash",
             "stage0",
+            "migrate-export",
+            "1",
+            "migrate-a.bin",
+            "migrate-b.bin",
+            "migrate.lcm",
+        ],
+        vec![
+            "lcm-flash",
+            "stage0",
             "bundle",
             "loader.bin",
             "7",
@@ -278,5 +287,56 @@ fn stage0_export_and_bundle_are_offline_validated_and_never_overwrite() -> Resul
         ImageVersion::try_new(7).unwrap()
     );
     assert!(dispatch(bundle_args()?.command).is_err());
+
+    // Audit --stage1 rejects packaged 13,824-byte .lcm (must audit raw Stage 1 body <= 13,696 B).
+    let audit_packaged = Cli::try_parse_from([
+        PathBuf::from("lcm-flash"),
+        "audit".into(),
+        "--stage1".into(),
+        export_path.clone(),
+    ])?;
+    assert!(dispatch(audit_packaged.command).is_err());
+
+    // Stage 0 migrator export validates slot binding and rejects swapped Slot A / Slot B migrators.
+    let mut mig_a = dual_slot::test_image(slot_base(0), *dual_slot::APP_MARKER, 256);
+    mig_a.extend_from_slice(lcm_protocol::stage0::STAGE0_MARKER);
+    let mut mig_b = dual_slot::test_image(slot_base(1), *dual_slot::APP_MARKER, 256);
+    mig_b.extend_from_slice(lcm_protocol::stage0::STAGE0_MARKER);
+    let mig_a_path = dir.path().join("mig-a.bin");
+    let mig_b_path = dir.path().join("mig-b.bin");
+    let mig_lcm_path = dir.path().join("migrate.lcm");
+    fs::write(&mig_a_path, &mig_a)?;
+    fs::write(&mig_b_path, &mig_b)?;
+    let audit_wrong_slot = Cli::try_parse_from([
+        PathBuf::from("lcm-flash"),
+        "audit".into(),
+        "--migrate".into(),
+        "--migrate-slot".into(),
+        "0".into(),
+        mig_b_path.clone(),
+    ])?;
+    assert!(dispatch(audit_wrong_slot.command).is_err());
+    let export_swapped = Cli::try_parse_from([
+        PathBuf::from("lcm-flash"),
+        "stage0".into(),
+        "migrate-export".into(),
+        "11".into(),
+        mig_b_path.clone(),
+        mig_a_path.clone(),
+        mig_lcm_path.clone(),
+    ])?;
+    assert!(dispatch(export_swapped.command).is_err());
+    assert!(!mig_lcm_path.exists());
+    let export_mig = Cli::try_parse_from([
+        PathBuf::from("lcm-flash"),
+        "stage0".into(),
+        "migrate-export".into(),
+        "11".into(),
+        mig_a_path,
+        mig_b_path,
+        mig_lcm_path.clone(),
+    ])?;
+    dispatch(export_mig.command)?;
+    assert_eq!(fs::read(&mig_lcm_path)?.len(), 8192);
     Ok(())
 }

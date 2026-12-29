@@ -238,9 +238,13 @@ fn run_stage0(root: &Path) -> Result<(), String> {
     }
     let stage0_bin = stage0_pintv_bin.ok_or_else(|| "missing PintV Stage 0 image".to_owned())?;
     let stage1_bin = stage1_pintv_bin.ok_or_else(|| "missing PintV Stage 1 image".to_owned())?;
+    let migrate_a_bin = release.join("lcm-stage0-migrate-pintv.bin");
+    let migrate_b_bin = release.join("lcm-stage0-migrate-b-pintv.bin");
     let exported_lcm = release.join("lcm-stage0-pintv-v1.lcm");
+    let migrate_lcm = release.join("lcm-stage0-migrate-pintv-v1.lcm");
     let bundle_bin = release.join("lcm-stage0-pintv-v1-stlink.bin");
     let _ = fs::remove_file(&exported_lcm);
+    let _ = fs::remove_file(&migrate_lcm);
     let _ = fs::remove_file(&bundle_bin);
     command_status(
         Command::new(cargo_program())
@@ -250,6 +254,16 @@ fn run_stage0(root: &Path) -> Result<(), String> {
             .args(["--", "stage0", "export", "1"])
             .arg(&stage1_bin)
             .arg(&exported_lcm),
+    )?;
+    command_status(
+        Command::new(cargo_program())
+            .current_dir(root)
+            .args(["run", "--locked", "-p", "lcm-flash", "--target-dir"])
+            .arg(&target_dir)
+            .args(["--", "stage0", "migrate-export", "1"])
+            .arg(&migrate_a_bin)
+            .arg(&migrate_b_bin)
+            .arg(&migrate_lcm),
     )?;
     command_status(
         Command::new(cargo_program())

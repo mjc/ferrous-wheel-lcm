@@ -158,17 +158,35 @@ pub fn update_stage0(
         "bridge rejected CMD_STAGE0_ARM: {ack:02x?}"
     );
     let mut reboot_attempts = 0u8;
+    let mut last_enter_ota: Option<Instant> = None;
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
         let status = Stage0BridgeStatus::parse(
             &exchange(&mut session, &[CMD_STAGE0_STATUS]).context("CMD_STAGE0_STATUS")?,
         )?;
+        let enter_ready =
+            last_enter_ota.is_none_or(|sent| sent.elapsed() >= Duration::from_millis(1_500));
         if trigger_reboot
             && status.state == BridgeOtaState::Armed
             && status.pages_sent == 0
             && reboot_attempts < 6
+            && enter_ready
         {
-            let _ = exchange(&mut session, &[CMD_STAGE0_ENTER_OTA]);
+            match exchange(&mut session, &[CMD_STAGE0_ENTER_OTA]) {
+                Ok(ack) if ack == [CMD_STAGE0_ENTER_OTA, 0] => {
+                    eprintln!(
+                        "Queued Stage 0 recovery trigger ({}/6)...",
+                        reboot_attempts + 1
+                    );
+                }
+                Ok(ack) => {
+                    eprintln!("Bridge rejected CMD_STAGE0_ENTER_OTA: {ack:02x?}");
+                }
+                Err(err) => {
+                    eprintln!("CMD_STAGE0_ENTER_OTA exchange failed: {err}");
+                }
+            }
+            last_enter_ota = Some(Instant::now());
             reboot_attempts += 1;
         }
         match status.state {

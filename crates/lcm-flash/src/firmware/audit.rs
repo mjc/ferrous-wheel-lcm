@@ -100,16 +100,26 @@ use crate::chip::{
     OPT_BYTES_WORD_END, OPT_KEY1, OPT_KEY2, RCC_BASE, RCC_END, SWD_AFRH_MASK, SWD_MOD_MASK,
     SWD_MODER_AF, SWD_OTYPE_MASK, SYSCFG_BASE, SYSCFG_END, VECTORS_LEN, overlaps_u32,
 };
-use hk32f030m::regs::flash;
+use hk32f030m::regs::{flash, rcc};
 use std::fmt;
 use vesc_protocol::LeReader;
 
 /// `FLASH_CR` bits permitted in [`Policy::Stage1App`] for data EEPROM erase/lock.
 const STAGE1_ALLOWED_FLASH_CR_BITS: u32 = flash::CR_STRT | flash::CR_LOCK;
+/// `FLASH_KEYR` (`0x4002_2004`) address.
+const FLASH_KEYR: u32 = FLASH_CTRL_BASE + flash::KEYR;
+/// `FLASH_SR` (`0x4002_200C`) address.
+const FLASH_SR: u32 = FLASH_CTRL_BASE + flash::SR;
+/// `FLASH_AR` (`0x4002_2014`) address.
+const FLASH_AR: u32 = FLASH_CTRL_BASE + flash::AR;
 /// `FLASH_ECR` (`0x4002_2070`) address.
 const FLASH_ECR: u32 = FLASH_CTRL_BASE + flash::ECR;
 /// `FLASH_ECR` bits permitted in [`Policy::Stage1App`] (data EEPROM only; excludes main-flash `ECR_BPG`).
 const STAGE1_ALLOWED_FLASH_ECR_BITS: u32 = flash::ECR_EEPROM_ER | flash::ECR_EEPROM_BPG;
+/// `RCC_AHBENR` (`0x4002_1014`) address.
+const RCC_AHBENR: u32 = RCC_BASE + rcc::AHBENR;
+/// `RCC_APB2ENR` (`0x4002_1018`) address.
+const RCC_APB2ENR: u32 = RCC_BASE + rcc::APB2ENR;
 
 /// STM32F4 Option Byte unlock keys (defensively forbidden in all policies).
 const STM32F4_OPT_KEY1: u32 = 0x0819_2a3b;
@@ -1020,7 +1030,12 @@ fn check_store(
                 let offending_raw = match val {
                     KnownValue::Constant(v) => v,
                     KnownValue::ModifiedRegister(rmw) => rmw.forced_ones,
-                    KnownValue::Unknown => 0,
+                    KnownValue::Unknown => {
+                        return Err(AuditError::ForbiddenFlashCrOptionBits {
+                            pc,
+                            bits: FlashCrOptionBits::all(),
+                        });
+                    }
                 };
                 let bits = FlashCrOptionBits::from_bits_truncate(offending_raw);
                 if !bits.is_empty() {
@@ -1067,6 +1082,20 @@ fn check_store(
 
 fn check_stage1_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Result<(), AuditError> {
     check_standalone_gpio_store(pc, addr, end, val)?;
+    if overlaps_u32(addr, end, FLASH_CTRL_BASE, FLASH_CTRL_END) {
+        let allowed_reg = addr == FLASH_KEYR
+            || addr == FLASH_SR
+            || addr == FLASH_CR
+            || addr == FLASH_AR
+            || addr == FLASH_ECR;
+        if !allowed_reg || end != addr + 4 {
+            return Err(AuditError::ForbiddenAppPeripheralWrite {
+                peripheral: AppPeripheral::FlashCtrl,
+                pc,
+                addr,
+            });
+        }
+    }
     if overlaps_u32(addr, end, FLASH_ECR, FLASH_ECR + 4) {
         let disallowed = match val {
             KnownValue::Constant(v) => (v & !STAGE1_ALLOWED_FLASH_ECR_BITS) != 0,
@@ -1083,6 +1112,15 @@ fn check_stage1_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Resu
                 addr,
             });
         }
+    }
+    if overlaps_u32(addr, end, RCC_BASE, RCC_END)
+        && ((addr != RCC_AHBENR && addr != RCC_APB2ENR) || end != addr + 4)
+    {
+        return Err(AuditError::ForbiddenAppPeripheralWrite {
+            peripheral: AppPeripheral::Rcc,
+            pc,
+            addr,
+        });
     }
     if overlaps_u32(addr, end, SYSCFG_BASE, SYSCFG_END) {
         return Err(AuditError::ForbiddenAppPeripheralWrite {

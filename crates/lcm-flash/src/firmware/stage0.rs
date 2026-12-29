@@ -2,12 +2,18 @@
 
 use crate::chip::{FLASH_BASE, FLASH_SIZE};
 use crate::firmware::audit::{self, Policy};
+use crate::firmware::dual_slot::{APP_MARKER, CODE_OFFSET};
 use anyhow::{Context, Result, ensure};
 use hk32f030m::{INITIAL_MSP, VECTORS_LEN};
+use lcm_protocol::recovery::{
+    APP_BODY_SIZE as LEGACY_APP_BODY_SIZE, SlotId, Slots, VerifiedImages, package_slot,
+};
 use lcm_protocol::stage0::{
     APP_BASE, APP_BODY_SIZE, APP_SLOT_SIZE, ImageVersion, STAGE0_MARKER, STAGE0_SIZE,
-    package_stage0_app, verify_app,
+    STAGE1_APP_MARKER, package_stage0_app, verify_app,
 };
+
+const MIN_CODE_LEN: usize = CODE_OFFSET + 2;
 
 /// IEEE 802.3 CRC-32 used by the Rev 3 staging bridge.
 #[must_use]
@@ -23,41 +29,106 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Validate a raw Stage 0 loader binary before bundling or installation.
-pub fn validate_stage0_loader(raw: &[u8]) -> Result<()> {
+fn validate_role_vectors(
+    raw: &[u8],
+    base: u32,
+    max_len: usize,
+    marker: &[u8; 8],
+    label: &str,
+) -> Result<()> {
     ensure!(
-        !raw.is_empty() && raw.len() <= STAGE0_SIZE,
-        "Stage 0 loader must contain 1..={STAGE0_SIZE} bytes (got {})",
+        (MIN_CODE_LEN..=max_len).contains(&raw.len()),
+        "{label} must contain {MIN_CODE_LEN}..={max_len} bytes (got {})",
         raw.len()
     );
     ensure!(
-        raw.len() >= VECTORS_LEN + STAGE0_MARKER.len(),
-        "Stage 0 loader is too short for its marker"
-    );
-    ensure!(
-        &raw[VECTORS_LEN..VECTORS_LEN + STAGE0_MARKER.len()] == STAGE0_MARKER,
-        "Stage 0 loader marker is missing at offset {VECTORS_LEN}"
+        raw.get(VECTORS_LEN..CODE_OFFSET) == Some(marker.as_slice()),
+        "{label} marker mismatch at offset {VECTORS_LEN}"
     );
     let msp = u32::from_le_bytes(raw[..4].try_into().context("truncated initial MSP")?);
-    let reset = u32::from_le_bytes(raw[4..8].try_into().context("truncated reset vector")?);
     ensure!(
         msp == INITIAL_MSP,
-        "invalid initial MSP {msp:#010x}, expected {INITIAL_MSP:#010x}"
+        "invalid {label} initial MSP {msp:#010x}, expected {INITIAL_MSP:#010x}"
     );
-    let target = reset & !1;
-    ensure!(
-        reset & 1 == 1
-            && (FLASH_BASE + u32::try_from(VECTORS_LEN)?..FLASH_BASE + u32::try_from(STAGE0_SIZE)?)
-                .contains(&target),
-        "invalid Stage 0 reset vector {reset:#010x}"
-    );
+    let code_start = base
+        .checked_add(u32::try_from(CODE_OFFSET)?)
+        .context("code start overflow")?;
+    let code_end = base
+        .checked_add(u32::try_from(raw.len() - 2)?)
+        .context("code end overflow")?;
+    for (idx, chunk) in raw[4..VECTORS_LEN].as_chunks::<4>().0.iter().enumerate() {
+        let vec = u32::from_le_bytes(*chunk);
+        let target = vec & !1;
+        ensure!(
+            vec & 1 == 1 && (code_start..=code_end).contains(&target),
+            "invalid {label} vector entry {} ({vec:#010x}, expected Thumb in {code_start:#010x}..={code_end:#010x})",
+            idx + 1
+        );
+    }
+    Ok(())
+}
+
+/// Validate a raw Stage 0 loader binary before bundling or installation.
+pub fn validate_stage0_loader(raw: &[u8]) -> Result<()> {
+    validate_role_vectors(
+        raw,
+        FLASH_BASE,
+        STAGE0_SIZE,
+        STAGE0_MARKER,
+        "Stage 0 loader",
+    )?;
     audit::verify_binary(Policy::Standalone, FLASH_BASE, raw)?;
     Ok(())
 }
 
+/// Validate a raw Stage 1 + App binary linked at `stage0::APP_BASE`.
+pub fn validate_stage1_app(raw: &[u8]) -> Result<()> {
+    validate_role_vectors(
+        raw,
+        APP_BASE,
+        APP_BODY_SIZE,
+        STAGE1_APP_MARKER,
+        "Stage 1 + App",
+    )?;
+    audit::verify_binary(Policy::Stage1App, APP_BASE, raw)?;
+    Ok(())
+}
+
+/// Validate a one-shot legacy slot migrator linked at `slot.base()`.
+pub fn validate_migrator(slot: SlotId, raw: &[u8]) -> Result<()> {
+    let label = match slot {
+        SlotId::A => "Slot A migrator",
+        SlotId::B => "Slot B migrator",
+    };
+    validate_role_vectors(raw, slot.base(), LEGACY_APP_BODY_SIZE, APP_MARKER, label)?;
+    // Verify the embedded Stage 0 binary is present inside `.rodata` (not all-0xff).
+    let has_stage0_marker = raw
+        .windows(STAGE0_MARKER.len())
+        .any(|window| window == STAGE0_MARKER);
+    ensure!(
+        has_stage0_marker,
+        "{label} does not contain an embedded Stage 0 loader marker (`PVSTG003`)"
+    );
+    audit::verify_binary(Policy::Standalone, slot.base(), raw)?;
+    Ok(())
+}
+
+/// Validate and package both legacy slot migrators into an 8,192-byte legacy `.lcm` payload.
+pub fn package_migrator_slots(version: ImageVersion, a: &[u8], b: &[u8]) -> Result<Slots> {
+    validate_migrator(SlotId::A, a)?;
+    validate_migrator(SlotId::B, b)?;
+    let slot_a = package_slot(SlotId::A, version, a)
+        .ok_or_else(|| anyhow::anyhow!("failed to package Slot A migrator"))?;
+    let slot_b = package_slot(SlotId::B, version, b)
+        .ok_or_else(|| anyhow::anyhow!("failed to package Slot B migrator"))?;
+    let slots: Slots = [slot_a, slot_b];
+    VerifiedImages::verify(&slots).context("packaged migrator slots failed verification")?;
+    Ok(slots)
+}
+
 /// Audit and package a Stage 1 + App body into the 13,824-byte Rev 3 slot.
 pub fn package_app(version: ImageVersion, raw_stage1: &[u8]) -> Result<[u8; APP_SLOT_SIZE]> {
-    audit::verify_binary(Policy::Stage1App, APP_BASE, raw_stage1)?;
+    validate_stage1_app(raw_stage1)?;
     let slot = package_stage0_app(version, raw_stage1).context("package Stage 1 application")?;
     ensure!(
         verify_app(&slot) == Some(version),

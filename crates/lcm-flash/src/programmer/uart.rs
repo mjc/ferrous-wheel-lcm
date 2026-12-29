@@ -104,6 +104,7 @@ pub fn transfer_stage0(
     let deadline = Instant::now() + timeout;
     let mut window = [0u8; stage0::CONFIRM_LEN];
     let mut response = [0u8; stage0::RESPONSE_LEN];
+    let mut served_pages = [false; stage0::APP_SLOT_SIZE / hk32f030m::PAGE_SIZE];
     while Instant::now() < deadline {
         window.rotate_left(1);
         match port.read_exact(&mut window[stage0::CONFIRM_LEN - 1..]) {
@@ -123,23 +124,33 @@ pub fn transfer_stage0(
         let Some(payload) = vesc_protocol::parse_short_frame(request) else {
             continue;
         };
-        if let Some(Stage0WireEvent::Confirm { version: confirmed }) =
-            stage0::decode_request_payload(payload)
-        {
-            ensure!(
-                confirmed == version,
-                "Stage 0 confirmed version {}, expected {}",
-                confirmed.get(),
-                version.get()
-            );
-            return Ok(());
-        }
-        if sender.respond(request, &mut response).unwrap_or(false) {
-            window.fill(0);
-            port.write_all(&response)
-                .context("failed writing Stage 0 page response")?;
-            port.flush()
-                .context("failed flushing Stage 0 page response")?;
+        let Some(event) = stage0::decode_request_payload(payload) else {
+            continue;
+        };
+        match event {
+            Stage0WireEvent::Confirm { version: confirmed } => {
+                if !served_pages.iter().all(|&sent| sent) {
+                    window.fill(0);
+                    continue;
+                }
+                ensure!(
+                    confirmed == version,
+                    "Stage 0 confirmed version {}, expected {}",
+                    confirmed.get(),
+                    version.get()
+                );
+                return Ok(());
+            }
+            Stage0WireEvent::Request { page, .. } => {
+                if sender.respond(request, &mut response).unwrap_or(false) {
+                    window.fill(0);
+                    port.write_all(&response)
+                        .context("failed writing Stage 0 page response")?;
+                    port.flush()
+                        .context("failed flushing Stage 0 page response")?;
+                    served_pages[usize::from(page.as_u8())] = true;
+                }
+            }
         }
     }
     bail!("no verified Stage 0 installation confirmation before timeout")
@@ -257,18 +268,19 @@ mod stage0_tests {
 
     #[test]
     fn stage0_transfer_exchanges_all_pages_and_verified_confirmation() {
-        let mut body = vec![0xff; VECTORS_LEN + 2];
+        let mut body = vec![0xff; VECTORS_LEN + 16];
         body[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
         body[4..8].copy_from_slice(
-            &(stage0::APP_BASE + u32::try_from(VECTORS_LEN + 1).unwrap()).to_le_bytes(),
+            &(stage0::APP_BASE + u32::try_from(VECTORS_LEN + 8 + 1).unwrap()).to_le_bytes(),
         );
-        body[VECTORS_LEN..].copy_from_slice(&[0xfe, 0xe7]);
+        body[VECTORS_LEN..VECTORS_LEN + 8].copy_from_slice(stage0::STAGE1_APP_MARKER);
+        body[VECTORS_LEN + 8..VECTORS_LEN + 10].copy_from_slice(&[0xfe, 0xe7]);
         let version = stage0::ImageVersion::try_new(9).unwrap();
         let image = stage0::package_stage0_app(version, &body).unwrap();
         let request_count = Arc::new(AtomicUsize::new(0));
         let mut noise = VecDeque::new();
-        // Inject a corrupt frame that starts with [2, 11] and a spoofed Confirm payload
-        // with bad CRC; transfer_stage0 must skip both without aborting or falsely succeeding.
+        // Inject a corrupt frame, a spoofed Confirm with bad CRC, AND a valid-CRC premature Confirm
+        // before any pages have been served; transfer_stage0 must ignore all three.
         let mut bad_confirm = [0u8; stage0::CONFIRM_LEN];
         bad_confirm[0] = 2;
         bad_confirm[1] = 11;
@@ -276,8 +288,11 @@ mod stage0_tests {
         bad_confirm[8] = stage0::DONE_PAGE_INDEX;
         bad_confirm[9..13].copy_from_slice(&version.get().to_le_bytes());
         bad_confirm[15] = 3; // CRC left zeroed (invalid)
+        let mut premature_confirm = bad_confirm;
+        assert!(vesc_protocol::seal_short_frame(&mut premature_confirm));
         noise.extend([0x02, 0x0b, 0xff, 0x00]);
         noise.extend(bad_confirm);
+        noise.extend(premature_confirm);
         let loopback = Loopback {
             transfer: Stage0Transfer::new(None),
             flash: Flash([0xff; stage0::APP_SLOT_SIZE]),

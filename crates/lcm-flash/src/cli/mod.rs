@@ -155,11 +155,7 @@ fn dispatch(command: Command) -> Result<()> {
 fn run_audit(args: &AuditArgs) -> Result<()> {
     if args.stage1 {
         let raw = read_file(&args.image)?;
-        audit::verify_binary(
-            audit::Policy::Stage1App,
-            lcm_protocol::stage0::APP_BASE,
-            &raw,
-        )?;
+        firmware::stage0::validate_stage1_app(&raw)?;
         println!(
             "Stage 1 + App audit passed ({} bytes). SHA-256 {}",
             raw.len(),
@@ -169,7 +165,7 @@ fn run_audit(args: &AuditArgs) -> Result<()> {
         let slot = SlotId::try_from_u8(args.migrate_slot.or(args.slot).unwrap_or(0))
             .context("migrate slot must be 0 or 1")?;
         let raw = read_file(&args.image)?;
-        audit::verify_binary(audit::Policy::Standalone, slot.base(), &raw)?;
+        firmware::stage0::validate_migrator(slot, &raw)?;
         println!(
             "Migrator audit passed at {:#010x} ({} bytes). SHA-256 {}",
             slot.base(),

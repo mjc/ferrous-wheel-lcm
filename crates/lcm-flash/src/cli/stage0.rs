@@ -30,6 +30,17 @@ pub enum Stage0Command {
         /// New `.lcm` output file.
         output: PathBuf,
     },
+    /// Export an audited 8,192-byte legacy `.lcm` containing Slot A and Slot B migrators.
+    MigrateExport {
+        /// New non-zero legacy slot version (newer than the currently installed slots).
+        version: u32,
+        /// One-shot migrator binary linked at legacy Slot A (`0x0800_2000`).
+        migrate_a: PathBuf,
+        /// One-shot migrator binary linked at legacy Slot B (`0x0800_3000`).
+        migrate_b: PathBuf,
+        /// New legacy `.lcm` output file.
+        output: PathBuf,
+    },
     /// Build a validated 16 KiB first-install image containing Stage 0 and its app.
     Bundle {
         /// Raw Rev 3 Stage 0 loader binary.
@@ -85,6 +96,30 @@ pub(crate) fn run(args: Stage0Args) -> Result<()> {
             println!(
                 "Exported {} bytes for v{} to {}",
                 image.len(),
+                version.get(),
+                output.display()
+            );
+        }
+        Stage0Command::MigrateExport {
+            version,
+            migrate_a,
+            migrate_b,
+            output,
+        } => {
+            let version =
+                ImageVersion::try_new(version).context("image version must be non-zero")?;
+            let a = std::fs::read(&migrate_a)
+                .with_context(|| format!("read {}", migrate_a.display()))?;
+            let b = std::fs::read(&migrate_b)
+                .with_context(|| format!("read {}", migrate_b.display()))?;
+            let slots = stage0::package_migrator_slots(version, &a, &b)?;
+            let mut combined = Vec::with_capacity(slots[0].len() + slots[1].len());
+            combined.extend_from_slice(&slots[0]);
+            combined.extend_from_slice(&slots[1]);
+            programmer::save_new_file(&output, &combined)?;
+            println!(
+                "Exported {} bytes of audited migrator slots for v{} to {}",
+                combined.len(),
                 version.get(),
                 output.display()
             );
