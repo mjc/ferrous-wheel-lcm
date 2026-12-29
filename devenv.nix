@@ -20,37 +20,23 @@
     doCheck = false;
   };
 in {
-  # The pinned `cargo vesc` accepts only its listed short commands. This local
-  # dispatcher adds LCM while forwarding the existing commands unchanged.
+  # Extend the pinned Cargo subcommand only in this checkout.
   scripts.cargo-vesc.exec = ''
     if [ "$#" -gt 0 ] && [ "$1" = vesc ]; then
       shift
     fi
-
-    if [ "$#" -eq 0 ]; then
-      exec cargo vescpkg --help
+    if [ "$#" -gt 0 ] && [ "$1" = lcm ]; then
+      shift
+      export CARGO_VESC_LCM=1
+      exec cargo run --quiet --locked -p lcm-flash -- "$@"
     fi
-
-    case "$1" in
-      lcm)
-        shift
-        exec cargo run --locked -p lcm-flash -- "$@"
-        ;;
-      test)
-        shift
-        exec cargo test "$@"
-        ;;
-      --local)
-        if [ "$#" -eq 3 ] && [ "$3" = --help ]; then
-          exec cargo vescpkg "$@"
-        fi
-        printf '%s\n' 'cargo vesc: usage: cargo vesc --local <namespace> --help (help only)' >&2
-        exit 2
-        ;;
-      *)
-        exec cargo vescpkg "$@"
-        ;;
-    esac
+    upstream="${cargo-vescpkg}/bin/cargo-vesc"
+    if [ "$#" -eq 1 ] && { [ "$1" = --help ] || [ "$1" = -h ]; }; then
+      "$upstream" vesc "$@"
+      printf '\n  cargo vesc lcm update --help        package or install LCM firmware\n'
+      exit 0
+    fi
+    exec "$upstream" vesc "$@"
   '';
 
   packages = [

@@ -17,7 +17,7 @@ use std::process::ExitCode;
 #[derive(Debug, Parser)]
 #[command(
     name = "lcm-flash",
-    bin_name = "lcm-flash",
+    bin_name = if std::env::var_os("CARGO_VESC_LCM").is_some() { "cargo vesc lcm" } else { "lcm-flash" },
     version,
     about = "HK32F030MF4P6 LCM programmer, static safety auditor, factory image builder, and OTA updater. Isolate motor and charger before SWD access.",
     arg_required_else_help = true

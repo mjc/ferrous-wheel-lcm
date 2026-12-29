@@ -298,3 +298,20 @@ fn only_current_update_workflows_are_exposed() {
         assert!(!run(args).status.success(), "{args:?}");
     }
 }
+
+#[test]
+fn update_help_uses_the_invoked_command() {
+    for (via_cargo, name) in [(false, "lcm-flash"), (true, "cargo vesc lcm")] {
+        let mut tool = lcm_flash();
+        if via_cargo {
+            tool.env("CARGO_VESC_LCM", "1");
+        } else {
+            tool.env_remove("CARGO_VESC_LCM");
+        }
+        let out = tool.args(["update", "export", "--help"]).output().unwrap();
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(&format!("Usage: {name} update export "))
+        );
+    }
+}
