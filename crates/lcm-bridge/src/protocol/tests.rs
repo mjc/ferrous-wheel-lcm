@@ -28,62 +28,62 @@ fn parses_all_valid_commands_and_rejects_malformed_inputs() {
     }
 }
 #[test]
-fn parses_stage0_commands_and_rejects_malformed_inputs() {
+fn parses_update_commands_and_rejects_malformed_inputs() {
     assert_eq!(
-        Command::parse(&[CMD_STAGE0_BEGIN]),
-        Some(Command::Stage0(Stage0Command::Begin))
+        Command::parse(&[CMD_UPDATE_BEGIN]),
+        Some(Command::Update(UpdateCommand::Begin))
     );
-    assert_eq!(Command::parse(&[CMD_STAGE0_BEGIN, 0]), None);
+    assert_eq!(Command::parse(&[CMD_UPDATE_BEGIN, 0]), None);
     assert_eq!(
-        Command::parse(&[CMD_STAGE0_PAGE, 107, 0xaa]),
-        Some(Command::Stage0(Stage0Command::Page {
-            page: lcm_protocol::stage0::Stage0PageIndex::try_new(107),
+        Command::parse(&[CMD_UPDATE_PAGE, 107, 0xaa]),
+        Some(Command::Update(UpdateCommand::Page {
+            page: lcm_protocol::update::PageIndex::try_new(107),
             data: None,
         }))
     );
-    let mut valid_stage0_page = [0xaa_u8; 2 + PAGE_SIZE];
-    valid_stage0_page[0] = CMD_STAGE0_PAGE;
-    valid_stage0_page[1] = 107;
+    let mut valid_update_page = [0xaa_u8; 2 + PAGE_SIZE];
+    valid_update_page[0] = CMD_UPDATE_PAGE;
+    valid_update_page[1] = 107;
     assert_eq!(
-        Command::parse(&valid_stage0_page),
-        Some(Command::Stage0(Stage0Command::Page {
-            page: lcm_protocol::stage0::Stage0PageIndex::try_new(107),
+        Command::parse(&valid_update_page),
+        Some(Command::Update(UpdateCommand::Page {
+            page: lcm_protocol::update::PageIndex::try_new(107),
             data: Some(&[0xaa_u8; PAGE_SIZE]),
         }))
     );
     assert_eq!(
-        Command::parse(&[CMD_STAGE0_PAGE, 108]),
-        Some(Command::Stage0(Stage0Command::Page {
+        Command::parse(&[CMD_UPDATE_PAGE, 108]),
+        Some(Command::Update(UpdateCommand::Page {
             page: None,
             data: None,
         }))
     );
     assert_eq!(
-        Command::parse(&[CMD_STAGE0_PAGE]),
-        Some(Command::Stage0(Stage0Command::Page {
+        Command::parse(&[CMD_UPDATE_PAGE]),
+        Some(Command::Update(UpdateCommand::Page {
             page: None,
             data: None,
         }))
     );
     assert_eq!(
-        Command::parse(&[CMD_STAGE0_ARM, 1, 2, 3, 4, 0x12, 0x34]),
-        Some(Command::Stage0(Stage0Command::Arm {
+        Command::parse(&[CMD_UPDATE_ARM, 1, 2, 3, 4, 0x12, 0x34]),
+        Some(Command::Update(UpdateCommand::Arm {
             crc32: 0x0403_0201,
             crc16: 0x1234,
         }))
     );
-    assert_eq!(Command::parse(&[CMD_STAGE0_ARM, 1, 2]), None);
+    assert_eq!(Command::parse(&[CMD_UPDATE_ARM, 1, 2]), None);
     assert_eq!(
-        Command::parse(&[CMD_STAGE0_STATUS]),
-        Some(Command::Stage0(Stage0Command::Status))
+        Command::parse(&[CMD_UPDATE_STATUS]),
+        Some(Command::Update(UpdateCommand::Status))
     );
     assert_eq!(
-        Command::parse(&[CMD_STAGE0_ENTER_OTA]),
-        Some(Command::Stage0(Stage0Command::EnterOta))
+        Command::parse(&[CMD_UPDATE_ENTER_OTA]),
+        Some(Command::Update(UpdateCommand::EnterOta))
     );
     assert_eq!(
-        Command::parse(&[CMD_STAGE0_RESET]),
-        Some(Command::Stage0(Stage0Command::Reset))
+        Command::parse(&[CMD_UPDATE_RESET]),
+        Some(Command::Update(UpdateCommand::Reset))
     );
 }
 

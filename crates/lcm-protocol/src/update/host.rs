@@ -1,4 +1,4 @@
-//! Host-side Stage 0 packaging and page responder.
+//! Host-side bootloader packaging and page responder.
 
 use hk32f030m::PAGE_SIZE;
 use vesc_protocol::{BeWriter, LeWriter, parse_short_frame};
@@ -8,13 +8,13 @@ use super::layout::{
     REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN,
 };
 use super::manifest::verify_app;
-use super::transfer::{Stage0WireEvent, decode_request_payload, encode_response_into};
+use super::transfer::{Message, decode_request_payload, encode_response_into};
 use crate::ImageVersion;
 use crate::crc_from;
 
-/// Errors returned while preparing or responding to a Stage 0 transfer.
+/// Errors returned while preparing or responding to a bootloader transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage0Error {
+pub enum UpdateError {
     /// Application body length is outside the supported bounds.
     InvalidBodyLength,
     /// Application image fails its manifest, vector or checksum validation.
@@ -25,30 +25,30 @@ pub enum Stage0Error {
     PageOutOfRange,
 }
 
-impl core::fmt::Display for Stage0Error {
+impl core::fmt::Display for UpdateError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::InvalidBodyLength => "invalid application body length",
-            Self::InvalidImage => "invalid Stage 0 application image",
-            Self::InvalidRequest => "invalid Stage 0 request",
-            Self::PageOutOfRange => "out of range Stage 0 page",
+            Self::InvalidImage => "invalid application image",
+            Self::InvalidRequest => "invalid bootloader request",
+            Self::PageOutOfRange => "out of range bootloader page",
         })
     }
 }
 
-impl core::error::Error for Stage0Error {}
+impl core::error::Error for UpdateError {}
 
 /// Build a padded single-slot application with a committed manifest.
-pub fn package_stage0_app(
+pub fn package_app(
     version: ImageVersion,
     app_body: &[u8],
-) -> Result<[u8; APP_SLOT_SIZE], Stage0Error> {
+) -> Result<[u8; APP_SLOT_SIZE], UpdateError> {
     if !(MIN_APP_LEN..=APP_BODY_SIZE).contains(&app_body.len()) {
-        return Err(Stage0Error::InvalidBodyLength);
+        return Err(UpdateError::InvalidBodyLength);
     }
     let mut slot = [0xff; APP_SLOT_SIZE];
     slot[..app_body.len()].copy_from_slice(app_body);
-    let size = u32::try_from(app_body.len()).map_err(|_| Stage0Error::InvalidBodyLength)?;
+    let size = u32::try_from(app_body.len()).map_err(|_| UpdateError::InvalidBodyLength)?;
     {
         let mut writer = LeWriter::new(&mut slot[APP_BODY_SIZE..APP_BODY_SIZE + FIELDS_LEN]);
         let _ = writer.write_bytes(MANIFEST_MAGIC);
@@ -63,15 +63,15 @@ pub fn package_stage0_app(
     Ok(slot)
 }
 
-/// Host-side responder for the Stage 0 request stream.
-pub struct Stage0Sender {
+/// Host-side responder for the bootloader request stream.
+pub struct Sender {
     image: [u8; APP_SLOT_SIZE],
 }
 
-impl Stage0Sender {
+impl Sender {
     /// Prepare one validated app image for transfer.
-    pub fn new(image: [u8; APP_SLOT_SIZE]) -> Result<Self, Stage0Error> {
-        verify_app(&image).ok_or(Stage0Error::InvalidImage)?;
+    pub fn new(image: [u8; APP_SLOT_SIZE]) -> Result<Self, UpdateError> {
+        verify_app(&image).ok_or(UpdateError::InvalidImage)?;
         Ok(Self { image })
     }
 
@@ -80,23 +80,23 @@ impl Stage0Sender {
         &self,
         request: &[u8; REQUEST_LEN],
         response: &mut [u8; RESPONSE_LEN],
-    ) -> Result<bool, Stage0Error> {
-        let payload = parse_short_frame(request).ok_or(Stage0Error::InvalidRequest)?;
+    ) -> Result<bool, UpdateError> {
+        let payload = parse_short_frame(request).ok_or(UpdateError::InvalidRequest)?;
         let request_payload: &[u8; REQUEST_PAYLOAD_LEN] = payload
             .try_into()
-            .map_err(|_| Stage0Error::InvalidRequest)?;
-        let event = decode_request_payload(request_payload).ok_or(Stage0Error::InvalidRequest)?;
-        let Stage0WireEvent::Request { page: index, .. } = event else {
+            .map_err(|_| UpdateError::InvalidRequest)?;
+        let event = decode_request_payload(request_payload).ok_or(UpdateError::InvalidRequest)?;
+        let Message::Request { page: index, .. } = event else {
             return Ok(false);
         };
         let page_bytes: &[u8; PAGE_SIZE] = self
             .image
             .get(index.byte_range())
-            .ok_or(Stage0Error::PageOutOfRange)?
+            .ok_or(UpdateError::PageOutOfRange)?
             .try_into()
-            .map_err(|_| Stage0Error::PageOutOfRange)?;
+            .map_err(|_| UpdateError::PageOutOfRange)?;
         if !encode_response_into(request_payload, page_bytes, response) {
-            return Err(Stage0Error::InvalidRequest);
+            return Err(UpdateError::InvalidRequest);
         }
         Ok(true)
     }

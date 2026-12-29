@@ -1,4 +1,4 @@
-//! Hardware independent controller for the combined Refloat light module.
+//! Hardware-independent controller for the light module.
 #![forbid(unsafe_code)]
 
 mod eeprom_prefs;
@@ -17,7 +17,7 @@ use lcm_core::{
     prefs::{AnimSlot, Preferences},
     relay::RelayCommand,
 };
-use lcm_protocol::{BENCH_REBOOT_FRAME, stage0::ENTER_OTA_FRAME};
+use lcm_protocol::{BENCH_REBOOT_FRAME, update::ENTER_OTA_FRAME};
 use vesc_protocol::parse_short_frame;
 
 use self::eeprom_prefs::PrefsStore;
@@ -36,18 +36,18 @@ const HIGH_DUTY_DISPLAY_PCT: u8 = 75;
 
 /// Actions the board loop must perform after one application tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FullAppStep {
+pub enum AppAction {
     /// Continue foreground processing.
     #[default]
     Continue,
     /// Release the board power latch after guarded shutdown.
     Shutdown,
-    /// Soft reset into Stage 0 OTA recovery.
+    /// Soft reset into bootloader OTA recovery.
     EnterOta,
 }
 
-/// Narrow hardware boundary used by [`FullApp`]. EEPROM methods return false on I/O failure.
-pub trait FullPlatform {
+/// Narrow hardware boundary used by [`App`]. EEPROM methods return false on I/O failure.
+pub trait Platform {
     /// Reload the independent watchdog.
     fn pet_watchdog(&mut self);
     /// Exchange one bounded short UART frame.
@@ -70,7 +70,7 @@ pub trait FullPlatform {
     fn button_pressed(&self) -> bool;
     /// Read local left and right footpad state.
     fn footpads(&self) -> (bool, bool);
-    /// Drain UART and reset into Stage 0.
+    /// Drain UART and reset into bootloader.
     fn enter_ota(&mut self);
     /// Turn off PWM and release the power latch permanently.
     fn power_off(&mut self) -> !;
@@ -83,8 +83,8 @@ enum RelayAction {
     EnterOta,
 }
 
-/// Combined Stage 1 + user application state machine.
-pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
+/// Combined app + user application state machine.
+pub struct App<B: BoardProfile, const BENCH_OTA: bool> {
     _board: core::marker::PhantomData<B>,
     telemetry: TelemetryTracker,
     imu: ImuTracker,
@@ -105,11 +105,11 @@ pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
     muted: bool,
 }
 
-impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
+impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     /// Load stored preferences (falling back to the mirrored backup slot if
     /// power dropped mid-write) and initialize all application state.
     #[must_use]
-    pub fn new<P: FullPlatform>(platform: &mut P) -> Self {
+    pub fn new<P: Platform>(platform: &mut P) -> Self {
         let (store, curve) = PrefsStore::load(platform);
         let ramp_step = NonZeroU8::new(8).unwrap_or(NonZeroU8::MIN);
         Self {
@@ -135,7 +135,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
     }
 
     /// Process one foreground tick and return any terminal board action.
-    pub fn step<P: FullPlatform>(&mut self, platform: &mut P, rx: &mut [u8]) -> FullAppStep {
+    pub fn step<P: Platform>(&mut self, platform: &mut P, rx: &mut [u8]) -> AppAction {
         platform.pet_watchdog();
         self.tick = self.tick.wrapping_add(1);
         let imu_poll = self.tick & 7 == 0;
@@ -157,7 +157,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
         {
             if self.telemetry.allows_enter_ota::<BENCH_OTA>() {
                 self.store.flush(platform);
-                return FullAppStep::EnterOta;
+                return AppAction::EnterOta;
             }
             // Do NOT expire a fresh riding guard on repeated rejected control frames.
         } else if imu_poll {
@@ -172,11 +172,11 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
         match relay_action {
             RelayAction::EnterOta => {
                 self.store.flush(platform);
-                return FullAppStep::EnterOta;
+                return AppAction::EnterOta;
             }
             RelayAction::Shutdown => {
                 self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
-                return FullAppStep::Shutdown;
+                return AppAction::Shutdown;
             }
             RelayAction::Continue => {}
         }
@@ -186,7 +186,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             self.shutdown.observe_button_without_poll(pressed);
         } else if self.shutdown.update::<BENCH_OTA>(pressed, evidence) {
             self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
-            return FullAppStep::Shutdown;
+            return AppAction::Shutdown;
         }
 
         let gesture = self.gestures.sample(pressed).event;
@@ -283,8 +283,8 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                         match mode {
                             IdleMode::Dozing => AnimSlot::Doze,
                             IdleMode::ShuttingDown | IdleMode::Off => AnimSlot::Shutdown,
-                            IdleMode::Active | IdleMode::Default if safe => AnimSlot::Idle,
-                            IdleMode::Active | IdleMode::Default => AnimSlot::Ride,
+                            IdleMode::Active | IdleMode::Parked if safe => AnimSlot::Idle,
+                            IdleMode::Active | IdleMode::Parked => AnimSlot::Ride,
                         }
                     };
                     let effect: Effect = self.store.prefs.animation(slot);
@@ -333,7 +333,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
 
         if mode == IdleMode::Off && evidence == ShutdownEvidence::Parked {
             self.shutdown_outputs(platform, 80);
-            return FullAppStep::Shutdown;
+            return AppAction::Shutdown;
         }
         let duty = if self.store.prefs.enable_duty_alerts {
             self.telemetry.current().map_or(0, |t| match t.motion {
@@ -356,17 +356,17 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                 && match mode {
                     IdleMode::ShuttingDown => self.tick & 4 == 0,
                     IdleMode::Off => false,
-                    IdleMode::Active | IdleMode::Default | IdleMode::Dozing => {
+                    IdleMode::Active | IdleMode::Parked | IdleMode::Dozing => {
                         self.telemetry.current().is_some()
                     }
                 },
         );
         self.store.flush(platform);
         platform.delay_ms(LOOP_DELAY_MS);
-        FullAppStep::Continue
+        AppAction::Continue
     }
 
-    fn shutdown_outputs<P: FullPlatform>(&mut self, platform: &mut P, chirp_ms: u32) {
+    fn shutdown_outputs<P: Platform>(&mut self, platform: &mut P, chirp_ms: u32) {
         platform.show_pixels(&[[0; 3]; 10]);
         platform.set_headlights(Headlight::OFF);
         platform.set_buzzer(true);

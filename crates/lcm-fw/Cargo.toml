@@ -39,18 +39,18 @@ test = false
 bench = false
 
 [[bin]]
-name = "lcm-stage0"
-path = "src/bin/lcm-stage0.rs"
+name = "lcm-bootloader"
+path = "src/bin/lcm-bootloader.rs"
 test = false
 bench = false
 
 [[bin]]
-name = "lcm-stage1-app"
-path = "src/bin/lcm-stage1-app.rs"
+name = "lcm-app"
+path = "src/bin/lcm-app.rs"
 test = false
 bench = false
 
 [[test]]
-name = "stage0_emulator"
-path = "tests/stage0_emulator/main.rs"
+name = "firmware_emulator"
+path = "tests/firmware_emulator/main.rs"
 required-features = ["emulator"]

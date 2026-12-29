@@ -1,4 +1,4 @@
-//! Native Cortex-M0 Stage 0 recovery integration tests, Unicorn hardware
+//! Native Cortex-M0 bootloader recovery integration tests, Unicorn hardware
 //! emulation tests against the real linked `thumbv6m-none-eabi` binaries,
 //! and torn-update checks.
 #![cfg(not(target_os = "none"))]
@@ -35,16 +35,14 @@ use hk32f030m::regs::{
 };
 
 use lcm_protocol::ImageVersion;
-use lcm_protocol::stage0::{
-    APP_BASE, APP_BODY_SIZE, APP_SLOT_SIZE, APP_WRITABLE_MASK, CONFIRM_LEN, DONE_PAGE_INDEX,
-    ENTER_OTA_FRAME, FRAME_PREFIX, MANIFEST_PAGE_INDEX, REQUEST_LEN, RESPONSE_LEN, STAGE0_SIZE,
+use lcm_protocol::update::{
+    APP_BASE, APP_BODY_SIZE, APP_SLOT_SIZE, APP_WRITABLE_MASK, BOOTLOADER_SIZE, CONFIRM_LEN,
+    DONE_PAGE_INDEX, ENTER_OTA_FRAME, FRAME_PREFIX, MANIFEST_PAGE_INDEX, REQUEST_LEN, RESPONSE_LEN,
 };
 
-use lcm_protocol::stage0::{
-    Stage0PageIndex, Stage0Sender, Stage0Step, Stage0Storage, Stage0Transfer, Stage0WireEvent,
-};
+use lcm_protocol::update::{InstallStep, Installer, Message, PageIndex, Sender, Storage};
 
-use lcm_protocol::stage0::{decode_request_payload, package_stage0_app, verify_app};
+use lcm_protocol::update::{decode_request_payload, package_app, verify_app};
 use unicorn_engine::unicorn_const::{Arch, ArmCpuModel, HookType, Mode, Prot};
 use unicorn_engine::{RegisterARM, Unicorn};
 use vesc_protocol::SHORT_FRAME_OVERHEAD;
@@ -76,8 +74,8 @@ const SCB_AIRCR: u64 = 0xe000_ed0c;
 const SCB_AIRCR_SYSRESETREQ: u32 = 0x05fa_0004;
 const OPT_BYTES_START: u64 = 0x1fff_f800;
 const OPT_BYTES_END: u64 = 0x1fff_f818;
-/// Active-low `FLASH_WRPR` protecting Stage 0 pages while keeping app slot pages writable.
-const STAGE0_WRPR_PROTECTED: u32 = APP_WRITABLE_MASK;
+/// Active-low `FLASH_WRPR` protecting bootloader pages while keeping app slot pages writable.
+const BOOTLOADER_WRPR_PROTECTED: u32 = APP_WRITABLE_MASK;
 const IWDG_SIM_RELOAD_TICKS: u32 = 3_000;
 const PA1_BIT: u32 = 1 << 1;
 const PA2_BIT: u32 = 1 << 2;
@@ -119,15 +117,15 @@ fn target_dir(root: &Path, configured: Option<&OsStr>) -> PathBuf {
     root.join("target")
 }
 
-type Stage0Bins = (Vec<u8>, Vec<u8>);
+type FirmwareBinaries = (Vec<u8>, Vec<u8>);
 
-fn build_stage0_bins() -> Stage0Bins {
-    static BINS: OnceLock<Stage0Bins> = OnceLock::new();
+fn build_firmware() -> FirmwareBinaries {
+    static BINS: OnceLock<FirmwareBinaries> = OnceLock::new();
     BINS.get_or_init(|| {
         let root = target_root();
         let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref())
-            .join("lcm-stage0-emu-cache");
-        for name in ["lcm-stage0", "lcm-stage1-app"] {
+            .join("lcm-bootloader-emu-cache");
+        for name in ["lcm-bootloader", "lcm-app"] {
             let status = Command::new("cargo")
                 .current_dir(&root)
                 .args([
@@ -148,11 +146,11 @@ fn build_stage0_bins() -> Stage0Bins {
                 .arg(&cache)
                 .args(["--", "-Cllvm-args=-inline-threshold=40"])
                 .status()
-                .expect("run cargo rustc for Stage 0 firmware");
+                .expect("run cargo rustc for bootloader firmware");
             assert!(status.success(), "failed to build {name}");
         }
         let release = cache.join("thumbv6m-none-eabi/release");
-        for name in ["lcm-stage0", "lcm-stage1-app"] {
+        for name in ["lcm-bootloader", "lcm-app"] {
             let elf = release.join(name);
             let bin = release.join(format!("{name}.bin"));
             let status = Command::new("arm-none-eabi-objcopy")
@@ -163,14 +161,15 @@ fn build_stage0_bins() -> Stage0Bins {
                 .expect("run arm-none-eabi-objcopy");
             assert!(status.success(), "objcopy failed for {name}");
         }
-        let stage0 = fs::read(release.join("lcm-stage0.bin")).expect("read Stage 0 binary");
-        let stage1 = fs::read(release.join("lcm-stage1-app.bin")).expect("read Stage 1 binary");
+        let bootloader =
+            fs::read(release.join("lcm-bootloader.bin")).expect("read bootloader binary");
+        let app = fs::read(release.join("lcm-app.bin")).expect("read app binary");
         assert!(
-            stage0.len() <= STAGE0_SIZE,
-            "lcm-stage0.bin ({} B) exceeds STAGE0_SIZE ({STAGE0_SIZE} B)",
-            stage0.len()
+            bootloader.len() <= BOOTLOADER_SIZE,
+            "lcm-bootloader.bin ({} B) exceeds BOOTLOADER_SIZE ({BOOTLOADER_SIZE} B)",
+            bootloader.len()
         );
-        (stage0, stage1)
+        (bootloader, app)
     })
     .clone()
 }
@@ -186,22 +185,22 @@ fn parked_refloat_reply() -> Vec<u8> {
     vesc_packet(&[36, 101, 24, 11, 0, 0, 0, 0, 0, 0, 2, 88, 90, 15, 50])
 }
 
-fn build_flash_image(stage0: &[u8], app_slot: &[u8; APP_SLOT_SIZE]) -> [u8; FLASH_SIZE] {
+fn build_flash_image(bootloader: &[u8], app_slot: &[u8; APP_SLOT_SIZE]) -> [u8; FLASH_SIZE] {
     let mut flash = [0xffu8; FLASH_SIZE];
-    flash[..stage0.len()].copy_from_slice(stage0);
-    flash[STAGE0_SIZE..STAGE0_SIZE + APP_SLOT_SIZE].copy_from_slice(app_slot);
+    flash[..bootloader.len()].copy_from_slice(bootloader);
+    flash[BOOTLOADER_SIZE..BOOTLOADER_SIZE + APP_SLOT_SIZE].copy_from_slice(app_slot);
     flash
 }
 
-fn build_adv2_bench_stage0_bins() -> Stage0Bins {
-    static BINS: OnceLock<Stage0Bins> = OnceLock::new();
+fn build_adv2_bench_firmware() -> FirmwareBinaries {
+    static BINS: OnceLock<FirmwareBinaries> = OnceLock::new();
     BINS.get_or_init(|| {
         let root = target_root();
         let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref())
-            .join("lcm-stage0-emu-adv2-bench-cache");
+            .join("lcm-bootloader-emu-adv2-bench-cache");
         for (name, features) in [
-            ("lcm-stage0", "pintv,bench-ota"),
-            ("lcm-stage1-app", "adv2,bench-ota"),
+            ("lcm-bootloader", "pintv,bench-ota"),
+            ("lcm-app", "adv2,bench-ota"),
         ] {
             let status = Command::new("cargo")
                 .current_dir(&root)
@@ -223,11 +222,11 @@ fn build_adv2_bench_stage0_bins() -> Stage0Bins {
                 .arg(&cache)
                 .args(["--", "-Cllvm-args=-inline-threshold=40"])
                 .status()
-                .expect("run cargo rustc for bench-ota Stage 0 firmware");
+                .expect("run cargo rustc for bench-ota bootloader firmware");
             assert!(status.success(), "failed to build {name} ({features})");
         }
         let release = cache.join("thumbv6m-none-eabi/release");
-        for name in ["lcm-stage0", "lcm-stage1-app"] {
+        for name in ["lcm-bootloader", "lcm-app"] {
             let status = Command::new("arm-none-eabi-objcopy")
                 .args(["-O", "binary"])
                 .arg(release.join(name))
@@ -236,9 +235,10 @@ fn build_adv2_bench_stage0_bins() -> Stage0Bins {
                 .expect("run arm-none-eabi-objcopy");
             assert!(status.success(), "objcopy failed for {name}");
         }
-        let stage0 = fs::read(release.join("lcm-stage0.bin")).expect("read bench Stage 0");
-        let stage1 = fs::read(release.join("lcm-stage1-app.bin")).expect("read ADV2 bench Stage 1");
-        (stage0, stage1)
+        let bootloader =
+            fs::read(release.join("lcm-bootloader.bin")).expect("read bench bootloader");
+        let app = fs::read(release.join("lcm-app.bin")).expect("read ADV2 bench app");
+        (bootloader, app)
     })
     .clone()
 }

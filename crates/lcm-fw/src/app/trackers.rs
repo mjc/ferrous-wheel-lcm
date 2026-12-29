@@ -1,4 +1,4 @@
-//! Freshness-tracked telemetry and IMU orientation state for [`super::FullApp`].
+//! Freshness-tracked telemetry and IMU orientation state for [`super::App`].
 
 use lcm_core::{
     Board, Link, Source, Telemetry,

@@ -1,11 +1,11 @@
-//! Flash layout constants and validated page indices for Rev 3 Stage 0.
+//! Flash layout constants and validated page indices for firmware update.
 
 use core::ops::Range;
 
 use hk32f030m::{FLASH_BASE, FLASH_SIZE, MainFlashPage, PAGE_SIZE, VECTORS_LEN};
 
-/// Number of flash pages reserved for Stage 0 (20 pages = 2,560 B; must be a multiple of 4 for `FLASH_WRPR`).
-pub const STAGE0_PAGES_U8: u8 = 20;
+/// Number of flash pages reserved for bootloader (20 pages = 2,560 B; must be a multiple of 4 for `FLASH_WRPR`).
+pub const BOOTLOADER_PAGES_U8: u8 = 20;
 
 const fn widen_u8(value: u8) -> usize {
     #[cfg(target_pointer_width = "16")]
@@ -22,34 +22,34 @@ const fn widen_u8(value: u8) -> usize {
     }
 }
 
-/// Stage 0 size in bytes.
-pub const STAGE0_SIZE: usize = widen_u8(STAGE0_PAGES_U8) * PAGE_SIZE;
-/// Stage 0 size as a flash-address-sized value.
-pub const STAGE0_SIZE_U32: u32 = u32::from_le_bytes([STAGE0_PAGES_U8, 0, 0, 0]) * 128;
+/// bootloader size in bytes.
+pub const BOOTLOADER_SIZE: usize = widen_u8(BOOTLOADER_PAGES_U8) * PAGE_SIZE;
+/// bootloader size as a flash-address-sized value.
+pub const BOOTLOADER_SIZE_U32: u32 = u32::from_le_bytes([BOOTLOADER_PAGES_U8, 0, 0, 0]) * 128;
 /// Application base address.
-pub const APP_BASE: u32 = FLASH_BASE + STAGE0_SIZE_U32;
+pub const APP_BASE: u32 = FLASH_BASE + BOOTLOADER_SIZE_U32;
 /// Size of the single application slot, including its manifest page.
-pub const APP_SLOT_SIZE: usize = FLASH_SIZE - STAGE0_SIZE;
+pub const APP_SLOT_SIZE: usize = FLASH_SIZE - BOOTLOADER_SIZE;
 /// Maximum application body size.
 pub const APP_BODY_SIZE: usize = APP_SLOT_SIZE - PAGE_SIZE;
 /// Maximum application body size as a `u32`.
 pub const APP_BODY_SIZE_U32: u32 = u32::from_le_bytes([MANIFEST_PAGE_INDEX, 0, 0, 0]) * 128;
-/// Active-low `FLASH_WRPR` bitmask covering Stage 0 pages (`STAGE0_PAGES_U8 / 4` sectors of 512 B).
-pub const STAGE0_WRPR_MASK: u32 = (1u32 << (STAGE0_PAGES_U8 / 4)) - 1;
+/// Active-low `FLASH_WRPR` bitmask covering bootloader pages (`BOOTLOADER_PAGES_U8 / 4` sectors of 512 B).
+pub const BOOTLOADER_WRPR_MASK: u32 = (1u32 << (BOOTLOADER_PAGES_U8 / 4)) - 1;
 /// Active-low `FLASH_WRPR` bitmask covering writable application slot pages.
-pub const APP_WRITABLE_MASK: u32 = !STAGE0_WRPR_MASK;
+pub const APP_WRITABLE_MASK: u32 = !BOOTLOADER_WRPR_MASK;
 /// Number of application pages, including the manifest page.
-pub const APP_PAGES_U8: u8 = 128 - STAGE0_PAGES_U8;
+pub const APP_PAGES_U8: u8 = 128 - BOOTLOADER_PAGES_U8;
 /// Index of the final manifest page.
 pub const MANIFEST_PAGE_INDEX: u8 = APP_PAGES_U8 - 1;
 /// Completion page sentinel.
 pub const DONE_PAGE_INDEX: u8 = 0xff;
 /// Minimum body size: vector table, 8-byte marker, plus one Thumb instruction.
 pub const MIN_APP_LEN: usize = VECTORS_LEN + 8 + 2;
-/// Stage 0 binary identity marker.
-pub const STAGE0_MARKER: &[u8; 8] = b"PVSTG003";
-/// Stage 1 and application identity marker.
-pub const STAGE1_APP_MARKER: &[u8; 8] = b"PVAPP003";
+/// bootloader binary identity marker.
+pub const BOOTLOADER_MARKER: &[u8; 8] = b"PVSTG003";
+/// app and application identity marker.
+pub const APP_MARKER: &[u8; 8] = b"PVAPP003";
 /// Application manifest magic.
 pub const MANIFEST_MAGIC: &[u8; 8] = b"PVAPP003";
 /// Wire protocol prefix.
@@ -60,9 +60,9 @@ pub const REQUEST_LEN: usize = 16;
 pub const RESPONSE_LEN: usize = 144;
 /// Completion confirmation frame length.
 pub const CONFIRM_LEN: usize = 16;
-/// Stage 0 request and confirmation payload length, excluding the short-frame header.
+/// bootloader request and confirmation payload length, excluding the short-frame header.
 pub const REQUEST_PAYLOAD_LEN: usize = 11;
-/// App command to reboot into Stage 0 recovery.
+/// App command to reboot into bootloader recovery.
 pub const ENTER_OTA_FRAME: [u8; 10] = {
     let mut f = [0, 5, 36, 0xf5, b'P', b'V', 0xfd, 0, 0, 3];
     assert!(vesc_protocol::seal_short_frame(&mut f));
@@ -76,19 +76,19 @@ pub(super) const VECTORS_LEN_U32: u32 = 192;
 pub(super) const CODE_OFFSET_U32: u32 = VECTORS_LEN_U32 + 8;
 pub(super) const MIN_APP_LEN_U32: u32 = CODE_OFFSET_U32 + 2;
 
-const _: () = assert!(STAGE0_PAGES_U8.is_multiple_of(4));
-const _: () = assert!(STAGE0_SIZE == 2_560);
+const _: () = assert!(BOOTLOADER_PAGES_U8.is_multiple_of(4));
+const _: () = assert!(BOOTLOADER_SIZE == 2_560);
 const _: () = assert!(APP_SLOT_SIZE == 13_824);
 const _: () = assert!(APP_BODY_SIZE == 13_696);
 const _: () = assert!(APP_BODY_SIZE / PAGE_SIZE == widen_u8(MANIFEST_PAGE_INDEX));
 const _: () = assert!(VECTORS_LEN == 192);
 
-/// A validated page index inside the application slot. It cannot name Stage 0.
+/// A validated page index inside the application slot. It cannot name bootloader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Stage0PageIndex(u8);
+pub struct PageIndex(u8);
 
-impl Stage0PageIndex {
+impl PageIndex {
     /// First application page.
     pub const FIRST: Self = Self(0);
     /// Manifest page index.
@@ -123,13 +123,13 @@ impl Stage0PageIndex {
         widen_u8(self.0) * PAGE_SIZE
     }
 
-    /// Map to physical flash, past every Stage 0 page.
+    /// Map to physical flash, past every bootloader page.
     #[must_use]
     pub const fn flash_page(self) -> MainFlashPage {
-        // `self.0 < APP_PAGES_U8` (108) and `STAGE0_PAGES_U8` is 20, so the sum
+        // `self.0 < APP_PAGES_U8` (108) and `BOOTLOADER_PAGES_U8` is 20, so the sum
         // is always in `20..128`; masking with `0x7f` lets the compiler prove
         // `from_index` cannot fail without pulling in panic machinery.
-        match MainFlashPage::from_index(STAGE0_PAGES_U8.wrapping_add(self.0) & 0x7f) {
+        match MainFlashPage::from_index(BOOTLOADER_PAGES_U8.wrapping_add(self.0) & 0x7f) {
             Some(p) => p,
             None => unreachable!(),
         }
@@ -139,9 +139,9 @@ impl Stage0PageIndex {
 /// A validated application body page, excluding the manifest page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Stage0BodyPage(u8);
+pub struct BodyPage(u8);
 
-impl Stage0BodyPage {
+impl BodyPage {
     /// First body page.
     pub const FIRST: Self = Self(0);
 
@@ -163,8 +163,8 @@ impl Stage0BodyPage {
 
     /// Return the application page index.
     #[must_use]
-    pub const fn as_page_index(self) -> Stage0PageIndex {
-        Stage0PageIndex(self.0)
+    pub const fn as_page_index(self) -> PageIndex {
+        PageIndex(self.0)
     }
 
     /// Advance to the next body page, if one exists.
@@ -174,10 +174,10 @@ impl Stage0BodyPage {
     }
 }
 
-/// Flash access restricted to the single Stage 0 application slot.
-pub trait Stage0Storage {
+/// Flash access restricted to the single application slot.
+pub trait Storage {
     /// Read the current application slot.
     fn app_slot(&self) -> &[u8; APP_SLOT_SIZE];
     /// Replace one validated application page and verify readback.
-    fn replace_page(&mut self, page: Stage0PageIndex, data: &[u8; PAGE_SIZE]) -> bool;
+    fn replace_page(&mut self, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool;
 }

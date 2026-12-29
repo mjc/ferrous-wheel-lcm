@@ -22,7 +22,7 @@ pub mod ws2812;
 /// memory helpers, and `Reset` entrypoint.
 ///
 /// The linker script (`lcm.ld`) places `.vectors` (192 bytes) followed
-/// immediately by `.marker` (8 bytes), matching `lcm-flash`'s dual-slot format.
+/// immediately by `.marker` (8 bytes), matching `lcm-flash`'s image format.
 ///
 /// `Reset` performs no `.data`/`.bss` initialization and jumps directly to
 /// `$entry`; linked images must enforce `SIZEOF(.data) == 0 && SIZEOF(.bss) == 0`.

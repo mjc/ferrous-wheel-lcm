@@ -1,18 +1,18 @@
-//! Rev 3 Stage 0 loader and single-slot application packaging.
+//! Rev 3 bootloader and single-slot application packaging.
 
 use crate::chip::{FLASH_BASE, FLASH_SIZE};
 use crate::firmware::audit::{self, Policy};
 use anyhow::{Context, Result, ensure};
 use hk32f030m::{INITIAL_MSP, VECTORS_LEN};
-use lcm_protocol::stage0::{
-    APP_BASE, APP_BODY_SIZE, APP_SLOT_SIZE, ImageVersion, STAGE0_MARKER, STAGE0_SIZE,
-    STAGE1_APP_MARKER, package_stage0_app, verify_app,
+use lcm_protocol::update::{
+    APP_BASE, APP_BODY_SIZE, APP_MARKER, APP_SLOT_SIZE, BOOTLOADER_MARKER, BOOTLOADER_SIZE,
+    ImageVersion, verify_app,
 };
 
-pub use lcm_protocol::stage0::crc32_ieee;
+pub use lcm_protocol::update::crc32_ieee;
 
 /// Byte length of the loader/app identity marker immediately following the vector table.
-pub const MARKER_LEN: usize = STAGE0_MARKER.len();
+pub const MARKER_LEN: usize = BOOTLOADER_MARKER.len();
 /// Byte offset where executable Thumb code begins after the vectors and marker.
 pub const CODE_OFFSET: usize = VECTORS_LEN + MARKER_LEN;
 const MIN_CODE_LEN: usize = CODE_OFFSET + 2;
@@ -56,71 +56,70 @@ fn validate_role_vectors(
     Ok(())
 }
 
-/// Validate a raw Stage 0 loader binary before bundling or installation.
-pub fn validate_stage0_loader(raw: &[u8]) -> Result<()> {
+/// Validate a raw bootloader binary before bundling or installation.
+pub fn validate_bootloader(raw: &[u8]) -> Result<()> {
     validate_role_vectors(
         raw,
         FLASH_BASE,
-        STAGE0_SIZE,
-        STAGE0_MARKER,
-        "Stage 0 loader",
+        BOOTLOADER_SIZE,
+        BOOTLOADER_MARKER,
+        "bootloader",
     )?;
     audit::verify_binary(Policy::Standalone, FLASH_BASE, raw)?;
     Ok(())
 }
 
-/// Validate a raw application binary linked at `stage0::APP_BASE`.
+/// Validate a raw application binary linked at `update::APP_BASE`.
 pub fn validate_app(raw: &[u8]) -> Result<()> {
-    validate_role_vectors(
-        raw,
-        APP_BASE,
-        APP_BODY_SIZE,
-        STAGE1_APP_MARKER,
-        "application",
-    )?;
+    validate_role_vectors(raw, APP_BASE, APP_BODY_SIZE, APP_MARKER, "application")?;
     audit::verify_binary(Policy::App, APP_BASE, raw)?;
     Ok(())
 }
 
-/// Audit and package a application body into the 13,824-byte Rev 3 slot.
+/// Audit and package an application body into the 13,824-byte Rev 3 slot.
 pub fn package_app(version: ImageVersion, raw_app: &[u8]) -> Result<[u8; APP_SLOT_SIZE]> {
     validate_app(raw_app)?;
-    let slot = package_stage0_app(version, raw_app).context("package App application")?;
+    let slot =
+        lcm_protocol::update::package_app(version, raw_app).context("package application")?;
     ensure!(
         verify_app(&slot) == Some(version),
-        "packaged Stage 0 application failed verification"
+        "packaged application failed verification"
     );
     Ok(slot)
 }
 
-/// Build a padded 16 KiB Stage 0 loader plus application-slot image.
-pub fn create_bundle(stage0_bin: &[u8], version: ImageVersion, app_bin: &[u8]) -> Result<Vec<u8>> {
-    validate_stage0_loader(stage0_bin)?;
+/// Build a padded 16 KiB bootloader plus application-slot image.
+pub fn create_bundle(
+    bootloader_bin: &[u8],
+    version: ImageVersion,
+    app_bin: &[u8],
+) -> Result<Vec<u8>> {
+    validate_bootloader(bootloader_bin)?;
     let app = package_app(version, app_bin)?;
     let mut image = vec![0xff; FLASH_SIZE];
-    image[..stage0_bin.len()].copy_from_slice(stage0_bin);
-    image[STAGE0_SIZE..].copy_from_slice(&app);
+    image[..bootloader_bin.len()].copy_from_slice(bootloader_bin);
+    image[BOOTLOADER_SIZE..].copy_from_slice(&app);
     validate_bundle(&image)?;
     Ok(image)
 }
 
-/// Validate a complete 16 KiB Stage 0 first-install image and return its app version.
+/// Validate a complete 16 KiB bootloader first-install image and return its app version.
 pub fn validate_bundle(bytes: &[u8]) -> Result<ImageVersion> {
     ensure!(
         bytes.len() == FLASH_SIZE,
-        "Stage 0 bundle must be exactly {FLASH_SIZE} bytes"
+        "bootloader bundle must be exactly {FLASH_SIZE} bytes"
     );
-    let stage0 = &bytes[..STAGE0_SIZE];
-    validate_stage0_loader(trim_erased_tail(stage0))?;
-    let slot: &[u8; APP_SLOT_SIZE] = bytes[STAGE0_SIZE..]
+    let bootloader = &bytes[..BOOTLOADER_SIZE];
+    validate_bootloader(trim_erased_tail(bootloader))?;
+    let slot: &[u8; APP_SLOT_SIZE] = bytes[BOOTLOADER_SIZE..]
         .try_into()
-        .context("invalid Stage 0 app slot length")?;
-    let version = verify_app(slot).context("Stage 0 app slot manifest or checksum invalid")?;
-    audit::verify_binary(Policy::Standalone, FLASH_BASE, stage0)?;
+        .context("invalid app slot length")?;
+    let version = verify_app(slot).context("app slot manifest or checksum invalid")?;
+    audit::verify_binary(Policy::Standalone, FLASH_BASE, bootloader)?;
     audit::verify_binary(
         Policy::App,
         APP_BASE,
-        &bytes[STAGE0_SIZE..STAGE0_SIZE + APP_BODY_SIZE],
+        &bytes[BOOTLOADER_SIZE..BOOTLOADER_SIZE + APP_BODY_SIZE],
     )?;
     Ok(version)
 }

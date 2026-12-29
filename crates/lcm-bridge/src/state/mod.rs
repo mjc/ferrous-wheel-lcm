@@ -1,19 +1,19 @@
 //! Shared bridge state between the UART polling worker and BLE app-data handler.
 
-mod stage0_session;
 #[cfg(test)]
 mod tests;
+mod update_session;
 
 use core::num::NonZeroU8;
 
 use vesc_protocol::ShortFrameDecoder;
 
-use self::stage0_session::Stage0Session;
+use self::update_session::UpdateSession;
 use crate::protocol::{
-    MAX_CAPTURED_FRAME, MAX_TX_CHUNK, OtaState, RX_RING_CAP, Stage0PageStatus, UartStatus,
+    MAX_CAPTURED_FRAME, MAX_TX_CHUNK, OtaState, PageStatus, RX_RING_CAP, UartStatus,
 };
 use crate::ring::RingBuffer;
-use crate::staging::{ArmError as Stage0ArmError, SessionGen as Stage0SessionGen};
+use crate::staging::{ArmError, SessionGen};
 
 /// Most recently captured valid short VESC frame seen on the LCM UART.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -156,9 +156,9 @@ impl PendingTx {
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum TxAction {
     None,
-    Stage0Recovery {
-        generation: Stage0SessionGen,
-        page: lcm_protocol::stage0::Stage0PageIndex,
+    SendPage {
+        generation: SessionGen,
+        page: lcm_protocol::update::PageIndex,
     },
     Raw {
         len: NonZeroU8,
@@ -166,7 +166,7 @@ pub(crate) enum TxAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Stage0Snapshot {
+pub(crate) struct UpdateSnapshot {
     pub(crate) state: OtaState,
     pub(crate) pages_sent: u8,
     pub(crate) req_page: u8,
@@ -194,7 +194,7 @@ pub struct BridgeState {
     parser: ShortFrameDecoder<MAX_CAPTURED_FRAME>,
     rx_ring: RingBuffer<RX_RING_CAP>,
     pending_tx: PendingTx,
-    stage0: Stage0Session,
+    update: UpdateSession,
 }
 
 #[cfg(test)]
@@ -218,7 +218,7 @@ impl BridgeState {
             parser: ShortFrameDecoder::new(),
             rx_ring: RingBuffer::init_in_place(),
             pending_tx: PendingTx::init_in_place(),
-            stage0: Stage0Session::init_in_place(),
+            update: UpdateSession::init_in_place(),
         })
     }
 
@@ -235,7 +235,7 @@ impl BridgeState {
             parser: ShortFrameDecoder::new(),
             rx_ring: RingBuffer::new(),
             pending_tx: PendingTx::new(),
-            stage0: Stage0Session::new(),
+            update: UpdateSession::new(),
         }
     }
 
@@ -250,7 +250,7 @@ impl BridgeState {
         // The app drains RX before every request, then listens for just 30 ms.
         // Answer the next CRC-checked GET_VALUES or Refloat poll in this tick.
         if recorded && is_app_poll_frame(self.last_frame.as_slice()) {
-            let enter = self.stage0.take_enter_ota_into(ota_reply);
+            let enter = self.update.take_enter_ota_into(ota_reply);
             if let TxAction::Raw { .. } = enter {
                 return enter;
             }
@@ -260,11 +260,11 @@ impl BridgeState {
         }
         if recorded
             && let Some(payload) = vesc_protocol::parse_short_frame(self.last_frame.as_slice())
-            && let Some(stage0_event) = lcm_protocol::stage0::decode_request_payload(payload)
+            && let Some(update_event) = lcm_protocol::update::decode_request_payload(payload)
         {
             self.pending_tx.clear_poll_control();
-            return self.stage0.handle_rx_event(
-                stage0_event,
+            return self.update.handle_rx_event(
+                update_event,
                 self.last_frame.as_slice(),
                 ota_reply,
             );
@@ -277,8 +277,8 @@ impl BridgeState {
     #[cfg(test)]
     pub fn push_rx_byte(&mut self, byte: u8, ota_reply: &mut [u8; MAX_TX_CHUNK]) -> bool {
         match self.push_rx_byte_deferred(byte, ota_reply) {
-            TxAction::Stage0Recovery { generation, page } => {
-                self.record_stage0_sent(generation, page, lcm_protocol::stage0::RESPONSE_LEN);
+            TxAction::SendPage { generation, page } => {
+                self.record_update_sent(generation, page, lcm_protocol::update::RESPONSE_LEN);
                 true
             }
             TxAction::None | TxAction::Raw { .. } => false,
@@ -301,18 +301,18 @@ impl BridgeState {
             let action = self.push_rx_byte_deferred(byte, tx_buf);
             match action {
                 TxAction::None => {}
-                TxAction::Stage0Recovery { .. } | TxAction::Raw { .. } => return action,
+                TxAction::SendPage { .. } | TxAction::Raw { .. } => return action,
             }
         }
         TxAction::None
     }
 
     /// Queue raw bytes to be sent to the LCM UART on the next worker tick.
-    /// `BENCH_REBOOT_FRAME` and `stage0::ENTER_OTA_FRAME` are held until the
+    /// `BENCH_REBOOT_FRAME` and `update::ENTER_OTA_FRAME` are held until the
     /// next CRC-checked app poll so they land inside the app's receive window.
     pub fn queue_tx(&mut self, bytes: &[u8]) -> Option<u8> {
         let wait_poll = bytes == lcm_protocol::BENCH_REBOOT_FRAME
-            || bytes == lcm_protocol::stage0::ENTER_OTA_FRAME;
+            || bytes == lcm_protocol::update::ENTER_OTA_FRAME;
         self.pending_tx.queue(bytes, wait_poll).map(NonZeroU8::get)
     }
 
@@ -326,44 +326,44 @@ impl BridgeState {
         }
     }
 
-    pub(crate) fn record_stage0_sent(
+    pub(crate) fn record_update_sent(
         &mut self,
-        generation: Stage0SessionGen,
-        page: lcm_protocol::stage0::Stage0PageIndex,
+        generation: SessionGen,
+        page: lcm_protocol::update::PageIndex,
         written: usize,
     ) {
         self.record_tx_bytes(written);
-        self.stage0.record_sent(generation, page, written);
+        self.update.record_sent(generation, page, written);
     }
 
-    pub(crate) fn queue_stage0_enter_ota(&mut self) -> bool {
-        self.stage0.queue_enter_ota()
+    pub(crate) fn queue_update_enter_ota(&mut self) -> bool {
+        self.update.queue_enter_ota()
     }
 
-    pub(crate) fn stage0_begin(&mut self) {
-        self.stage0.begin();
+    pub(crate) fn update_begin(&mut self) {
+        self.update.begin();
         self.pending_tx.clear_poll_control();
     }
 
-    pub(crate) fn stage0_write_page(
+    pub(crate) fn update_write_page(
         &mut self,
-        page: lcm_protocol::stage0::Stage0PageIndex,
+        page: lcm_protocol::update::PageIndex,
         bytes: &[u8; lcm_protocol::PAGE_SIZE],
-    ) -> Stage0PageStatus {
-        self.stage0.write_page(page, bytes)
+    ) -> PageStatus {
+        self.update.write_page(page, bytes)
     }
 
-    pub(crate) fn stage0_arm(&mut self, crc32: u32, crc16: u16) -> Result<(), Stage0ArmError> {
-        self.stage0.arm(crc32, crc16)
+    pub(crate) fn update_arm(&mut self, crc32: u32, crc16: u16) -> Result<(), ArmError> {
+        self.update.arm(crc32, crc16)
     }
 
-    pub(crate) fn stage0_reset(&mut self) {
-        self.stage0.reset();
+    pub(crate) fn update_reset(&mut self) {
+        self.update.reset();
         self.pending_tx.clear_poll_control();
     }
 
-    pub(crate) const fn stage0_snapshot(&self) -> Stage0Snapshot {
-        self.stage0.snapshot()
+    pub(crate) const fn update_snapshot(&self) -> UpdateSnapshot {
+        self.update.snapshot()
     }
 
     pub(crate) fn take_pending_tx_action(&mut self, out: &mut [u8; MAX_TX_CHUNK]) -> TxAction {
@@ -390,11 +390,11 @@ impl BridgeState {
         self.parser.reset();
         self.rx_ring.clear();
         self.pending_tx.clear();
-        self.stage0_reset();
+        self.update_reset();
     }
 
     pub(crate) const fn is_ota_active(&self) -> bool {
-        self.stage0.is_armed()
+        self.update.is_armed()
     }
 
     pub(crate) fn status_snapshot(&self) -> StatusSnapshot<'_> {

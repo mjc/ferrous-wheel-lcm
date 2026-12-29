@@ -4,10 +4,10 @@
 use hk32f030m::VECTORS_LEN;
 use lcm_flash::{
     chip,
-    firmware::stage0::{CODE_OFFSET, MARKER_LEN},
+    firmware::update::{CODE_OFFSET, MARKER_LEN},
     programmer,
 };
-use lcm_protocol::stage0::{APP_BASE, STAGE1_APP_MARKER as APP_MARKER};
+use lcm_protocol::update::{APP_BASE, APP_MARKER};
 use std::{
     fmt::Write as _,
     fs,

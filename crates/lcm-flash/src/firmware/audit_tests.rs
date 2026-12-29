@@ -3,10 +3,8 @@ use crate::chip::{
     CHARGER_ENABLE_PIN, FLASH_BASE, GPIO_AFRL, GPIO_BRR, GPIO_MODER, GPIOA_BASE, GPIOB_BASE,
     GPIOC_BASE, GPIOD_BASE, INITIAL_MSP, OPT_KEY1, OPT_KEY2,
 };
-use crate::firmware::stage0::CODE_OFFSET;
-use lcm_protocol::stage0::{
-    APP_BASE, STAGE0_MARKER as LOADER_MARKER, STAGE1_APP_MARKER as APP_MARKER,
-};
+use crate::firmware::update::CODE_OFFSET;
+use lcm_protocol::update::{APP_BASE, APP_MARKER, BOOTLOADER_MARKER};
 
 fn build_thumb_image(base: u32, marker: Option<&[u8; 8]>, insns: &[u16], pool: &[u32]) -> Vec<u8> {
     let code_off = if marker.is_some() { CODE_OFFSET } else { 16 };
@@ -385,7 +383,7 @@ fn standalone_allows_normal_gpio_and_rejects_swd_pin_reconfiguration() {
     // Safe HSI trim read constant 0x1FFF_F820 is allowed in standalone
     let hsi_trim = build_thumb_image(
         FLASH_BASE,
-        Some(LOADER_MARKER),
+        Some(BOOTLOADER_MARKER),
         &[0x4801, 0x6801, 0xe7fe, 0x46c0],
         &[0x1fff_f820],
     );
@@ -494,13 +492,13 @@ fn app_allows_iwdg_reload_only() {
 
 #[test]
 fn app_allows_rcc_and_data_eeprom_but_rejects_bricking_controls() {
-    const STAGE1_BASE: u32 = lcm_protocol::stage0::APP_BASE;
+    const APP_BASE: u32 = lcm_protocol::update::APP_BASE;
     const FLASH_ECR: u32 = FLASH_CTRL_BASE + hk32f030m::regs::flash::ECR;
 
     // RCC_APB2ENR gate (+0x18), FLASH_KEYR unlock keys, FLASH_ECR EEPROM modes (0x02/0x04),
     // and FLASH_CR RMW setting CR_STRT (0x40) / CR_LOCK (0x80) are permitted.
     let allowed = build_thumb_image(
-        STAGE1_BASE,
+        APP_BASE,
         None,
         &[
             0x4805, // ldr r0, [pc, #20] -> RCC_BASE
@@ -518,17 +516,17 @@ fn app_allows_rcc_and_data_eeprom_but_rejects_bricking_controls() {
         ],
         &[RCC_BASE, FLASH_ECR, FLASH_CR, OPT_KEY1, OPT_KEY2],
     );
-    verify_binary(Policy::App, STAGE1_BASE, &allowed).unwrap();
+    verify_binary(Policy::App, APP_BASE, &allowed).unwrap();
 
     // Writing RCC_CR (+0x00) or RCC_APB1RSTR (+0x10) is forbidden in App.
     let rcc_cr_write = build_thumb_image(
-        STAGE1_BASE,
+        APP_BASE,
         None,
         &[0x4801, 0x2101, 0x6001, 0xe7fe],
         &[RCC_BASE],
     );
     assert!(matches!(
-        verify_binary(Policy::App, STAGE1_BASE, &rcc_cr_write),
+        verify_binary(Policy::App, APP_BASE, &rcc_cr_write),
         Err(AuditError::ForbiddenAppPeripheralWrite {
             peripheral: AppPeripheral::Rcc,
             ..
@@ -537,13 +535,13 @@ fn app_allows_rcc_and_data_eeprom_but_rejects_bricking_controls() {
 
     // Writing FLASH_ACR (+0x00) is forbidden in App.
     let flash_acr_write = build_thumb_image(
-        STAGE1_BASE,
+        APP_BASE,
         None,
         &[0x4801, 0x2101, 0x6001, 0xe7fe],
         &[FLASH_CTRL_BASE],
     );
     assert!(matches!(
-        verify_binary(Policy::App, STAGE1_BASE, &flash_acr_write),
+        verify_binary(Policy::App, APP_BASE, &flash_acr_write),
         Err(AuditError::ForbiddenAppPeripheralWrite {
             peripheral: AppPeripheral::FlashCtrl,
             ..
@@ -575,63 +573,63 @@ fn app_allows_rcc_and_data_eeprom_but_rejects_bricking_controls() {
         Err(AuditError::ForbiddenFlashCrOptionBits { .. })
     ));
 
-    let option_bytes = build_thumb_image(STAGE1_BASE, None, &[0x4800, 0xe7fe], &[OPT_BYTES_BASE]);
+    let option_bytes = build_thumb_image(APP_BASE, None, &[0x4800, 0xe7fe], &[OPT_BYTES_BASE]);
     assert!(matches!(
-        verify_binary(Policy::App, STAGE1_BASE, &option_bytes),
+        verify_binary(Policy::App, APP_BASE, &option_bytes),
         Err(AuditError::ForbiddenOptionBytesConstant { .. })
     ));
 
-    let optkeyr = build_thumb_image(STAGE1_BASE, None, &[0x4800, 0xe7fe], &[FLASH_OPTKEYR]);
+    let optkeyr = build_thumb_image(APP_BASE, None, &[0x4800, 0xe7fe], &[FLASH_OPTKEYR]);
     assert!(matches!(
-        verify_binary(Policy::App, STAGE1_BASE, &optkeyr),
+        verify_binary(Policy::App, APP_BASE, &optkeyr),
         Err(AuditError::ForbiddenOptKeyRegConstant { .. })
     ));
 
     // FLASH_CR.PER (0x02) main-flash page erase is forbidden.
     let main_flash_per = build_thumb_image(
-        STAGE1_BASE,
+        APP_BASE,
         None,
         &[0x4801, 0x2102, 0x6101, 0xe7fe],
         &[FLASH_CTRL_BASE],
     );
     assert!(matches!(
-        verify_binary(Policy::App, STAGE1_BASE, &main_flash_per),
+        verify_binary(Policy::App, APP_BASE, &main_flash_per),
         Err(AuditError::ForbiddenAppFlashCrWrite { .. })
     ));
 
     // FLASH_CR Option Byte bits (0x30) are forbidden.
     let flash_cr_opt = build_thumb_image(
-        STAGE1_BASE,
+        APP_BASE,
         None,
         &[0x4801, 0x2130, 0x6101, 0xe7fe],
         &[FLASH_CTRL_BASE],
     );
     assert!(matches!(
-        verify_binary(Policy::App, STAGE1_BASE, &flash_cr_opt),
+        verify_binary(Policy::App, APP_BASE, &flash_cr_opt),
         Err(AuditError::ForbiddenFlashCrOptionBits { .. })
     ));
 
     // Unknown register store to FLASH_CR is forbidden.
     let flash_cr_unknown = build_thumb_image(
-        STAGE1_BASE,
+        APP_BASE,
         None,
         &[0x4801, 0x6101, 0xe7fe, 0x46c0],
         &[FLASH_CTRL_BASE],
     );
     assert!(matches!(
-        verify_binary(Policy::App, STAGE1_BASE, &flash_cr_unknown),
+        verify_binary(Policy::App, APP_BASE, &flash_cr_unknown),
         Err(AuditError::ForbiddenAppFlashCrWrite { .. })
     ));
 
     // FLASH_ECR.BPG (0x01, main-flash byte program) is forbidden.
     let ecr_main_bpg = build_thumb_image(
-        STAGE1_BASE,
+        APP_BASE,
         None,
         &[0x4801, 0x2101, 0x6001, 0xe7fe],
         &[FLASH_ECR],
     );
     assert!(matches!(
-        verify_binary(Policy::App, STAGE1_BASE, &ecr_main_bpg),
+        verify_binary(Policy::App, APP_BASE, &ecr_main_bpg),
         Err(AuditError::ForbiddenAppPeripheralWrite {
             peripheral: AppPeripheral::FlashCtrl,
             ..
@@ -640,25 +638,25 @@ fn app_allows_rcc_and_data_eeprom_but_rejects_bricking_controls() {
 
     // Set PC5 through GPIOC_BSRR.
     let pc5 = build_thumb_image(
-        STAGE1_BASE,
+        APP_BASE,
         None,
         &[0x4801, 0x2120, 0x6181, 0xe7fe],
         &[GPIOC_BASE],
     );
     assert!(matches!(
-        verify_binary(Policy::App, STAGE1_BASE, &pc5),
+        verify_binary(Policy::App, APP_BASE, &pc5),
         Err(AuditError::ForbiddenAppGpiocBsrrWrite { .. })
     ));
 
     // Clear the PD5 mode bits, which would disable SWDIO.
     let swd = build_thumb_image(
-        STAGE1_BASE,
+        APP_BASE,
         None,
         &[0x4802, 0x6801, 0x4a02, 0x4391, 0x6001, 0xe7fe],
         &[GPIOD_BASE, 0x0000_0c00],
     );
     assert!(matches!(
-        verify_binary(Policy::App, STAGE1_BASE, &swd),
+        verify_binary(Policy::App, APP_BASE, &swd),
         Err(AuditError::ForbiddenSwdReadModifyWrite {
             pin_name: "PD5 (SWDIO)",
             ..

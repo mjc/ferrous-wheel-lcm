@@ -1,26 +1,23 @@
-//! Cohesive Rev 3 Stage 0 bridge session tracker owning staging buffer,
+//! Cohesive firmware update bridge session tracker owning staging buffer,
 //! generation-bound recovery trigger, and wire status counters together.
 
 use core::num::NonZeroU8;
 
 use crate::MAX_TX_CHUNK;
 use lcm_protocol::PAGE_SIZE;
-use lcm_protocol::stage0::{self, Stage0PageIndex, Stage0WireEvent};
+use lcm_protocol::update::{self, Message, PageIndex};
 
-use crate::protocol::{OtaState, Stage0PageStatus};
-use crate::staging::{
-    ArmError as Stage0ArmError, FrameStatus as Stage0FrameStatus, SessionGen as Stage0SessionGen,
-    Stage0Staging, WritePageError,
-};
+use crate::protocol::{OtaState, PageStatus};
+use crate::staging::{ArmError, FrameStatus, SessionGen, StagedImage, WritePageError};
 
-use super::{Stage0Snapshot, TxAction};
+use super::{TxAction, UpdateSnapshot};
 
 const UNSET_REQ_PAGE: u8 = 0xff;
 
-/// Single owner for all Rev 3 Stage 0 session state inside [`super::BridgeState`].
-pub(super) struct Stage0Session {
-    staging: Stage0Staging,
-    enter_gen: Option<Stage0SessionGen>,
+/// Single owner for all firmware update session state inside [`super::BridgeState`].
+pub(super) struct UpdateSession {
+    staging: StagedImage,
+    enter_gen: Option<SessionGen>,
     state: OtaState,
     pages_sent: u8,
     req_page: u8,
@@ -28,11 +25,11 @@ pub(super) struct Stage0Session {
     confirm_version: u32,
 }
 
-impl Stage0Session {
+impl UpdateSession {
     pub(super) fn init_in_place() -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible>
     {
         vescpkg_rs::init_in_place!(Self {
-            staging: Stage0Staging::init_in_place(),
+            staging: StagedImage::init_in_place(),
             enter_gen: None,
             state: OtaState::Idle,
             pages_sent: 0,
@@ -45,7 +42,7 @@ impl Stage0Session {
     #[cfg(test)]
     pub(super) const fn new() -> Self {
         Self {
-            staging: Stage0Staging::new(),
+            staging: StagedImage::new(),
             enter_gen: None,
             state: OtaState::Idle,
             pages_sent: 0,
@@ -69,18 +66,14 @@ impl Stage0Session {
         self.confirm_version = 0;
     }
 
-    pub(super) fn write_page(
-        &mut self,
-        page: Stage0PageIndex,
-        bytes: &[u8; PAGE_SIZE],
-    ) -> Stage0PageStatus {
+    pub(super) fn write_page(&mut self, page: PageIndex, bytes: &[u8; PAGE_SIZE]) -> PageStatus {
         match self.staging.write_page(page, bytes) {
-            Ok(()) => Stage0PageStatus::Accepted(page),
-            Err(WritePageError::NotLoading) => Stage0PageStatus::Rejected,
+            Ok(()) => PageStatus::Accepted(page),
+            Err(WritePageError::NotLoading) => PageStatus::Rejected,
         }
     }
 
-    pub(super) fn arm(&mut self, crc32: u32, crc16: u16) -> Result<(), Stage0ArmError> {
+    pub(super) fn arm(&mut self, crc32: u32, crc16: u16) -> Result<(), ArmError> {
         self.staging.arm(crc32, crc16)?;
         self.state = OtaState::Armed;
         Ok(())
@@ -111,12 +104,12 @@ impl Stage0Session {
         };
         if self.staging.armed_generation() == Some(enter_gen)
             && let Some((dst, _)) =
-                ota_reply.split_first_chunk_mut::<{ stage0::ENTER_OTA_FRAME.len() }>()
-            && let Some(len) = u8::try_from(stage0::ENTER_OTA_FRAME.len())
+                ota_reply.split_first_chunk_mut::<{ update::ENTER_OTA_FRAME.len() }>()
+            && let Some(len) = u8::try_from(update::ENTER_OTA_FRAME.len())
                 .ok()
                 .and_then(NonZeroU8::new)
         {
-            dst.copy_from_slice(&stage0::ENTER_OTA_FRAME);
+            dst.copy_from_slice(&update::ENTER_OTA_FRAME);
             return TxAction::Raw { len };
         }
         TxAction::None
@@ -124,37 +117,37 @@ impl Stage0Session {
 
     pub(super) fn handle_rx_event(
         &mut self,
-        event: Stage0WireEvent,
+        event: Message,
         last_frame: &[u8],
         ota_reply: &mut [u8; MAX_TX_CHUNK],
     ) -> TxAction {
-        // Any Stage 0 loader frame proves the LCM already left Stage 1;
+        // Any bootloader frame proves the LCM already left the app;
         // cancel any pending ENTER_OTA trigger so it cannot fire after flash.
         self.enter_gen = None;
         if !self.is_armed() {
             return TxAction::None;
         }
-        let Some((stage0_reply, _)) = ota_reply.split_first_chunk_mut::<{ stage0::RESPONSE_LEN }>()
+        let Some((update_reply, _)) = ota_reply.split_first_chunk_mut::<{ update::RESPONSE_LEN }>()
         else {
             return TxAction::None;
         };
         match event {
-            Stage0WireEvent::Request {
+            Message::Request {
                 page,
                 current_version,
             } => {
                 self.req_page = page.as_u8();
                 self.req_version = current_version;
-                if let Stage0FrameStatus::Response { generation, page } =
-                    self.staging.handle_frame(last_frame, stage0_reply)
+                if let FrameStatus::Response { generation, page } =
+                    self.staging.handle_frame(last_frame, update_reply)
                 {
                     self.state = OtaState::Sending;
-                    return TxAction::Stage0Recovery { generation, page };
+                    return TxAction::SendPage { generation, page };
                 }
             }
-            Stage0WireEvent::Confirm { version } => {
-                if let Stage0FrameStatus::Confirmed { .. } =
-                    self.staging.handle_frame(last_frame, stage0_reply)
+            Message::Confirm { version } => {
+                if let FrameStatus::Confirmed { .. } =
+                    self.staging.handle_frame(last_frame, update_reply)
                 {
                     self.state = OtaState::Done;
                     self.pages_sent = self.staging.served_count();
@@ -165,19 +158,14 @@ impl Stage0Session {
         TxAction::None
     }
 
-    pub(super) fn record_sent(
-        &mut self,
-        generation: Stage0SessionGen,
-        page: Stage0PageIndex,
-        written: usize,
-    ) {
-        if written == stage0::RESPONSE_LEN && self.staging.record_response_sent(generation, page) {
+    pub(super) fn record_sent(&mut self, generation: SessionGen, page: PageIndex, written: usize) {
+        if written == update::RESPONSE_LEN && self.staging.record_response_sent(generation, page) {
             self.pages_sent = self.staging.served_count();
         }
     }
 
-    pub(super) const fn snapshot(&self) -> Stage0Snapshot {
-        Stage0Snapshot {
+    pub(super) const fn snapshot(&self) -> UpdateSnapshot {
+        UpdateSnapshot {
             state: self.state,
             pages_sent: self.pages_sent,
             req_page: self.req_page,

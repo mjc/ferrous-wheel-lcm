@@ -8,19 +8,19 @@ use lcm_core::Telemetry;
 const SHUTDOWN_HOLD_SAMPLES: u8 = 31;
 /// Nominal foreground loop period (`POLL_TIMEOUT_MS` + `LOOP_DELAY_MS`, in `ms`).
 pub const IDLE_TICK_MS: u32 = 76;
-/// Duration in [`IdleMode::Active`] before entering [`IdleMode::Default`] (~4 s).
+/// Duration in [`IdleMode::Active`] before entering [`IdleMode::Parked`] (~4 s).
 pub const IDLE_ACTIVE_TICKS: u16 = 53;
-/// Duration in [`IdleMode::Default`] before entering [`IdleMode::Dozing`] (~2 min).
-pub const IDLE_DEFAULT_TICKS: u16 = 1_579;
+/// Duration in [`IdleMode::Parked`] before entering [`IdleMode::Dozing`] (~2 min).
+pub const IDLE_PARKED_TICKS: u16 = 1_579;
 /// Duration in [`IdleMode::Dozing`] before entering [`IdleMode::ShuttingDown`] (~8 min).
 pub const IDLE_DOZING_TICKS: u16 = 6_304;
 /// Duration of the abortable [`IdleMode::ShuttingDown`] warning before [`IdleMode::Off`] (~1 s).
 pub const IDLE_SHUTDOWN_WARN_TICKS: u16 = 13;
 
-/// Cumulative tick threshold entering [`IdleMode::Default`].
-pub const IDLE_DEFAULT_AT: u16 = IDLE_ACTIVE_TICKS;
+/// Cumulative tick threshold entering [`IdleMode::Parked`].
+pub const IDLE_PARKED_AT: u16 = IDLE_ACTIVE_TICKS;
 /// Cumulative tick threshold entering [`IdleMode::Dozing`] (`51 << 5`, Thumb-1 immediate).
-pub const IDLE_DOZING_AT: u16 = IDLE_DEFAULT_AT + IDLE_DEFAULT_TICKS;
+pub const IDLE_DOZING_AT: u16 = IDLE_PARKED_AT + IDLE_PARKED_TICKS;
 /// Cumulative tick threshold entering [`IdleMode::ShuttingDown`] (`248 << 5`, Thumb-1 immediate).
 pub const IDLE_SHUTDOWN_AT: u16 = IDLE_DOZING_AT + IDLE_DOZING_TICKS;
 /// Cumulative tick threshold entering [`IdleMode::Off`].
@@ -31,14 +31,14 @@ const _: () = {
     assert!(IDLE_SHUTDOWN_AT == 248 << 5);
 };
 
-/// Tiered idle auto-shutdown mode (`Active -> Default -> Dozing -> ShuttingDown -> Off`).
+/// Tiered idle auto-shutdown mode (`Active -> Parked -> Dozing -> ShuttingDown -> Off`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IdleMode {
     /// Recently active or riding; full lighting and status bar.
     #[default]
     Active,
     /// Parked past 4 s; normal idle lighting.
-    Default,
+    Parked,
     /// Parked past 2 min 4 s; dimmed headlights and status bar.
     Dozing,
     /// Parked past 10 min 4 s; ~1 s abortable warning chirp and flash.
@@ -65,10 +65,10 @@ impl IdleTimer {
     #[inline(always)]
     #[must_use]
     pub const fn mode(self) -> IdleMode {
-        if self.ticks < IDLE_DEFAULT_AT {
+        if self.ticks < IDLE_PARKED_AT {
             IdleMode::Active
         } else if self.ticks < IDLE_DOZING_AT {
-            IdleMode::Default
+            IdleMode::Parked
         } else if self.ticks < IDLE_SHUTDOWN_AT {
             IdleMode::Dozing
         } else if self.ticks < IDLE_OFF_AT {

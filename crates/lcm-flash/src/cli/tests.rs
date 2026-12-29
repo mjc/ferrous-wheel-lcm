@@ -1,8 +1,8 @@
 use super::probe::select_single_probe;
 use super::*;
 use crate::chip::FLASH_BASE;
-use crate::firmware::stage0::test_image;
-use lcm_protocol::stage0::ImageVersion;
+use crate::firmware::update::test_image;
+use lcm_protocol::update::ImageVersion;
 
 #[test]
 fn writes_require_explicit_consent_probe_and_backup() {
@@ -63,7 +63,7 @@ fn single_probe_selection_handles_zero_one_and_many() {
 }
 
 #[test]
-fn stage0_commands_parse() {
+fn update_commands_parse() {
     for args in [
         vec!["lcm-flash", "update", "export", "7", "app.bin", "out.lcm"],
         vec![
@@ -102,18 +102,18 @@ fn stage0_commands_parse() {
 }
 
 #[test]
-fn stage0_export_and_bundle_are_offline_validated_and_never_overwrite() -> Result<()> {
+fn update_export_and_bundle_are_offline_validated_and_never_overwrite() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = test_image(
-        lcm_protocol::stage0::APP_BASE,
-        *lcm_protocol::stage0::STAGE1_APP_MARKER,
+        lcm_protocol::update::APP_BASE,
+        *lcm_protocol::update::APP_MARKER,
         256,
     );
-    let mut loader = test_image(FLASH_BASE, *lcm_protocol::stage0::STAGE0_MARKER, 512);
+    let mut loader = test_image(FLASH_BASE, *lcm_protocol::update::BOOTLOADER_MARKER, 512);
     loader[hk32f030m::VECTORS_LEN..hk32f030m::VECTORS_LEN + 8]
-        .copy_from_slice(lcm_protocol::stage0::STAGE0_MARKER);
+        .copy_from_slice(lcm_protocol::update::BOOTLOADER_MARKER);
     let app_path = dir.path().join("app.bin");
-    let loader_path = dir.path().join("stage0.bin");
+    let loader_path = dir.path().join("update.bin");
     fs::write(&app_path, &app)?;
     fs::write(&loader_path, &loader)?;
     let export_path = dir.path().join("app.lcm");
@@ -128,7 +128,7 @@ fn stage0_export_and_bundle_are_offline_validated_and_never_overwrite() -> Resul
         ])
     };
     dispatch(export_args()?.command)?;
-    let expected = crate::firmware::stage0::package_app(ImageVersion::try_new(7).unwrap(), &app)?;
+    let expected = crate::firmware::update::package_app(ImageVersion::try_new(7).unwrap(), &app)?;
     assert_eq!(fs::read(&export_path)?, expected);
     assert!(dispatch(export_args()?.command).is_err());
 
@@ -148,7 +148,7 @@ fn stage0_export_and_bundle_are_offline_validated_and_never_overwrite() -> Resul
     let bundle = fs::read(&bundle_path)?;
     assert_eq!(bundle.len(), FLASH_SIZE);
     assert_eq!(
-        crate::firmware::stage0::validate_bundle(&bundle)?,
+        crate::firmware::update::validate_bundle(&bundle)?,
         ImageVersion::try_new(7).unwrap()
     );
     assert!(dispatch(bundle_args()?.command).is_err());
@@ -164,12 +164,12 @@ fn stage0_export_and_bundle_are_offline_validated_and_never_overwrite() -> Resul
 
     for index in [
         hk32f030m::VECTORS_LEN,
-        lcm_protocol::stage0::STAGE0_SIZE,
+        lcm_protocol::update::BOOTLOADER_SIZE,
         FLASH_SIZE - 1,
     ] {
         let mut damaged = bundle.clone();
         damaged[index] ^= 1;
-        assert!(crate::firmware::stage0::validate_bundle(&damaged).is_err());
+        assert!(crate::firmware::update::validate_bundle(&damaged).is_err());
     }
     Ok(())
 }

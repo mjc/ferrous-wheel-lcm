@@ -76,7 +76,7 @@ pub const PERIPH_START: u32 = 0x4000_0000;
 ///
 /// `MainFlashPage` proves physical alignment and flash bounds only; it does
 /// **not** authorize erasing or programming a page. Recovery code remains
-/// responsible for proving the page belongs to the inactive application slot.
+/// responsible for proving the page belongs to the application region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct MainFlashPage(NonZeroU32);

@@ -143,7 +143,7 @@ fn idle_timer_transitions_through_all_tiers_on_parked_evidence() {
     assert_eq!(timer.mode(), IdleMode::Active);
     assert_eq!(timer.ticks(), 0);
 
-    for expected_tick in 1..IDLE_DEFAULT_AT {
+    for expected_tick in 1..IDLE_PARKED_AT {
         assert_eq!(
             timer.update(false, ShutdownEvidence::Parked),
             IdleMode::Active
@@ -152,14 +152,14 @@ fn idle_timer_transitions_through_all_tiers_on_parked_evidence() {
     }
     assert_eq!(
         timer.update(false, ShutdownEvidence::Parked),
-        IdleMode::Default
+        IdleMode::Parked
     );
-    assert_eq!(timer.ticks(), IDLE_DEFAULT_AT);
+    assert_eq!(timer.ticks(), IDLE_PARKED_AT);
 
-    for _ in (IDLE_DEFAULT_AT + 1)..IDLE_DOZING_AT {
+    for _ in (IDLE_PARKED_AT + 1)..IDLE_DOZING_AT {
         assert_eq!(
             timer.update(false, ShutdownEvidence::Parked),
-            IdleMode::Default
+            IdleMode::Parked
         );
     }
     assert_eq!(
@@ -192,7 +192,7 @@ fn idle_timer_transitions_through_all_tiers_on_parked_evidence() {
 #[test]
 fn idle_timer_aborts_on_button_or_unsafe_and_holds_safe_on_missing() {
     // Button press resets from every tier including ShuttingDown.
-    for target in [IDLE_DEFAULT_AT, IDLE_DOZING_AT, IDLE_SHUTDOWN_AT] {
+    for target in [IDLE_PARKED_AT, IDLE_DOZING_AT, IDLE_SHUTDOWN_AT] {
         let mut timer = IdleTimer::new();
         for _ in 0..target {
             timer.update(false, ShutdownEvidence::Parked);

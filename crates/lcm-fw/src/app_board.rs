@@ -1,4 +1,4 @@
-//! Physical board adapter for the combined Stage 1 application.
+//! Physical board adapter for the application.
 //!
 //! Reuses the shared pin newtypes, UART framing, headlight PWM, and WS2812
 //! helpers from [`crate::board`] rather than duplicating hardware definitions.
@@ -6,27 +6,27 @@
 
 use embedded_hal::delay::DelayNs;
 use hk32f030m::hal::{
-    clock::InheritedStage0Peripherals, eeprom, iwdg::Watchdog, system, tim1::Pwm100Hz,
-    time::MillisecondTick, usart::Uart1Ready,
+    clock::BootPeripherals, eeprom, iwdg::Watchdog, system, tim1::Pwm100Hz, time::MillisecondTick,
+    usart::Uart1Ready,
 };
 use lcm_core::Headlight;
 
+use crate::app::{App, AppAction, Platform};
 use crate::board::{
     Buzzer, PowerButton, PowerLatch, SelectedBoard, StatusLed, TX_TIMEOUT_MS, drain_rx,
     receive_short_frame, set_headlights, show_pixels, write_bytes_timeout,
 };
-use crate::full_app::{FullApp, FullAppStep, FullPlatform};
 use crate::signal::{ActiveInput, ActiveOutput};
 
 const RX_TIMEOUT_MS: u32 = 30;
 
-struct Platform {
+struct BoardPlatform {
     uart: Uart1Ready,
     tick: MillisecondTick,
     pwm: Pwm100Hz,
 }
 
-impl FullPlatform for Platform {
+impl Platform for BoardPlatform {
     fn pet_watchdog(&mut self) {
         Watchdog::pet();
     }
@@ -99,23 +99,23 @@ impl FullPlatform for Platform {
     }
 }
 
-/// Start the Stage 1 app peripherals and run until a guarded shutdown.
-pub fn run_stage1_app() -> ! {
-    #[expect(unsafe_code, reason = "claim Stage 0 initialized tick and UART")]
-    let inherited = unsafe { InheritedStage0Peripherals::from_bootloader() };
-    let pwm = inherited.start_stage1_pwm();
-    let mut platform = Platform {
+/// Start the app peripherals and run until a guarded shutdown.
+pub fn run_app() -> ! {
+    #[expect(unsafe_code, reason = "claim bootloader initialized tick and UART")]
+    let inherited = unsafe { BootPeripherals::from_bootloader() };
+    let pwm = inherited.start_pwm();
+    let mut platform = BoardPlatform {
         uart: inherited.uart1,
         tick: inherited.tick,
         pwm,
     };
-    let mut app = FullApp::<SelectedBoard, { cfg!(feature = "bench-ota") }>::new(&mut platform);
+    let mut app = App::<SelectedBoard, { cfg!(feature = "bench-ota") }>::new(&mut platform);
     let mut frame = [0; lcm_core::MAX_FRAME];
     loop {
         match app.step(&mut platform, &mut frame) {
-            FullAppStep::Continue => {}
-            FullAppStep::Shutdown => platform.power_off(),
-            FullAppStep::EnterOta => platform.enter_ota(),
+            AppAction::Continue => {}
+            AppAction::Shutdown => platform.power_off(),
+            AppAction::EnterOta => platform.enter_ota(),
         }
     }
 }

@@ -1,12 +1,11 @@
-//! Rev 3 Stage 0 wire frame codecs and single-slot transfer state machine.
+//! firmware update wire frame codecs and single-slot transfer state machine.
 
 use hk32f030m::PAGE_SIZE;
 use vesc_protocol::{LeReader, LeWriter, parse_short_frame, seal_short_frame};
 
 use super::layout::{
-    APP_BODY_SIZE, CONFIRM_LEN, DATA_OFFSET, DONE_PAGE_INDEX, FIELDS_LEN, FRAME_PREFIX,
-    MANIFEST_PAGE_INDEX, REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN, Stage0BodyPage,
-    Stage0PageIndex, Stage0Storage,
+    APP_BODY_SIZE, BodyPage, CONFIRM_LEN, DATA_OFFSET, DONE_PAGE_INDEX, FIELDS_LEN, FRAME_PREFIX,
+    MANIFEST_PAGE_INDEX, PageIndex, REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN, Storage,
 };
 use super::manifest::{
     ParsedManifest, fill_manifest_page, parse_manifest, verify_app, verify_components,
@@ -23,13 +22,13 @@ fn encode_control_frame(frame: &mut [u8; REQUEST_LEN], page: u8, version: u32) {
     let _ = seal_short_frame(frame);
 }
 
-/// Result of accepting one Stage 0 transfer response.
+/// Result of accepting one bootloader transfer response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage0Step {
+pub enum InstallStep {
     /// Response did not match the outstanding request; retry the current page.
     Retry,
     /// Request the given page next.
-    Request(Stage0PageIndex),
+    Request(PageIndex),
     /// The new image is committed and verified.
     Installed(ImageVersion),
     /// A malformed response or failed flash operation ended the transfer.
@@ -46,7 +45,7 @@ struct PendingManifest {
 enum Phase {
     AwaitManifest,
     Receiving {
-        page: Stage0BodyPage,
+        page: BodyPage,
         manifest: PendingManifest,
     },
     Installed(ImageVersion),
@@ -54,18 +53,18 @@ enum Phase {
 }
 
 /// Single-slot installer. A previous image is invalidated before body page zero.
-pub struct Stage0Transfer {
+pub struct Installer {
     phase: Phase,
     current: Option<ImageVersion>,
 }
 
-impl Default for Stage0Transfer {
+impl Default for Installer {
     fn default() -> Self {
         Self::new(None)
     }
 }
 
-impl Stage0Transfer {
+impl Installer {
     /// Start an installer requesting the manifest page.
     #[must_use]
     pub const fn new(installed: Option<ImageVersion>) -> Self {
@@ -111,16 +110,16 @@ impl Stage0Transfer {
     #[inline(never)]
     pub fn accept_in_place(
         &mut self,
-        flash: &mut impl Stage0Storage,
+        flash: &mut impl Storage,
         frame: &mut [u8; RESPONSE_LEN],
-    ) -> Stage0Step {
+    ) -> InstallStep {
         match self.phase {
-            Phase::Failed => return Stage0Step::Failed,
-            Phase::Installed(version) => return Stage0Step::Installed(version),
+            Phase::Failed => return InstallStep::Failed,
+            Phase::Installed(version) => return InstallStep::Installed(version),
             Phase::AwaitManifest | Phase::Receiving { .. } => {}
         }
         let Some(payload) = parse_short_frame(frame) else {
-            return Stage0Step::Retry;
+            return InstallStep::Retry;
         };
         let mut reader = LeReader::new(payload);
         let (Ok(prefix), Ok(0), Ok(page), Ok(rawver)) = (
@@ -129,24 +128,24 @@ impl Stage0Transfer {
             reader.read_u8(),
             reader.read_u32(),
         ) else {
-            return Stage0Step::Retry;
+            return InstallStep::Retry;
         };
         if prefix != FRAME_PREFIX || reader.remaining() != PAGE_SIZE {
-            return Stage0Step::Retry;
+            return InstallStep::Retry;
         }
         match self.phase {
             Phase::AwaitManifest => {
                 if page != MANIFEST_PAGE_INDEX {
-                    return Stage0Step::Retry;
+                    return InstallStep::Retry;
                 }
                 let Some((_, tail)) = frame.split_first_chunk::<DATA_OFFSET>() else {
-                    return Stage0Step::Retry;
+                    return InstallStep::Retry;
                 };
                 let Some((data, _)) = tail.split_first_chunk::<PAGE_SIZE>() else {
-                    return Stage0Step::Retry;
+                    return InstallStep::Retry;
                 };
                 let Some(parsed) = parse_manifest(data) else {
-                    return Stage0Step::Retry;
+                    return InstallStep::Retry;
                 };
                 let pending = PendingManifest {
                     parsed,
@@ -156,21 +155,21 @@ impl Stage0Transfer {
                     return self.fail();
                 };
                 scratch.fill(0xff);
-                if !flash.replace_page(Stage0PageIndex::MANIFEST, scratch) {
+                if !flash.replace_page(PageIndex::MANIFEST, scratch) {
                     return self.fail();
                 }
                 self.phase = Phase::Receiving {
-                    page: Stage0BodyPage::FIRST,
+                    page: BodyPage::FIRST,
                     manifest: pending,
                 };
-                Stage0Step::Request(Stage0BodyPage::FIRST.as_page_index())
+                InstallStep::Request(BodyPage::FIRST.as_page_index())
             }
             Phase::Receiving {
                 page: expected,
                 manifest,
             } => {
                 if page != expected.as_u8() || rawver != manifest.current {
-                    return Stage0Step::Retry;
+                    return InstallStep::Retry;
                 }
                 let Some((_, tail)) = frame.split_first_chunk::<DATA_OFFSET>() else {
                     return self.fail();
@@ -186,7 +185,7 @@ impl Stage0Transfer {
                         page: next,
                         manifest,
                     };
-                    Stage0Step::Request(next.as_page_index())
+                    InstallStep::Request(next.as_page_index())
                 } else {
                     let Some((scratch, _)) = frame.split_first_chunk_mut::<PAGE_SIZE>() else {
                         return self.fail();
@@ -200,33 +199,33 @@ impl Stage0Transfer {
                         return self.fail();
                     };
                     if !verify_components(body, fields, manifest.parsed.crc, manifest.parsed.size)
-                        || !flash.replace_page(Stage0PageIndex::MANIFEST, scratch)
+                        || !flash.replace_page(PageIndex::MANIFEST, scratch)
                         || verify_app(flash.app_slot()) != Some(manifest.parsed.version)
                     {
                         return self.fail();
                     }
                     self.phase = Phase::Installed(manifest.parsed.version);
-                    Stage0Step::Installed(manifest.parsed.version)
+                    InstallStep::Installed(manifest.parsed.version)
                 }
             }
-            Phase::Installed(v) => Stage0Step::Installed(v),
-            Phase::Failed => Stage0Step::Failed,
+            Phase::Installed(v) => InstallStep::Installed(v),
+            Phase::Failed => InstallStep::Failed,
         }
     }
 
-    fn fail(&mut self) -> Stage0Step {
+    fn fail(&mut self) -> InstallStep {
         self.phase = Phase::Failed;
-        Stage0Step::Failed
+        InstallStep::Failed
     }
 }
 
-/// A decoded Stage 0 request or completion confirmation.
+/// A decoded bootloader request or completion confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage0WireEvent {
+pub enum Message {
     /// Request one application page, with the currently installed version.
     Request {
         /// Requested application page.
-        page: Stage0PageIndex,
+        page: PageIndex,
         /// Version currently installed on the device, or zero if none.
         current_version: u32,
     },
@@ -237,9 +236,9 @@ pub enum Stage0WireEvent {
     },
 }
 
-/// Decode a Stage 0 request payload, excluding its two-byte short-frame header.
+/// Decode a bootloader request payload, excluding its two-byte short-frame header.
 #[must_use]
-pub fn decode_request_payload(payload: &[u8]) -> Option<Stage0WireEvent> {
+pub fn decode_request_payload(payload: &[u8]) -> Option<Message> {
     if payload.len() != REQUEST_PAYLOAD_LEN {
         return None;
     }
@@ -250,24 +249,24 @@ pub fn decode_request_payload(payload: &[u8]) -> Option<Stage0WireEvent> {
     let page = reader.read_u8().ok()?;
     let version = reader.read_u32().ok()?;
     if page == DONE_PAGE_INDEX {
-        Some(Stage0WireEvent::Confirm {
+        Some(Message::Confirm {
             version: ImageVersion::try_new(version)?,
         })
     } else {
-        Some(Stage0WireEvent::Request {
-            page: Stage0PageIndex::try_new(page)?,
+        Some(Message::Request {
+            page: PageIndex::try_new(page)?,
             current_version: version,
         })
     }
 }
 
-/// Encode one Stage 0 page response from its request payload and page bytes.
+/// Encode one bootloader page response from its request payload and page bytes.
 pub fn encode_response_into(
     request_payload: &[u8; REQUEST_PAYLOAD_LEN],
     page_bytes: &[u8; PAGE_SIZE],
     out: &mut [u8; RESPONSE_LEN],
 ) -> bool {
-    let Some(Stage0WireEvent::Request {
+    let Some(Message::Request {
         page,
         current_version,
     }) = decode_request_payload(request_payload)

@@ -12,7 +12,7 @@ pub(super) enum StopReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FlashCut {
     /// Cut power immediately after page erase `replace` completes (`0` = manifest invalidation,
-    /// `1..=111` = body pages `0..=110`, `112` = manifest commit).
+    /// `1..=107` = body pages `0..=106`, `108` = manifest commit).
     Erase { replace: usize },
     /// Cut power immediately after committing `halfwords` halfwords (`1..=64`) of page `replace`.
     Program { replace: usize, halfwords: usize },
@@ -36,10 +36,10 @@ pub(super) struct EmuConfig {
 }
 
 impl EmuConfig {
-    pub(super) fn stage0_cold_boot() -> Self {
+    pub(super) fn cold_boot() -> Self {
         Self {
             reset_csr: 0,
-            wrpr: STAGE0_WRPR_PROTECTED,
+            wrpr: BOOTLOADER_WRPR_PROTECTED,
             hold_ms: 1,
             sender_image: None,
             allow_flash_writes: false,
@@ -64,9 +64,9 @@ struct EmuState {
     cut_hit: bool,
     held_ticks: u32,
     ticks: u32,
-    in_stage1: bool,
-    stage0_min_sp: u64,
-    stage1_min_sp: u64,
+    in_app: bool,
+    bootloader_min_sp: u64,
+    app_min_sp: u64,
     ramcode_max_offset: u64,
     rcc_ahbenr: u32,
     rcc_apb2enr: u32,
@@ -81,7 +81,7 @@ struct EmuState {
     iwdg_sr_cleared_seen: bool,
     iwdg_initial_reload_seen: bool,
     iwdg_ticks_remaining: u32,
-    stage1_iwdg_pets: usize,
+    app_iwdg_pets: usize,
     power_off_iwdg_pets: usize,
     // GPIO & board state
     lckr: HashMap<u64, Vec<u32>>,
@@ -92,7 +92,7 @@ struct EmuState {
     headlight_cleared: bool,
     headlight_enables: usize,
     ws2812_writes: usize,
-    stage1_led_on_writes: usize,
+    app_led_on_writes: usize,
     power_latched: bool,
     power_off_seen: bool,
     // TIM1 state
@@ -127,7 +127,7 @@ struct EmuState {
     tx: Vec<u8>,
     rdr: Option<u8>,
     rx: VecDeque<u8>,
-    sender: Option<Stage0Sender>,
+    sender: Option<Sender>,
     recovery_requests: usize,
     ignored_recovery_polls: usize,
     confirms: Vec<u32>,
@@ -155,9 +155,9 @@ pub(super) struct EmuResult {
     pub(super) flash: [u8; FLASH_SIZE],
     pub(super) eeprom: [u8; EEPROM_BYTES],
     pub(super) stop_reason: Option<StopReason>,
-    pub(super) stage1_entered: bool,
-    pub(super) stage0_stack_bytes: u64,
-    pub(super) stage1_stack_bytes: u64,
+    pub(super) app_entered: bool,
+    pub(super) bootloader_stack_bytes: u64,
+    pub(super) app_stack_bytes: u64,
     pub(super) ramcode_bytes: u64,
     pub(super) csr_cleared: bool,
     pub(super) iwdg_enabled: bool,
@@ -165,7 +165,7 @@ pub(super) struct EmuResult {
     pub(super) iwdg_reload: Option<u32>,
     pub(super) iwdg_sr_cleared_seen: bool,
     pub(super) iwdg_initial_reload_seen: bool,
-    pub(super) stage1_iwdg_pets: usize,
+    pub(super) app_iwdg_pets: usize,
     pub(super) power_off_iwdg_pets: usize,
     pub(super) power_latched: bool,
     pub(super) power_off_seen: bool,
@@ -178,7 +178,7 @@ pub(super) struct EmuResult {
     pub(super) tim1_ccr2_values: Vec<u32>,
     pub(super) headlight_enables: usize,
     pub(super) ws2812_writes: usize,
-    pub(super) stage1_led_on_writes: usize,
+    pub(super) app_led_on_writes: usize,
     pub(super) adc_reads: usize,
     pub(super) eeprom_reads: usize,
     pub(super) eeprom_erases: usize,
@@ -267,7 +267,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
 
     let sender = cfg
         .sender_image
-        .map(|img| Stage0Sender::new(img).expect("valid Stage 0 sender image"));
+        .map(|img| Sender::new(img).expect("valid bootloader sender image"));
 
     let state = EmuState {
         wrpr: cfg.wrpr,
@@ -277,9 +277,9 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         cut_hit: false,
         held_ticks: cfg.hold_ms,
         ticks: 0,
-        in_stage1: false,
-        stage0_min_sp: u64::from(sp),
-        stage1_min_sp: u64::from(INITIAL_MSP),
+        in_app: false,
+        bootloader_min_sp: u64::from(sp),
+        app_min_sp: u64::from(INITIAL_MSP),
         ramcode_max_offset: 0,
         rcc_ahbenr: 0,
         rcc_apb2enr: 0,
@@ -293,7 +293,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         iwdg_sr_cleared_seen: false,
         iwdg_initial_reload_seen: false,
         iwdg_ticks_remaining: IWDG_SIM_RELOAD_TICKS,
-        stage1_iwdg_pets: 0,
+        app_iwdg_pets: 0,
         power_off_iwdg_pets: 0,
         lckr,
         lckr_reads: HashMap::new(),
@@ -303,7 +303,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         headlight_cleared: false,
         headlight_enables: 0,
         ws2812_writes: 0,
-        stage1_led_on_writes: 0,
+        app_led_on_writes: 0,
         power_latched: false,
         power_off_seen: false,
         tim1_psc: None,
@@ -454,7 +454,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                         "IWDG armed without completing initial reload after SR clear".to_owned(),
                     );
                 }
-                st.in_stage1 = true;
+                st.in_app = true;
             }
             if addr == TICK {
                 let flag = if st.rdr.is_none() || st.ticks.is_multiple_of(12) {
@@ -465,7 +465,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                 put_u32(uc, addr, flag);
                 return advance_sim_tick(uc, flag & 0x1_0000 != 0);
             } else if addr == u64::from(GPIOC_BASE + GPIO_IDR) {
-                let pressed = !st.in_stage1 && st.ticks < st.held_ticks;
+                let pressed = !st.in_app && st.ticks < st.held_ticks;
                 // PC3 is active-low (0 = pressed, bit 3 = released).
                 put_u32(uc, addr, if pressed { 0 } else { 1 << 3 });
             } else if addr == UART + u64::from(usart1::ISR) {
@@ -551,9 +551,9 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
             let sp_now = uc.reg_read(RegisterARM::SP).expect("read SP");
             let val32 = value as u32;
             if (APP_ROM..ROM + FLASH_SIZE as u64).contains(&pc_now) {
-                uc.get_data_mut().in_stage1 = true;
+                uc.get_data_mut().in_app = true;
             }
-            let in_stage1 = uc.get_data().in_stage1;
+            let in_app = uc.get_data().in_app;
 
             // Trap 1: Option Bytes & FLASH_OPTKEYR strictly forbidden everywhere.
             if (OPT_BYTES_START..OPT_BYTES_END).contains(&addr) {
@@ -563,8 +563,8 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                 return fail_hook(uc, format!("forbidden FLASH_OPTKEYR write val={val32:#x}"));
             }
 
-            // Trap 2: Stage 1 peripheral isolation rules.
-            if in_stage1 {
+            // Trap 2: app peripheral isolation rules.
+            if in_app {
                 if (RCC_BASE..RCC_END).contains(&(addr as u32)) {
                     if addr == RCC_APB2ENR {
                         let allowed =
@@ -572,13 +572,13 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                         if val32 & !allowed != 0 {
                             return fail_hook(
                                 uc,
-                                format!("Stage 1 wrote disallowed RCC_APB2ENR bits: {val32:#x}"),
+                                format!("app wrote disallowed RCC_APB2ENR bits: {val32:#x}"),
                             );
                         }
                         if val32 & rcc::APB2ENR_USART1 == 0 {
                             return fail_hook(
                                 uc,
-                                format!("Stage 1 disabled USART1 clock in RCC_APB2ENR: {val32:#x}"),
+                                format!("app disabled USART1 clock in RCC_APB2ENR: {val32:#x}"),
                             );
                         }
                         uc.get_data_mut().rcc_apb2enr = val32;
@@ -590,19 +590,19 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                     }
                     return fail_hook(
                         uc,
-                        format!("Stage 1 RCC write forbidden: addr={addr:#x} val={val32:#x}"),
+                        format!("app RCC write forbidden: addr={addr:#x} val={val32:#x}"),
                     );
                 }
                 if addr == TICK || addr == TICK_RVR {
                     return fail_hook(
                         uc,
-                        format!("Stage 1 SysTick reinit forbidden: addr={addr:#x} val={val32:#x}"),
+                        format!("app SysTick reinit forbidden: addr={addr:#x} val={val32:#x}"),
                     );
                 }
                 if addr == UART + u64::from(usart1::CR1) || addr == UART + u64::from(usart1::BRR) {
                     return fail_hook(
                         uc,
-                        format!("Stage 1 USART1 reinit forbidden: addr={addr:#x} val={val32:#x}"),
+                        format!("app USART1 reinit forbidden: addr={addr:#x} val={val32:#x}"),
                     );
                 }
             } else if addr == RCC_AHBENR {
@@ -631,11 +631,11 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                         | GPIO_LCKR
                 );
                 if is_config_reg {
-                    if in_stage1 {
+                    if in_app {
                         return fail_hook(
                             uc,
                             format!(
-                                "Stage 1 GPIO config write forbidden after LCKR lock: addr={addr:#x} val={val32:#x}"
+                                "app GPIO config write forbidden after LCKR lock: addr={addr:#x} val={val32:#x}"
                             ),
                         );
                     }
@@ -767,10 +767,10 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             if reset_mask & PA2_BIT != 0 {
                                 st.power_off_seen = true;
                             }
-                            if in_stage1 && reset_mask & PA1_BIT != 0 {
-                                st.stage1_led_on_writes += 1;
+                            if in_app && reset_mask & PA1_BIT != 0 {
+                                st.app_led_on_writes += 1;
                             }
-                        } else if port == GPIOD_BASE && in_stage1 && set_mask & PD4_BIT != 0 {
+                        } else if port == GPIOD_BASE && in_app && set_mask & PD4_BIT != 0 {
                             uc.get_data_mut().ws2812_writes += 1;
                         }
                     }
@@ -794,10 +794,10 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             if val32 & PA2_BIT != 0 {
                                 st.power_off_seen = true;
                             }
-                            if in_stage1 && val32 & PA1_BIT != 0 {
-                                st.stage1_led_on_writes += 1;
+                            if in_app && val32 & PA1_BIT != 0 {
+                                st.app_led_on_writes += 1;
                             }
-                        } else if port == GPIOD_BASE && in_stage1 && val32 & PD4_BIT != 0 {
+                        } else if port == GPIOD_BASE && in_app && val32 & PD4_BIT != 0 {
                             uc.get_data_mut().ws2812_writes += 1;
                         }
                     }
@@ -821,10 +821,10 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                         ),
                     );
                 }
-                if in_stage1 {
-                        st.stage1_min_sp = st.stage1_min_sp.min(sp_now);
+                if in_app {
+                        st.app_min_sp = st.app_min_sp.min(sp_now);
                     } else {
-                        st.stage0_min_sp = st.stage0_min_sp.min(sp_now);
+                        st.bootloader_min_sp = st.bootloader_min_sp.min(sp_now);
                         if addr < RAM + 256 && sp_now >= RAM + 256 {
                             st.ramcode_max_offset =
                                 st.ramcode_max_offset.max(addr + size as u64 - RAM);
@@ -845,7 +845,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
             // IWDG peripheral.
             if addr == IWDG {
                 let st = uc.get_data_mut();
-                if !in_stage1 && val32 == IWDG_KEY_START {
+                if !in_app && val32 == IWDG_KEY_START {
                     if st.iwdg_unlocked
                         || st.iwdg_prescaler.is_some()
                         || st.iwdg_reload.is_some()
@@ -858,7 +858,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                     }
                     st.iwdg_enabled = true;
                     st.iwdg_ticks_remaining = IWDG_SIM_RELOAD_TICKS;
-                } else if !in_stage1 && val32 == IWDG_KEY_UNLOCK {
+                } else if !in_app && val32 == IWDG_KEY_UNLOCK {
                     if !st.iwdg_enabled {
                         return fail_hook(
                             uc,
@@ -867,14 +867,14 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                     }
                     st.iwdg_unlocked = true;
                 } else if val32 == IWDG_KEY_RELOAD {
-                    if !in_stage1
+                    if !in_app
                         && st.iwdg_enabled
                         && st.iwdg_prescaler.is_some()
                     {
                         if st.iwdg_reload.is_none() || !st.iwdg_sr_cleared_seen {
                             return fail_hook(
                                 uc,
-                                "Stage 0 must write PR+RLR and wait for IWDG_SR clear before initial RELOAD"
+                                "bootloader must write PR+RLR and wait for IWDG_SR clear before initial RELOAD"
                                     .to_owned(),
                             );
                         }
@@ -887,8 +887,8 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             st.stop_reason = Some(StopReason::PowerOff);
                             let _ = uc.emu_stop();
                         }
-                    } else if in_stage1 {
-                        st.stage1_iwdg_pets += 1;
+                    } else if in_app {
+                        st.app_iwdg_pets += 1;
                     }
                 } else {
                     return fail_hook(
@@ -900,7 +900,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
             }
             if addr == IWDG + u64::from(iwdg::PR) {
                 let st = uc.get_data_mut();
-                if in_stage1 || !st.iwdg_unlocked || st.iwdg_prescaler.is_some() {
+                if in_app || !st.iwdg_unlocked || st.iwdg_prescaler.is_some() {
                     return fail_hook(
                         uc,
                         format!("invalid IWDG_PR write at pc={pc_now:#x}: {val32:#x}"),
@@ -916,7 +916,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
             }
             if addr == IWDG + u64::from(iwdg::RLR) {
                 let st = uc.get_data_mut();
-                if in_stage1 || !st.iwdg_unlocked || st.iwdg_prescaler.is_none() {
+                if in_app || !st.iwdg_unlocked || st.iwdg_prescaler.is_none() {
                     return fail_hook(
                         uc,
                         format!("invalid IWDG_RLR write at pc={pc_now:#x}: {val32:#x}"),
@@ -933,7 +933,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
 
             // SCB_AIRCR soft reset.
             if addr == SCB_AIRCR {
-                if in_stage1
+                if in_app
                     && val32 == SCB_AIRCR_SYSRESETREQ
                 {
                     uc.get_data_mut().stop_reason = Some(StopReason::SysResetReq);
@@ -946,12 +946,12 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                 );
             }
 
-            // TIM1 peripheral (Stage 1 only).
+            // TIM1 peripheral (app only).
             if (TIM1..TIM1 + 0x400).contains(&addr) {
-                if !in_stage1 {
+                if !in_app {
                     return fail_hook(
                         uc,
-                        format!("unexpected TIM1 write before Stage 1: addr={addr:#x} val={val32:#x}"),
+                        format!("unexpected TIM1 write before app: addr={addr:#x} val={val32:#x}"),
                     );
                 }
                 let st = uc.get_data_mut();
@@ -965,12 +965,12 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                 return true;
             }
 
-            // ADC1 peripheral (Stage 1 only).
+            // ADC1 peripheral (app only).
             if (ADC1..ADC1 + 0x400).contains(&addr) {
-                if !in_stage1 {
+                if !in_app {
                     return fail_hook(
                         uc,
-                        format!("unexpected ADC1 write before Stage 1: addr={addr:#x} val={val32:#x}"),
+                        format!("unexpected ADC1 write before app: addr={addr:#x} val={val32:#x}"),
                     );
                 }
                 let st = uc.get_data_mut();
@@ -1020,10 +1020,10 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
             if (FLASH_CTRL_BASE..FLASH_CTRL_END).contains(&(addr as u32)) {
                 match (addr - FLASH) as u32 {
                     flash::ACR => {
-                        if in_stage1 {
+                        if in_app {
                             return fail_hook(
                                 uc,
-                                format!("Stage 1 must not write FLASH_ACR: {val32:#x}"),
+                                format!("app must not write FLASH_ACR: {val32:#x}"),
                             );
                         }
                     }
@@ -1058,10 +1058,10 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                                 format!("unexpected FLASH_ECR.BPG main-flash byte write: {val32:#x}"),
                             );
                         }
-                        if !in_stage1 && val32 != 0 {
+                        if !in_app && val32 != 0 {
                             return fail_hook(
                                 uc,
-                                format!("unexpected FLASH_ECR write outside Stage 1: {val32:#x}"),
+                                format!("unexpected FLASH_ECR write outside app: {val32:#x}"),
                             );
                         }
                         uc.get_data_mut().flash_ecr = val32;
@@ -1073,10 +1073,10 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                                 format!("forbidden FLASH_CR bits written: {val32:#x}"),
                             );
                         }
-                        if in_stage1 && (val32 & (flash::CR_PER | flash::CR_PG) != 0) {
+                        if in_app && (val32 & (flash::CR_PER | flash::CR_PG) != 0) {
                             return fail_hook(
                                 uc,
-                                format!("Stage 1 must not set FLASH_CR PER/PG: {val32:#x}"),
+                                format!("app must not set FLASH_CR PER/PG: {val32:#x}"),
                             );
                         }
                         if val32 & flash::CR_LOCK != 0 {
@@ -1149,7 +1149,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                                 let st = uc.get_data();
                                 (st.flash_unlocked, st.flash_ecr, st.flash_ar)
                             };
-                            if !in_stage1 || !unlocked || (ecr & flash::ECR_EEPROM_ER == 0) {
+                            if !in_app || !unlocked || (ecr & flash::ECR_EEPROM_ER == 0) {
                                 return fail_hook(
                                     uc,
                                     format!(
@@ -1176,10 +1176,10 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
             // EEPROM region writes (`0x0C00_0000..0x0C00_01C0`).
             if (EEPROM..EEPROM + 4_096).contains(&addr) {
                 let st = uc.get_data();
-                if !in_stage1 {
+                if !in_app {
                     return fail_hook(
                         uc,
-                        format!("forbidden EEPROM write outside Stage 1 at {addr:#x} val={val32:#x}"),
+                        format!("forbidden EEPROM write outside app at {addr:#x} val={val32:#x}"),
                     );
                 }
                 if !(u64::from(EEPROM_START)..u64::from(EEPROM_END)).contains(&addr) {
@@ -1203,10 +1203,10 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
 
             // Main flash writes (`0x0800_0000..0x0800_4000`).
             if (ROM..ROM + FLASH_SIZE as u64).contains(&addr) {
-                if in_stage1 {
+                if in_app {
                     return fail_hook(
                         uc,
-                        format!("Stage 1 forbidden main flash write at {addr:#x} val={val32:#x}"),
+                        format!("app forbidden main flash write at {addr:#x} val={val32:#x}"),
                     );
                 }
                 let (unlocked, allow, wrpr, cr, allowed_range) = {
@@ -1289,10 +1289,10 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                     return fail_hook(uc, format!("invalid VESC short frame on UART: {frame:02x?}"));
                 }
                 if frame.len() >= 8 && frame[2..5] == [36, 101, 24] {
-                    if !in_stage1 {
+                    if !in_app {
                         return fail_hook(
                             uc,
-                            format!("Refloat poll sent outside Stage 1: pc={pc_now:#x}"),
+                            format!("Refloat poll sent outside app: pc={pc_now:#x}"),
                         );
                     }
                     st.refloat_polls += 1;
@@ -1307,18 +1307,18 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                         let _ = uc.emu_stop();
                     }
                 } else if frame.len() == REQUEST_LEN && frame[2..7] == FRAME_PREFIX {
-                    if in_stage1 {
+                    if in_app {
                         return fail_hook(
                             uc,
-                            format!("Stage 0 recovery frame sent from Stage 1: pc={pc_now:#x}"),
+                            format!("bootloader recovery frame sent from app: pc={pc_now:#x}"),
                         );
                     }
                     if frame[8] == DONE_PAGE_INDEX {
                         assert_eq!(frame.len(), CONFIRM_LEN);
                         let event = decode_request_payload(&frame[2..13])
-                            .expect("valid Stage 0 confirm frame");
-                        let Stage0WireEvent::Confirm { version } = event else {
-                            return fail_hook(uc, "expected Stage 0 CONFIRM event".to_owned());
+                            .expect("valid bootloader confirm frame");
+                        let Message::Confirm { version } = event else {
+                            return fail_hook(uc, "expected bootloader CONFIRM event".to_owned());
                         };
                         st.confirms.push(version.get());
                     } else {
@@ -1332,7 +1332,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                                 Err(err) => {
                                     return fail_hook(
                                         uc,
-                                        format!("Stage0Sender rejected request: {err}"),
+                                        format!("Sender rejected request: {err}"),
                                     );
                                 }
                             }
@@ -1341,7 +1341,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                         }
                     }
                 } else {
-                    // Valid Stage 1 VESC frames (charging report, IMU poll).
+                    // Valid app VESC frames (charging report, IMU poll).
                     st.other_vesc_frames += 1;
                 }
             }
@@ -1385,9 +1385,9 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         flash: flash_out,
         eeprom: eeprom_out,
         stop_reason: st.stop_reason,
-        stage1_entered: st.in_stage1,
-        stage0_stack_bytes: u64::from(INITIAL_MSP) - st.stage0_min_sp,
-        stage1_stack_bytes: u64::from(INITIAL_MSP) - st.stage1_min_sp,
+        app_entered: st.in_app,
+        bootloader_stack_bytes: u64::from(INITIAL_MSP) - st.bootloader_min_sp,
+        app_stack_bytes: u64::from(INITIAL_MSP) - st.app_min_sp,
         ramcode_bytes: st.ramcode_max_offset,
         csr_cleared: st.csr_cleared,
         iwdg_enabled: st.iwdg_enabled,
@@ -1395,7 +1395,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         iwdg_reload: st.iwdg_reload,
         iwdg_sr_cleared_seen: st.iwdg_sr_cleared_seen,
         iwdg_initial_reload_seen: st.iwdg_initial_reload_seen,
-        stage1_iwdg_pets: st.stage1_iwdg_pets,
+        app_iwdg_pets: st.app_iwdg_pets,
         power_off_iwdg_pets: st.power_off_iwdg_pets,
         power_latched: st.power_latched,
         power_off_seen: st.power_off_seen,
@@ -1408,7 +1408,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         tim1_ccr2_values: st.tim1_ccr2_values.clone(),
         headlight_enables: st.headlight_enables,
         ws2812_writes: st.ws2812_writes,
-        stage1_led_on_writes: st.stage1_led_on_writes,
+        app_led_on_writes: st.app_led_on_writes,
         adc_reads: st.adc_reads,
         eeprom_reads: st.eeprom_reads,
         eeprom_erases: st.eeprom_erases,
@@ -1426,76 +1426,76 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
     }
 }
 
-pub(super) fn assert_stage1_running_cleanly(res: &EmuResult) {
+pub(super) fn assert_app_running_cleanly(res: &EmuResult) {
     assert_eq!(res.stop_reason, Some(StopReason::RefloatPollsReached));
-    assert!(res.stage1_entered, "Stage 0 did not jump into Stage 1 app");
-    assert!(res.csr_cleared, "Stage 0 did not clear RCC_CSR reset flags");
-    assert!(res.power_latched, "Stage 0 did not latch PA2 HIGH");
+    assert!(res.app_entered, "bootloader did not jump into app");
     assert!(
-        !res.power_off_seen,
-        "unexpected power-off during Stage 1 run"
+        res.csr_cleared,
+        "bootloader did not clear RCC_CSR reset flags"
     );
+    assert!(res.power_latched, "bootloader did not latch PA2 HIGH");
+    assert!(!res.power_off_seen, "unexpected power-off during app run");
     assert!(res.gpioa_locked, "GPIOA_LCKR lock not verified");
     assert!(res.gpiob_locked, "GPIOB_LCKR lock not verified");
     assert!(
         res.pc5_output_verified,
         "PC5 charge MOSFET was not safely initialized LOW as output"
     );
-    assert!(res.iwdg_enabled, "IWDG was not armed before Stage 1 jump");
+    assert!(res.iwdg_enabled, "IWDG was not armed before app jump");
     assert_eq!(res.iwdg_prescaler, Some(iwdg::PR_DIV256));
     assert_eq!(res.iwdg_reload, Some(1335));
     assert!(res.iwdg_sr_cleared_seen);
     assert!(res.iwdg_initial_reload_seen);
     assert!(
-        res.stage1_iwdg_pets >= 4,
-        "Stage 1 must pet IWDG each loop tick (got {})",
-        res.stage1_iwdg_pets
+        res.app_iwdg_pets >= 4,
+        "app must pet IWDG each loop tick (got {})",
+        res.app_iwdg_pets
     );
     assert!(
         res.rcc_apb2enr & rcc::APB2ENR_TIM1 == rcc::APB2ENR_TIM1,
-        "Stage 1 must enable TIM1 clock in RCC_APB2ENR"
+        "app must enable TIM1 clock in RCC_APB2ENR"
     );
-    assert!(res.tim1_enabled, "Stage 1 did not enable TIM1");
+    assert!(res.tim1_enabled, "app did not enable TIM1");
     assert_eq!(res.tim1_psc, Some(tim1::PSC_DIV_32));
     assert_eq!(res.tim1_arr, Some(tim1::PERIOD_100HZ));
     assert!(
         res.tim1_ccr2_values
             .iter()
             .any(|&ccr2| ccr2 < tim1::PERIOD_100HZ),
-        "Stage 1 did not drive active headlight PWM via TIM1_CCR2: {:?}",
+        "app did not drive active headlight PWM via TIM1_CCR2: {:?}",
         res.tim1_ccr2_values
     );
     assert!(
         res.headlight_enables > 0,
-        "Stage 1 did not enable forward/reverse headlight direction"
+        "app did not enable forward/reverse headlight direction"
     );
     assert!(
         res.ws2812_writes > 0,
-        "Stage 1 did not bitbang WS2812 status bar on PD4"
+        "app did not bitbang WS2812 status bar on PD4"
     );
     assert!(
-        res.stage1_led_on_writes > 0,
-        "Stage 1 did not drive status LED PA1"
+        res.app_led_on_writes > 0,
+        "app did not drive status LED PA1"
     );
     assert!(
         res.eeprom_reads > 0,
-        "Stage 1 did not read stored preferences from EEPROM"
+        "app did not read stored preferences from EEPROM"
     );
     assert!(res.refloat_polls >= 7);
     assert!(
         res.other_vesc_frames >= 1,
-        "Stage 1 did not emit IMU/VESC telemetry frame"
+        "app did not emit IMU/VESC telemetry frame"
     );
     assert!(
-        res.ramcode_bytes + res.stage0_stack_bytes <= SRAM_BYTES - 256,
-        "Stage 0 RAM (.ramcode {} B + stack {} B) left insufficient margin in {SRAM_BYTES} B SRAM",
+        res.ramcode_bytes + res.bootloader_stack_bytes <= SRAM_BYTES - 256,
+        "bootloader RAM (.ramcode {} B + stack {} B) left insufficient margin in {SRAM_BYTES} B SRAM",
         res.ramcode_bytes,
-        res.stage0_stack_bytes
+        res.bootloader_stack_bytes
     );
     assert!(
-        res.stage1_stack_bytes <= SRAM_BYTES - 256,
-        "Stage 1 peak stack {} B left insufficient margin in {SRAM_BYTES} B SRAM",
-        res.stage1_stack_bytes
+        res.app_stack_bytes <= SRAM_BYTES - 256,
+        "app peak stack {} B left insufficient margin in {SRAM_BYTES} B SRAM",
+        res.app_stack_bytes
     );
 }
 

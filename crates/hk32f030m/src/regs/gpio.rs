@@ -355,7 +355,7 @@ impl GpioRegister {
     }
 
     /// Whether writing this register changes pin electrical configuration or
-    /// muxing (forbidden in dual-slot apps).
+    /// muxing (forbidden in apps).
     #[must_use]
     pub const fn is_configuration(self) -> bool {
         match self {

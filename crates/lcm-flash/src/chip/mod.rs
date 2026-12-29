@@ -23,7 +23,7 @@ pub use hk32f030m::regs::{
     SWCLK_PIN, SWD_AFRH_MASK, SWD_MOD_MASK, SWD_MODER_AF, SWD_OTYPE_MASK, SWDIO_PIN, SYSCFG_BASE,
     SYSCFG_END,
 };
-pub use lcm_protocol::stage0::APP_WRITABLE_MASK as LOADER_PROTECTED;
+pub use lcm_protocol::update::APP_WRITABLE_MASK as LOADER_PROTECTED;
 pub use protection::{OptionBytes, WriteProtection};
 
 /// Keep `PC5` low on every profile. On ADV2 the BMS controls the charge path.

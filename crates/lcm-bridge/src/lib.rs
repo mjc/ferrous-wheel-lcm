@@ -41,19 +41,19 @@ extern crate std;
 
 mod protocol;
 mod ring;
-/// Single-image RAM staging and Stage 0 Rev 3 UART page serving.
+/// Single-image RAM staging and firmware update UART page serving.
 pub mod staging;
 mod state;
 
 use core::time::Duration;
 
-use lcm_protocol::stage0;
+use lcm_protocol::update;
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::{BaudRate, UartDuplexMode, UartSession};
 
 pub use protocol::{
-    CMD_DRAIN_RX, CMD_RESET, CMD_SEND_RAW, CMD_STAGE0_ARM, CMD_STAGE0_BEGIN, CMD_STAGE0_ENTER_OTA,
-    CMD_STAGE0_PAGE, CMD_STAGE0_RESET, CMD_STAGE0_STATUS, CMD_STATUS, MAX_CAPTURED_FRAME,
+    CMD_DRAIN_RX, CMD_RESET, CMD_SEND_RAW, CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN,
+    CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, MAX_CAPTURED_FRAME,
     MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState, RX_RING_CAP, UartStatus, handle_command,
 };
 pub use state::BridgeState;
@@ -159,12 +159,12 @@ impl Worker for LcmBridgeWorker {
                 state.process_rx_until_action(rx_slice, &mut rx_offset, &mut tx_buf)
             })?;
             match action {
-                TxAction::Stage0Recovery { generation, page } => {
-                    if let Some(frame) = tx_buf.get(..stage0::RESPONSE_LEN)
+                TxAction::SendPage { generation, page } => {
+                    if let Some(frame) = tx_buf.get(..update::RESPONSE_LEN)
                         && let Ok(written) = uart.write(frame)
                     {
                         let _ = ctx.with_state_mut(|state| {
-                            state.record_stage0_sent(generation, page, written);
+                            state.record_update_sent(generation, page, written);
                         });
                     }
                 }
@@ -189,7 +189,7 @@ impl Worker for LcmBridgeWorker {
                     Self::write_uart_and_count(uart, ctx, bytes);
                 }
             }
-            TxAction::None | TxAction::Stage0Recovery { .. } => {}
+            TxAction::None | TxAction::SendPage { .. } => {}
         }
 
         Some(if ota_active {
@@ -252,34 +252,34 @@ mod tests {
         assert!(size <= 20_480);
     }
 
-    fn stage0_test_image(version: u32) -> [u8; lcm_protocol::stage0::APP_SLOT_SIZE] {
+    fn update_test_image(version: u32) -> [u8; lcm_protocol::update::APP_SLOT_SIZE] {
         let mut body = [0x5a_u8; 256];
         body[..4].copy_from_slice(&0x2000_0800_u32.to_le_bytes());
-        body[4..8].copy_from_slice(&(lcm_protocol::stage0::APP_BASE + 201).to_le_bytes());
-        body[192..200].copy_from_slice(lcm_protocol::stage0::STAGE1_APP_MARKER);
-        lcm_protocol::stage0::package_stage0_app(
-            lcm_protocol::stage0::ImageVersion::try_new(version).unwrap(),
+        body[4..8].copy_from_slice(&(lcm_protocol::update::APP_BASE + 201).to_le_bytes());
+        body[192..200].copy_from_slice(lcm_protocol::update::APP_MARKER);
+        lcm_protocol::update::package_app(
+            lcm_protocol::update::ImageVersion::try_new(version).unwrap(),
             &body,
         )
         .unwrap()
     }
 
-    fn arm_stage0_via_commands(
+    fn arm_update_via_commands(
         state: &mut BridgeState,
-        image: &[u8; lcm_protocol::stage0::APP_SLOT_SIZE],
+        image: &[u8; lcm_protocol::update::APP_SLOT_SIZE],
     ) {
         let mut reply = [0_u8; MAX_REPLY_LEN];
         assert_eq!(
-            handle_command(state, &[CMD_STAGE0_BEGIN], &mut reply),
+            handle_command(state, &[CMD_UPDATE_BEGIN], &mut reply),
             Some(2)
         );
-        assert_eq!(&reply[..2], &[CMD_STAGE0_BEGIN, 0]);
-        for page in 0..lcm_protocol::stage0::APP_PAGES_U8 {
-            let mut packet = std::vec![CMD_STAGE0_PAGE, page];
+        assert_eq!(&reply[..2], &[CMD_UPDATE_BEGIN, 0]);
+        for page in 0..lcm_protocol::update::APP_PAGES_U8 {
+            let mut packet = std::vec![CMD_UPDATE_PAGE, page];
             packet
                 .extend_from_slice(&image[usize::from(page) * 128..(usize::from(page) + 1) * 128]);
             assert_eq!(handle_command(state, &packet, &mut reply), Some(2));
-            assert_eq!(&reply[..2], &[CMD_STAGE0_PAGE, page]);
+            assert_eq!(&reply[..2], &[CMD_UPDATE_PAGE, page]);
         }
         let mut crc32 = u32::MAX;
         for &byte in image {
@@ -289,101 +289,101 @@ mod tests {
                 crc32 = (crc32 >> 1) ^ (0xedb8_8320 & mask);
             }
         }
-        let mut arm = [CMD_STAGE0_ARM, 0, 0, 0, 0, 0, 0];
+        let mut arm = [CMD_UPDATE_ARM, 0, 0, 0, 0, 0, 0];
         arm[1..5].copy_from_slice(&(!crc32).to_le_bytes());
         arm[5..7].copy_from_slice(&lcm_protocol::crc(image).to_be_bytes());
         assert_eq!(handle_command(state, &arm, &mut reply), Some(2));
-        assert_eq!(&reply[..2], &[CMD_STAGE0_ARM, 0]);
+        assert_eq!(&reply[..2], &[CMD_UPDATE_ARM, 0]);
     }
 
     #[test]
-    fn stage0_commands_upload_arm_status_enter_and_reset() {
+    fn update_commands_upload_arm_status_enter_and_reset() {
         let mut state = BridgeState::new();
         let mut reply = [0_u8; MAX_REPLY_LEN];
         assert_eq!(
-            handle_command(&mut state, &[CMD_STAGE0_ENTER_OTA], &mut reply),
+            handle_command(&mut state, &[CMD_UPDATE_ENTER_OTA], &mut reply),
             Some(2)
         );
-        assert_eq!(&reply[..2], &[CMD_STAGE0_ENTER_OTA, 1]);
+        assert_eq!(&reply[..2], &[CMD_UPDATE_ENTER_OTA, 1]);
 
         assert_eq!(
-            handle_command(&mut state, &[CMD_STAGE0_BEGIN], &mut reply),
+            handle_command(&mut state, &[CMD_UPDATE_BEGIN], &mut reply),
             Some(2)
         );
         assert_eq!(
-            handle_command(&mut state, &[CMD_STAGE0_PAGE, 0], &mut reply),
+            handle_command(&mut state, &[CMD_UPDATE_PAGE, 0], &mut reply),
             Some(2)
         );
-        assert_eq!(&reply[..2], &[CMD_STAGE0_PAGE, 0xfe]);
+        assert_eq!(&reply[..2], &[CMD_UPDATE_PAGE, 0xfe]);
         let mut invalid_page = [0_u8; 130];
-        invalid_page[0] = CMD_STAGE0_PAGE;
+        invalid_page[0] = CMD_UPDATE_PAGE;
         invalid_page[1] = 108;
         assert_eq!(
             handle_command(&mut state, &invalid_page, &mut reply),
             Some(2)
         );
-        assert_eq!(&reply[..2], &[CMD_STAGE0_PAGE, 0xff]);
+        assert_eq!(&reply[..2], &[CMD_UPDATE_PAGE, 0xff]);
 
-        let image = stage0_test_image(9);
-        arm_stage0_via_commands(&mut state, &image);
+        let image = update_test_image(9);
+        arm_update_via_commands(&mut state, &image);
         // An armed session rejects a second upload until explicitly cleared.
         assert_eq!(
-            handle_command(&mut state, &[CMD_STAGE0_BEGIN], &mut reply),
+            handle_command(&mut state, &[CMD_UPDATE_BEGIN], &mut reply),
             Some(2)
         );
-        assert_eq!(&reply[..2], &[CMD_STAGE0_BEGIN, 1]);
+        assert_eq!(&reply[..2], &[CMD_UPDATE_BEGIN, 1]);
         assert_eq!(
-            handle_command(&mut state, &[CMD_STAGE0_STATUS], &mut reply),
+            handle_command(&mut state, &[CMD_UPDATE_STATUS], &mut reply),
             Some(12)
         );
-        assert_eq!(&reply[..4], &[CMD_STAGE0_STATUS, 2, 0, 0xff]);
+        assert_eq!(&reply[..4], &[CMD_UPDATE_STATUS, 2, 0, 0xff]);
         assert_eq!(
-            handle_command(&mut state, &[CMD_STAGE0_RESET], &mut reply),
+            handle_command(&mut state, &[CMD_UPDATE_RESET], &mut reply),
             Some(2)
         );
-        assert_eq!(&reply[..2], &[CMD_STAGE0_RESET, 0]);
-        assert_eq!(state.stage0_snapshot().state, OtaState::Idle);
+        assert_eq!(&reply[..2], &[CMD_UPDATE_RESET, 0]);
+        assert_eq!(state.update_snapshot().state, OtaState::Idle);
     }
 
     #[test]
-    fn stage0_enter_ota_is_session_bound_and_cancelled_by_stage0_traffic() {
+    fn update_enter_ota_is_session_bound_and_cancelled_by_update_traffic() {
         let mut state = BridgeState::new();
         let mut reply = [0_u8; MAX_REPLY_LEN];
-        arm_stage0_via_commands(&mut state, &stage0_test_image(9));
+        arm_update_via_commands(&mut state, &update_test_image(9));
 
         assert_eq!(
-            handle_command(&mut state, &[CMD_STAGE0_ENTER_OTA], &mut reply),
+            handle_command(&mut state, &[CMD_UPDATE_ENTER_OTA], &mut reply),
             Some(2)
         );
-        assert_eq!(&reply[..2], &[CMD_STAGE0_ENTER_OTA, 0]);
+        assert_eq!(&reply[..2], &[CMD_UPDATE_ENTER_OTA, 0]);
         let poll = [2_u8, 1, 4, 0x40, 0x84, 3];
         let mut tx = [0_u8; MAX_TX_CHUNK];
         let mut offset = 0;
         let action = state.process_rx_until_action(&poll, &mut offset, &mut tx);
         assert!(matches!(
             action,
-            TxAction::Raw { len } if usize::from(len.get()) == lcm_protocol::stage0::ENTER_OTA_FRAME.len()
+            TxAction::Raw { len } if usize::from(len.get()) == lcm_protocol::update::ENTER_OTA_FRAME.len()
         ));
         assert_eq!(
-            &tx[..lcm_protocol::stage0::ENTER_OTA_FRAME.len()],
-            &lcm_protocol::stage0::ENTER_OTA_FRAME
+            &tx[..lcm_protocol::update::ENTER_OTA_FRAME.len()],
+            &lcm_protocol::update::ENTER_OTA_FRAME
         );
 
-        // Re-queue ENTER_OTA, then observe a Stage 0 request: queued reboot must be cleared
+        // Re-queue ENTER_OTA, then observe a bootloader request: queued reboot must be cleared
         // so a subsequent app poll never gets a stale ENTER_OTA_FRAME.
         assert_eq!(
-            handle_command(&mut state, &[CMD_STAGE0_ENTER_OTA], &mut reply),
+            handle_command(&mut state, &[CMD_UPDATE_ENTER_OTA], &mut reply),
             Some(2)
         );
-        let mut req = [0_u8; stage0::REQUEST_LEN];
-        req[2..7].copy_from_slice(&stage0::FRAME_PREFIX);
-        req[8] = stage0::MANIFEST_PAGE_INDEX;
+        let mut req = [0_u8; update::REQUEST_LEN];
+        req[2..7].copy_from_slice(&update::FRAME_PREFIX);
+        req[8] = update::MANIFEST_PAGE_INDEX;
         req[9..13].copy_from_slice(&1_u32.to_le_bytes());
         assert!(seal_short_frame(&mut req));
         offset = 0;
         assert!(matches!(
             state.process_rx_until_action(&req, &mut offset, &mut tx,),
-            TxAction::Stage0Recovery { .. }
+            TxAction::SendPage { .. }
         ));
         offset = 0;
         assert!(matches!(
@@ -593,27 +593,27 @@ mod tests {
 
         // OTA_BEGIN must not transition from Idle to Loading.
         assert_eq!(
-            handle_command(&mut state, &[CMD_STAGE0_BEGIN], &mut tiny1),
+            handle_command(&mut state, &[CMD_UPDATE_BEGIN], &mut tiny1),
             None
         );
-        assert_eq!(state.stage0_snapshot().state, OtaState::Idle);
+        assert_eq!(state.update_snapshot().state, OtaState::Idle);
 
         // OTA_STATUS requires 12 bytes.
         let mut tiny11 = [0xa5_u8; 11];
         assert_eq!(
-            handle_command(&mut state, &[CMD_STAGE0_STATUS], &mut tiny11),
+            handle_command(&mut state, &[CMD_UPDATE_STATUS], &mut tiny11),
             None
         );
 
         // Start loading validly, fill 108 pages, then verify OTA_PAGE & OTA_ARM preflight.
         assert_eq!(
-            handle_command(&mut state, &[CMD_STAGE0_BEGIN], &mut reply),
+            handle_command(&mut state, &[CMD_UPDATE_BEGIN], &mut reply),
             Some(2)
         );
-        let img = stage0_test_image(1);
-        for page in 0..usize::from(stage0::APP_PAGES_U8) {
+        let img = update_test_image(1);
+        for page in 0..usize::from(update::APP_PAGES_U8) {
             let mut pkt = [0_u8; 2 + PAGE_SIZE];
-            pkt[0] = CMD_STAGE0_PAGE;
+            pkt[0] = CMD_UPDATE_PAGE;
             pkt[1] = u8::try_from(page).unwrap();
             pkt[2..].copy_from_slice(&img[page * PAGE_SIZE..(page + 1) * PAGE_SIZE]);
             if page == 0 {
@@ -624,21 +624,21 @@ mod tests {
             assert_eq!(handle_command(&mut state, &pkt, &mut reply), Some(2));
         }
         let mut arm = [0u8; 7];
-        arm[0] = CMD_STAGE0_ARM;
-        arm[1..5].copy_from_slice(&stage0::crc32_ieee(&img).to_le_bytes());
+        arm[0] = CMD_UPDATE_ARM;
+        arm[1..5].copy_from_slice(&update::crc32_ieee(&img).to_le_bytes());
         arm[5..].copy_from_slice(&lcm_protocol::crc(&img).to_be_bytes());
         // Page 0 was never accepted because its reply buffer was too small.
         assert_eq!(handle_command(&mut state, &arm, &mut reply), Some(2));
-        assert_eq!(&reply[..2], &[CMD_STAGE0_ARM, 2]);
+        assert_eq!(&reply[..2], &[CMD_UPDATE_ARM, 2]);
 
         // Now upload page 0 and verify OTA_ARM with 1-byte buffer does not arm.
         let mut pkt0 = [0_u8; 2 + PAGE_SIZE];
-        pkt0[0] = CMD_STAGE0_PAGE;
+        pkt0[0] = CMD_UPDATE_PAGE;
         pkt0[1] = 0;
         pkt0[2..].copy_from_slice(&img[..PAGE_SIZE]);
         assert_eq!(handle_command(&mut state, &pkt0, &mut reply), Some(2));
         assert_eq!(handle_command(&mut state, &arm, &mut tiny1), None);
-        assert_eq!(state.stage0_snapshot().state, OtaState::Loading);
+        assert_eq!(state.update_snapshot().state, OtaState::Loading);
 
         // Verify RX bytes were preserved through the earlier failed DRAIN_RX / RESET.
         assert_eq!(
@@ -659,7 +659,7 @@ mod tests {
         let unknown = pkg.dispatch_app_data(&[0x99]).unwrap();
         assert_eq!(unknown.as_bytes(), None);
 
-        let ota = pkg.dispatch_app_data(&[CMD_STAGE0_STATUS]).unwrap();
+        let ota = pkg.dispatch_app_data(&[CMD_UPDATE_STATUS]).unwrap();
         assert_eq!(ota.as_bytes().map(<[u8]>::len), Some(12));
         assert!(pkg.stop());
     }

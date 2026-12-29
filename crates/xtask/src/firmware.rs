@@ -63,16 +63,16 @@ pub(crate) fn run(root: &Path) -> Result<(), String> {
         let suffix = if bench { "-bench" } else { "" };
         let loader = release.join(format!("lcm-bootloader{suffix}.bin"));
         for (bin, board) in [
-            ("lcm-stage0", "pintv"),
-            ("lcm-stage1-app", "pintv"),
-            ("lcm-stage1-app", "adv2"),
+            ("lcm-bootloader", "pintv"),
+            ("lcm-app", "pintv"),
+            ("lcm-app", "adv2"),
         ] {
             let features = if bench {
                 format!("{board},bench-ota")
             } else {
                 board.to_owned()
             };
-            let (image, base, end, policy) = if bin == "lcm-stage0" {
+            let (image, base, end, policy) = if bin == "lcm-bootloader" {
                 (
                     loader.clone(),
                     BOOTLOADER_BASE,

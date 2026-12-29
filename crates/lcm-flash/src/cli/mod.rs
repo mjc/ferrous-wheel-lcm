@@ -1,7 +1,7 @@
 //! Command-line parser and dispatch for `lcm-flash`.
 
 pub mod probe;
-pub mod stage0;
+pub mod update;
 
 use crate::chip::{FLASH_BASE, FLASH_SIZE};
 use crate::firmware::{self, audit};
@@ -38,7 +38,7 @@ pub enum Command {
     /// Discover, inspect, back up, verify, or restore main flash over ST-Link SWD.
     Probe(probe::ProbeArgs),
     /// Package or install LCM firmware.
-    Update(stage0::UpdateArgs),
+    Update(update::UpdateArgs),
 }
 
 /// Arguments for `lcm-flash audit`.
@@ -46,7 +46,7 @@ pub enum Command {
 pub struct AuditArgs {
     /// Firmware image (`.bin` or Intel `.hex`).
     pub image: PathBuf,
-    /// Check a combined application image linked at `0x0800_0A00`.
+    /// Check an application image linked at `0x0800_0A00`.
     #[arg(long)]
     pub app: bool,
 }
@@ -130,14 +130,14 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Audit(args) => run_audit(&args),
         Command::Flash(args) => run_flash(&args),
         Command::Probe(args) => probe::run(args),
-        Command::Update(args) => stage0::run(args),
+        Command::Update(args) => update::run(args),
     }
 }
 
 fn run_audit(args: &AuditArgs) -> Result<()> {
     if args.app {
         let raw = read_file(&args.image)?;
-        firmware::stage0::validate_app(&raw)?;
+        firmware::update::validate_app(&raw)?;
         println!(
             "application audit passed ({} bytes). SHA-256 {}",
             raw.len(),

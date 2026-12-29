@@ -3,7 +3,7 @@
 use vesc_protocol::{LeReader, LeWriter, wire_enum};
 use vescpkg_rs::UartError;
 
-use crate::state::{BridgeState, Stage0Snapshot, StatusSnapshot};
+use crate::state::{BridgeState, StatusSnapshot, UpdateSnapshot};
 
 /// Command ID: read bridge status and the latest valid VESC frame seen from the LCM.
 pub const CMD_STATUS: u8 = 0x01;
@@ -14,17 +14,17 @@ pub const CMD_DRAIN_RX: u8 = 0x03;
 /// Command ID: reset counters and clear buffered RX/TX bytes.
 pub const CMD_RESET: u8 = 0x04;
 /// Begin loading a Rev 3 single-slot image.
-pub const CMD_STAGE0_BEGIN: u8 = 0x30;
+pub const CMD_UPDATE_BEGIN: u8 = 0x30;
 /// Upload one 128-byte Rev 3 application page.
-pub const CMD_STAGE0_PAGE: u8 = 0x31;
+pub const CMD_UPDATE_PAGE: u8 = 0x31;
 /// Verify CRC-32 and CRC-16 and arm Rev 3 page serving.
-pub const CMD_STAGE0_ARM: u8 = 0x32;
+pub const CMD_UPDATE_ARM: u8 = 0x32;
 /// Query Rev 3 staging and recovery progress.
-pub const CMD_STAGE0_STATUS: u8 = 0x33;
-/// Queue the Rev 3 app command that enters Stage 0 recovery.
-pub const CMD_STAGE0_ENTER_OTA: u8 = 0x34;
+pub const CMD_UPDATE_STATUS: u8 = 0x33;
+/// Queue the Rev 3 app command that enters bootloader recovery.
+pub const CMD_UPDATE_ENTER_OTA: u8 = 0x34;
 /// Reset Rev 3 staging state.
-pub const CMD_STAGE0_RESET: u8 = 0x35;
+pub const CMD_UPDATE_RESET: u8 = 0x35;
 
 /// Maximum raw TX chunk queued in a single `CMD_SEND_RAW` call.
 pub const MAX_TX_CHUNK: usize = 160;
@@ -37,9 +37,9 @@ pub const MAX_REPLY_LEN: usize = 2 + RX_RING_CAP;
 
 const ACK_LEN: usize = 2;
 const STATUS_HEADER_LEN: usize = 15;
-const STAGE0_STATUS_LEN: usize = 12;
+const UPDATE_STATUS_LEN: usize = 12;
 
-const _: () = assert!(MAX_TX_CHUNK >= lcm_protocol::stage0::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
+const _: () = assert!(MAX_TX_CHUNK >= lcm_protocol::update::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
 
 wire_enum! {
     /// Status code describing `HW_UART_DEV` initialization.
@@ -92,7 +92,7 @@ wire_enum! {
 }
 
 impl OtaState {
-    /// Return the wire state byte for `CMD_STAGE0_STATUS`.
+    /// Return the wire state byte for `CMD_UPDATE_STATUS`.
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         self.id()
@@ -108,18 +108,18 @@ impl OtaState {
     }
 }
 
-/// Wire reply code returned by `CMD_STAGE0_PAGE`.
+/// Wire reply code returned by `CMD_UPDATE_PAGE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stage0PageStatus {
-    /// Page accepted into the Stage 0 image buffer; echoes the page index (`0..108`).
-    Accepted(lcm_protocol::stage0::Stage0PageIndex),
+pub(crate) enum PageStatus {
+    /// Page accepted into the app image buffer; echoes the page index (`0..108`).
+    Accepted(lcm_protocol::update::PageIndex),
     /// Payload length did not equal `PAGE_SIZE`.
     InvalidLength,
     /// Bridge was not in `Loading` state or page index was out of range.
     Rejected,
 }
 
-impl Stage0PageStatus {
+impl PageStatus {
     pub(crate) const fn as_u8(self) -> u8 {
         match self {
             Self::Accepted(page) => page.as_u8(),
@@ -129,12 +129,12 @@ impl Stage0PageStatus {
     }
 }
 
-/// Decoded Stage 0 Rev 3 command (`0x30..=0x35`).
+/// Decoded firmware update command (`0x30..=0x35`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stage0Command<'a> {
+pub(crate) enum UpdateCommand<'a> {
     Begin,
     Page {
-        page: Option<lcm_protocol::stage0::Stage0PageIndex>,
+        page: Option<lcm_protocol::update::PageIndex>,
         data: Option<&'a [u8; lcm_protocol::PAGE_SIZE]>,
     },
     Arm {
@@ -153,7 +153,7 @@ pub(crate) enum Command<'a> {
     SendRaw(&'a [u8]),
     DrainRx,
     Reset,
-    Stage0(Stage0Command<'a>),
+    Update(UpdateCommand<'a>),
 }
 
 impl<'a> Command<'a> {
@@ -164,33 +164,33 @@ impl<'a> Command<'a> {
             CMD_SEND_RAW => Some(Self::SendRaw(reader.rest())),
             CMD_DRAIN_RX => reader.is_empty().then_some(Self::DrainRx),
             CMD_RESET => reader.is_empty().then_some(Self::Reset),
-            CMD_STAGE0_BEGIN => reader
+            CMD_UPDATE_BEGIN => reader
                 .is_empty()
-                .then_some(Self::Stage0(Stage0Command::Begin)),
-            CMD_STAGE0_PAGE => {
+                .then_some(Self::Update(UpdateCommand::Begin)),
+            CMD_UPDATE_PAGE => {
                 let page = reader
                     .read_u8()
                     .ok()
-                    .and_then(lcm_protocol::stage0::Stage0PageIndex::try_new);
+                    .and_then(lcm_protocol::update::PageIndex::try_new);
                 let data = <&[u8; lcm_protocol::PAGE_SIZE]>::try_from(reader.rest()).ok();
-                Some(Self::Stage0(Stage0Command::Page { page, data }))
+                Some(Self::Update(UpdateCommand::Page { page, data }))
             }
-            CMD_STAGE0_ARM => {
+            CMD_UPDATE_ARM => {
                 let crc32 = reader.read_u32().ok()?;
                 let crc16 = u16::from_be_bytes(reader.read_array::<2>().ok()?);
                 reader
                     .is_empty()
-                    .then_some(Self::Stage0(Stage0Command::Arm { crc32, crc16 }))
+                    .then_some(Self::Update(UpdateCommand::Arm { crc32, crc16 }))
             }
-            CMD_STAGE0_STATUS => reader
+            CMD_UPDATE_STATUS => reader
                 .is_empty()
-                .then_some(Self::Stage0(Stage0Command::Status)),
-            CMD_STAGE0_ENTER_OTA => reader
+                .then_some(Self::Update(UpdateCommand::Status)),
+            CMD_UPDATE_ENTER_OTA => reader
                 .is_empty()
-                .then_some(Self::Stage0(Stage0Command::EnterOta)),
-            CMD_STAGE0_RESET => reader
+                .then_some(Self::Update(UpdateCommand::EnterOta)),
+            CMD_UPDATE_RESET => reader
                 .is_empty()
-                .then_some(Self::Stage0(Stage0Command::Reset)),
+                .then_some(Self::Update(UpdateCommand::Reset)),
             _ => None,
         }
     }
@@ -218,10 +218,10 @@ fn encode_status(reply: &mut [u8], status: &StatusSnapshot<'_>) -> Option<usize>
     Some(writer.written())
 }
 
-fn encode_stage0_status(reply: &mut [u8], status: Stage0Snapshot) -> Option<usize> {
-    let (dst, _) = reply.split_first_chunk_mut::<STAGE0_STATUS_LEN>()?;
+fn encode_update_status(reply: &mut [u8], status: UpdateSnapshot) -> Option<usize> {
+    let (dst, _) = reply.split_first_chunk_mut::<UPDATE_STATUS_LEN>()?;
     let mut writer = LeWriter::new(dst);
-    writer.write_u8(CMD_STAGE0_STATUS).ok()?;
+    writer.write_u8(CMD_UPDATE_STATUS).ok()?;
     writer.write_u8(status.state.id()).ok()?;
     writer.write_u8(status.pages_sent).ok()?;
     writer.write_u8(status.req_page).ok()?;
@@ -255,54 +255,54 @@ pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) 
             state.reset_stats();
             Some(encode_ack(ack, CMD_RESET, 0))
         }
-        Command::Stage0(command) => handle_stage0_command(state, command, reply),
+        Command::Update(command) => handle_update_command(state, command, reply),
     }
 }
 
-fn handle_stage0_command(
+fn handle_update_command(
     state: &mut BridgeState,
-    command: Stage0Command<'_>,
+    command: UpdateCommand<'_>,
     reply: &mut [u8],
 ) -> Option<usize> {
     match command {
-        Stage0Command::Begin => {
+        UpdateCommand::Begin => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            if state.stage0_snapshot().state.is_active() {
-                return Some(encode_ack(ack, CMD_STAGE0_BEGIN, 1));
+            if state.update_snapshot().state.is_active() {
+                return Some(encode_ack(ack, CMD_UPDATE_BEGIN, 1));
             }
-            state.stage0_begin();
-            Some(encode_ack(ack, CMD_STAGE0_BEGIN, 0))
+            state.update_begin();
+            Some(encode_ack(ack, CMD_UPDATE_BEGIN, 0))
         }
-        Stage0Command::Page { page, data } => {
+        UpdateCommand::Page { page, data } => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             let status = match (page, data) {
-                (_, None) => Stage0PageStatus::InvalidLength,
-                (None, Some(_)) => Stage0PageStatus::Rejected,
-                (Some(page), Some(bytes)) => state.stage0_write_page(page, bytes),
+                (_, None) => PageStatus::InvalidLength,
+                (None, Some(_)) => PageStatus::Rejected,
+                (Some(page), Some(bytes)) => state.update_write_page(page, bytes),
             };
-            Some(encode_ack(ack, CMD_STAGE0_PAGE, status.as_u8()))
+            Some(encode_ack(ack, CMD_UPDATE_PAGE, status.as_u8()))
         }
-        Stage0Command::Arm { crc32, crc16 } => {
+        UpdateCommand::Arm { crc32, crc16 } => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            let status = match state.stage0_arm(crc32, crc16) {
+            let status = match state.update_arm(crc32, crc16) {
                 Ok(()) => 0,
                 Err(crate::staging::ArmError::NotLoading) => 1,
                 Err(crate::staging::ArmError::IncompletePages) => 2,
                 Err(crate::staging::ArmError::CrcMismatch) => 3,
                 Err(crate::staging::ArmError::InvalidImage) => 4,
             };
-            Some(encode_ack(ack, CMD_STAGE0_ARM, status))
+            Some(encode_ack(ack, CMD_UPDATE_ARM, status))
         }
-        Stage0Command::Status => encode_stage0_status(reply, state.stage0_snapshot()),
-        Stage0Command::EnterOta => {
+        UpdateCommand::Status => encode_update_status(reply, state.update_snapshot()),
+        UpdateCommand::EnterOta => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            let queued = state.queue_stage0_enter_ota();
-            Some(encode_ack(ack, CMD_STAGE0_ENTER_OTA, u8::from(!queued)))
+            let queued = state.queue_update_enter_ota();
+            Some(encode_ack(ack, CMD_UPDATE_ENTER_OTA, u8::from(!queued)))
         }
-        Stage0Command::Reset => {
+        UpdateCommand::Reset => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            state.stage0_reset();
-            Some(encode_ack(ack, CMD_STAGE0_RESET, 0))
+            state.update_reset();
+            Some(encode_ack(ack, CMD_UPDATE_RESET, 0))
         }
     }
 }

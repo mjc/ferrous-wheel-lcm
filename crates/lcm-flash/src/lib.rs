@@ -10,7 +10,7 @@
 //!   [`chip::OptionBytes`] decoders and safety checks.
 //! - [`firmware`]: `.bin` and Intel `.hex` loader (via `ihex`) with strict
 //!   main-flash bounds checks, factory image bundle creation and validation in
-//!   [`firmware::stage0`], and the compiler-agnostic Thumb-1 static safety
+//!   [`firmware::update`], and the compiler-agnostic Thumb-1 static safety
 //!   verifier in [`firmware::audit`].
 //! - [`programmer`]: Probe-independent [`FlashDevice`] trait and guarded
 //!   backup/verify/write workflows, backed by ST-Link SWD ([`programmer::swd`]),

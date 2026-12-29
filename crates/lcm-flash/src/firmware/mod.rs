@@ -1,9 +1,9 @@
-//! Firmware loading, dual-slot bundle packaging, and static Thumb-1 safety
+//! Firmware loading, factory image packaging, and static Thumb-1 safety
 //! verification for `HK32F030MF4P6` images.
 
 pub mod audit;
-pub mod stage0;
 mod thumb;
+pub mod update;
 
 use crate::chip::{
     FLASH_BASE, FLASH_END, FLASH_SIZE, MemoryArea, SRAM_BASE, SRAM_END, classify_range,

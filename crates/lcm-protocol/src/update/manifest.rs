@@ -1,11 +1,11 @@
-//! Manifest parsing, encoding, and full-slot verification for Rev 3 Stage 0.
+//! Manifest parsing, encoding, and full-slot verification for firmware update.
 
 use hk32f030m::{INITIAL_MSP, PAGE_SIZE, VECTORS_LEN};
 use vesc_protocol::{BeReader, BeWriter, LeReader, LeWriter};
 
 use super::layout::{
-    APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_SLOT_SIZE, CODE_OFFSET_U32, CRC_OFFSET,
-    FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN_U32, STAGE1_APP_MARKER,
+    APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_MARKER, APP_SLOT_SIZE, CODE_OFFSET_U32,
+    CRC_OFFSET, FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN_U32,
 };
 use crate::ImageVersion;
 use crate::crc_from;
@@ -57,7 +57,7 @@ pub(super) fn verify_components(
     let Some((marker, _)) = after_vectors.split_first_chunk::<8>() else {
         return false;
     };
-    if marker != STAGE1_APP_MARKER {
+    if marker != APP_MARKER {
         return false;
     }
     let reset_offset = (reset & !1).wrapping_sub(APP_BASE);

@@ -21,7 +21,7 @@ impl Watchdog {
     /// if LSI fails to oscillate `start` blocks, and if the status flags stick
     /// while LSI is running the armed watchdog resets the chip.
     ///
-    /// Loader-only: dual-slot apps must only call [`Self::pet`].
+    /// Loader-only: apps must only call [`Self::pet`].
     #[inline(never)]
     pub fn start(prescaler: IwdgPrescaler, reload: IwdgReload) {
         // SAFETY: follows HK32F030M RM §§16.2.1/16.3.4 software key sequence

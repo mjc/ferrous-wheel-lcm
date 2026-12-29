@@ -22,9 +22,7 @@ pub const TIM1_PERIOD: u32 = tim1::PERIOD_100HZ;
 /// Zero-sized capability proving `TIM1_CH2N` (`PB4 AF3`) is clocked and
 /// configured for 100 Hz inverted PWM.
 ///
-/// Obtained from [`Hsi32Clocks::start_pwm100hz`] in a cold-boot loader, or
-/// explicitly via [`Self::inherited`] in a separately linked application
-/// inheriting the loader's configuration.
+/// The app calls [`BootPeripherals::start_pwm`](super::clock::BootPeripherals::start_pwm).
 #[derive(Debug)]
 pub struct Pwm100Hz {
     _private: (),
@@ -56,17 +54,6 @@ impl Pwm100Hz {
             write(TIM1_BASE + tim1::EGR, tim1::EGR_UG);
             write(TIM1_BASE + tim1::CR1, tim1::CR1_ARPE | tim1::CR1_CEN);
         }
-        Self { _private: () }
-    }
-
-    /// Construct a handle for `TIM1_CH2N` 100 Hz PWM already initialized by the bootloader.
-    ///
-    /// # Safety
-    ///
-    /// Caller must guarantee `TIM1EN` is enabled and `TIM1_CH2N` is configured
-    /// for 100 Hz inverted PWM (`PSC = 31`, `ARR = 9999`).
-    #[must_use]
-    pub const unsafe fn inherited() -> Self {
         Self { _private: () }
     }
 

@@ -28,50 +28,30 @@ pub struct Hsi32Clocks {
     _private: (),
 }
 
-/// Zero-sized facade representing peripherals inherited by a separately linked
-/// application after the bootloader finishes cold-boot initialization and locks
-/// `GPIOA` and `GPIOB` (attempting `GPIOC`/`GPIOD` where supported by silicon).
-///
-/// Applications cannot receive Rust capability tokens across the boot jump;
-/// [`Self::from_bootloader`] makes that boot-contract assumption explicit
-/// rather than faking ownership through public `Default` implementations.
-#[derive(Debug)]
-pub struct InheritedPeripherals {
-    /// Free-running 1 ms `SysTick` timer configured by the bootloader.
-    pub tick: MillisecondTick,
-    /// `USART1` configured for 8N1 polling by the bootloader.
-    pub uart1: Uart1Ready,
-    /// `TIM1_CH2N` 100 Hz inverted PWM channel (`PB4 AF3`) configured by the bootloader.
-    pub pwm: Pwm100Hz,
-}
-
-/// Zero-sized Stage 0 peripheral handles inherited by Stage 1 or an application.
+/// Peripherals the app inherits from the bootloader.
 ///
 /// This minimal contract covers only the millisecond tick and `USART1`; it does
 /// not assume that `TIM1` or `ADC1` clocks or registers were initialized.
 #[derive(Debug)]
-pub struct InheritedStage0Peripherals {
-    /// Free-running 1 ms `SysTick` timer configured by Stage 0.
+pub struct BootPeripherals {
+    /// Free-running 1 ms `SysTick` timer configured by the bootloader.
     pub tick: MillisecondTick,
-    /// `USART1` configured for 8N1 polling by Stage 0.
+    /// `USART1` configured for 8N1 polling by the bootloader.
     pub uart1: Uart1Ready,
 }
 
 const _: () = {
     assert!(core::mem::size_of::<Hsi32Clocks>() == 0);
-    assert!(core::mem::size_of::<InheritedPeripherals>() == 0);
-    assert!(core::mem::size_of::<InheritedStage0Peripherals>() == 0);
+    assert!(core::mem::size_of::<BootPeripherals>() == 0);
 };
 
-impl InheritedPeripherals {
-    /// Claim handles to peripherals already initialized by the bootloader.
+impl BootPeripherals {
+    /// Claim handles to the minimal peripherals initialized by the bootloader.
     ///
     /// # Safety
     ///
-    /// Must only be called in an application image launched after the
-    /// bootloader initialized 32 MHz HSI, 1 ms `SysTick`, `USART1`, and
-    /// `TIM1_CH2N` 100 Hz PWM, and locked `GPIOA`/`GPIOB` via `GPIOx_LCKR`.
-    /// Callers must not alias peripherals initialized or owned elsewhere.
+    /// Call only after the bootloader initialized 32 MHz HSI, 1 ms `SysTick`, and
+    /// `USART1` for 8N1 polling. Callers must not alias these peripherals.
     #[must_use]
     pub const unsafe fn from_bootloader() -> Self {
         // SAFETY: caller upholds the bootloader peripheral-init contract.
@@ -79,36 +59,16 @@ impl InheritedPeripherals {
             Self {
                 tick: MillisecondTick::inherited(),
                 uart1: Uart1Ready::inherited(),
-                pwm: Pwm100Hz::inherited(),
-            }
-        }
-    }
-}
-
-impl InheritedStage0Peripherals {
-    /// Claim handles to the minimal peripherals initialized by Stage 0.
-    ///
-    /// # Safety
-    ///
-    /// Call only after Stage 0 initialized 32 MHz HSI, 1 ms `SysTick`, and
-    /// `USART1` for 8N1 polling. Callers must not alias these peripherals.
-    #[must_use]
-    pub const unsafe fn from_bootloader() -> Self {
-        // SAFETY: caller upholds the Stage 0 peripheral-init contract.
-        unsafe {
-            Self {
-                tick: MillisecondTick::inherited(),
-                uart1: Uart1Ready::inherited(),
             }
         }
     }
 
-    /// Enable `TIM1` and initialize Stage 1 100 Hz inverted headlight PWM.
+    /// Enable `TIM1` and initialize app 100 Hz inverted headlight PWM.
     ///
-    /// Stage 0 already configured 32 MHz HSI. This method only enables `TIM1EN`
+    /// The bootloader already configured 32 MHz HSI. This method only enables `TIM1EN`
     /// and initializes `TIM1` without touching RCC clock setup.
     #[must_use]
-    pub fn start_stage1_pwm(&self) -> Pwm100Hz {
+    pub fn start_pwm(&self) -> Pwm100Hz {
         enable_clocks(AhbClocks::empty(), Apb2Clocks::TIM1);
         Pwm100Hz::init_100hz()
     }
@@ -154,14 +114,14 @@ impl Hsi32Clocks {
         Uart1Ready::init(self, self.baud_divider::<BAUD>())
     }
 
-    /// Initialize the minimal Stage 0 set: `GPIOA..D`, `USART1`, and `SysTick`.
+    /// Initialize the minimal bootloader set: `GPIOA..D`, `USART1`, and `SysTick`.
     ///
     /// This path intentionally does not enable or initialize `TIM1` or `ADC1`.
     #[must_use]
-    pub fn start_stage0<const BAUD: u32>(&self) -> InheritedStage0Peripherals {
-        // SAFETY: Stage 0 owns the GPIO clocks before it configures pins.
+    pub fn start_bootloader<const BAUD: u32>(&self) -> BootPeripherals {
+        // SAFETY: bootloader owns the GPIO clocks before it configures pins.
         unsafe { modify(RCC_BASE + rcc::AHBENR, 0, rcc::AHBENR_GPIOA_TO_D) };
-        InheritedStage0Peripherals {
+        BootPeripherals {
             tick: self.start_millisecond_tick(),
             uart1: self.start_uart1::<BAUD>(),
         }

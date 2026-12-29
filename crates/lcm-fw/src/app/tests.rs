@@ -19,7 +19,7 @@ struct Mock {
     fail_eeprom_writes: bool,
     last_eeprom_write: Option<[u8; PREFS_BYTES]>,
 }
-impl FullPlatform for Mock {
+impl Platform for Mock {
     fn pet_watchdog(&mut self) {
         self.pets += 1;
     }
@@ -157,7 +157,7 @@ fn safe_telemetry() -> Telemetry {
         decivolts: Decivolts::try_new(600).unwrap(),
     }
 }
-fn click_sequence(app: &mut FullApp<lcm_core::PintV, false>, p: &mut Mock, count: usize) {
+fn click_sequence(app: &mut App<lcm_core::PintV, false>, p: &mut Mock, count: usize) {
     let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
     for click in 0..count {
         p.button = true;
@@ -177,10 +177,10 @@ fn click_sequence(app: &mut FullApp<lcm_core::PintV, false>, p: &mut Mock, count
 #[test]
 fn starts_and_pets_watchdog_and_delays_loop() {
     let mut p = Mock::default();
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     assert_eq!(p.pets, 1);
     assert_eq!(p.delay, LOOP_DELAY_MS);
@@ -192,15 +192,15 @@ fn refloat_embedded_relay_is_park_guarded_and_raw_outer_relay_is_ignored() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     p.reply = Some(frame(&[9]));
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
 
     // Embedded Refloat relay `[9]` in a parked poll reply triggers Shutdown.
@@ -214,11 +214,11 @@ fn refloat_embedded_relay_is_park_guarded_and_raw_outer_relay_is_ignored() {
     ));
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Shutdown
+        AppAction::Shutdown
     );
 
     // Embedded Refloat relay `[10]` in a parked poll reply triggers EnterOta.
-    let mut app2 = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app2 = App::<lcm_core::PintV, false>::new(&mut p);
     p.reply = Some(refloat_frame(
         lcm_core::RefloatState::FaultStartup,
         FootpadState::None,
@@ -229,7 +229,7 @@ fn refloat_embedded_relay_is_park_guarded_and_raw_outer_relay_is_ignored() {
     ));
     assert_eq!(
         app2.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::EnterOta
+        AppAction::EnterOta
     );
 }
 #[test]
@@ -240,15 +240,15 @@ fn ota_frame_is_blocked_without_parked_telemetry_except_bench() {
         reply: Some(control),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
-    let mut bench = FullApp::<lcm_core::PintV, true>::new(&mut p);
+    let mut bench = App::<lcm_core::PintV, true>::new(&mut p);
     assert_eq!(
         bench.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::EnterOta
+        AppAction::EnterOta
     );
 }
 #[test]
@@ -257,32 +257,32 @@ fn parked_enter_ota_frame_is_accepted_and_riding_frame_is_rejected() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut parked = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut parked = App::<lcm_core::PintV, false>::new(&mut p);
     assert_eq!(
         parked.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     p.reply = Some(frame(
         parse_short_frame(&ENTER_OTA_FRAME).expect("valid OTA control frame"),
     ));
     assert_eq!(
         parked.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::EnterOta
+        AppAction::EnterOta
     );
 
     // Even bench builds must reject ENTER_OTA_FRAME when fresh telemetry reports riding.
-    let mut bench = FullApp::<lcm_core::PintV, true>::new(&mut p);
+    let mut bench = App::<lcm_core::PintV, true>::new(&mut p);
     p.reply = Some(riding_frame(40));
     assert_eq!(
         bench.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     p.reply = Some(frame(
         parse_short_frame(&ENTER_OTA_FRAME).expect("valid OTA control frame"),
     ));
     assert_eq!(
         bench.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
 }
 
@@ -293,15 +293,15 @@ fn continuous_button_hold_reaches_shutdown_when_parked_and_never_while_riding() 
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     p.button = true;
     let mut shut_down = false;
     for _ in 0..40 {
-        if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == FullAppStep::Shutdown {
+        if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
             shut_down = true;
             break;
         }
@@ -314,25 +314,25 @@ fn continuous_button_hold_reaches_shutdown_when_parked_and_never_while_riding() 
     // Production build with riding telemetry must never shut down on hold.
     p.button = false;
     p.reply = Some(riding_frame(30));
-    let mut riding_app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut riding_app = App::<lcm_core::PintV, false>::new(&mut p);
     let _ = riding_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     p.button = true;
     for _ in 0..40 {
         assert_eq!(
             riding_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-            FullAppStep::Continue
+            AppAction::Continue
         );
     }
 
     // Bench build with missing telemetry (bridge mode) shuts down on 31-tick hold.
     p.button = false;
     p.reply = None;
-    let mut bench_app = FullApp::<lcm_core::PintV, true>::new(&mut p);
+    let mut bench_app = App::<lcm_core::PintV, true>::new(&mut p);
     let _ = bench_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     p.button = true;
     let mut bench_shut_down = false;
     for _ in 0..40 {
-        if bench_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == FullAppStep::Shutdown {
+        if bench_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
             bench_shut_down = true;
             break;
         }
@@ -349,10 +349,10 @@ fn stale_parked_telemetry_never_triggers_idle_shutdown_and_expires_display() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     assert!(app.telemetry.current().is_some());
 
@@ -361,7 +361,7 @@ fn stale_parked_telemetry_never_triggers_idle_shutdown_and_expires_display() {
     for _ in 0..crate::power::IDLE_OFF_AT + 10 {
         assert_eq!(
             app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-            FullAppStep::Continue
+            AppAction::Continue
         );
     }
     assert!(app.telemetry.current().is_none());
@@ -374,7 +374,7 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
 
     click_sequence(&mut app, &mut p, 1);
     assert!(!app.store.prefs.enable_headlights);
@@ -439,7 +439,7 @@ fn disabled_refloat_shows_lock_indicator_and_inhibits_button_shortcut() {
         )),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     let was_enabled = app.store.prefs.enable_headlights;
     click_sequence(&mut app, &mut p, 1);
     assert_eq!(app.store.prefs.enable_headlights, was_enabled);
@@ -468,7 +468,7 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
         )),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     click_sequence(&mut app, &mut p, 2);
     let local = app.brightness.brightness();
@@ -499,7 +499,7 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     let mut saw_default = false;
     let mut saw_dozing = false;
     let mut saw_shutting_down = false;
@@ -509,14 +509,14 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
         let step = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         match app.idle.mode() {
             IdleMode::Active => {}
-            IdleMode::Default => saw_default = true,
+            IdleMode::Parked => saw_default = true,
             IdleMode::Dozing => saw_dozing = true,
             IdleMode::ShuttingDown => {
                 saw_shutting_down = true;
-                assert_eq!(step, FullAppStep::Continue);
+                assert_eq!(step, AppAction::Continue);
             }
             IdleMode::Off => {
-                assert_eq!(step, FullAppStep::Shutdown);
+                assert_eq!(step, AppAction::Shutdown);
                 saw_shutdown = true;
                 break;
             }
@@ -527,12 +527,12 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
         "idle timer must traverse all tiers and return Shutdown"
     );
 
-    let mut no_timeout = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut no_timeout = App::<lcm_core::PintV, false>::new(&mut p);
     no_timeout.store.prefs.idle_timeout_enabled = false;
     for _ in 0..max_ticks {
         assert_eq!(
             no_timeout.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-            FullAppStep::Continue
+            AppAction::Continue
         );
         assert_eq!(no_timeout.idle.mode(), IdleMode::Active);
     }
@@ -550,7 +550,7 @@ fn preview_and_output_paths_drive_buzzer_led_and_refloat_charging_display() {
         )),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     app.store.prefs.enable_status_leds = true;
     app.buzzer.step(
         0,
@@ -578,10 +578,10 @@ fn framed_remote_shutdown_is_blocked_while_riding() {
         )),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
 }
 #[test]
@@ -602,7 +602,7 @@ fn refloat_telemetry_updates_remote_brightness_baseline() {
         )),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert_eq!(app.brightness.baseline(), Some(brightness));
 }
@@ -612,7 +612,7 @@ fn framed_imu_suppresses_lifted_light_tracks_side_roll_and_expires_on_miss() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     let payload = imu_payload(0x3fc9_0fdb, 0x3fc9_0fdb);
     for _ in 0..7 {
         p.reply = Some(parked_frame());
@@ -657,11 +657,11 @@ fn parked_idle_timer_reaches_off_and_returns_shutdown() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     let mut shutdown_step = None;
     let max_ticks = usize::from(crate::power::IDLE_OFF_AT) * 2;
     for step_idx in 0..max_ticks {
-        if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == FullAppStep::Shutdown {
+        if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
             shutdown_step = Some(step_idx);
             break;
         }
@@ -674,7 +674,7 @@ fn local_gesture_toggles_headlights_and_opens_menu() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     p.button = true;
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
@@ -709,7 +709,7 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
         )),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
 
     // Default Idle effect is Effect::Battery: must match Display::render real SOC gauge.
     let mut parked = safe_telemetry();
@@ -763,7 +763,7 @@ fn failed_eeprom_write_stops_retrying_after_bound() {
         fail_eeprom_writes: true,
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     click_sequence(&mut app, &mut p, 1);
     for _ in 0..10 {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
@@ -778,7 +778,7 @@ fn corrupt_primary_eeprom_recovers_from_mirrored_backup_slot() {
         primary: [u8; PREFS_BYTES],
         backup: [u8; PREFS_BYTES],
     }
-    impl FullPlatform for SplitEepromMock {
+    impl Platform for SplitEepromMock {
         fn pet_watchdog(&mut self) {}
         fn exchange_uart_frame(&mut self, _: &[u8], _: &mut [u8]) -> Option<usize> {
             None
@@ -824,7 +824,7 @@ fn corrupt_primary_eeprom_recovers_from_mirrored_backup_slot() {
         primary: [0xff; PREFS_BYTES],
         backup,
     };
-    let app = FullApp::<lcm_core::PintV, false>::new(&mut mock);
+    let app = App::<lcm_core::PintV, false>::new(&mut mock);
     assert_eq!(app.store.prefs, saved);
 }
 
@@ -836,15 +836,15 @@ fn production_rejects_bench_reboot_and_bench_rejects_repeated_riding_reboots() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut prod = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut prod = App::<lcm_core::PintV, false>::new(&mut p);
     assert_eq!(
         prod.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     p.reply = Some(bench_reply);
     assert_eq!(
         prod.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
 
     // Bench build must reject repeated BENCH_REBOOT_FRAME while riding (never ageing out unsafe guard).
@@ -852,28 +852,28 @@ fn production_rejects_bench_reboot_and_bench_rejects_repeated_riding_reboots() {
         reply: Some(riding_frame(45)),
         ..Mock::default()
     };
-    let mut bench = FullApp::<lcm_core::PintV, true>::new(&mut bp);
+    let mut bench = App::<lcm_core::PintV, true>::new(&mut bp);
     assert_eq!(
         bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     bp.reply = Some(bench_reply);
     for _ in 0..2 {
         assert_eq!(
             bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
-            FullAppStep::Continue
+            AppAction::Continue
         );
     }
     // Only a fresh parked sample clears the riding guard.
     bp.reply = Some(parked_frame());
     assert_eq!(
         bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     bp.reply = Some(bench_reply);
     assert_eq!(
         bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::EnterOta
+        AppAction::EnterOta
     );
 }
 
@@ -883,12 +883,12 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
     // Arm shutdown hold with a released tick (tick 1).
     p.button = false;
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     // Hold button across 30 non-IMU parked ticks (ticks 2..=35 has 4 IMU ticks: 8,16,24,32 -> 30 non-IMU ticks).
     p.button = true;
@@ -899,7 +899,7 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
         p.reply = if is_imu { None } else { Some(parked_frame()) };
         assert_eq!(
             app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-            FullAppStep::Continue
+            AppAction::Continue
         );
         if !is_imu {
             parked_samples += 1;
@@ -910,7 +910,7 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
     p.reply = None;
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     // Releasing the button ON an IMU tick must cancel the 30-sample hold immediately,
     // so pressing again on the very next parked tick does NOT shut down.
@@ -919,17 +919,17 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
     p.reply = None;
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     p.button = true;
     p.reply = Some(parked_frame());
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
 
     // Pressing the button ON an IMU tick during ShuttingDown must immediately cancel idle shutdown.
-    let mut idle_app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+    let mut idle_app = App::<lcm_core::PintV, false>::new(&mut p);
     p.button = false;
     p.reply = Some(parked_frame());
     while idle_app.idle.mode() != IdleMode::ShuttingDown {
@@ -940,7 +940,7 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
     p.reply = None;
     assert_eq!(
         idle_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        FullAppStep::Continue
+        AppAction::Continue
     );
     assert_eq!(idle_app.idle.mode(), IdleMode::Active);
 }
@@ -955,7 +955,7 @@ fn eeprom_mirror_updates_inactive_slot_first_preserving_valid_record() {
         button: bool,
         backup_seed: [u8; PREFS_BYTES],
     }
-    impl FullPlatform for OrderMock {
+    impl Platform for OrderMock {
         fn pet_watchdog(&mut self) {}
         fn exchange_uart_frame(&mut self, _: &[u8], rx: &mut [u8]) -> Option<usize> {
             let bytes = self.reply?;
@@ -1003,7 +1003,7 @@ fn eeprom_mirror_updates_inactive_slot_first_preserving_valid_record() {
         button: false,
         backup_seed,
     };
-    let mut app = FullApp::<lcm_core::PintV, false>::new(&mut mock);
+    let mut app = App::<lcm_core::PintV, false>::new(&mut mock);
     // Active slot is Backup; first write must target Primary (inactive) so Backup stays untouched on failure!
     app.store.mark_dirty();
     let _ = app.step(&mut mock, &mut [0; lcm_core::MAX_FRAME]);

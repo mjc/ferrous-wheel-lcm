@@ -1,4 +1,4 @@
-//! Compact Stage 0 single-slot recovery loader for HK32F030M.
+//! Single-slot recovery bootloader for HK32F030M.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 #![cfg_attr(
     not(test),
@@ -17,7 +17,7 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod target {
     use hk32f030m::hal::{
-        clock::InheritedStage0Peripherals,
+        clock::BootPeripherals,
         flash::{self, RamcodeReady},
         gpio::{self, UnlockedGpio},
         iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
@@ -37,10 +37,10 @@ mod target {
     use hk32f030m::{INITIAL_MSP, MainFlashPage, PAGE_SIZE, VECTORS_LEN};
     use lcm_fw::board::{PowerButton, StatusLed, TX_TIMEOUT_MS};
     use lcm_fw::signal::{ActiveInput, ActiveOutput};
-    use lcm_protocol::stage0::{
-        APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_WRITABLE_MASK, DONE_PAGE_INDEX,
-        FRAME_PREFIX, ImageVersion, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX, MIN_APP_LEN, REQUEST_LEN,
-        RESPONSE_LEN, STAGE0_MARKER, Stage0PageIndex,
+    use lcm_protocol::update::{
+        APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_WRITABLE_MASK, BOOTLOADER_MARKER,
+        DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX,
+        MIN_APP_LEN, PageIndex, REQUEST_LEN, RESPONSE_LEN,
     };
 
     const MAINTENANCE_POLLS: u32 = 600;
@@ -60,7 +60,7 @@ mod target {
     const CODE_OFFSET_U32: u32 = VECTORS_LEN_U32 + 8;
     const MIN_APP_LEN_U32: u32 = CODE_OFFSET_U32 + 2;
     const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
-    const BOOT_PAGE: MainFlashPage = Stage0PageIndex::FIRST.flash_page();
+    const BOOT_PAGE: MainFlashPage = PageIndex::FIRST.flash_page();
     const AF1: AlternateFunction = AlternateFunction::Af1;
     const AF3: AlternateFunction = AlternateFunction::Af3;
     const AF7: AlternateFunction = AlternateFunction::Af7;
@@ -401,12 +401,12 @@ mod target {
         }
     }
 
-    hk32f030m::boot_image!(marker = STAGE0_MARKER, entry = stage0_main);
+    hk32f030m::boot_image!(marker = BOOTLOADER_MARKER, entry = bootloader_main);
     hk32f030m::flash_ramcode!();
 
     #[inline(never)]
-    fn replace_page(ramcode: &RamcodeReady, page: Stage0PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
-        // SAFETY: Stage0PageIndex maps only to application pages; RAMcode is resident and IRQs are masked.
+    fn replace_page(ramcode: &RamcodeReady, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
+        // SAFETY: PageIndex maps only to application pages; RAMcode is resident and IRQs are masked.
         unsafe { program_and_verify_main_page(ramcode, page.flash_page(), data) }
     }
 
@@ -657,7 +657,7 @@ mod target {
         rx[14] = crc.to_le_bytes()[0];
         rx[15] = 3;
 
-        // Bound the RX drain so a permanently faulted RX line cannot hang Stage 0.
+        // Bound the RX drain so a permanently faulted RX line cannot hang bootloader.
         let mut drain = MAX_DRAIN_POLLS;
         // SAFETY: `uart` proves `USART1` is clocked and enabled; `ICR` is write-1-to-clear.
         unsafe {
@@ -791,7 +791,7 @@ mod target {
 
             // Phase 2: invalidate flash manifest page BEFORE programming body page 0.
             // `work.rx1.data().0` is still all `0xff`; `work.rx0` keeps the manifest without copying.
-            if !replace_page(ramcode, Stage0PageIndex::MANIFEST, &work.rx1.data().0) {
+            if !replace_page(ramcode, PageIndex::MANIFEST, &work.rx1.data().0) {
                 return false;
             }
             ver = work.rx0.rawver();
@@ -804,7 +804,7 @@ mod target {
                     ExchangeOutcome::Retry => {}
                     ExchangeOutcome::Verified => {
                         if work.rx1.rawver() == ver {
-                            let Some(idx) = Stage0PageIndex::try_new(page_u8) else {
+                            let Some(idx) = PageIndex::try_new(page_u8) else {
                                 return false;
                             };
                             if !replace_page(ramcode, idx, &work.rx1.data().0) {
@@ -821,7 +821,7 @@ mod target {
             let Some(installed) = verify_manifest(manifest, true) else {
                 return false;
             };
-            if !replace_page(ramcode, Stage0PageIndex::MANIFEST, &manifest.0) {
+            if !replace_page(ramcode, PageIndex::MANIFEST, &manifest.0) {
                 return false;
             }
 
@@ -867,9 +867,9 @@ mod target {
     const USART1_BRR_115200: u32 = BaudDivider::from_pclk(32_000_000, 115_200).raw();
 
     #[inline(always)]
-    fn stage0_main() -> ! {
+    fn bootloader_main() -> ! {
         system::disable_interrupts();
-        // SAFETY: Stage 0 cold/warm reset entry owns RCC, FLASH_ACR, SysTick, USART1, and GPIO
+        // SAFETY: bootloader cold/warm reset entry owns RCC, FLASH_ACR, SysTick, USART1, and GPIO
         // before any GPIO lock; performs the exact 32 MHz HSI + 2 WS + factory trim + /8 flash
         // clock + GPIOA..D + USART1 115200 8N1 + 1 ms SysTick init sequence.
         let (reset_flags, periph) = unsafe {
@@ -913,7 +913,7 @@ mod target {
             mmio::write(USART1_BASE + usart1::BRR, USART1_BRR_115200);
             mmio::write(USART1_BASE + usart1::CR1, usart1::CR1_ENABLE_TX_RX);
 
-            (reset_flags, InheritedStage0Peripherals::from_bootloader())
+            (reset_flags, BootPeripherals::from_bootloader())
         };
         // SAFETY: reset entry precedes any GPIO lock.
         let gpio = unsafe { UnlockedGpio::take() };

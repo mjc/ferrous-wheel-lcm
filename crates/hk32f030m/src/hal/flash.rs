@@ -5,7 +5,7 @@
 //!
 //! Because `lcm.ld` uses `KEEP(*(.ramcode))`, the `.ramcode` programmer is
 //! emitted via [`crate::flash_ramcode!`] only in bootloader binaries so
-//! dual-slot apps never link `.ramcode` or `FLASH_CTRL` constants.
+//! apps never link `.ramcode` or `FLASH_CTRL` constants.
 
 use super::mmio::read;
 use crate::regs::FLASH_WRPR_ADDR;
@@ -90,8 +90,8 @@ macro_rules! flash_ramcode {
         /// # Safety
         ///
         /// - `page` proves physical alignment and main-flash bounds only; callers
-        ///   must still prove `page` belongs to an inactive writable app slot
-        ///   (never the bootloader or active slot).
+        ///   must still prove `page` belongs to an writable app region
+        ///   (never the bootloader).
         /// - `data` must live in SRAM and interrupts must be masked.
         #[allow(dead_code)]
         unsafe fn program_and_verify_main_page_status(
@@ -209,7 +209,7 @@ macro_rules! flash_ramcode {
                 }
             }
 
-            // SAFETY: caller guarantees inactive writable slot destination and SRAM input.
+            // SAFETY: caller guarantees writable app region destination and SRAM input.
             match unsafe { __hk32_program_ramcode(ready, page, data) } {
                 FlashProgramResult::RefusedBeforeErase => {
                     return FlashProgramResult::RefusedBeforeErase;

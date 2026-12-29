@@ -1,4 +1,4 @@
-//! Terminal ANSI truecolor LED-bar visualizer driving the real [`lcm_fw::full_app::FullApp`].
+//! Terminal ANSI truecolor LED-bar visualizer driving the real [`lcm_fw::app::App`].
 //!
 //! Run on the host with:
 //! ```text
@@ -34,7 +34,7 @@ mod sim {
     use lcm_core::{
         Adv2, Board, BoardProfile, Headlight, HeadlightDrive, MAX_FRAME, PintV, RefloatState,
     };
-    use lcm_fw::full_app::{FullApp as App, FullAppStep as AppStep, FullPlatform};
+    use lcm_fw::app::{App, AppAction, Platform};
     use std::io::{self, BufRead, Write};
     use std::process::ExitCode;
     use std::thread;
@@ -314,7 +314,7 @@ Commands:
         Vesc(VescSpec),
     }
 
-    /// Host [`FullPlatform`] implementation that speaks real short VESC/Refloat frames.
+    /// Host [`Platform`] implementation that speaks real short VESC/Refloat frames.
     pub(crate) struct SimPlatform {
         source: TelemetrySource,
         button: bool,
@@ -355,7 +355,7 @@ Commands:
         Some(bytes.len())
     }
 
-    impl FullPlatform for SimPlatform {
+    impl Platform for SimPlatform {
         fn pet_watchdog(&mut self) {
             self.pets = self.pets.saturating_add(1);
         }
@@ -767,7 +767,7 @@ Commands:
     /// Summary returned when a simulation terminates or completes a script.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct SimSummary {
-        pub(crate) last_step: AppStep,
+        pub(crate) last_step: AppAction,
         pub(crate) ticks: usize,
         pub(crate) simulated_ms: u64,
         pub(crate) watchdog_pets: usize,
@@ -796,17 +796,17 @@ Commands:
             self.platform.button = held;
         }
 
-        pub(crate) fn tick_once(&mut self, override_label: Option<&str>) -> (AppStep, String) {
+        pub(crate) fn tick_once(&mut self, override_label: Option<&str>) -> (AppAction, String) {
             let step = self.app.step(&mut self.platform, &mut self.frame_buf);
             self.tick = self.tick.saturating_add(1);
 
             let base_label = match step {
-                AppStep::Shutdown => "Shutdown",
-                AppStep::EnterOta => "Enter recovery",
-                AppStep::Continue => override_label.unwrap_or(&self.label),
+                AppAction::Shutdown => "Shutdown",
+                AppAction::EnterOta => "Enter recovery",
+                AppAction::Continue => override_label.unwrap_or(&self.label),
             };
             let full_label = match (step, self.platform.last_link_note) {
-                (AppStep::Continue, Some(note)) => format!("{base_label} {note}"),
+                (AppAction::Continue, Some(note)) => format!("{base_label} {note}"),
                 _ => base_label.to_owned(),
             };
 
@@ -826,7 +826,7 @@ Commands:
             (step, rendered)
         }
 
-        pub(crate) fn summary(&self, last_step: AppStep) -> SimSummary {
+        pub(crate) fn summary(&self, last_step: AppAction) -> SimSummary {
             SimSummary {
                 last_step,
                 ticks: self.tick,
@@ -883,7 +883,7 @@ Commands:
         sim: &mut Simulator<B>,
         out: &mut W,
         override_label: Option<&str>,
-    ) -> io::Result<AppStep> {
+    ) -> io::Result<AppAction> {
         let (step, line) = sim.tick_once(override_label);
         writeln!(out, "{line}")?;
         out.flush()?;
@@ -914,7 +914,7 @@ Commands:
         sim.set_scenario(TelemetrySource::Standby, "Standby".to_owned());
         for _ in 0..2 {
             let step = run_step_emit(sim, out, None)?;
-            if step != AppStep::Continue {
+            if step != AppAction::Continue {
                 return Ok(sim.summary(step));
             }
         }
@@ -934,7 +934,7 @@ Commands:
             );
             for _ in 0..2 {
                 let step = run_step_emit(sim, out, None)?;
-                if step != AppStep::Continue {
+                if step != AppAction::Continue {
                     return Ok(sim.summary(step));
                 }
             }
@@ -953,7 +953,7 @@ Commands:
             );
             for _ in 0..2 {
                 let step = run_step_emit(sim, out, None)?;
-                if step != AppStep::Continue {
+                if step != AppAction::Continue {
                     return Ok(sim.summary(step));
                 }
             }
@@ -970,7 +970,7 @@ Commands:
                 label,
             );
             let step = run_step_emit(sim, out, None)?;
-            if step != AppStep::Continue {
+            if step != AppAction::Continue {
                 return Ok(sim.summary(step));
             }
         }
@@ -990,7 +990,7 @@ Commands:
             );
             for _ in 0..count {
                 let step = run_step_emit(sim, out, None)?;
-                if step != AppStep::Continue {
+                if step != AppAction::Continue {
                     return Ok(sim.summary(step));
                 }
             }
@@ -1003,7 +1003,7 @@ Commands:
         );
         for _ in 0..2 {
             let step = run_step_emit(sim, out, None)?;
-            if step != AppStep::Continue {
+            if step != AppAction::Continue {
                 return Ok(sim.summary(step));
             }
         }
@@ -1015,7 +1015,7 @@ Commands:
         );
         sim.set_button_held(false);
         let step = run_step_emit(sim, out, None)?;
-        if step != AppStep::Continue {
+        if step != AppAction::Continue {
             return Ok(sim.summary(step));
         }
         for action in ["off", "on"] {
@@ -1023,14 +1023,14 @@ Commands:
             for _ in 0..2 {
                 let label = format!("Short-Click (toggle {action})");
                 let step = run_step_emit(sim, out, Some(&label))?;
-                if step != AppStep::Continue {
+                if step != AppAction::Continue {
                     return Ok(sim.summary(step));
                 }
             }
             sim.set_button_held(false);
             let label = format!("Headlights toggled {action}");
             let step = run_step_emit(sim, out, Some(&label))?;
-            if step != AppStep::Continue {
+            if step != AppAction::Continue {
                 return Ok(sim.summary(step));
             }
         }
@@ -1041,11 +1041,11 @@ Commands:
             "Guarded Shutdown Hold".to_owned(),
         );
         sim.set_button_held(true);
-        let mut last = AppStep::Continue;
+        let mut last = AppAction::Continue;
         for hold_idx in 1..=SHUTDOWN_HOLD_TICKS {
             let label = format!("Guarded Shutdown Hold ({hold_idx}/{SHUTDOWN_HOLD_TICKS})");
             last = run_step_emit(sim, out, Some(&label))?;
-            if last != AppStep::Continue {
+            if last != AppAction::Continue {
                 break;
             }
         }
@@ -1079,7 +1079,7 @@ Commands:
             }
         )?;
 
-        let mut last = AppStep::Continue;
+        let mut last = AppAction::Continue;
         let mut lines = input.lines();
         loop {
             if prompt {
@@ -1147,16 +1147,16 @@ Commands:
                     // Release first if held, then press for 2 ticks, then release for 1 tick.
                     sim.set_button_held(false);
                     last = run_step_emit(sim, out, Some("Click (release)"))?;
-                    if last == AppStep::Continue {
+                    if last == AppAction::Continue {
                         sim.set_button_held(true);
                         for _ in 0..2 {
                             last = run_step_emit(sim, out, Some("Click (press)"))?;
-                            if last != AppStep::Continue {
+                            if last != AppAction::Continue {
                                 break;
                             }
                         }
                     }
-                    if last == AppStep::Continue {
+                    if last == AppAction::Continue {
                         sim.set_button_held(false);
                         last = run_step_emit(sim, out, Some("Click (toggle)"))?;
                     }
@@ -1166,7 +1166,7 @@ Commands:
                     for i in 1..=ticks {
                         let label = format!("Hold ({i}/{ticks})");
                         last = run_step_emit(sim, out, Some(&label))?;
-                        if last != AppStep::Continue {
+                        if last != AppAction::Continue {
                             break;
                         }
                     }
@@ -1176,7 +1176,7 @@ Commands:
                     sim.set_button_held(false);
                     for _ in 0..ticks {
                         last = run_step_emit(sim, out, None)?;
-                        if last != AppStep::Continue {
+                        if last != AppAction::Continue {
                             break;
                         }
                     }
@@ -1188,7 +1188,7 @@ Commands:
                     break;
                 }
             }
-            if last != AppStep::Continue {
+            if last != AppAction::Continue {
                 break;
             }
         }
@@ -1250,7 +1250,7 @@ mod tests {
         format_frame, parse_args, parse_command, run_demo, run_interactive,
     };
     use lcm_core::{Adv2, Headlight, PintV};
-    use lcm_fw::full_app::FullAppStep as AppStep;
+    use lcm_fw::app::AppAction;
     use std::io::Cursor;
 
     #[test]
@@ -1432,7 +1432,7 @@ mod tests {
             let (summary, output) = res;
             assert_eq!(
                 summary.last_step,
-                AppStep::Shutdown,
+                AppAction::Shutdown,
                 "{name} did not shut down"
             );
             assert!(
@@ -1471,7 +1471,7 @@ hold 35
         let summary = run_interactive(&mut sim, Cursor::new(script), &mut buf, false)
             .expect("interactive session");
         let output = String::from_utf8(buf).expect("utf8");
-        assert_eq!(summary.last_step, AppStep::Shutdown);
+        assert_eq!(summary.last_step, AppAction::Shutdown);
         assert!(output.contains("Standby"));
         assert!(output.contains("pads=L+R"));
         assert!(output.contains("Fault 3"));
@@ -1490,7 +1490,7 @@ hold 35
         )
         .expect("vesc session");
         let vesc_out = String::from_utf8(vesc_buf).expect("utf8");
-        assert_eq!(vesc_summary.last_step, AppStep::Continue);
+        assert_eq!(vesc_summary.last_step, AppAction::Continue);
         assert!(vesc_out.contains("VESC (60.0V 1500 ERPM 45%)"));
         assert!(vesc_out.contains("HL:FWD   8%") && vesc_out.contains("HL:FWD 100%"));
     }

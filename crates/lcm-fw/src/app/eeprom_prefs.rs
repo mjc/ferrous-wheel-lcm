@@ -5,7 +5,7 @@ use core::num::NonZeroU8;
 use lcm_core::battery::CustomCurve;
 use lcm_core::prefs::{PREFS_BYTES, Preferences};
 
-use super::FullPlatform;
+use super::Platform;
 
 pub(super) const MAX_EEPROM_RETRIES: NonZeroU8 = NonZeroU8::new(3).unwrap();
 pub(super) const PREFS_PRIMARY_OFFSET: u16 = 0;
@@ -56,7 +56,7 @@ pub(super) struct PrefsStore {
 
 impl PrefsStore {
     /// Load preferences from the primary or backup EEPROM mirror, falling back to defaults.
-    pub(super) fn load<P: FullPlatform>(platform: &mut P) -> (Self, Option<CustomCurve>) {
+    pub(super) fn load<P: Platform>(platform: &mut P) -> (Self, Option<CustomCurve>) {
         let mut raw = [0xff; PREFS_BYTES];
         let primary = if platform.read_eeprom(PREFS_PRIMARY_OFFSET, &mut raw) {
             Preferences::decode(&raw)
@@ -101,7 +101,7 @@ impl PrefsStore {
     }
 
     /// Flush dirty preferences to the inactive mirror first, then mirror to the other slot.
-    pub(super) fn flush<P: FullPlatform>(&mut self, platform: &mut P) {
+    pub(super) fn flush<P: Platform>(&mut self, platform: &mut P) {
         let SyncState::Dirty { remaining } = self.sync else {
             return;
         };

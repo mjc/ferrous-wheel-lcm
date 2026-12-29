@@ -129,7 +129,7 @@ pub enum Policy {
     /// writes, `FLASH_CR` option-byte bits, and SWD debug pin reconfiguration
     /// (`PB5`, `PD5`, `PA13`, `PA14`).
     Standalone,
-    /// Combined App and application image linked at `stage0::APP_BASE`.
+    /// Combined App and application image linked at `update::APP_BASE`.
     ///
     /// Allows RCC clock gates and FLASH controller accesses needed for data
     /// EEPROM, while blocking main-flash programming and all unsafe controls.

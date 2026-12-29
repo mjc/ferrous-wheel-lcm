@@ -6,8 +6,8 @@ fn main() {
         let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         println!("cargo:rustc-link-arg-bin=lcm-size=-T{dir}/budget.ld");
         for (name, addr, size) in [
-            ("lcm-stage0", 0x08000000, 2560),
-            ("lcm-stage1-app", 0x08000a00, 13696),
+            ("lcm-bootloader", 0x08000000, 2560),
+            ("lcm-app", 0x08000a00, 13696),
         ] {
             println!("cargo:rustc-link-arg-bin={name}=--nmagic");
             println!("cargo:rustc-link-arg-bin={name}=--defsym=image_base={addr}");

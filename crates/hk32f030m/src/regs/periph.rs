@@ -60,7 +60,7 @@ pub const IWDG_KR: u32 = IWDG_BASE;
 pub const IWDG_SR_ADDR: u32 = IWDG_BASE + iwdg::SR;
 /// Magic value written to `IWDG_KR` to reload ("pet") the watchdog counter.
 ///
-/// Dual-slot apps may write only this value to `IWDG_KR` to keep the chip from
+/// Apps may write only this value to `IWDG_KR` to keep the chip from
 /// resetting; unlocking (`0x5555`) or reconfiguring `IWDG` is rejected.
 pub const IWDG_KEY_RELOAD: u32 = 0xaaaa;
 /// Magic value written to `IWDG_KR` to unlock `IWDG_PR` and `IWDG_RLR`.

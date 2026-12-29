@@ -1,10 +1,10 @@
-//! RAM staging and Stage 0 Rev 3 UART page serving.
+//! RAM staging and firmware update UART page serving.
 //!
 //! The image is deliberately initialized in its final heap allocation: this
 //! avoids placing a 14 KiB array temporary on the `LispBM` init stack.
 
 use lcm_protocol::PAGE_SIZE;
-use lcm_protocol::stage0::{self, crc32_ieee};
+use lcm_protocol::update::{self, crc32_ieee};
 
 /// Monotonic generation token used to reject stale asynchronous UART completions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,16 +18,16 @@ impl SessionGen {
     }
 }
 
-/// Bitmap for all 112 independently received pages.
+/// Bitmap for received application pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageMask112([u64; 2]);
+pub struct PageBitmap([u64; 2]);
 
-impl PageMask112 {
+impl PageBitmap {
     /// Empty page bitmap.
     pub const EMPTY: Self = Self([0; 2]);
 
     /// Mark a validated application page as received.
-    pub fn mark(&mut self, page: stage0::Stage0PageIndex) {
+    pub fn mark(&mut self, page: update::PageIndex) {
         let [lower, upper] = &mut self.0;
         let index = page.as_u8();
         if index < 64 {
@@ -39,7 +39,7 @@ impl PageMask112 {
 
     /// Return whether a validated application page has been received.
     #[must_use]
-    pub fn contains(self, page: stage0::Stage0PageIndex) -> bool {
+    pub fn contains(self, page: update::PageIndex) -> bool {
         let [lower, upper] = self.0;
         let index = page.as_u8();
         if index < 64 {
@@ -61,7 +61,7 @@ impl PageMask112 {
     /// Return true only when every image page is present.
     #[must_use]
     pub const fn is_complete(self) -> bool {
-        const UPPER_BITS: u32 = u32::from_le_bytes([stage0::APP_PAGES_U8 - 64, 0, 0, 0]);
+        const UPPER_BITS: u32 = u32::from_le_bytes([update::APP_PAGES_U8 - 64, 0, 0, 0]);
         const UPPER_COMPLETE: u64 = (1_u64 << UPPER_BITS) - 1;
         let [lower, upper] = self.0;
         lower == u64::MAX && upper == UPPER_COMPLETE
@@ -71,17 +71,17 @@ impl PageMask112 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     Staged,
-    Fallback(&'static [u8; stage0::APP_SLOT_SIZE]),
+    Fallback(&'static [u8; update::APP_SLOT_SIZE]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
-    Loading(PageMask112),
+    Loading(PageBitmap),
     Armed {
         source: Source,
-        version: stage0::ImageVersion,
-        served: PageMask112,
+        version: update::ImageVersion,
+        served: PageBitmap,
     },
     Done(Source),
 }
@@ -95,7 +95,7 @@ pub enum ArmError {
     IncompletePages,
     /// IEEE CRC-32 or CRC-16/XMODEM did not match.
     CrcMismatch,
-    /// Rev 3 Stage 1 manifest, marker, or vector table failed verification.
+    /// Rev 3 app manifest, marker, or vector table failed verification.
     InvalidImage,
 }
 
@@ -106,7 +106,7 @@ pub enum WritePageError {
     NotLoading,
 }
 
-/// Result of accepting a Stage 0 request or confirmation frame.
+/// Result of accepting a bootloader request or confirmation frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameStatus {
     /// A response frame was written to the provided output buffer.
@@ -114,7 +114,7 @@ pub enum FrameStatus {
         /// UART write generation associated with the response.
         generation: SessionGen,
         /// Application page encoded in the response.
-        page: stage0::Stage0PageIndex,
+        page: update::PageIndex,
     },
     /// A valid completion frame matched the armed session.
     Confirmed {
@@ -125,21 +125,21 @@ pub enum FrameStatus {
     Ignored,
 }
 
-/// Single-image staging state and Stage 0 Rev 3 page source.
-pub struct Stage0Staging {
+/// Single-image staging state and firmware update page source.
+pub struct StagedImage {
     phase: Phase,
     generation: SessionGen,
-    image: [u8; stage0::APP_SLOT_SIZE],
+    image: [u8; update::APP_SLOT_SIZE],
 }
 
 #[cfg(test)]
-impl Default for Stage0Staging {
+impl Default for StagedImage {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Stage0Staging {
+impl StagedImage {
     /// Construct a zero-filled idle staging state (host tests and small contexts).
     #[cfg(test)]
     #[must_use]
@@ -147,7 +147,7 @@ impl Stage0Staging {
         Self {
             phase: Phase::Idle,
             generation: SessionGen::ZERO,
-            image: [0; stage0::APP_SLOT_SIZE],
+            image: [0; update::APP_SLOT_SIZE],
         }
     }
 
@@ -164,7 +164,7 @@ impl Stage0Staging {
     /// Begin a fresh upload and invalidate completions from any prior session.
     pub fn begin(&mut self) -> SessionGen {
         self.generation = self.generation.next();
-        self.phase = Phase::Loading(PageMask112::EMPTY);
+        self.phase = Phase::Loading(PageBitmap::EMPTY);
         self.generation
     }
 
@@ -188,7 +188,7 @@ impl Stage0Staging {
     pub const fn served_count(&self) -> u8 {
         match self.phase {
             Phase::Armed { served, .. } => served.count(),
-            Phase::Done(_) => stage0::APP_PAGES_U8,
+            Phase::Done(_) => update::APP_PAGES_U8,
             Phase::Idle | Phase::Loading(_) => 0,
         }
     }
@@ -200,7 +200,7 @@ impl Stage0Staging {
     /// Returns [`WritePageError::NotLoading`] if no upload is active.
     pub fn write_page(
         &mut self,
-        page: stage0::Stage0PageIndex,
+        page: update::PageIndex,
         bytes: &[u8; PAGE_SIZE],
     ) -> Result<(), WritePageError> {
         let Phase::Loading(mut received) = self.phase else {
@@ -240,13 +240,13 @@ impl Stage0Staging {
         {
             return Err(ArmError::CrcMismatch);
         }
-        let Some(version) = stage0::verify_app(&self.image) else {
+        let Some(version) = update::verify_app(&self.image) else {
             return Err(ArmError::InvalidImage);
         };
         self.phase = Phase::Armed {
             source: Source::Staged,
             version,
-            served: PageMask112::EMPTY,
+            served: PageBitmap::EMPTY,
         };
         Ok(())
     }
@@ -259,21 +259,21 @@ impl Stage0Staging {
     /// [`ArmError::InvalidImage`] when the Rev 3 manifest or vectors fail verification.
     pub fn arm_fallback(
         &mut self,
-        image: &'static [u8; stage0::APP_SLOT_SIZE],
+        image: &'static [u8; update::APP_SLOT_SIZE],
         expected_crc32: u32,
         expected_crc16: u16,
     ) -> Result<(), ArmError> {
         if crc32_ieee(image) != expected_crc32 || lcm_protocol::crc(image) != expected_crc16 {
             return Err(ArmError::CrcMismatch);
         }
-        let Some(version) = stage0::verify_app(image) else {
+        let Some(version) = update::verify_app(image) else {
             return Err(ArmError::InvalidImage);
         };
         self.generation = self.generation.next();
         self.phase = Phase::Armed {
             source: Source::Fallback(image),
             version,
-            served: PageMask112::EMPTY,
+            served: PageBitmap::EMPTY,
         };
         Ok(())
     }
@@ -284,19 +284,19 @@ impl Stage0Staging {
         self.phase = Phase::Idle;
     }
 
-    /// Accept a Stage 0 request/confirm wire frame and encode a page response.
+    /// Accept a bootloader request/confirm wire frame and encode a page response.
     ///
     /// Rev 3 uses the 16-byte VESC short-frame request header. Page responses
     /// echo that header and append exactly one 128-byte image page.
     pub fn handle_frame(
         &mut self,
         frame: &[u8],
-        response: &mut [u8; stage0::RESPONSE_LEN],
+        response: &mut [u8; update::RESPONSE_LEN],
     ) -> FrameStatus {
         let Some(payload) = vesc_protocol::parse_short_frame(frame) else {
             return FrameStatus::Ignored;
         };
-        let Some(event) = stage0::decode_request_payload(payload) else {
+        let Some(event) = update::decode_request_payload(payload) else {
             return FrameStatus::Ignored;
         };
         let Phase::Armed {
@@ -308,7 +308,7 @@ impl Stage0Staging {
             return FrameStatus::Ignored;
         };
         let page = match event {
-            stage0::Stage0WireEvent::Confirm { version } => {
+            update::Message::Confirm { version } => {
                 if version != expected_version || !served.is_complete() {
                     return FrameStatus::Ignored;
                 }
@@ -318,7 +318,7 @@ impl Stage0Staging {
                     generation: self.generation,
                 };
             }
-            stage0::Stage0WireEvent::Request { page, .. } => page,
+            update::Message::Request { page, .. } => page,
         };
         let page_index = usize::from(page.as_u8());
         let source_image = match source {
@@ -328,10 +328,10 @@ impl Stage0Staging {
         let Some(source_page) = source_image.as_chunks::<PAGE_SIZE>().0.get(page_index) else {
             return FrameStatus::Ignored;
         };
-        let Ok(request_payload) = <&[u8; stage0::REQUEST_PAYLOAD_LEN]>::try_from(payload) else {
+        let Ok(request_payload) = <&[u8; update::REQUEST_PAYLOAD_LEN]>::try_from(payload) else {
             return FrameStatus::Ignored;
         };
-        if !stage0::encode_response_into(request_payload, source_page, response) {
+        if !update::encode_response_into(request_payload, source_page, response) {
             return FrameStatus::Ignored;
         }
         FrameStatus::Response {
@@ -344,7 +344,7 @@ impl Stage0Staging {
     pub fn record_response_sent(
         &mut self,
         generation: SessionGen,
-        page: stage0::Stage0PageIndex,
+        page: update::PageIndex,
     ) -> bool {
         if self.generation != generation {
             return false;

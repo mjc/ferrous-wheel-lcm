@@ -4,7 +4,7 @@ fn body(seed: u8) -> Vec<u8> {
     let mut b = vec![0xff; VECTORS_LEN + 96];
     b[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
     b[4..8].copy_from_slice(&((APP_BASE + VECTORS_LEN as u32 + 8 + 1) | 1).to_le_bytes());
-    b[VECTORS_LEN..VECTORS_LEN + 8].copy_from_slice(lcm_protocol::stage0::STAGE1_APP_MARKER);
+    b[VECTORS_LEN..VECTORS_LEN + 8].copy_from_slice(lcm_protocol::update::APP_MARKER);
     for (i, x) in b[VECTORS_LEN + 8..].iter_mut().enumerate() {
         *x = seed.wrapping_add(i as u8);
     }
@@ -12,7 +12,7 @@ fn body(seed: u8) -> Vec<u8> {
 }
 
 fn image(version: u32, seed: u8) -> [u8; APP_SLOT_SIZE] {
-    package_stage0_app(ImageVersion::try_new(version).unwrap(), &body(seed)).unwrap()
+    package_app(ImageVersion::try_new(version).unwrap(), &body(seed)).unwrap()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,15 +36,15 @@ impl SimFlash {
             cut_hit: false,
         }
     }
-    fn page_offset(page: Stage0PageIndex) -> usize {
+    fn page_offset(page: PageIndex) -> usize {
         usize::from(page.as_u8()) * PAGE_SIZE
     }
 }
-impl Stage0Storage for SimFlash {
+impl Storage for SimFlash {
     fn app_slot(&self) -> &[u8; APP_SLOT_SIZE] {
         &self.slot
     }
-    fn replace_page(&mut self, page: Stage0PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
+    fn replace_page(&mut self, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
         let call = self.replace_count;
         self.replace_count += 1;
         let off = Self::page_offset(page);
@@ -70,7 +70,7 @@ impl Stage0Storage for SimFlash {
     }
 }
 
-fn response(sender: &Stage0Sender, transfer: &Stage0Transfer) -> [u8; 144] {
+fn response(sender: &Sender, transfer: &Installer) -> [u8; 144] {
     let mut req = [0; 16];
     transfer.request_into(&mut req);
     let mut r = [0; 144];
@@ -78,19 +78,19 @@ fn response(sender: &Stage0Sender, transfer: &Stage0Transfer) -> [u8; 144] {
     r
 }
 
-fn install(flash: &mut SimFlash, src: &[u8; APP_SLOT_SIZE]) -> Stage0Step {
-    let sender = Stage0Sender::new(*src).unwrap();
-    let mut transfer = Stage0Transfer::new(verify_app(&flash.slot));
+fn install(flash: &mut SimFlash, src: &[u8; APP_SLOT_SIZE]) -> InstallStep {
+    let sender = Sender::new(*src).unwrap();
+    let mut transfer = Installer::new(verify_app(&flash.slot));
     let mut r = response(&sender, &transfer);
     let mut step = transfer.accept_in_place(flash, &mut r);
-    if step == Stage0Step::Failed {
+    if step == InstallStep::Failed {
         return step;
     }
-    assert_eq!(step, Stage0Step::Request(Stage0PageIndex::FIRST));
+    assert_eq!(step, InstallStep::Request(PageIndex::FIRST));
     for _ in 0..BODY_PAGES {
         let mut r = response(&sender, &transfer);
         step = transfer.accept_in_place(flash, &mut r);
-        if step == Stage0Step::Failed {
+        if step == InstallStep::Failed {
             break;
         }
     }
@@ -109,57 +109,56 @@ fn interrupted(
 }
 
 // ============================================================================
-// Unicorn Cortex-M0 Hardware Emulation Harness for Stage 0 / Stage 1 / Migrator
+// Unicorn Cortex-M0 Hardware Emulation Harness for bootloader and app
 // ============================================================================
 
 #[test]
-fn stage0_cold_boot_boots_stage1_app_and_verifies_safety() {
-    let (stage0, stage1) = build_stage0_bins();
+fn cold_boot_boots_app_and_verifies_safety() {
+    let (bootloader, app) = build_firmware();
     assert!(
-        stage0.len() <= STAGE0_SIZE,
-        "Stage 0 exceeds its protected region"
+        bootloader.len() <= BOOTLOADER_SIZE,
+        "bootloader exceeds its protected region"
     );
-    let app =
-        package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package stage1 app");
+    let app = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package app");
     assert_eq!(verify_app(&app).unwrap().get(), 1);
-    assert!(STAGE0_SIZE + app.len() <= FLASH_SIZE);
+    assert!(BOOTLOADER_SIZE + app.len() <= FLASH_SIZE);
 }
 
 #[test]
-fn stage0_watchdog_crash_enters_recovery_and_allows_downgrade() {
+fn bootloader_watchdog_crash_enters_recovery_and_allows_downgrade() {
     let old_v5 = image(5, 5);
     let downgrade_v2 = image(2, 2);
     let mut flash = SimFlash::new(old_v5, None);
     assert_eq!(
         install(&mut flash, &downgrade_v2),
-        Stage0Step::Installed(ImageVersion::try_new(2).unwrap())
+        InstallStep::Installed(ImageVersion::try_new(2).unwrap())
     );
     assert_eq!(verify_app(&flash.slot).unwrap().get(), 2);
-    // An absent sender leaves the previous valid image intact; Stage 0's reset policy
+    // An absent sender leaves the previous valid image intact; bootloader's reset policy
     // decides whether to power off after recovery timeout.
     assert_eq!(verify_app(&old_v5).unwrap().get(), 5);
 }
 
 #[test]
-fn stage0_physical_hold_and_soft_reset_ota_upgrade() {
-    let (_, stage1) = build_stage0_bins();
-    let v1 = package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).unwrap();
+fn bootloader_physical_hold_and_soft_reset_ota_upgrade() {
+    let (_, app) = build_firmware();
+    let v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
     let v2 = image(2, 2);
     let mut flash = SimFlash::new(v1, None);
     assert_eq!(
         install(&mut flash, &v2),
-        Stage0Step::Installed(ImageVersion::try_new(2).unwrap())
+        InstallStep::Installed(ImageVersion::try_new(2).unwrap())
     );
     let v3 = image(3, 3);
     assert_eq!(
         install(&mut flash, &v3),
-        Stage0Step::Installed(ImageVersion::try_new(3).unwrap())
+        InstallStep::Installed(ImageVersion::try_new(3).unwrap())
     );
     assert_eq!(verify_app(&flash.slot).unwrap().get(), 3);
 }
 
 #[test]
-fn stage0_interrupted_update_every_erase_program_and_manifest_boundary() {
+fn bootloader_interrupted_update_every_erase_program_and_manifest_boundary() {
     let old = image(1, 1);
     let new = image(2, 2);
     let mut cuts = vec![
@@ -194,7 +193,7 @@ fn stage0_interrupted_update_every_erase_program_and_manifest_boundary() {
             },
         ]);
     }
-    // Manifest commit is the second replace of page 111, after all body pages.
+    // Manifest commit is the second write to the manifest page, after all body pages.
     let commit = usize::from(BODY_PAGES) + 1;
     cuts.extend([
         Cut::Erase { replace: commit },
@@ -235,23 +234,23 @@ fn stage0_interrupted_update_every_erase_program_and_manifest_boundary() {
         let mut recovery = SimFlash::new(torn, None);
         assert_eq!(
             install(&mut recovery, &new),
-            Stage0Step::Installed(ImageVersion::try_new(2).unwrap())
+            InstallStep::Installed(ImageVersion::try_new(2).unwrap())
         );
         assert_eq!(verify_app(&recovery.slot).unwrap().get(), 2);
     }
 }
 
 #[test]
-fn stage0_replaces_linked_app() {
-    let (stage0, stage1) = build_stage0_bins();
-    assert!(stage0.len() <= STAGE0_SIZE);
+fn bootloader_replaces_linked_app() {
+    let (bootloader, app) = build_firmware();
+    assert!(bootloader.len() <= BOOTLOADER_SIZE);
 
-    let initial = package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).unwrap();
+    let initial = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
     let mut flash = SimFlash::new(initial, None);
     let next = image(2, 2);
     assert_eq!(
         install(&mut flash, &next),
-        Stage0Step::Installed(ImageVersion::try_new(2).unwrap())
+        InstallStep::Installed(ImageVersion::try_new(2).unwrap())
     );
     assert_eq!(verify_app(&flash.slot).unwrap().get(), 2);
     assert_eq!(APP_BODY_SIZE / PAGE_SIZE, usize::from(MANIFEST_PAGE_INDEX));
