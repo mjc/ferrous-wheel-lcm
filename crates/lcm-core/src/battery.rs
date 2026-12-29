@@ -94,36 +94,6 @@ const fn series_and_resistance(board: Board) -> (u8, u16) {
     }
 }
 
-fn cell_mv(dv: u16, series: u8) -> u32 {
-    let d = u32::from(dv);
-    match series {
-        15 => (d * 6_827) >> 10,
-        18 => (d * 5_689) >> 10,
-        _ => d * 5,
-    }
-}
-
-fn percent(series: u8, curve: &[u16; 10], dv: u16) -> u8 {
-    let mv = cell_mv(dv, series);
-    let mut low = 3000u32;
-    let mut pct = 0u8;
-    for &point in curve {
-        let high = u32::from(point);
-        if mv < high {
-            let span = high.saturating_sub(low);
-            let mut amount = mv.saturating_sub(low) * 10;
-            while amount >= span {
-                amount -= span;
-                pct += 1;
-            }
-            return pct;
-        }
-        low = high;
-        pct += 10;
-    }
-    100
-}
-
 impl BatteryEstimator {
     /// Update from terminal pack voltage and signed battery current (centiamps).
     /// Positive current is discharge. Compensation uses `I * R` in tenths of a volt.
@@ -158,7 +128,7 @@ impl BatteryEstimator {
         });
         let filtered_dv = self.filtered_dv.unwrap_or(compensated);
         let pct = match custom_curve {
-            Some(c) => percent(c.series, &c.upper_mv, filtered_dv),
+            Some(c) => crate::percent_from_curve(c.series, &c.upper_mv, filtered_dv),
             None => board.battery(filtered_dv),
         };
         let alert = if pct <= 5 {
