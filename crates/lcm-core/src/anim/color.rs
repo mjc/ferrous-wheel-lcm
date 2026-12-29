@@ -23,7 +23,6 @@ pub const fn tri_wave(phase: u8) -> u8 {
 }
 
 /// Convert an 8-bit hue and value into a full-saturation RGB color.
-#[inline(always)]
 #[must_use]
 pub fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
     let region = div_by_43(hue);
@@ -42,7 +41,7 @@ pub fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
 }
 
 #[inline(always)]
-pub(super) fn div_by_10(value: u8) -> u8 {
+pub(crate) fn div_by_10(value: u8) -> u8 {
     (((u32::from(value) * 205) >> 11).to_le_bytes())[0]
 }
 
@@ -73,7 +72,8 @@ pub(super) fn rem_by_6(value: u8) -> u8 {
     value - q * 6
 }
 
-#[inline(always)]
+// Share the same loop across the menu, battery, fault and preset overlays.
+#[inline(never)]
 pub(super) fn fill_bar(pixels: &mut [[u8; 3]; BAR_PIXELS], count: u8, color: [u8; 3]) {
     for (index, pixel) in pixels.iter_mut().enumerate() {
         *pixel = if index < usize::from(count) {

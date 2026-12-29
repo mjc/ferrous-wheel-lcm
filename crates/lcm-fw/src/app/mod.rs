@@ -11,7 +11,7 @@ use hk32f030m::EepromRegion;
 
 use lcm_core::{
     BoardProfile, Display, FootpadState, Headlight, LcmBrightness, Motion, Source,
-    anim::{Animator, Effect},
+    anim::{Animator, BAR_PIXELS, Effect},
     battery::{BatteryAlert, BatteryEstimator, CustomCurve},
     fader::{BrightnessTracker, HeadlightFader},
     imu::COMM_GET_IMU_DATA_FRAME,
@@ -223,9 +223,8 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         let (mut tone, menu_status) =
             self.handle_gestures_and_menu(gesture, locked, safe, menu_parked, left, right);
 
-        let mut pixels = [[0; 3]; 10];
         if let Some(t) = self.telemetry.current() {
-            let lights = self.display.render(B::BOARD, &t);
+            let mut lights = self.display.render(B::BOARD, &t);
             let effective = self.brightness.observe_remote(t.brightness());
             let direction = lights.headlight.signed_percent();
             let percent = effective.map_or(self.store.prefs.headlight_brightness, |b| {
@@ -259,33 +258,33 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 } => true,
                 Source::Refloat { .. } | Source::Vesc => false,
             };
+            let pixels = &mut lights.pixels;
             if refloat_charging {
                 self.animator
-                    .render_charging(estimate.percent, self.tick, 255, &mut pixels);
+                    .render_charging(estimate.percent, self.tick, 255, pixels);
             } else if estimate.alert == BatteryAlert::Critical {
                 self.animator.render_critical_battery_pulse(
                     self.tick,
                     scale_percent(estimate.percent.get()),
-                    &mut pixels,
+                    pixels,
                 );
             } else if self.preview != 0 {
                 self.animator.render_preset_preview(
                     self.store.prefs.headlight_preset,
                     self.preview.saturating_mul(21),
-                    &mut pixels,
+                    pixels,
                 );
                 self.preview -= 1;
             } else if is_disabled_refloat(t) {
-                self.animator.render_lock_breathe(96, &mut pixels);
+                self.animator.render_lock_breathe(96, pixels);
             } else {
-                pixels = lights.pixels;
                 let high_duty = match t.motion {
                     Motion::Riding { duty, .. } => duty >= HIGH_DUTY_DISPLAY_PCT,
                     Motion::Parked { .. } => false,
                 };
                 let preserve_status_bar = t.pads != FootpadState::None || high_duty;
                 if !self.store.prefs.enable_status_leds && !preserve_status_bar {
-                    pixels = [[0; 3]; 10];
+                    pixels.fill([0; 3]);
                 } else if !preserve_status_bar {
                     let slot = if self.tick == 1 {
                         AnimSlot::Boot
@@ -306,19 +305,19 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                             effect,
                             self.store.prefs.personal_color_hue,
                             intensity,
-                            &mut pixels,
+                            pixels,
                         );
                     }
                 }
             }
             if let Some(fault) = t.fault {
                 self.animator
-                    .render_fault_bar(fault, self.tick, 255, &mut pixels);
+                    .render_fault_bar(fault, self.tick, 255, pixels);
             }
             if t.pads != FootpadState::None
                 && let Source::Refloat { handtest: true, .. } = t.source
             {
-                self.animator.render_handtest(t.pads, 255, &mut pixels);
+                self.animator.render_handtest(t.pads, 255, pixels);
             }
             if let MenuStatus::Open { category, value } = menu_status {
                 self.animator.render_menu_bar(
@@ -326,19 +325,19 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                     value,
                     self.store.prefs.personal_color_hue,
                     255,
-                    &mut pixels,
+                    pixels,
                 );
             }
             if mode == IdleMode::ShuttingDown && self.tick & 4 == 0 {
-                pixels = [[255, 0, 0]; 10];
+                pixels.fill([255, 0, 0]);
             }
             if mode == IdleMode::ShuttingDown && self.tick & 7 == 0 {
                 tone = Some(ToneId::Shutdown);
             }
-            platform.show_pixels(&pixels);
+            platform.show_pixels(pixels);
         } else {
             platform.set_headlights(Headlight::OFF);
-            platform.show_pixels(&pixels);
+            platform.show_pixels(&[[0; 3]; BAR_PIXELS]);
         }
 
         if mode == IdleMode::Off && evidence == ShutdownEvidence::Parked {
@@ -377,7 +376,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     }
 
     fn shutdown_outputs<P: Platform>(&mut self, platform: &mut P, chirp_ms: u32) {
-        platform.show_pixels(&[[0; 3]; 10]);
+        platform.show_pixels(&[[0; 3]; BAR_PIXELS]);
         platform.set_headlights(Headlight::OFF);
         platform.set_buzzer(true);
         platform.delay_ms(chirp_ms);

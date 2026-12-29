@@ -6,6 +6,7 @@ mod tests;
 
 use core::num::NonZeroU8;
 
+pub(crate) use color::div_by_10;
 pub use color::{BAR_PIXELS, hsv_to_rgb, scale_u8, tri_wave};
 use color::{ceil_div_by_10, fill_bar, rem_by_6, rem_by_10, rem_by_18};
 
@@ -99,6 +100,14 @@ pub struct Animator {
     random: u16,
 }
 
+const BAR_LEN: u8 = BAR_PIXELS.to_le_bytes()[0];
+
+fn paint(pixels: &mut [[u8; 3]; BAR_PIXELS], color: impl Fn(u8) -> [u8; 3]) {
+    for (position, pixel) in (0..BAR_LEN).zip(pixels) {
+        *pixel = color(position);
+    }
+}
+
 impl Animator {
     /// Create a new animation state.
     #[must_use]
@@ -134,42 +143,44 @@ impl Animator {
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         let phase = self.phase;
-        let random = match effect {
-            Effect::Fire | Effect::Sparkle => self.next_random(),
-            _ => 0,
-        };
-        let solid = hsv_to_rgb(hue, intensity);
-        for (i, pixel) in pixels.iter_mut().enumerate() {
-            let position = i.to_le_bytes()[0];
-            *pixel = match effect {
-                Effect::Off => [0; 3],
-                Effect::Solid => solid,
-                Effect::Battery => {
-                    if position < ceil_div_by_10(intensity) {
-                        [0, intensity, 0]
-                    } else {
-                        [0; 3]
-                    }
-                }
-                Effect::KnightRider | Effect::Classic => {
-                    let head = rem_by_18(phase >> 3);
+        self.phase = phase.wrapping_add(1);
+        match effect {
+            Effect::Off => fill_bar(pixels, BAR_LEN, [0; 3]),
+            Effect::Solid => fill_bar(pixels, BAR_LEN, hsv_to_rgb(hue, intensity)),
+            Effect::Battery => fill_bar(pixels, ceil_div_by_10(intensity), [0, intensity, 0]),
+            Effect::Breathe => fill_bar(
+                pixels,
+                BAR_LEN,
+                hsv_to_rgb(hue, scale_u8(tri_wave(phase), intensity)),
+            ),
+            Effect::KnightRider | Effect::Classic | Effect::Comet => {
+                let (head, fade) = if effect == Effect::Comet {
+                    (rem_by_10(phase >> 3), 48)
+                } else {
+                    (rem_by_18(phase >> 3), 44)
+                };
+                paint(pixels, |position| {
                     let distance = position.abs_diff(head);
-                    let brightness = intensity.saturating_sub(distance.saturating_mul(44));
-                    hsv_to_rgb(hue, brightness)
-                }
-                Effect::Fire => {
+                    hsv_to_rgb(hue, intensity.saturating_sub(distance.saturating_mul(fade)))
+                });
+            }
+            Effect::Fire => {
+                let flicker = self.next_random() & 31;
+                paint(pixels, |position| {
                     let heat = intensity
                         .saturating_sub(position.saturating_mul(12))
-                        .saturating_add(random & 31)
+                        .saturating_add(flicker)
                         .min(intensity);
                     [heat, scale_u8(heat, 72), 0]
-                }
-                Effect::Rainbow => {
-                    hsv_to_rgb(phase.wrapping_add(position.wrapping_mul(25)), intensity)
-                }
-                Effect::Breathe => hsv_to_rgb(hue, scale_u8(tri_wave(phase), intensity)),
-                Effect::Expand | Effect::Implode => {
-                    let radius = rem_by_6(phase >> 4);
+                });
+            }
+            Effect::Rainbow => paint(pixels, |position| {
+                hsv_to_rgb(phase.wrapping_add(position.wrapping_mul(25)), intensity)
+            }),
+            Effect::Expand | Effect::Implode => {
+                let radius = rem_by_6(phase >> 4);
+                let solid = hsv_to_rgb(hue, intensity);
+                paint(pixels, |position| {
                     let distance = if position < 5 {
                         4 - position
                     } else {
@@ -181,33 +192,31 @@ impl Animator {
                         distance >= radius
                     };
                     if lit { solid } else { [0; 3] }
-                }
-                Effect::Sparkle => {
+                });
+            }
+            Effect::Sparkle => {
+                let random = self.next_random();
+                let solid = hsv_to_rgb(hue, intensity);
+                paint(pixels, |position| {
                     if random.wrapping_add(position.wrapping_mul(29)) & 7 == 0 {
                         solid
                     } else {
                         [0; 3]
                     }
+                });
+            }
+            Effect::Police => paint(pixels, |position| {
+                if (position + (phase >> 4)) & 1 == 0 {
+                    [intensity, 0, 0]
+                } else {
+                    [0, 0, intensity]
                 }
-                Effect::Comet => {
-                    let head = rem_by_10(phase >> 3);
-                    let distance = position.abs_diff(head);
-                    hsv_to_rgb(hue, intensity.saturating_sub(distance.saturating_mul(48)))
-                }
-                Effect::Police => {
-                    if (position + (phase >> 4)) & 1 == 0 {
-                        [intensity, 0, 0]
-                    } else {
-                        [0, 0, intensity]
-                    }
-                }
-                Effect::Wave => {
-                    let local = phase.wrapping_add(position.wrapping_mul(21));
-                    hsv_to_rgb(hue, scale_u8(tri_wave(local), intensity))
-                }
-            };
+            }),
+            Effect::Wave => paint(pixels, |position| {
+                let local = phase.wrapping_add(position.wrapping_mul(21));
+                hsv_to_rgb(hue, scale_u8(tri_wave(local), intensity))
+            }),
         }
-        self.phase = self.phase.wrapping_add(1);
     }
 
     /// Render the Refloat disabled-state breathing bar.
@@ -341,7 +350,7 @@ impl Animator {
         let count = ceil_div_by_10(progress.get());
         let color = hsv_to_rgb(hue, intensity);
         match effect {
-            Effect::Off => pixels.fill([0; 3]),
+            Effect::Off => fill_bar(pixels, BAR_LEN, [0; 3]),
             Effect::Implode => {
                 let start = BAR_PIXELS.saturating_sub(usize::from(count));
                 for (i, pixel) in pixels.iter_mut().enumerate() {

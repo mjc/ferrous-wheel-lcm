@@ -3,8 +3,8 @@ use core::num::{NonZeroU8, NonZeroU16};
 
 use crate::{Board, Decivolts, FootpadState, LcmBrightness, Motion, Percent, Source, Telemetry};
 
-/// Number of pixels on the LCM status bar.
-const BAR_PIXELS: usize = 10;
+use crate::anim::{BAR_PIXELS, div_by_10, scale_u8};
+
 /// Half-bar split for left (`0..5`) and right (`5..10`) footpad indicators.
 const HALF_BAR_PIXELS: usize = BAR_PIXELS / 2;
 /// Default `[riding, idle, status_bar]` brightness percentages when omitted.
@@ -108,19 +108,6 @@ fn scale_q16_nonzero(intensity: u8, scale_q16: u16) -> u8 {
     ((u32::from(intensity) * u32::from(scale_q16)) >> 16).to_le_bytes()[0].max(1)
 }
 
-/// Scale an 8-bit color channel by `scale` with exact endpoints (`scale_channel(x, 255) == x`).
-#[inline(always)]
-fn scale_channel(value: u8, scale: u8) -> u8 {
-    let factor = u16::from(scale) + u16::from(scale >> 7);
-    ((u16::from(value) * factor) >> 8).to_le_bytes()[0]
-}
-
-/// Exact `value / 10` for `u8` without triggering `__aeabi_uidiv` on Cortex-M0.
-#[inline(always)]
-fn div_by_10(value: u8) -> u8 {
-    ((u32::from(value) * 205) >> 11).to_le_bytes()[0]
-}
-
 /// Exact `value / 3` for `u8` without triggering `__aeabi_uidiv` on Cortex-M0.
 #[inline(always)]
 fn div_by_3(value: u8) -> u8 {
@@ -221,7 +208,7 @@ impl BarPattern {
                 color,
             } => paint_gauge(pixels, count, lead_q16, color, intensity),
             Self::Footpads { pads, color, scale } => {
-                let rgb = color.to_rgb(scale_channel(intensity, scale));
+                let rgb = color.to_rgb(scale_u8(intensity, scale));
                 let (start, end) = match pads {
                     FootpadState::None => (0, 0),
                     FootpadState::Left => (0, HALF_BAR_PIXELS),
@@ -314,7 +301,7 @@ fn active_footpad_scale(t: &Telemetry, bar_intensity: u8) -> Option<u8> {
         return None;
     }
     let scale = footpad_fade_scale(t.motion, t.erpm)?;
-    (scale_channel(bar_intensity, scale) > 0).then_some(scale)
+    (scale_u8(bar_intensity, scale) > 0).then_some(scale)
 }
 
 /// Select the highest-priority status-bar pattern for one telemetry sample.
@@ -489,8 +476,8 @@ mod tests {
             let pct = v.min(100);
             let bar = Brightness::from_raw(Some(brightness([80, 20, pct]))).bar_intensity;
             assert_eq!(bar, ((u16::from(pct) * 255) / 100) as u8);
-            assert_eq!(scale_channel(v, 0), 0);
-            assert_eq!(scale_channel(v, 255), v);
+            assert_eq!(scale_u8(v, 0), 0);
+            assert_eq!(scale_u8(v, 255), v);
         }
         for delta in 0..250u32 {
             assert_eq!(((delta * 5_243) >> 17), delta / 25);
@@ -682,7 +669,7 @@ mod tests {
 
             match expected_scale {
                 Some(scale) => {
-                    let level = scale_channel(intensity, scale);
+                    let level = scale_u8(intensity, scale);
                     assert_eq!(
                         lights.pixels,
                         [[0, level, level]; BAR_PIXELS],
@@ -703,7 +690,7 @@ mod tests {
             duty: 20,
             inverted: false,
         });
-        dim.source = refloat_source(Some(brightness([80, 20, 2]))); // bar_intensity=5, scale_channel(5, 28) == 0
+        dim.source = refloat_source(Some(brightness([80, 20, 2]))); // bar_intensity=5, scale_u8(5, 28) == 0
         dim.pads = FootpadState::Both;
         dim.erpm = 450; // step=8, scale=28
         dim.decivolts = low_dv;
