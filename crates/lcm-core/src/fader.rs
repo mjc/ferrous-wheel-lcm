@@ -46,11 +46,13 @@ impl HeadlightFader {
     pub fn tick(&mut self, dozing: bool) -> Headlight {
         let current = self.current.signed_percent();
         let target = self.target.signed_percent();
-        if current != 0 && target != 0 && (current < 0) != (target < 0) {
-            self.current = signed_level(approach_zero(current, self.step_rate.get().min(100)));
+        let step = self.step_rate.get().min(100);
+        let target = if current != 0 && target != 0 && (current < 0) != (target < 0) {
+            0
         } else {
-            self.current = signed_level(approach(current, target, self.step_rate.get().min(100)));
-        }
+            target
+        };
+        self.current = signed_level(approach(current, target, step));
         self.phase = self.phase.wrapping_add(1);
         if dozing {
             let level = self.current.signed_percent();
@@ -70,15 +72,6 @@ fn approach(current: i8, target: i8, step: u8) -> i8 {
         current + amount.cast_signed()
     } else {
         current - amount.cast_signed()
-    }
-}
-
-#[inline(always)]
-fn approach_zero(current: i8, step: u8) -> i8 {
-    if current > 0 {
-        current - step.min(current.cast_unsigned()).cast_signed()
-    } else {
-        current + step.min(current.unsigned_abs()).cast_signed()
     }
 }
 
