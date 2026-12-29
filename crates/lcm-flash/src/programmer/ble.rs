@@ -7,7 +7,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use vesc_protocol::LeReader;
+use vesc_protocol::{BeWriter, LeReader, LeWriter, wire_enum};
 use vescpkg_client::{DeviceTarget, VescSession, open_vesc_session};
 
 const CMD_SEND_RAW: u8 = 0x02;
@@ -27,35 +27,21 @@ const CMD_STAGE0_STATUS: u8 = 0x33;
 const CMD_STAGE0_ENTER_OTA: u8 = 0x34;
 const CMD_STAGE0_RESET: u8 = 0x35;
 
-/// Rev 3 bridge OTA state decoded from `CMD_STAGE0_STATUS`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BridgeOtaState {
-    /// No Stage 0 image is buffered.
-    Idle,
-    /// Bridge is receiving Stage 0 pages.
-    Loading,
-    /// Image is verified and waiting for loader requests.
-    Armed,
-    /// Loader requests are being served.
-    Sending,
-    /// Loader confirmed the installed application.
-    Done,
-    /// Loader rejected the image or request.
-    Error,
-}
-
-impl TryFrom<u8> for BridgeOtaState {
-    type Error = anyhow::Error;
-    fn try_from(value: u8) -> Result<Self> {
-        match value {
-            0 => Ok(Self::Idle),
-            1 => Ok(Self::Loading),
-            2 => Ok(Self::Armed),
-            3 => Ok(Self::Sending),
-            4 => Ok(Self::Done),
-            5 => Ok(Self::Error),
-            other => bail!("unknown Stage 0 bridge OTA state {other}"),
-        }
+wire_enum! {
+    /// Rev 3 bridge OTA state decoded from `CMD_STAGE0_STATUS`.
+    pub enum BridgeOtaState {
+        /// No Stage 0 image is buffered.
+        Idle = 0,
+        /// Bridge is receiving Stage 0 pages.
+        Loading = 1,
+        /// Image is verified and waiting for loader requests.
+        Armed = 2,
+        /// Loader requests are being served.
+        Sending = 3,
+        /// Loader confirmed the installed application.
+        Done = 4,
+        /// Loader rejected the image or request.
+        Error = 5,
     }
 }
 
@@ -81,12 +67,30 @@ impl Stage0BridgeStatus {
             bytes.len() == 12 && bytes[0] == CMD_STAGE0_STATUS,
             "unexpected CMD_STAGE0_STATUS reply: {bytes:02x?}"
         );
+        let mut reader = LeReader::new(&bytes[1..]);
+        let state_byte = reader
+            .read_u8()
+            .map_err(|err| anyhow::anyhow!("truncated CMD_STAGE0_STATUS state: {err}"))?;
+        let state = BridgeOtaState::from_wire_id(state_byte)
+            .ok_or_else(|| anyhow::anyhow!("unknown Stage 0 bridge OTA state {state_byte}"))?;
+        let pages_sent = reader
+            .read_u8()
+            .map_err(|err| anyhow::anyhow!("truncated CMD_STAGE0_STATUS pages_sent: {err}"))?;
+        let req_page = reader
+            .read_u8()
+            .map_err(|err| anyhow::anyhow!("truncated CMD_STAGE0_STATUS req_page: {err}"))?;
+        let req_version = reader
+            .read_u32()
+            .map_err(|err| anyhow::anyhow!("truncated CMD_STAGE0_STATUS req_version: {err}"))?;
+        let confirm_version = reader
+            .read_u32()
+            .map_err(|err| anyhow::anyhow!("truncated CMD_STAGE0_STATUS confirm_version: {err}"))?;
         Ok(Self {
-            state: BridgeOtaState::try_from(bytes[1])?,
-            pages_sent: bytes[2],
-            req_page: bytes[3],
-            req_version: u32::from_le_bytes(bytes[4..8].try_into()?),
-            confirm_version: u32::from_le_bytes(bytes[8..12].try_into()?),
+            state,
+            pages_sent,
+            req_page,
+            req_version,
+            confirm_version,
         })
     }
 }
@@ -95,9 +99,12 @@ impl Stage0BridgeStatus {
 #[must_use]
 pub fn stage0_arm_command(image: &[u8; APP_SLOT_SIZE]) -> [u8; 7] {
     let mut command = [0; 7];
-    command[0] = CMD_STAGE0_ARM;
-    command[1..5].copy_from_slice(&crate::firmware::stage0::crc32_ieee(image).to_le_bytes());
-    command[5..7].copy_from_slice(&lcm_protocol::crc(image).to_be_bytes());
+    let (head, tail) = command.split_at_mut(5);
+    let mut le = LeWriter::new(head);
+    let _ = le.write_u8(CMD_STAGE0_ARM);
+    let _ = le.write_u32(stage0::crc32_ieee(image));
+    let mut be = BeWriter::new(tail);
+    let _ = be.write_u16(lcm_protocol::crc(image));
     command
 }
 
@@ -108,9 +115,10 @@ pub fn stage0_page_command(
     bytes: &[u8; PAGE_SIZE],
 ) -> [u8; 2 + PAGE_SIZE] {
     let mut command = [0; 2 + PAGE_SIZE];
-    command[0] = CMD_STAGE0_PAGE;
-    command[1] = page.as_u8();
-    command[2..].copy_from_slice(bytes);
+    let mut writer = LeWriter::new(&mut command);
+    let _ = writer.write_u8(CMD_STAGE0_PAGE);
+    let _ = writer.write_u8(page.as_u8());
+    let _ = writer.write_bytes(bytes);
     command
 }
 
