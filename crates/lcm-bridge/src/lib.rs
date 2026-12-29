@@ -376,6 +376,17 @@ mod tests {
 
         let image = stage0_test_image(9);
         arm_stage0_via_commands(&mut state, &image);
+        // Active Stage 0 session must refuse both same-protocol and legacy Begin until reset.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_STAGE0_BEGIN], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_STAGE0_BEGIN, 1]);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_OTA_BEGIN, 0, 2, 0, 0, 0], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_OTA_BEGIN, 2]);
         assert_eq!(
             handle_command(&mut state, &[CMD_STAGE0_STATUS], &mut reply),
             Some(12)

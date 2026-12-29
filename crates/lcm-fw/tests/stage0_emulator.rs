@@ -906,7 +906,7 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 put_u32(uc, addr, cfgr2);
             } else if addr == ADC1 + u64::from(adc1::DR) {
                 st.adc_reads += 1;
-                let sample = if st.adc_chselr & adc1::CHSEL_2 != 0 {
+                let sample = if st.adc_chselr & adc1::CHSEL_4 != 0 {
                     st.adc_charge_raw
                 } else {
                     st.adc_batt_raw

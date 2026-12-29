@@ -179,12 +179,12 @@ impl FullPlatform for Platform {
     }
     fn read_adc_channels(&mut self) -> Option<(u16, u16)> {
         let adc = self.adc.as_ref()?;
-        let secondary = if cfg!(feature = "adv2") {
-            AdcChannel::Pd3
-        } else {
-            AdcChannel::Pd2
-        };
-        Some((adc.read_raw(AdcChannel::Pc4)?, adc.read_raw(secondary)?))
+        // Upstream Floatwheel ADV2 `adc.c` maps `PD2` (`ADC_Channel_4`) to `SENS_Charge`
+        // (`Read_ADC_Value(3)`) and `PD3` (`ADC_Channel_3`) to `ADC2`.
+        Some((
+            adc.read_raw(AdcChannel::Pd2)?,
+            adc.read_raw(AdcChannel::Pd3)?,
+        ))
     }
     fn read_eeprom(&mut self, o: u16, b: &mut [u8]) -> bool {
         eeprom::read_bytes(o, b).is_ok()

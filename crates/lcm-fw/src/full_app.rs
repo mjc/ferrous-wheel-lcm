@@ -323,10 +323,11 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
         }
 
         let pressed = platform.button_pressed();
-        // Evaluate guarded physical button-hold shutdown only on ticks that actually
-        // polled VESC/Refloat telemetry (pausing on the 1-in-8 scheduled IMU poll so
-        // stale parked readings can never advance or finish shutdown).
-        if !imu_poll && self.shutdown.update::<BENCH_OTA>(pressed, evidence) {
+        // On scheduled 1-in-8 IMU polls, process button release immediately so a
+        // release on an IMU tick cancels any hold, without advancing toward shutdown.
+        if imu_poll {
+            self.shutdown.observe_button_without_poll(pressed);
+        } else if self.shutdown.update::<BENCH_OTA>(pressed, evidence) {
             platform.set_buzzer(true);
             platform.delay_ms(SHUTDOWN_CHIRP_MS);
             platform.set_buzzer(false);
@@ -356,7 +357,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
         let mode = if !self.prefs.idle_timeout_enabled {
             IdleMode::Active
         } else if imu_poll {
-            self.idle.mode()
+            self.idle.observe_button_without_poll(pressed)
         } else {
             self.idle.update(pressed, evidence)
         };
@@ -1756,12 +1757,37 @@ mod tests {
             app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
             FullAppStep::Continue
         );
-        // Next fresh parked tick completes the 31st hold.
+        // Releasing the button ON an IMU tick must cancel the 30-sample hold immediately,
+        // so pressing again on the very next parked tick does NOT shut down.
+        app.tick = 7;
+        p.button = false;
+        p.reply = None;
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        p.button = true;
         p.reply = Some(parked_frame());
         assert_eq!(
             app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-            FullAppStep::Shutdown
+            FullAppStep::Continue
         );
+
+        // Pressing the button ON an IMU tick during ShuttingDown must immediately cancel idle shutdown.
+        let mut idle_app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        p.button = false;
+        p.reply = Some(parked_frame());
+        while idle_app.idle.mode() != IdleMode::ShuttingDown {
+            let _ = idle_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        }
+        idle_app.tick = 7;
+        p.button = true;
+        p.reply = None;
+        assert_eq!(
+            idle_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        assert_eq!(idle_app.idle.mode(), IdleMode::Active);
     }
 
     #[test]

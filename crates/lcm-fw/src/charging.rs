@@ -60,10 +60,11 @@ impl ChargeConfig {
     pub const fn adv_analog() -> Self {
         Self::try_new(1_556, false, 0, 4_095, 66, 2_048, -2_063).unwrap()
     }
-    /// Return an ADV2 profile where ADC3 is an active-low BMS charger signal (~3 V threshold).
+    /// Return an ADV2 profile where `PD2` (`ADC_Channel_4`) is an active-low BMS charger
+    /// signal (`3.3 V / 4096 * 10 dV/V * 256 ≈ 2.06` -> Q8 factor `2`, ~3.0 V threshold).
     #[must_use]
     pub const fn adv2_bms() -> Self {
-        Self::try_new(3_722, true, 0, 4_095, 21, 2_048, 0).unwrap()
+        Self::try_new(3_722, true, 0, 4_095, 2, 2_048, 0).unwrap()
     }
 }
 
@@ -290,10 +291,15 @@ mod tests {
             ChargeState::Charging { .. }
         ));
         let mut adv2 = ChargeMonitor::new(ChargeConfig::adv2_bms());
-        assert!(matches!(
-            adv2.sample(3_000, 1_000).state,
-            ChargeState::Charging { .. }
-        ));
+        let adv2_sample = adv2.sample(3_000, 1_000);
+        assert!(matches!(adv2_sample.state, ChargeState::Charging { .. }));
+        // 3000 counts * 3.3V / 4096 = ~2.4 V -> 23 dV (not 246 dV).
+        let report = adv2_sample.report.unwrap();
+        let decivolts = i16::from_be_bytes([report[7], report[8]]);
+        assert!(
+            (20..=26).contains(&decivolts),
+            "unexpected ADV2 dV: {decivolts}"
+        );
         for _ in 0..32 {
             let _ = adv2.sample(4_000, 1_000);
         }

@@ -904,6 +904,10 @@ Rectangle {
         if (b.length !== 2 || b[1] !== expected) {
             if ((phase === "bootSlot" || phase === "rebootNewest") && b[0] === cmd.sendRaw) return
             if (b[0] === cmd.otaArm) pendingTx = null
+            if (b[0] === cmd.stage0Begin && b[1] === 1) {
+                finish("Another update is already active on the bridge. Clear or finish it first.", true)
+                return
+            }
             finish("Bridge rejected the request. Reconnect and retry.", true)
             return
         }

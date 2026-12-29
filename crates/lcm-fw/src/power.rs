@@ -85,6 +85,16 @@ impl IdleTimer {
         self.ticks
     }
 
+    /// Process button activity on a scheduled non-telemetry tick (e.g. IMU poll):
+    /// a button press immediately resets the idle timer to [`IdleMode::Active`],
+    /// while a released button pauses without advancing toward shutdown.
+    pub fn observe_button_without_poll(&mut self, pressed: bool) -> IdleMode {
+        if pressed {
+            self.ticks = 0;
+        }
+        self.mode()
+    }
+
     /// Advance the idle timer for one foreground tick.
     ///
     /// - A button press or [`ShutdownEvidence::Unsafe`] (riding, charging, active
@@ -138,6 +148,15 @@ pub struct Shutdown {
 }
 
 impl Shutdown {
+    /// Process button state on a scheduled non-telemetry tick (e.g. IMU poll):
+    /// releasing the button immediately cancels any in-progress hold, while
+    /// keeping the button pressed pauses without advancing toward shutdown.
+    pub fn observe_button_without_poll(&mut self, pressed: bool) {
+        if !pressed {
+            self.hold = ShutdownHold::Armed { held_samples: 0 };
+        }
+    }
+
     /// Require a released button followed by 31 qualifying samples.
     ///
     /// When `BENCH_OTA` is `true`, [`ShutdownEvidence::Missing`] is permitted to
