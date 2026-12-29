@@ -67,7 +67,7 @@ fn special_patterns_clamp_and_respect_pixel_bounds() {
         p.iter()
             .all(|v| v[0] == 0 && v[1] > 0 && v[1] <= 100 && v[2] == 0)
     );
-    a.render_preset_preview(crate::prefs::HeadlightPreset::DEFAULT, 50, &mut p);
+    a.render_preset_preview(crate::prefs::HeadlightPreset::Full, 50, &mut p);
     assert_eq!(p.iter().filter(|v| **v != [0; 3]).count(), 2);
     a.render_fault_bar(NonZeroU8::new(255).unwrap(), 0, 80, &mut p);
     assert!(p.iter().all(|v| *v == [80, 0, 0]));

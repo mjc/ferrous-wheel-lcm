@@ -290,16 +290,16 @@ impl Animator {
     /// Preview one of four brightness presets as a bar.
     pub fn render_preset_preview(
         &mut self,
-        preset_idx: crate::prefs::HeadlightPreset,
+        preset: crate::prefs::HeadlightPreset,
         intensity: u8,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        let count = match preset_idx.as_u8() {
-            0 => 2,
-            1 => 4,
-            2 => 7,
-            3 => 10,
-            _ => 0,
+        use crate::prefs::HeadlightPreset;
+        let count = match preset {
+            HeadlightPreset::Full => 2,
+            HeadlightPreset::Bright => 4,
+            HeadlightPreset::Medium => 7,
+            HeadlightPreset::Dim => 10,
         };
         fill_bar(pixels, count, [intensity; 3]);
     }

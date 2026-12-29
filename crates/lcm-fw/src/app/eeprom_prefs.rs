@@ -68,8 +68,7 @@ impl PrefsStore {
     }
 
     fn write_copies<P: Platform>(&mut self, platform: &mut P) -> Result<(), P::WriteError> {
-        let mut raw = [0; PREFS_BYTES];
-        self.prefs.encode_into(&mut raw);
+        let raw = self.prefs.encode();
         let [first, second] = self.order;
         platform.write_eeprom(first, &raw)?;
         self.order = [second, first];

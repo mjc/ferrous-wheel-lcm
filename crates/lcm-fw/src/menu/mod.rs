@@ -325,7 +325,7 @@ impl SettingsMenu {
 
 fn value(p: &Preferences, c: MenuCategory) -> Percent {
     let raw = match c {
-        MenuCategory::HeadlightPreset => p.headlight_preset.as_u8().saturating_mul(25),
+        MenuCategory::HeadlightPreset => p.headlight_preset.id().saturating_mul(25),
         MenuCategory::StatusBrightness => p.status_brightness.get(),
         MenuCategory::BootAnim => p.animation(AnimSlot::Boot).id(),
         MenuCategory::IdleAnim => p.animation(AnimSlot::Idle).id(),

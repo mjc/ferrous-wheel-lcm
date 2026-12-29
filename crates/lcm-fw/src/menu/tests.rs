@@ -76,9 +76,9 @@ fn click_advances_and_right_pad_edits() {
 #[test]
 fn preset_and_effect_cycles_are_validated() {
     let mut p = Preferences::defaults();
-    p.headlight_preset = HeadlightPreset::try_new(3).unwrap();
+    p.headlight_preset = HeadlightPreset::Dim;
     assert!(adjust(&mut p, MenuCategory::HeadlightPreset, true));
-    assert_eq!(p.headlight_preset, HeadlightPreset::DEFAULT);
+    assert_eq!(p.headlight_preset, HeadlightPreset::Full);
     p.set_animation(AnimSlot::Shutdown, Effect::Classic);
     assert!(adjust(&mut p, MenuCategory::ShutdownAnim, true));
     assert_eq!(p.animation(AnimSlot::Shutdown), Effect::Off);

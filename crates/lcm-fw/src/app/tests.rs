@@ -783,8 +783,7 @@ fn corrupt_primary_eeprom_recovers_from_mirrored_backup_slot() {
     let mut saved = Preferences::defaults();
     saved.idle_timeout_enabled = false;
     saved.personal_color_hue = 123;
-    let mut backup = [0u8; PREFS_BYTES];
-    saved.encode_into(&mut backup);
+    let backup = saved.encode();
     let mut storage = [0xff; hk32f030m::EEPROM_SIZE];
     storage[64..80].copy_from_slice(&backup);
     let mut mock = Mock {
@@ -915,7 +914,7 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
 #[test]
 fn eeprom_mirror_updates_inactive_slot_first_preserving_valid_record() {
     let mut storage = [0xff; hk32f030m::EEPROM_SIZE];
-    Preferences::defaults().encode_into((&mut storage[64..80]).try_into().unwrap());
+    storage[64..80].copy_from_slice(&Preferences::defaults().encode());
     let mut mock = Mock {
         storage: Some(storage),
         fail_write: Some(1),

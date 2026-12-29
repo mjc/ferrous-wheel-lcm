@@ -1,6 +1,10 @@
 //! Compact persistent lighting preferences encoded with `vesc-protocol` cursors.
 
-use vesc_protocol::{BeReader, BeWriter, buffer::flag_if, crc16, wire_enum};
+use vesc_protocol::{
+    BeReader,
+    buffer::{FixedBuffer, flag_if},
+    crc16, wire_enum,
+};
 
 use crate::Percent;
 use crate::anim::Effect;
@@ -17,46 +21,53 @@ const FLAG_IDLE_TIMEOUT: u8 = 1 << 4;
 const RESERVED_FLAGS_MASK: u8 =
     !(FLAG_BEEP | FLAG_HEADLIGHTS | FLAG_STATUS_LEDS | FLAG_DUTY_ALERTS | FLAG_IDLE_TIMEOUT);
 
-/// Validated headlight preset index (`0..=3`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HeadlightPreset(u8);
+wire_enum! {
+    /// Headlight brightness presets in EEPROM order.
+    #[derive(Default)]
+    pub enum HeadlightPreset {
+        /// 100 percent.
+        #[default]
+        Full = 0,
+        /// 70 percent.
+        Bright = 1,
+        /// 40 percent.
+        Medium = 2,
+        /// 15 percent.
+        Dim = 3,
+    }
+}
 
 impl HeadlightPreset {
-    /// Default preset (100 percent).
-    pub const DEFAULT: Self = Self(0);
-
-    /// Construct a preset index from 0 through 3.
-    #[must_use]
-    pub const fn try_new(value: u8) -> Option<Self> {
-        if value <= 3 { Some(Self(value)) } else { None }
-    }
-
-    /// Return the preset index.
-    #[must_use]
-    pub const fn as_u8(self) -> u8 {
-        self.0
-    }
-
-    /// Advance to the next preset, wrapping at 3.
+    /// Advance one preset, wrapping at the dimmest setting.
     #[must_use]
     pub const fn next(self) -> Self {
-        Self(if self.0 == 3 { 0 } else { self.0 + 1 })
+        match self {
+            Self::Full => Self::Bright,
+            Self::Bright => Self::Medium,
+            Self::Medium => Self::Dim,
+            Self::Dim => Self::Full,
+        }
     }
 
-    /// Return to the previous preset, wrapping at 0.
+    /// Go back one preset, wrapping at full brightness.
     #[must_use]
     pub const fn prev(self) -> Self {
-        Self(if self.0 == 0 { 3 } else { self.0 - 1 })
+        match self {
+            Self::Full => Self::Dim,
+            Self::Bright => Self::Full,
+            Self::Medium => Self::Bright,
+            Self::Dim => Self::Medium,
+        }
     }
 
     /// Return this preset's brightness.
     #[must_use]
     pub const fn percent(self) -> Percent {
-        match self.0 {
-            0 => Percent::MAX,
-            1 => Percent::try_new(70).unwrap(),
-            2 => Percent::try_new(40).unwrap(),
-            _ => Percent::try_new(15).unwrap(),
+        match self {
+            Self::Full => Percent::MAX,
+            Self::Bright => Percent::try_new(70).unwrap(),
+            Self::Medium => Percent::try_new(40).unwrap(),
+            Self::Dim => Percent::try_new(15).unwrap(),
         }
     }
 }
@@ -102,20 +113,6 @@ wire_enum! {
     }
 }
 
-impl AnimSlot {
-    /// Return this slot's array index.
-    #[must_use]
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Boot => 0,
-            Self::Idle => 1,
-            Self::Ride => 2,
-            Self::Doze => 3,
-            Self::Shutdown => 4,
-        }
-    }
-}
-
 /// Persistent lighting, alert, and animation preferences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preferences {
@@ -153,7 +150,7 @@ impl Preferences {
             enable_status_leds: true,
             enable_duty_alerts: true,
             idle_timeout_enabled: true,
-            headlight_preset: HeadlightPreset::DEFAULT,
+            headlight_preset: HeadlightPreset::Full,
             headlight_brightness: Percent::MAX,
             status_brightness: Percent::try_new(20).unwrap(),
             personal_color_hue: 0,
@@ -170,37 +167,38 @@ impl Preferences {
 
     /// Return the animation assigned to a slot.
     #[must_use]
-    pub const fn animation(&self, slot: AnimSlot) -> Effect {
-        self.animations[slot.index()]
+    pub fn animation(&self, slot: AnimSlot) -> Effect {
+        self.animations[usize::from(slot.id())]
     }
 
     /// Assign an animation to a slot.
     pub fn set_animation(&mut self, slot: AnimSlot, effect: Effect) {
-        self.animations[slot.index()] = effect;
+        self.animations[usize::from(slot.id())] = effect;
     }
 
     /// Encode this record into the fixed-size EEPROM wire representation.
-    pub fn encode_into(&self, out: &mut [u8; PREFS_BYTES]) {
+    #[must_use]
+    pub fn encode(&self) -> [u8; PREFS_BYTES] {
         let flags = flag_if(self.enable_beep, FLAG_BEEP)
             | flag_if(self.enable_headlights, FLAG_HEADLIGHTS)
             | flag_if(self.enable_status_leds, FLAG_STATUS_LEDS)
             | flag_if(self.enable_duty_alerts, FLAG_DUTY_ALERTS)
             | flag_if(self.idle_timeout_enabled, FLAG_IDLE_TIMEOUT);
-        let (body, crc_tail) = out.split_at_mut(PREFS_BYTES - 2);
-        let mut writer = BeWriter::new(body);
-        let _ = writer.write_bytes(&MAGIC);
-        let _ = writer.write_u8(VERSION);
-        let _ = writer.write_u8(flags);
-        let _ = writer.write_u8(self.headlight_preset.as_u8());
-        let _ = writer.write_u8(self.headlight_brightness.get());
-        let _ = writer.write_u8(self.status_brightness.get());
-        let _ = writer.write_u8(self.personal_color_hue);
-        let _ = writer.write_u8(self.duty_alert_pct.get());
-        for effect in self.animations {
-            let _ = writer.write_u8(effect.id());
-        }
-        let mut crc_writer = BeWriter::new(crc_tail);
-        let _ = crc_writer.write_u16(crc16(body));
+        let mut record = FixedBuffer::<PREFS_BYTES>::new();
+        record.extend(&MAGIC);
+        record.extend(&[
+            VERSION,
+            flags,
+            self.headlight_preset.id(),
+            self.headlight_brightness.get(),
+            self.status_brightness.get(),
+            self.personal_color_hue,
+            self.duty_alert_pct.get(),
+        ]);
+        record.extend(&self.animations.map(Effect::id));
+        record.push_u16(crc16(record.as_bytes()));
+        debug_assert_eq!(record.attempted_len(), PREFS_BYTES);
+        record.into_bytes()
     }
 
     /// Decode a record, rejecting unknown versions, invalid animation values, or bad CRC.
@@ -219,7 +217,7 @@ impl Preferences {
         if flags & RESERVED_FLAGS_MASK != 0 {
             return None;
         }
-        let headlight_preset = HeadlightPreset::try_new(reader.read_u8().ok()?)?;
+        let headlight_preset = HeadlightPreset::from_wire_id(reader.read_u8().ok()?)?;
         let headlight_brightness = Percent::try_new(reader.read_u8().ok()?)?;
         let status_brightness = Percent::try_new(reader.read_u8().ok()?)?;
         let personal_color_hue = reader.read_u8().ok()?;
@@ -249,10 +247,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_preset_preserves_its_eeprom_id_and_brightness() {
+        for (id, brightness) in [(0, 100), (1, 70), (2, 40), (3, 15)] {
+            let preset = HeadlightPreset::try_from(id).unwrap();
+            assert_eq!(u8::from(preset), id);
+            assert_eq!(preset.percent().get(), brightness);
+            assert_eq!(preset.next().prev(), preset);
+            assert_eq!(preset.next().id(), (id + 1) % 4);
+            let p = Preferences {
+                headlight_preset: preset,
+                ..Preferences::defaults()
+            };
+            assert_eq!(Preferences::decode(&p.encode()), Some(p));
+        }
+        for invalid in 4..=u8::MAX {
+            assert!(HeadlightPreset::try_from(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn defaults_and_roundtrip() {
         let p = Preferences::defaults();
-        let mut b = [0; PREFS_BYTES];
-        p.encode_into(&mut b);
+        let b = p.encode();
         assert_eq!(Preferences::decode(&b), Some(p));
         assert_eq!(Effect::Off.next(), Effect::Solid);
         assert_eq!(Effect::Classic.next(), Effect::Off);
@@ -260,11 +276,10 @@ mod tests {
 
     #[test]
     fn corruption_and_unknown_values_rejected() {
-        let mut b = [0; PREFS_BYTES];
-        Preferences::defaults().encode_into(&mut b);
+        let mut b = Preferences::defaults().encode();
         b[5] ^= 1;
         assert_eq!(Preferences::decode(&b), None);
-        Preferences::defaults().encode_into(&mut b);
+        b = Preferences::defaults().encode();
         b[9] = 255;
         let sum = crc16(&b[..14]).to_be_bytes();
         b[14] = sum[0];
@@ -274,20 +289,16 @@ mod tests {
 
     #[test]
     fn invalid_domain_values_are_rejected() {
-        let mut b = [0; PREFS_BYTES];
-        Preferences::defaults().encode_into(&mut b);
+        let mut b = Preferences::defaults().encode();
         for (index, value) in [(4, 4), (5, 101), (6, 101), (8, 69), (8, 96)] {
             b[index] = value;
             let sum = crc16(&b[..14]).to_be_bytes();
             b[14] = sum[0];
             b[15] = sum[1];
             assert_eq!(Preferences::decode(&b), None);
-            Preferences::defaults().encode_into(&mut b);
+            b = Preferences::defaults().encode();
         }
-        assert_eq!(HeadlightPreset::DEFAULT.percent().get(), 100);
-        assert_eq!(
-            HeadlightPreset::DEFAULT.next().prev(),
-            HeadlightPreset::DEFAULT
-        );
+        assert_eq!(HeadlightPreset::Full.percent().get(), 100);
+        assert_eq!(HeadlightPreset::Full.next().prev(), HeadlightPreset::Full);
     }
 }
