@@ -122,15 +122,17 @@ fn run_lcm_size(root: &Path) -> Result<(), String> {
 enum Stage0AuditPolicy {
     Standalone,
     Stage1App,
-    LegacyMigrator,
+    LegacyMigratorSlotA,
+    LegacyMigratorSlotB,
 }
 
 impl Stage0AuditPolicy {
-    const fn cli_flag(self) -> Option<&'static str> {
+    const fn cli_args(self) -> &'static [&'static str] {
         match self {
-            Self::Standalone => None,
-            Self::Stage1App => Some("--stage1"),
-            Self::LegacyMigrator => Some("--migrate"),
+            Self::Standalone => &[],
+            Self::Stage1App => &["--stage1"],
+            Self::LegacyMigratorSlotA => &["--migrate", "--migrate-slot", "0"],
+            Self::LegacyMigratorSlotB => &["--migrate", "--migrate-slot", "1"],
         }
     }
 }
@@ -141,12 +143,16 @@ fn run_stage0(root: &Path) -> Result<(), String> {
     const STAGE0_END: u32 = 0x0800_0a00;
     const STAGE1_BASE: u32 = 0x0800_0a00;
     const STAGE1_END: u32 = 0x0800_3f80;
-    const MIGRATE_BASE: u32 = 0x0800_2000;
-    const MIGRATE_END: u32 = 0x0800_2f80;
+    const MIGRATE_A_BASE: u32 = 0x0800_2000;
+    const MIGRATE_A_END: u32 = 0x0800_2f80;
+    const MIGRATE_B_BASE: u32 = 0x0800_3000;
+    const MIGRATE_B_END: u32 = 0x0800_3f80;
     let target_dir = lcm_target_dir(root, env::var_os("CARGO_TARGET_DIR").as_deref());
     let release = target_dir.join(TARGET).join("release");
     let mut rows = Vec::new();
     let mut padded_pintv = None;
+    let mut stage0_pintv_bin = None;
+    let mut stage1_pintv_bin = None;
 
     for (bin, board, bench) in [
         ("lcm-stage0", "pintv", false),
@@ -194,39 +200,68 @@ fn run_stage0(root: &Path) -> Result<(), String> {
             let path = release.join("lcm-stage0-pintv-padded.bin");
             fs::write(&path, padded).map_err(|e| format!("{}: {e}", path.display()))?;
             padded_pintv = Some(path);
+            stage0_pintv_bin = Some(image);
+        } else if bin == "lcm-stage1-app" && board == "pintv" && !bench {
+            stage1_pintv_bin = Some(image);
         }
     }
     let padded = padded_pintv.ok_or_else(|| "missing padded PintV Stage 0 image".to_owned())?;
-    let features = "pintv";
-    build_stage0_bin(
-        root,
-        &target_dir,
-        "lcm-stage0-migrate",
-        features,
-        Some(&padded),
+    for (bin, base, end, policy) in [
+        (
+            "lcm-stage0-migrate",
+            MIGRATE_A_BASE,
+            MIGRATE_A_END,
+            Stage0AuditPolicy::LegacyMigratorSlotA,
+        ),
+        (
+            "lcm-stage0-migrate-b",
+            MIGRATE_B_BASE,
+            MIGRATE_B_END,
+            Stage0AuditPolicy::LegacyMigratorSlotB,
+        ),
+    ] {
+        build_stage0_bin(root, &target_dir, bin, "pintv", Some(&padded))?;
+        let elf = release.join(bin);
+        let image = release.join(format!("{bin}-pintv.bin"));
+        objcopy_binary(&elf, &image)?;
+        verify_stage0_artifact(root, &target_dir, &elf, &image, base, end, policy)?;
+        let bytes = fs::metadata(&image)
+            .map_err(|e| format!("{}: {e}", image.display()))?
+            .len();
+        let ramcode = elf_section_size(&elf, ".ramcode")?;
+        rows.push((
+            format!("{bin} pintv"),
+            bytes,
+            ramcode,
+            2048usize.saturating_sub(ramcode),
+        ));
+    }
+    let stage0_bin = stage0_pintv_bin.ok_or_else(|| "missing PintV Stage 0 image".to_owned())?;
+    let stage1_bin = stage1_pintv_bin.ok_or_else(|| "missing PintV Stage 1 image".to_owned())?;
+    let exported_lcm = release.join("lcm-stage0-pintv-v1.lcm");
+    let bundle_bin = release.join("lcm-stage0-pintv-v1-stlink.bin");
+    let _ = fs::remove_file(&exported_lcm);
+    let _ = fs::remove_file(&bundle_bin);
+    command_status(
+        Command::new(cargo_program())
+            .current_dir(root)
+            .args(["run", "--locked", "-p", "lcm-flash", "--target-dir"])
+            .arg(&target_dir)
+            .args(["--", "stage0", "export", "1"])
+            .arg(&stage1_bin)
+            .arg(&exported_lcm),
     )?;
-    let elf = release.join("lcm-stage0-migrate");
-    let image = release.join("lcm-stage0-migrate-pintv.bin");
-    objcopy_binary(&elf, &image)?;
-    verify_stage0_artifact(
-        root,
-        &target_dir,
-        &elf,
-        &image,
-        MIGRATE_BASE,
-        MIGRATE_END,
-        Stage0AuditPolicy::LegacyMigrator,
+    command_status(
+        Command::new(cargo_program())
+            .current_dir(root)
+            .args(["run", "--locked", "-p", "lcm-flash", "--target-dir"])
+            .arg(&target_dir)
+            .args(["--", "stage0", "bundle"])
+            .arg(&stage0_bin)
+            .arg("1")
+            .arg(&stage1_bin)
+            .arg(&bundle_bin),
     )?;
-    let bytes = fs::metadata(&image)
-        .map_err(|e| format!("{}: {e}", image.display()))?
-        .len();
-    let ramcode = elf_section_size(&elf, ".ramcode")?;
-    rows.push((
-        "lcm-stage0-migrate pintv".to_owned(),
-        bytes,
-        ramcode,
-        2048usize.saturating_sub(ramcode),
-    ));
     print!("{}", format_stage0_budget_table(&rows));
     Ok(())
 }
@@ -349,9 +384,7 @@ fn verify_stage0_artifact(
         .arg(target_dir)
         .arg("--")
         .arg("audit");
-    if let Some(flag) = policy.cli_flag() {
-        command.arg(flag);
-    }
+    command.args(policy.cli_args());
     let output = command_stdout(command.arg(image))?;
     if !output.contains("audit passed") {
         return Err(format!("lcm-flash audit did not pass: {output}"));
