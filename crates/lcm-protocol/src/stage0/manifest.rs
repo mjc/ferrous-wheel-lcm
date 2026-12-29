@@ -7,8 +7,8 @@ use super::layout::{
     APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_SLOT_SIZE, CODE_OFFSET_U32, CRC_OFFSET,
     FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN_U32, STAGE1_APP_MARKER,
 };
+use crate::ImageVersion;
 use crate::crc_from;
-use crate::recovery::ImageVersion;
 
 /// Validated metadata decoded from a Rev 3 manifest page.
 #[derive(Clone, Copy)]

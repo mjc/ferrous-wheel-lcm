@@ -34,7 +34,7 @@ use hk32f030m::regs::{
     usart1,
 };
 
-use lcm_protocol::recovery::ImageVersion;
+use lcm_protocol::ImageVersion;
 use lcm_protocol::stage0::{
     APP_BASE, APP_BODY_SIZE, APP_SLOT_SIZE, APP_WRITABLE_MASK, CONFIRM_LEN, DONE_PAGE_INDEX,
     ENTER_OTA_FRAME, FRAME_PREFIX, MANIFEST_PAGE_INDEX, REQUEST_LEN, RESPONSE_LEN, STAGE0_SIZE,

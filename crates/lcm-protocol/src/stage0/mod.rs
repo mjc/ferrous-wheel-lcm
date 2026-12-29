@@ -12,7 +12,7 @@ mod manifest;
 mod tests;
 mod transfer;
 
-pub use crate::recovery::ImageVersion;
+pub use crate::ImageVersion;
 #[cfg(not(target_os = "none"))]
 pub use host::{Stage0Error, Stage0Sender, package_stage0_app};
 pub use layout::{

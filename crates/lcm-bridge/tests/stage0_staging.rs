@@ -4,7 +4,7 @@ use std::boxed::Box;
 use vescpkg_rs::pin_init::PtrPinWith;
 
 use lcm_bridge::staging::{ArmError, FrameStatus, Stage0Staging, WritePageError};
-use lcm_protocol::recovery::PAGE_SIZE;
+use lcm_protocol::PAGE_SIZE;
 use lcm_protocol::stage0::{
     self, APP_BODY_SIZE, APP_PAGES_U8, APP_SLOT_SIZE, DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion,
     REQUEST_LEN, RESPONSE_LEN, Stage0PageIndex, Stage0Step, Stage0Storage, Stage0Transfer,

@@ -17,7 +17,7 @@ use lcm_core::{
     prefs::{AnimSlot, Preferences},
     relay::RelayCommand,
 };
-use lcm_protocol::{recovery::BENCH_REBOOT_FRAME, stage0::ENTER_OTA_FRAME};
+use lcm_protocol::{BENCH_REBOOT_FRAME, stage0::ENTER_OTA_FRAME};
 use vesc_protocol::parse_short_frame;
 
 use self::eeprom_prefs::PrefsStore;

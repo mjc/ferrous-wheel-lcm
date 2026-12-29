@@ -1,4 +1,5 @@
 use super::*;
+use lcm_protocol::PAGE_SIZE;
 
 #[test]
 fn parses_all_valid_commands_and_rejects_malformed_inputs() {
@@ -22,54 +23,10 @@ fn parses_all_valid_commands_and_rejects_malformed_inputs() {
 
     assert_eq!(Command::parse(&[CMD_RESET]), Some(Command::Reset));
     assert_eq!(Command::parse(&[CMD_RESET, 1]), None);
-
-    assert_eq!(
-        Command::parse(&[CMD_OTA_BEGIN, 1, 0x78, 0x56, 0x34, 0x12]),
-        Some(Command::OtaBegin(Ok((
-            SlotId::B,
-            ImageVersion::try_new(0x1234_5678).unwrap(),
-        ))))
-    );
-    assert_eq!(
-        Command::parse(&[CMD_OTA_BEGIN, 2, 1, 0, 0, 0]),
-        Some(Command::OtaBegin(Err(OtaBeginError::InvalidArgs)))
-    );
-    assert_eq!(
-        Command::parse(&[CMD_OTA_BEGIN, 0, 0, 0, 0, 0]),
-        Some(Command::OtaBegin(Err(OtaBeginError::InvalidArgs)))
-    );
-    assert_eq!(Command::parse(&[CMD_OTA_BEGIN, 1, 0, 0, 0]), None);
-    assert_eq!(Command::parse(&[CMD_OTA_BEGIN, 1, 0, 0, 0, 0, 0]), None);
-
-    assert_eq!(
-        Command::parse(&[CMD_OTA_PAGE, 7, 0xaa, 0xbb]),
-        Some(Command::OtaPage {
-            page: PageIndex::try_new(7),
-            data: &[0xaa, 0xbb][..],
-        })
-    );
-    assert_eq!(
-        Command::parse(&[CMD_OTA_PAGE, 32, 0xaa]),
-        Some(Command::OtaPage {
-            page: None,
-            data: &[0xaa][..],
-        })
-    );
-    assert_eq!(Command::parse(&[CMD_OTA_PAGE]), None);
-
-    assert_eq!(
-        Command::parse(&[CMD_OTA_ARM, 0x12, 0x34]),
-        Some(Command::OtaArm {
-            expected_crc: 0x1234,
-        })
-    );
-    assert_eq!(Command::parse(&[CMD_OTA_ARM, 0x12]), None);
-    assert_eq!(Command::parse(&[CMD_OTA_ARM, 0x12, 0x34, 0x56]), None);
-
-    assert_eq!(Command::parse(&[CMD_OTA_STATUS]), Some(Command::OtaStatus));
-    assert_eq!(Command::parse(&[CMD_OTA_STATUS, 0]), None);
+    for cmd in [0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23, 0x24] {
+        assert_eq!(Command::parse(&[cmd]), None);
+    }
 }
-
 #[test]
 fn parses_stage0_commands_and_rejects_malformed_inputs() {
     assert_eq!(
@@ -175,75 +132,6 @@ fn encode_ack_and_status_enforces_bounds_without_panicking() {
             0x03,
         ]
     );
-}
-
-#[test]
-fn parses_recovery_request_and_confirm_and_encodes_response() {
-    use vesc_protocol::seal_short_frame;
-
-    let mut req = [0_u8; REQUEST_LEN];
-    req[2..7].copy_from_slice(&FRAME_PREFIX);
-    req[7] = 1;
-    req[8] = 5;
-    req[9..13].copy_from_slice(&42_u32.to_le_bytes());
-    assert!(seal_short_frame(&mut req));
-
-    let header = RequestHeader {
-        slot: SlotId::B,
-        page: RequestedPage::try_from_u8(5).unwrap(),
-        previous: ImageVersion::try_new(42),
-    };
-    assert_eq!(
-        RecoveryEvent::parse_verified_short_frame(&req),
-        Some(RecoveryEvent::Request(header))
-    );
-
-    let mut bad_page_req = req;
-    bad_page_req[8] = 32;
-    assert!(seal_short_frame(&mut bad_page_req));
-    assert_eq!(
-        RecoveryEvent::parse_verified_short_frame(&bad_page_req),
-        Some(RecoveryEvent::InvalidRequest(RawHeader {
-            slot: 1,
-            page: 32,
-            version: 42,
-        }))
-    );
-
-    let mut confirm = [0_u8; CONFIRM_LEN];
-    confirm[2..7].copy_from_slice(&FRAME_PREFIX);
-    confirm[7] = 0;
-    confirm[8] = DONE_PAGE_INDEX;
-    confirm[9..13].copy_from_slice(&99_u32.to_le_bytes());
-    assert!(seal_short_frame(&mut confirm));
-    assert_eq!(
-        RecoveryEvent::parse_verified_short_frame(&confirm),
-        Some(RecoveryEvent::Confirm(Confirmation {
-            slot: SlotId::A,
-            version: ImageVersion::try_new(99).unwrap(),
-        }))
-    );
-
-    // Wrong prefix or length is ignored.
-    let mut bad_prefix = req;
-    bad_prefix[6] = 0xfe;
-    assert_eq!(RecoveryEvent::parse_verified_short_frame(&bad_prefix), None);
-    assert_eq!(RecoveryEvent::parse_verified_short_frame(&req[..10]), None);
-
-    // Encode response using shared lcm-protocol encoder and verify CRC + zeroed tag region.
-    let page = [0x5a_u8; PAGE_SIZE];
-    let mut out = [0xff_u8; RESPONSE_LEN];
-    encode_loader_response_into(header, &page, &mut out);
-    assert_eq!(out[0], vesc_protocol::SHORT_FRAME_START);
-    assert_eq!(out[1], u8::try_from(RESPONSE_LEN - 5).unwrap());
-    assert_eq!(&out[2..13], &req[2..13]);
-    assert_eq!(&out[13..141], &page);
-    assert_eq!(&out[141..173], &[0_u8; 32]);
-    assert_eq!(
-        u16::from_be_bytes([out[173], out[174]]),
-        lcm_protocol::crc(&out[2..173])
-    );
-    assert_eq!(out[175], vesc_protocol::SHORT_FRAME_END);
 }
 
 #[test]

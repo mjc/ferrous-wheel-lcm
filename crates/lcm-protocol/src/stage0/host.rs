@@ -9,8 +9,8 @@ use super::layout::{
 };
 use super::manifest::verify_app;
 use super::transfer::{Stage0WireEvent, decode_request_payload, encode_response_into};
+use crate::ImageVersion;
 use crate::crc_from;
-use crate::recovery::ImageVersion;
 
 /// Errors returned while preparing or responding to a Stage 0 transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -11,7 +11,7 @@ use super::layout::{
 use super::manifest::{
     ParsedManifest, fill_manifest_page, parse_manifest, verify_app, verify_components,
 };
-use crate::recovery::ImageVersion;
+use crate::ImageVersion;
 
 #[inline(never)]
 fn encode_control_frame(frame: &mut [u8; REQUEST_LEN], page: u8, version: u32) {

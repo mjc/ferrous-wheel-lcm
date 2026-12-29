@@ -3,7 +3,8 @@
 
 use core::num::NonZeroU8;
 
-use lcm_protocol::recovery::{PAGE_SIZE, RESPONSE_LEN};
+use crate::MAX_TX_CHUNK;
+use lcm_protocol::PAGE_SIZE;
 use lcm_protocol::stage0::{self, Stage0PageIndex, Stage0WireEvent};
 
 use crate::protocol::{OtaState, Stage0PageStatus};
@@ -104,7 +105,7 @@ impl Stage0Session {
     }
 
     /// Consume a queued `ENTER_OTA` frame if it still matches the armed session.
-    pub(super) fn take_enter_ota_into(&mut self, ota_reply: &mut [u8; RESPONSE_LEN]) -> TxAction {
+    pub(super) fn take_enter_ota_into(&mut self, ota_reply: &mut [u8; MAX_TX_CHUNK]) -> TxAction {
         let Some(enter_gen) = self.enter_gen.take() else {
             return TxAction::None;
         };
@@ -125,7 +126,7 @@ impl Stage0Session {
         &mut self,
         event: Stage0WireEvent,
         last_frame: &[u8],
-        ota_reply: &mut [u8; RESPONSE_LEN],
+        ota_reply: &mut [u8; MAX_TX_CHUNK],
     ) -> TxAction {
         // Any Stage 0 loader frame proves the LCM already left Stage 1;
         // cancel any pending ENTER_OTA trigger so it cannot fire after flash.

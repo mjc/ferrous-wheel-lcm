@@ -3,7 +3,7 @@
 //! The image is deliberately initialized in its final heap allocation: this
 //! avoids placing a 14 KiB array temporary on the `LispBM` init stack.
 
-use lcm_protocol::recovery::PAGE_SIZE;
+use lcm_protocol::PAGE_SIZE;
 use lcm_protocol::stage0::{self, crc32_ieee};
 
 /// Monotonic generation token used to reject stale asynchronous UART completions.
