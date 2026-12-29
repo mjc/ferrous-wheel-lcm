@@ -1,367 +1,7 @@
-//! Native Cortex-M0 Stage 0 recovery integration tests, Unicorn hardware
-//! emulation tests against the real linked `thumbv6m-none-eabi` binaries,
-//! and torn-update checks.
-#![cfg(not(target_os = "none"))]
-#![forbid(unsafe_code)]
-
-use std::{
-    collections::{HashMap, VecDeque},
-    env,
-    ffi::OsStr,
-    fs,
-    ops::Range,
-    path::{Path, PathBuf},
-    process::Command,
-    sync::OnceLock,
-};
-
-use hk32f030m::memory::{
-    EEPROM_END, EEPROM_START, FLASH_BASE, FLASH_SIZE, INITIAL_MSP, PAGE_SIZE, SRAM_BASE,
-    VECTORS_LEN,
-};
-use hk32f030m::regs::{
-    ADC1_BASE, FLASH_CR_FORBIDDEN_MASK, FLASH_CTRL_BASE, FLASH_CTRL_END, FLASH_OPTKEYR, GPIO_AFRH,
-    GPIO_AFRL, GPIO_BASE, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR, GPIO_MODER, GPIO_ODR,
-    GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, HK32_SWD_MODER_AF, IWDG_BASE, IWDG_KEY_RELOAD,
-    IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_SR_ADDR, RCC_BASE, RCC_END, SWD_MODER_AF, TIM1_BASE,
-    USART1_BASE,
-};
-
-use hk32f030m::regs::{GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE};
-
-use hk32f030m::regs::{
-    adc1, flash, iwdg, rcc, swd_1bit_mask, swd_2bit_mask, swd_afrh_mask, swd_afrl_mask, tim1,
-    usart1,
-};
-
-use lcm_protocol::recovery::ImageVersion;
-use lcm_protocol::stage0::{
-    APP_BASE, APP_BODY_SIZE, APP_SLOT_SIZE, APP_WRITABLE_MASK, CONFIRM_LEN, DONE_PAGE_INDEX,
-    ENTER_OTA_FRAME, FRAME_PREFIX, MANIFEST_PAGE_INDEX, REQUEST_LEN, RESPONSE_LEN, STAGE0_SIZE,
-};
-
-use lcm_protocol::stage0::{
-    Stage0PageIndex, Stage0Sender, Stage0Step, Stage0Storage, Stage0Transfer, Stage0WireEvent,
-};
-
-use lcm_protocol::stage0::{decode_request_payload, package_stage0_app, verify_app};
-use unicorn_engine::unicorn_const::{Arch, ArmCpuModel, HookType, Mode, Prot};
-use unicorn_engine::{RegisterARM, Unicorn};
-use vesc_protocol::SHORT_FRAME_OVERHEAD;
-
-use vesc_protocol::seal_short_frame;
-
-const BODY_PAGES: u8 = MANIFEST_PAGE_INDEX;
-const HALFWORDS_PER_PAGE: usize = PAGE_SIZE / 2;
-
-const ROM: u64 = FLASH_BASE as u64;
-const APP_ROM: u64 = APP_BASE as u64;
-const LEGACY_SLOT_A_BASE: u64 = 0x0800_2000;
-const LEGACY_SLOT_B_BASE: u64 = 0x0800_3000;
-const EEPROM: u64 = EEPROM_START as u64;
-const EEPROM_BYTES: usize = (EEPROM_END - EEPROM_START) as usize;
-const RAM: u64 = SRAM_BASE as u64;
-const SRAM_BYTES: u64 = 2_048;
-const IWDG: u64 = IWDG_BASE as u64;
-const ADC1: u64 = ADC1_BASE as u64;
-const TIM1: u64 = TIM1_BASE as u64;
-const UART: u64 = USART1_BASE as u64;
-const RCC_CR: u64 = (RCC_BASE + rcc::CR) as u64;
-const RCC_AHBENR: u64 = (RCC_BASE + rcc::AHBENR) as u64;
-const RCC_APB2ENR: u64 = (RCC_BASE + rcc::APB2ENR) as u64;
-const RCC_CSR: u64 = (RCC_BASE + rcc::CSR) as u64;
-const FLASH: u64 = FLASH_CTRL_BASE as u64;
-const GPIO: u64 = GPIO_BASE as u64;
-const TICK: u64 = 0xe000_e010;
-const TICK_RVR: u64 = 0xe000_e014;
-const SCB_AIRCR: u64 = 0xe000_ed0c;
-const SCB_AIRCR_SYSRESETREQ: u32 = 0x05fa_0004;
-const OPT_BYTES_START: u64 = 0x1fff_f800;
-const OPT_BYTES_END: u64 = 0x1fff_f818;
-/// Active-low `FLASH_WRPR` protecting Stage 0 pages while keeping app slot pages writable.
-const STAGE0_WRPR_PROTECTED: u32 = APP_WRITABLE_MASK;
-const IWDG_SIM_RELOAD_TICKS: u32 = 3_000;
-const PA1_BIT: u32 = 1 << 1;
-const PA2_BIT: u32 = 1 << 2;
-const PC5_BIT: u32 = 1 << 5;
-const PC6_BIT: u32 = 1 << 6;
-const PC7_BIT: u32 = 1 << 7;
-const PD4_BIT: u32 = 1 << 4;
-const HEADLIGHT_DIR_MASK: u32 = PC6_BIT | PC7_BIT;
-
-fn target_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn target_dir(root: &Path, configured: Option<&OsStr>) -> PathBuf {
-    if let Some(dir) = configured.filter(|d| !d.is_empty()) {
-        let path = PathBuf::from(dir);
-        return if path.is_absolute() {
-            path
-        } else {
-            root.join(path)
-        };
-    }
-    // Honor `--target-dir <dir>` when running `cargo test --target-dir ...`.
-    if let Ok(exe) = env::current_exe() {
-        for ancestor in exe.ancestors() {
-            if matches!(
-                ancestor.file_name().and_then(OsStr::to_str),
-                Some("debug" | "release")
-            ) {
-                if let Some(parent) = ancestor.parent() {
-                    return parent.to_path_buf();
-                }
-            }
-        }
-    }
-    root.join("target")
-}
-
-fn build_stage0_bins() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-    static BINS: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
-    BINS.get_or_init(|| {
-        let root = target_root();
-        let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref())
-            .join("lcm-stage0-emu-cache");
-        for name in ["lcm-stage0", "lcm-stage1-app"] {
-            let status = Command::new("cargo")
-                .current_dir(&root)
-                .args([
-                    "rustc",
-                    "--locked",
-                    "-p",
-                    "lcm-fw",
-                    "--target",
-                    "thumbv6m-none-eabi",
-                    "--release",
-                    "--no-default-features",
-                    "--features",
-                    "pintv",
-                    "--bin",
-                    name,
-                    "--target-dir",
-                ])
-                .arg(&cache)
-                .args(["--", "-Cllvm-args=-inline-threshold=40"])
-                .status()
-                .expect("run cargo rustc for Stage 0 firmware");
-            assert!(status.success(), "failed to build {name}");
-        }
-        let release = cache.join("thumbv6m-none-eabi/release");
-        for name in ["lcm-stage0", "lcm-stage1-app"] {
-            let elf = release.join(name);
-            let bin = release.join(format!("{name}.bin"));
-            let status = Command::new("arm-none-eabi-objcopy")
-                .args(["-O", "binary"])
-                .arg(&elf)
-                .arg(&bin)
-                .status()
-                .expect("run arm-none-eabi-objcopy");
-            assert!(status.success(), "objcopy failed for {name}");
-        }
-        let stage0 = fs::read(release.join("lcm-stage0.bin")).expect("read Stage 0 binary");
-        let stage1 = fs::read(release.join("lcm-stage1-app.bin")).expect("read Stage 1 binary");
-        assert!(
-            stage0.len() <= STAGE0_SIZE,
-            "lcm-stage0.bin ({} B) exceeds STAGE0_SIZE ({STAGE0_SIZE} B)",
-            stage0.len()
-        );
-        let mut stage0_padded = [0xffu8; STAGE0_SIZE];
-        stage0_padded[..stage0.len()].copy_from_slice(&stage0);
-        let stage0_padded_path = release.join("lcm-stage0-padded.bin");
-        fs::write(&stage0_padded_path, stage0_padded).expect("write padded Stage 0 binary");
-
-        let migrate_cache = cache.join("migrate");
-        let migrate_release = migrate_cache.join("thumbv6m-none-eabi/release");
-        let mut migrators = Vec::new();
-        let rustflags = env::var("RUSTFLAGS").unwrap_or_default();
-        for name in ["lcm-stage0-migrate", "lcm-stage0-migrate-b"] {
-            let mut command = Command::new("cargo");
-            command
-                .current_dir(&root)
-                .args([
-                    "rustc",
-                    "--locked",
-                    "-p",
-                    "lcm-fw",
-                    "--target",
-                    "thumbv6m-none-eabi",
-                    "--release",
-                    "--no-default-features",
-                    "--features",
-                    "pintv",
-                    "--bin",
-                    name,
-                    "--target-dir",
-                ])
-                .arg(&migrate_cache)
-                .args(["--", "-Cllvm-args=-inline-threshold=40"])
-                .env("LCM_STAGE0_MIGRATE_BIN", &stage0_padded_path)
-                .env(
-                    "RUSTFLAGS",
-                    format!("{rustflags} --cfg stage0_migrate_image").trim(),
-                );
-            let status = command.status().expect("run migrator cargo rustc");
-            assert!(status.success(), "failed to build {name}");
-            let bin = migrate_release.join(format!("{name}.bin"));
-            let status = Command::new("arm-none-eabi-objcopy")
-                .args(["-O", "binary"])
-                .arg(migrate_release.join(name))
-                .arg(&bin)
-                .status()
-                .expect("run arm-none-eabi-objcopy for migrator");
-            assert!(status.success(), "objcopy failed for {name}");
-            migrators.push(fs::read(bin).expect("read migrator binary"));
-        }
-        (stage0, stage1, migrators.remove(0), migrators.remove(0))
-    })
-    .clone()
-}
-
-fn pad_stage0(stage0: &[u8]) -> [u8; STAGE0_SIZE] {
-    assert!(stage0.len() <= STAGE0_SIZE);
-    let mut padded = [0xffu8; STAGE0_SIZE];
-    padded[..stage0.len()].copy_from_slice(stage0);
-    padded
-}
-
-fn vesc_packet(payload: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; payload.len() + SHORT_FRAME_OVERHEAD];
-    out[2..2 + payload.len()].copy_from_slice(payload);
-    assert!(seal_short_frame(&mut out));
-    out
-}
-
-fn parked_refloat_reply() -> Vec<u8> {
-    vesc_packet(&[36, 101, 24, 11, 0, 0, 0, 0, 0, 0, 2, 88, 90, 15, 50])
-}
-
-fn build_flash_image(stage0: &[u8], app_slot: &[u8; APP_SLOT_SIZE]) -> [u8; FLASH_SIZE] {
-    let mut flash = [0xffu8; FLASH_SIZE];
-    flash[..stage0.len()].copy_from_slice(stage0);
-    flash[STAGE0_SIZE..STAGE0_SIZE + APP_SLOT_SIZE].copy_from_slice(app_slot);
-    flash
-}
-
-fn body(seed: u8) -> Vec<u8> {
-    let mut b = vec![0xff; VECTORS_LEN + 96];
-    b[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
-    b[4..8].copy_from_slice(&((APP_BASE + VECTORS_LEN as u32 + 8 + 1) | 1).to_le_bytes());
-    b[VECTORS_LEN..VECTORS_LEN + 8].copy_from_slice(lcm_protocol::stage0::STAGE1_APP_MARKER);
-    for (i, x) in b[VECTORS_LEN + 8..].iter_mut().enumerate() {
-        *x = seed.wrapping_add(i as u8);
-    }
-    b
-}
-
-fn image(version: u32, seed: u8) -> [u8; APP_SLOT_SIZE] {
-    package_stage0_app(ImageVersion::try_new(version).unwrap(), &body(seed)).unwrap()
-}
+use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cut {
-    Erase { replace: usize },
-    Program { replace: usize, halfword: usize },
-}
-
-struct SimFlash {
-    slot: [u8; APP_SLOT_SIZE],
-    replace_count: usize,
-    cut: Option<Cut>,
-    cut_hit: bool,
-}
-impl SimFlash {
-    fn new(slot: [u8; APP_SLOT_SIZE], cut: Option<Cut>) -> Self {
-        Self {
-            slot,
-            replace_count: 0,
-            cut,
-            cut_hit: false,
-        }
-    }
-    fn page_offset(page: Stage0PageIndex) -> usize {
-        usize::from(page.as_u8()) * PAGE_SIZE
-    }
-}
-impl Stage0Storage for SimFlash {
-    fn app_slot(&self) -> &[u8; APP_SLOT_SIZE] {
-        &self.slot
-    }
-    fn replace_page(&mut self, page: Stage0PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
-        let call = self.replace_count;
-        self.replace_count += 1;
-        let off = Self::page_offset(page);
-        self.slot[off..off + PAGE_SIZE].fill(0xff);
-        if self.cut == Some(Cut::Erase { replace: call }) {
-            self.cut_hit = true;
-            return false;
-        }
-        for h in 0..HALFWORDS_PER_PAGE {
-            if self.cut
-                == Some(Cut::Program {
-                    replace: call,
-                    halfword: h,
-                })
-            {
-                self.cut_hit = true;
-                return false;
-            }
-            let i = off + h * 2;
-            self.slot[i..i + 2].copy_from_slice(&data[h * 2..h * 2 + 2]);
-        }
-        true
-    }
-}
-
-fn response(sender: &Stage0Sender, transfer: &Stage0Transfer) -> [u8; 144] {
-    let mut req = [0; 16];
-    transfer.request_into(&mut req);
-    let mut r = [0; 144];
-    assert!(sender.respond(&req, &mut r).unwrap());
-    r
-}
-
-fn install(flash: &mut SimFlash, src: &[u8; APP_SLOT_SIZE]) -> Stage0Step {
-    let sender = Stage0Sender::new(*src).unwrap();
-    let mut transfer = Stage0Transfer::new(verify_app(&flash.slot));
-    let mut r = response(&sender, &transfer);
-    let mut step = transfer.accept_in_place(flash, &mut r);
-    if step == Stage0Step::Failed {
-        return step;
-    }
-    assert_eq!(step, Stage0Step::Request(Stage0PageIndex::FIRST));
-    for _ in 0..BODY_PAGES {
-        let mut r = response(&sender, &transfer);
-        step = transfer.accept_in_place(flash, &mut r);
-        if step == Stage0Step::Failed {
-            break;
-        }
-    }
-    step
-}
-
-fn interrupted(
-    old: &[u8; APP_SLOT_SIZE],
-    new: &[u8; APP_SLOT_SIZE],
-    cut: Cut,
-) -> [u8; APP_SLOT_SIZE] {
-    let mut flash = SimFlash::new(*old, Some(cut));
-    let _ = install(&mut flash, new);
-    assert!(flash.cut_hit, "cut point was not reached: {cut:?}");
-    flash.slot
-}
-
-// ============================================================================
-// Unicorn Cortex-M0 Hardware Emulation Harness for Stage 0 / Stage 1 / Migrator
-// ============================================================================
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RunMode {
+pub(super) enum RunMode {
     /// Boot Stage 0 from `0x0800_0000` and optionally transition to Stage 1 at `0x0800_0800`.
     Stage0,
     /// Boot `lcm-stage0-migrate` directly from legacy Slot A (`0x0800_2000`).
@@ -371,7 +11,7 @@ enum RunMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StopReason {
+pub(super) enum StopReason {
     RefloatPollsReached,
     PowerOff,
     SysResetReq,
@@ -380,7 +20,7 @@ enum StopReason {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FlashCut {
+pub(super) enum FlashCut {
     /// Cut power immediately after page erase `replace` completes (`0` = manifest invalidation,
     /// `1..=111` = body pages `0..=110`, `112` = manifest commit).
     Erase { replace: usize },
@@ -388,26 +28,26 @@ enum FlashCut {
     Program { replace: usize, halfwords: usize },
 }
 
-struct EmuConfig {
-    mode: RunMode,
-    reset_csr: u32,
-    wrpr: u32,
-    hold_ms: u32,
-    sender_image: Option<[u8; APP_SLOT_SIZE]>,
-    allow_flash_writes: bool,
-    writable_flash_range: Range<u64>,
-    cut: Option<FlashCut>,
-    stop_after_refloat_polls: Option<usize>,
-    inject_enter_ota_at_poll: Option<usize>,
-    adc_charge_raw: u16,
-    adc_batt_raw: u16,
-    iwdg_already_armed: bool,
-    stop_on_iwdg_expire: bool,
-    max_insns: usize,
+pub(super) struct EmuConfig {
+    pub(super) mode: RunMode,
+    pub(super) reset_csr: u32,
+    pub(super) wrpr: u32,
+    pub(super) hold_ms: u32,
+    pub(super) sender_image: Option<[u8; APP_SLOT_SIZE]>,
+    pub(super) allow_flash_writes: bool,
+    pub(super) writable_flash_range: Range<u64>,
+    pub(super) cut: Option<FlashCut>,
+    pub(super) stop_after_refloat_polls: Option<usize>,
+    pub(super) inject_enter_ota_at_poll: Option<usize>,
+    pub(super) adc_charge_raw: u16,
+    pub(super) adc_batt_raw: u16,
+    pub(super) iwdg_already_armed: bool,
+    pub(super) stop_on_iwdg_expire: bool,
+    pub(super) max_insns: usize,
 }
 
 impl EmuConfig {
-    fn stage0_cold_boot() -> Self {
+    pub(super) fn stage0_cold_boot() -> Self {
         Self {
             mode: RunMode::Stage0,
             reset_csr: 0,
@@ -427,7 +67,7 @@ impl EmuConfig {
         }
     }
 
-    fn migrator() -> Self {
+    pub(super) fn migrator() -> Self {
         Self {
             mode: RunMode::Migrator,
             reset_csr: 0,
@@ -447,7 +87,7 @@ impl EmuConfig {
         }
     }
 
-    fn migrator_b() -> Self {
+    pub(super) fn migrator_b() -> Self {
         let mut config = Self::migrator();
         config.mode = RunMode::MigratorB;
         config
@@ -552,50 +192,50 @@ impl EmuState {
     }
 }
 
-struct EmuResult {
-    flash: [u8; FLASH_SIZE],
-    eeprom: [u8; EEPROM_BYTES],
-    stop_reason: Option<StopReason>,
-    stage1_entered: bool,
-    stage0_stack_bytes: u64,
-    stage1_stack_bytes: u64,
-    migrator_stack_bytes: u64,
-    ramcode_bytes: u64,
-    csr_cleared: bool,
-    iwdg_enabled: bool,
-    iwdg_prescaler: Option<u32>,
-    iwdg_reload: Option<u32>,
-    iwdg_sr_cleared_seen: bool,
-    iwdg_initial_reload_seen: bool,
-    stage1_iwdg_pets: usize,
-    migrator_iwdg_pets: usize,
-    power_off_iwdg_pets: usize,
-    power_latched: bool,
-    power_off_seen: bool,
-    gpioa_locked: bool,
-    gpiob_locked: bool,
-    pc5_output_verified: bool,
-    tim1_enabled: bool,
-    tim1_psc: Option<u32>,
-    tim1_arr: Option<u32>,
-    tim1_ccr2_values: Vec<u32>,
-    headlight_enables: usize,
-    ws2812_writes: usize,
-    stage1_led_on_writes: usize,
-    adc_reads: usize,
-    eeprom_reads: usize,
-    eeprom_erases: usize,
-    eeprom_writes: usize,
-    wrpr_reads: usize,
-    erase_count: usize,
-    halfword_writes: usize,
-    recovery_requests: usize,
-    ignored_recovery_polls: usize,
-    confirms: Vec<u32>,
-    refloat_polls: usize,
-    other_vesc_frames: usize,
-    cut_hit: bool,
-    rcc_apb2enr: u32,
+pub(super) struct EmuResult {
+    pub(super) flash: [u8; FLASH_SIZE],
+    pub(super) eeprom: [u8; EEPROM_BYTES],
+    pub(super) stop_reason: Option<StopReason>,
+    pub(super) stage1_entered: bool,
+    pub(super) stage0_stack_bytes: u64,
+    pub(super) stage1_stack_bytes: u64,
+    pub(super) migrator_stack_bytes: u64,
+    pub(super) ramcode_bytes: u64,
+    pub(super) csr_cleared: bool,
+    pub(super) iwdg_enabled: bool,
+    pub(super) iwdg_prescaler: Option<u32>,
+    pub(super) iwdg_reload: Option<u32>,
+    pub(super) iwdg_sr_cleared_seen: bool,
+    pub(super) iwdg_initial_reload_seen: bool,
+    pub(super) stage1_iwdg_pets: usize,
+    pub(super) migrator_iwdg_pets: usize,
+    pub(super) power_off_iwdg_pets: usize,
+    pub(super) power_latched: bool,
+    pub(super) power_off_seen: bool,
+    pub(super) gpioa_locked: bool,
+    pub(super) gpiob_locked: bool,
+    pub(super) pc5_output_verified: bool,
+    pub(super) tim1_enabled: bool,
+    pub(super) tim1_psc: Option<u32>,
+    pub(super) tim1_arr: Option<u32>,
+    pub(super) tim1_ccr2_values: Vec<u32>,
+    pub(super) headlight_enables: usize,
+    pub(super) ws2812_writes: usize,
+    pub(super) stage1_led_on_writes: usize,
+    pub(super) adc_reads: usize,
+    pub(super) eeprom_reads: usize,
+    pub(super) eeprom_erases: usize,
+    pub(super) eeprom_writes: usize,
+    pub(super) wrpr_reads: usize,
+    pub(super) erase_count: usize,
+    pub(super) halfword_writes: usize,
+    pub(super) recovery_requests: usize,
+    pub(super) ignored_recovery_polls: usize,
+    pub(super) confirms: Vec<u32>,
+    pub(super) refloat_polls: usize,
+    pub(super) other_vesc_frames: usize,
+    pub(super) cut_hit: bool,
+    pub(super) rcc_apb2enr: u32,
 }
 
 fn fail_hook(uc: &mut Unicorn<'_, EmuState>, msg: String) -> bool {
@@ -656,7 +296,7 @@ fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState>, countflag: bool) -> bool {
     true
 }
 
-fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
+pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
     let entry_base = match cfg.mode {
         RunMode::Stage0 => ROM,
         RunMode::Migrator => LEGACY_SLOT_A_BASE,
@@ -817,7 +457,7 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         ROM + FLASH_SIZE as u64 - 1,
         |uc, _mem_type, addr, _size, _value| {
             let pc_now = uc.reg_read(RegisterARM::PC).expect("read PC");
-            if (RAM..RAM + SRAM_BYTES as u64).contains(&pc_now) {
+            if (RAM..RAM + SRAM_BYTES).contains(&pc_now) {
                 return fail_hook(
                     uc,
                     format!(
@@ -941,10 +581,8 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 *count += 1;
                 // STM32F0/HK32 hardware may return LCKK=0 on read 1 and LCKK=1 on read 2.
                 let locked = *count >= 2 && seq == [0x0001_00ff, 0x0000_00ff, 0x0001_00ff];
-                if locked {
-                    if let Some(port) = gpio_port_for_addr(addr) {
-                        st.locked_ports.insert(port, true);
-                    }
+                if locked && let Some(port) = gpio_port_for_addr(addr) {
+                    st.locked_ports.insert(port, true);
                 }
                 put_u32(uc, addr, if locked { 0x0001_00ff } else { 0 });
             }
@@ -1854,7 +1492,7 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
     }
 }
 
-fn assert_stage1_running_cleanly(res: &EmuResult) {
+pub(super) fn assert_stage1_running_cleanly(res: &EmuResult) {
     assert_eq!(res.stop_reason, Some(StopReason::RefloatPollsReached));
     assert!(res.stage1_entered, "Stage 0 did not jump into Stage 1 app");
     assert!(res.csr_cleared, "Stage 0 did not clear RCC_CSR reset flags");
@@ -1930,783 +1568,3 @@ fn assert_stage1_running_cleanly(res: &EmuResult) {
 // ============================================================================
 // Existing Fast Host Protocol Tests
 // ============================================================================
-
-#[test]
-fn stage0_cold_boot_boots_stage1_app_and_verifies_safety() {
-    let (stage0, stage1, _, _) = build_stage0_bins();
-    assert!(
-        stage0.len() <= STAGE0_SIZE,
-        "Stage 0 exceeds its protected region"
-    );
-    let app =
-        package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package stage1 app");
-    assert_eq!(verify_app(&app).unwrap().get(), 1);
-    assert!(STAGE0_SIZE + app.len() <= FLASH_SIZE);
-}
-
-#[test]
-fn stage0_watchdog_crash_enters_recovery_and_allows_downgrade() {
-    let old_v5 = image(5, 5);
-    let downgrade_v2 = image(2, 2);
-    let mut flash = SimFlash::new(old_v5, None);
-    assert_eq!(
-        install(&mut flash, &downgrade_v2),
-        Stage0Step::Installed(ImageVersion::try_new(2).unwrap())
-    );
-    assert_eq!(verify_app(&flash.slot).unwrap().get(), 2);
-    // An absent sender leaves the previous valid image intact; Stage 0's reset policy
-    // decides whether to power off after recovery timeout.
-    assert_eq!(verify_app(&old_v5).unwrap().get(), 5);
-}
-
-#[test]
-fn stage0_physical_hold_and_soft_reset_ota_upgrade() {
-    let (_, stage1, _, _) = build_stage0_bins();
-    let v1 = package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).unwrap();
-    let v2 = image(2, 2);
-    let mut flash = SimFlash::new(v1, None);
-    assert_eq!(
-        install(&mut flash, &v2),
-        Stage0Step::Installed(ImageVersion::try_new(2).unwrap())
-    );
-    let v3 = image(3, 3);
-    assert_eq!(
-        install(&mut flash, &v3),
-        Stage0Step::Installed(ImageVersion::try_new(3).unwrap())
-    );
-    assert_eq!(verify_app(&flash.slot).unwrap().get(), 3);
-}
-
-#[test]
-fn stage0_interrupted_update_every_erase_program_and_manifest_boundary() {
-    let old = image(1, 1);
-    let new = image(2, 2);
-    let mut cuts = vec![
-        Cut::Erase { replace: 0 },
-        Cut::Program {
-            replace: 0,
-            halfword: 16,
-        },
-    ];
-    // Every body page is cut once at erase and once during programming.
-    for page in 0..usize::from(BODY_PAGES) {
-        let replace = page + 1; // replace 0 invalidates the old manifest
-        cuts.push(Cut::Erase { replace });
-        cuts.push(Cut::Program {
-            replace,
-            halfword: 16,
-        });
-    }
-    // Explicit early, middle, final body-page, and manifest commit boundaries.
-    let last_body = usize::from(BODY_PAGES) - 1;
-    for page in [0usize, 1, 55, last_body] {
-        let replace = page + 1;
-        cuts.extend([
-            Cut::Erase { replace },
-            Cut::Program {
-                replace,
-                halfword: 16,
-            },
-            Cut::Program {
-                replace,
-                halfword: HALFWORDS_PER_PAGE - 1,
-            },
-        ]);
-    }
-    // Manifest commit is the second replace of page 111, after all body pages.
-    let commit = usize::from(BODY_PAGES) + 1;
-    cuts.extend([
-        Cut::Erase { replace: commit },
-        Cut::Program {
-            replace: commit,
-            halfword: 10,
-        },
-        Cut::Program {
-            replace: commit,
-            halfword: HALFWORDS_PER_PAGE - 1,
-        },
-    ]);
-    for cut in cuts {
-        let torn = interrupted(&old, &new, cut);
-        assert_eq!(verify_app(&torn), None, "torn image verified after {cut:?}");
-    }
-    for cut in [
-        Cut::Erase { replace: 0 },
-        Cut::Program {
-            replace: 1,
-            halfword: 16,
-        },
-        Cut::Program {
-            replace: 56,
-            halfword: 16,
-        },
-        Cut::Program {
-            replace: usize::from(BODY_PAGES),
-            halfword: 16,
-        },
-        Cut::Program {
-            replace: commit,
-            halfword: 10,
-        },
-    ] {
-        let torn = interrupted(&old, &new, cut);
-        assert_eq!(verify_app(&torn), None);
-        let mut recovery = SimFlash::new(torn, None);
-        assert_eq!(
-            install(&mut recovery, &new),
-            Stage0Step::Installed(ImageVersion::try_new(2).unwrap())
-        );
-        assert_eq!(verify_app(&recovery.slot).unwrap().get(), 2);
-    }
-}
-
-#[test]
-fn stage0_one_shot_migration_from_legacy_slot_a() {
-    let (stage0, stage1, migrator, _) = build_stage0_bins();
-    assert!(stage0.len() <= STAGE0_SIZE);
-    assert!(!migrator.is_empty());
-    let initial = package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).unwrap();
-    let mut flash = SimFlash::new(initial, None);
-    let next = image(2, 2);
-    assert_eq!(
-        install(&mut flash, &next),
-        Stage0Step::Installed(ImageVersion::try_new(2).unwrap())
-    );
-    assert_eq!(verify_app(&flash.slot).unwrap().get(), 2);
-    assert_eq!(APP_BODY_SIZE / PAGE_SIZE, usize::from(MANIFEST_PAGE_INDEX));
-}
-
-// ============================================================================
-// Real-Binary Unicorn Cortex-M0 Hardware Emulation Tests
-// ============================================================================
-
-#[test]
-fn unicorn_stage0_cold_boot_boots_stage1_app_and_measures_stack() {
-    let (stage0, stage1, _, _) = build_stage0_bins();
-    let app_v1 =
-        package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
-    let flash = build_flash_image(&stage0, &app_v1);
-
-    let res = run_unicorn(&flash, EmuConfig::stage0_cold_boot());
-    assert_stage1_running_cleanly(&res);
-    assert_eq!(res.erase_count, 0, "cold boot must not erase flash");
-    assert_eq!(res.halfword_writes, 0, "cold boot must not program flash");
-    assert_eq!(res.recovery_requests, 0);
-    assert_eq!(res.eeprom_erases, 0);
-    assert_eq!(res.eeprom_writes, 0);
-    assert_eq!(res.eeprom, [0xffu8; EEPROM_BYTES]);
-
-    println!(
-        "[unicorn_stage0_cold_boot] binaries: stage0={} B, stage1={} B | Stage0: .ramcode={} B, stack={} B / {SRAM_BYTES} B (free={} B) | Stage1: stack={} B / {SRAM_BYTES} B (free={} B) | polls={}, iwdg_pets={}, adc_reads={}, ws2812_writes={}",
-        stage0.len(),
-        stage1.len(),
-        res.ramcode_bytes,
-        res.stage0_stack_bytes,
-        SRAM_BYTES - res.ramcode_bytes - res.stage0_stack_bytes,
-        res.stage1_stack_bytes,
-        SRAM_BYTES - res.stage1_stack_bytes,
-        res.refloat_polls,
-        res.stage1_iwdg_pets,
-        res.adc_reads,
-        res.ws2812_writes,
-    );
-}
-
-#[test]
-fn unicorn_stage0_watchdog_crash_recovers_and_allows_downgrade() {
-    let (stage0, stage1, _, _) = build_stage0_bins();
-    let app_v5 =
-        package_stage0_app(ImageVersion::try_new(5).unwrap(), &stage1).expect("package v5");
-    let app_v2 =
-        package_stage0_app(ImageVersion::try_new(2).unwrap(), &stage1).expect("package v2");
-    let flash_v5 = build_flash_image(&stage0, &app_v5);
-
-    // Run 1: IWDGRSTF with valid v5 and NO bridge -> brief recovery poll, then boot v5 (NEVER drop PA2!).
-    let mut cfg_no_bridge = EmuConfig::stage0_cold_boot();
-    cfg_no_bridge.reset_csr = rcc::CSR_IWDGRSTF;
-    cfg_no_bridge.hold_ms = 0;
-    cfg_no_bridge.allow_flash_writes = true;
-    let res1 = run_unicorn(&flash_v5, cfg_no_bridge);
-    assert_stage1_running_cleanly(&res1);
-    assert_eq!(res1.ignored_recovery_polls, 20);
-    assert_eq!(res1.erase_count, 0);
-    assert_eq!(res1.halfword_writes, 0);
-    assert_eq!(
-        verify_app(res1.flash[STAGE0_SIZE..].try_into().unwrap()),
-        Some(ImageVersion::try_new(5).unwrap())
-    );
-
-    // Run 1b: IWDGRSTF with NO valid app and NO bridge -> full recovery window, then safe power_off().
-    let mut flash_blank = [0xffu8; FLASH_SIZE];
-    flash_blank[..stage0.len()].copy_from_slice(&stage0);
-    let mut cfg_blank = EmuConfig::stage0_cold_boot();
-    cfg_blank.reset_csr = rcc::CSR_IWDGRSTF;
-    cfg_blank.hold_ms = 0;
-    cfg_blank.allow_flash_writes = true;
-    let res1b = run_unicorn(&flash_blank, cfg_blank);
-    assert_eq!(res1b.stop_reason, Some(StopReason::PowerOff));
-    assert!(!res1b.stage1_entered);
-    assert!(!res1b.iwdg_enabled);
-    assert!(res1b.power_off_seen);
-    assert!(res1b.power_off_iwdg_pets >= 3);
-    assert_eq!(res1b.ignored_recovery_polls, 600);
-
-    // Run 2: IWDGRSTF with Stage0Sender serving v2 (downgrade v5 -> v2).
-    let mut cfg_downgrade = EmuConfig::stage0_cold_boot();
-    cfg_downgrade.reset_csr = rcc::CSR_IWDGRSTF;
-    cfg_downgrade.hold_ms = 0;
-    cfg_downgrade.allow_flash_writes = true;
-    cfg_downgrade.sender_image = Some(app_v2);
-    let res2 = run_unicorn(&flash_v5, cfg_downgrade);
-    assert_stage1_running_cleanly(&res2);
-    assert_eq!(res2.erase_count, usize::from(BODY_PAGES) + 2);
-    assert_eq!(
-        res2.halfword_writes,
-        (usize::from(BODY_PAGES) + 2) * HALFWORDS_PER_PAGE
-    );
-    assert_eq!(res2.confirms, vec![2, 2, 2]);
-    assert_eq!(
-        verify_app(res2.flash[STAGE0_SIZE..].try_into().unwrap()),
-        Some(ImageVersion::try_new(2).unwrap())
-    );
-    assert_eq!(&res2.flash[..stage0.len()], stage0.as_slice());
-
-    println!(
-        "[unicorn_stage0_watchdog_downgrade] v5->v2 recovery: .ramcode={} B, recovery_stack={} B / {SRAM_BYTES} B (free={} B), stage1_stack={} B / {SRAM_BYTES} B | erases={}, halfwords={}, confirms={:?}",
-        res2.ramcode_bytes,
-        res2.stage0_stack_bytes,
-        SRAM_BYTES - res2.ramcode_bytes - res2.stage0_stack_bytes,
-        res2.stage1_stack_bytes,
-        res2.erase_count,
-        res2.halfword_writes,
-        res2.confirms,
-    );
-}
-
-#[test]
-fn unicorn_stage0_4s_hold_and_enter_ota_soft_reset_upgrade() {
-    let (stage0, stage1, _, _) = build_stage0_bins();
-    let app_v1 =
-        package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
-    let app_v2 =
-        package_stage0_app(ImageVersion::try_new(2).unwrap(), &stage1).expect("package v2");
-    let app_v3 =
-        package_stage0_app(ImageVersion::try_new(3).unwrap(), &stage1).expect("package v3");
-    let flash_v1 = build_flash_image(&stage0, &app_v1);
-
-    // Run 1: Cold boot with 4,000 ms button hold -> upgrades v1 -> v2, commits & boots v2.
-    let mut cfg_hold = EmuConfig::stage0_cold_boot();
-    cfg_hold.hold_ms = 4_000;
-    cfg_hold.allow_flash_writes = true;
-    cfg_hold.sender_image = Some(app_v2);
-    let res1 = run_unicorn(&flash_v1, cfg_hold);
-    assert_stage1_running_cleanly(&res1);
-    assert_eq!(res1.confirms, vec![2, 2, 2]);
-    assert_eq!(
-        verify_app(res1.flash[STAGE0_SIZE..].try_into().unwrap()),
-        Some(ImageVersion::try_new(2).unwrap())
-    );
-
-    // Run 2a: Boot Stage 1 (v2), receive parked Refloat telemetry on poll 1, then ENTER_OTA_FRAME on poll 2.
-    let mut cfg_enter_ota = EmuConfig::stage0_cold_boot();
-    cfg_enter_ota.stop_after_refloat_polls = None;
-    cfg_enter_ota.inject_enter_ota_at_poll = Some(2);
-    let res2a = run_unicorn(&res1.flash, cfg_enter_ota);
-    assert_eq!(res2a.stop_reason, Some(StopReason::SysResetReq));
-    assert!(res2a.stage1_entered);
-    assert_eq!(res2a.refloat_polls, 2);
-    assert_eq!(res2a.erase_count, 0);
-    assert_eq!(res2a.halfword_writes, 0);
-
-    // Run 2b: Reboot Stage 0 with RCC_CSR.SFTRSTF set -> brief poll downloads v3, commits & boots v3.
-    let mut cfg_soft_reset = EmuConfig::stage0_cold_boot();
-    cfg_soft_reset.reset_csr = rcc::CSR_SFTRSTF;
-    cfg_soft_reset.hold_ms = 0;
-    cfg_soft_reset.allow_flash_writes = true;
-    cfg_soft_reset.sender_image = Some(app_v3);
-    let res2b = run_unicorn(&res2a.flash, cfg_soft_reset);
-    assert_stage1_running_cleanly(&res2b);
-    assert_eq!(res2b.confirms, vec![3, 3, 3]);
-    assert_eq!(
-        verify_app(res2b.flash[STAGE0_SIZE..].try_into().unwrap()),
-        Some(ImageVersion::try_new(3).unwrap())
-    );
-
-    println!(
-        "[unicorn_stage0_4s_hold_and_enter_ota] hold v1->v2 stack={} B, soft-reset v2->v3 stack={} B, stage1_stack={} B | confirms={:?}",
-        res1.stage0_stack_bytes, res2b.stage0_stack_bytes, res2b.stage1_stack_bytes, res2b.confirms
-    );
-}
-
-#[test]
-fn unicorn_stage0_interrupted_update_every_erase_program_and_manifest_boundary() {
-    let (stage0, stage1, _, _) = build_stage0_bins();
-    let app_v1 =
-        package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
-    let app_v2 =
-        package_stage0_app(ImageVersion::try_new(2).unwrap(), &stage1).expect("package v2");
-    let flash_v1 = build_flash_image(&stage0, &app_v1);
-    let commit_replace = usize::from(BODY_PAGES) + 1; // 112 (manifest commit after 111 body pages)
-
-    // Collect every Unicorn power-cut boundary:
-    // - Manifest invalidation page erase + mid-program halfword 16 (replace 0)
-    // - ALL 111 body page erases (pages 0..111 => replace 1..=111)
-    // - Representative body page mid-program halfwords (pages 0, 1, 2, 15, 55, 109, 110)
-    // - Manifest commit page erase + halfword 10 (after manifest fields) + halfword 62 & 63 (before trailing CRC-16 at offset 126)
-    let mut cuts = vec![
-        FlashCut::Erase { replace: 0 },
-        FlashCut::Program {
-            replace: 0,
-            halfwords: 16,
-        },
-    ];
-    for page in 0..usize::from(BODY_PAGES) {
-        cuts.push(FlashCut::Erase { replace: page + 1 });
-    }
-    let last_body = usize::from(BODY_PAGES) - 1;
-    for page in [0usize, 1, 2, 15, 55, last_body - 1, last_body] {
-        cuts.push(FlashCut::Program {
-            replace: page + 1,
-            halfwords: 16,
-        });
-    }
-    cuts.extend([
-        FlashCut::Erase {
-            replace: commit_replace,
-        },
-        FlashCut::Program {
-            replace: commit_replace,
-            halfwords: 10,
-        },
-        FlashCut::Program {
-            replace: commit_replace,
-            halfwords: 62,
-        },
-        FlashCut::Program {
-            replace: commit_replace,
-            halfwords: HALFWORDS_PER_PAGE - 1,
-        },
-    ]);
-
-    let key_recovery_cuts = [
-        FlashCut::Erase { replace: 0 },
-        FlashCut::Program {
-            replace: 1,
-            halfwords: 16,
-        },
-        FlashCut::Program {
-            replace: 56,
-            halfwords: 16,
-        },
-        FlashCut::Program {
-            replace: usize::from(BODY_PAGES),
-            halfwords: 16,
-        },
-        FlashCut::Program {
-            replace: commit_replace,
-            halfwords: HALFWORDS_PER_PAGE - 1,
-        },
-    ];
-    let mut saved_torn_images: Vec<(FlashCut, [u8; FLASH_SIZE])> = Vec::new();
-    let manifest_off = STAGE0_SIZE + APP_BODY_SIZE;
-
-    for &cut in &cuts {
-        let mut cfg = EmuConfig::stage0_cold_boot();
-        cfg.reset_csr = rcc::CSR_SFTRSTF;
-        cfg.hold_ms = 0;
-        cfg.allow_flash_writes = true;
-        cfg.sender_image = Some(app_v2);
-        cfg.cut = Some(cut);
-        cfg.stop_after_refloat_polls = None;
-        let res = run_unicorn(&flash_v1, cfg);
-        assert!(res.cut_hit, "Unicorn power cut was not reached: {cut:?}");
-        assert_eq!(res.stop_reason, Some(StopReason::PowerCut));
-        assert!(!res.stage1_entered);
-        assert_eq!(&res.flash[..stage0.len()], stage0.as_slice());
-
-        let slot: &[u8; APP_SLOT_SIZE] = res.flash[STAGE0_SIZE..].try_into().unwrap();
-        assert_eq!(
-            verify_app(slot),
-            None,
-            "torn flash erroneously verified after Unicorn cut {cut:?}"
-        );
-
-        // Verify exact byte-level manifest commit boundary state before CRC-16 halfword.
-        if cut
-            == (FlashCut::Program {
-                replace: commit_replace,
-                halfwords: 10,
-            })
-        {
-            assert_eq!(
-                &res.flash[manifest_off..manifest_off + 20],
-                &app_v2[APP_BODY_SIZE..APP_BODY_SIZE + 20],
-                "manifest fields must be written at halfword 10 cut"
-            );
-            assert_eq!(
-                &res.flash[manifest_off + PAGE_SIZE - 2..manifest_off + PAGE_SIZE],
-                &[0xff, 0xff],
-                "trailing CRC-16 must remain erased at halfword 10 cut"
-            );
-        } else if cut
-            == (FlashCut::Program {
-                replace: commit_replace,
-                halfwords: HALFWORDS_PER_PAGE - 1,
-            })
-        {
-            assert_eq!(
-                &res.flash[manifest_off..manifest_off + PAGE_SIZE - 2],
-                &app_v2[APP_BODY_SIZE..APP_BODY_SIZE + PAGE_SIZE - 2],
-                "all 63 preceding halfwords must be written right before trailing CRC-16"
-            );
-            assert_eq!(
-                &res.flash[manifest_off + PAGE_SIZE - 2..manifest_off + PAGE_SIZE],
-                &[0xff, 0xff],
-                "trailing CRC-16 at offset 126 must remain erased before halfword 64"
-            );
-        }
-
-        if key_recovery_cuts.contains(&cut) {
-            saved_torn_images.push((cut, res.flash));
-        }
-    }
-
-    assert_eq!(saved_torn_images.len(), key_recovery_cuts.len());
-
-    // Cold-boot Stage 0 on each key torn flash with a normal 1 ms button press (NO 4 s hold!).
-    for (cut, torn_flash) in &saved_torn_images {
-        let mut cfg_recover = EmuConfig::stage0_cold_boot();
-        cfg_recover.reset_csr = 0;
-        cfg_recover.hold_ms = 1;
-        cfg_recover.allow_flash_writes = true;
-        cfg_recover.sender_image = Some(app_v2);
-        let recovered = run_unicorn(torn_flash, cfg_recover);
-        assert_stage1_running_cleanly(&recovered);
-        assert_eq!(
-            recovered.confirms,
-            vec![2, 2, 2],
-            "automatic torn-flash recovery failed for {cut:?}"
-        );
-        assert_eq!(
-            verify_app(recovered.flash[STAGE0_SIZE..].try_into().unwrap()),
-            Some(ImageVersion::try_new(2).unwrap()),
-            "recovered image failed verification for {cut:?}"
-        );
-    }
-
-    println!(
-        "[unicorn_stage0_torn_cuts] verified {} Unicorn Cortex-M0 power cuts (all verify_app == None) + {} cold-boot 1ms auto-recoveries to v2",
-        cuts.len(),
-        saved_torn_images.len(),
-    );
-}
-
-#[test]
-fn unicorn_stage0_one_shot_migration_from_legacy_slot_a() {
-    let (stage0, stage1, migrator, _) = build_stage0_bins();
-    let stage0_padded = pad_stage0(&stage0);
-    let slot_a_off = (LEGACY_SLOT_A_BASE - ROM) as usize;
-    assert!(
-        slot_a_off + migrator.len() <= FLASH_SIZE,
-        "migrator binary exceeds legacy Slot A"
-    );
-
-    // Seed legacy flash: distinct 0x55 sentinel in 0x0800_0000..0x0800_0800 and migrator at 0x0800_2000.
-    let mut legacy_flash = [0xffu8; FLASH_SIZE];
-    legacy_flash[..STAGE0_SIZE].fill(0x55);
-    legacy_flash[slot_a_off..slot_a_off + migrator.len()].copy_from_slice(&migrator);
-
-    // Step 1: Execute lcm-stage0-migrate from 0x0800_2000 with writable FLASH_WRPR = 0xFFFF_FFFF.
-    let mig_res = run_unicorn(&legacy_flash, EmuConfig::migrator());
-    assert_eq!(mig_res.stop_reason, Some(StopReason::SysResetReq));
-    assert_eq!(mig_res.erase_count, STAGE0_SIZE / PAGE_SIZE);
-    assert_eq!(
-        mig_res.halfword_writes,
-        (STAGE0_SIZE / PAGE_SIZE) * HALFWORDS_PER_PAGE
-    );
-    assert!(
-        mig_res.migrator_iwdg_pets >= STAGE0_SIZE / PAGE_SIZE,
-        "migrator must pet IWDG across Stage 0 pages"
-    );
-    assert_eq!(
-        &mig_res.flash[..STAGE0_SIZE],
-        &stage0_padded,
-        "migrator must install byte-identical 0xff-padded lcm-stage0.bin into 0x0800_0000..0x0800_0800"
-    );
-    assert_eq!(
-        &mig_res.flash[slot_a_off..slot_a_off + migrator.len()],
-        migrator.as_slice(),
-        "migrator must not corrupt its own image while executing"
-    );
-
-    // Step 2: Cold-boot newly installed Stage 0 from 0x0800_0000 -> auto-enters recovery and installs v1.
-    let app_v1 =
-        package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
-    let mut cfg_post_mig = EmuConfig::stage0_cold_boot();
-    cfg_post_mig.reset_csr = 0;
-    cfg_post_mig.hold_ms = 1;
-    cfg_post_mig.allow_flash_writes = true;
-    cfg_post_mig.sender_image = Some(app_v1);
-    let boot_res = run_unicorn(&mig_res.flash, cfg_post_mig);
-    assert_stage1_running_cleanly(&boot_res);
-    assert_eq!(boot_res.confirms, vec![1, 1, 1]);
-    assert_eq!(
-        verify_app(boot_res.flash[STAGE0_SIZE..].try_into().unwrap()),
-        Some(ImageVersion::try_new(1).unwrap())
-    );
-    assert_eq!(&boot_res.flash[..STAGE0_SIZE], &stage0_padded);
-
-    println!(
-        "[unicorn_stage0_migration] migrator={} B (.ramcode={} B, stack={} B / {SRAM_BYTES} B) -> installed Stage0={} B -> auto-recovered & booted Stage1 v1 (recovery_stack={} B, stage1_stack={} B)",
-        migrator.len(),
-        mig_res.ramcode_bytes,
-        mig_res.migrator_stack_bytes,
-        stage0.len(),
-        boot_res.stage0_stack_bytes,
-        boot_res.stage1_stack_bytes,
-    );
-}
-
-#[test]
-fn unicorn_stage0_migrator_wrpr_protected_lets_iwdg_fire_without_erasing() {
-    let (_stage0, _stage1, migrator, _) = build_stage0_bins();
-    let slot_a_off = (LEGACY_SLOT_A_BASE - ROM) as usize;
-    let mut legacy_flash = [0xffu8; FLASH_SIZE];
-    legacy_flash[..STAGE0_SIZE].fill(0x55);
-    legacy_flash[slot_a_off..slot_a_off + migrator.len()].copy_from_slice(&migrator);
-
-    let mut cfg = EmuConfig::migrator();
-    cfg.wrpr = STAGE0_WRPR_PROTECTED;
-    cfg.allow_flash_writes = false;
-    cfg.iwdg_already_armed = true;
-    cfg.stop_on_iwdg_expire = true;
-    cfg.max_insns = 2_000_000;
-    let res = run_unicorn(&legacy_flash, cfg);
-    assert!(
-        res.wrpr_reads >= 1,
-        "migrator must actually reach and read FLASH_WRPR after CRC check"
-    );
-    assert_eq!(
-        res.stop_reason,
-        Some(StopReason::IwdgExpired),
-        "pre-erase WRPR abort must let inherited IWDG expire for legacy slot fallback"
-    );
-    assert_eq!(res.erase_count, 0, "protected WRPR must not erase flash");
-    assert_eq!(res.halfword_writes, 0);
-    assert_eq!(
-        res.migrator_iwdg_pets, 0,
-        "pre-erase abort must not pet IWDG so legacy loader can fall back"
-    );
-    assert_eq!(&res.flash[..STAGE0_SIZE], &[0x55u8; STAGE0_SIZE]);
-}
-
-#[test]
-fn unicorn_stage0_one_shot_migration_from_legacy_slot_b() {
-    let (stage0, stage1, _, migrator) = build_stage0_bins();
-    let stage0_padded = pad_stage0(&stage0);
-    let slot_b_off = (LEGACY_SLOT_B_BASE - ROM) as usize;
-    assert!(migrator.len() <= 3968, "Slot B migrator binary size");
-    assert!(slot_b_off + migrator.len() <= FLASH_SIZE);
-
-    let mut legacy_flash = [0xffu8; FLASH_SIZE];
-    legacy_flash[..STAGE0_SIZE].fill(0x55);
-    legacy_flash[slot_b_off..slot_b_off + migrator.len()].copy_from_slice(&migrator);
-
-    let mig_res = run_unicorn(&legacy_flash, EmuConfig::migrator_b());
-    assert_eq!(mig_res.stop_reason, Some(StopReason::SysResetReq));
-    assert_eq!(mig_res.erase_count, STAGE0_SIZE / PAGE_SIZE);
-    assert_eq!(
-        mig_res.halfword_writes,
-        (STAGE0_SIZE / PAGE_SIZE) * HALFWORDS_PER_PAGE
-    );
-    assert!(mig_res.migrator_iwdg_pets >= STAGE0_SIZE / PAGE_SIZE);
-    assert_eq!(&mig_res.flash[..STAGE0_SIZE], &stage0_padded);
-    assert_eq!(
-        &mig_res.flash[slot_b_off..slot_b_off + migrator.len()],
-        migrator.as_slice(),
-        "Slot B migrator must not corrupt itself"
-    );
-
-    let app_v1 =
-        package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
-    let mut cfg_post_mig = EmuConfig::stage0_cold_boot();
-    cfg_post_mig.allow_flash_writes = true;
-    cfg_post_mig.sender_image = Some(app_v1);
-    let boot_res = run_unicorn(&mig_res.flash, cfg_post_mig);
-    assert_stage1_running_cleanly(&boot_res);
-    assert_eq!(boot_res.confirms, vec![1, 1, 1]);
-    assert_eq!(
-        verify_app(boot_res.flash[STAGE0_SIZE..].try_into().unwrap()),
-        Some(ImageVersion::try_new(1).unwrap())
-    );
-    assert_eq!(&boot_res.flash[..STAGE0_SIZE], &stage0_padded);
-    println!(
-        "[unicorn_stage0_migration_b] migrator={} B (.ramcode={} B, stack={} B / {SRAM_BYTES} B) -> installed Stage0={} B -> auto-recovered & booted Stage1 v1 (recovery_stack={} B, stage1_stack={} B)",
-        migrator.len(),
-        mig_res.ramcode_bytes,
-        mig_res.migrator_stack_bytes,
-        stage0.len(),
-        boot_res.stage0_stack_bytes,
-        boot_res.stage1_stack_bytes,
-    );
-}
-
-fn build_adv2_bench_stage0_bins() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    static BINS: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
-    BINS.get_or_init(|| {
-        let root = target_root();
-        let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref())
-            .join("lcm-stage0-emu-adv2-bench-cache");
-        for (name, features) in [
-            ("lcm-stage0", "pintv,bench-ota"),
-            ("lcm-stage1-app", "adv2,bench-ota"),
-        ] {
-            let status = Command::new("cargo")
-                .current_dir(&root)
-                .args([
-                    "rustc",
-                    "--locked",
-                    "-p",
-                    "lcm-fw",
-                    "--target",
-                    "thumbv6m-none-eabi",
-                    "--release",
-                    "--no-default-features",
-                    "--features",
-                    features,
-                    "--bin",
-                    name,
-                    "--target-dir",
-                ])
-                .arg(&cache)
-                .args(["--", "-Cllvm-args=-inline-threshold=40"])
-                .status()
-                .expect("run cargo rustc for bench-ota Stage 0 firmware");
-            assert!(status.success(), "failed to build {name} ({features})");
-        }
-        let release = cache.join("thumbv6m-none-eabi/release");
-        for name in ["lcm-stage0", "lcm-stage1-app"] {
-            let status = Command::new("arm-none-eabi-objcopy")
-                .args(["-O", "binary"])
-                .arg(release.join(name))
-                .arg(release.join(format!("{name}.bin")))
-                .status()
-                .expect("run arm-none-eabi-objcopy");
-            assert!(status.success(), "objcopy failed for {name}");
-        }
-        let stage0 = fs::read(release.join("lcm-stage0.bin")).expect("read bench Stage 0");
-        let stage1 = fs::read(release.join("lcm-stage1-app.bin")).expect("read ADV2 bench Stage 1");
-        let stage0_padded = pad_stage0(&stage0);
-        let stage0_padded_path = release.join("lcm-stage0-bench-padded.bin");
-        fs::write(&stage0_padded_path, stage0_padded).expect("write padded bench Stage 0");
-
-        let migrate_cache = cache.join("migrate");
-        let migrate_release = migrate_cache.join("thumbv6m-none-eabi/release");
-        let rustflags = env::var("RUSTFLAGS").unwrap_or_default();
-        let status = Command::new("cargo")
-            .current_dir(&root)
-            .args([
-                "rustc",
-                "--locked",
-                "-p",
-                "lcm-fw",
-                "--target",
-                "thumbv6m-none-eabi",
-                "--release",
-                "--no-default-features",
-                "--features",
-                "pintv",
-                "--bin",
-                "lcm-stage0-migrate-b",
-                "--target-dir",
-            ])
-            .arg(&migrate_cache)
-            .args(["--", "-Cllvm-args=-inline-threshold=40"])
-            .env("LCM_STAGE0_MIGRATE_BIN", &stage0_padded_path)
-            .env(
-                "RUSTFLAGS",
-                format!("{rustflags} --cfg stage0_migrate_image").trim(),
-            )
-            .status()
-            .expect("run bench Slot B migrator cargo rustc");
-        assert!(status.success(), "failed to build bench Slot B migrator");
-        let migrator_bin = migrate_release.join("lcm-stage0-migrate-b.bin");
-        let status = Command::new("arm-none-eabi-objcopy")
-            .args(["-O", "binary"])
-            .arg(migrate_release.join("lcm-stage0-migrate-b"))
-            .arg(&migrator_bin)
-            .status()
-            .expect("run arm-none-eabi-objcopy for bench Slot B migrator");
-        assert!(status.success(), "objcopy failed for bench Slot B migrator");
-        let migrator_b = fs::read(migrator_bin).expect("read bench Slot B migrator");
-        (stage0, stage1, migrator_b)
-    })
-    .clone()
-}
-
-#[test]
-fn unicorn_stage0_adv2_bench_ota_slot_b_cutover_and_re_ota_without_refloat() {
-    let (stage0, stage1, migrator_b) = build_adv2_bench_stage0_bins();
-    let stage0_padded = pad_stage0(&stage0);
-    let slot_b_off = (LEGACY_SLOT_B_BASE - ROM) as usize;
-    assert!(migrator_b.len() <= 3968);
-
-    // Step 1: Legacy unprotected loader boots Slot B migrator (embedding bench-ota Stage 0).
-    let mut legacy_flash = [0xffu8; FLASH_SIZE];
-    legacy_flash[..STAGE0_SIZE].fill(0x55);
-    legacy_flash[slot_b_off..slot_b_off + migrator_b.len()].copy_from_slice(&migrator_b);
-    let mig_res = run_unicorn(&legacy_flash, EmuConfig::migrator_b());
-    assert_eq!(mig_res.stop_reason, Some(StopReason::SysResetReq));
-    assert_eq!(&mig_res.flash[..STAGE0_SIZE], &stage0_padded);
-
-    // Step 2: SYSRESETREQ enters bench-ota Stage 0 with no app -> auto-downloads adv2,bench-ota v1.
-    let app_v1 =
-        package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
-    let app_v2 =
-        package_stage0_app(ImageVersion::try_new(2).unwrap(), &stage1).expect("package v2");
-    let mut cfg_v1 = EmuConfig::stage0_cold_boot();
-    cfg_v1.reset_csr = rcc::CSR_SFTRSTF;
-    cfg_v1.hold_ms = 0;
-    cfg_v1.allow_flash_writes = true;
-    cfg_v1.sender_image = Some(app_v1);
-    let res_v1 = run_unicorn(&mig_res.flash, cfg_v1);
-    assert_stage1_running_cleanly(&res_v1);
-    assert_eq!(res_v1.confirms, vec![1, 1, 1]);
-    assert_eq!(
-        verify_app(res_v1.flash[STAGE0_SIZE..].try_into().unwrap()),
-        Some(ImageVersion::try_new(1).unwrap())
-    );
-
-    // Step 3: Bridge-only ESC (no Refloat telemetry ever received!) sends ENTER_OTA_FRAME on poll 1.
-    let mut cfg_enter = EmuConfig::stage0_cold_boot();
-    cfg_enter.hold_ms = 0;
-    cfg_enter.stop_after_refloat_polls = None;
-    cfg_enter.inject_enter_ota_at_poll = Some(1);
-    let res_enter = run_unicorn(&res_v1.flash, cfg_enter);
-    assert_eq!(res_enter.stop_reason, Some(StopReason::SysResetReq));
-    assert!(res_enter.stage1_entered);
-    assert_eq!(res_enter.refloat_polls, 1);
-
-    // Step 4: SYSRESETREQ into bench-ota Stage 0 -> upgrades v1 -> v2 cleanly.
-    let mut cfg_v2 = EmuConfig::stage0_cold_boot();
-    cfg_v2.reset_csr = rcc::CSR_SFTRSTF;
-    cfg_v2.hold_ms = 0;
-    cfg_v2.allow_flash_writes = true;
-    cfg_v2.sender_image = Some(app_v2);
-    let res_v2 = run_unicorn(&res_enter.flash, cfg_v2);
-    assert_stage1_running_cleanly(&res_v2);
-    assert_eq!(res_v2.confirms, vec![2, 2, 2]);
-    assert_eq!(
-        verify_app(res_v2.flash[STAGE0_SIZE..].try_into().unwrap()),
-        Some(ImageVersion::try_new(2).unwrap())
-    );
-
-    println!(
-        "[unicorn_adv2_bench_cutover] Slot B migrator={} B -> bench Stage0={} B -> adv2,bench-ota v1 ({} B) -> ENTER_OTA (no Refloat) -> v2 (stage0_stack={} B, stage1_stack={} B)",
-        migrator_b.len(),
-        stage0.len(),
-        stage1.len(),
-        res_v2.stage0_stack_bytes,
-        res_v2.stage1_stack_bytes,
-    );
-}

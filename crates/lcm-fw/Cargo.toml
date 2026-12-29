@@ -90,5 +90,5 @@ required-features = ["emulator"]
 
 [[test]]
 name = "stage0_emulator"
-path = "tests/stage0_emulator.rs"
+path = "tests/stage0_emulator/main.rs"
 required-features = ["emulator"]

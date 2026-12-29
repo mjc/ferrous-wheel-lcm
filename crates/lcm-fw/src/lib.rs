@@ -20,6 +20,9 @@
 
 /// Hardware-agnostic LCM application controller driven by `embedded-hal` 1.0 traits.
 pub mod app;
+/// Bare-metal PintV / ADV2 LCM board support package (HK32F030MF4P6).
+#[cfg(all(target_os = "none", any(feature = "pintv", feature = "adv2")))]
+pub mod board;
 pub mod buzzer;
 pub mod full_app;
 pub mod input;
@@ -30,12 +33,9 @@ pub mod module;
 pub mod power;
 /// Zero-sized electrical polarity wrappers (`ActiveLow` / `ActiveHigh`).
 pub mod signal;
-#[cfg(target_os = "none")]
+/// Stage 1 physical board adapter reusing [`board`] peripherals and pin guards.
+#[cfg(all(target_os = "none", any(feature = "pintv", feature = "adv2")))]
 pub mod stage1_board;
-
-/// Bare-metal PintV / ADV2 LCM board support package (HK32F030MF4P6).
-#[cfg(all(target_os = "none", feature = "pintv"))]
-pub mod board;
 
 pub use lcm_protocol::recovery;
 pub use module::Module;

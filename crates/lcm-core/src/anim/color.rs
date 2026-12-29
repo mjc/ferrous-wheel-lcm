@@ -62,19 +62,15 @@ pub(super) fn div_by_43(value: u8) -> u8 {
 }
 
 #[inline(always)]
-pub(super) fn rem_by_18(mut value: u8) -> u8 {
-    while value >= 18 {
-        value -= 18;
-    }
-    value
+pub(super) fn rem_by_18(value: u8) -> u8 {
+    let q = ((u32::from(value) * 1_821) >> 15).to_le_bytes()[0];
+    value - q * 18
 }
 
 #[inline(always)]
-pub(super) fn rem_by_6(mut value: u8) -> u8 {
-    while value >= 6 {
-        value -= 6;
-    }
-    value
+pub(super) fn rem_by_6(value: u8) -> u8 {
+    let q = ((u32::from(value) * 171) >> 10).to_le_bytes()[0];
+    value - q * 6
 }
 
 #[inline(always)]
