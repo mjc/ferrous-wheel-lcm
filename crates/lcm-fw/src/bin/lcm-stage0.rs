@@ -888,14 +888,18 @@ mod target {
             }
             mmio::write(RCC_BASE + rcc::CR, cr);
             let mut wait = CLOCK_WAIT_LIMIT;
-            while mmio::read(RCC_BASE + rcc::CR) & rcc::CR_HSIRDY == 0 && wait != 0 {
+            while mmio::read(RCC_BASE + rcc::CR) & rcc::CR_HSIRDY == 0 {
+                if wait == 0 {
+                    system::sys_reset();
+                }
                 wait -= 1;
             }
             apply_reg_ops(RCC_OPS_START, RCC_BASE);
             wait = CLOCK_WAIT_LIMIT;
-            while mmio::read(RCC_BASE + rcc::CFGR) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI
-                && wait != 0
-            {
+            while mmio::read(RCC_BASE + rcc::CFGR) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI {
+                if wait == 0 {
+                    system::sys_reset();
+                }
                 wait -= 1;
             }
             mmio::write(SYST_CSR, 0);

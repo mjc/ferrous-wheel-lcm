@@ -417,7 +417,7 @@ impl EmuConfig {
             allow_flash_writes: false,
             writable_flash_range: APP_ROM..ROM + FLASH_SIZE as u64,
             cut: None,
-            stop_after_refloat_polls: Some(5),
+            stop_after_refloat_polls: Some(8),
             inject_enter_ota_at_poll: None,
             adc_charge_raw: 0,
             adc_batt_raw: 3_200,
@@ -515,6 +515,7 @@ struct EmuState {
     flash_cr: u32,
     flash_ar: u32,
     flash_ecr: u32,
+    wrpr_reads: usize,
     flash_key1_seen: bool,
     flash_unlocked: bool,
     erase_count: usize,
@@ -588,6 +589,7 @@ struct EmuResult {
     eeprom_reads: usize,
     eeprom_erases: usize,
     eeprom_writes: usize,
+    wrpr_reads: usize,
     erase_count: usize,
     halfword_writes: usize,
     recovery_requests: usize,
@@ -733,6 +735,7 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         flash_cr: flash::CR_LOCK,
         flash_ar: 0,
         flash_ecr: 0,
+        wrpr_reads: 0,
         flash_key1_seen: false,
         flash_unlocked: false,
         erase_count: 0,
@@ -923,6 +926,7 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 let ecr = st.flash_ecr;
                 put_u32(uc, addr, ecr);
             } else if addr == FLASH + u64::from(flash::WRPR) {
+                st.wrpr_reads += 1;
                 let wrpr = st.wrpr;
                 put_u32(uc, addr, wrpr);
             } else if addr == u64::from(IWDG_SR_ADDR) {
@@ -1775,6 +1779,21 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
     )
     .expect("add write hook");
 
+    if cfg.stop_on_iwdg_expire {
+        cpu.add_block_hook(ROM, ROM + FLASH_SIZE as u64 - 1, |uc, _addr, _size| {
+            let st = uc.get_data_mut();
+            if st.iwdg_enabled && st.wrpr_reads > 0 {
+                if st.iwdg_ticks_remaining == 0 {
+                    st.stop_reason = Some(StopReason::IwdgExpired);
+                    let _ = uc.emu_stop();
+                } else {
+                    st.iwdg_ticks_remaining -= 1;
+                }
+            }
+        })
+        .expect("add IWDG expiration block hook");
+    }
+
     cpu.emu_start(u64::from(pc), 0, 0, cfg.max_insns)
         .expect("emulate Cortex-M0 firmware");
 
@@ -1828,6 +1847,7 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         eeprom_reads: st.eeprom_reads,
         eeprom_erases: st.eeprom_erases,
         eeprom_writes: st.eeprom_writes,
+        wrpr_reads: st.wrpr_reads,
         erase_count: st.erase_count,
         halfword_writes: st.halfword_writes,
         recovery_requests: st.recovery_requests,
@@ -1902,18 +1922,13 @@ fn assert_stage1_running_cleanly(res: &EmuResult) {
         "Stage 1 did not init ADC1"
     );
     assert!(
-        res.adc_reads >= 2,
-        "Stage 1 did not sample ADC1 channels (got {})",
-        res.adc_reads
-    );
-    assert!(
         res.eeprom_reads > 0,
         "Stage 1 did not read stored preferences from EEPROM"
     );
-    assert!(res.refloat_polls >= 4);
+    assert!(res.refloat_polls >= 7);
     assert!(
         res.other_vesc_frames >= 1,
-        "Stage 1 did not emit charging/VESC telemetry frame"
+        "Stage 1 did not emit IMU/VESC telemetry frame"
     );
     assert!(
         res.ramcode_bytes + res.stage0_stack_bytes <= SRAM_BYTES - 256,
@@ -2476,11 +2491,17 @@ fn unicorn_stage0_migrator_wrpr_protected_lets_iwdg_fire_without_erasing() {
     cfg.wrpr = STAGE0_WRPR_PROTECTED;
     cfg.allow_flash_writes = false;
     cfg.iwdg_already_armed = true;
-    cfg.max_insns = 50_000;
+    cfg.stop_on_iwdg_expire = true;
+    cfg.max_insns = 2_000_000;
     let res = run_unicorn(&legacy_flash, cfg);
+    assert!(
+        res.wrpr_reads >= 1,
+        "migrator must actually reach and read FLASH_WRPR after CRC check"
+    );
     assert_eq!(
-        res.stop_reason, None,
-        "pre-erase abort must spin waiting for IWDG"
+        res.stop_reason,
+        Some(StopReason::IwdgExpired),
+        "pre-erase WRPR abort must let inherited IWDG expire for legacy slot fallback"
     );
     assert_eq!(res.erase_count, 0, "protected WRPR must not erase flash");
     assert_eq!(res.halfword_writes, 0);

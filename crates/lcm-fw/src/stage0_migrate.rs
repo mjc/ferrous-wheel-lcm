@@ -150,14 +150,24 @@ mod target {
             }
             copy_page_to_sram(bytes, &mut sram_page);
             let sram_ref = core::hint::black_box(&sram_page);
-            erased_any = true;
             let mut written = false;
             for _ in 0..PAGE_WRITE_RETRIES {
                 Watchdog::pet();
                 // SAFETY: `page` is in Stage 0, `sram_ref` lives in SRAM, and `.ramcode` runs from SRAM.
-                if unsafe { program_and_verify_main_page(&ramcode, page, sram_ref) } {
-                    written = true;
-                    break;
+                match unsafe { program_and_verify_main_page_status(&ramcode, page, sram_ref) } {
+                    flash::FlashProgramResult::Ok => {
+                        erased_any = true;
+                        written = true;
+                        break;
+                    }
+                    flash::FlashProgramResult::RefusedBeforeErase => {
+                        if !erased_any {
+                            fail_before_erase();
+                        }
+                    }
+                    flash::FlashProgramResult::FailedAfterErase => {
+                        erased_any = true;
+                    }
                 }
             }
             if !written {

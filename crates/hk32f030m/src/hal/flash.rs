@@ -21,6 +21,18 @@ const _: () = {
     assert!(core::mem::size_of::<RamcodeReady>() == 0);
 };
 
+/// Outcome of a single `.ramcode` main-flash page erase + program attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FlashProgramResult {
+    /// Page erased, programmed, and read-back verified.
+    Ok = 0,
+    /// Rejected before `FLASH_CR.STRT` was ever set (target flash page untouched).
+    RefusedBeforeErase = 1,
+    /// Failed after `FLASH_CR.STRT` was asserted (target flash page may be erased/partial).
+    FailedAfterErase = 2,
+}
+
 /// Read the active-low flash write-protection bitmap (`FLASH_WRPR`).
 #[inline]
 #[must_use]
@@ -72,12 +84,8 @@ pub unsafe fn copy_ramcode() -> RamcodeReady {
 #[macro_export]
 macro_rules! flash_ramcode {
     () => {
-        /// Erase, program, and read-back verify one validated 128-byte main-flash page.
-        ///
-        /// Requires `&RamcodeReady` from [`$crate::hal::flash::copy_ramcode`] so
-        /// `.ramcode` cannot be called before it has been copied into SRAM, and
-        /// [`$crate::MainFlashPage`] so Option Byte and non-flash addresses are
-        /// unreachable through this programming boundary.
+        /// Erase, program, and read-back verify one validated 128-byte main-flash page,
+        /// distinguishing pre-erase refusal from post-erase failure.
         ///
         /// # Safety
         ///
@@ -85,28 +93,33 @@ macro_rules! flash_ramcode {
         ///   must still prove `page` belongs to an inactive writable app slot
         ///   (never the bootloader or active slot).
         /// - `data` must live in SRAM and interrupts must be masked.
-        unsafe fn program_and_verify_main_page(
+        #[allow(dead_code)]
+        unsafe fn program_and_verify_main_page_status(
             ready: &$crate::hal::flash::RamcodeReady,
             page: $crate::MainFlashPage,
             data: &[u8; $crate::PAGE_SIZE],
-        ) -> bool {
+        ) -> $crate::hal::flash::FlashProgramResult {
+            use $crate::hal::flash::FlashProgramResult;
+
             // Nested so surrounding firmware code cannot call the SRAM routine directly.
             // SAFETY: copied into executable SRAM (`.ramcode`) before use. This function
-            // and inlined helpers must have no calls or constant data references into busy flash.
+            // and inlined helpers must have no calls or constant data references into busy flash,
+            // and must NEVER return into flash while `FLASH_SR.BSY` is set.
             #[inline(never)]
             #[unsafe(link_section = ".ramcode")]
             unsafe fn __hk32_program_ramcode(
                 _ready: &$crate::hal::flash::RamcodeReady,
                 page: $crate::MainFlashPage,
                 data: &[u8; $crate::PAGE_SIZE],
-            ) -> bool {
+            ) -> FlashProgramResult {
                 use $crate::hal::mmio::{addr_to_usize, read, write};
                 use $crate::memory::{SRAM_BASE, SRAM_END};
-                use $crate::regs::{FLASH_CTRL_BASE, flash};
+                use $crate::regs::{FLASH_CTRL_BASE, IWDG_BASE, IWDG_KEY_RELOAD, flash, iwdg};
 
                 const CR: u32 = FLASH_CTRL_BASE + flash::CR;
                 const SR: u32 = FLASH_CTRL_BASE + flash::SR;
-                const BSY_TIMEOUT: u32 = 250_000;
+                const IWDG_KR: u32 = IWDG_BASE + iwdg::KR;
+                const BSY_PET_INTERVAL: u32 = 250_000;
 
                 // Enforce the SRAM-source contract at the RAM execution boundary so
                 // flash programming can never read source bytes from busy main flash.
@@ -114,28 +127,37 @@ macro_rules! flash_ramcode {
                 if src_addr < addr_to_usize(SRAM_BASE)
                     || src_addr > addr_to_usize(SRAM_END) - $crate::PAGE_SIZE
                 {
-                    return false;
+                    return FlashProgramResult::RefusedBeforeErase;
+                }
+
+                // Never return to main flash while `FLASH_SR.BSY` is set.
+                // Before erase starts, do NOT pet IWDG so a wedged controller resets
+                // cleanly into the intact bootloader. After erase starts, keep petting
+                // IWDG from SRAM so a wedged controller never resets into a torn page.
+                #[inline(always)]
+                unsafe fn wait_idle_pre_erase() {
+                    // SAFETY: polling `FLASH_SR.BSY` from SRAM while flash may be busy.
+                    while unsafe { read(SR) } & flash::SR_BSY != 0 {}
                 }
 
                 #[inline(always)]
-                unsafe fn wait_idle() -> bool {
-                    let mut remaining = BSY_TIMEOUT;
-                    // SAFETY: polling `FLASH_SR.BSY` during flash erase/program.
+                unsafe fn wait_idle_post_erase() {
+                    let mut remaining = BSY_PET_INTERVAL;
+                    // SAFETY: polling `FLASH_SR.BSY` and reloading `IWDG_KR` from SRAM.
                     while unsafe { read(SR) } & flash::SR_BSY != 0 {
                         if remaining == 0 {
-                            return false;
+                            unsafe { write(IWDG_KR, IWDG_KEY_RELOAD) };
+                            remaining = BSY_PET_INTERVAL;
+                        } else {
+                            remaining = remaining.wrapping_sub(1);
                         }
-                        remaining = remaining.wrapping_sub(1);
                     }
-                    true
                 }
 
                 let dest = page.address();
                 // SAFETY: accesses main-flash control registers and validated 128-byte page.
                 unsafe {
-                    if !wait_idle() {
-                        return false;
-                    }
+                    wait_idle_pre_erase();
                     // Clear any stale sticky status flags before unlocking so a
                     // prior failed operation cannot brick subsequent attempts.
                     write(SR, flash::SR_CLEAR_ALL);
@@ -143,22 +165,19 @@ macro_rules! flash_ramcode {
                     write(FLASH_CTRL_BASE + flash::KEYR, flash::KEY2);
                     // Every post-unlock path flows through the single constant
                     // `CR_LOCK` write below (never read-modify-write forbidden bits).
-                    let ok = 'flash: {
+                    let result = 'flash: {
                         if (read(CR) & flash::CR_UNSAFE_AFTER_UNLOCK) != 0 {
-                            break 'flash false;
+                            break 'flash FlashProgramResult::RefusedBeforeErase;
                         }
                         write(SR, flash::SR_CLEAR_ALL);
                         write(CR, flash::CR_PER);
                         write(FLASH_CTRL_BASE + flash::AR, dest);
                         write(CR, flash::CR_PER | flash::CR_STRT);
-                        if !wait_idle() {
-                            write(CR, 0);
-                            break 'flash false;
-                        }
+                        wait_idle_post_erase();
                         let sr = read(SR);
                         write(CR, 0);
                         if (sr & flash::SR_ERR_MASK) != 0 {
-                            break 'flash false;
+                            break 'flash FlashProgramResult::FailedAfterErase;
                         }
                         const {
                             assert!($crate::PAGE_SIZE.is_multiple_of(2));
@@ -175,33 +194,60 @@ macro_rules! flash_ramcode {
                                 addr_to_usize(dest).wrapping_add(offset),
                             )
                             .write_volatile(word);
-                            if !wait_idle() {
-                                write(CR, 0);
-                                break 'flash false;
-                            }
+                            wait_idle_post_erase();
                             let sr = read(SR);
                             write(CR, 0);
                             if (sr & flash::SR_ERR_MASK) != 0 {
-                                break 'flash false;
+                                break 'flash FlashProgramResult::FailedAfterErase;
                             }
                             offset = offset.wrapping_add(2);
                         }
-                        true
+                        FlashProgramResult::Ok
                     };
                     write(CR, flash::CR_LOCK);
-                    ok
+                    result
                 }
             }
 
             // SAFETY: caller guarantees inactive writable slot destination and SRAM input.
-            if !unsafe { __hk32_program_ramcode(ready, page, data) } {
-                return false;
+            match unsafe { __hk32_program_ramcode(ready, page, data) } {
+                FlashProgramResult::RefusedBeforeErase => {
+                    return FlashProgramResult::RefusedBeforeErase;
+                }
+                FlashProgramResult::FailedAfterErase => {
+                    return FlashProgramResult::FailedAfterErase;
+                }
+                FlashProgramResult::Ok => {}
             }
             let dest = $crate::hal::mmio::addr_to_usize(page.address());
-            data.iter().enumerate().all(|(i, byte)| {
+            let verified = data.iter().enumerate().all(|(i, byte)| {
                 // SAFETY: programming finished and the target page is readable.
                 unsafe { core::ptr::without_provenance::<u8>(dest + i).read_volatile() == *byte }
-            })
+            });
+            if verified {
+                FlashProgramResult::Ok
+            } else {
+                FlashProgramResult::FailedAfterErase
+            }
+        }
+
+        /// Erase, program, and read-back verify one validated 128-byte main-flash page.
+        ///
+        /// # Safety
+        ///
+        /// Same preconditions as [`program_and_verify_main_page_status`].
+        #[allow(dead_code)]
+        unsafe fn program_and_verify_main_page(
+            ready: &$crate::hal::flash::RamcodeReady,
+            page: $crate::MainFlashPage,
+            data: &[u8; $crate::PAGE_SIZE],
+        ) -> bool {
+            // SAFETY: delegates directly with identical safety invariants.
+            match unsafe { program_and_verify_main_page_status(ready, page, data) } {
+                $crate::hal::flash::FlashProgramResult::Ok => true,
+                $crate::hal::flash::FlashProgramResult::RefusedBeforeErase
+                | $crate::hal::flash::FlashProgramResult::FailedAfterErase => false,
+            }
         }
     };
 }

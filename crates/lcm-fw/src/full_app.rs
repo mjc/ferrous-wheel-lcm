@@ -77,18 +77,47 @@ enum RelayAction {
     EnterOta,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefsSlot {
+    Primary,
+    Backup,
+}
+
+impl PrefsSlot {
+    const fn offset(self) -> u16 {
+        match self {
+            Self::Primary => PREFS_PRIMARY_OFFSET,
+            Self::Backup => PREFS_BACKUP_OFFSET,
+        }
+    }
+
+    const fn other(self) -> Self {
+        match self {
+            Self::Primary => Self::Backup,
+            Self::Backup => Self::Primary,
+        }
+    }
+}
+
 const MAX_EEPROM_RETRIES: u8 = 3;
 const HIGH_DUTY_DISPLAY_PCT: u8 = 75;
 const IMU_STALE_MISSES: u8 = 4;
 const PREFS_PRIMARY_OFFSET: u16 = 0;
-const PREFS_BACKUP_OFFSET: u16 = 16;
-const CURVE_EEPROM_OFFSET: u16 = 32;
+const PREFS_BACKUP_OFFSET: u16 = 64;
+const CURVE_EEPROM_OFFSET: u16 = 128;
 
 const _: () = {
     assert!(PREFS_BYTES == 16);
-    assert!(PREFS_BACKUP_OFFSET == 16);
-    assert!(CURVE_EEPROM_OFFSET == 32);
+    assert!(PREFS_BACKUP_OFFSET == 64);
+    assert!(CURVE_EEPROM_OFFSET == 128);
 };
+
+const fn supports_charge_reporting(board: Board) -> bool {
+    match board {
+        Board::Adv2 | Board::AdvDg40 | Board::AdvP42a => true,
+        Board::PintV | Board::Gtv | Board::Xrv => false,
+    }
+}
 
 /// Combined Stage 1 + user application state machine.
 pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
@@ -99,6 +128,7 @@ pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
     battery: BatteryEstimator,
     curve: Option<CustomCurve>,
     prefs: Preferences,
+    active_prefs_slot: PrefsSlot,
     dirty_retries: u8,
     fader: HeadlightFader,
     brightness: BrightnessTracker,
@@ -111,6 +141,7 @@ pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
     orientation: ImuOrientation,
     telemetry: Option<Telemetry>,
     telemetry_misses: u8,
+    last_telemetry_unsafe: bool,
     imu_misses: u8,
     lifted: bool,
     rolled_on_side: bool,
@@ -130,14 +161,17 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
         } else {
             None
         };
-        let prefs = match primary {
-            Some(p) => p,
+        let (prefs, active_prefs_slot) = match primary {
+            Some(p) => (p, PrefsSlot::Primary),
             None => {
                 raw = [0xff; PREFS_BYTES];
                 if platform.read_eeprom(PREFS_BACKUP_OFFSET, &mut raw) {
-                    Preferences::decode(&raw).unwrap_or_else(Preferences::defaults)
+                    match Preferences::decode(&raw) {
+                        Some(p) => (p, PrefsSlot::Backup),
+                        None => (Preferences::defaults(), PrefsSlot::Primary),
+                    }
                 } else {
-                    Preferences::defaults()
+                    (Preferences::defaults(), PrefsSlot::Primary)
                 }
             }
         };
@@ -156,6 +190,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             battery: BatteryEstimator::default(),
             curve,
             prefs,
+            active_prefs_slot,
             dirty_retries: 0,
             fader: HeadlightFader::new(Headlight::OFF, threshold),
             brightness: BrightnessTracker::new(),
@@ -172,6 +207,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             orientation: ImuOrientation::default(),
             telemetry: None,
             telemetry_misses: STALE_TIMEOUT_TICKS,
+            last_telemetry_unsafe: false,
             imu_misses: IMU_STALE_MISSES,
             lifted: false,
             rolled_on_side: false,
@@ -185,12 +221,16 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
         if self.dirty_retries != 0 {
             let mut raw = [0; PREFS_BYTES];
             self.prefs.encode_into(&mut raw);
-            // Commit primary then mirrored backup so a power cut during either write
-            // always leaves one intact CRC-verified record in EEPROM.
-            if platform.write_eeprom(PREFS_PRIMARY_OFFSET, &raw)
-                && platform.write_eeprom(PREFS_BACKUP_OFFSET, &raw)
-            {
-                self.dirty_retries = 0;
+            // Always update the inactive mirror slot first so the currently valid
+            // slot remains intact if power drops mid-erase or mid-program.
+            let secondary = self.active_prefs_slot.other();
+            if platform.write_eeprom(secondary.offset(), &raw) {
+                self.active_prefs_slot = secondary;
+                if platform.write_eeprom(secondary.other().offset(), &raw) {
+                    self.dirty_retries = 0;
+                } else {
+                    self.dirty_retries -= 1;
+                }
             } else {
                 self.dirty_retries -= 1;
             }
@@ -216,26 +256,19 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
 
         if let Some(payload) = payload
             && (is_control_payload(payload, &ENTER_OTA_FRAME)
-                || is_control_payload(payload, &BENCH_REBOOT_FRAME))
+                || (BENCH_OTA && is_control_payload(payload, &BENCH_REBOOT_FRAME)))
         {
             let fresh_parked = self.telemetry_misses == 0
                 && self
                     .telemetry
                     .is_some_and(|t| t.is_safe_parked_for_shutdown());
-            let fresh_unsafe = self.telemetry_misses == 0
-                && self
-                    .telemetry
-                    .is_some_and(|t| !t.is_safe_parked_for_shutdown());
-            if fresh_parked || (BENCH_OTA && !fresh_unsafe) {
+            if fresh_parked || (BENCH_OTA && !self.last_telemetry_unsafe) {
                 self.flush_dirty_prefs(platform);
                 return FullAppStep::EnterOta;
             }
-            if !imu_poll {
-                self.telemetry_misses = self.telemetry_misses.saturating_add(1);
-                if self.telemetry_misses >= STALE_TIMEOUT_TICKS {
-                    self.telemetry = None;
-                }
-            }
+            // Do NOT clear `last_telemetry_unsafe` or advance `telemetry_misses`
+            // on a rejected control frame while riding, so repeated frames cannot
+            // expire a fresh riding guard.
         } else if imu_poll {
             if let Some(sample) = payload.and_then(ImuSample::decode_payload) {
                 self.imu_misses = 0;
@@ -249,27 +282,18 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                     self.orientation = ImuOrientation::default();
                 }
             }
-            // Carry forward safety evidence across the intentional 1-in-8 IMU poll ONLY
-            // when the immediately preceding telemetry poll succeeded without misses.
-            if self.telemetry_misses == 0
-                && let Some(t) = self.telemetry
-            {
-                evidence = if t.is_safe_parked_for_shutdown() {
-                    ShutdownEvidence::Parked
-                } else {
-                    ShutdownEvidence::Unsafe
-                };
-            }
         } else {
             match payload.map(|p| self.link.receive_body_with_relay(p)) {
                 Some(Ok(Some((t, relay)))) => {
                     self.telemetry = Some(t);
                     self.telemetry_misses = 0;
-                    evidence = if t.is_safe_parked_for_shutdown() {
-                        ShutdownEvidence::Parked
+                    if t.is_safe_parked_for_shutdown() {
+                        self.last_telemetry_unsafe = false;
+                        evidence = ShutdownEvidence::Parked;
                     } else {
-                        ShutdownEvidence::Unsafe
-                    };
+                        self.last_telemetry_unsafe = true;
+                        evidence = ShutdownEvidence::Unsafe;
+                    }
                     if let Some(command) = relay {
                         relay_action = self.apply_relay(command, evidence);
                     }
@@ -299,9 +323,10 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
         }
 
         let pressed = platform.button_pressed();
-        // Evaluate guarded physical button-hold shutdown unconditionally once per tick,
-        // independently of gesture recognition (matching main's proven App::step).
-        if self.shutdown.update::<BENCH_OTA>(pressed, evidence) {
+        // Evaluate guarded physical button-hold shutdown only on ticks that actually
+        // polled VESC/Refloat telemetry (pausing on the 1-in-8 scheduled IMU poll so
+        // stale parked readings can never advance or finish shutdown).
+        if !imu_poll && self.shutdown.update::<BENCH_OTA>(pressed, evidence) {
             platform.set_buzzer(true);
             platform.delay_ms(SHUTDOWN_CHIRP_MS);
             platform.set_buzzer(false);
@@ -314,7 +339,10 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
         let gesture = self.gestures.sample(pressed).event;
         let fresh = self.telemetry_misses == 0;
         let locked = fresh && self.telemetry.is_some_and(is_disabled_refloat);
-        let safe = evidence == ShutdownEvidence::Parked;
+        let safe = fresh
+            && self
+                .telemetry
+                .is_some_and(|t| t.is_safe_parked_for_shutdown());
         let menu_parked = fresh && self.telemetry.is_some_and(|t| t.is_stationary_for_menu());
         let (left, right) = self.telemetry.filter(|_| fresh).map_or_else(
             || platform.footpads(),
@@ -325,10 +353,12 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                 FootpadState::Both => (true, true),
             },
         );
-        let mode = if self.prefs.idle_timeout_enabled {
-            self.idle.update(pressed, evidence)
-        } else {
+        let mode = if !self.prefs.idle_timeout_enabled {
             IdleMode::Active
+        } else if imu_poll {
+            self.idle.mode()
+        } else {
+            self.idle.update(pressed, evidence)
         };
         let mut tone = None;
         let mut menu_status = MenuStatus::Closed;
@@ -441,14 +471,20 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             };
         }
 
-        let charge_state = if let Some((charge_adc, batt_adc)) = platform.read_adc_channels() {
-            let sample = self.charging.sample(charge_adc, batt_adc);
-            if let Some(frame) = sample.report {
-                platform.send_uart_frame(&frame);
+        // Gate Refloat charging reporting strictly to boards with validated analog/BMS
+        // charge-sense hardware (matching Floatwheel task.c); PintV/GTV/XRV stay NotCharging.
+        let charge_state = if supports_charge_reporting(B::BOARD) {
+            if let Some((charge_adc, batt_adc)) = platform.read_adc_channels() {
+                let sample = self.charging.sample(charge_adc, batt_adc);
+                if let Some(frame) = sample.report {
+                    platform.send_uart_frame(&frame);
+                }
+                sample.state
+            } else {
+                ChargeState::NotCharging
             }
-            sample.state
         } else {
-            self.charging.state()
+            ChargeState::NotCharging
         };
         let mut pixels = [[0; 3]; 10];
         if let Some(t) = self.telemetry {
@@ -862,7 +898,9 @@ mod tests {
             false
         }
         fn write_eeprom(&mut self, offset: u16, bytes: &[u8]) -> bool {
-            if offset == 0 && bytes.len() == PREFS_BYTES {
+            if (offset == PREFS_PRIMARY_OFFSET || offset == PREFS_BACKUP_OFFSET)
+                && bytes.len() == PREFS_BYTES
+            {
                 self.eeprom_writes += 1;
                 if self.fail_eeprom_writes {
                     return false;
@@ -1189,7 +1227,7 @@ mod tests {
 
         click_sequence(&mut app, &mut p, 1);
         assert!(!app.prefs.enable_headlights);
-        assert_eq!(p.eeprom_writes, 1);
+        assert_eq!(p.eeprom_writes, 2);
 
         let initial_preset = app.prefs.headlight_preset;
         click_sequence(&mut app, &mut p, 2);
@@ -1311,33 +1349,36 @@ mod tests {
             ..Mock::default()
         };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        for tick in 1..=crate::power::IDLE_SHUTDOWN_AT {
-            let step = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-            if tick == crate::power::IDLE_DEFAULT_AT {
-                assert_eq!(app.idle.mode(), IdleMode::Default);
-            } else if tick == crate::power::IDLE_DOZING_AT {
-                assert_eq!(app.idle.mode(), IdleMode::Dozing);
-            } else if tick == crate::power::IDLE_SHUTDOWN_AT {
-                assert_eq!(app.idle.mode(), IdleMode::ShuttingDown);
-                assert_eq!(step, FullAppStep::Continue);
-            }
-        }
+        let mut saw_default = false;
+        let mut saw_dozing = false;
+        let mut saw_shutting_down = false;
         let mut saw_shutdown = false;
-        for _ in 0..crate::power::IDLE_SHUTDOWN_WARN_TICKS {
+        let max_ticks = usize::from(crate::power::IDLE_OFF_AT) * 2;
+        for _ in 0..max_ticks {
             let step = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-            if app.idle.mode() == IdleMode::Off {
-                assert_eq!(step, FullAppStep::Shutdown);
-                saw_shutdown = true;
+            match app.idle.mode() {
+                IdleMode::Active => {}
+                IdleMode::Default => saw_default = true,
+                IdleMode::Dozing => saw_dozing = true,
+                IdleMode::ShuttingDown => {
+                    saw_shutting_down = true;
+                    assert_eq!(step, FullAppStep::Continue);
+                }
+                IdleMode::Off => {
+                    assert_eq!(step, FullAppStep::Shutdown);
+                    saw_shutdown = true;
+                    break;
+                }
             }
         }
         assert!(
-            saw_shutdown,
-            "idle timer must reach Off and return Shutdown"
+            saw_default && saw_dozing && saw_shutting_down && saw_shutdown,
+            "idle timer must traverse all tiers and return Shutdown"
         );
 
         let mut no_timeout = FullApp::<lcm_core::PintV, false>::new(&mut p);
         no_timeout.prefs.idle_timeout_enabled = false;
-        for _ in 0..crate::power::IDLE_OFF_AT + 1 {
+        for _ in 0..max_ticks {
             assert_eq!(
                 no_timeout.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
                 FullAppStep::Continue
@@ -1349,10 +1390,10 @@ mod tests {
     fn preview_and_output_paths_drive_buzzer_led_and_charging_report() {
         let mut p = Mock {
             reply: Some(parked_frame()),
-            adc: Some((1_600, 1_000)),
+            adc: Some((3_000, 1_000)),
             ..Mock::default()
         };
-        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        let mut app = FullApp::<lcm_core::Adv2, false>::new(&mut p);
         app.prefs.enable_status_leds = true;
         app.buzzer.step(
             0,
@@ -1461,12 +1502,15 @@ mod tests {
             ..Mock::default()
         };
         let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
-        for index in 0..crate::power::IDLE_OFF_AT {
-            let step = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-            if index + 1 == crate::power::IDLE_OFF_AT {
-                assert_eq!(step, FullAppStep::Shutdown);
+        let mut shutdown_step = None;
+        let max_ticks = usize::from(crate::power::IDLE_OFF_AT) * 2;
+        for step_idx in 0..max_ticks {
+            if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == FullAppStep::Shutdown {
+                shutdown_step = Some(step_idx);
+                break;
             }
         }
+        assert!(shutdown_step.is_some());
     }
     #[test]
     fn local_gesture_toggles_headlights_and_opens_menu() {
@@ -1626,5 +1670,197 @@ mod tests {
         };
         let app = FullApp::<lcm_core::PintV, false>::new(&mut mock);
         assert_eq!(app.prefs, saved);
+    }
+
+    #[test]
+    fn production_rejects_bench_reboot_and_bench_rejects_repeated_riding_reboots() {
+        let bench_reply = frame(parse_short_frame(&BENCH_REBOOT_FRAME).unwrap());
+        // Production must reject BENCH_REBOOT_FRAME even while parked.
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
+        let mut prod = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        assert_eq!(
+            prod.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        p.reply = Some(bench_reply);
+        assert_eq!(
+            prod.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+
+        // Bench build must reject repeated BENCH_REBOOT_FRAME while riding (never ageing out unsafe guard).
+        let mut bp = Mock {
+            reply: Some(riding_frame(45)),
+            ..Mock::default()
+        };
+        let mut bench = FullApp::<lcm_core::PintV, true>::new(&mut bp);
+        assert_eq!(
+            bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        bp.reply = Some(bench_reply);
+        for _ in 0..2 {
+            assert_eq!(
+                bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
+                FullAppStep::Continue
+            );
+        }
+        // Only a fresh parked sample clears the riding guard.
+        bp.reply = Some(parked_frame());
+        assert_eq!(
+            bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        bp.reply = Some(bench_reply);
+        assert_eq!(
+            bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::EnterOta
+        );
+    }
+
+    #[test]
+    fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        // Arm shutdown hold with a released tick (tick 1).
+        p.button = false;
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        // Hold button across 30 non-IMU parked ticks (ticks 2..=35 has 4 IMU ticks: 8,16,24,32 -> 30 non-IMU ticks).
+        p.button = true;
+        let mut parked_samples = 0u8;
+        while parked_samples < 30 {
+            let next_tick = app.tick.wrapping_add(1);
+            let is_imu = next_tick & 7 == 0;
+            p.reply = if is_imu { None } else { Some(parked_frame()) };
+            assert_eq!(
+                app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+                FullAppStep::Continue
+            );
+            if !is_imu {
+                parked_samples += 1;
+            }
+        }
+        // Force the very next tick to be an IMU tick with missing reply: must NOT complete the 31st hold!
+        app.tick = 7;
+        p.reply = None;
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+        // Next fresh parked tick completes the 31st hold.
+        p.reply = Some(parked_frame());
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Shutdown
+        );
+    }
+
+    #[test]
+    fn eeprom_mirror_updates_inactive_slot_first_preserving_valid_record() {
+        struct OrderMock {
+            writes: [u16; 8],
+            write_len: usize,
+            fail_first: bool,
+            reply: Option<[u8; 24]>,
+            button: bool,
+            backup_seed: [u8; PREFS_BYTES],
+        }
+        impl FullPlatform for OrderMock {
+            fn pet_watchdog(&mut self) {}
+            fn exchange_uart_frame(&mut self, _: &[u8], rx: &mut [u8]) -> Option<usize> {
+                let bytes = self.reply?;
+                let len = usize::from(bytes[1]) + 5;
+                rx[..len].copy_from_slice(&bytes[..len]);
+                Some(len)
+            }
+            fn set_headlights(&mut self, _: Headlight) {}
+            fn set_buzzer(&mut self, _: bool) {}
+            fn set_status_led(&mut self, _: bool) {}
+            fn delay_ms(&mut self, _: u32) {}
+            fn send_uart_frame(&mut self, _: &[u8]) {}
+            fn show_pixels(&mut self, _: &[[u8; 3]; 10]) {}
+            fn read_adc_channels(&mut self) -> Option<(u16, u16)> {
+                None
+            }
+            fn read_eeprom(&mut self, offset: u16, bytes: &mut [u8]) -> bool {
+                if offset == PREFS_BACKUP_OFFSET && bytes.len() == PREFS_BYTES {
+                    bytes.copy_from_slice(&self.backup_seed);
+                    return true;
+                }
+                false
+            }
+            fn write_eeprom(&mut self, offset: u16, _: &[u8]) -> bool {
+                self.writes[self.write_len] = offset;
+                self.write_len += 1;
+                !(self.fail_first && self.write_len == 1)
+            }
+            fn button_pressed(&self) -> bool {
+                self.button
+            }
+            fn footpads(&self) -> (bool, bool) {
+                (false, false)
+            }
+            fn enter_ota(&mut self) {}
+            fn power_off(&mut self) -> ! {
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+        let mut backup_seed = [0u8; PREFS_BYTES];
+        Preferences::defaults().encode_into(&mut backup_seed);
+        let mut mock = OrderMock {
+            writes: [0; 8],
+            write_len: 0,
+            fail_first: true,
+            reply: Some(parked_frame()),
+            button: false,
+            backup_seed,
+        };
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut mock);
+        // Active slot is Backup; first write must target Primary (inactive) so Backup stays untouched on failure!
+        app.dirty_retries = 2;
+        let _ = app.step(&mut mock, &mut [0; lcm_core::MAX_FRAME]);
+        assert_eq!(&mock.writes[..mock.write_len], &[PREFS_PRIMARY_OFFSET]);
+        // Retry succeeds on Primary (flips active to Primary) then writes Backup.
+        let _ = app.step(&mut mock, &mut [0; lcm_core::MAX_FRAME]);
+        assert_eq!(
+            &mock.writes[..mock.write_len],
+            &[
+                PREFS_PRIMARY_OFFSET,
+                PREFS_PRIMARY_OFFSET,
+                PREFS_BACKUP_OFFSET
+            ]
+        );
+    }
+
+    #[test]
+    fn charge_reporting_is_enabled_on_adv2_and_suppressed_on_pintv() {
+        let mut pintv_mock = Mock {
+            reply: Some(parked_frame()),
+            adc: Some((1_600, 2_000)),
+            ..Mock::default()
+        };
+        let mut pintv = FullApp::<lcm_core::PintV, false>::new(&mut pintv_mock);
+        let _ = pintv.step(&mut pintv_mock, &mut [0; lcm_core::MAX_FRAME]);
+        assert_eq!(pintv_mock.tx, 0);
+
+        let mut adv2_mock = Mock {
+            reply: Some(parked_frame()),
+            adc: Some((3_000, 2_000)),
+            ..Mock::default()
+        };
+        let mut adv2 = FullApp::<lcm_core::Adv2, false>::new(&mut adv2_mock);
+        let _ = adv2.step(&mut adv2_mock, &mut [0; lcm_core::MAX_FRAME]);
+        assert_eq!(adv2_mock.tx, 1);
     }
 }

@@ -104,7 +104,7 @@ pub struct MenuOutcome {
     pub feedback: Option<MenuFeedback>,
 }
 
-/// Explicit open/closed state with cursor and inactivity timer scoped to `Open`.
+/// Explicit open/closed state with cursor, pad edge/repeat state, and inactivity timer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum MenuState {
     #[default]
@@ -112,7 +112,26 @@ enum MenuState {
     Open {
         category: MenuCategory,
         idle_ticks: u16,
+        last_pad: i8,
+        pad_hold_ticks: u8,
     },
+}
+
+/// Number of foreground ticks (~600 ms) between auto-repeat steps on continuous values.
+const PAD_REPEAT_TICKS: u8 = 8;
+
+const fn allows_pad_repeat(category: MenuCategory) -> bool {
+    match category {
+        MenuCategory::StatusBrightness | MenuCategory::PersonalColor => true,
+        MenuCategory::HeadlightPreset
+        | MenuCategory::BootAnim
+        | MenuCategory::IdleAnim
+        | MenuCategory::RideAnim
+        | MenuCategory::DozeAnim
+        | MenuCategory::ShutdownAnim
+        | MenuCategory::DutyAlerts
+        | MenuCategory::IdleTimeout => false,
+    }
 }
 
 /// Compact local configuration menu; preferences remain in their validated types.
@@ -166,20 +185,25 @@ impl SettingsMenu {
         }
         if self.state == MenuState::Closed {
             if input.click {
+                let pad = pad_dir(input.left_pad, input.right_pad);
                 self.state = MenuState::Open {
                     category: MenuCategory::HeadlightPreset,
                     idle_ticks: 0,
+                    last_pad: pad,
+                    pad_hold_ticks: 0,
                 };
                 return self.outcome(false, Some(MenuFeedback::Enter), prefs);
             }
             return MenuOutcome::default();
         }
-        let (mut category, mut idle_ticks) = match self.state {
+        let (mut category, mut idle_ticks, mut last_pad, mut pad_hold_ticks) = match self.state {
             MenuState::Closed => return MenuOutcome::default(),
             MenuState::Open {
                 category,
                 idle_ticks,
-            } => (category, idle_ticks),
+                last_pad,
+                pad_hold_ticks,
+            } => (category, idle_ticks, last_pad, pad_hold_ticks),
         };
         let mut feedback = None;
         let mut dirty = false;
@@ -187,29 +211,52 @@ impl SettingsMenu {
             category = category.next();
             feedback = Some(MenuFeedback::Confirm);
             idle_ticks = 0;
+            pad_hold_ticks = 0;
         }
-        if input.left_pad ^ input.right_pad {
-            dirty = adjust(prefs, category, input.right_pad);
-            feedback = Some(if dirty {
-                MenuFeedback::Tick
+        let pad = pad_dir(input.left_pad, input.right_pad);
+        if pad != 0 {
+            let trigger = if pad != last_pad {
+                pad_hold_ticks = 0;
+                true
             } else {
-                MenuFeedback::Confirm
-            });
+                pad_hold_ticks = pad_hold_ticks.saturating_add(1);
+                if allows_pad_repeat(category) && pad_hold_ticks >= PAD_REPEAT_TICKS {
+                    pad_hold_ticks = 0;
+                    true
+                } else {
+                    false
+                }
+            };
+            last_pad = pad;
             idle_ticks = 0;
-        } else if !input.click {
-            idle_ticks = idle_ticks.saturating_add(1);
-            if idle_ticks >= MENU_TIMEOUT_TICKS {
-                self.state = MenuState::Closed;
-                return MenuOutcome {
-                    status: MenuStatus::Closed,
-                    dirty,
-                    feedback: Some(MenuFeedback::Exit),
-                };
+            if trigger {
+                dirty = adjust(prefs, category, pad > 0);
+                feedback = Some(if dirty {
+                    MenuFeedback::Tick
+                } else {
+                    MenuFeedback::Confirm
+                });
+            }
+        } else {
+            last_pad = 0;
+            pad_hold_ticks = 0;
+            if !input.click {
+                idle_ticks = idle_ticks.saturating_add(1);
+                if idle_ticks >= MENU_TIMEOUT_TICKS {
+                    self.state = MenuState::Closed;
+                    return MenuOutcome {
+                        status: MenuStatus::Closed,
+                        dirty,
+                        feedback: Some(MenuFeedback::Exit),
+                    };
+                }
             }
         }
         self.state = MenuState::Open {
             category,
             idle_ticks,
+            last_pad,
+            pad_hold_ticks,
         };
         self.outcome(dirty, feedback, prefs)
     }
@@ -232,6 +279,14 @@ impl SettingsMenu {
             dirty,
             feedback,
         }
+    }
+}
+
+fn pad_dir(left: bool, right: bool) -> i8 {
+    match (left, right) {
+        (true, false) => -1,
+        (false, true) => 1,
+        (false, false) | (true, true) => 0,
     }
 }
 
@@ -436,5 +491,63 @@ mod tests {
             },
         );
         assert!(!out.dirty);
+    }
+
+    #[test]
+    fn held_pad_does_not_spam_boolean_toggles_and_rate_limits_continuous_values() {
+        let mut m = SettingsMenu::new();
+        let mut p = Preferences::defaults();
+        // Open menu -> HeadlightPreset (discrete, edge-only).
+        let _ = m.update(
+            &mut p,
+            MenuInput {
+                click: true,
+                parked: true,
+                ..MenuInput::default()
+            },
+        );
+        // Holding right pad across 12 ticks must only change HeadlightPreset ONCE (on rising edge).
+        let mut dirty_count = 0u8;
+        for _ in 0..12 {
+            if m.update(
+                &mut p,
+                MenuInput {
+                    right_pad: true,
+                    ..parked()
+                },
+            )
+            .dirty
+            {
+                dirty_count += 1;
+            }
+        }
+        assert_eq!(dirty_count, 1);
+
+        // Advance to StatusBrightness (continuous, repeats every PAD_REPEAT_TICKS).
+        let _ = m.update(
+            &mut p,
+            MenuInput {
+                click: true,
+                ..parked()
+            },
+        );
+        let initial = p.status_brightness.get();
+        let mut cont_dirty = 0u8;
+        for _ in 0..(PAD_REPEAT_TICKS + 1) {
+            if m.update(
+                &mut p,
+                MenuInput {
+                    right_pad: true,
+                    ..parked()
+                },
+            )
+            .dirty
+            {
+                cont_dirty += 1;
+            }
+        }
+        // 1 initial edge + 1 repeat after PAD_REPEAT_TICKS ticks.
+        assert_eq!(cont_dirty, 2);
+        assert_eq!(p.status_brightness.get(), initial + 40);
     }
 }

@@ -144,8 +144,16 @@ impl BuzzerEngine {
                     tick: 0,
                 });
             }
-        } else if let Some(id) = trigger {
-            self.active = Some(ActiveTone { id, tick: 0 });
+        } else {
+            if let Some(ActiveTone {
+                id: ToneId::Fault, ..
+            }) = self.active
+            {
+                self.active = None;
+            }
+            if let Some(id) = trigger {
+                self.active = Some(ActiveTone { id, tick: 0 });
+            }
         }
 
         // Critical active tones (Fault, Shutdown, FactoryReset) always take priority over
@@ -323,5 +331,17 @@ mod tests {
         let seq: [bool; 8] = core::array::from_fn(|_| b.step(100, threshold, true, true, None));
         // Fault pattern 0b1111_0000_1111_0000 must alternate high/low rather than sticking high.
         assert_eq!(seq, [true, true, true, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn cleared_transient_fault_does_not_suppress_high_duty_alert() {
+        let mut b = BuzzerEngine::new();
+        let threshold = DutyAlertThreshold::try_new(85).unwrap();
+        // Trigger fault for 4 ticks (high portion), then clear fault during low portion with 99% duty.
+        for _ in 0..4 {
+            assert!(b.step(99, threshold, true, false, None));
+        }
+        // Fault cleared: high duty must immediately buzz rather than being silenced by Fault's 0-bits.
+        assert!(b.step(99, threshold, false, false, None));
     }
 }
