@@ -77,6 +77,12 @@ path = "src/bin/lcm-stage0-migrate.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "lcm-stage0-migrate-b"
+path = "src/bin/lcm-stage0-migrate-b.rs"
+test = false
+bench = false
+
 [[test]]
 name = "emulator"
 path = "tests/emulator.rs"

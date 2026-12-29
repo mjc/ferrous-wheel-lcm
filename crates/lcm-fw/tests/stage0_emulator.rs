@@ -57,6 +57,7 @@ const HALFWORDS_PER_PAGE: usize = PAGE_SIZE / 2;
 const ROM: u64 = FLASH_BASE as u64;
 const APP_ROM: u64 = APP_BASE as u64;
 const LEGACY_SLOT_A_BASE: u64 = 0x0800_2000;
+const LEGACY_SLOT_B_BASE: u64 = 0x0800_3000;
 const EEPROM: u64 = EEPROM_START as u64;
 const EEPROM_BYTES: usize = (EEPROM_END - EEPROM_START) as usize;
 const RAM: u64 = SRAM_BASE as u64;
@@ -121,8 +122,8 @@ fn target_dir(root: &Path, configured: Option<&OsStr>) -> PathBuf {
     root.join("target")
 }
 
-fn build_stage0_bins() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    static BINS: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
+fn build_stage0_bins() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    static BINS: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
     BINS.get_or_init(|| {
         let root = target_root();
         let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref())
@@ -177,47 +178,47 @@ fn build_stage0_bins() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 
         let migrate_cache = cache.join("migrate");
         let migrate_release = migrate_cache.join("thumbv6m-none-eabi/release");
-        let migrator_bin = migrate_release.join("lcm-stage0-migrate.bin");
-        let mut command = Command::new("cargo");
-        command
-            .current_dir(&root)
-            .args([
-                "rustc",
-                "--locked",
-                "-p",
-                "lcm-fw",
-                "--target",
-                "thumbv6m-none-eabi",
-                "--release",
-                "--no-default-features",
-                "--features",
-                "pintv",
-                "--bin",
-                "lcm-stage0-migrate",
-                "--target-dir",
-            ])
-            .arg(&migrate_cache)
-            .args(["--", "-Cllvm-args=-inline-threshold=40"])
-            .env("LCM_STAGE0_MIGRATE_BIN", &stage0_padded_path);
+        let mut migrators = Vec::new();
         let rustflags = env::var("RUSTFLAGS").unwrap_or_default();
-        command.env(
-            "RUSTFLAGS",
-            format!("{rustflags} --cfg stage0_migrate_image").trim(),
-        );
-        let status = command.status().expect("run migrator cargo rustc");
-        assert!(status.success(), "failed to build lcm-stage0-migrate");
-        let status = Command::new("arm-none-eabi-objcopy")
-            .args(["-O", "binary"])
-            .arg(migrate_release.join("lcm-stage0-migrate"))
-            .arg(&migrator_bin)
-            .status()
-            .expect("run arm-none-eabi-objcopy for migrator");
-        assert!(status.success(), "objcopy failed for lcm-stage0-migrate");
-        (
-            stage0,
-            stage1,
-            fs::read(migrator_bin).expect("read migrator binary"),
-        )
+        for name in ["lcm-stage0-migrate", "lcm-stage0-migrate-b"] {
+            let mut command = Command::new("cargo");
+            command
+                .current_dir(&root)
+                .args([
+                    "rustc",
+                    "--locked",
+                    "-p",
+                    "lcm-fw",
+                    "--target",
+                    "thumbv6m-none-eabi",
+                    "--release",
+                    "--no-default-features",
+                    "--features",
+                    "pintv",
+                    "--bin",
+                    name,
+                    "--target-dir",
+                ])
+                .arg(&migrate_cache)
+                .args(["--", "-Cllvm-args=-inline-threshold=40"])
+                .env("LCM_STAGE0_MIGRATE_BIN", &stage0_padded_path)
+                .env(
+                    "RUSTFLAGS",
+                    format!("{rustflags} --cfg stage0_migrate_image").trim(),
+                );
+            let status = command.status().expect("run migrator cargo rustc");
+            assert!(status.success(), "failed to build {name}");
+            let bin = migrate_release.join(format!("{name}.bin"));
+            let status = Command::new("arm-none-eabi-objcopy")
+                .args(["-O", "binary"])
+                .arg(migrate_release.join(name))
+                .arg(&bin)
+                .status()
+                .expect("run arm-none-eabi-objcopy for migrator");
+            assert!(status.success(), "objcopy failed for {name}");
+            migrators.push(fs::read(bin).expect("read migrator binary"));
+        }
+        (stage0, stage1, migrators.remove(0), migrators.remove(0))
     })
     .clone()
 }
@@ -364,6 +365,8 @@ enum RunMode {
     Stage0,
     /// Boot `lcm-stage0-migrate` directly from legacy Slot A (`0x0800_2000`).
     Migrator,
+    /// Boot `lcm-stage0-migrate-b` directly from legacy Slot B (`0x0800_3000`).
+    MigratorB,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,6 +437,12 @@ impl EmuConfig {
             adc_batt_raw: 3_200,
             max_insns: 10_000_000,
         }
+    }
+
+    fn migrator_b() -> Self {
+        let mut config = Self::migrator();
+        config.mode = RunMode::MigratorB;
+        config
     }
 }
 
@@ -636,6 +645,7 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
     let entry_base = match cfg.mode {
         RunMode::Stage0 => ROM,
         RunMode::Migrator => LEGACY_SLOT_A_BASE,
+        RunMode::MigratorB => LEGACY_SLOT_B_BASE,
     };
     let base_off = (entry_base - ROM) as usize;
     let sp = u32::from_le_bytes(flash_in[base_off..base_off + 4].try_into().unwrap());
@@ -1182,7 +1192,7 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     );
                 }
                 match st.mode {
-                    RunMode::Migrator => {
+                    RunMode::Migrator | RunMode::MigratorB => {
                         st.migrator_min_sp = st.migrator_min_sp.min(sp_now);
                         if addr < RAM + 256 && sp_now >= RAM + 256 {
                             st.ramcode_max_offset =
@@ -1252,7 +1262,7 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         st.iwdg_initial_reload_seen = true;
                     }
                     st.iwdg_ticks_remaining = IWDG_SIM_RELOAD_TICKS;
-                    if st.mode == RunMode::Migrator {
+                    if matches!(st.mode, RunMode::Migrator | RunMode::MigratorB) {
                         st.migrator_iwdg_pets += 1;
                     } else if st.power_off_seen {
                         st.power_off_iwdg_pets += 1;
@@ -1306,7 +1316,9 @@ fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
 
             // SCB_AIRCR soft reset.
             if addr == SCB_AIRCR {
-                if (in_stage1 || mode == RunMode::Migrator) && val32 == SCB_AIRCR_SYSRESETREQ {
+                if (in_stage1 || matches!(mode, RunMode::Migrator | RunMode::MigratorB))
+                    && val32 == SCB_AIRCR_SYSRESETREQ
+                {
                     uc.get_data_mut().stop_reason = Some(StopReason::SysResetReq);
                     let _ = uc.emu_stop();
                     return true;
@@ -1848,7 +1860,7 @@ fn assert_stage1_running_cleanly(res: &EmuResult) {
 
 #[test]
 fn stage0_cold_boot_boots_stage1_app_and_verifies_safety() {
-    let (stage0, stage1, _) = build_stage0_bins();
+    let (stage0, stage1, _, _) = build_stage0_bins();
     assert!(
         stage0.len() <= STAGE0_SIZE,
         "Stage 0 exceeds its protected region"
@@ -1876,7 +1888,7 @@ fn stage0_watchdog_crash_enters_recovery_and_allows_downgrade() {
 
 #[test]
 fn stage0_physical_hold_and_soft_reset_ota_upgrade() {
-    let (_, stage1, _) = build_stage0_bins();
+    let (_, stage1, _, _) = build_stage0_bins();
     let v1 = package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).unwrap();
     let v2 = image(2, 2);
     let mut flash = SimFlash::new(v1, None);
@@ -1977,7 +1989,7 @@ fn stage0_interrupted_update_every_erase_program_and_manifest_boundary() {
 
 #[test]
 fn stage0_one_shot_migration_from_legacy_slot_a() {
-    let (stage0, stage1, migrator) = build_stage0_bins();
+    let (stage0, stage1, migrator, _) = build_stage0_bins();
     assert!(stage0.len() <= STAGE0_SIZE);
     assert!(!migrator.is_empty());
     let initial = package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).unwrap();
@@ -1997,7 +2009,7 @@ fn stage0_one_shot_migration_from_legacy_slot_a() {
 
 #[test]
 fn unicorn_stage0_cold_boot_boots_stage1_app_and_measures_stack() {
-    let (stage0, stage1, _) = build_stage0_bins();
+    let (stage0, stage1, _, _) = build_stage0_bins();
     let app_v1 =
         package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
     let flash = build_flash_image(&stage0, &app_v1);
@@ -2029,7 +2041,7 @@ fn unicorn_stage0_cold_boot_boots_stage1_app_and_measures_stack() {
 
 #[test]
 fn unicorn_stage0_watchdog_crash_recovers_and_allows_downgrade() {
-    let (stage0, stage1, _) = build_stage0_bins();
+    let (stage0, stage1, _, _) = build_stage0_bins();
     let app_v5 =
         package_stage0_app(ImageVersion::try_new(5).unwrap(), &stage1).expect("package v5");
     let app_v2 =
@@ -2096,7 +2108,7 @@ fn unicorn_stage0_watchdog_crash_recovers_and_allows_downgrade() {
 
 #[test]
 fn unicorn_stage0_4s_hold_and_enter_ota_soft_reset_upgrade() {
-    let (stage0, stage1, _) = build_stage0_bins();
+    let (stage0, stage1, _, _) = build_stage0_bins();
     let app_v1 =
         package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
     let app_v2 =
@@ -2151,7 +2163,7 @@ fn unicorn_stage0_4s_hold_and_enter_ota_soft_reset_upgrade() {
 
 #[test]
 fn unicorn_stage0_interrupted_update_every_erase_program_and_manifest_boundary() {
-    let (stage0, stage1, _) = build_stage0_bins();
+    let (stage0, stage1, _, _) = build_stage0_bins();
     let app_v1 =
         package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
     let app_v2 =
@@ -2314,7 +2326,7 @@ fn unicorn_stage0_interrupted_update_every_erase_program_and_manifest_boundary()
 
 #[test]
 fn unicorn_stage0_one_shot_migration_from_legacy_slot_a() {
-    let (stage0, stage1, migrator) = build_stage0_bins();
+    let (stage0, stage1, migrator, _) = build_stage0_bins();
     let stage0_padded = pad_stage0(&stage0);
     let slot_a_off = (LEGACY_SLOT_A_BASE - ROM) as usize;
     assert!(
@@ -2369,6 +2381,57 @@ fn unicorn_stage0_one_shot_migration_from_legacy_slot_a() {
 
     println!(
         "[unicorn_stage0_migration] migrator={} B (.ramcode={} B, stack={} B / {SRAM_BYTES} B) -> installed Stage0={} B -> auto-recovered & booted Stage1 v1 (recovery_stack={} B, stage1_stack={} B)",
+        migrator.len(),
+        mig_res.ramcode_bytes,
+        mig_res.migrator_stack_bytes,
+        stage0.len(),
+        boot_res.stage0_stack_bytes,
+        boot_res.stage1_stack_bytes,
+    );
+}
+
+#[test]
+fn unicorn_stage0_one_shot_migration_from_legacy_slot_b() {
+    let (stage0, stage1, _, migrator) = build_stage0_bins();
+    let stage0_padded = pad_stage0(&stage0);
+    let slot_b_off = (LEGACY_SLOT_B_BASE - ROM) as usize;
+    assert!(migrator.len() <= 3968, "Slot B migrator binary size");
+    assert!(slot_b_off + migrator.len() <= FLASH_SIZE);
+
+    let mut legacy_flash = [0xffu8; FLASH_SIZE];
+    legacy_flash[..STAGE0_SIZE].fill(0x55);
+    legacy_flash[slot_b_off..slot_b_off + migrator.len()].copy_from_slice(&migrator);
+
+    let mig_res = run_unicorn(&legacy_flash, EmuConfig::migrator_b());
+    assert_eq!(mig_res.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(mig_res.erase_count, STAGE0_SIZE / PAGE_SIZE);
+    assert_eq!(
+        mig_res.halfword_writes,
+        (STAGE0_SIZE / PAGE_SIZE) * HALFWORDS_PER_PAGE
+    );
+    assert!(mig_res.migrator_iwdg_pets >= STAGE0_SIZE / PAGE_SIZE);
+    assert_eq!(&mig_res.flash[..STAGE0_SIZE], &stage0_padded);
+    assert_eq!(
+        &mig_res.flash[slot_b_off..slot_b_off + migrator.len()],
+        migrator.as_slice(),
+        "Slot B migrator must not corrupt itself"
+    );
+
+    let app_v1 =
+        package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
+    let mut cfg_post_mig = EmuConfig::stage0_cold_boot();
+    cfg_post_mig.allow_flash_writes = true;
+    cfg_post_mig.sender_image = Some(app_v1);
+    let boot_res = run_unicorn(&mig_res.flash, cfg_post_mig);
+    assert_stage1_running_cleanly(&boot_res);
+    assert_eq!(boot_res.confirms, vec![1, 1, 1]);
+    assert_eq!(
+        verify_app(boot_res.flash[STAGE0_SIZE..].try_into().unwrap()),
+        Some(ImageVersion::try_new(1).unwrap())
+    );
+    assert_eq!(&boot_res.flash[..STAGE0_SIZE], &stage0_padded);
+    println!(
+        "[unicorn_stage0_migration_b] migrator={} B (.ramcode={} B, stack={} B / {SRAM_BYTES} B) -> installed Stage0={} B -> auto-recovered & booted Stage1 v1 (recovery_stack={} B, stage1_stack={} B)",
         migrator.len(),
         mig_res.ramcode_bytes,
         mig_res.migrator_stack_bytes,

@@ -197,6 +197,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
 
         let pressed = platform.button_pressed();
         let gesture = self.gestures.sample(pressed).event;
+        let locked = self.telemetry.is_some_and(is_disabled_refloat);
         let safe = self
             .telemetry
             .is_some_and(|t| t.is_safe_parked_for_shutdown());
@@ -224,6 +225,16 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
         let mut tone = None;
         let mut menu_status = MenuStatus::Closed;
         match gesture {
+            Some(
+                GestureEvent::SingleClick
+                | GestureEvent::DoubleClick
+                | GestureEvent::TripleClick
+                | GestureEvent::QuadClick
+                | GestureEvent::PentaClick,
+            ) if locked => {
+                tone = Some(ToneId::LockInhibited);
+                let _ = self.shutdown.update::<BENCH_OTA>(pressed, evidence);
+            }
             Some(GestureEvent::SingleClick) if safe && !self.menu.is_active() => {
                 self.prefs.enable_headlights = !self.prefs.enable_headlights;
                 self.dirty = true;
@@ -562,6 +573,16 @@ fn is_control_payload(payload: &[u8], frame: &[u8]) -> bool {
     }
 }
 
+fn is_disabled_refloat(telemetry: Telemetry) -> bool {
+    match telemetry.source {
+        Source::Refloat {
+            state: lcm_core::RefloatState::Disabled,
+            ..
+        } => true,
+        Source::Refloat { .. } | Source::Vesc => false,
+    }
+}
+
 fn scale_percent(value: u8) -> u8 {
     ((u16::from(value.min(100)) * 653) >> 8).to_le_bytes()[0]
 }
@@ -686,6 +707,7 @@ mod tests {
         reply: Option<[u8; 24]>,
         pets: u32,
         buzz: bool,
+        buzz_seen: bool,
         led: bool,
         tx: usize,
         delay: u32,
@@ -693,6 +715,8 @@ mod tests {
         pixels: [[u8; 3]; 10],
         adc: Option<(u16, u16)>,
         button: bool,
+        eeprom_writes: usize,
+        last_eeprom_write: Option<[u8; PREFS_BYTES]>,
     }
     impl FullPlatform for Mock {
         fn pet_watchdog(&mut self) {
@@ -709,6 +733,7 @@ mod tests {
         }
         fn set_buzzer(&mut self, v: bool) {
             self.buzz = v;
+            self.buzz_seen |= v;
         }
         fn set_status_led(&mut self, v: bool) {
             self.led = v;
@@ -728,7 +753,13 @@ mod tests {
         fn read_eeprom(&mut self, _: u16, _: &mut [u8]) -> bool {
             false
         }
-        fn write_eeprom(&mut self, _: u16, _: &[u8]) -> bool {
+        fn write_eeprom(&mut self, offset: u16, bytes: &[u8]) -> bool {
+            if offset == 0 && bytes.len() == PREFS_BYTES {
+                let mut stored = [0; PREFS_BYTES];
+                stored.copy_from_slice(bytes);
+                self.last_eeprom_write = Some(stored);
+                self.eeprom_writes += 1;
+            }
             true
         }
         fn button_pressed(&self) -> bool {
@@ -768,6 +799,23 @@ mod tests {
             erpm: 0,
             input_centiamps: 0,
             decivolts: Decivolts::try_new(600).unwrap(),
+        }
+    }
+    fn click_sequence(app: &mut FullApp<lcm_core::PintV, false>, p: &mut Mock, count: usize) {
+        let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
+        for click in 0..count {
+            p.button = true;
+            let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
+            p.button = false;
+            let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
+            if click + 1 < count {
+                for _ in 0..crate::input::INTER_CLICK_TICKS - 1 {
+                    let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
+                }
+            }
+        }
+        for _ in 0..crate::input::INTER_CLICK_TICKS {
+            let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
         }
     }
     #[test]
@@ -818,6 +866,168 @@ mod tests {
             bench.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
             FullAppStep::EnterOta
         );
+    }
+    #[test]
+    fn parked_enter_ota_frame_is_accepted_and_riding_frame_is_rejected() {
+        let mut p = Mock {
+            reply: Some(frame(
+                parse_short_frame(&ENTER_OTA_FRAME).expect("valid OTA control frame"),
+            )),
+            ..Mock::default()
+        };
+        let mut parked = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        parked.telemetry = Some(safe_telemetry());
+        assert_eq!(
+            parked.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::EnterOta
+        );
+
+        let mut riding = safe_telemetry();
+        riding.source = Source::Refloat {
+            state: lcm_core::RefloatState::Running,
+            handtest: false,
+            brightness: None,
+        };
+        riding.motion = Motion::Riding {
+            duty: 40,
+            inverted: false,
+        };
+        let mut unsafe_app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        unsafe_app.telemetry = Some(riding);
+        assert_eq!(
+            unsafe_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            FullAppStep::Continue
+        );
+    }
+
+    #[test]
+    fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
+        let mut p = Mock::default();
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        app.telemetry = Some(safe_telemetry());
+
+        click_sequence(&mut app, &mut p, 1);
+        assert!(!app.prefs.enable_headlights);
+        assert_eq!(p.eeprom_writes, 1);
+
+        let initial_preset = app.prefs.headlight_preset;
+        click_sequence(&mut app, &mut p, 2);
+        assert_eq!(app.prefs.headlight_preset, initial_preset.next());
+        assert_eq!(
+            app.brightness.brightness(),
+            Some(LcmBrightness::new(
+                app.prefs.headlight_preset.percent(),
+                app.prefs.headlight_preset.percent(),
+                app.prefs.headlight_preset.percent(),
+            ))
+        );
+
+        click_sequence(&mut app, &mut p, 3);
+        assert!(app.muted);
+
+        click_sequence(&mut app, &mut p, 4);
+        assert!(app.menu.is_active());
+        click_sequence(&mut app, &mut p, 4);
+        assert!(!app.menu.is_active());
+
+        app.prefs.enable_beep = false;
+        app.prefs.personal_color_hue = 73;
+        click_sequence(&mut app, &mut p, 5);
+        assert_eq!(app.prefs, Preferences::defaults());
+        assert!(p.eeprom_writes >= 2);
+        let persisted = p.last_eeprom_write.expect("factory defaults flushed");
+        assert_eq!(
+            Preferences::decode(&persisted),
+            Some(Preferences::defaults())
+        );
+    }
+
+    #[test]
+    fn disabled_refloat_shows_lock_indicator_and_inhibits_button_shortcut() {
+        let mut p = Mock::default();
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        let mut disabled = safe_telemetry();
+        disabled.source = Source::Refloat {
+            state: lcm_core::RefloatState::Disabled,
+            handtest: false,
+            brightness: None,
+        };
+        app.telemetry = Some(disabled);
+        let was_enabled = app.prefs.enable_headlights;
+        click_sequence(&mut app, &mut p, 1);
+        assert_eq!(app.prefs.enable_headlights, was_enabled);
+        assert!(p.pixels.iter().any(|pixel| *pixel != [0; 3]));
+        assert!(
+            p.buzz_seen,
+            "inhibited click on locked board must trigger LockInhibited chirp"
+        );
+    }
+
+    #[test]
+    fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
+        let mut p = Mock::default();
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        app.telemetry = Some(safe_telemetry());
+        let remote = LcmBrightness::new(
+            Percent::try_new(70).unwrap(),
+            Percent::try_new(60).unwrap(),
+            Percent::try_new(30).unwrap(),
+        );
+        app.brightness.observe_remote(Some(remote));
+        click_sequence(&mut app, &mut p, 2);
+        let local = app.brightness.brightness();
+        assert_ne!(local, Some(remote));
+        app.brightness.observe_remote(Some(remote));
+        assert_eq!(app.brightness.baseline(), Some(remote));
+        assert_eq!(app.brightness.brightness(), local);
+        let changed = LcmBrightness::new(
+            Percent::try_new(71).unwrap(),
+            Percent::try_new(61).unwrap(),
+            Percent::try_new(31).unwrap(),
+        );
+        app.brightness.observe_remote(Some(changed));
+        assert_eq!(app.brightness.brightness(), Some(changed));
+    }
+
+    #[test]
+    fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
+        let mut p = Mock::default();
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        app.telemetry = Some(safe_telemetry());
+        for tick in 1..=crate::power::IDLE_SHUTDOWN_AT {
+            let step = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+            if tick == crate::power::IDLE_DEFAULT_AT {
+                assert_eq!(app.idle.mode(), IdleMode::Default);
+            } else if tick == crate::power::IDLE_DOZING_AT {
+                assert_eq!(app.idle.mode(), IdleMode::Dozing);
+            } else if tick == crate::power::IDLE_SHUTDOWN_AT {
+                assert_eq!(app.idle.mode(), IdleMode::ShuttingDown);
+                assert_eq!(step, FullAppStep::Continue);
+            }
+        }
+        let mut saw_shutdown = false;
+        for _ in 0..crate::power::IDLE_SHUTDOWN_WARN_TICKS {
+            let step = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+            if app.idle.mode() == IdleMode::Off {
+                assert_eq!(step, FullAppStep::Shutdown);
+                saw_shutdown = true;
+            }
+        }
+        assert!(
+            saw_shutdown,
+            "idle timer must reach Off and return Shutdown"
+        );
+
+        let mut no_timeout = FullApp::<lcm_core::PintV, false>::new(&mut p);
+        no_timeout.prefs.idle_timeout_enabled = false;
+        no_timeout.telemetry = Some(safe_telemetry());
+        for _ in 0..crate::power::IDLE_OFF_AT + 1 {
+            assert_eq!(
+                no_timeout.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+                FullAppStep::Continue
+            );
+            assert_eq!(no_timeout.idle.mode(), IdleMode::Active);
+        }
     }
     #[test]
     fn preview_and_output_paths_drive_buzzer_led_and_charging_report() {

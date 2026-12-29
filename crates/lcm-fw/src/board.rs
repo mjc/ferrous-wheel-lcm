@@ -468,7 +468,7 @@ impl AppPlatform for LcmBoard<'_> {
     fn handle_control(&mut self, control: AppControl) -> SlotSwitchAction {
         #[cfg(not(feature = "bench-ota"))]
         {
-            if matches!(control, AppControl::QueryIdentity)
+            if let AppControl::QueryIdentity = control
                 && let Some(reply) = read_own_slot_identity(self.slot)
             {
                 let _ = write_bytes_timeout(&self.uart, self.tick, &reply, TX_TIMEOUT_MS);

@@ -12,6 +12,7 @@ fn main() {
             ("lcm-stage0", 0x08000000, 2560),
             ("lcm-stage1-app", 0x08000a00, 13696),
             ("lcm-stage0-migrate", 0x08002000, 3968),
+            ("lcm-stage0-migrate-b", 0x08003000, 3968),
         ] {
             println!("cargo:rustc-link-arg-bin={name}=--nmagic");
             println!("cargo:rustc-link-arg-bin={name}=--defsym=image_base={addr}");
