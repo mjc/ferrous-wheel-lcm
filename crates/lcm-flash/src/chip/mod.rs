@@ -26,7 +26,12 @@ pub use hk32f030m::regs::{
 pub use lcm_protocol::update::APP_WRITABLE_MASK as LOADER_PROTECTED;
 pub use protection::{OptionBytes, WriteProtection};
 
-/// Keep `PC5` low on every profile. On ADV2 the BMS controls the charge path.
+/// `PC5` pin blocked from being driven HIGH by `Policy::App` and `BoardOutput` on every profile.
+///
+/// On V3.4 (ADV1-era) hardware `PC5` drives optocoupler `U11` / the charge relay coil (in parallel
+/// with `MBR20100DT` diodes); non-ADV2 profiles (including `PintV`, pending per-kit continuity
+/// verification) hold `PC5` LOW as an output. On `ADV2`, `ADV2_LCM_ESC_Core.PDF` ties `PC5` to
+/// `PD2`/`CHG_IN`, so the `adv2` bootloader leaves `PC5` a floating input (no output or bias).
 pub const CHARGER_ENABLE_PIN: GpioPin = GpioPin::new(5);
 
 #[cfg(test)]

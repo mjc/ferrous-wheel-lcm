@@ -9,7 +9,7 @@ cargo vesc lcm build
 cargo vesc lcm size
 images="$CARGO_TARGET_DIR/thumbv6m-none-eabi/release"
 cargo vesc lcm audit --app "$images/lcm-app-adv2.bin"
-cargo vesc lcm update bundle "$images/lcm-bootloader.bin" 3 "$images/lcm-app-adv2.bin" adv2-factory-v3.bin
+cargo vesc lcm update bundle "$images/lcm-bootloader-adv2.bin" 3 "$images/lcm-app-adv2.bin" adv2-factory-v3.bin
 ```
 
 The default build audits and creates production and bench images for PintV and ADV2. `size` checks all six supported board profiles. Pass `--version 3` to set the version in generated `.lcm` and factory files. To package a custom app binary linked at `0x0800_0A00`, use `cargo vesc lcm build --version 3 --app app.bin --output custom-v3.lcm`. The 13,824-byte `.lcm` file is for VESC Tool. The 16,384-byte factory bundle includes the bootloader and is only for first installation or physical recovery.

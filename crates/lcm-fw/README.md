@@ -33,7 +33,7 @@ With idle timeout enabled and continuous parked telemetry, the idle timer enters
 | `PB5` | `SWCLK` | Strictly preserved (compile-time checked) |
 | `PC3` | Power button | Input with internal pull-up, active-low |
 | `PC4` | `ADC1` input | Analog `AF7` |
-| `PC5` | Reserved charge-control pin | Output, **strictly LOW** (never enabled) |
+| `PC5` | Charge control | ADV2 leaves this pin floating. PintV holds it LOW. |
 | `PC6` | Reverse headlight direction | Push-pull output, LOW at boot |
 | `PC7` | Forward headlight direction | Push-pull output, LOW at boot |
 | `PD1` | `USART1` TX | `AF1` push-pull, 115200 8N1 |
@@ -42,6 +42,8 @@ With idle timeout enabled and continuous parked telemetry, the idle timer enters
 | `PD4` | 10-LED WS2812 status bar | Push-pull output (medium speed), GRB order |
 | `PD5` | `SWDIO` | Strictly preserved (compile-time checked) |
 | `PD6` | `USART1` RX | `AF1` open-drain, 115200 8N1 |
+
+The [ADV2 schematic](https://github.com/techfoundrynz/floatwheel/blob/9888c74205ff950d33b591bc81daededbddb17f5/ADV2/Docs/ADV2_LCM_ESC_Core.PDF) shows `PC5` and `PD2` sharing `CHG_IN`. We have not verified continuity on a physical board. The bootloader sets the pin mode, so an app update alone cannot change it.
 
 ## Run the checks
 

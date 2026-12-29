@@ -781,10 +781,15 @@ fn verifies_real_built_firmware_binaries_if_present() {
     let root = manifest_dir.parent().and_then(|p| p.parent()).unwrap();
     let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
     let dir = root.join(target).join("thumbv6m-none-eabi/release");
-    let paths = ["lcm-bootloader.bin", "lcm-app-pintv.bin"].map(|name| dir.join(name));
-    if paths.iter().all(|p| p.is_file()) {
-        let [loader, app] = paths.map(|path| std::fs::read(path).unwrap());
-        verify_binary(Policy::Standalone, FLASH_BASE, &loader).unwrap();
-        verify_binary(Policy::App, APP_BASE, &app).unwrap();
+    for (loader_name, app_name) in [
+        ("lcm-bootloader-pintv.bin", "lcm-app-pintv.bin"),
+        ("lcm-bootloader-adv2.bin", "lcm-app-adv2.bin"),
+    ] {
+        let paths = [loader_name, app_name].map(|name| dir.join(name));
+        if paths.iter().all(|p| p.is_file()) {
+            let [loader, app] = paths.map(|path| std::fs::read(path).unwrap());
+            verify_binary(Policy::Standalone, FLASH_BASE, &loader).unwrap();
+            verify_binary(Policy::App, APP_BASE, &app).unwrap();
+        }
     }
 }

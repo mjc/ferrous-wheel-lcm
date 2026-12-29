@@ -324,7 +324,7 @@ fn unicorn_bootloader_adv2_bench_ota_blank_flash_and_re_ota_without_refloat() {
     let flash = build_flash_image(&bootloader, &[0xff; APP_SLOT_SIZE]);
     let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package v1");
     let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &app).expect("package v2");
-    let mut cfg_v1 = EmuConfig::cold_boot();
+    let mut cfg_v1 = EmuConfig::adv2_cold_boot();
     cfg_v1.reset_csr = rcc::CSR_SFTRSTF;
     cfg_v1.hold_ms = 0;
     cfg_v1.allow_flash_writes = true;
@@ -338,7 +338,7 @@ fn unicorn_bootloader_adv2_bench_ota_blank_flash_and_re_ota_without_refloat() {
     );
 
     // Step 2: Bridge-only ESC (no Refloat telemetry ever received!) sends ENTER_OTA_FRAME on poll 1.
-    let mut cfg_enter = EmuConfig::cold_boot();
+    let mut cfg_enter = EmuConfig::adv2_cold_boot();
     cfg_enter.hold_ms = 0;
     cfg_enter.stop_after_refloat_polls = None;
     cfg_enter.inject_enter_ota_at_poll = Some(1);
@@ -348,7 +348,7 @@ fn unicorn_bootloader_adv2_bench_ota_blank_flash_and_re_ota_without_refloat() {
     assert_eq!(res_enter.refloat_polls, 1);
 
     // Step 3: SYSRESETREQ into bench-ota bootloader -> upgrades v1 -> v2 cleanly.
-    let mut cfg_v2 = EmuConfig::cold_boot();
+    let mut cfg_v2 = EmuConfig::adv2_cold_boot();
     cfg_v2.reset_csr = rcc::CSR_SFTRSTF;
     cfg_v2.hold_ms = 0;
     cfg_v2.allow_flash_writes = true;
@@ -360,6 +360,38 @@ fn unicorn_bootloader_adv2_bench_ota_blank_flash_and_re_ota_without_refloat() {
         verify_app(res_v2.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
         Some(ImageVersion::try_new(2).unwrap())
     );
+}
+
+#[test]
+fn unicorn_pc5_policy_matches_board_profile_on_boot_and_power_off() {
+    for (policy, (bootloader, app)) in [
+        (Pc5Policy::LowOutput, build_firmware()),
+        (Pc5Policy::FloatingInput, build_adv2_firmware()),
+    ] {
+        // Cold boot into valid app.
+        let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
+        let flash = build_flash_image(&bootloader, &image);
+        let mut boot_cfg = EmuConfig::cold_boot();
+        boot_cfg.pc5_policy = policy;
+        let boot_res = run_unicorn(&flash, boot_cfg);
+        assert_app_running_cleanly(&boot_res);
+
+        // Blank app slot after IWDGRSTF -> recovery timeout -> power_off().
+        let flash_blank = build_flash_image(&bootloader, &[0xff; APP_SLOT_SIZE]);
+        let mut off_cfg = EmuConfig::cold_boot();
+        off_cfg.pc5_policy = policy;
+        off_cfg.reset_csr = rcc::CSR_IWDGRSTF;
+        off_cfg.hold_ms = 0;
+        let off_res = run_unicorn(&flash_blank, off_cfg);
+        assert_eq!(off_res.stop_reason, Some(StopReason::PowerOff));
+        assert!(!off_res.app_entered);
+        assert!(off_res.power_off_seen);
+        assert!(off_res.gpioc_brr_count >= 2);
+        assert_pc5_state(&off_res);
+        if policy == Pc5Policy::LowOutput {
+            assert!(off_res.pc5_reset_count >= 2);
+        }
+    }
 }
 
 #[test]

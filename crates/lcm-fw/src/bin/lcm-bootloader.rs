@@ -30,7 +30,7 @@ mod target {
         AlternateFunction, BaudDivider, FLASH_CTRL_BASE, GPIO_AFRL, GPIO_MODER, GPIO_OSPEEDR,
         GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, IWDG_BASE,
         IWDG_KEY_RELOAD, IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_KR, IWDG_SR_ADDR, OutputSpeed,
-        OutputType, PinMode, PortConfig, Pull, RCC_BASE, RegisterUpdate, SysTickReload,
+        OutputType, Pin, PinMode, PortConfig, Pull, RCC_BASE, RegisterUpdate, SysTickReload,
         USART1_BASE, flash as flash_regs, is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrl,
         iwdg, rcc, usart1,
     };
@@ -84,14 +84,27 @@ mod target {
     const PORT_B: PortConfig<GPIOB_BASE> = PortConfig::empty()
         .alternate::<4>(AF3)
         .mode::<4>(PinMode::AlternateFunction);
-    const PORT_C: PortConfig<GPIOC_BASE> = PortConfig::empty()
-        .pull::<3>(Pull::Up)
-        .mode::<3>(PinMode::Input)
-        .alternate::<4>(AF7)
-        .mode::<4>(PinMode::Analog)
-        .mode::<5>(PinMode::Output)
-        .mode::<6>(PinMode::Output)
-        .mode::<7>(PinMode::Output);
+    // ADV2 ties PC5 to PD2/CHG_IN. Only PintV drives PC5 low.
+    const HEADLIGHTS: u32 = Pin::<GPIOC_BASE, 6>::new().bit() | Pin::<GPIOC_BASE, 7>::new().bit();
+    const GPIOC_RESET_MASK: u32 = if cfg!(feature = "adv2") {
+        HEADLIGHTS
+    } else {
+        HEADLIGHTS | Pin::<GPIOC_BASE, 5>::new().bit()
+    };
+    const PORT_C: PortConfig<GPIOC_BASE> = {
+        let port = PortConfig::empty()
+            .pull::<3>(Pull::Up)
+            .mode::<3>(PinMode::Input)
+            .alternate::<4>(AF7)
+            .mode::<4>(PinMode::Analog)
+            .mode::<6>(PinMode::Output)
+            .mode::<7>(PinMode::Output);
+        if cfg!(feature = "adv2") {
+            port.pull::<5>(Pull::None).mode::<5>(PinMode::Input)
+        } else {
+            port.mode::<5>(PinMode::Output)
+        }
+    };
     const PORT_D: PortConfig<GPIOD_BASE> = PortConfig::empty()
         .alternate::<1>(AF1)
         .otype::<1>(OutputType::PushPull)
@@ -161,7 +174,15 @@ mod target {
     const REG_OPS_END: u8 = 0xff;
     const RCC_OPS_START: usize = 0;
     const PRE_GPIO_START: usize = 6 * 3 + 1;
-    const POST_GPIO_START: usize = PRE_GPIO_START + 4 * 3 + 1;
+    const PRE_GPIO: &[[u8; 3]] = &[
+        gpio_rmw_op(2, GPIO_PUPDR, 0, PORT_C.pupdr()),
+        #[cfg(feature = "adv2")]
+        gpio_rmw_op(2, GPIO_PUPDR, 1, PORT_C.pupdr()),
+        gpio_rmw_op(2, GPIO_AFRL, 2, PORT_C.afrl()),
+        gpio_rmw_op(2, GPIO_MODER, 0, PORT_C.moder()),
+        gpio_rmw_op(2, GPIO_MODER, 1, PORT_C.moder()),
+    ];
+    const POST_GPIO_START: usize = PRE_GPIO_START + PRE_GPIO.len() * 3 + 1;
     const REG_OPS_LEN: usize = POST_GPIO_START + 10 * 3 + 1;
     const REG_OPS: [u8; REG_OPS_LEN] = {
         let rcc_ops: [[u8; 3]; 6] = [
@@ -181,12 +202,6 @@ mod target {
                 rcc::AHBENR_GPIOA_TO_D,
             ),
             rcc_rmw_op(rcc::APB2ENR, 1, rcc::APB2ENR_USART1, rcc::APB2ENR_USART1),
-        ];
-        let pre_ops: [[u8; 3]; 4] = [
-            gpio_rmw_op(2, GPIO_PUPDR, 0, PORT_C.pupdr()),
-            gpio_rmw_op(2, GPIO_AFRL, 2, PORT_C.afrl()),
-            gpio_rmw_op(2, GPIO_MODER, 0, PORT_C.moder()),
-            gpio_rmw_op(2, GPIO_MODER, 1, PORT_C.moder()),
         ];
         let post_ops: [[u8; 3]; 10] = [
             gpio_rmw_op(0, GPIO_MODER, 0, PORT_A.moder()),
@@ -214,11 +229,11 @@ mod target {
         out += 1; // REG_OPS_END sentinel
         assert!(out == PRE_GPIO_START);
         i = 0;
-        while i < pre_ops.len() {
-            assert!(pre_ops[i][0] != REG_OPS_END);
-            flat[out] = pre_ops[i][0];
-            flat[out + 1] = pre_ops[i][1];
-            flat[out + 2] = pre_ops[i][2];
+        while i < PRE_GPIO.len() {
+            assert!(PRE_GPIO[i][0] != REG_OPS_END);
+            flat[out] = PRE_GPIO[i][0];
+            flat[out + 1] = PRE_GPIO[i][1];
+            flat[out + 2] = PRE_GPIO[i][2];
             out += 3;
             i += 1;
         }
@@ -849,10 +864,10 @@ mod target {
     #[inline(always)]
     fn power_off() -> ! {
         // PA2 (power latch) + PA3 (buzzer) LOW; PA1 (status LED) HIGH (off);
-        // PC5 (charge MOSFET) + PC6/PC7 (headlights) LOW.
+        // PC6/PC7 (headlights) LOW, plus PC5 LOW only on non-ADV2 profiles (ADV2 leaves PC5 floating).
         gpio::reset_pins::<GPIOA_BASE, 0x000c>();
         gpio::set_pins::<GPIOA_BASE, 0x0002>();
-        gpio::reset_pins::<GPIOC_BASE, 0x00e0>();
+        gpio::reset_pins::<GPIOC_BASE, GPIOC_RESET_MASK>();
         // If an external rail keeps VDD up after PA2 drops, allow a fresh button press to reboot.
         let mut released = false;
         loop {
@@ -922,7 +937,7 @@ mod target {
         };
         // SAFETY: reset entry precedes any GPIO lock.
         let gpio = unsafe { UnlockedGpio::take() };
-        gpio::reset_pins::<GPIOC_BASE, 0x00e0>();
+        gpio::reset_pins::<GPIOC_BASE, GPIOC_RESET_MASK>();
         // SAFETY: `PRE_GPIO_START` holds compile-time SWD-checked `PORT_C` ops.
         unsafe { apply_reg_ops(PRE_GPIO_START, GPIOA_BASE) };
 

@@ -33,12 +33,14 @@
 //!   or `AFRL`/`AFRH` fields. (`GPIOx_LCKR` stays allowed so standalone
 //!   loaders can lock those pins in place.)
 //!
-//! - **Charge MOSFET (`PC5`, apps only):**
-//!   On the `PintV` LCM board, pin `PC5` drives the battery charger switch.
-//!   Applications share port C with the front and rear lights (`PC6`/`PC7`),
+//! - **`PC5` protection (apps only):**
+//!   On V3.4 hardware `PC5` drives the charge optocoupler/relay coil; on `PintV`
+//!   it is held LOW until per-kit continuity is verified; on `ADV2` the published
+//!   schematic ties `PC5` to `PD2`/`CHG_IN` so the bootloader leaves it a floating
+//!   input. Applications share port C with the front and rear lights (`PC6`/`PC7`),
 //!   so [`Policy::App`] rejects `GPIOC_ODR` (which overwrites all 16 pins at
 //!   once) and allows `GPIOC_BSRR` only for known constant values whose `PC5`
-//!   set bit (`1 << 5`) is `0`.
+//!   set bit (`1 << 5`) is `0` on every profile.
 //!
 //! - **Independent Watchdog (`IWDG_KR = 0xAAAA`, apps only):**
 //!   Once enabled, the watchdog resets the chip unless software periodically
@@ -291,7 +293,7 @@ pub enum AuditError {
         /// Store destination address.
         addr: u32,
     },
-    /// A firmware app writes to `GPIOC_ODR`, which could turn on `PC5`.
+    /// A firmware app writes to `GPIOC_ODR`, which could drive `PC5` HIGH or fight `CHG_IN`.
     #[error("app attempts forbidden GPIOC_ODR write ({addr:#010x}) at {pc:#010x}")]
     ForbiddenAppGpiocOdrWrite {
         /// Address of the offending instruction.
@@ -299,7 +301,7 @@ pub enum AuditError {
         /// Store destination address.
         addr: u32,
     },
-    /// A firmware app writes a value to `GPIOC_BSRR` that may set `PC5` (charge MOSFET).
+    /// A firmware app writes a value to `GPIOC_BSRR` that may set `PC5` HIGH.
     #[error("app attempts forbidden GPIOC_BSRR write (may set PC5 charge gate) at {pc:#010x}")]
     ForbiddenAppGpiocBsrrWrite {
         /// Address of the offending instruction.

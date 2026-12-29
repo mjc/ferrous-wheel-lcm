@@ -24,7 +24,7 @@ fn every_effect_drives_the_bar_and_fits_the_stack() {
         };
         let mut cfg = EmuConfig {
             decivolts: 800,
-            ..EmuConfig::cold_boot()
+            ..EmuConfig::adv2_cold_boot()
         };
         cfg.eeprom[..PREFS_BYTES].copy_from_slice(&prefs.encode());
         let res = run_unicorn(&flash, cfg);
@@ -54,7 +54,7 @@ fn menu_walk_drives_the_bar_and_fits_the_stack() {
         decivolts: 800,
         app_clicks: &[2, 4, 6, 8, 16, 23, 30, 37, 44, 51, 58, 65, 72],
         stop_after_refloat_polls: Some(80),
-        ..EmuConfig::cold_boot()
+        ..EmuConfig::adv2_cold_boot()
     };
     cfg.eeprom[..PREFS_BYTES].copy_from_slice(&prefs.encode());
     let res = run_unicorn(&flash, cfg);
@@ -81,7 +81,7 @@ fn uart_reply_and_imu_timeout_share_the_same_frame_period() {
     let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
     let flash = build_flash_image(&bootloader, &image);
     // Seven immediate Refloat replies and one unanswered IMU request.
-    let res = run_unicorn(&flash, EmuConfig::cold_boot());
+    let res = run_unicorn(&flash, EmuConfig::adv2_cold_boot());
     assert_app_running_cleanly(&res);
     assert_eq!(res.periods_ms, [76; 8]);
 }

@@ -14,11 +14,6 @@ use std::{
 
 mod elf;
 
-enum Image {
-    Bootloader,
-    App(&'static str),
-}
-
 const TARGET: &str = "thumbv6m-none-eabi";
 
 /// Build all board images, or package a custom app binary as an update image.
@@ -58,48 +53,35 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     let mut packages = Vec::new();
     for bench in [false, true] {
         let suffix = if bench { "-bench" } else { "" };
-        let mut compile = |image: Image| -> Result<Vec<u8>> {
-            let (bin, board, name, region) = match image {
-                Image::Bootloader => (
-                    "lcm-bootloader",
-                    "pintv",
-                    format!("lcm-bootloader{suffix}"),
-                    FLASH_BASE..APP_BASE,
-                ),
-                Image::App(board) => (
-                    "lcm-app",
-                    board,
-                    format!("lcm-app-{board}{suffix}"),
-                    APP_BASE..APP_BASE + APP_BODY_SIZE_U32,
-                ),
-            };
+        for board in ["pintv", "adv2"] {
             let features = if bench {
                 format!("{board},bench-ota")
             } else {
                 board.to_owned()
             };
-            build_binary(&root, &target_dir, bin, &features)?;
-            let elf = release.join(bin);
-            let ramcode = elf::audit(&elf, region)?;
-            let path = release.join(format!("{name}.bin"));
-            run(Command::new("arm-none-eabi-objcopy")
-                .args(["-O", "binary"])
-                .arg(&elf)
-                .arg(&path))?;
-            let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-            let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
-            rows.push((
-                format!("{bin} {features}"),
-                bytes.len(),
-                ramcode,
-                sram - ramcode,
-            ));
-            Ok(bytes)
-        };
+            let mut compile = |bin: &str, region| -> Result<Vec<u8>> {
+                let name = format!("{bin}-{board}{suffix}");
+                build_binary(&root, &target_dir, bin, &features)?;
+                let elf = release.join(bin);
+                let ramcode = elf::audit(&elf, region)?;
+                let path = release.join(format!("{name}.bin"));
+                run(Command::new("arm-none-eabi-objcopy")
+                    .args(["-O", "binary"])
+                    .arg(&elf)
+                    .arg(&path))?;
+                let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+                let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
+                rows.push((
+                    format!("{bin} {features}"),
+                    bytes.len(),
+                    ramcode,
+                    sram - ramcode,
+                ));
+                Ok(bytes)
+            };
 
-        let loader = compile(Image::Bootloader)?;
-        for board in ["pintv", "adv2"] {
-            let app = compile(Image::App(board))?;
+            let loader = compile("lcm-bootloader", FLASH_BASE..APP_BASE)?;
+            let app = compile("lcm-app", APP_BASE..APP_BASE + APP_BODY_SIZE_U32)?;
             // create_bundle audits both binaries and verifies the packaged slot.
             let factory = update::create_bundle(&loader, version, &app)?;
             let mut save = |name: String, bytes: &[u8]| -> Result<()> {

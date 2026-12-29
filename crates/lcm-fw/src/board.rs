@@ -9,7 +9,8 @@
 //! - `PB5`: `SWCLK` (strictly preserved)
 //! - `PC3`: power button (active-low, internal pull-up)
 //! - `PC4`: `ADC1` input (`AF7` analog)
-//! - `PC5`: charge MOSFET (strictly LOW — never enabled)
+//! - `PC5`: charge control / `CHG_IN` (never driven HIGH; floating input on ADV2
+//!   per `ADV2_LCM_ESC_Core.PDF`, output LOW on non-ADV2; hardware continuity unverified)
 //! - `PC6` / `PC7`: reverse / forward headlight direction outputs
 //! - `PD1` / `PD6`: `USART1` TX / RX (`AF1`, 115200 8N1)
 //! - `PD2` / `PD3`: `ADC1` inputs (`AF7` analog)
@@ -41,11 +42,13 @@ compile_error!("select one board: use --no-default-features --features pintv to 
 ))]
 compile_error!("the LCM binaries currently support pintv and adv2 board features");
 
-/// Zero-sized board output pin that refuses `PC5` (charge MOSFET) at compile time.
+/// Zero-sized board output pin that refuses `PC5` on every profile at compile time.
 ///
-/// The LCM firmware never enables the onboard charge MOSFET. Wrapping
-/// [`Output`] in `BoardOutput` makes driving `PC5` high impossible to compile,
-/// complementing the static Thumb-1 binary auditor.
+/// The LCM firmware never drives `PC5` high. On non-ADV2 boards the bootloader
+/// holds `PC5` LOW; on ADV2 the published schematic ties `PC5` to `PD2`/`CHG_IN`
+/// so the bootloader leaves it a floating input. Wrapping [`Output`] in
+/// `BoardOutput` makes driving `PC5` high impossible to compile, complementing
+/// the static Thumb-1 binary auditor.
 #[derive(Clone, Copy, Debug)]
 pub struct BoardOutput<const PORT: u32, const PIN: u8>(Output<PORT, PIN>);
 
@@ -53,7 +56,7 @@ impl<const PORT: u32, const PIN: u8> BoardOutput<PORT, PIN> {
     const fn assert_not_charge_mosfet() {
         assert!(
             !(PORT == GPIOC_BASE && PIN == 5),
-            "refusing to create an output handle for PC5 (charge MOSFET must stay LOW)"
+            "refusing to create an output handle for PC5 (never drive PC5 high)"
         );
     }
 

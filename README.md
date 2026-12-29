@@ -29,7 +29,7 @@ The package build prints the path to `LCM-Update-Bridge-0.1.0.vescpkg`. `cargo v
 | `lcm-app-adv2-v1.lcm` | App update for the Update Bridge in VESC Tool |
 | `lcm-app-adv2.bin` | Raw app for `cargo vesc lcm update` |
 | `lcm-factory-adv2-v1.bin` | Full 16 KiB image for first installation over SWD |
-| `lcm-bootloader.bin` | Bootloader input for a factory image |
+| `lcm-bootloader-adv2.bin` | ADV2 bootloader input for a factory image (`lcm-bootloader-pintv.bin` for PintV) |
 
 Files with `-bench` in the name enable development behavior. Keep those builds on the bench.
 
