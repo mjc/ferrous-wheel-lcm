@@ -5,7 +5,7 @@ use core::num::NonZeroU8;
 use lcm_core::{
     Board, Display, FootpadState, Headlight, LcmBrightness, Motion, Percent, RefloatState, Source,
     Telemetry,
-    anim::{Animator, BAR_PIXELS, Effect},
+    anim::{Animator, BAR_PIXELS, Effect, solid_bar},
     battery::{BatteryAlert, BatteryEstimator, CustomCurve},
     fader::{BrightnessTracker, HeadlightFader},
     prefs::{AnimSlot, Preferences},
@@ -258,7 +258,7 @@ impl Lighting {
                     .render_lock_breathe(LOCK_BREATHE_INTENSITY, pixels);
             }
             BaseScene::StatusBar => Display::status_bar_for_percent(battery_percent, &t, pixels),
-            BaseScene::Off => pixels.fill([0; 3]),
+            BaseScene::Off => solid_bar(pixels, [0; 3]),
             BaseScene::Effect { effect, intensity } => {
                 self.animator
                     .render_effect(effect, prefs.personal_color_hue, intensity, pixels);
@@ -275,7 +275,7 @@ impl Lighting {
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         match scene {
-            OverlayScene::ShutdownFlash => pixels.fill([255, 0, 0]),
+            OverlayScene::ShutdownFlash => solid_bar(pixels, [255, 0, 0]),
             OverlayScene::Menu { category, value } => {
                 self.animator
                     .render_menu_bar(category, value, hue, 255, pixels);

@@ -377,7 +377,7 @@ impl Display {
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         let intensity = Brightness::from_raw(t.brightness()).bar_intensity;
-        pixels.fill([0; 3]);
+        crate::anim::solid_bar(pixels, [0; 3]);
         classify_bar(percent, t, intensity).paint(pixels, intensity);
     }
 

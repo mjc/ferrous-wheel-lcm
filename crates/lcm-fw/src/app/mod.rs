@@ -214,6 +214,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         }
     }
 
+    #[inline(never)]
     fn render(
         &mut self,
         platform: &mut impl Platform,
@@ -388,11 +389,13 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         self.store.mark_dirty();
     }
 
+    #[inline(never)]
     fn reset_preferences(&mut self) {
         self.store.prefs = Preferences::defaults();
         self.store.mark_dirty();
     }
 
+    #[inline(never)]
     fn apply_relay(&mut self, command: RelayCommand, evidence: ShutdownEvidence) -> Poll {
         let safe = evidence == ShutdownEvidence::Parked;
         match command {
@@ -439,6 +442,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     }
 }
 
+// Slice equality links a general memcmp on Cortex-M0.
 fn same_frame(frame: &[u8], expected: &[u8]) -> bool {
     frame.len() == expected.len() && frame.iter().zip(expected).all(|(a, b)| a == b)
 }

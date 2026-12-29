@@ -28,18 +28,14 @@ pub enum EepromError {
 
 impl<const N: usize> EepromRegion<N> {
     fn cells(self) -> impl Iterator<Item = Cell> {
-        self.range()
-            .map(|offset| Cell(EEPROM_START + u32::from_ne_bytes(offset.to_ne_bytes())))
+        self.range().map(Cell::at_offset)
     }
 
     /// Read exactly the bytes in this region.
     #[must_use]
     pub fn read(self) -> [u8; N] {
-        let mut bytes = [0; N];
-        for (dst, cell) in bytes.iter_mut().zip(self.cells()) {
-            *dst = cell.read();
-        }
-        bytes
+        let start = self.range().start;
+        core::array::from_fn(|i| Cell::at_offset(start + i).read())
     }
 
     /// Program changed bytes only. An empty region never unlocks the controller.
@@ -61,11 +57,15 @@ impl<const N: usize> EepromRegion<N> {
     }
 }
 
-/// Only constructed by iterating a checked region.
+/// Byte at an offset inside a checked region.
 #[derive(Clone, Copy)]
 struct Cell(u32);
 
 impl Cell {
+    fn at_offset(offset: usize) -> Self {
+        Self(EEPROM_START + u32::from_ne_bytes(offset.to_ne_bytes()))
+    }
+
     fn ptr(self) -> *mut u8 {
         core::ptr::without_provenance_mut(addr_to_usize(self.0))
     }

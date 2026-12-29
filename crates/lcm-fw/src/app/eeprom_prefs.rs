@@ -34,8 +34,7 @@ impl PrefsStore {
         for [record, other] in [[PRIMARY, BACKUP], [BACKUP, PRIMARY]] {
             if let Some(prefs) = platform
                 .read_eeprom(record)
-                .as_ref()
-                .and_then(Preferences::decode)
+                .and_then(|raw| Preferences::decode(&raw))
             {
                 store.prefs = prefs;
                 store.order = [other, record];
@@ -44,8 +43,7 @@ impl PrefsStore {
         }
         let curve = platform
             .read_eeprom(CURVE)
-            .as_ref()
-            .and_then(CustomCurve::decode);
+            .and_then(|raw| CustomCurve::decode(&raw));
         (store, curve)
     }
 

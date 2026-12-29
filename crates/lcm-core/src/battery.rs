@@ -36,7 +36,7 @@ impl CustomCurve {
             _ => return None,
         }
         let mut previous = 3000;
-        for value in upper_mv {
+        for &value in &upper_mv {
             if !(3000..=5000).contains(&value) || value <= previous {
                 return None;
             }

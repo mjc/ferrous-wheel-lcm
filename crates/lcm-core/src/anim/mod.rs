@@ -102,6 +102,11 @@ pub struct Animator {
 
 const BAR_LEN: u8 = BAR_PIXELS.to_le_bytes()[0];
 
+/// Set the whole status bar to a single color.
+pub fn solid_bar(pixels: &mut [[u8; 3]; BAR_PIXELS], color: [u8; 3]) {
+    fill_bar(pixels, BAR_LEN, color);
+}
+
 fn paint(pixels: &mut [[u8; 3]; BAR_PIXELS], color: impl Fn(u8) -> [u8; 3]) {
     for (position, pixel) in (0..BAR_LEN).zip(pixels) {
         *pixel = color(position);
@@ -164,8 +169,8 @@ impl Animator {
         let phase = self.phase;
         self.phase = self.phase.wrapping_add(1);
         match effect {
-            Effect::Off => fill_bar(pixels, BAR_LEN, [0; 3]),
-            Effect::Solid => fill_bar(pixels, BAR_LEN, hsv_to_rgb(hue, intensity)),
+            Effect::Off => solid_bar(pixels, [0; 3]),
+            Effect::Solid => solid_bar(pixels, hsv_to_rgb(hue, intensity)),
             Effect::Battery => fill_bar(pixels, ceil_div_by_10(intensity), [0, intensity, 0]),
             Effect::Breathe => fill_bar(
                 pixels,
@@ -356,7 +361,7 @@ impl Animator {
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         let pulse = scale_u8(intensity, tri_wave(phase));
-        pixels.fill([pulse, 0, 0]);
+        solid_bar(pixels, [pulse, 0, 0]);
     }
 
     /// Render a startup or shutdown sweep with progress clamped to `0..=100`.
@@ -371,7 +376,7 @@ impl Animator {
         let count = ceil_div_by_10(progress.get());
         let color = hsv_to_rgb(hue, intensity);
         match effect {
-            Effect::Off => fill_bar(pixels, BAR_LEN, [0; 3]),
+            Effect::Off => solid_bar(pixels, [0; 3]),
             Effect::Implode => {
                 let start = BAR_PIXELS.saturating_sub(usize::from(count));
                 for (i, pixel) in pixels.iter_mut().enumerate() {
