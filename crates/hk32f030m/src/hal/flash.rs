@@ -79,28 +79,35 @@ pub unsafe fn copy_ramcode() -> RamcodeReady {
 /// readback helper inside a bootloader binary.
 ///
 /// Both the verify entry point and the nested SRAM routine require
-/// [`$crate::MainFlashPage`] and `&RamcodeReady`; no raw-address entry point
-/// is emitted.
+/// [`crate::MainFlashPage`] and `&RamcodeReady`. Invoke this macro in a private
+/// module to keep the page writer and its imports local to the bootloader.
 #[macro_export]
 macro_rules! flash_ramcode {
     () => {
+        use $crate::{
+            MainFlashPage, PAGE_SIZE,
+            hal::{
+                flash::{FlashProgramResult, RamcodeReady},
+                mmio::{addr_to_usize, read, write},
+            },
+            memory::{SRAM_BASE, SRAM_END},
+            regs::{FLASH_CTRL_BASE, IWDG_BASE, IWDG_KEY_RELOAD, flash, iwdg},
+        };
+
         /// Erase, program, and read-back verify one validated 128-byte main-flash page,
         /// distinguishing pre-erase refusal from post-erase failure.
         ///
         /// # Safety
         ///
         /// - `page` proves physical alignment and main-flash bounds only; callers
-        ///   must still prove `page` belongs to an writable app region
+        ///   must still prove `page` belongs to a writable app region
         ///   (never the bootloader).
         /// - `data` must live in SRAM and interrupts must be masked.
-        #[allow(dead_code)]
-        unsafe fn program_and_verify_main_page_status(
-            ready: &$crate::hal::flash::RamcodeReady,
-            page: $crate::MainFlashPage,
-            data: &[u8; $crate::PAGE_SIZE],
-        ) -> $crate::hal::flash::FlashProgramResult {
-            use $crate::hal::flash::FlashProgramResult;
-
+        pub(super) unsafe fn program_and_verify_main_page(
+            ready: &RamcodeReady,
+            page: MainFlashPage,
+            data: &[u8; PAGE_SIZE],
+        ) -> FlashProgramResult {
             // Nested so surrounding firmware code cannot call the SRAM routine directly.
             // SAFETY: copied into executable SRAM (`.ramcode`) before use. This function
             // and inlined helpers must have no calls or constant data references into busy flash,
@@ -108,14 +115,10 @@ macro_rules! flash_ramcode {
             #[inline(never)]
             #[unsafe(link_section = ".ramcode")]
             unsafe fn __hk32_program_ramcode(
-                _ready: &$crate::hal::flash::RamcodeReady,
-                page: $crate::MainFlashPage,
-                data: &[u8; $crate::PAGE_SIZE],
+                _ready: &RamcodeReady,
+                page: MainFlashPage,
+                data: &[u8; PAGE_SIZE],
             ) -> FlashProgramResult {
-                use $crate::hal::mmio::{addr_to_usize, read, write};
-                use $crate::memory::{SRAM_BASE, SRAM_END};
-                use $crate::regs::{FLASH_CTRL_BASE, IWDG_BASE, IWDG_KEY_RELOAD, flash, iwdg};
-
                 const CR: u32 = FLASH_CTRL_BASE + flash::CR;
                 const SR: u32 = FLASH_CTRL_BASE + flash::SR;
                 const IWDG_KR: u32 = IWDG_BASE + iwdg::KR;
@@ -125,7 +128,7 @@ macro_rules! flash_ramcode {
                 // flash programming can never read source bytes from busy main flash.
                 let src_addr = data.as_ptr().addr();
                 if src_addr < addr_to_usize(SRAM_BASE)
-                    || src_addr > addr_to_usize(SRAM_END) - $crate::PAGE_SIZE
+                    || src_addr > addr_to_usize(SRAM_END) - PAGE_SIZE
                 {
                     return FlashProgramResult::RefusedBeforeErase;
                 }
@@ -180,10 +183,10 @@ macro_rules! flash_ramcode {
                             break 'flash FlashProgramResult::FailedAfterErase;
                         }
                         const {
-                            assert!($crate::PAGE_SIZE.is_multiple_of(2));
+                            assert!(PAGE_SIZE.is_multiple_of(2));
                         }
                         let mut offset = 0usize;
-                        while offset < $crate::PAGE_SIZE {
+                        while offset < PAGE_SIZE {
                             write(CR, flash::CR_PG);
                             // SAFETY: `PAGE_SIZE` is even and `offset` advances by 2
                             // while `offset < PAGE_SIZE`, so `offset` and `offset + 1`
@@ -219,7 +222,7 @@ macro_rules! flash_ramcode {
                 }
                 FlashProgramResult::Ok => {}
             }
-            let dest = $crate::hal::mmio::addr_to_usize(page.address());
+            let dest = addr_to_usize(page.address());
             let verified = data.iter().enumerate().all(|(i, byte)| {
                 // SAFETY: programming finished and the target page is readable.
                 unsafe { core::ptr::without_provenance::<u8>(dest + i).read_volatile() == *byte }
@@ -228,25 +231,6 @@ macro_rules! flash_ramcode {
                 FlashProgramResult::Ok
             } else {
                 FlashProgramResult::FailedAfterErase
-            }
-        }
-
-        /// Erase, program, and read-back verify one validated 128-byte main-flash page.
-        ///
-        /// # Safety
-        ///
-        /// Same preconditions as [`program_and_verify_main_page_status`].
-        #[allow(dead_code)]
-        unsafe fn program_and_verify_main_page(
-            ready: &$crate::hal::flash::RamcodeReady,
-            page: $crate::MainFlashPage,
-            data: &[u8; $crate::PAGE_SIZE],
-        ) -> bool {
-            // SAFETY: delegates directly with identical safety invariants.
-            match unsafe { program_and_verify_main_page_status(ready, page, data) } {
-                $crate::hal::flash::FlashProgramResult::Ok => true,
-                $crate::hal::flash::FlashProgramResult::RefusedBeforeErase
-                | $crate::hal::flash::FlashProgramResult::FailedAfterErase => false,
             }
         }
     };

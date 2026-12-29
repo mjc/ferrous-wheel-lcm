@@ -18,7 +18,7 @@ fn main() {}
 mod target {
     use hk32f030m::hal::{
         clock::BootPeripherals,
-        flash::{self, RamcodeReady},
+        flash::{self, FlashProgramResult, RamcodeReady},
         gpio::{self, UnlockedGpio},
         iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
         mmio, system,
@@ -402,12 +402,17 @@ mod target {
     }
 
     hk32f030m::boot_image!(marker = BOOTLOADER_MARKER, entry = bootloader_main);
-    hk32f030m::flash_ramcode!();
+    mod ramcode {
+        hk32f030m::flash_ramcode!();
+    }
 
     #[inline(never)]
     fn replace_page(ramcode: &RamcodeReady, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
         // SAFETY: PageIndex maps only to application pages; RAMcode is resident and IRQs are masked.
-        unsafe { program_and_verify_main_page(ramcode, page.flash_page(), data) }
+        match unsafe { ramcode::program_and_verify_main_page(ramcode, page.flash_page(), data) } {
+            FlashProgramResult::Ok => true,
+            FlashProgramResult::RefusedBeforeErase | FlashProgramResult::FailedAfterErase => false,
+        }
     }
 
     #[inline(always)]
