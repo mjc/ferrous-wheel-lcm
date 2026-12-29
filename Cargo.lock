@@ -1157,6 +1157,7 @@ name = "lcm-bridge"
 version = "0.1.0"
 dependencies = [
  "lcm-protocol",
+ "refloat-protocol",
  "vesc-protocol",
  "vescpkg-build-support",
  "vescpkg-rs",
@@ -1209,6 +1210,7 @@ dependencies = [
  "refloat-protocol",
  "unicorn-engine",
  "vesc-protocol",
+ "vescpkg-rs-units",
 ]
 
 [[package]]

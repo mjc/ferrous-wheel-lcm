@@ -58,7 +58,7 @@ fn framed_imu_suppresses_lifted_light_tracks_side_roll_and_expires_on_miss() {
         ..Mock::default()
     };
     let mut app = App::<lcm_core::PintV, false>::new(&mut p);
-    let payload = imu_payload(0x3fc9_0fdb, 0x3fc9_0fdb);
+    let payload = vesc_protocol::telemetry::encode_imu_roll_pitch(0x3fc9_0fdb, 0x3fc9_0fdb);
     for _ in 0..7 {
         p.reply = Some(parked_frame());
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
@@ -87,14 +87,6 @@ fn framed_imu_suppresses_lifted_light_tracks_side_roll_and_expires_on_miss() {
     }
     assert!(!app.imu.lifted());
     assert!(!app.imu.rolled_on_side());
-}
-fn imu_payload(roll: u32, pitch: u32) -> [u8; 11] {
-    let mut payload = [0; 11];
-    payload[0] = 65;
-    payload[2] = 3;
-    payload[3..7].copy_from_slice(&roll.to_be_bytes());
-    payload[7..11].copy_from_slice(&pitch.to_be_bytes());
-    payload
 }
 
 #[test]

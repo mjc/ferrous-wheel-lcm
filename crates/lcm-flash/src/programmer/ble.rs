@@ -5,11 +5,14 @@ use hk32f030m::PAGE_SIZE;
 use lcm_protocol::update::ImageVersion;
 use lcm_protocol::update::{self, APP_SLOT_SIZE};
 use std::{
+    convert::Infallible,
     thread,
     time::{Duration, Instant},
 };
 use vesc_protocol::{BeWriter, LeReader, LeWriter, wire_enum};
-use vescpkg_client::{DeviceTarget, VescSession, open_vesc_session};
+use vescpkg_client::{
+    AppDataExchangeError, AppDataReply, DeviceTarget, VescSession, open_vesc_session,
+};
 
 const CMD_UPDATE_BEGIN: u8 = 0x30;
 const CMD_UPDATE_PAGE: u8 = 0x31;
@@ -230,10 +233,28 @@ pub fn update(
     bail!("timed out waiting for bootloader CONFIRM over BLE")
 }
 
+fn classify_app_data_reply(expected_opcode: u8, reply: &[u8]) -> AppDataReply<Vec<u8>, Infallible> {
+    if reply.first().copied() == Some(expected_opcode) {
+        AppDataReply::Match(reply.to_vec())
+    } else {
+        AppDataReply::Ignore
+    }
+}
+
 fn exchange(session: &mut VescSession, payload: &[u8]) -> Result<Vec<u8>> {
-    session
-        .app_data_exchange_with_timeout(payload, Duration::from_secs(3))
-        .map_err(|err| anyhow::anyhow!("BLE app-data exchange failed: {err}"))
+    let expected_opcode = payload
+        .first()
+        .copied()
+        .context("BLE app-data request payload must not be empty")?;
+    match session.app_data_exchange_with(payload, Duration::from_secs(3), |reply| {
+        classify_app_data_reply(expected_opcode, reply)
+    }) {
+        Ok(bytes) => Ok(bytes),
+        Err(AppDataExchangeError::Client(err)) => {
+            Err(anyhow::anyhow!("BLE app-data exchange failed: {err}"))
+        }
+        Err(AppDataExchangeError::Rejected(never)) => match never {},
+    }
 }
 
 #[cfg(test)]
@@ -280,5 +301,23 @@ mod update_tests {
         assert_eq!(command[0], CMD_UPDATE_PAGE);
         assert_eq!(command[1], last.as_u8());
         assert_eq!(&command[2..], &data);
+    }
+
+    #[test]
+    fn app_data_reply_classifier_ignores_unmatched_opcodes_and_empty_frames() {
+        assert_eq!(
+            classify_app_data_reply(CMD_UPDATE_STATUS, &[]),
+            AppDataReply::Ignore
+        );
+        // Unrelated app-data traffic (e.g., Refloat notifications) with a different opcode byte.
+        assert_eq!(
+            classify_app_data_reply(CMD_UPDATE_STATUS, &[0x65, 0x01, 0x02]),
+            AppDataReply::Ignore
+        );
+        let reply = [CMD_UPDATE_STATUS, 2, 17, 9];
+        assert_eq!(
+            classify_app_data_reply(CMD_UPDATE_STATUS, &reply),
+            AppDataReply::Match(reply.to_vec())
+        );
     }
 }

@@ -3,6 +3,7 @@
 use core::ops::Range;
 
 use hk32f030m::{FLASH_BASE, FLASH_SIZE, MainFlashPage, PAGE_SIZE, VECTORS_LEN};
+use vesc_protocol::comm::COMM_CUSTOM_APP_DATA;
 
 /// Number of flash pages reserved for bootloader (20 pages = 2,560 B; must be a multiple of 4 for `FLASH_WRPR`).
 pub const BOOTLOADER_PAGES_U8: u8 = 20;
@@ -53,7 +54,7 @@ pub const APP_MARKER: &[u8; 8] = b"PVAPP003";
 /// Application manifest magic.
 pub const MANIFEST_MAGIC: &[u8; 8] = b"PVAPP003";
 /// Wire protocol prefix.
-pub const FRAME_PREFIX: [u8; 5] = [36, 0xf5, b'P', b'V', 3];
+pub const FRAME_PREFIX: [u8; 5] = [COMM_CUSTOM_APP_DATA, 0xf5, b'P', b'V', 3];
 /// Page request frame length.
 pub const REQUEST_LEN: usize = 16;
 /// Page response frame length.
@@ -64,7 +65,7 @@ pub const CONFIRM_LEN: usize = 16;
 pub const REQUEST_PAYLOAD_LEN: usize = 11;
 /// App command to reboot into bootloader recovery.
 pub const ENTER_OTA_FRAME: [u8; 10] = {
-    let mut f = [0, 5, 36, 0xf5, b'P', b'V', 0xfd, 0, 0, 3];
+    let mut f = [0, 5, COMM_CUSTOM_APP_DATA, 0xf5, b'P', b'V', 0xfd, 0, 0, 3];
     assert!(vesc_protocol::seal_short_frame(&mut f));
     f
 };

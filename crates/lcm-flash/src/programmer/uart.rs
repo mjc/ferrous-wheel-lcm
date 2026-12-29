@@ -6,6 +6,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     time::{Duration, Instant},
 };
+use vesc_protocol::ShortFrameDecoder;
 
 const BAUD: u32 = 115_200;
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
@@ -20,26 +21,26 @@ pub fn transfer(
     let version = update::verify_app(image).context("invalid application image")?;
     let sender = Sender::new(*image).context("prepare application sender")?;
     let deadline = Instant::now() + timeout;
-    let mut window = [0u8; update::CONFIRM_LEN];
+    let mut decoder = ShortFrameDecoder::<{ update::CONFIRM_LEN }>::new();
+    let mut byte = [0u8; 1];
     let mut response = [0u8; update::RESPONSE_LEN];
     let mut served_pages = [false; update::APP_SLOT_SIZE / hk32f030m::PAGE_SIZE];
     while Instant::now() < deadline {
-        window.rotate_left(1);
-        match port.read_exact(&mut window[update::CONFIRM_LEN - 1..]) {
+        match port.read_exact(&mut byte) {
             Ok(()) => {}
             Err(err)
                 if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
             {
-                window.fill(0);
+                decoder.reset();
                 continue;
             }
             Err(err) => return Err(err).context("failed reading bootloader request"),
         }
-        let request: &[u8; update::REQUEST_LEN] = &window;
-        if request[0] != 2 || request[1] != 11 {
-            continue;
-        }
-        let Some(payload) = vesc_protocol::parse_short_frame(request) else {
+        let frame = match decoder.push(byte[0]) {
+            Ok(Some(frame)) => frame,
+            Ok(None) | Err(_) => continue,
+        };
+        let Some(payload) = vesc_protocol::parse_short_frame(frame) else {
             continue;
         };
         let Some(event) = update::decode_request_payload(payload) else {
@@ -48,7 +49,6 @@ pub fn transfer(
         match event {
             Message::Confirm { version: confirmed } => {
                 if !served_pages.iter().all(|&sent| sent) {
-                    window.fill(0);
                     continue;
                 }
                 ensure!(
@@ -60,8 +60,10 @@ pub fn transfer(
                 return Ok(());
             }
             Message::Request { page, .. } => {
+                let Ok(request) = <&[u8; update::REQUEST_LEN]>::try_from(frame) else {
+                    continue;
+                };
                 if sender.respond(request, &mut response).unwrap_or(false) {
-                    window.fill(0);
                     port.write_all(&response)
                         .context("failed writing app page response")?;
                     port.flush().context("failed flushing app page response")?;
@@ -183,8 +185,7 @@ mod update_tests {
         }
     }
 
-    #[test]
-    fn update_transfer_exchanges_all_pages_and_verified_confirmation() {
+    fn test_image() -> (update::ImageVersion, [u8; update::APP_SLOT_SIZE]) {
         let mut body = vec![0xff; VECTORS_LEN + 16];
         body[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
         body[4..8].copy_from_slice(
@@ -194,6 +195,12 @@ mod update_tests {
         body[VECTORS_LEN + 8..VECTORS_LEN + 10].copy_from_slice(&[0xfe, 0xe7]);
         let version = update::ImageVersion::try_new(9).unwrap();
         let image = update::package_app(version, &body).unwrap();
+        (version, image)
+    }
+
+    #[test]
+    fn update_transfer_exchanges_all_pages_and_verified_confirmation() {
+        let (version, image) = test_image();
         let request_count = Arc::new(AtomicUsize::new(0));
         let mut noise = VecDeque::new();
         // Inject a corrupt frame, a spoofed Confirm with bad CRC, AND a valid-CRC premature Confirm
@@ -229,5 +236,70 @@ mod update_tests {
             usize::from(update::APP_PAGES_U8) + 1
         );
         // The Installer emits a manifest request, all 107 body requests, then CONFIRM.
+    }
+
+    #[test]
+    fn update_transfer_resyncs_after_embedded_start_bytes_and_timeout() {
+        struct TimeoutBeforeLoopback {
+            prefix: VecDeque<u8>,
+            sent_timeout: bool,
+            inner: Loopback,
+        }
+        impl Read for TimeoutBeforeLoopback {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if !self.prefix.is_empty() {
+                    let count = out.len().min(self.prefix.len());
+                    for byte in &mut out[..count] {
+                        *byte = self.prefix.pop_front().unwrap();
+                    }
+                    return Ok(count);
+                }
+                if !self.sent_timeout {
+                    self.sent_timeout = true;
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                self.inner.read(out)
+            }
+        }
+        impl Write for TimeoutBeforeLoopback {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.inner.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        let (_version, image) = test_image();
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let mut noise = VecDeque::new();
+        // Invalid lengths (0, > CONFIRM_LEN) immediately reset the decoder.
+        noise.extend([0x02, 0x00, 0x02, 0x0c, 0x02, 0xff]);
+        // Valid-length frame missing its 0x03 delimiter: the next request's leading 0x02
+        // triggers InvalidFrame while retaining used = 1 so the request is decoded intact.
+        noise.extend([0x02, 0x05, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x11, 0x22]);
+        let port = TimeoutBeforeLoopback {
+            // Partial frame interrupted by WouldBlock must be discarded by decoder.reset().
+            prefix: VecDeque::from([0x02, 0x0b, 0x24, 0xf5]),
+            sent_timeout: false,
+            inner: Loopback {
+                transfer: Installer::new(None),
+                flash: Flash([0xff; update::APP_SLOT_SIZE]),
+                request: noise,
+                response: Vec::new(),
+                request_count: Arc::clone(&request_count),
+                request_active: false,
+            },
+        };
+        transfer(port, &image, Duration::from_secs(2)).unwrap_or_else(|err| {
+            panic!(
+                "{err}; emitted {} requests",
+                request_count.load(Ordering::Relaxed)
+            )
+        });
+        assert_eq!(
+            request_count.load(Ordering::Relaxed),
+            usize::from(update::APP_PAGES_U8) + 1
+        );
     }
 }

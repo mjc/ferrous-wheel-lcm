@@ -10,7 +10,7 @@ use refloat_protocol::{
     LCM_POLL_HEADER, LcmExtension, LcmPollReply, LcmSample, Relay, encode_lcm_poll_reply,
 };
 use vesc_protocol::comm::COMM_GET_VALUES;
-use vesc_protocol::telemetry::{IMU_ROLL_PITCH_REQUEST, VALUES_REQUEST_FRAME};
+use vesc_protocol::telemetry::{VALUES_REQUEST_FRAME, encode_imu_roll_pitch};
 
 use super::{
     IMU_STALE_MISSES, ImuTracker, STALE_TIMEOUT_TICKS, TelemetryAccess, TelemetryTracker,
@@ -127,14 +127,6 @@ fn vesc_values_payload(fault: u8, erpm: i32, input_centiamps: i32) -> [u8; 54] {
 
 fn disabled_header_payload() -> [u8; 3] {
     LCM_POLL_HEADER
-}
-
-fn imu_payload(roll_bits: u32, pitch_bits: u32) -> [u8; 11] {
-    let mut payload = [0u8; 11];
-    payload[..3].copy_from_slice(&IMU_ROLL_PITCH_REQUEST);
-    payload[3..7].copy_from_slice(&roll_bits.to_be_bytes());
-    payload[7..11].copy_from_slice(&pitch_bits.to_be_bytes());
-    payload
 }
 
 const ZERO_RAD: u32 = 0x0000_0000;
@@ -559,7 +551,7 @@ fn imu_tracker_cadence_retention_rejection_and_expiry() {
     assert!(!imu.rolled_on_side());
 
     // Valid lifted sample (pitch 90, roll 0).
-    let lifted = imu_payload(ZERO_RAD, NINETY_DEG_RAD);
+    let lifted = encode_imu_roll_pitch(ZERO_RAD, NINETY_DEG_RAD);
     imu.observe(Some(&lifted));
     assert!(imu.lifted());
     assert!(!imu.rolled_on_side());
@@ -575,7 +567,7 @@ fn imu_tracker_cadence_retention_rejection_and_expiry() {
     assert!(!imu.rolled_on_side());
 
     // Sustained roll requires 4 valid rolled samples; up to 3 misses preserve dwell.
-    let rolled = imu_payload(NINETY_DEG_RAD, ZERO_RAD);
+    let rolled = encode_imu_roll_pitch(NINETY_DEG_RAD, ZERO_RAD);
     for _ in 0..3 {
         imu.observe(Some(&rolled));
         assert!(!imu.rolled_on_side());
@@ -588,7 +580,7 @@ fn imu_tracker_cadence_retention_rejection_and_expiry() {
     assert!(imu.rolled_on_side());
 
     // Level sample clears roll dwell immediately.
-    let level = imu_payload(ZERO_RAD, ZERO_RAD);
+    let level = encode_imu_roll_pitch(ZERO_RAD, ZERO_RAD);
     imu.observe(Some(&level));
     assert!(!imu.lifted());
     assert!(!imu.rolled_on_side());

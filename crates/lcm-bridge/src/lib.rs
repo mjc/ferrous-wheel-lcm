@@ -281,16 +281,8 @@ mod tests {
             assert_eq!(handle_command(state, &packet, &mut reply), Some(2));
             assert_eq!(&reply[..2], &[CMD_UPDATE_PAGE, page]);
         }
-        let mut crc32 = u32::MAX;
-        for &byte in image {
-            crc32 ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = 0_u32.wrapping_sub(crc32 & 1);
-                crc32 = (crc32 >> 1) ^ (0xedb8_8320 & mask);
-            }
-        }
         let mut arm = [CMD_UPDATE_ARM, 0, 0, 0, 0, 0, 0];
-        arm[1..5].copy_from_slice(&(!crc32).to_le_bytes());
+        arm[1..5].copy_from_slice(&lcm_protocol::update::crc32_ieee(image).to_le_bytes());
         arm[5..7].copy_from_slice(&lcm_protocol::crc(image).to_be_bytes());
         assert_eq!(handle_command(state, &arm, &mut reply), Some(2));
         assert_eq!(&reply[..2], &[CMD_UPDATE_ARM, 0]);
@@ -356,7 +348,7 @@ mod tests {
             Some(2)
         );
         assert_eq!(&reply[..2], &[CMD_UPDATE_ENTER_OTA, 0]);
-        let poll = [2_u8, 1, 4, 0x40, 0x84, 3];
+        let poll = vesc_protocol::telemetry::VALUES_REQUEST_FRAME;
         let mut tx = [0_u8; MAX_TX_CHUNK];
         let mut offset = 0;
         let action = state.process_rx_until_action(&poll, &mut offset, &mut tx);
@@ -400,11 +392,13 @@ mod tests {
         let mut state = BridgeState::new();
         state.set_uart_status(UartStatus::Ready);
         let mut ota_reply = [0_u8; MAX_TX_CHUNK];
-        let payload = [36_u8, 101, 24];
-        let crc = lcm_protocol::crc(&payload).to_be_bytes();
-        let frame = [
-            0x02, 3, payload[0], payload[1], payload[2], crc[0], crc[1], 0x03,
-        ];
+        let mut frame = [0_u8; 8];
+        let frame_len = refloat_protocol::encode_lcm_poll_reply_frame_into(
+            &refloat_protocol::LcmPollReply::Disabled,
+            &mut frame,
+        )
+        .unwrap();
+        assert_eq!(frame_len, frame.len());
         assert!(!state.push_rx_byte(0xff, &mut ota_reply));
         for b in frame {
             assert!(!state.push_rx_byte(b, &mut ota_reply));

@@ -203,7 +203,7 @@ impl Lighting {
                     effective.map_or(prefs.status_brightness, LcmBrightness::status);
                 BaseScene::Effect {
                     effect,
-                    intensity: scale_percent(status_brightness.get()),
+                    intensity: vescpkg_rs_units::percent_to_u8(status_brightness.get()),
                 }
             }
         }
@@ -226,7 +226,7 @@ impl Lighting {
             BaseScene::CriticalBattery { percent } => {
                 self.animator.render_critical_battery_pulse(
                     tick,
-                    scale_percent(percent.get()),
+                    vescpkg_rs_units::percent_to_u8(percent.get()),
                     pixels,
                 );
             }
@@ -341,6 +341,5 @@ fn select_overlay_scene(
     t.fault.map(|code| OverlayScene::Fault { code })
 }
 
-pub(super) fn scale_percent(value: u8) -> u8 {
-    ((u16::from(value.min(100)) * 653) >> 8).to_le_bytes()[0]
-}
+#[cfg(test)]
+pub(super) use vescpkg_rs_units::percent_to_u8 as scale_percent;

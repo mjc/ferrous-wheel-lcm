@@ -22,6 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 lcm-protocol = { path = "../lcm-protocol" }
+refloat-protocol = { workspace = true }
 vesc-protocol = { workspace = true }
 vescpkg-rs = { workspace = true, features = ["macros", "in-place-init", "global-allocator"] }
 

@@ -37,7 +37,8 @@ mod sim {
     };
     use lcm_fw::app::{App, AppAction, Platform};
     use refloat_protocol::{
-        FootpadState, LCM_POLL_HEADER, LcmFlags, LcmPollReply, LcmPollTelemetry,
+        Decivolts, FootpadState, LCM_POLL_HEADER, LcmBrightness, LcmExtension, LcmFlags,
+        LcmPollReply, LcmSample, POLL_FRAME_OVERHEAD, Percent, PitchDegrees, Relay,
         encode_lcm_poll_reply_frame_into,
     };
     use std::io::{self, BufRead, Write};
@@ -46,7 +47,7 @@ mod sim {
     use std::time::Duration;
     use vesc_protocol::comm::COMM_GET_VALUES;
     use vesc_protocol::telemetry::VALUES_REQUEST_FRAME;
-    use vesc_protocol::{parse_short_frame, seal_short_frame};
+    use vesc_protocol::{SHORT_FRAME_OVERHEAD, parse_short_frame, seal_short_frame};
 
     const VESC_VALUES_BODY_LEN: usize = 54;
     const DEFAULT_BRIGHTNESS: [u8; 3] = [85, 25, 100];
@@ -238,19 +239,26 @@ Commands:
                 footpad: FootpadState::from_wire_id(self.pads & 0b11).unwrap_or(FootpadState::None),
                 handtest: self.handtest,
             };
-            let app_data = LcmPollTelemetry {
-                flags: flags.encode(),
-                fault: self.fault,
-                level: self.level,
-                erpm: self.erpm,
-                input_amps: self.input_amps,
-                decivolts: self.decivolts.cast_signed(),
-            }
-            .with_brightness(self.brightness);
-            frame[2] = LCM_POLL_HEADER[0];
-            frame[3..3 + app_data.len()].copy_from_slice(&app_data);
-            let sealed = seal_short_frame(&mut frame);
-            debug_assert!(sealed);
+            let voltage = Decivolts::try_new(self.decivolts)
+                .expect("RefloatSpec decivolts must be in 1..=32767");
+            let brightness = LcmBrightness::parse(self.brightness)
+                .expect("RefloatSpec brightness must be in 0..=100");
+            let sample = LcmSample::try_new(
+                flags,
+                self.fault,
+                self.level,
+                self.erpm,
+                self.input_amps,
+                voltage,
+                LcmExtension::Lighting {
+                    brightness,
+                    relay: Relay::EMPTY,
+                },
+            )
+            .expect("RefloatSpec level must be valid for state");
+            let written =
+                encode_lcm_poll_reply_frame_into(&LcmPollReply::Active(sample), &mut frame);
+            debug_assert_eq!(written, Ok(frame.len()));
             frame
         }
     }
@@ -265,8 +273,10 @@ Commands:
     }
 
     impl VescSpec {
-        pub(crate) fn encode_frame(self) -> [u8; VESC_VALUES_BODY_LEN + 5] {
-            let mut frame = [0u8; VESC_VALUES_BODY_LEN + 5];
+        pub(crate) fn encode_frame(self) -> [u8; VESC_VALUES_BODY_LEN + SHORT_FRAME_OVERHEAD] {
+            // `vesc_protocol::telemetry::Values` keeps `duty_permille` private with no
+            // constructor, so build the 54-byte body directly with SDK command/framing helpers.
+            let mut frame = [0u8; VESC_VALUES_BODY_LEN + SHORT_FRAME_OVERHEAD];
             let body = &mut frame[2..2 + VESC_VALUES_BODY_LEN];
             body[0] = COMM_GET_VALUES;
             let input_centiamps: i32 = if self.erpm.unsigned_abs() > 100 {
@@ -283,8 +293,7 @@ Commands:
             };
             body[21..23].copy_from_slice(&signed_duty_permille.to_be_bytes());
             body[23..27].copy_from_slice(&self.erpm.to_be_bytes());
-            let dv_i16 =
-                i16::try_from(self.decivolts.min(i16::MAX.cast_unsigned())).unwrap_or(i16::MAX);
+            let dv_i16 = i16::try_from(self.decivolts.min(Decivolts::MAX_RAW)).unwrap_or(i16::MAX);
             body[27..29].copy_from_slice(&dv_i16.to_be_bytes());
             body[53] = self.fault;
             let sealed = seal_short_frame(&mut frame);
@@ -294,8 +303,8 @@ Commands:
     }
 
     /// Encode the short Refloat reply announcing the external LCM module is disabled.
-    pub(crate) fn encode_refloat_disabled_frame() -> [u8; 8] {
-        let mut frame = [0u8; 8];
+    pub(crate) fn encode_refloat_disabled_frame() -> [u8; POLL_FRAME_OVERHEAD] {
+        let mut frame = [0u8; POLL_FRAME_OVERHEAD];
         let written = encode_lcm_poll_reply_frame_into(&LcmPollReply::Disabled, &mut frame);
         debug_assert_eq!(written, Ok(frame.len()));
         frame
@@ -511,20 +520,18 @@ Commands:
         let dv = raw
             .parse::<u16>()
             .map_err(|_| format!("invalid voltage '{raw}' (expected 1..=32767 dV)"))?;
-        if dv == 0 || dv > i16::MAX.cast_unsigned() {
-            return Err(format!("voltage {dv} out of range (expected 1..=32767 dV)"));
-        }
-        Ok(dv)
+        Decivolts::try_new(dv)
+            .map(Decivolts::get)
+            .ok_or_else(|| format!("voltage {dv} out of range (expected 1..=32767 dV)"))
     }
 
     fn parse_percent(raw: &str, name: &str) -> Result<u8, String> {
         let pct = raw
             .parse::<u8>()
             .map_err(|_| format!("invalid {name} '{raw}' (expected 0..=100)"))?;
-        if pct > 100 {
-            return Err(format!("{name} {pct} out of range (expected 0..=100)"));
-        }
-        Ok(pct)
+        Percent::try_new(pct)
+            .map(Percent::get)
+            .ok_or_else(|| format!("{name} {pct} out of range (expected 0..=100)"))
     }
 
     fn parse_bool_flag(raw: &str, name: &str) -> Result<bool, String> {
@@ -564,21 +571,21 @@ Commands:
                             let parsed = val
                                 .parse::<u8>()
                                 .map_err(|_| format!("invalid pads '{val}' (expected 0..=3)"))?;
-                            if parsed > 3 {
-                                return Err(format!("pads {parsed} out of range (expected 0..=3)"));
-                            }
-                            pads = parsed;
+                            pads = FootpadState::from_wire_id(parsed)
+                                .map(FootpadState::id)
+                                .ok_or_else(|| {
+                                    format!("pads {parsed} out of range (expected 0..=3)")
+                                })?;
                         }
                         "pitch" => {
                             let parsed = val
                                 .parse::<u8>()
                                 .map_err(|_| format!("invalid pitch '{val}' (expected 0..=180)"))?;
-                            if parsed > 180 {
-                                return Err(format!(
-                                    "pitch {parsed} out of range (expected 0..=180)"
-                                ));
-                            }
-                            pitch = parsed;
+                            pitch = PitchDegrees::try_new(parsed)
+                                .map(PitchDegrees::get)
+                                .ok_or_else(|| {
+                                    format!("pitch {parsed} out of range (expected 0..=180)")
+                                })?;
                         }
                         other => return Err(format!("unknown park parameter '{other}'")),
                     }

@@ -409,14 +409,9 @@ impl BridgeState {
 }
 
 fn is_app_poll_frame(frame: &[u8]) -> bool {
-    let Some((&3, body)) = frame.split_last() else {
+    let Some(payload) = vesc_protocol::parse_short_frame(frame) else {
         return false;
     };
-    if let [2, 1, 4, _, _] = body {
-        return true;
-    }
-    if let [2, _, 36, 101, 24, ..] = body {
-        return true;
-    }
-    false
+    payload == [vesc_protocol::comm::COMM_GET_VALUES]
+        || payload.starts_with(&refloat_protocol::LCM_POLL_HEADER)
 }
