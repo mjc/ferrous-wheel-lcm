@@ -5,7 +5,7 @@
 mod tests;
 
 use lcm_core::{
-    Percent,
+    FootpadState, Percent,
     prefs::{AnimSlot, Preferences},
 };
 
@@ -96,12 +96,8 @@ impl MenuCategory {
 pub struct MenuInput {
     /// A completed single click, used to enter or advance the menu.
     pub click: bool,
-    /// Left footpad contact; decrements the selected setting.
-    pub left_pad: bool,
-    /// Right footpad contact; increments the selected setting.
-    pub right_pad: bool,
-    /// True only when the application has fresh evidence that the board is safely parked.
-    pub parked: bool,
+    /// Contacts from a fresh stationary sample. Missing evidence closes the menu.
+    pub stationary_pads: Option<FootpadState>,
 }
 
 /// Sound or interaction hint for the caller.
@@ -152,11 +148,11 @@ enum PadDir {
 }
 
 impl PadDir {
-    const fn from_pads(left: bool, right: bool) -> Self {
-        match (left, right) {
-            (true, false) => Self::Left,
-            (false, true) => Self::Right,
-            (false, false) | (true, true) => Self::None,
+    const fn from_pads(pads: FootpadState) -> Self {
+        match pads {
+            FootpadState::Left => Self::Left,
+            FootpadState::Right => Self::Right,
+            FootpadState::None | FootpadState::Both => Self::None,
         }
     }
 }
@@ -214,7 +210,7 @@ impl SettingsMenu {
 
     /// Update menu state and mutate validated persistent preferences directly.
     pub fn update(&mut self, prefs: &mut Preferences, input: MenuInput) -> MenuOutcome {
-        if !input.parked {
+        let Some(pads) = input.stationary_pads else {
             let was_open = self.is_active();
             self.state = MenuState::Closed;
             return MenuOutcome {
@@ -222,8 +218,8 @@ impl SettingsMenu {
                 dirty: false,
                 feedback: was_open.then_some(MenuFeedback::Exit),
             };
-        }
-        let pad = PadDir::from_pads(input.left_pad, input.right_pad);
+        };
+        let pad = PadDir::from_pads(pads);
         let (mut category, mut idle_ticks, mut last_pad, mut pad_hold_ticks) = match self.state {
             MenuState::Closed => {
                 if input.click {

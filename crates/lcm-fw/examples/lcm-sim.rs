@@ -373,9 +373,6 @@ Commands:
         fn button_pressed(&self) -> bool {
             self.button
         }
-        fn footpads(&self) -> (bool, bool) {
-            (false, false)
-        }
         type WriteError = ();
         fn read_eeprom<const N: usize>(&mut self, _: EepromRegion<N>) -> Option<[u8; N]> {
             None

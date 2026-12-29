@@ -75,9 +75,6 @@ impl Platform for Mock {
     fn button_pressed(&self) -> bool {
         self.button
     }
-    fn footpads(&self) -> (bool, bool) {
-        (false, false)
-    }
     fn enter_ota(&mut self) {}
     fn power_off(&mut self) -> ! {
         loop {

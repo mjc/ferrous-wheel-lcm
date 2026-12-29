@@ -77,8 +77,6 @@ pub trait Platform {
     ) -> Result<(), Self::WriteError>;
     /// Read normalized active-low button state.
     fn button_pressed(&self) -> bool;
-    /// Read local left and right footpad state.
-    fn footpads(&self) -> (bool, bool);
     /// Drain UART and reset into bootloader.
     fn enter_ota(&mut self);
     /// Turn off PWM and release the power latch permanently.
@@ -186,7 +184,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         }
 
         let gesture = self.gestures.sample(pressed).event;
-        let input = self.telemetry.fresh_input(|| platform.footpads());
+        let input = self.telemetry.fresh_input();
         let safe = input.access.allows_parked_actions();
         let mode = if !self.store.prefs.idle_timeout_enabled {
             IdleMode::Active
@@ -220,7 +218,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             return AppAction::Shutdown;
         }
         let duty = if self.store.prefs.enable_duty_alerts {
-            self.telemetry.current().map_or(0, |t| match t.motion {
+            current.map_or(0, |t| match t.motion {
                 Motion::Riding { duty, .. } => duty,
                 Motion::Parked { .. } => 0,
             })
@@ -240,9 +238,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 && match mode {
                     IdleMode::ShuttingDown => self.tick & 4 == 0,
                     IdleMode::Off => false,
-                    IdleMode::Active | IdleMode::Parked | IdleMode::Dozing => {
-                        self.telemetry.current().is_some()
-                    }
+                    IdleMode::Active | IdleMode::Parked | IdleMode::Dozing => current.is_some(),
                 },
         );
         self.store.flush(platform);
@@ -265,8 +261,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         input: FreshInput,
     ) -> (Option<ToneId>, MenuStatus) {
         let safe = input.access.allows_parked_actions();
-        let menu_parked = input.access.allows_menu();
-        let (left, right) = input.pads;
+        let stationary_pads = input.access.stationary_pads();
         let mut tone = None;
         let mut menu_status = MenuStatus::Closed;
         match gesture {
@@ -298,7 +293,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                     ToneId::MuteOff
                 });
             }
-            Some(GestureEvent::QuadClick) if menu_parked => {
+            Some(GestureEvent::QuadClick) if stationary_pads.is_some() => {
                 if self.menu.is_active() {
                     self.menu.close();
                 } else {
@@ -306,9 +301,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                         &mut self.store.prefs,
                         MenuInput {
                             click: true,
-                            left_pad: left,
-                            right_pad: right,
-                            parked: true,
+                            stationary_pads,
                         },
                     );
                 }
@@ -332,9 +325,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 &mut self.store.prefs,
                 MenuInput {
                     click: gesture == Some(GestureEvent::SingleClick),
-                    left_pad: left,
-                    right_pad: right,
-                    parked: menu_parked,
+                    stationary_pads,
                 },
             );
             menu_status = out.status;

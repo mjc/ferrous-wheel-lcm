@@ -2,7 +2,7 @@ use super::*;
 use lcm_core::{anim::Effect, prefs::HeadlightPreset};
 fn parked() -> MenuInput {
     MenuInput {
-        parked: true,
+        stationary_pads: Some(FootpadState::None),
         ..MenuInput::default()
     }
 }
@@ -25,8 +25,7 @@ fn requires_parked_and_opens_on_click() {
         &mut p,
         MenuInput {
             click: true,
-            parked: true,
-            ..MenuInput::default()
+            ..parked()
         },
     );
     assert_eq!(out.feedback, Some(MenuFeedback::Enter));
@@ -46,8 +45,7 @@ fn click_advances_and_right_pad_edits() {
         &mut p,
         MenuInput {
             click: true,
-            parked: true,
-            ..MenuInput::default()
+            ..parked()
         },
     );
     let out = m.update(
@@ -67,7 +65,7 @@ fn click_advances_and_right_pad_edits() {
     let _ = m.update(
         &mut p,
         MenuInput {
-            right_pad: true,
+            stationary_pads: Some(FootpadState::Right),
             ..parked()
         },
     );
@@ -91,8 +89,7 @@ fn unsafe_motion_exits_and_timeout_exits() {
         &mut p,
         MenuInput {
             click: true,
-            parked: true,
-            ..MenuInput::default()
+            ..parked()
         },
     );
     assert_eq!(
@@ -103,8 +100,7 @@ fn unsafe_motion_exits_and_timeout_exits() {
         &mut p,
         MenuInput {
             click: true,
-            parked: true,
-            ..MenuInput::default()
+            ..parked()
         },
     );
     let mut out = MenuOutcome::default();
@@ -122,15 +118,13 @@ fn both_pads_do_not_change_setting() {
         &mut p,
         MenuInput {
             click: true,
-            parked: true,
-            ..MenuInput::default()
+            ..parked()
         },
     );
     let out = m.update(
         &mut p,
         MenuInput {
-            left_pad: true,
-            right_pad: true,
+            stationary_pads: Some(FootpadState::Both),
             ..parked()
         },
     );
@@ -146,8 +140,7 @@ fn held_pad_does_not_spam_boolean_toggles_and_rate_limits_continuous_values() {
         &mut p,
         MenuInput {
             click: true,
-            parked: true,
-            ..MenuInput::default()
+            ..parked()
         },
     );
     // Holding right pad across 12 ticks must only change HeadlightPreset ONCE (on rising edge).
@@ -156,7 +149,7 @@ fn held_pad_does_not_spam_boolean_toggles_and_rate_limits_continuous_values() {
         if m.update(
             &mut p,
             MenuInput {
-                right_pad: true,
+                stationary_pads: Some(FootpadState::Right),
                 ..parked()
             },
         )
@@ -181,7 +174,7 @@ fn held_pad_does_not_spam_boolean_toggles_and_rate_limits_continuous_values() {
         if m.update(
             &mut p,
             MenuInput {
-                right_pad: true,
+                stationary_pads: Some(FootpadState::Right),
                 ..parked()
             },
         )

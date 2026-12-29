@@ -1,16 +1,15 @@
 extern crate std;
 
-use core::cell::Cell;
 use core::num::NonZeroU8;
 
 use lcm_core::{
-    relay::RelayCommand, Board, Decivolts, FootpadState, LcmBrightness, Motion, Percent,
-    RefloatFlags, RefloatState, Source, Telemetry,
+    Board, Decivolts, FootpadState, LcmBrightness, Motion, Percent, RefloatFlags, RefloatState,
+    Source, Telemetry, relay::RelayCommand,
 };
 
 use super::{
-    is_disabled_refloat, ImuTracker, TelemetryAccess, TelemetryTracker, IMU_STALE_MISSES,
-    STALE_TIMEOUT_TICKS,
+    IMU_STALE_MISSES, ImuTracker, STALE_TIMEOUT_TICKS, TelemetryAccess, TelemetryTracker,
+    is_disabled_refloat,
 };
 use crate::power::ShutdownEvidence;
 
@@ -160,37 +159,35 @@ fn enter_vesc_fallback(tracker: &mut TelemetryTracker) {
 #[test]
 fn telemetry_access_predicates_match_contract() {
     assert!(!TelemetryAccess::Unsafe.allows_parked_actions());
-    assert!(!TelemetryAccess::Unsafe.allows_menu());
-
-    assert!(!TelemetryAccess::StationaryPadsActive.allows_parked_actions());
-    assert!(TelemetryAccess::StationaryPadsActive.allows_menu());
-
-    assert!(TelemetryAccess::SafeParked.allows_parked_actions());
-    assert!(TelemetryAccess::SafeParked.allows_menu());
+    assert_eq!(TelemetryAccess::Unsafe.stationary_pads(), None);
+    for pads in [
+        FootpadState::None,
+        FootpadState::Left,
+        FootpadState::Right,
+        FootpadState::Both,
+    ] {
+        let access = TelemetryAccess::Stationary(pads);
+        assert_eq!(access.stationary_pads(), Some(pads));
+        assert_eq!(access.allows_parked_actions(), pads == FootpadState::None);
+    }
 }
 
 #[test]
-fn initial_state_is_unavailable_uses_fallback_pads_and_allows_only_bench_ota() {
+fn initial_state_is_unavailable_and_allows_only_bench_ota() {
     let tracker = TelemetryTracker::new();
     assert_eq!(tracker.current(), None);
     assert_eq!(tracker.fresh_current(), None);
     assert!(!tracker.allows_enter_ota::<false>());
     assert!(tracker.allows_enter_ota::<true>());
 
-    let fallback_called = Cell::new(false);
-    let input = tracker.fresh_input(|| {
-        fallback_called.set(true);
-        (true, false)
-    });
-    assert!(fallback_called.get());
+    let input = tracker.fresh_input();
     assert_eq!(input.access, TelemetryAccess::Unsafe);
     assert!(!input.locked);
     assert!(!input.fault);
-    assert_eq!(input.pads, (true, false));
 }
 
 #[test]
-fn fresh_input_maps_parked_pads_riding_fault_and_relay_without_fallback() {
+fn fresh_input_maps_parked_pads_riding_fault_and_relay() {
     let mut tracker = TelemetryTracker::new();
     let brightness = LcmBrightness::new(
         Percent::try_new(80).unwrap(),
@@ -211,27 +208,24 @@ fn fresh_input_maps_parked_pads_riding_fault_and_relay_without_fallback() {
     assert!(tracker.allows_enter_ota::<false>());
     assert!(tracker.allows_enter_ota::<true>());
 
-    let input = tracker.fresh_input(|| panic!("fallback must not run on fresh telemetry"));
-    assert_eq!(input.access, TelemetryAccess::SafeParked);
+    let input = tracker.fresh_input();
+    assert_eq!(
+        input.access,
+        TelemetryAccess::Stationary(FootpadState::None)
+    );
     assert!(!input.locked);
     assert!(!input.fault);
-    assert_eq!(input.pads, (false, false));
 
-    for (pad_state, expected_tuple) in [
-        (FootpadState::Left, (true, false)),
-        (FootpadState::Right, (false, true)),
-        (FootpadState::Both, (true, true)),
-    ] {
+    for pad_state in [FootpadState::Left, FootpadState::Right, FootpadState::Both] {
         let payload = pads_payload(pad_state);
         assert_eq!(
             poll_refloat(&mut tracker, &payload),
             (ShutdownEvidence::Unsafe, None)
         );
-        let input = tracker.fresh_input(|| panic!("fallback must not run on fresh telemetry"));
-        assert_eq!(input.access, TelemetryAccess::StationaryPadsActive);
+        let input = tracker.fresh_input();
+        assert_eq!(input.access, TelemetryAccess::Stationary(pad_state));
         assert!(!input.locked);
         assert!(!input.fault);
-        assert_eq!(input.pads, expected_tuple);
         assert!(!tracker.allows_enter_ota::<false>());
         assert!(!tracker.allows_enter_ota::<true>());
     }
@@ -241,11 +235,10 @@ fn fresh_input_maps_parked_pads_riding_fault_and_relay_without_fallback() {
         poll_refloat(&mut tracker, &riding),
         (ShutdownEvidence::Unsafe, None)
     );
-    let input = tracker.fresh_input(|| panic!("fallback must not run on fresh telemetry"));
+    let input = tracker.fresh_input();
     assert_eq!(input.access, TelemetryAccess::Unsafe);
     assert!(!input.locked);
     assert!(input.fault);
-    assert_eq!(input.pads, (false, false));
     assert!(!tracker.allows_enter_ota::<false>());
     assert!(!tracker.allows_enter_ota::<true>());
 }
@@ -261,10 +254,9 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
         poll_refloat(&mut tracker, &handtest[..len]),
         (ShutdownEvidence::Unsafe, None)
     );
-    let input = tracker.fresh_input(|| (true, true));
+    let input = tracker.fresh_input();
     assert_eq!(input.access, TelemetryAccess::Unsafe);
     assert!(!input.locked);
-    assert_eq!(input.pads, (false, false));
     assert!(!tracker.allows_enter_ota::<true>());
 
     // Active Refloat sample carrying RefloatState::Disabled reports locked=true.
@@ -282,12 +274,12 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
             ShutdownEvidence::Unsafe
         }
     );
-    let input = tracker.fresh_input(|| (true, true));
+    let input = tracker.fresh_input();
     assert!(input.locked);
     assert_eq!(
         input.access,
         if expected_parked {
-            TelemetryAccess::SafeParked
+            TelemetryAccess::Stationary(FootpadState::None)
         } else {
             TelemetryAccess::Unsafe
         }
@@ -363,11 +355,10 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     let sample = tracker.fresh_current().expect("vesc fallback sample");
     assert_eq!(sample.source, Source::Vesc);
     assert_eq!(sample.fault, NonZeroU8::new(3));
-    let input = tracker.fresh_input(|| (true, true));
+    let input = tracker.fresh_input();
     assert_eq!(input.access, TelemetryAccess::Unsafe);
     assert!(!input.locked);
     assert!(input.fault);
-    assert_eq!(input.pads, (false, false));
     // VESC fallback is unsafe, setting sticky bench riding guard.
     assert!(!tracker.allows_enter_ota::<false>());
     assert!(!tracker.allows_enter_ota::<true>());
@@ -393,16 +384,10 @@ fn stale_expiry_retains_cached_until_timeout_and_never_wraps() {
     assert_eq!(tracker.fresh_current(), None);
     assert_eq!(tracker.current(), expected);
 
-    let fallback_called = Cell::new(false);
-    let input = tracker.fresh_input(|| {
-        fallback_called.set(true);
-        (false, true)
-    });
-    assert!(fallback_called.get());
+    let input = tracker.fresh_input();
     assert_eq!(input.access, TelemetryAccess::Unsafe);
     assert!(!input.locked);
     assert!(!input.fault);
-    assert_eq!(input.pads, (false, true));
 
     // Misses #2 through STALE_TIMEOUT_TICKS - 1 retain cached telemetry.
     for _ in 1..usize::from(STALE_TIMEOUT_TICKS - 1) {

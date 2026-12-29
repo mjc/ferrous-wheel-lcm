@@ -3,9 +3,9 @@
 use core::num::NonZeroU8;
 
 use lcm_core::{
+    Board, FootpadState, Link, Source, Telemetry,
     imu::{ImuOrientation, ImuSample},
     relay::RelayCommand,
-    Board, FootpadState, Link, Source, Telemetry,
 };
 
 use super::STALE_TIMEOUT_TICKS;
@@ -23,41 +23,38 @@ const _: () = {
 pub(super) enum TelemetryAccess {
     /// Missing, stale, VESC fallback, or non-stationary Refloat reading.
     Unsafe,
-    /// Fresh stationary Refloat reading with footpad contact (menu allowed).
-    StationaryPadsActive,
-    /// Fresh stationary Refloat reading with clear footpads (menu and parked shortcuts allowed).
-    SafeParked,
+    /// A fresh, stationary sample carries the original contact state.
+    Stationary(FootpadState),
 }
 
 impl TelemetryAccess {
     const fn classify(telemetry: Telemetry) -> Self {
-        if !telemetry.is_stationary_for_menu() {
-            Self::Unsafe
-        } else if telemetry.pads.is_clear() {
-            Self::SafeParked
+        if telemetry.is_stationary_for_menu() {
+            Self::Stationary(telemetry.pads)
         } else {
-            Self::StationaryPadsActive
+            Self::Unsafe
         }
     }
 
-    const fn shutdown_evidence(self) -> ShutdownEvidence {
+    pub(super) const fn stationary_pads(self) -> Option<FootpadState> {
         match self {
-            Self::SafeParked => ShutdownEvidence::Parked,
-            Self::StationaryPadsActive | Self::Unsafe => ShutdownEvidence::Unsafe,
+            Self::Stationary(pads) => Some(pads),
+            Self::Unsafe => None,
         }
     }
 
     pub(super) const fn allows_parked_actions(self) -> bool {
         match self {
-            Self::SafeParked => true,
-            Self::Unsafe | Self::StationaryPadsActive => false,
+            Self::Stationary(pads) => pads.is_clear(),
+            Self::Unsafe => false,
         }
     }
 
-    pub(super) const fn allows_menu(self) -> bool {
-        match self {
-            Self::StationaryPadsActive | Self::SafeParked => true,
-            Self::Unsafe => false,
+    const fn shutdown_evidence(self) -> ShutdownEvidence {
+        if self.allows_parked_actions() {
+            ShutdownEvidence::Parked
+        } else {
+            ShutdownEvidence::Unsafe
         }
     }
 }
@@ -72,11 +69,10 @@ enum BenchOtaGuard {
 
 impl BenchOtaGuard {
     const fn from_access(access: TelemetryAccess) -> Self {
-        match access {
-            TelemetryAccess::SafeParked => Self::Clear,
-            TelemetryAccess::StationaryPadsActive | TelemetryAccess::Unsafe => {
-                Self::BlockedUntilParked
-            }
+        if access.allows_parked_actions() {
+            Self::Clear
+        } else {
+            Self::BlockedUntilParked
         }
     }
 
@@ -130,7 +126,6 @@ pub(super) struct FreshInput {
     pub(super) access: TelemetryAccess,
     pub(super) locked: bool,
     pub(super) fault: bool,
-    pub(super) pads: (bool, bool),
 }
 
 /// Freshness-tracked Refloat/VESC telemetry with sticky bench-OTA riding guard.
@@ -165,6 +160,7 @@ impl TelemetryTracker {
         self.current
     }
 
+    #[cfg(test)]
     pub(super) const fn fresh_current(&self) -> Option<Telemetry> {
         match self.freshness {
             SampleFreshness::Fresh(_) => self.current,
@@ -172,43 +168,31 @@ impl TelemetryTracker {
         }
     }
 
-    pub(super) fn fresh_input(&self, fallback_pads: impl FnOnce() -> (bool, bool)) -> FreshInput {
+    pub(super) fn fresh_input(&self) -> FreshInput {
         match (self.freshness, self.current) {
-            (SampleFreshness::Fresh(access), Some(t)) => {
-                let pads = match t.pads {
-                    FootpadState::None => (false, false),
-                    FootpadState::Left => (true, false),
-                    FootpadState::Right => (false, true),
-                    FootpadState::Both => (true, true),
-                };
-                FreshInput {
-                    access,
-                    locked: is_disabled_refloat(t),
-                    fault: t.fault.is_some(),
-                    pads,
-                }
-            }
+            (SampleFreshness::Fresh(access), Some(t)) => FreshInput {
+                access,
+                locked: is_disabled_refloat(t),
+                fault: t.fault.is_some(),
+            },
             (SampleFreshness::Fresh(_), None)
             | (SampleFreshness::Cached(_) | SampleFreshness::Unavailable, _) => FreshInput {
                 access: TelemetryAccess::Unsafe,
                 locked: false,
                 fault: false,
-                pads: fallback_pads(),
             },
         }
     }
 
     /// Return whether an OTA control frame may be accepted right now.
     pub(super) fn allows_enter_ota<const BENCH_OTA: bool>(&self) -> bool {
-        let fresh_parked = match self.freshness {
-            SampleFreshness::Fresh(TelemetryAccess::SafeParked) => true,
-            SampleFreshness::Fresh(
-                TelemetryAccess::StationaryPadsActive | TelemetryAccess::Unsafe,
-            )
-            | SampleFreshness::Cached(_)
-            | SampleFreshness::Unavailable => false,
-        };
-        fresh_parked || (BENCH_OTA && self.guard.allows_bench_ota())
+        if BENCH_OTA {
+            return self.guard.allows_bench_ota();
+        }
+        match self.freshness {
+            SampleFreshness::Fresh(access) => access.allows_parked_actions(),
+            SampleFreshness::Cached(_) | SampleFreshness::Unavailable => false,
+        }
     }
 
     /// Ingest one non-IMU poll payload, returning shutdown evidence and any relay command.

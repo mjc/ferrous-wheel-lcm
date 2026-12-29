@@ -82,10 +82,6 @@ impl Platform for BoardPlatform {
         PowerButton::default().is_active()
     }
 
-    fn footpads(&self) -> (bool, bool) {
-        (false, false)
-    }
-
     fn enter_ota(&mut self) {
         self.clock.tick.delay_ms(2);
         system::sys_reset()
