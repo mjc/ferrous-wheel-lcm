@@ -6,14 +6,12 @@ use core::num::NonZeroU8;
 use crate::{
     app::{LOOP_DELAY_MS, SHUTDOWN_CHIRP_MS, STALE_TIMEOUT_TICKS},
     buzzer::{BuzzerEngine, ToneId},
-    charging::{ChargeConfig, ChargeMonitor, ChargeState},
     input::{GestureEvent, GestureRecognizer},
     menu::{MenuFeedback, MenuInput, MenuStatus, SettingsMenu},
     power::{IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
 };
 use lcm_core::{
-    Board, BoardProfile, Display, FootpadState, Headlight, LcmBrightness, Link, Motion, Percent,
-    Source, Telemetry,
+    BoardProfile, Display, FootpadState, Headlight, LcmBrightness, Link, Motion, Source, Telemetry,
     anim::{Animator, Effect, hsv_to_rgb, scale_u8, tri_wave},
     battery::{BatteryAlert, BatteryEstimator, CustomCurve},
     fader::{BrightnessTracker, HeadlightFader},
@@ -50,12 +48,8 @@ pub trait FullPlatform {
     fn set_status_led(&mut self, on: bool);
     /// Delay the foreground loop.
     fn delay_ms(&mut self, ms: u32);
-    /// Transmit a complete pre-sealed UART frame.
-    fn send_uart_frame(&mut self, frame: &[u8]);
     /// Write ten RGB status pixels.
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]);
-    /// Read charge and battery ADC channels without driving PC5.
-    fn read_adc_channels(&mut self) -> Option<(u16, u16)>;
     /// Read an EEPROM range.
     fn read_eeprom(&mut self, offset: u16, bytes: &mut [u8]) -> bool;
     /// Write an EEPROM range.
@@ -112,13 +106,6 @@ const _: () = {
     assert!(CURVE_EEPROM_OFFSET == 128);
 };
 
-const fn supports_charge_reporting(board: Board) -> bool {
-    match board {
-        Board::Adv2 | Board::AdvDg40 | Board::AdvP42a => true,
-        Board::PintV | Board::Gtv | Board::Xrv => false,
-    }
-}
-
 /// Combined Stage 1 + user application state machine.
 pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
     _board: core::marker::PhantomData<B>,
@@ -137,7 +124,6 @@ pub struct FullApp<B: BoardProfile, const BENCH_OTA: bool> {
     idle: IdleTimer,
     shutdown: Shutdown,
     buzzer: BuzzerEngine,
-    charging: ChargeMonitor,
     orientation: ImuOrientation,
     telemetry: Option<Telemetry>,
     telemetry_misses: u8,
@@ -199,11 +185,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             idle: IdleTimer::new(),
             shutdown: Shutdown::default(),
             buzzer: BuzzerEngine::new(),
-            charging: ChargeMonitor::new(if B::BOARD == Board::Adv2 {
-                ChargeConfig::adv2_bms()
-            } else {
-                ChargeConfig::adv_analog()
-            }),
             orientation: ImuOrientation::default(),
             telemetry: None,
             telemetry_misses: STALE_TIMEOUT_TICKS,
@@ -472,21 +453,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             };
         }
 
-        // Gate Refloat charging reporting strictly to boards with validated analog/BMS
-        // charge-sense hardware (matching Floatwheel task.c); PintV/GTV/XRV stay NotCharging.
-        let charge_state = if supports_charge_reporting(B::BOARD) {
-            if let Some((charge_adc, batt_adc)) = platform.read_adc_channels() {
-                let sample = self.charging.sample(charge_adc, batt_adc);
-                if let Some(frame) = sample.report {
-                    platform.send_uart_frame(&frame);
-                }
-                sample.state
-            } else {
-                ChargeState::NotCharging
-            }
-        } else {
-            ChargeState::NotCharging
-        };
         let mut pixels = [[0; 3]; 10];
         if let Some(t) = self.telemetry {
             let lights = self.display.render(B::BOARD, &t);
@@ -514,71 +480,63 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
                 t.input_centiamps,
                 self.curve.as_ref(),
             );
-            match charge_state {
-                ChargeState::Charging { percent, .. } => {
-                    self.animator
-                        .render_charging(percent, self.tick, 255, &mut pixels)
-                }
-                ChargeState::Charged => {
-                    self.animator
-                        .render_charging(Percent::MAX, self.tick, 255, &mut pixels)
-                }
-                ChargeState::NotCharging if estimate.alert == BatteryAlert::Critical => {
-                    self.animator.render_critical_battery_pulse(
-                        self.tick,
-                        scale_percent(estimate.percent.get()),
-                        &mut pixels,
-                    )
-                }
-                ChargeState::NotCharging if self.preview != 0 => {
-                    self.animator.render_preset_preview(
-                        self.prefs.headlight_preset,
-                        self.preview.saturating_mul(21),
-                        &mut pixels,
-                    );
-                    self.preview -= 1;
-                }
-                ChargeState::NotCharging
-                    if let Source::Refloat {
-                        state: lcm_core::RefloatState::Disabled,
-                        ..
-                    } = t.source =>
-                {
-                    self.animator.render_lock_breathe(96, &mut pixels)
-                }
-                ChargeState::NotCharging => {
-                    pixels = lights.pixels;
-                    let high_duty = match t.motion {
-                        Motion::Riding { duty, .. } => duty >= HIGH_DUTY_DISPLAY_PCT,
-                        Motion::Parked { .. } => false,
-                    };
-                    let preserve_status_bar = t.pads != FootpadState::None || high_duty;
-                    if !self.prefs.enable_status_leds && !preserve_status_bar {
-                        pixels = [[0; 3]; 10];
-                    } else if !preserve_status_bar {
-                        let slot = if self.tick == 1 {
-                            AnimSlot::Boot
-                        } else {
-                            match mode {
-                                IdleMode::Dozing => AnimSlot::Doze,
-                                IdleMode::ShuttingDown | IdleMode::Off => AnimSlot::Shutdown,
-                                IdleMode::Active | IdleMode::Default if safe => AnimSlot::Idle,
-                                IdleMode::Active | IdleMode::Default => AnimSlot::Ride,
-                            }
-                        };
-                        let effect: Effect = self.prefs.animation(slot);
-                        if effect != Effect::Battery {
-                            let status_brightness = effective
-                                .map_or(self.prefs.status_brightness, LcmBrightness::status);
-                            let intensity = scale_percent(status_brightness.get());
-                            render_selected_effect(
-                                effect,
-                                self.prefs.personal_color_hue,
-                                intensity,
-                                self.tick,
-                                &mut pixels,
-                            );
+            let refloat_charging = match t.source {
+                Source::Refloat {
+                    state: lcm_core::RefloatState::Charging,
+                    ..
+                } => true,
+                Source::Refloat { .. } | Source::Vesc => false,
+            };
+            if refloat_charging {
+                self.animator
+                    .render_charging(estimate.percent, self.tick, 255, &mut pixels);
+            } else if estimate.alert == BatteryAlert::Critical {
+                self.animator.render_critical_battery_pulse(
+                    self.tick,
+                    scale_percent(estimate.percent.get()),
+                    &mut pixels,
+                );
+            } else if self.preview != 0 {
+                self.animator.render_preset_preview(
+                    self.prefs.headlight_preset,
+                    self.preview.saturating_mul(21),
+                    &mut pixels,
+                );
+                self.preview -= 1;
+            } else if is_disabled_refloat(t) {
+                self.animator.render_lock_breathe(96, &mut pixels);
+            } else {
+                pixels = lights.pixels;
+                let high_duty = match t.motion {
+                    Motion::Riding { duty, .. } => duty >= HIGH_DUTY_DISPLAY_PCT,
+                    Motion::Parked { .. } => false,
+                };
+                let preserve_status_bar = t.pads != FootpadState::None || high_duty;
+                if !self.prefs.enable_status_leds && !preserve_status_bar {
+                    pixels = [[0; 3]; 10];
+                } else if !preserve_status_bar {
+                    let slot = if self.tick == 1 {
+                        AnimSlot::Boot
+                    } else {
+                        match mode {
+                            IdleMode::Dozing => AnimSlot::Doze,
+                            IdleMode::ShuttingDown | IdleMode::Off => AnimSlot::Shutdown,
+                            IdleMode::Active | IdleMode::Default if safe => AnimSlot::Idle,
+                            IdleMode::Active | IdleMode::Default => AnimSlot::Ride,
                         }
+                    };
+                    let effect: Effect = self.prefs.animation(slot);
+                    if effect != Effect::Battery {
+                        let status_brightness =
+                            effective.map_or(self.prefs.status_brightness, LcmBrightness::status);
+                        let intensity = scale_percent(status_brightness.get());
+                        render_selected_effect(
+                            effect,
+                            self.prefs.personal_color_hue,
+                            intensity,
+                            self.tick,
+                            &mut pixels,
+                        );
                     }
                 }
             }
@@ -609,17 +567,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> FullApp<B, BENCH_OTA> {
             platform.show_pixels(&pixels);
         } else {
             platform.set_headlights(Headlight::OFF);
-            match charge_state {
-                ChargeState::Charging { percent, .. } => {
-                    self.animator
-                        .render_charging(percent, self.tick, 255, &mut pixels)
-                }
-                ChargeState::Charged => {
-                    self.animator
-                        .render_charging(Percent::MAX, self.tick, 255, &mut pixels)
-                }
-                ChargeState::NotCharging => {}
-            }
             platform.show_pixels(&pixels);
         }
 
@@ -845,6 +792,7 @@ fn category_index(category: crate::menu::MenuCategory) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lcm_core::{Board, Percent};
     use vesc_protocol::seal_short_frame;
     #[derive(Default)]
     struct Mock {
@@ -853,11 +801,9 @@ mod tests {
         buzz: bool,
         buzz_seen: bool,
         led: bool,
-        tx: usize,
         delay: u32,
         lights: Headlight,
         pixels: [[u8; 3]; 10],
-        adc: Option<(u16, u16)>,
         button: bool,
         eeprom_writes: usize,
         fail_eeprom_writes: bool,
@@ -886,14 +832,8 @@ mod tests {
         fn delay_ms(&mut self, ms: u32) {
             self.delay += ms;
         }
-        fn send_uart_frame(&mut self, _: &[u8]) {
-            self.tx += 1;
-        }
         fn show_pixels(&mut self, p: &[[u8; 3]; 10]) {
             self.pixels = *p;
-        }
-        fn read_adc_channels(&mut self) -> Option<(u16, u16)> {
-            self.adc
         }
         fn read_eeprom(&mut self, _: u16, _: &mut [u8]) -> bool {
             false
@@ -1388,13 +1328,19 @@ mod tests {
         }
     }
     #[test]
-    fn preview_and_output_paths_drive_buzzer_led_and_charging_report() {
+    fn preview_and_output_paths_drive_buzzer_led_and_refloat_charging_display() {
         let mut p = Mock {
-            reply: Some(parked_frame()),
-            adc: Some((3_000, 1_000)),
+            reply: Some(refloat_frame(
+                lcm_core::RefloatState::Charging,
+                FootpadState::None,
+                0,
+                600,
+                None,
+                &[],
+            )),
             ..Mock::default()
         };
-        let mut app = FullApp::<lcm_core::Adv2, false>::new(&mut p);
+        let mut app = FullApp::<lcm_core::PintV, false>::new(&mut p);
         app.prefs.enable_status_leds = true;
         app.buzzer.step(
             0,
@@ -1404,7 +1350,6 @@ mod tests {
             Some(ToneId::Startup),
         );
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-        assert!(p.tx > 0);
         assert!(p.pixels.iter().any(|pixel| *pixel != [0; 3]));
         assert!(p.buzz);
         assert!(p.led);
@@ -1628,11 +1573,7 @@ mod tests {
             fn set_buzzer(&mut self, _: bool) {}
             fn set_status_led(&mut self, _: bool) {}
             fn delay_ms(&mut self, _: u32) {}
-            fn send_uart_frame(&mut self, _: &[u8]) {}
             fn show_pixels(&mut self, _: &[[u8; 3]; 10]) {}
-            fn read_adc_channels(&mut self) -> Option<(u16, u16)> {
-                None
-            }
             fn read_eeprom(&mut self, offset: u16, bytes: &mut [u8]) -> bool {
                 if offset == PREFS_PRIMARY_OFFSET && bytes.len() == PREFS_BYTES {
                     bytes.copy_from_slice(&self.primary);
@@ -1812,11 +1753,7 @@ mod tests {
             fn set_buzzer(&mut self, _: bool) {}
             fn set_status_led(&mut self, _: bool) {}
             fn delay_ms(&mut self, _: u32) {}
-            fn send_uart_frame(&mut self, _: &[u8]) {}
             fn show_pixels(&mut self, _: &[[u8; 3]; 10]) {}
-            fn read_adc_channels(&mut self) -> Option<(u16, u16)> {
-                None
-            }
             fn read_eeprom(&mut self, offset: u16, bytes: &mut [u8]) -> bool {
                 if offset == PREFS_BACKUP_OFFSET && bytes.len() == PREFS_BYTES {
                     bytes.copy_from_slice(&self.backup_seed);
@@ -1867,26 +1804,5 @@ mod tests {
                 PREFS_BACKUP_OFFSET
             ]
         );
-    }
-
-    #[test]
-    fn charge_reporting_is_enabled_on_adv2_and_suppressed_on_pintv() {
-        let mut pintv_mock = Mock {
-            reply: Some(parked_frame()),
-            adc: Some((1_600, 2_000)),
-            ..Mock::default()
-        };
-        let mut pintv = FullApp::<lcm_core::PintV, false>::new(&mut pintv_mock);
-        let _ = pintv.step(&mut pintv_mock, &mut [0; lcm_core::MAX_FRAME]);
-        assert_eq!(pintv_mock.tx, 0);
-
-        let mut adv2_mock = Mock {
-            reply: Some(parked_frame()),
-            adc: Some((3_000, 2_000)),
-            ..Mock::default()
-        };
-        let mut adv2 = FullApp::<lcm_core::Adv2, false>::new(&mut adv2_mock);
-        let _ = adv2.step(&mut adv2_mock, &mut [0; lcm_core::MAX_FRAME]);
-        assert_eq!(adv2_mock.tx, 1);
     }
 }

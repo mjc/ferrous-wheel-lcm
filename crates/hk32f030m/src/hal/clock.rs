@@ -104,6 +104,16 @@ impl InheritedStage0Peripherals {
         }
     }
 
+    /// Enable `TIM1` and initialize Stage 1 100 Hz inverted headlight PWM.
+    ///
+    /// Stage 0 already configured 32 MHz HSI. This method only enables `TIM1EN`
+    /// and initializes `TIM1` without enabling `ADC1` or touching RCC clock setup.
+    #[must_use]
+    pub fn start_stage1_pwm(&self) -> Pwm100Hz {
+        enable_clocks(AhbClocks::empty(), Apb2Clocks::TIM1);
+        Pwm100Hz::init_100hz()
+    }
+
     /// Enable `TIM1` and `ADC1`, then initialize Stage 1 PWM and optional ADC peripherals.
     ///
     /// Stage 0 already configured 32 MHz HSI. This method only enables the

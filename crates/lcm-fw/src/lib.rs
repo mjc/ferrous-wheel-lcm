@@ -21,7 +21,6 @@
 /// Hardware-agnostic LCM application controller driven by `embedded-hal` 1.0 traits.
 pub mod app;
 pub mod buzzer;
-pub mod charging;
 pub mod full_app;
 pub mod input;
 pub mod menu;

@@ -733,8 +733,10 @@ mod target {
         tick: &MillisecondTick,
         reset_flags: ResetFlags,
     ) -> bool {
-        let mut can_boot = !reset_flags.is_iwdg();
-        let mut remaining = if reset_flags.is_soft_reset() || cfg!(feature = "bench-ota") {
+        let mut remaining = if reset_flags.is_iwdg()
+            || reset_flags.is_soft_reset()
+            || cfg!(feature = "bench-ota")
+        {
             BENCH_POLLS
         } else {
             0
@@ -752,9 +754,10 @@ mod target {
             remaining = MAINTENANCE_POLLS;
         }
         let initial = verify_flash_app();
-        if initial.is_none() {
-            can_boot = false;
-        }
+        // Only refuse to boot (and power off on recovery timeout) when flash holds NO valid app.
+        // On an IWDG reset with a valid app, offer a brief recovery window so an armed bridge can
+        // recover a crash-looping app, then boot the valid app instead of dropping PA2.
+        let mut can_boot = initial.is_some();
         if !can_boot {
             remaining = MAINTENANCE_POLLS;
         }

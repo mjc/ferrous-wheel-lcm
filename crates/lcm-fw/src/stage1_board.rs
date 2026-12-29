@@ -9,7 +9,6 @@ use embedded_hal::digital::InputPin;
 use embedded_hal::digital::{ErrorType, OutputPin};
 use hk32f030m::hal::gpio::{Input, Output};
 use hk32f030m::hal::{
-    adc::{Adc1Ready, AdcChannel},
     clock::InheritedStage0Peripherals,
     eeprom,
     iwdg::Watchdog,
@@ -92,7 +91,6 @@ struct Platform {
     uart: Uart1Ready,
     tick: hk32f030m::hal::time::MillisecondTick,
     pwm: Pwm100Hz,
-    adc: Option<Adc1Ready>,
 }
 impl FullPlatform for Platform {
     fn pet_watchdog(&mut self) {
@@ -161,30 +159,8 @@ impl FullPlatform for Platform {
     fn delay_ms(&mut self, ms: u32) {
         self.tick.delay_ms(ms);
     }
-    fn send_uart_frame(&mut self, frame: &[u8]) {
-        let mut timeout = 10u32;
-        for &byte in frame {
-            while !self.uart.try_write_byte(byte) {
-                if timeout == 0 {
-                    return;
-                }
-                if self.tick.tick() {
-                    timeout -= 1;
-                }
-            }
-        }
-    }
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]) {
         ws2812::bitbang_10_grb::<{ hk32f030m::regs::GPIOD_BASE }, 4>(pixels);
-    }
-    fn read_adc_channels(&mut self) -> Option<(u16, u16)> {
-        let adc = self.adc.as_ref()?;
-        // Upstream Floatwheel ADV2 `adc.c` maps `PD2` (`ADC_Channel_4`) to `SENS_Charge`
-        // (`Read_ADC_Value(3)`) and `PD3` (`ADC_Channel_3`) to `ADC2`.
-        Some((
-            adc.read_raw(AdcChannel::Pd2)?,
-            adc.read_raw(AdcChannel::Pd3)?,
-        ))
     }
     fn read_eeprom(&mut self, o: u16, b: &mut [u8]) -> bool {
         eeprom::read_bytes(o, b).is_ok()
@@ -226,12 +202,11 @@ impl FullPlatform for Platform {
 pub fn run_stage1_app() -> ! {
     #[expect(unsafe_code, reason = "claim Stage 0 initialized tick and UART")]
     let inherited = unsafe { InheritedStage0Peripherals::from_bootloader() };
-    let (pwm, adc) = inherited.start_stage1_peripherals();
+    let pwm = inherited.start_stage1_pwm();
     let mut platform = Platform {
         uart: inherited.uart1,
         tick: inherited.tick,
         pwm,
-        adc,
     };
     let mut app = FullApp::<Profile, { cfg!(feature = "bench-ota") }>::new(&mut platform);
     let mut frame = [0; lcm_core::MAX_FRAME];

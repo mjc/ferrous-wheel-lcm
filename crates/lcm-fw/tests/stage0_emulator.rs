@@ -1886,9 +1886,8 @@ fn assert_stage1_running_cleanly(res: &EmuResult) {
         res.stage1_iwdg_pets
     );
     assert!(
-        res.rcc_apb2enr & (rcc::APB2ENR_TIM1 | rcc::APB2ENR_ADC1)
-            == (rcc::APB2ENR_TIM1 | rcc::APB2ENR_ADC1),
-        "Stage 1 must enable TIM1 and ADC1 clocks in RCC_APB2ENR"
+        res.rcc_apb2enr & rcc::APB2ENR_TIM1 == rcc::APB2ENR_TIM1,
+        "Stage 1 must enable TIM1 clock in RCC_APB2ENR"
     );
     assert!(res.tim1_enabled, "Stage 1 did not enable TIM1");
     assert_eq!(res.tim1_psc, Some(tim1::PSC_DIV_32));
@@ -1911,15 +1910,6 @@ fn assert_stage1_running_cleanly(res: &EmuResult) {
     assert!(
         res.stage1_led_on_writes > 0,
         "Stage 1 did not drive status LED PA1"
-    );
-    assert_eq!(
-        res.adc_cfgr2 & adc1::CFGR2_CKMODE_MASK,
-        adc1::CFGR2_CKMODE_PCLK_DIV4,
-        "Stage 1 must configure ADC1 synchronous PCLK/4 clock before calibration"
-    );
-    assert!(
-        res.adc_calibrated && res.adc_enabled,
-        "Stage 1 did not init ADC1"
     );
     assert!(
         res.eeprom_reads > 0,
@@ -2137,31 +2127,35 @@ fn unicorn_stage0_watchdog_crash_recovers_and_allows_downgrade() {
         package_stage0_app(ImageVersion::try_new(2).unwrap(), &stage1).expect("package v2");
     let flash_v5 = build_flash_image(&stage0, &app_v5);
 
-    // Run 1: IWDGRSTF with NO bridge -> refuse to boot v5 and safely power off.
+    // Run 1: IWDGRSTF with valid v5 and NO bridge -> brief recovery poll, then boot v5 (NEVER drop PA2!).
     let mut cfg_no_bridge = EmuConfig::stage0_cold_boot();
     cfg_no_bridge.reset_csr = rcc::CSR_IWDGRSTF;
     cfg_no_bridge.hold_ms = 0;
     cfg_no_bridge.allow_flash_writes = true;
     let res1 = run_unicorn(&flash_v5, cfg_no_bridge);
-    assert_eq!(res1.stop_reason, Some(StopReason::PowerOff));
-    assert!(res1.csr_cleared);
-    assert!(
-        !res1.stage1_entered,
-        "watchdog crash without bridge must refuse to boot v5"
-    );
-    assert!(!res1.iwdg_enabled, "power-off path must not arm IWDG");
-    assert!(res1.power_off_seen, "PA2 power latch must be released LOW");
-    assert!(
-        res1.power_off_iwdg_pets >= 3,
-        "power_off() must keep petting IWDG"
-    );
-    assert_eq!(res1.ignored_recovery_polls, 600);
+    assert_stage1_running_cleanly(&res1);
+    assert_eq!(res1.ignored_recovery_polls, 20);
     assert_eq!(res1.erase_count, 0);
     assert_eq!(res1.halfword_writes, 0);
     assert_eq!(
         verify_app(res1.flash[STAGE0_SIZE..].try_into().unwrap()),
         Some(ImageVersion::try_new(5).unwrap())
     );
+
+    // Run 1b: IWDGRSTF with NO valid app and NO bridge -> full recovery window, then safe power_off().
+    let mut flash_blank = [0xffu8; FLASH_SIZE];
+    flash_blank[..stage0.len()].copy_from_slice(&stage0);
+    let mut cfg_blank = EmuConfig::stage0_cold_boot();
+    cfg_blank.reset_csr = rcc::CSR_IWDGRSTF;
+    cfg_blank.hold_ms = 0;
+    cfg_blank.allow_flash_writes = true;
+    let res1b = run_unicorn(&flash_blank, cfg_blank);
+    assert_eq!(res1b.stop_reason, Some(StopReason::PowerOff));
+    assert!(!res1b.stage1_entered);
+    assert!(!res1b.iwdg_enabled);
+    assert!(res1b.power_off_seen);
+    assert!(res1b.power_off_iwdg_pets >= 3);
+    assert_eq!(res1b.ignored_recovery_polls, 600);
 
     // Run 2: IWDGRSTF with Stage0Sender serving v2 (downgrade v5 -> v2).
     let mut cfg_downgrade = EmuConfig::stage0_cold_boot();
