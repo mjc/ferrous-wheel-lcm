@@ -184,8 +184,9 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             .exchange_uart_frame(tx, rx)
             .and_then(|n| rx.get(..n));
         // Both constants include framing and CRC. Accept only an exact packet.
-        if frame == Some(ENTER_OTA_FRAME.as_slice())
-            || (BENCH_OTA && frame == Some(BENCH_REBOOT_FRAME.as_slice()))
+        if let Some(frame) = frame
+            && (same_frame(frame, &ENTER_OTA_FRAME)
+                || (BENCH_OTA && same_frame(frame, &BENCH_REBOOT_FRAME)))
         {
             if self.telemetry.allows_enter_ota::<BENCH_OTA>() {
                 return Poll::EnterOta;
@@ -432,4 +433,8 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         }
         Poll::Telemetry(evidence)
     }
+}
+
+fn same_frame(frame: &[u8], expected: &[u8]) -> bool {
+    frame.len() == expected.len() && frame.iter().zip(expected).all(|(a, b)| a == b)
 }

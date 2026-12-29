@@ -302,3 +302,21 @@ fn production_rejects_bench_reboot_and_bench_rejects_repeated_riding_reboots() {
         AppAction::EnterOta
     );
 }
+
+#[test]
+fn parked_control_requires_an_exact_frame_including_checksum() {
+    for index in 0..ENTER_OTA_FRAME.len() {
+        let mut platform = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
+        let mut app = App::<lcm_core::Adv2, false>::new(&mut platform);
+        let mut rx = [0; lcm_core::MAX_FRAME];
+        assert_eq!(app.step(&mut platform, &mut rx), AppAction::Continue);
+        let mut corrupted = [0; 24];
+        corrupted[..ENTER_OTA_FRAME.len()].copy_from_slice(&ENTER_OTA_FRAME);
+        corrupted[index] ^= 1;
+        platform.reply = Some(corrupted);
+        assert_eq!(app.step(&mut platform, &mut rx), AppAction::Continue);
+    }
+}
