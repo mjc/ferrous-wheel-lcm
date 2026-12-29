@@ -207,6 +207,7 @@ fn stage0_commands_parse_and_audit_options_select_migrate_slot() {
             "unix:/tmp/lcm",
         ],
         vec!["lcm-flash", "stage0", "ble", "--usb", "7", "app.bin"],
+        vec!["lcm-flash", "stage0", "reset", "--usb"],
         vec![
             "lcm-flash",
             "stage0",

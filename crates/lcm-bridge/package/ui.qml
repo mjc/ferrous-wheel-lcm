@@ -202,6 +202,7 @@ Rectangle {
     property var pendingTx: null
     property int bridgeTxState: 0
     property int bridgeTxSlot: -1
+    property bool bridgeTxIsStage0: false
     property bool confirmClear: false
     property bool watchingExisting: false
     property double lastRebootAt: 0
@@ -336,10 +337,27 @@ Rectangle {
     function clearBridgeState() {
         bridgeTxState = 0
         bridgeTxSlot = -1
+        bridgeTxIsStage0 = false
         confirmClear = false
     }
     function watchBridge() {
-        if (busy || !connected || !bridgeReady || bridgeTxState < 2 || bridgeTxSlot < 0) return
+        if (busy || !connected || !bridgeReady || bridgeTxState < 2) return
+        if (bridgeTxIsStage0) {
+            confirming = false
+            confirmClear = false
+            watchingExisting = true
+            var sending = bridgeTxState === 3
+            clearBridgeState()
+            phase = sending ? "stage0Wait" : "stage0Ready"
+            deadline = Date.now() + 120000
+            failed = false
+            message = sending
+                    ? "Watching Rev 3 write (" + stage0PagesSent + " / 108). Keep power on."
+                    : "Rev 3 image armed. Enter recovery when the controller is ready."
+            nextPoll = 0
+            return
+        }
+        if (bridgeTxSlot < 0) return
         confirming = false
         confirmClear = false
         var matchesPending = !!pendingTx && pendingTx.slot === bridgeTxSlot
@@ -357,21 +375,24 @@ Rectangle {
         nextPoll = 0
     }
     function clearBridge() {
-        if (busy || !connected || !bridgeReady || bridgeTxState < 2) return
+        if (!connected || !bridgeReady) return
+        var activeStage0 = phase === "stage0Ready"
+        if (!activeStage0 && (busy || bridgeTxState < 2)) return
         if (!confirmClear) {
             confirmClear = true
-            message = bridgeTxState === 3
+            message = !activeStage0 && bridgeTxState === 3
                     ? "Write is in progress. Clearing stops the bridge and could interrupt an active transfer; keep power on."
                     : "Clearing stops the bridge and could interrupt an active transfer; keep power on."
             failed = true
             return
         }
+        var useStage0Reset = activeStage0 || bridgeTxIsStage0
         confirmClear = false
         phase = "reset"
         failed = false
         deadline = Date.now() + 5000
         message = "Clearing the bridge…"
-        send([cmd.reset])
+        send([useStage0Reset ? cmd.stage0Reset : cmd.reset])
     }
     function clearTraffic() {
         frames = -1
@@ -407,16 +428,18 @@ Rectangle {
         if (imageKind === "stage0") {
             clearAppId()
             clearBridgeState()
+            watchingExisting = false
             stage0State = 0
             stage0PagesSent = 0
             stage0RequestedPage = 255
             stage0ConfirmVersion = 0
-            phase = "stage0Begin"
+            phase = "stage0Preflight"
             page = writes = 0
             failed = false
-            message = "Preparing Rev 3 single-slot upload…"
-            deadline = Date.now() + 120000
-            send([cmd.stage0Begin])
+            message = "Checking the bridge…"
+            deadline = Date.now() + 15000
+            nextPoll = 0
+            send([cmd.stage0Status])
             return
         }
         knownSlot = runningSlot
@@ -872,21 +895,45 @@ Rectangle {
             stage0PagesSent = b[2]
             stage0RequestedPage = b[3]
             stage0ConfirmVersion = u32(b, 8)
+            if (phase === "stage0Preflight") {
+                if (stage0State === 2 || stage0State === 3) {
+                    bridgeTxState = stage0State
+                    bridgeTxSlot = 0
+                    bridgeTxIsStage0 = true
+                    confirmClear = false
+                    finish(stage0State === 3
+                           ? "Rev 3 write is in progress (" + stage0PagesSent + " / 108). Watch it finish or clear the bridge."
+                           : "Rev 3 update is already armed. Watch it finish or clear the bridge.", true)
+                    return
+                }
+                phase = "stage0Begin"
+                page = writes = 0
+                message = "Preparing Rev 3 single-slot upload…"
+                deadline = now + 120000
+                send([cmd.stage0Begin])
+                return
+            }
             var stage0Active = phase === "stage0Wait" || phase === "stage0Ready"
             if (stage0Active && stage0State === 4) {
-                if (stage0ConfirmVersion === version && stage0PagesSent >= 108) {
-                    writeConfirmed = true
-                    lastCommit = "Rev 3 v" + version
+                var expectedStage0Ver = watchingExisting ? stage0ConfirmVersion : version
+                if (stage0ConfirmVersion > 0 && stage0ConfirmVersion === expectedStage0Ver && stage0PagesSent >= 108) {
+                    if (!watchingExisting) writeConfirmed = true
+                    lastCommit = "Rev 3 v" + stage0ConfirmVersion
+                    watchingExisting = false
                     finish("Rev 3 image installed.", false)
                 } else {
+                    watchingExisting = false
                     finish("Rev 3 reported an incomplete or mismatched installation.", true)
                 }
             } else if (stage0Active && stage0State === 3) {
                 phase = "stage0Wait"
+                confirmClear = false
                 message = "Stage 0 is receiving pages (" + stage0PagesSent + " / 108). Keep power on."
             } else if (stage0Active && stage0State === 5) {
+                watchingExisting = false
                 finish("Rev 3 update failed. Check the board before retrying.", true)
             } else if (stage0Active && (stage0State === 0 || stage0State === 1)) {
+                watchingExisting = false
                 finish("Bridge reset before Rev 3 update completed. Retry.", true)
             } else if (phase === "stage0Wait" && stage0State === 2) {
                 phase = "stage0Ready"
@@ -905,7 +952,11 @@ Rectangle {
             if ((phase === "bootSlot" || phase === "rebootNewest") && b[0] === cmd.sendRaw) return
             if (b[0] === cmd.otaArm) pendingTx = null
             if (b[0] === cmd.stage0Begin && b[1] === 1) {
-                finish("Another update is already active on the bridge. Clear or finish it first.", true)
+                bridgeTxState = 2
+                bridgeTxSlot = 0
+                bridgeTxIsStage0 = true
+                confirmClear = false
+                finish("Another update is already active on the bridge. Watch it finish or clear the bridge.", true)
                 return
             }
             finish("Bridge rejected the request. Reconnect and retry.", true)
@@ -936,8 +987,12 @@ Rectangle {
             nextPoll = now + 1000
             return
         }
-        if (b[0] === cmd.reset) {
+        if (b[0] === cmd.reset || b[0] === cmd.stage0Reset) {
             clearBridgeState()
+            stage0State = 0
+            stage0PagesSent = 0
+            stage0RequestedPage = 255
+            stage0ConfirmVersion = 0
             pendingTx = null
             watchingExisting = false
             finish("Bridge cleared.", false)
@@ -1508,13 +1563,32 @@ Rectangle {
                 RowLayout {
                     visible: root.phase === "stage0Ready"
                     Layout.fillWidth: true
+                    spacing: 8
                     Action {
                         objectName: "enterStage0Recovery"
                         Layout.fillWidth: true
+                        visible: !root.confirmClear
                         primary: true
                         text: "Enter recovery"
                         enabled: root.connected
                         onClicked: root.enterStage0Recovery()
+                    }
+                    Action {
+                        objectName: "clearStage0Bridge"
+                        Layout.fillWidth: root.confirmClear
+                        text: root.confirmClear ? "Confirm clear" : "Clear bridge"
+                        enabled: root.connected && root.bridgeReady
+                        onClicked: root.clearBridge()
+                    }
+                    Action {
+                        objectName: "cancelStage0Clear"
+                        visible: root.confirmClear
+                        text: "Cancel"
+                        onClicked: {
+                            root.confirmClear = false
+                            root.message = "Rev 3 image armed. Enter recovery when the controller is ready."
+                            root.failed = false
+                        }
                     }
                 }
                 RowLayout {

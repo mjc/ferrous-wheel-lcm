@@ -25,6 +25,7 @@ const CMD_STAGE0_PAGE: u8 = 0x31;
 const CMD_STAGE0_ARM: u8 = 0x32;
 const CMD_STAGE0_STATUS: u8 = 0x33;
 const CMD_STAGE0_ENTER_OTA: u8 = 0x34;
+const CMD_STAGE0_RESET: u8 = 0x35;
 
 /// Rev 3 bridge OTA state decoded from `CMD_STAGE0_STATUS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +112,19 @@ pub fn stage0_page_command(
     command[1] = page.as_u8();
     command[2..].copy_from_slice(bytes);
     command
+}
+
+/// Clear any staged or armed Rev 3 Stage 0 session on `lcm-bridge`.
+pub fn reset_stage0(target: &DeviceTarget) -> Result<()> {
+    eprintln!("Connecting to VESC device {target:?}...");
+    let mut session = open_vesc_session(target)
+        .map_err(|err| anyhow::anyhow!("connect VESC device {target:?}: {err}"))?;
+    let ack = exchange(&mut session, &[CMD_STAGE0_RESET]).context("CMD_STAGE0_RESET")?;
+    ensure!(
+        ack == [CMD_STAGE0_RESET, 0],
+        "bridge rejected CMD_STAGE0_RESET: {ack:02x?}"
+    );
+    Ok(())
 }
 
 /// Upload and install one Rev 3 Stage 0 application image through the bridge.

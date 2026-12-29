@@ -172,6 +172,8 @@ TestCase {
         reply(status(1, poll))
         ui.confirming = true
         ui.startUpload()
+        compare(Array.from(request(0x33)), [0x33])
+        reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         compare(Array.from(request(0x30)), [0x30])
         reply([0x30, 0])
         for (var i = 0; i < 108; ++i) {
@@ -241,6 +243,7 @@ TestCase {
         chooseStage0(stage0Firmware())
         ui.confirming = true
         ui.startUpload()
+        request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x30); reply([0x30, 0])
         for (var i = 0; i < 108; ++i) { request(0x31); reply([0x31, i]) }
         request(0x32); reply([0x32, 0])
@@ -258,6 +261,7 @@ TestCase {
         chooseStage0(stage0Firmware())
         ui.confirming = true
         ui.startUpload()
+        request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x30); reply([0x30, 0])
         for (var j = 0; j < 108; ++j) { request(0x31); reply([0x31, j]) }
         request(0x32); reply([0x32, 0])
@@ -271,6 +275,7 @@ TestCase {
         chooseStage0(stage0Firmware())
         ui.confirming = true
         ui.startUpload()
+        request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x30); reply([0x30, 0])
         for (var k = 0; k < 108; ++k) { request(0x31); reply([0x31, k]) }
         request(0x32); reply([0x32, 0])
@@ -282,6 +287,7 @@ TestCase {
         chooseStage0(stage0Firmware())
         ui.confirming = true
         ui.startUpload()
+        request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x30); reply([0x30, 0])
         for (var m = 0; m < 108; ++m) { request(0x31); reply([0x31, m]) }
         request(0x32); reply([0x32, 0])
@@ -289,6 +295,46 @@ TestCase {
         request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         compare(ui.phase, "idle")
         verify(ui.failed)
+    }
+    function test_stage0PreflightWatchAndClearArmedSession() {
+        chooseStage0(stage0Firmware())
+        request(1)
+        reply(status(1, poll))
+        // Preflight detects an already-armed Rev 3 session: blocks clobber and offers Watch / Clear.
+        ui.confirming = true
+        ui.startUpload()
+        compare(Array.from(request(0x33)), [0x33])
+        reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        compare(ui.phase, "idle")
+        verify(ui.failed)
+        compare(ui.bridgeTxState, 2)
+        verify(ui.bridgeTxIsStage0)
+        // Two-click confirmed Clear sends CMD_STAGE0_RESET (0x35).
+        ui.clearBridge()
+        verify(ui.confirmClear)
+        compare(VescIf.sent.length, 0)
+        ui.clearBridge()
+        compare(Array.from(request(0x35)), [0x35])
+        reply([0x35, 0])
+        compare(ui.bridgeTxState, 0)
+        verify(!ui.bridgeTxIsStage0)
+        verify(!ui.failed)
+
+        // Preflight detects an actively Sending Rev 3 session: Watch follows it to Done.
+        ui.confirming = true
+        ui.startUpload()
+        request(0x33)
+        reply([0x33, 3, 55, 54, 1, 0, 0, 0, 0, 0, 0, 0])
+        compare(ui.bridgeTxState, 3)
+        verify(ui.bridgeTxIsStage0)
+        ui.watchBridge()
+        compare(ui.phase, "stage0Wait")
+        verify(ui.watchingExisting)
+        request(0x33)
+        reply([0x33, 4, 108, 107, 1, 0, 0, 0, 21, 0, 0, 0])
+        compare(ui.phase, "idle")
+        compare(ui.lastCommit, "Rev 3 v21")
+        verify(!ui.writeConfirmed)
     }
     function test_confirmAndCancel() {
         choose(firmware())

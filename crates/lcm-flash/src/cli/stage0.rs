@@ -56,6 +56,8 @@ pub enum Stage0Command {
     },
     /// Install one Stage 0 app slot over BLE through lcm-bridge.
     Ble(Stage0BleArgs),
+    /// Clear an armed or failed Rev 3 Stage 0 session on lcm-bridge.
+    Reset(Stage0ResetArgs),
     /// Install one Stage 0 app slot over direct UART or a `unix:` socket.
     Uart {
         /// New non-zero firmware version.
@@ -80,6 +82,14 @@ pub struct Stage0BleArgs {
     pub version: u32,
     /// Stage 1 + App binary linked at the Stage 0 application base.
     pub stage1_app: PathBuf,
+}
+
+/// BLE Stage 0 reset arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct Stage0ResetArgs {
+    /// VESC BLE or USB target selector.
+    #[command(flatten)]
+    pub device: DeviceArgs,
 }
 
 pub(crate) fn run(args: Stage0Args) -> Result<()> {
@@ -162,6 +172,14 @@ pub(crate) fn run(args: Stage0Args) -> Result<()> {
                 .with_context(|| format!("read {}", args.stage1_app.display()))?;
             let image = stage0::package_app(version, &raw)?;
             ble::update_stage0(&target, version, &image, !args.no_reboot)?;
+        }
+        Stage0Command::Reset(args) => {
+            let target = args
+                .device
+                .try_into_target()
+                .map_err(|err| anyhow!("invalid VESC device target: {err}"))?;
+            ble::reset_stage0(&target)?;
+            println!("Cleared Rev 3 Stage 0 bridge session.");
         }
         Stage0Command::Uart {
             version,
