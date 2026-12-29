@@ -1,6 +1,10 @@
-use super::*;
+use super::{
+    elf::{audit_symbols, verify_load_bounds},
+    target_dir,
+};
 use hk32f030m::{FLASH_BASE, SRAM_BASE, SRAM_END};
 use lcm_protocol::update::{APP_BASE, APP_BODY_SIZE_U32};
+use std::path::Path;
 
 #[test]
 fn audit_checks_entire_demangled_symbols_and_requires_reset() {

@@ -30,6 +30,9 @@ use hk32f030m::regs::{GPIOA_BASE, GPIOC_BASE, GPIOD_BASE, Pin};
 use lcm_core::Headlight;
 use vesc_protocol::push_short_frame_byte;
 
+#[cfg(all(feature = "pintv", feature = "adv2"))]
+compile_error!("select one board: use --no-default-features --features pintv to override ADV2");
+
 #[cfg(any(
     feature = "xrv",
     feature = "gtv",

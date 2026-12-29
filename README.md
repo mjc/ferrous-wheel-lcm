@@ -13,15 +13,16 @@ Ferrous Wheel is experimental firmware. It runs the lights and power button on t
 
 ## Build the firmware
 
-From this checkout's devenv, run
+In this checkout's devenv, `cargo build -p lcm-fw` builds the ADV2 bootloader and app as Cortex-M0 release ELFs. For PintV, use `cargo build -p lcm-fw --no-default-features --features pintv`.
+
+To create installable files, run
 
 ```sh
 cargo vesc lcm build
 cargo vescpkg build -p lcm-bridge
-cargo vesc lcm build --help
 ```
 
-The package build prints the path to `LCM-Update-Bridge-0.1.0.vescpkg`. `cargo vesc lcm build` builds, audits and exports production and bench firmware for PintV and ADV2 under `$CARGO_TARGET_DIR/thumbv6m-none-eabi/release`.
+The package build prints the path to `LCM-Update-Bridge-0.1.0.vescpkg`. `cargo vesc lcm build` builds and audits production and bench firmware for PintV and ADV2 under `$CARGO_TARGET_DIR/thumbv6m-none-eabi/release`.
 
 | File | Use |
 | --- | --- |

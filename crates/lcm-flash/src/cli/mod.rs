@@ -32,7 +32,7 @@ pub struct Cli {
 /// Supported `lcm-flash` subcommands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
-    /// Build, audit and export LCM firmware images.
+    /// Build and audit LCM firmware images.
     Build(build::BuildArgs),
     /// Check the LCM firmware size budgets for every supported board.
     Size,
