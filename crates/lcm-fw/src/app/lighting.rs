@@ -6,7 +6,7 @@ use lcm_core::{
     Board, Display, FootpadState, Headlight, LcmBrightness, Motion, Percent, RefloatState, Source,
     Telemetry,
     anim::{Animator, BAR_PIXELS, Effect},
-    battery::{BatteryAlert, BatteryEstimate, BatteryEstimator, CustomCurve},
+    battery::{BatteryAlert, BatteryEstimator, CustomCurve},
     fader::{BrightnessTracker, HeadlightFader},
     prefs::{AnimSlot, Preferences},
 };
@@ -23,7 +23,6 @@ const HIGH_DUTY_DISPLAY_PCT: u8 = 75;
 
 /// Per-tick inputs needed to update headlights and status-bar pixels.
 pub(super) struct LightingInput<'a> {
-    pub(super) board: Board,
     pub(super) telemetry: Option<Telemetry>,
     pub(super) prefs: &'a Preferences,
     pub(super) mode: IdleMode,
@@ -67,6 +66,13 @@ enum OverlayScene {
     Fault { code: NonZeroU8 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ObservedSample {
+    display_headlight: Headlight,
+    battery_percent: Percent,
+    battery_alert: BatteryAlert,
+}
+
 /// Owns display history, pixel animator, headlight fader, brightness arbitration,
 /// battery estimation, optional custom curve, preset preview timer, and one-shot
 /// startup animation state.
@@ -77,6 +83,7 @@ pub(super) struct Lighting {
     brightness: BrightnessTracker,
     battery: BatteryEstimator,
     curve: Option<CustomCurve>,
+    observed: Option<ObservedSample>,
     preview: u8,
     boot_pending: bool,
 }
@@ -90,6 +97,7 @@ impl Lighting {
             brightness: BrightnessTracker::new(),
             battery: BatteryEstimator::default(),
             curve,
+            observed: None,
             preview: 0,
             boot_pending: true,
         }
@@ -105,16 +113,33 @@ impl Lighting {
         self.preview = PRESET_PREVIEW_TICKS;
     }
 
+    /// Update remote brightness arbitration, light direction history, and the
+    /// battery estimator once for a newly received telemetry sample.
+    pub(super) fn observe_sample(&mut self, board: Board, t: Telemetry) {
+        self.brightness.observe_remote(t.brightness());
+        let display_headlight = self.display.headlight(&t);
+        let estimate =
+            self.battery
+                .update(board, t.decivolts, t.input_centiamps, self.curve.as_ref());
+        self.observed = Some(ObservedSample {
+            display_headlight,
+            battery_percent: estimate.percent,
+            battery_alert: estimate.alert,
+        });
+    }
+
     pub(super) fn render<P: Platform>(&mut self, platform: &mut P, input: LightingInput<'_>) {
-        let Some(t) = input.telemetry else {
+        let (Some(t), Some(observed)) = (input.telemetry, self.observed) else {
+            self.fader = HeadlightFader::new(Headlight::OFF, HEADLIGHT_RAMP_STEP);
+            self.observed = None;
             platform.set_headlights(Headlight::OFF);
             platform.show_pixels(&[[0; 3]; BAR_PIXELS]);
             return;
         };
 
-        let effective = self.brightness.observe_remote(t.brightness());
+        let effective = self.brightness.brightness();
         let headlight = target_headlight(
-            self.display.headlight(&t),
+            observed.display_headlight,
             effective,
             input.prefs,
             input.safe,
@@ -124,20 +149,14 @@ impl Lighting {
         let dozing = input.mode == IdleMode::Dozing || (input.safe && input.imu_rolled_on_side);
         platform.set_headlights(self.fader.tick(dozing));
 
-        let estimate = self.battery.update(
-            input.board,
-            t.decivolts,
-            t.input_centiamps,
-            self.curve.as_ref(),
-        );
-        let base = self.select_base_scene(t, &input, estimate, effective);
+        let base = self.select_base_scene(t, &input, observed, effective);
         let pixels = &mut [[0; 3]; BAR_PIXELS];
         match select_overlay_scene(t, input.mode, input.menu_status, input.tick) {
             Some(scene) => {
                 base.advance(&mut self.animator);
                 self.render_overlay(scene, input.prefs.personal_color_hue, input.tick, pixels);
             }
-            None => self.render_base(base, &input, t, estimate.percent, pixels),
+            None => self.render_base(base, &input, t, observed.battery_percent, pixels),
         }
         platform.show_pixels(pixels);
     }
@@ -147,7 +166,7 @@ impl Lighting {
         &mut self,
         t: Telemetry,
         input: &LightingInput<'_>,
-        estimate: BatteryEstimate,
+        observed: ObservedSample,
         effective: Option<LcmBrightness>,
     ) -> BaseScene {
         let allow_boot = core::mem::take(&mut self.boot_pending);
@@ -163,12 +182,12 @@ impl Lighting {
         };
         if refloat_charging {
             return BaseScene::Charging {
-                percent: estimate.percent,
+                percent: observed.battery_percent,
             };
         }
-        if estimate.alert == BatteryAlert::Critical {
+        if observed.battery_alert == BatteryAlert::Critical {
             return BaseScene::CriticalBattery {
-                percent: estimate.percent,
+                percent: observed.battery_percent,
             };
         }
         if self.preview != 0 {

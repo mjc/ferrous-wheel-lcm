@@ -27,7 +27,9 @@ use crate::{
 };
 
 const SHUTDOWN_CHIRP_MS: u32 = 50;
-const STALE_TIMEOUT_TICKS: u8 = 20;
+// One in eight frames is reserved for orientation, including counter wrap.
+const IMU_PERIOD: u8 = 8;
+const _: () = assert!(IMU_PERIOD.is_power_of_two());
 
 /// Actions the board loop must perform after one application tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -174,7 +176,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
     #[inline(never)]
     fn poll(&mut self, platform: &mut impl Platform, rx: &mut [u8]) -> Poll {
-        let imu_poll = self.tick & 7 == 0;
+        let imu_poll = self.tick.is_multiple_of(IMU_PERIOD);
         let tx = if imu_poll {
             &COMM_GET_IMU_DATA_FRAME[..]
         } else {
@@ -203,6 +205,9 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             return Poll::Imu;
         }
         let (evidence, command) = self.telemetry.observe_poll(payload);
+        if let Some(sample) = self.telemetry.fresh_current() {
+            self.lighting.observe_sample(B::BOARD, sample);
+        }
         match command {
             Some(command) => self.apply_relay(command, evidence),
             None => Poll::Telemetry(evidence),
@@ -222,7 +227,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         self.lighting.render(
             platform,
             LightingInput {
-                board: B::BOARD,
                 telemetry: current,
                 prefs: &self.store.prefs,
                 mode,
@@ -233,7 +237,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 tick: self.tick,
             },
         );
-        if current.is_some() && mode == IdleMode::ShuttingDown && self.tick & 7 == 0 {
+        if current.is_some() && mode == IdleMode::ShuttingDown && self.tick.is_multiple_of(8) {
             tone = Some(ToneId::Shutdown);
         }
 

@@ -13,7 +13,7 @@ use vesc_protocol::comm::COMM_GET_VALUES;
 use vesc_protocol::telemetry::{VALUES_REQUEST_FRAME, encode_imu_roll_pitch};
 
 use super::{
-    IMU_STALE_MISSES, ImuTracker, STALE_TIMEOUT_TICKS, TelemetryAccess, TelemetryTracker,
+    IMU_STALE_MISSES, ImuTracker, TELEMETRY_STALE_MISSES, TelemetryAccess, TelemetryTracker,
     is_disabled_refloat,
 };
 use crate::power::ShutdownEvidence;
@@ -384,8 +384,8 @@ fn stale_expiry_retains_cached_until_timeout_and_never_wraps() {
     assert!(!input.locked);
     assert!(!input.fault);
 
-    // Misses #2 through STALE_TIMEOUT_TICKS - 1 retain cached telemetry.
-    for _ in 1..usize::from(STALE_TIMEOUT_TICKS - 1) {
+    // Misses #2 through TELEMETRY_STALE_MISSES - 1 retain cached telemetry.
+    for _ in 1..usize::from(TELEMETRY_STALE_MISSES - 1) {
         let _ = tracker.request(Board::PintV);
         assert_eq!(
             tracker.observe_poll(None),
@@ -395,7 +395,7 @@ fn stale_expiry_retains_cached_until_timeout_and_never_wraps() {
         assert_eq!(tracker.current(), expected);
     }
 
-    // Miss #STALE_TIMEOUT_TICKS clears cached telemetry.
+    // Miss #TELEMETRY_STALE_MISSES clears cached telemetry.
     let _ = tracker.request(Board::PintV);
     assert_eq!(
         tracker.observe_poll(None),

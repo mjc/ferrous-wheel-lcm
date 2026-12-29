@@ -8,13 +8,14 @@ use lcm_core::{
     relay::RelayCommand,
 };
 
-use super::STALE_TIMEOUT_TICKS;
+// Count failed requests of each kind, independently of the frame cadence.
+const TELEMETRY_STALE_MISSES: u8 = 20;
 use crate::power::ShutdownEvidence;
 
 pub(super) const IMU_STALE_MISSES: u8 = 4;
 
 const _: () = {
-    assert!(STALE_TIMEOUT_TICKS >= 2);
+    assert!(TELEMETRY_STALE_MISSES >= 2);
     assert!(IMU_STALE_MISSES >= 2);
 };
 
@@ -84,7 +85,7 @@ impl BenchOtaGuard {
     }
 }
 
-/// Non-zero consecutive miss count strictly in `1..STALE_TIMEOUT_TICKS`.
+/// Non-zero consecutive miss count strictly in `1..TELEMETRY_STALE_MISSES`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StaleMisses(NonZeroU8);
 
@@ -93,7 +94,7 @@ impl StaleMisses {
 
     const fn advance(self) -> Option<Self> {
         let next = self.0.get() + 1;
-        if next < STALE_TIMEOUT_TICKS {
+        if next < TELEMETRY_STALE_MISSES {
             match NonZeroU8::new(next) {
                 Some(count) => Some(Self(count)),
                 None => None,
@@ -160,7 +161,6 @@ impl TelemetryTracker {
         self.current
     }
 
-    #[cfg(test)]
     pub(super) const fn fresh_current(&self) -> Option<Telemetry> {
         match self.freshness {
             SampleFreshness::Fresh(_) => self.current,

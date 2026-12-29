@@ -329,10 +329,10 @@ fn display_scene_precedence_and_override_state_advancement() {
         value: Percent::try_new(60).unwrap(),
     };
     let direct_prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
+    direct_lighting.observe_sample(Board::PintV, ht_fault_sample);
     direct_lighting.render(
         &mut p,
         LightingInput {
-            board: Board::PintV,
             telemetry: Some(ht_fault_sample),
             prefs: &direct_prefs,
             mode: IdleMode::Active,
@@ -355,7 +355,6 @@ fn display_scene_precedence_and_override_state_advancement() {
     direct_lighting.render(
         &mut p,
         LightingInput {
-            board: Board::PintV,
             telemetry: Some(ht_fault_sample),
             prefs: &direct_prefs,
             mode: IdleMode::ShuttingDown,

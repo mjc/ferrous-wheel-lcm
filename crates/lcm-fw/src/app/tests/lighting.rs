@@ -165,10 +165,10 @@ fn status_bar_uses_battery_estimator_and_custom_curve_instead_of_raw_voltage() {
     // First verify CustomCurve drives the ordinary parked status bar.
     let mut p = Mock::default();
     let mut lighting = super::super::lighting::Lighting::new(Some(curve));
+    lighting.observe_sample(Board::PintV, telemetry);
     lighting.render(
         &mut p,
         super::super::lighting::LightingInput {
-            board: Board::PintV,
             telemetry: Some(telemetry),
             prefs: &prefs,
             mode: IdleMode::Active,
@@ -206,10 +206,10 @@ fn status_bar_uses_battery_estimator_and_custom_curve_instead_of_raw_voltage() {
     let mut ride_prefs = prefs;
     ride_prefs.set_animation(AnimSlot::Ride, Effect::Battery);
     let mut sag_lighting = super::super::lighting::Lighting::new(None);
+    sag_lighting.observe_sample(Board::PintV, sagged);
     sag_lighting.render(
         &mut p,
         super::super::lighting::LightingInput {
-            board: Board::PintV,
             telemetry: Some(sagged),
             prefs: &ride_prefs,
             mode: IdleMode::Active,
@@ -229,4 +229,136 @@ fn status_bar_uses_battery_estimator_and_custom_curve_instead_of_raw_voltage() {
     Display::status_bar(Board::PintV, &sagged, &mut raw_sagged);
     assert_ne!(expected_compensated, raw_sagged);
     assert_eq!(p.pixels, expected_compensated);
+}
+
+#[test]
+fn only_new_samples_advance_the_battery_bar_across_tick_wrap() {
+    let mut p = Mock::default();
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    app.store
+        .prefs
+        .set_animation(AnimSlot::Ride, Effect::Battery);
+    app.store
+        .prefs
+        .set_animation(AnimSlot::Idle, Effect::Battery);
+    app.tick = 253;
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    let parked = |dv| {
+        refloat_frame(
+            lcm_core::RefloatState::FaultStartup,
+            FootpadState::None,
+            0,
+            dv,
+            None,
+            &[],
+        )
+    };
+    p.reply = Some(parked(480));
+    app.step(&mut p, &mut rx);
+    p.reply = Some(parked(600));
+    app.step(&mut p, &mut rx);
+    let bar = p.pixels;
+    assert_ne!(bar, [[0; 3]; BAR_PIXELS]);
+
+    // Tick zero is the IMU slot. The cached sample is still fresh then.
+    let imu = vesc_protocol::telemetry::encode_imu_roll_pitch(0, 0);
+    for reply in [Some(frame(&imu)), None, Some(frame(&[9]))] {
+        p.reply = reply;
+        app.step(&mut p, &mut rx);
+        assert_eq!(p.pixels, bar);
+    }
+    p.reply = Some(parked(600));
+    app.step(&mut p, &mut rx);
+    assert_ne!(
+        p.pixels, bar,
+        "an identical new voltage must still advance the filter"
+    );
+}
+
+#[test]
+fn same_frame_embedded_relay_overrides_fresh_remote_brightness() {
+    let remote = LcmBrightness::new(
+        Percent::try_new(80).unwrap(),
+        Percent::try_new(70).unwrap(),
+        Percent::try_new(40).unwrap(),
+    );
+    let mut p = Mock {
+        reply: Some(refloat_frame(
+            lcm_core::RefloatState::FaultStartup,
+            FootpadState::None,
+            0,
+            600,
+            Some(remote),
+            &[1, 50], // SetHeadlightBrightness(50)
+        )),
+        ..Mock::default()
+    };
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let default_status = app.store.prefs.status_brightness;
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    assert_eq!(app.lighting.baseline(), Some(remote));
+    let expected_override = LcmBrightness::new(
+        Percent::try_new(50).unwrap(),
+        Percent::try_new(50).unwrap(),
+        default_status,
+    );
+    assert_eq!(app.lighting.brightness(), Some(expected_override));
+
+    // Misses preserve the local override.
+    p.reply = None;
+    for _ in 0..5 {
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        assert_eq!(app.lighting.baseline(), Some(remote));
+        assert_eq!(app.lighting.brightness(), Some(expected_override));
+    }
+}
+
+#[test]
+fn expired_headlights_restart_from_dark_in_either_direction() {
+    for erpm in [-500, 500] {
+        let mut p = Mock {
+            reply: Some(riding_frame(20)),
+            ..Mock::default()
+        };
+        let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+        let mut rx = [0; lcm_core::MAX_FRAME];
+        for _ in 0..14 {
+            app.step(&mut p, &mut rx);
+        }
+        assert!(p.lights.signed_percent() > 8);
+        p.reply = None;
+        app.step(&mut p, &mut rx);
+        assert_ne!(p.lights, Headlight::OFF);
+        for _ in 0..24 {
+            app.step(&mut p, &mut rx);
+        }
+        assert_eq!(p.lights, Headlight::OFF);
+
+        let flags = LcmFlags {
+            state: lcm_core::RefloatState::Running,
+            footpad: FootpadState::None,
+            handtest: false,
+        };
+        let sample = LcmSample::try_new(
+            flags,
+            0,
+            20,
+            erpm,
+            0,
+            lcm_core::Decivolts::try_new(600).unwrap(),
+            LcmExtension::None,
+        )
+        .unwrap();
+        let mut reply = [0; 24];
+        encode_lcm_poll_reply_frame_into(&LcmPollReply::Active(sample), &mut reply).unwrap();
+        p.reply = Some(reply);
+        // Wait for the Refloat reprobe after VESC fallback.
+        for _ in 0..60 {
+            app.step(&mut p, &mut rx);
+            if app.telemetry.current().is_some() {
+                break;
+            }
+        }
+        assert_eq!(p.lights.signed_percent(), if erpm < 0 { -8 } else { 8 });
+    }
 }
