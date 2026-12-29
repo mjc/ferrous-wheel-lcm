@@ -1,4 +1,4 @@
-//! Terminal ANSI truecolor LED-bar visualizer driving the real [`lcm_fw::app::App`].
+//! Terminal ANSI truecolor LED-bar visualizer driving the real [`lcm_fw::full_app::FullApp`].
 //!
 //! Run on the host with:
 //! ```text
@@ -30,15 +30,11 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_os = "none"))]
 mod sim {
-    use core::convert::Infallible;
     use core::fmt::Write as _;
-    use embedded_hal::delay::DelayNs;
-    use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
     use lcm_core::{
         Adv2, Board, BoardProfile, Headlight, HeadlightDrive, MAX_FRAME, PintV, RefloatState,
     };
-    use lcm_fw::app::{App, AppPeripherals, AppPlatform, AppStep};
-    use lcm_fw::signal::{ActiveHigh, ActiveLow};
+    use lcm_fw::full_app::{FullApp as App, FullAppStep as AppStep, FullPlatform};
     use std::io::{self, BufRead, Write};
     use std::process::ExitCode;
     use std::thread;
@@ -53,7 +49,8 @@ mod sim {
     const DEFAULT_BRIGHTNESS: [u8; 3] = [85, 25, 100];
     const DEFAULT_DEMO_DELAY_MS: u64 = 80;
     const PIXEL_COUNT: usize = 10;
-    const SHUTDOWN_HOLD_TICKS: usize = 31;
+    // Allow for an IMU poll every eighth tick during 31 parked samples.
+    const SHUTDOWN_HOLD_TICKS: usize = 36;
 
     /// Target board profile selected on the CLI.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,82 +169,10 @@ Commands:
   ride [v=600] [erpm=1200] [duty=40] [dark=0|1] [fault=0]
   vesc [v=600] [erpm=0] [duty=0] [fault=0]
   click
-  hold [ticks=35]
+  hold [ticks=36]
   step [n=1]
   help
   quit"
-    }
-
-    /// Virtual GPIO pin implementing `embedded-hal` 1.0 traits for the host.
-    #[derive(Clone, Copy, Debug)]
-    pub(crate) struct SimPin {
-        high: bool,
-    }
-
-    impl SimPin {
-        pub(crate) const fn new(high: bool) -> Self {
-            Self { high }
-        }
-
-        pub(crate) const fn is_high_raw(self) -> bool {
-            self.high
-        }
-
-        pub(crate) const fn set_high_raw(&mut self, high: bool) {
-            self.high = high;
-        }
-    }
-
-    impl ErrorType for SimPin {
-        type Error = Infallible;
-    }
-
-    impl InputPin for SimPin {
-        fn is_high(&mut self) -> Result<bool, Self::Error> {
-            Ok(self.high)
-        }
-
-        fn is_low(&mut self) -> Result<bool, Self::Error> {
-            Ok(!self.high)
-        }
-    }
-
-    impl OutputPin for SimPin {
-        fn set_low(&mut self) -> Result<(), Self::Error> {
-            self.high = false;
-            Ok(())
-        }
-
-        fn set_high(&mut self) -> Result<(), Self::Error> {
-            self.high = true;
-            Ok(())
-        }
-    }
-
-    pub(crate) type SimButton = ActiveLow<SimPin>;
-    pub(crate) type SimLed = ActiveLow<SimPin>;
-    pub(crate) type SimBuzzer = ActiveHigh<SimPin>;
-
-    /// Virtual blocking delay accumulating simulated milliseconds.
-    #[derive(Clone, Copy, Debug, Default)]
-    pub(crate) struct SimDelay {
-        pub(crate) total_ms: u64,
-    }
-
-    impl DelayNs for SimDelay {
-        fn delay_ns(&mut self, ns: u32) {
-            self.total_ms = self
-                .total_ms
-                .saturating_add(u64::from(ns.div_ceil(1_000_000)));
-        }
-
-        fn delay_us(&mut self, us: u32) {
-            self.total_ms = self.total_ms.saturating_add(u64::from(us.div_ceil(1_000)));
-        }
-
-        fn delay_ms(&mut self, ms: u32) {
-            self.total_ms = self.total_ms.saturating_add(u64::from(ms));
-        }
     }
 
     /// Validated Refloat `COMMAND_LCM_POLL` frame parameters.
@@ -389,9 +314,13 @@ Commands:
         Vesc(VescSpec),
     }
 
-    /// Host [`AppPlatform`] implementation that speaks real short VESC/Refloat frames.
+    /// Host [`FullPlatform`] implementation that speaks real short VESC/Refloat frames.
     pub(crate) struct SimPlatform {
         source: TelemetrySource,
+        button: bool,
+        led: bool,
+        buzzer: bool,
+        elapsed_ms: u64,
         pub(crate) pets: usize,
         pub(crate) headlight: Headlight,
         pub(crate) pixels: [[u8; 3]; PIXEL_COUNT],
@@ -402,6 +331,10 @@ Commands:
         fn default() -> Self {
             Self {
                 source: TelemetrySource::Standby,
+                button: false,
+                led: false,
+                buzzer: false,
+                elapsed_ms: 0,
                 pets: 0,
                 headlight: Headlight::OFF,
                 pixels: [[0; 3]; PIXEL_COUNT],
@@ -416,23 +349,45 @@ Commands:
         }
     }
 
-    fn copy_reply(bytes: &[u8], rx: &mut [u8; MAX_FRAME]) -> Option<usize> {
+    fn copy_reply(bytes: &[u8], rx: &mut [u8]) -> Option<usize> {
         let dst = rx.get_mut(..bytes.len())?;
         dst.copy_from_slice(bytes);
         Some(bytes.len())
     }
 
-    impl AppPlatform for SimPlatform {
+    impl FullPlatform for SimPlatform {
         fn pet_watchdog(&mut self) {
             self.pets = self.pets.saturating_add(1);
         }
 
-        fn exchange_frame(
-            &mut self,
-            request: &[u8],
-            rx: &mut [u8; MAX_FRAME],
-            _timeout_ms: u32,
-        ) -> Option<usize> {
+        fn set_status_led(&mut self, on: bool) {
+            self.led = on;
+        }
+        fn set_buzzer(&mut self, on: bool) {
+            self.buzzer = on;
+        }
+        fn delay_ms(&mut self, ms: u32) {
+            self.elapsed_ms += u64::from(ms);
+        }
+        fn button_pressed(&self) -> bool {
+            self.button
+        }
+        fn footpads(&self) -> (bool, bool) {
+            (false, false)
+        }
+        fn read_eeprom(&mut self, _: u16, _: &mut [u8]) -> bool {
+            false
+        }
+        fn write_eeprom(&mut self, _: u16, _: &[u8]) -> bool {
+            false
+        }
+        fn enter_ota(&mut self) {
+            unreachable!()
+        }
+        fn power_off(&mut self) -> ! {
+            unreachable!()
+        }
+        fn exchange_uart_frame(&mut self, request: &[u8], rx: &mut [u8]) -> Option<usize> {
             self.last_link_note = None;
             let req_body = parse_short_frame(request)?;
             let is_refloat_poll =
@@ -708,7 +663,7 @@ Commands:
                 Ok(Some(SimCommand::Click))
             }
             "hold" => {
-                let mut ticks = 35usize;
+                let mut ticks = 36usize;
                 for tok in parts {
                     let raw = if let Some((key, val)) = tok.split_once('=') {
                         if key != "ticks" {
@@ -802,7 +757,6 @@ Commands:
     pub(crate) struct Simulator<B: BoardProfile> {
         app: App<B, false>,
         platform: SimPlatform,
-        io: AppPeripherals<SimButton, SimLed, SimBuzzer, SimDelay>,
         frame_buf: [u8; MAX_FRAME],
         tick: usize,
         label: String,
@@ -821,15 +775,10 @@ Commands:
 
     impl<B: BoardProfile> Simulator<B> {
         pub(crate) fn new(ansi: bool, delay_ms: u64) -> Self {
+            let mut platform = SimPlatform::default();
             Self {
-                app: App::new(),
-                platform: SimPlatform::default(),
-                io: AppPeripherals {
-                    button: ActiveLow::new(SimPin::new(true)),
-                    status_led: ActiveLow::new(SimPin::new(true)),
-                    buzzer: ActiveHigh::new(SimPin::new(false)),
-                    delay: SimDelay::default(),
-                },
+                app: App::new(&mut platform),
+                platform,
                 frame_buf: [0u8; MAX_FRAME],
                 tick: 0,
                 label: "Standby".to_owned(),
@@ -838,30 +787,22 @@ Commands:
             }
         }
 
-        pub(crate) fn startup_chirp(&mut self) {
-            self.app
-                .startup_chirp(&mut self.platform, &mut self.io.buzzer, &mut self.io.delay);
-        }
-
         pub(crate) fn set_scenario(&mut self, source: TelemetrySource, label: String) {
             self.platform.set_source(source);
             self.label = label;
         }
 
         pub(crate) fn set_button_held(&mut self, held: bool) {
-            self.io.button.inner_mut().set_high_raw(!held);
+            self.platform.button = held;
         }
 
         pub(crate) fn tick_once(&mut self, override_label: Option<&str>) -> (AppStep, String) {
-            let step = self
-                .app
-                .step(&mut self.platform, &mut self.io, &mut self.frame_buf);
+            let step = self.app.step(&mut self.platform, &mut self.frame_buf);
             self.tick = self.tick.saturating_add(1);
 
             let base_label = match step {
                 AppStep::Shutdown => "Shutdown",
-                AppStep::SoftReset => "SoftReset",
-                AppStep::WatchdogFallback => "WatchdogFallback",
+                AppStep::EnterOta => "Enter recovery",
                 AppStep::Continue => override_label.unwrap_or(&self.label),
             };
             let full_label = match (step, self.platform.last_link_note) {
@@ -873,12 +814,9 @@ Commands:
                 tick: self.tick,
                 pixels: self.platform.pixels,
                 headlight: self.platform.headlight,
-                // Status LED is active-low.
-                status_led_on: !self.io.status_led.inner().is_high_raw(),
-                // Buzzer is active-high.
-                buzzer_on: self.io.buzzer.inner().is_high_raw(),
-                // Button is active-low.
-                button_held: !self.io.button.inner().is_high_raw(),
+                status_led_on: self.platform.led,
+                buzzer_on: self.platform.buzzer,
+                button_held: self.platform.button,
                 label: full_label,
             };
             let rendered = format_frame(&snap, self.ansi);
@@ -892,7 +830,7 @@ Commands:
             SimSummary {
                 last_step,
                 ticks: self.tick,
-                simulated_ms: self.io.delay.total_ms,
+                simulated_ms: self.platform.elapsed_ms,
                 watchdog_pets: self.platform.pets,
             }
         }
@@ -970,7 +908,6 @@ Commands:
             },
             sim.delay_ms
         )?;
-        sim.startup_chirp();
 
         // 1. Standby (2 ticks keep Link in Unidentified so the first Refloat poll connects cleanly
         //    on tick 3 without entering the 49-slot VESC fallback window).
@@ -1098,7 +1035,7 @@ Commands:
             }
         }
 
-        // 8. Guarded shutdown (already released above, hold for 31 consecutive parked ticks).
+        // 8. Guarded shutdown (already released above, hold for 31 parked samples).
         sim.set_scenario(
             TelemetrySource::Refloat(RefloatSpec::parked(full_dv, 0, 0)),
             "Guarded Shutdown Hold".to_owned(),
@@ -1141,7 +1078,6 @@ Commands:
                 "plain ASCII"
             }
         )?;
-        sim.startup_chirp();
 
         let mut last = AppStep::Continue;
         let mut lines = input.lines();
@@ -1314,7 +1250,7 @@ mod tests {
         format_frame, parse_args, parse_command, run_demo, run_interactive,
     };
     use lcm_core::{Adv2, Headlight, PintV};
-    use lcm_fw::app::AppStep;
+    use lcm_fw::full_app::FullAppStep as AppStep;
     use std::io::Cursor;
 
     #[test]
@@ -1380,7 +1316,7 @@ mod tests {
         assert_eq!(parse_command("click"), Ok(Some(SimCommand::Click)));
         assert_eq!(
             parse_command("hold"),
-            Ok(Some(SimCommand::Hold { ticks: 35 }))
+            Ok(Some(SimCommand::Hold { ticks: 36 }))
         );
         assert_eq!(
             parse_command("hold ticks=12"),
@@ -1543,7 +1479,7 @@ hold 35
         assert!(output.contains("Shutdown"));
 
         // Exercise VESC fallback path cleanly.
-        let vesc_script = "vesc v=600 erpm=1500 duty=45\nstep 2\nquit\n";
+        let vesc_script = "vesc v=600 erpm=1500 duty=45\nstep 14\nquit\n";
         let mut vesc_sim = Simulator::<PintV>::new(false, 0);
         let mut vesc_buf = Vec::new();
         let vesc_summary = run_interactive(
@@ -1556,6 +1492,6 @@ hold 35
         let vesc_out = String::from_utf8(vesc_buf).expect("utf8");
         assert_eq!(vesc_summary.last_step, AppStep::Continue);
         assert!(vesc_out.contains("VESC (60.0V 1500 ERPM 45%)"));
-        assert!(vesc_out.contains("HL:FWD  85%") || vesc_out.contains("HL:FWD 100%"));
+        assert!(vesc_out.contains("HL:FWD   8%") && vesc_out.contains("HL:FWD 100%"));
     }
 }

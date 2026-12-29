@@ -2,18 +2,12 @@
 fn main() {
     println!("cargo:rerun-if-changed=budget.ld");
     println!("cargo:rerun-if-changed=lcm.ld");
-    println!("cargo:rerun-if-env-changed=LCM_STAGE0_MIGRATE_BIN");
     if std::env::var("TARGET").as_deref() == Ok("thumbv6m-none-eabi") {
         let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         println!("cargo:rustc-link-arg-bin=lcm-size=-T{dir}/budget.ld");
         for (name, addr, size) in [
-            ("lcm-loader", 0x08000000, 8160),
-            ("lcm-a", 0x08002000, 3968),
-            ("lcm-b", 0x08003000, 3968),
             ("lcm-stage0", 0x08000000, 2560),
             ("lcm-stage1-app", 0x08000a00, 13696),
-            ("lcm-stage0-migrate", 0x08002000, 3968),
-            ("lcm-stage0-migrate-b", 0x08003000, 3968),
         ] {
             println!("cargo:rustc-link-arg-bin={name}=--nmagic");
             println!("cargo:rustc-link-arg-bin={name}=--defsym=image_base={addr}");

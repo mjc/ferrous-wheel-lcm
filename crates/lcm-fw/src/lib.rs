@@ -1,8 +1,8 @@
 //! Community HK32F030MF4P6 Light Control Module (LCM) firmware.
 //!
-//! All hardware-agnostic library code ([`Module`], [`app`], [`power`], and
+//! All hardware-agnostic library code ([`Module`], [`full_app`], [`power`], and
 //! [`signal`]) is `#![forbid(unsafe_code)]`; bare-metal MMIO and Cortex-M0
-//! primitives are encapsulated inside [`hk32f030m`], and `board` limits
+//! primitives are encapsulated inside [`hk32f030m`], and `stage1_board` limits
 //! `unsafe` strictly to claiming bootloader-initialized ZST peripheral handles.
 
 #![no_std]
@@ -18,8 +18,6 @@
     )
 )]
 
-/// Hardware-agnostic LCM application controller driven by `embedded-hal` 1.0 traits.
-pub mod app;
 /// Bare-metal PintV / ADV2 LCM board support package (HK32F030MF4P6).
 #[cfg(all(target_os = "none", any(feature = "pintv", feature = "adv2")))]
 pub mod board;
@@ -37,7 +35,6 @@ pub mod signal;
 #[cfg(all(target_os = "none", any(feature = "pintv", feature = "adv2")))]
 pub mod stage1_board;
 
-pub use lcm_protocol::recovery;
 pub use module::Module;
 
 #[cfg(test)]

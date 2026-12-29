@@ -56,8 +56,6 @@ const HALFWORDS_PER_PAGE: usize = PAGE_SIZE / 2;
 
 const ROM: u64 = FLASH_BASE as u64;
 const APP_ROM: u64 = APP_BASE as u64;
-const LEGACY_SLOT_A_BASE: u64 = 0x0800_2000;
-const LEGACY_SLOT_B_BASE: u64 = 0x0800_3000;
 const EEPROM: u64 = EEPROM_START as u64;
 const EEPROM_BYTES: usize = hk32f030m::EEPROM_SIZE;
 const RAM: u64 = SRAM_BASE as u64;
@@ -121,7 +119,7 @@ fn target_dir(root: &Path, configured: Option<&OsStr>) -> PathBuf {
     root.join("target")
 }
 
-type Stage0Bins = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+type Stage0Bins = (Vec<u8>, Vec<u8>);
 
 fn build_stage0_bins() -> Stage0Bins {
     static BINS: OnceLock<Stage0Bins> = OnceLock::new();
@@ -172,63 +170,9 @@ fn build_stage0_bins() -> Stage0Bins {
             "lcm-stage0.bin ({} B) exceeds STAGE0_SIZE ({STAGE0_SIZE} B)",
             stage0.len()
         );
-        let mut stage0_padded = [0xffu8; STAGE0_SIZE];
-        stage0_padded[..stage0.len()].copy_from_slice(&stage0);
-        let stage0_padded_path = release.join("lcm-stage0-padded.bin");
-        fs::write(&stage0_padded_path, stage0_padded).expect("write padded Stage 0 binary");
-
-        let migrate_cache = cache.join("migrate");
-        let migrate_release = migrate_cache.join("thumbv6m-none-eabi/release");
-        let mut migrators = Vec::new();
-        let rustflags = env::var("RUSTFLAGS").unwrap_or_default();
-        for name in ["lcm-stage0-migrate", "lcm-stage0-migrate-b"] {
-            let mut command = Command::new("cargo");
-            command
-                .current_dir(&root)
-                .args([
-                    "rustc",
-                    "--locked",
-                    "-p",
-                    "lcm-fw",
-                    "--target",
-                    "thumbv6m-none-eabi",
-                    "--release",
-                    "--no-default-features",
-                    "--features",
-                    "pintv",
-                    "--bin",
-                    name,
-                    "--target-dir",
-                ])
-                .arg(&migrate_cache)
-                .args(["--", "-Cllvm-args=-inline-threshold=40"])
-                .env("LCM_STAGE0_MIGRATE_BIN", &stage0_padded_path)
-                .env(
-                    "RUSTFLAGS",
-                    format!("{rustflags} --cfg stage0_migrate_image").trim(),
-                );
-            let status = command.status().expect("run migrator cargo rustc");
-            assert!(status.success(), "failed to build {name}");
-            let bin = migrate_release.join(format!("{name}.bin"));
-            let status = Command::new("arm-none-eabi-objcopy")
-                .args(["-O", "binary"])
-                .arg(migrate_release.join(name))
-                .arg(&bin)
-                .status()
-                .expect("run arm-none-eabi-objcopy for migrator");
-            assert!(status.success(), "objcopy failed for {name}");
-            migrators.push(fs::read(bin).expect("read migrator binary"));
-        }
-        (stage0, stage1, migrators.remove(0), migrators.remove(0))
+        (stage0, stage1)
     })
     .clone()
-}
-
-fn pad_stage0(stage0: &[u8]) -> [u8; STAGE0_SIZE] {
-    assert!(stage0.len() <= STAGE0_SIZE);
-    let mut padded = [0xffu8; STAGE0_SIZE];
-    padded[..stage0.len()].copy_from_slice(stage0);
-    padded
 }
 
 fn vesc_packet(payload: &[u8]) -> Vec<u8> {
@@ -249,8 +193,8 @@ fn build_flash_image(stage0: &[u8], app_slot: &[u8; APP_SLOT_SIZE]) -> [u8; FLAS
     flash
 }
 
-fn build_adv2_bench_stage0_bins() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    static BINS: OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = OnceLock::new();
+fn build_adv2_bench_stage0_bins() -> Stage0Bins {
+    static BINS: OnceLock<Stage0Bins> = OnceLock::new();
     BINS.get_or_init(|| {
         let root = target_root();
         let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref())
@@ -294,55 +238,11 @@ fn build_adv2_bench_stage0_bins() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         }
         let stage0 = fs::read(release.join("lcm-stage0.bin")).expect("read bench Stage 0");
         let stage1 = fs::read(release.join("lcm-stage1-app.bin")).expect("read ADV2 bench Stage 1");
-        let stage0_padded = pad_stage0(&stage0);
-        let stage0_padded_path = release.join("lcm-stage0-bench-padded.bin");
-        fs::write(&stage0_padded_path, stage0_padded).expect("write padded bench Stage 0");
-
-        let migrate_cache = cache.join("migrate");
-        let migrate_release = migrate_cache.join("thumbv6m-none-eabi/release");
-        let rustflags = env::var("RUSTFLAGS").unwrap_or_default();
-        let status = Command::new("cargo")
-            .current_dir(&root)
-            .args([
-                "rustc",
-                "--locked",
-                "-p",
-                "lcm-fw",
-                "--target",
-                "thumbv6m-none-eabi",
-                "--release",
-                "--no-default-features",
-                "--features",
-                "pintv",
-                "--bin",
-                "lcm-stage0-migrate-b",
-                "--target-dir",
-            ])
-            .arg(&migrate_cache)
-            .args(["--", "-Cllvm-args=-inline-threshold=40"])
-            .env("LCM_STAGE0_MIGRATE_BIN", &stage0_padded_path)
-            .env(
-                "RUSTFLAGS",
-                format!("{rustflags} --cfg stage0_migrate_image").trim(),
-            )
-            .status()
-            .expect("run bench Slot B migrator cargo rustc");
-        assert!(status.success(), "failed to build bench Slot B migrator");
-        let migrator_bin = migrate_release.join("lcm-stage0-migrate-b.bin");
-        let status = Command::new("arm-none-eabi-objcopy")
-            .args(["-O", "binary"])
-            .arg(migrate_release.join("lcm-stage0-migrate-b"))
-            .arg(&migrator_bin)
-            .status()
-            .expect("run arm-none-eabi-objcopy for bench Slot B migrator");
-        assert!(status.success(), "objcopy failed for bench Slot B migrator");
-        let migrator_b = fs::read(migrator_bin).expect("read bench Slot B migrator");
-        (stage0, stage1, migrator_b)
+        (stage0, stage1)
     })
     .clone()
 }
 
 mod boot_tests;
 mod machine;
-mod migration_tests;
 mod sim_tests;

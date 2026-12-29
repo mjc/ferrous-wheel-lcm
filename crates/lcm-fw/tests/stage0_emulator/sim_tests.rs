@@ -114,7 +114,7 @@ fn interrupted(
 
 #[test]
 fn stage0_cold_boot_boots_stage1_app_and_verifies_safety() {
-    let (stage0, stage1, _, _) = build_stage0_bins();
+    let (stage0, stage1) = build_stage0_bins();
     assert!(
         stage0.len() <= STAGE0_SIZE,
         "Stage 0 exceeds its protected region"
@@ -142,7 +142,7 @@ fn stage0_watchdog_crash_enters_recovery_and_allows_downgrade() {
 
 #[test]
 fn stage0_physical_hold_and_soft_reset_ota_upgrade() {
-    let (_, stage1, _, _) = build_stage0_bins();
+    let (_, stage1) = build_stage0_bins();
     let v1 = package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).unwrap();
     let v2 = image(2, 2);
     let mut flash = SimFlash::new(v1, None);
@@ -242,10 +242,10 @@ fn stage0_interrupted_update_every_erase_program_and_manifest_boundary() {
 }
 
 #[test]
-fn stage0_one_shot_migration_from_legacy_slot_a() {
-    let (stage0, stage1, migrator, _) = build_stage0_bins();
+fn stage0_replaces_linked_app() {
+    let (stage0, stage1) = build_stage0_bins();
     assert!(stage0.len() <= STAGE0_SIZE);
-    assert!(!migrator.is_empty());
+
     let initial = package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).unwrap();
     let mut flash = SimFlash::new(initial, None);
     let next = image(2, 2);

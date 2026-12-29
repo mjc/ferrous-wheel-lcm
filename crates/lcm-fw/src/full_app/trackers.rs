@@ -6,7 +6,7 @@ use lcm_core::{
     relay::RelayCommand,
 };
 
-use crate::app::STALE_TIMEOUT_TICKS;
+use super::STALE_TIMEOUT_TICKS;
 use crate::power::ShutdownEvidence;
 
 pub(super) const IMU_STALE_MISSES: u8 = 4;

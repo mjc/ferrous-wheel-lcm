@@ -23,13 +23,15 @@ use vesc_protocol::parse_short_frame;
 use self::eeprom_prefs::PrefsStore;
 use self::trackers::{ImuTracker, TelemetryTracker, is_disabled_refloat};
 use crate::{
-    app::{LOOP_DELAY_MS, SHUTDOWN_CHIRP_MS},
     buzzer::{BuzzerEngine, ToneId},
     input::{GestureEvent, GestureRecognizer},
     menu::{MenuCategory, MenuFeedback, MenuInput, MenuStatus, SettingsMenu},
     power::{IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
 };
 
+const LOOP_DELAY_MS: u32 = 51;
+const SHUTDOWN_CHIRP_MS: u32 = 50;
+const STALE_TIMEOUT_TICKS: u8 = 20;
 const HIGH_DUTY_DISPLAY_PCT: u8 = 75;
 
 /// Actions the board loop must perform after one application tick.

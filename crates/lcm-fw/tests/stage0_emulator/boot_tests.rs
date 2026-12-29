@@ -3,7 +3,7 @@ use super::*;
 
 #[test]
 fn unicorn_stage0_cold_boot_boots_stage1_app_and_measures_stack() {
-    let (stage0, stage1, _, _) = build_stage0_bins();
+    let (stage0, stage1) = build_stage0_bins();
     let app_v1 =
         package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
     let flash = build_flash_image(&stage0, &app_v1);
@@ -13,6 +13,7 @@ fn unicorn_stage0_cold_boot_boots_stage1_app_and_measures_stack() {
     assert_eq!(res.erase_count, 0, "cold boot must not erase flash");
     assert_eq!(res.halfword_writes, 0, "cold boot must not program flash");
     assert_eq!(res.recovery_requests, 0);
+    assert!(res.wrpr_reads > 0);
     assert_eq!(res.eeprom_erases, 0);
     assert_eq!(res.eeprom_writes, 0);
     assert_eq!(res.eeprom, [0xffu8; EEPROM_BYTES]);
@@ -35,7 +36,7 @@ fn unicorn_stage0_cold_boot_boots_stage1_app_and_measures_stack() {
 
 #[test]
 fn unicorn_stage0_watchdog_crash_recovers_and_allows_downgrade() {
-    let (stage0, stage1, _, _) = build_stage0_bins();
+    let (stage0, stage1) = build_stage0_bins();
     let app_v5 =
         package_stage0_app(ImageVersion::try_new(5).unwrap(), &stage1).expect("package v5");
     let app_v2 =
@@ -106,7 +107,7 @@ fn unicorn_stage0_watchdog_crash_recovers_and_allows_downgrade() {
 
 #[test]
 fn unicorn_stage0_4s_hold_and_enter_ota_soft_reset_upgrade() {
-    let (stage0, stage1, _, _) = build_stage0_bins();
+    let (stage0, stage1) = build_stage0_bins();
     let app_v1 =
         package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
     let app_v2 =
@@ -161,7 +162,7 @@ fn unicorn_stage0_4s_hold_and_enter_ota_soft_reset_upgrade() {
 
 #[test]
 fn unicorn_stage0_interrupted_update_every_erase_program_and_manifest_boundary() {
-    let (stage0, stage1, _, _) = build_stage0_bins();
+    let (stage0, stage1) = build_stage0_bins();
     let app_v1 =
         package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
     let app_v2 =
@@ -319,5 +320,51 @@ fn unicorn_stage0_interrupted_update_every_erase_program_and_manifest_boundary()
         "[unicorn_stage0_torn_cuts] verified {} Unicorn Cortex-M0 power cuts (all verify_app == None) + {} cold-boot 1ms auto-recoveries to v2",
         cuts.len(),
         saved_torn_images.len(),
+    );
+}
+
+#[test]
+fn unicorn_stage0_adv2_bench_ota_blank_flash_and_re_ota_without_refloat() {
+    let (stage0, stage1) = build_adv2_bench_stage0_bins();
+    let flash = build_flash_image(&stage0, &[0xff; APP_SLOT_SIZE]);
+    let app_v1 =
+        package_stage0_app(ImageVersion::try_new(1).unwrap(), &stage1).expect("package v1");
+    let app_v2 =
+        package_stage0_app(ImageVersion::try_new(2).unwrap(), &stage1).expect("package v2");
+    let mut cfg_v1 = EmuConfig::stage0_cold_boot();
+    cfg_v1.reset_csr = rcc::CSR_SFTRSTF;
+    cfg_v1.hold_ms = 0;
+    cfg_v1.allow_flash_writes = true;
+    cfg_v1.sender_image = Some(app_v1);
+    let res_v1 = run_unicorn(&flash, cfg_v1);
+    assert_stage1_running_cleanly(&res_v1);
+    assert_eq!(res_v1.confirms, vec![1, 1, 1]);
+    assert_eq!(
+        verify_app(res_v1.flash[STAGE0_SIZE..].try_into().unwrap()),
+        Some(ImageVersion::try_new(1).unwrap())
+    );
+
+    // Step 2: Bridge-only ESC (no Refloat telemetry ever received!) sends ENTER_OTA_FRAME on poll 1.
+    let mut cfg_enter = EmuConfig::stage0_cold_boot();
+    cfg_enter.hold_ms = 0;
+    cfg_enter.stop_after_refloat_polls = None;
+    cfg_enter.inject_enter_ota_at_poll = Some(1);
+    let res_enter = run_unicorn(&res_v1.flash, cfg_enter);
+    assert_eq!(res_enter.stop_reason, Some(StopReason::SysResetReq));
+    assert!(res_enter.stage1_entered);
+    assert_eq!(res_enter.refloat_polls, 1);
+
+    // Step 3: SYSRESETREQ into bench-ota Stage 0 -> upgrades v1 -> v2 cleanly.
+    let mut cfg_v2 = EmuConfig::stage0_cold_boot();
+    cfg_v2.reset_csr = rcc::CSR_SFTRSTF;
+    cfg_v2.hold_ms = 0;
+    cfg_v2.allow_flash_writes = true;
+    cfg_v2.sender_image = Some(app_v2);
+    let res_v2 = run_unicorn(&res_enter.flash, cfg_v2);
+    assert_stage1_running_cleanly(&res_v2);
+    assert_eq!(res_v2.confirms, vec![2, 2, 2]);
+    assert_eq!(
+        verify_app(res_v2.flash[STAGE0_SIZE..].try_into().unwrap()),
+        Some(ImageVersion::try_new(2).unwrap())
     );
 }

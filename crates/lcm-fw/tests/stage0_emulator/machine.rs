@@ -1,16 +1,6 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RunMode {
-    /// Boot Stage 0 from `0x0800_0000` and optionally transition to Stage 1 at `0x0800_0800`.
-    Stage0,
-    /// Boot `lcm-stage0-migrate` directly from legacy Slot A (`0x0800_2000`).
-    Migrator,
-    /// Boot `lcm-stage0-migrate-b` directly from legacy Slot B (`0x0800_3000`).
-    MigratorB,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StopReason {
     RefloatPollsReached,
     PowerOff,
@@ -29,7 +19,6 @@ pub(super) enum FlashCut {
 }
 
 pub(super) struct EmuConfig {
-    pub(super) mode: RunMode,
     pub(super) reset_csr: u32,
     pub(super) wrpr: u32,
     pub(super) hold_ms: u32,
@@ -49,7 +38,6 @@ pub(super) struct EmuConfig {
 impl EmuConfig {
     pub(super) fn stage0_cold_boot() -> Self {
         Self {
-            mode: RunMode::Stage0,
             reset_csr: 0,
             wrpr: STAGE0_WRPR_PROTECTED,
             hold_ms: 1,
@@ -66,36 +54,9 @@ impl EmuConfig {
             max_insns: 40_000_000,
         }
     }
-
-    pub(super) fn migrator() -> Self {
-        Self {
-            mode: RunMode::Migrator,
-            reset_csr: 0,
-            wrpr: u32::MAX,
-            hold_ms: 0,
-            sender_image: None,
-            allow_flash_writes: true,
-            writable_flash_range: ROM..APP_ROM,
-            cut: None,
-            stop_after_refloat_polls: None,
-            inject_enter_ota_at_poll: None,
-            adc_charge_raw: 0,
-            adc_batt_raw: 3_200,
-            iwdg_already_armed: false,
-            stop_on_iwdg_expire: false,
-            max_insns: 10_000_000,
-        }
-    }
-
-    pub(super) fn migrator_b() -> Self {
-        let mut config = Self::migrator();
-        config.mode = RunMode::MigratorB;
-        config
-    }
 }
 
 struct EmuState {
-    mode: RunMode,
     wrpr: u32,
     allow_flash_writes: bool,
     writable_flash_range: Range<u64>,
@@ -106,7 +67,6 @@ struct EmuState {
     in_stage1: bool,
     stage0_min_sp: u64,
     stage1_min_sp: u64,
-    migrator_min_sp: u64,
     ramcode_max_offset: u64,
     rcc_ahbenr: u32,
     rcc_apb2enr: u32,
@@ -122,7 +82,6 @@ struct EmuState {
     iwdg_initial_reload_seen: bool,
     iwdg_ticks_remaining: u32,
     stage1_iwdg_pets: usize,
-    migrator_iwdg_pets: usize,
     power_off_iwdg_pets: usize,
     // GPIO & board state
     lckr: HashMap<u64, Vec<u32>>,
@@ -199,7 +158,6 @@ pub(super) struct EmuResult {
     pub(super) stage1_entered: bool,
     pub(super) stage0_stack_bytes: u64,
     pub(super) stage1_stack_bytes: u64,
-    pub(super) migrator_stack_bytes: u64,
     pub(super) ramcode_bytes: u64,
     pub(super) csr_cleared: bool,
     pub(super) iwdg_enabled: bool,
@@ -208,7 +166,6 @@ pub(super) struct EmuResult {
     pub(super) iwdg_sr_cleared_seen: bool,
     pub(super) iwdg_initial_reload_seen: bool,
     pub(super) stage1_iwdg_pets: usize,
-    pub(super) migrator_iwdg_pets: usize,
     pub(super) power_off_iwdg_pets: usize,
     pub(super) power_latched: bool,
     pub(super) power_off_seen: bool,
@@ -297,11 +254,7 @@ fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState>, countflag: bool) -> bool {
 }
 
 pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
-    let entry_base = match cfg.mode {
-        RunMode::Stage0 => ROM,
-        RunMode::Migrator => LEGACY_SLOT_A_BASE,
-        RunMode::MigratorB => LEGACY_SLOT_B_BASE,
-    };
+    let entry_base = ROM;
     let base_off = (entry_base - ROM) as usize;
     let sp = u32::from_le_bytes(flash_in[base_off..base_off + 4].try_into().unwrap());
     let pc = u32::from_le_bytes(flash_in[base_off + 4..base_off + 8].try_into().unwrap());
@@ -317,7 +270,6 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         .map(|img| Stage0Sender::new(img).expect("valid Stage 0 sender image"));
 
     let state = EmuState {
-        mode: cfg.mode,
         wrpr: cfg.wrpr,
         allow_flash_writes: cfg.allow_flash_writes,
         writable_flash_range: cfg.writable_flash_range,
@@ -328,7 +280,6 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         in_stage1: false,
         stage0_min_sp: u64::from(sp),
         stage1_min_sp: u64::from(INITIAL_MSP),
-        migrator_min_sp: u64::from(sp),
         ramcode_max_offset: 0,
         rcc_ahbenr: 0,
         rcc_apb2enr: 0,
@@ -343,7 +294,6 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         iwdg_initial_reload_seen: false,
         iwdg_ticks_remaining: IWDG_SIM_RELOAD_TICKS,
         stage1_iwdg_pets: 0,
-        migrator_iwdg_pets: 0,
         power_off_iwdg_pets: 0,
         lckr,
         lckr_reads: HashMap::new(),
@@ -497,7 +447,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         |uc, _mem_type, addr, _size, _value| {
             let pc_now = uc.reg_read(RegisterARM::PC).expect("read PC");
             let st = uc.get_data_mut();
-            if st.mode == RunMode::Stage0 && (APP_ROM..ROM + FLASH_SIZE as u64).contains(&pc_now) {
+            if (APP_ROM..ROM + FLASH_SIZE as u64).contains(&pc_now) {
                 if st.iwdg_enabled && !st.iwdg_initial_reload_seen {
                     return fail_hook(
                         uc,
@@ -600,8 +550,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
             let pc_now = uc.reg_read(RegisterARM::PC).expect("read PC");
             let sp_now = uc.reg_read(RegisterARM::SP).expect("read SP");
             let val32 = value as u32;
-            let mode = uc.get_data().mode;
-            if mode == RunMode::Stage0 && (APP_ROM..ROM + FLASH_SIZE as u64).contains(&pc_now) {
+            if (APP_ROM..ROM + FLASH_SIZE as u64).contains(&pc_now) {
                 uc.get_data_mut().in_stage1 = true;
             }
             let in_stage1 = uc.get_data().in_stage1;
@@ -872,25 +821,15 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                         ),
                     );
                 }
-                match st.mode {
-                    RunMode::Migrator | RunMode::MigratorB => {
-                        st.migrator_min_sp = st.migrator_min_sp.min(sp_now);
-                        if addr < RAM + 256 && sp_now >= RAM + 256 {
-                            st.ramcode_max_offset =
-                                st.ramcode_max_offset.max(addr + size as u64 - RAM);
-                        }
-                    }
-                    RunMode::Stage0 if in_stage1 => {
+                if in_stage1 {
                         st.stage1_min_sp = st.stage1_min_sp.min(sp_now);
-                    }
-                    RunMode::Stage0 => {
+                    } else {
                         st.stage0_min_sp = st.stage0_min_sp.min(sp_now);
                         if addr < RAM + 256 && sp_now >= RAM + 256 {
                             st.ramcode_max_offset =
                                 st.ramcode_max_offset.max(addr + size as u64 - RAM);
                         }
                     }
-                }
                 if sp_now < RAM {
                     return fail_hook(uc, format!("stack underflow below SRAM: sp={sp_now:#x}"));
                 }
@@ -906,7 +845,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
             // IWDG peripheral.
             if addr == IWDG {
                 let st = uc.get_data_mut();
-                if st.mode == RunMode::Stage0 && !in_stage1 && val32 == IWDG_KEY_START {
+                if !in_stage1 && val32 == IWDG_KEY_START {
                     if st.iwdg_unlocked
                         || st.iwdg_prescaler.is_some()
                         || st.iwdg_reload.is_some()
@@ -919,7 +858,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                     }
                     st.iwdg_enabled = true;
                     st.iwdg_ticks_remaining = IWDG_SIM_RELOAD_TICKS;
-                } else if st.mode == RunMode::Stage0 && !in_stage1 && val32 == IWDG_KEY_UNLOCK {
+                } else if !in_stage1 && val32 == IWDG_KEY_UNLOCK {
                     if !st.iwdg_enabled {
                         return fail_hook(
                             uc,
@@ -928,8 +867,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                     }
                     st.iwdg_unlocked = true;
                 } else if val32 == IWDG_KEY_RELOAD {
-                    if st.mode == RunMode::Stage0
-                        && !in_stage1
+                    if !in_stage1
                         && st.iwdg_enabled
                         && st.iwdg_prescaler.is_some()
                     {
@@ -943,9 +881,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                         st.iwdg_initial_reload_seen = true;
                     }
                     st.iwdg_ticks_remaining = IWDG_SIM_RELOAD_TICKS;
-                    if matches!(st.mode, RunMode::Migrator | RunMode::MigratorB) {
-                        st.migrator_iwdg_pets += 1;
-                    } else if st.power_off_seen {
+                    if st.power_off_seen {
                         st.power_off_iwdg_pets += 1;
                         if st.power_off_iwdg_pets >= 3 {
                             st.stop_reason = Some(StopReason::PowerOff);
@@ -997,7 +933,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
 
             // SCB_AIRCR soft reset.
             if addr == SCB_AIRCR {
-                if (in_stage1 || matches!(mode, RunMode::Migrator | RunMode::MigratorB))
+                if in_stage1
                     && val32 == SCB_AIRCR_SYSRESETREQ
                 {
                     uc.get_data_mut().stop_reason = Some(StopReason::SysResetReq);
@@ -1452,7 +1388,6 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         stage1_entered: st.in_stage1,
         stage0_stack_bytes: u64::from(INITIAL_MSP) - st.stage0_min_sp,
         stage1_stack_bytes: u64::from(INITIAL_MSP) - st.stage1_min_sp,
-        migrator_stack_bytes: u64::from(INITIAL_MSP) - st.migrator_min_sp,
         ramcode_bytes: st.ramcode_max_offset,
         csr_cleared: st.csr_cleared,
         iwdg_enabled: st.iwdg_enabled,
@@ -1461,7 +1396,6 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         iwdg_sr_cleared_seen: st.iwdg_sr_cleared_seen,
         iwdg_initial_reload_seen: st.iwdg_initial_reload_seen,
         stage1_iwdg_pets: st.stage1_iwdg_pets,
-        migrator_iwdg_pets: st.migrator_iwdg_pets,
         power_off_iwdg_pets: st.power_off_iwdg_pets,
         power_latched: st.power_latched,
         power_off_seen: st.power_off_seen,
