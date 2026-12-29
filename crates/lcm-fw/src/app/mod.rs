@@ -84,8 +84,9 @@ pub trait Platform {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RelayAction {
-    Continue,
+enum Poll {
+    Telemetry(ShutdownEvidence),
+    Imu,
     Shutdown,
     EnterOta,
 }
@@ -110,6 +111,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     /// Load stored preferences (falling back to the mirrored backup slot if
     /// power dropped mid-write) and initialize all application state.
     #[must_use]
+    #[inline(never)]
     pub fn new<P: Platform>(platform: &mut P) -> Self {
         let (store, curve) = PrefsStore::load(platform);
         Self {
@@ -129,71 +131,92 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     }
 
     /// Process one foreground tick and return any terminal board action.
+    #[inline(never)]
     pub fn step<P: Platform>(&mut self, platform: &mut P, rx: &mut [u8]) -> AppAction {
         platform.pet_watchdog();
         self.tick = self.tick.wrapping_add(1);
+        let poll = self.poll(platform, rx);
+        let pressed = platform.button_pressed();
+        let input = self.telemetry.fresh_input();
+        let evidence = match poll {
+            Poll::EnterOta => {
+                self.store.flush(platform);
+                return AppAction::EnterOta;
+            }
+            Poll::Shutdown => return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS),
+            Poll::Imu => {
+                self.shutdown.observe_button_without_poll(pressed);
+                None
+            }
+            Poll::Telemetry(evidence) => {
+                if self.shutdown.update::<BENCH_OTA>(pressed, evidence) {
+                    return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
+                }
+                Some(evidence)
+            }
+        };
+        let safe = input.access.allows_parked_actions();
+        let mode = match evidence {
+            _ if !self.store.prefs.idle_timeout_enabled => IdleMode::Active,
+            None => self.idle.observe_imu_slot(pressed, safe),
+            Some(sample) => self.idle.update(pressed, sample),
+        };
+        let gesture = self.gestures.sample(pressed).event;
+        let (tone, menu_status) = self.handle_gestures_and_menu(gesture, input);
+        self.render(platform, input, mode, menu_status, tone);
+        if mode == IdleMode::Off && evidence == Some(ShutdownEvidence::Parked) {
+            return self.shutdown_outputs(platform, 80);
+        }
+        self.store.flush(platform);
+        platform.finish_frame();
+        AppAction::Continue
+    }
+
+    #[inline(never)]
+    fn poll(&mut self, platform: &mut impl Platform, rx: &mut [u8]) -> Poll {
         let imu_poll = self.tick & 7 == 0;
         let tx = if imu_poll {
             &COMM_GET_IMU_DATA_FRAME[..]
         } else {
             self.telemetry.request(B::BOARD)
         };
-        let mut relay_action = RelayAction::Continue;
-        let mut evidence = ShutdownEvidence::Missing;
-        let payload = platform
+        let frame = platform
             .exchange_uart_frame(tx, rx)
-            .filter(|&n| n <= rx.len())
-            .and_then(|n| parse_short_frame(&rx[..n]));
-
-        if let Some(payload) = payload
-            && (is_control_payload(payload, &ENTER_OTA_FRAME)
-                || (BENCH_OTA && is_control_payload(payload, &BENCH_REBOOT_FRAME)))
+            .and_then(|n| rx.get(..n));
+        // Both constants include framing and CRC. Accept only an exact packet.
+        if frame == Some(ENTER_OTA_FRAME.as_slice())
+            || (BENCH_OTA && frame == Some(BENCH_REBOOT_FRAME.as_slice()))
         {
             if self.telemetry.allows_enter_ota::<BENCH_OTA>() {
-                self.store.flush(platform);
-                return AppAction::EnterOta;
+                return Poll::EnterOta;
             }
-            // Do NOT expire a fresh riding guard on repeated rejected control frames.
-        } else if imu_poll {
-            self.imu.observe(payload);
-        } else {
-            let (observed, relay) = self.telemetry.observe_poll(payload);
-            evidence = observed;
-            if let Some(command) = relay {
-                relay_action = self.apply_relay(command, evidence);
+            // Keep the riding guard on rejected control frames.
+            if imu_poll {
+                return Poll::Imu;
             }
+            return Poll::Telemetry(ShutdownEvidence::Missing);
         }
-        match relay_action {
-            RelayAction::EnterOta => {
-                self.store.flush(platform);
-                return AppAction::EnterOta;
-            }
-            RelayAction::Shutdown => {
-                self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
-                return AppAction::Shutdown;
-            }
-            RelayAction::Continue => {}
-        }
-
-        let pressed = platform.button_pressed();
+        let payload = frame.and_then(parse_short_frame);
         if imu_poll {
-            self.shutdown.observe_button_without_poll(pressed);
-        } else if self.shutdown.update::<BENCH_OTA>(pressed, evidence) {
-            self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
-            return AppAction::Shutdown;
+            self.imu.observe(payload);
+            return Poll::Imu;
         }
+        let (evidence, command) = self.telemetry.observe_poll(payload);
+        match command {
+            Some(command) => self.apply_relay(command, evidence),
+            None => Poll::Telemetry(evidence),
+        }
+    }
 
-        let gesture = self.gestures.sample(pressed).event;
-        let input = self.telemetry.fresh_input();
+    fn render(
+        &mut self,
+        platform: &mut impl Platform,
+        input: FreshInput,
+        mode: IdleMode,
+        menu_status: MenuStatus,
+        mut tone: Option<ToneId>,
+    ) {
         let safe = input.access.allows_parked_actions();
-        let mode = if !self.store.prefs.idle_timeout_enabled {
-            IdleMode::Active
-        } else if imu_poll {
-            self.idle.observe_imu_slot(pressed, safe)
-        } else {
-            self.idle.update(pressed, evidence)
-        };
-        let (mut tone, menu_status) = self.handle_gestures_and_menu(gesture, input);
         let current = self.telemetry.current();
         self.lighting.render(
             platform,
@@ -213,9 +236,8 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             tone = Some(ToneId::Shutdown);
         }
 
-        if mode == IdleMode::Off && evidence == ShutdownEvidence::Parked {
-            self.shutdown_outputs(platform, 80);
-            return AppAction::Shutdown;
+        if mode == IdleMode::Off {
+            return;
         }
         let duty = if self.store.prefs.enable_duty_alerts {
             current.map_or(0, |t| match t.motion {
@@ -241,18 +263,16 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                     IdleMode::Active | IdleMode::Parked | IdleMode::Dozing => current.is_some(),
                 },
         );
-        self.store.flush(platform);
-        platform.finish_frame();
-        AppAction::Continue
     }
 
-    fn shutdown_outputs<P: Platform>(&mut self, platform: &mut P, chirp_ms: u32) {
+    fn shutdown_outputs<P: Platform>(&mut self, platform: &mut P, chirp_ms: u32) -> AppAction {
         platform.show_pixels(&[[0; 3]; BAR_PIXELS]);
         platform.set_headlights(Headlight::OFF);
         platform.set_buzzer(true);
         platform.delay_ms(chirp_ms);
         platform.set_buzzer(false);
         self.store.flush(platform);
+        AppAction::Shutdown
     }
 
     fn handle_gestures_and_menu(
@@ -275,15 +295,11 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 tone = Some(ToneId::LockInhibited);
             }
             Some(GestureEvent::SingleClick) if safe && !self.menu.is_active() => {
-                self.store.prefs.enable_headlights = !self.store.prefs.enable_headlights;
-                self.store.mark_dirty();
+                self.toggle_headlights();
                 tone = Some(ToneId::Ack);
             }
             Some(GestureEvent::DoubleClick) if safe => {
-                self.store.prefs.headlight_preset = self.store.prefs.headlight_preset.next();
-                let pct = self.store.prefs.headlight_preset.percent();
-                self.lighting.preview_preset(pct);
-                self.store.mark_dirty();
+                self.cycle_preset();
             }
             Some(GestureEvent::TripleClick) => {
                 self.muted = !self.muted;
@@ -307,8 +323,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 }
             }
             Some(GestureEvent::PentaClick) if safe => {
-                self.store.prefs = Preferences::defaults();
-                self.store.mark_dirty();
+                self.reset_preferences();
                 tone = Some(ToneId::FactoryReset);
             }
             Some(
@@ -356,7 +371,24 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         (tone, menu_status)
     }
 
-    fn apply_relay(&mut self, command: RelayCommand, evidence: ShutdownEvidence) -> RelayAction {
+    fn cycle_preset(&mut self) {
+        self.store.prefs.headlight_preset = self.store.prefs.headlight_preset.next();
+        let pct = self.store.prefs.headlight_preset.percent();
+        self.lighting.preview_preset(pct);
+        self.store.mark_dirty();
+    }
+
+    fn toggle_headlights(&mut self) {
+        self.store.prefs.enable_headlights = !self.store.prefs.enable_headlights;
+        self.store.mark_dirty();
+    }
+
+    fn reset_preferences(&mut self) {
+        self.store.prefs = Preferences::defaults();
+        self.store.mark_dirty();
+    }
+
+    fn apply_relay(&mut self, command: RelayCommand, evidence: ShutdownEvidence) -> Poll {
         let safe = evidence == ShutdownEvidence::Parked;
         match command {
             RelayCommand::SetHeadlightBrightness(v) => {
@@ -376,14 +408,10 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 self.store.mark_dirty();
             }
             RelayCommand::ToggleHeadlights => {
-                self.store.prefs.enable_headlights = !self.store.prefs.enable_headlights;
-                self.store.mark_dirty();
+                self.toggle_headlights();
             }
             RelayCommand::CyclePreset => {
-                self.store.prefs.headlight_preset = self.store.prefs.headlight_preset.next();
-                let pct = self.store.prefs.headlight_preset.percent();
-                self.lighting.preview_preset(pct);
-                self.store.mark_dirty();
+                self.cycle_preset();
             }
             RelayCommand::SetMute(v) => self.muted = v,
             RelayCommand::ToggleMute => self.muted = !self.muted,
@@ -395,23 +423,13 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 self.store.prefs.personal_color_hue = v;
                 self.store.mark_dirty();
             }
-            RelayCommand::RemoteShutdown if safe => return RelayAction::Shutdown,
-            RelayCommand::EnterOta if safe => return RelayAction::EnterOta,
+            RelayCommand::RemoteShutdown if safe => return Poll::Shutdown,
+            RelayCommand::EnterOta if safe => return Poll::EnterOta,
             RelayCommand::FactoryReset if safe => {
-                self.store.prefs = Preferences::defaults();
-                self.store.mark_dirty();
+                self.reset_preferences();
             }
             RelayCommand::RemoteShutdown | RelayCommand::EnterOta | RelayCommand::FactoryReset => {}
         }
-        RelayAction::Continue
-    }
-}
-
-fn is_control_payload(payload: &[u8], frame: &[u8]) -> bool {
-    match parse_short_frame(frame) {
-        Some(expected) => {
-            expected.len() == payload.len() && expected.iter().zip(payload).all(|(&a, &b)| a == b)
-        }
-        None => false,
+        Poll::Telemetry(evidence)
     }
 }
