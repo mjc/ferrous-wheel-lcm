@@ -152,16 +152,15 @@ impl BatteryEstimator {
         &mut self,
         board: Board,
         decivolts: Decivolts,
-        input_centiamps: i32,
+        input_current: CentiampCurrent,
         custom_curve: Option<&CustomCurve>,
     ) -> BatteryEstimate {
-        let current = CentiampCurrent::from_centiamps(input_centiamps);
-        let drop = sag_drop_mag_dv(board, current);
+        let drop = sag_drop_mag_dv(board, input_current);
         let terminal = decivolts
             .as_decivolt_voltage()
             .as_decivolts()
             .cast_unsigned();
-        let compensated = if current.is_negative() {
+        let compensated = if input_current.is_negative() {
             terminal.saturating_sub(drop)
         } else {
             terminal.saturating_add(drop)
@@ -196,6 +195,9 @@ mod tests {
     fn dv(v: u16) -> Decivolts {
         Decivolts::from_wire_i16(i16::try_from(v).unwrap()).unwrap()
     }
+    fn ca(v: i32) -> CentiampCurrent {
+        CentiampCurrent::from_centiamps(v)
+    }
     #[test]
     fn custom_curve_roundtrips_and_rejects_bad_order() {
         let curve = CustomCurve::try_new(
@@ -227,8 +229,8 @@ mod tests {
     #[test]
     fn filter_smooths_and_compensates_discharge_sag() {
         let mut e = BatteryEstimator::default();
-        let first = e.update(Board::PintV, dv(600), 0, None);
-        let under_load = e.update(Board::PintV, dv(580), 1000, None);
+        let first = e.update(Board::PintV, dv(600), CentiampCurrent::ZERO, None);
+        let under_load = e.update(Board::PintV, dv(580), ca(1000), None);
         assert!(under_load.filtered_dv > 580);
         assert!(under_load.filtered_dv < first.filtered_dv);
     }
@@ -242,21 +244,21 @@ mod tests {
         assert_eq!(pack_resistance(Board::Adv2).as_milliohms(), 180);
 
         let discharge_50a = BatteryEstimator::default()
-            .update(Board::AdvDg40, dv(600), 5_000, None)
+            .update(Board::AdvDg40, dv(600), ca(5_000), None)
             .filtered_dv;
         let discharge_clamped = BatteryEstimator::default()
-            .update(Board::AdvDg40, dv(600), i32::MAX, None)
+            .update(Board::AdvDg40, dv(600), ca(i32::MAX), None)
             .filtered_dv;
         assert_eq!(discharge_50a, 730);
         assert_eq!(discharge_clamped, 730);
 
         let regen_clamped = BatteryEstimator::default()
-            .update(Board::AdvDg40, dv(600), i32::MIN, None)
+            .update(Board::AdvDg40, dv(600), ca(i32::MIN), None)
             .filtered_dv;
         assert_eq!(regen_clamped, 470);
         assert_eq!(
             BatteryEstimator::default()
-                .update(Board::AdvDg40, dv(10), i32::MIN, None)
+                .update(Board::AdvDg40, dv(10), ca(i32::MIN), None)
                 .filtered_dv,
             0
         );
@@ -269,7 +271,7 @@ mod tests {
         )
         .unwrap();
         let mut e = BatteryEstimator::default();
-        let result = e.update(Board::PintV, dv(460), 0, Some(&curve));
+        let result = e.update(Board::PintV, dv(460), CentiampCurrent::ZERO, Some(&curve));
         assert_eq!(result.percent.get(), 3);
         assert_eq!(result.alert, BatteryAlert::Critical);
     }
@@ -280,7 +282,9 @@ mod tests {
             let mut up = BatteryEstimator::default();
             let mut down = BatteryEstimator::default();
             let sample = |filter: &mut BatteryEstimator, value| {
-                filter.update(Board::PintV, dv(value), 0, None).filtered_dv
+                filter
+                    .update(Board::PintV, dv(value), CentiampCurrent::ZERO, None)
+                    .filtered_dv
             };
             sample(&mut up, 600);
             sample(&mut down, 600);

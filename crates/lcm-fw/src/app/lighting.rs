@@ -120,7 +120,7 @@ impl Lighting {
         let display_headlight = self.display.headlight(&t);
         let estimate =
             self.battery
-                .update(board, t.decivolts, t.input_centiamps, self.curve.as_ref());
+                .update(board, t.decivolts, t.input_current, self.curve.as_ref());
         self.observed = Some(ObservedSample {
             display_headlight,
             battery_percent: estimate.percent,

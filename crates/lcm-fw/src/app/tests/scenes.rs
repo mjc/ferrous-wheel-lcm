@@ -242,7 +242,7 @@ fn display_scene_precedence_and_override_state_advancement() {
         b.update(
             Board::PintV,
             lcm_core::Decivolts::try_new(460).unwrap(),
-            0,
+            lcm_core::CentiampCurrent::ZERO,
             None,
         )
     };

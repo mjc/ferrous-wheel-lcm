@@ -42,7 +42,7 @@ fn stock_poll_is_big_endian_and_preserves_handtest() {
         }
     );
     assert_eq!(
-        (t.erpm, t.input_centiamps, t.decivolts.get()),
+        (t.erpm, t.input_current.as_centiamps(), t.decivolts.get()),
         (-1234, -700, 600)
     );
     assert_eq!(t.pads, FootpadState::Both);
@@ -147,7 +147,12 @@ fn no_reply_eventually_polls_vesc_and_rejects_late_replies() {
         }
     );
     assert_eq!(
-        (t.erpm, t.input_centiamps, t.decivolts.get(), t.fault),
+        (
+            t.erpm,
+            t.input_current.as_centiamps(),
+            t.decivolts.get(),
+            t.fault
+        ),
         (-72000, -230, 621, NonZeroU8::new(8))
     );
     assert!(link.receive(&frame(&p)).is_err());
@@ -323,7 +328,7 @@ fn receive_parked_matches_full_receive_validation_and_fallback() {
             ) && matches!(s.motion, Motion::Parked { .. })
                 && s.pads.is_clear()
                 && s.erpm.unsigned_abs() <= 10
-                && s.input_centiamps.unsigned_abs() <= 100
+                && s.input_current.as_centiamps().unsigned_abs() <= 100
         })
     }
 

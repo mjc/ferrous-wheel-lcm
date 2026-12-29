@@ -292,7 +292,7 @@ fn is_disabled_refloat_matches_only_refloat_disabled_source() {
         pads: FootpadState::None,
         fault: None,
         erpm: 0,
-        input_centiamps: 0,
+        input_current: lcm_core::CentiampCurrent::ZERO,
         decivolts: Decivolts::try_new(600).unwrap(),
     };
     assert!(!is_disabled_refloat(base));

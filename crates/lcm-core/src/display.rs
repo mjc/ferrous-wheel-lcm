@@ -464,7 +464,7 @@ mod tests {
             pads: FootpadState::None,
             fault: None,
             erpm: 0,
-            input_centiamps: 0,
+            input_current: crate::CentiampCurrent::ZERO,
             decivolts: Decivolts::try_new(600).expect("valid voltage"),
         }
     }

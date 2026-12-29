@@ -184,8 +184,8 @@ pub mod prefs;
 pub mod relay;
 mod wire;
 pub use wire::{
-    Decivolts, Error, FootpadState, LcmBrightness, Link, Motion, Percent, RefloatFlags,
-    RefloatState, Reply, Source, Telemetry, crc, decode, encode_charge,
+    CentiampCurrent, Decivolts, Error, FootpadState, LcmBrightness, Link, Motion, Percent,
+    RefloatFlags, RefloatState, Reply, Source, Telemetry, crc, decode, encode_charge,
 };
 
 impl Board {

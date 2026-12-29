@@ -157,7 +157,7 @@ fn riding_frame(duty: i8) -> [u8; 24] {
     )
 }
 fn safe_telemetry() -> Telemetry {
-    use lcm_core::{Decivolts, FootpadState, RefloatState, Source};
+    use lcm_core::{CentiampCurrent, Decivolts, FootpadState, RefloatState, Source};
     Telemetry {
         source: Source::Refloat {
             state: RefloatState::FaultStartup,
@@ -168,7 +168,7 @@ fn safe_telemetry() -> Telemetry {
         pads: FootpadState::None,
         fault: None,
         erpm: 0,
-        input_centiamps: 0,
+        input_current: CentiampCurrent::ZERO,
         decivolts: Decivolts::try_new(600).unwrap(),
     }
 }

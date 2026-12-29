@@ -15,6 +15,7 @@ use vesc_protocol::comm::COMM_GET_VALUES;
 use vesc_protocol::telemetry::{
     VALUES_REQUEST_FRAME, decode_values_view as decode_vesc_values_view,
 };
+pub use vesc_units::CentiampCurrent;
 
 /// Maximum absolute electrical RPM allowed for guarded shutdown.
 const SHUTDOWN_MAX_ERPM: u32 = 10;
@@ -92,7 +93,7 @@ fn telemetry_from_refloat(sample: &refloat_protocol::LcmSample<'_>) -> Telemetry
         pads: flags.footpad,
         fault: NonZeroU8::new(sample.fault()),
         erpm: i32::from(sample.erpm()),
-        input_centiamps: i32::from(sample.input_amps()) * 100,
+        input_current: CentiampCurrent::from_centiamps(i32::from(sample.input_amps()) * 100),
         decivolts: sample.voltage(),
     }
 }
@@ -111,7 +112,7 @@ pub struct Telemetry {
     /// Electrical RPM.
     pub erpm: i32,
     /// Signed battery current in hundredths of an amp.
-    pub input_centiamps: i32,
+    pub input_current: CentiampCurrent,
     /// Validated positive pack voltage in tenths of a volt (`1..=32767`).
     pub decivolts: Decivolts,
 }
@@ -137,7 +138,7 @@ impl Telemetry {
         };
         is_safe_parked_flags(state, self.motion, true, handtest)
             && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
-            && self.input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
+            && self.input_current.as_centiamps().unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
     }
 
     /// Return `true` when this sample is a fresh, idle Refloat reading that
@@ -197,8 +198,8 @@ fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
     let duty = values.duty_percent();
     let voltage = Decivolts::from_wire_i16(values.decivolts()).ok_or(Error::Payload)?;
     let erpm = values.erpm();
-    let input_centiamps = values.input_centiamps();
-    let motion = if erpm.unsigned_abs() > 100 || input_centiamps.unsigned_abs() > 100 {
+    let input_current = values.input_current();
+    let motion = if erpm.unsigned_abs() > 100 || input_current.as_centiamps().unsigned_abs() > 100 {
         Motion::Riding {
             duty,
             inverted: false,
@@ -212,7 +213,7 @@ fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
         pads: FootpadState::None,
         fault: NonZeroU8::new(values.fault()),
         erpm,
-        input_centiamps,
+        input_current,
         decivolts: voltage,
     })
 }
@@ -439,7 +440,9 @@ mod tests {
                                 pads: flags.footpad,
                                 fault: None,
                                 erpm: i32::from(erpm),
-                                input_centiamps: i32::from(input_amps) * 100,
+                                input_current: CentiampCurrent::from_centiamps(
+                                    i32::from(input_amps) * 100,
+                                ),
                                 decivolts: Decivolts::try_new(600).unwrap(),
                             };
                             assert_eq!(expected, sample.is_safe_parked_for_shutdown());
@@ -458,7 +461,7 @@ mod tests {
             pads: FootpadState::None,
             fault: None,
             erpm: 0,
-            input_centiamps: 0,
+            input_current: CentiampCurrent::ZERO,
             decivolts: Decivolts::try_new(600).unwrap(),
         };
         assert!(parked.is_stationary_vesc_for_shutdown());

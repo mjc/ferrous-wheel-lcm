@@ -1,5 +1,5 @@
 use super::*;
-use lcm_core::{Decivolts, FootpadState, Motion, RefloatState, Source};
+use lcm_core::{CentiampCurrent, Decivolts, FootpadState, Motion, RefloatState, Source};
 const IDLE: Telemetry = Telemetry {
     source: Source::Refloat {
         state: RefloatState::FaultStartup,
@@ -10,7 +10,7 @@ const IDLE: Telemetry = Telemetry {
     pads: FootpadState::None,
     fault: None,
     erpm: 0,
-    input_centiamps: 0,
+    input_current: CentiampCurrent::ZERO,
     decivolts: const { Decivolts::try_new(600).unwrap() },
 };
 
@@ -57,7 +57,7 @@ fn unsafe_or_missing_sample_cancels_until_released() {
             ..IDLE
         }),
         Some(Telemetry {
-            input_centiamps: -101,
+            input_current: CentiampCurrent::from_centiamps(-101),
             ..IDLE
         }),
         Some(Telemetry {

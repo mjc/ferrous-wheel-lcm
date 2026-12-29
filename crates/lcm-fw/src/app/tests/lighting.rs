@@ -181,7 +181,12 @@ fn status_bar_uses_battery_estimator_and_custom_curve_instead_of_raw_voltage() {
     );
     let mut expected_custom = [[0; 3]; lcm_core::anim::BAR_PIXELS];
     let custom_pct = lcm_core::battery::BatteryEstimator::default()
-        .update(Board::PintV, telemetry.decivolts, 0, Some(&curve))
+        .update(
+            Board::PintV,
+            telemetry.decivolts,
+            lcm_core::CentiampCurrent::ZERO,
+            Some(&curve),
+        )
         .percent;
     Display::status_bar_for_percent(custom_pct, &telemetry, &mut expected_custom);
     let mut raw_builtin = [[0; 3]; lcm_core::anim::BAR_PIXELS];
@@ -202,7 +207,7 @@ fn status_bar_uses_battery_estimator_and_custom_curve_instead_of_raw_voltage() {
         inverted: false,
     };
     sagged.decivolts = lcm_core::Decivolts::try_new(520).unwrap();
-    sagged.input_centiamps = 1500;
+    sagged.input_current = lcm_core::CentiampCurrent::from_centiamps(1500);
     let mut ride_prefs = prefs;
     ride_prefs.set_animation(AnimSlot::Ride, Effect::Battery);
     let mut sag_lighting = super::super::lighting::Lighting::new(None);
@@ -221,7 +226,7 @@ fn status_bar_uses_battery_estimator_and_custom_curve_instead_of_raw_voltage() {
         },
     );
     let compensated = lcm_core::battery::BatteryEstimator::default()
-        .update(Board::PintV, sagged.decivolts, sagged.input_centiamps, None)
+        .update(Board::PintV, sagged.decivolts, sagged.input_current, None)
         .percent;
     let mut expected_compensated = [[0; 3]; lcm_core::anim::BAR_PIXELS];
     Display::status_bar_for_percent(compensated, &sagged, &mut expected_compensated);
