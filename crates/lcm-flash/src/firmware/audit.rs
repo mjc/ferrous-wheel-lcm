@@ -1029,8 +1029,10 @@ fn check_store(
             Policy::Standalone => {
                 let offending_raw = match val {
                     KnownValue::Constant(v) => v,
-                    KnownValue::ModifiedRegister(rmw) => rmw.forced_ones,
-                    KnownValue::Unknown => {
+                    KnownValue::ModifiedRegister(rmw) if rmw.source_addr == FLASH_CR => {
+                        rmw.forced_ones
+                    }
+                    KnownValue::ModifiedRegister(_) | KnownValue::Unknown => {
                         return Err(AuditError::ForbiddenFlashCrOptionBits {
                             pc,
                             bits: FlashCrOptionBits::all(),

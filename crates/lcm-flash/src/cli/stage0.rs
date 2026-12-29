@@ -32,7 +32,9 @@ pub enum Stage0Command {
     },
     /// Export an audited 8,192-byte legacy `.lcm` containing Slot A and Slot B migrators.
     MigrateExport {
-        /// New non-zero legacy slot version (newer than the currently installed slots).
+        /// Reference Rev 3 Stage 0 loader binary that both migrators must embed byte-for-byte.
+        stage0: PathBuf,
+        /// New legacy slot version (>= 2, strictly newer than the currently installed slots).
         version: u32,
         /// One-shot migrator binary linked at legacy Slot A (`0x0800_2000`).
         migrate_a: PathBuf,
@@ -101,6 +103,7 @@ pub(crate) fn run(args: Stage0Args) -> Result<()> {
             );
         }
         Stage0Command::MigrateExport {
+            stage0: stage0_path,
             version,
             migrate_a,
             migrate_b,
@@ -108,11 +111,13 @@ pub(crate) fn run(args: Stage0Args) -> Result<()> {
         } => {
             let version =
                 ImageVersion::try_new(version).context("image version must be non-zero")?;
+            let expected_stage0 = std::fs::read(&stage0_path)
+                .with_context(|| format!("read {}", stage0_path.display()))?;
             let a = std::fs::read(&migrate_a)
                 .with_context(|| format!("read {}", migrate_a.display()))?;
             let b = std::fs::read(&migrate_b)
                 .with_context(|| format!("read {}", migrate_b.display()))?;
-            let slots = stage0::package_migrator_slots(version, &a, &b)?;
+            let slots = stage0::package_migrator_slots(&expected_stage0, version, &a, &b)?;
             let mut combined = Vec::with_capacity(slots[0].len() + slots[1].len());
             combined.extend_from_slice(&slots[0]);
             combined.extend_from_slice(&slots[1]);

@@ -241,7 +241,7 @@ fn run_stage0(root: &Path) -> Result<(), String> {
     let migrate_a_bin = release.join("lcm-stage0-migrate-pintv.bin");
     let migrate_b_bin = release.join("lcm-stage0-migrate-b-pintv.bin");
     let exported_lcm = release.join("lcm-stage0-pintv-v1.lcm");
-    let migrate_lcm = release.join("lcm-stage0-migrate-pintv-v1.lcm");
+    let migrate_lcm = release.join("lcm-stage0-migrate-pintv-v2.lcm");
     let bundle_bin = release.join("lcm-stage0-pintv-v1-stlink.bin");
     let _ = fs::remove_file(&exported_lcm);
     let _ = fs::remove_file(&migrate_lcm);
@@ -260,7 +260,9 @@ fn run_stage0(root: &Path) -> Result<(), String> {
             .current_dir(root)
             .args(["run", "--locked", "-p", "lcm-flash", "--target-dir"])
             .arg(&target_dir)
-            .args(["--", "stage0", "migrate-export", "1"])
+            .args(["--", "stage0", "migrate-export"])
+            .arg(&stage0_bin)
+            .arg("2")
             .arg(&migrate_a_bin)
             .arg(&migrate_b_bin)
             .arg(&migrate_lcm),

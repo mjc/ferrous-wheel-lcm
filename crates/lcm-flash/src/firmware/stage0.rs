@@ -94,6 +94,35 @@ pub fn validate_stage1_app(raw: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn extract_embedded_stage0<'a>(raw: &'a [u8], label: &str) -> Result<&'a [u8; STAGE0_SIZE]> {
+    let mut candidates =
+        raw.windows(STAGE0_MARKER.len())
+            .enumerate()
+            .filter_map(|(marker_pos, window)| {
+                if window != STAGE0_MARKER {
+                    return None;
+                }
+                let embed_start = marker_pos.checked_sub(VECTORS_LEN)?;
+                let embed_end = embed_start.checked_add(STAGE0_SIZE)?;
+                let slice = raw.get(embed_start..embed_end)?;
+                let msp = u32::from_le_bytes(slice.get(..4)?.try_into().ok()?);
+                if msp != INITIAL_MSP {
+                    return None;
+                }
+                slice.try_into().ok()
+            });
+    let embedded: &'a [u8; STAGE0_SIZE] = candidates.next().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{label} does not contain a full {STAGE0_SIZE}-byte embedded Stage 0 image with INITIAL_MSP and `PVSTG003`"
+        )
+    })?;
+    ensure!(
+        candidates.next().is_none(),
+        "{label} contains ambiguous duplicate embedded Stage 0 images"
+    );
+    Ok(embedded)
+}
+
 /// Validate a one-shot legacy slot migrator linked at `slot.base()`.
 pub fn validate_migrator(slot: SlotId, raw: &[u8]) -> Result<()> {
     let label = match slot {
@@ -101,22 +130,40 @@ pub fn validate_migrator(slot: SlotId, raw: &[u8]) -> Result<()> {
         SlotId::B => "Slot B migrator",
     };
     validate_role_vectors(raw, slot.base(), LEGACY_APP_BODY_SIZE, APP_MARKER, label)?;
-    // Verify the embedded Stage 0 binary is present inside `.rodata` (not all-0xff).
-    let has_stage0_marker = raw
-        .windows(STAGE0_MARKER.len())
-        .any(|window| window == STAGE0_MARKER);
-    ensure!(
-        has_stage0_marker,
-        "{label} does not contain an embedded Stage 0 loader marker (`PVSTG003`)"
-    );
+    let embedded = extract_embedded_stage0(raw, label)?;
+    validate_stage0_loader(trim_erased_tail(embedded))
+        .with_context(|| format!("{label} embedded Stage 0 image failed validation"))?;
     audit::verify_binary(Policy::Standalone, slot.base(), raw)?;
     Ok(())
 }
 
-/// Validate and package both legacy slot migrators into an 8,192-byte legacy `.lcm` payload.
-pub fn package_migrator_slots(version: ImageVersion, a: &[u8], b: &[u8]) -> Result<Slots> {
+/// Validate and package both legacy slot migrators into an 8,192-byte legacy `.lcm` payload,
+/// verifying byte-for-byte equality of both embedded Stage 0 spans against `expected_stage0`.
+pub fn package_migrator_slots(
+    expected_stage0: &[u8],
+    version: ImageVersion,
+    a: &[u8],
+    b: &[u8],
+) -> Result<Slots> {
+    ensure!(
+        version.get() >= 2,
+        "migrator version must be >= 2 to upgrade factory v1 slots (got {})",
+        version.get()
+    );
+    validate_stage0_loader(expected_stage0)?;
+    let mut expected_padded = [0xffu8; STAGE0_SIZE];
+    expected_padded[..expected_stage0.len()].copy_from_slice(expected_stage0);
+
     validate_migrator(SlotId::A, a)?;
     validate_migrator(SlotId::B, b)?;
+    ensure!(
+        extract_embedded_stage0(a, "Slot A migrator")? == &expected_padded,
+        "Slot A migrator embedded Stage 0 bytes do not match the verified Stage 0 binary"
+    );
+    ensure!(
+        extract_embedded_stage0(b, "Slot B migrator")? == &expected_padded,
+        "Slot B migrator embedded Stage 0 bytes do not match the verified Stage 0 binary"
+    );
     let slot_a = package_slot(SlotId::A, version, a)
         .ok_or_else(|| anyhow::anyhow!("failed to package Slot A migrator"))?;
     let slot_b = package_slot(SlotId::B, version, b)

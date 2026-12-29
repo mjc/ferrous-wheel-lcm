@@ -573,6 +573,19 @@ fn stage1_app_allows_rcc_and_data_eeprom_but_rejects_bricking_controls() {
         Err(AuditError::ForbiddenFlashCrOptionBits { .. })
     ));
 
+    // ModifiedRegister derived from another register (FLASH_SR instead of FLASH_CR)
+    // written into FLASH_CR must also be rejected in Standalone.
+    let standalone_wrong_rmw_source = build_thumb_image(
+        FLASH_BASE,
+        None,
+        &[0x4802, 0x68c1, 0x2201, 0x4311, 0x6101, 0xe7fe],
+        &[FLASH_CTRL_BASE],
+    );
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &standalone_wrong_rmw_source),
+        Err(AuditError::ForbiddenFlashCrOptionBits { .. })
+    ));
+
     let option_bytes = build_thumb_image(STAGE1_BASE, None, &[0x4800, 0xe7fe], &[OPT_BYTES_BASE]);
     assert!(matches!(
         verify_binary(Policy::Stage1App, STAGE1_BASE, &option_bytes),

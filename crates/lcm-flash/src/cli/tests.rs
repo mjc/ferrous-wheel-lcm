@@ -183,7 +183,8 @@ fn stage0_commands_parse_and_audit_options_select_migrate_slot() {
             "lcm-flash",
             "stage0",
             "migrate-export",
-            "1",
+            "loader.bin",
+            "2",
             "migrate-a.bin",
             "migrate-b.bin",
             "migrate.lcm",
@@ -297,11 +298,29 @@ fn stage0_export_and_bundle_are_offline_validated_and_never_overwrite() -> Resul
     ])?;
     assert!(dispatch(audit_packaged.command).is_err());
 
-    // Stage 0 migrator export validates slot binding and rejects swapped Slot A / Slot B migrators.
+    // Stage 0 migrator export validates the full 2,560-byte embedded Stage 0 image,
+    // rejects stub/tampered migrators, rejects version 1, and rejects swapped slots.
+    let mut padded_loader = vec![0xffu8; lcm_protocol::stage0::STAGE0_SIZE];
+    padded_loader[..loader.len()].copy_from_slice(&loader);
+
+    let mut stub_mig_a = dual_slot::test_image(slot_base(0), *dual_slot::APP_MARKER, 256);
+    stub_mig_a.extend_from_slice(lcm_protocol::stage0::STAGE0_MARKER);
+    let stub_mig_a_path = dir.path().join("stub-mig-a.bin");
+    fs::write(&stub_mig_a_path, &stub_mig_a)?;
+    let audit_stub = Cli::try_parse_from([
+        PathBuf::from("lcm-flash"),
+        "audit".into(),
+        "--migrate".into(),
+        "--migrate-slot".into(),
+        "0".into(),
+        stub_mig_a_path,
+    ])?;
+    assert!(dispatch(audit_stub.command).is_err());
+
     let mut mig_a = dual_slot::test_image(slot_base(0), *dual_slot::APP_MARKER, 256);
-    mig_a.extend_from_slice(lcm_protocol::stage0::STAGE0_MARKER);
+    mig_a.extend_from_slice(&padded_loader);
     let mut mig_b = dual_slot::test_image(slot_base(1), *dual_slot::APP_MARKER, 256);
-    mig_b.extend_from_slice(lcm_protocol::stage0::STAGE0_MARKER);
+    mig_b.extend_from_slice(&padded_loader);
     let mig_a_path = dir.path().join("mig-a.bin");
     let mig_b_path = dir.path().join("mig-b.bin");
     let mig_lcm_path = dir.path().join("migrate.lcm");
@@ -316,10 +335,22 @@ fn stage0_export_and_bundle_are_offline_validated_and_never_overwrite() -> Resul
         mig_b_path.clone(),
     ])?;
     assert!(dispatch(audit_wrong_slot.command).is_err());
+    let export_v1 = Cli::try_parse_from([
+        PathBuf::from("lcm-flash"),
+        "stage0".into(),
+        "migrate-export".into(),
+        loader_path.clone(),
+        "1".into(),
+        mig_a_path.clone(),
+        mig_b_path.clone(),
+        mig_lcm_path.clone(),
+    ])?;
+    assert!(dispatch(export_v1.command).is_err());
     let export_swapped = Cli::try_parse_from([
         PathBuf::from("lcm-flash"),
         "stage0".into(),
         "migrate-export".into(),
+        loader_path.clone(),
         "11".into(),
         mig_b_path.clone(),
         mig_a_path.clone(),
@@ -327,10 +358,28 @@ fn stage0_export_and_bundle_are_offline_validated_and_never_overwrite() -> Resul
     ])?;
     assert!(dispatch(export_swapped.command).is_err());
     assert!(!mig_lcm_path.exists());
+    // Tampering with a single byte of the embedded Stage 0 image must fail equality check.
+    let mut tampered_b = mig_b.clone();
+    tampered_b[256 + 500] ^= 0x01;
+    let tampered_b_path = dir.path().join("mig-b-tampered.bin");
+    fs::write(&tampered_b_path, &tampered_b)?;
+    let export_tampered = Cli::try_parse_from([
+        PathBuf::from("lcm-flash"),
+        "stage0".into(),
+        "migrate-export".into(),
+        loader_path.clone(),
+        "11".into(),
+        mig_a_path.clone(),
+        tampered_b_path,
+        mig_lcm_path.clone(),
+    ])?;
+    assert!(dispatch(export_tampered.command).is_err());
+    assert!(!mig_lcm_path.exists());
     let export_mig = Cli::try_parse_from([
         PathBuf::from("lcm-flash"),
         "stage0".into(),
         "migrate-export".into(),
+        loader_path,
         "11".into(),
         mig_a_path,
         mig_b_path,
