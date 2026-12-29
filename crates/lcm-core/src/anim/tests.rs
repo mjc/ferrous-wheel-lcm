@@ -116,3 +116,18 @@ fn byte_division_reciprocals_and_remainders_are_exhaustive() {
         assert_eq!(rem_by_6(value), value % 6);
     }
 }
+
+#[test]
+fn hidden_effects_keep_the_visible_phase_and_random_sequence() {
+    let mut reference = Animator::new();
+    let mut hidden = Animator::new();
+    let mut pixels = [[0; 3]; BAR_PIXELS];
+    for _ in 0..20 {
+        for id in 0..Effect::COUNT {
+            let effect = Effect::from_wire_id(id).unwrap();
+            reference.render_effect(effect, 40, 200, &mut pixels);
+            hidden.advance(effect);
+            assert_eq!(hidden, reference, "{effect:?}");
+        }
+    }
+}

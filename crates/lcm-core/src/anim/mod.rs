@@ -125,13 +125,32 @@ impl Animator {
     }
 
     #[inline(always)]
-    fn next_random(&mut self) -> u8 {
+    fn next_random(&mut self) {
         let mut x = self.random;
         x ^= x << 7;
         x ^= x >> 9;
         x ^= x << 8;
         self.random = x;
-        x.to_le_bytes()[0]
+    }
+
+    /// Advance the animation without drawing a bar hidden by a higher priority scene.
+    pub fn advance(&mut self, effect: Effect) {
+        self.phase = self.phase.wrapping_add(1);
+        match effect {
+            Effect::Fire | Effect::Sparkle => self.next_random(),
+            Effect::Off
+            | Effect::Solid
+            | Effect::Battery
+            | Effect::KnightRider
+            | Effect::Rainbow
+            | Effect::Breathe
+            | Effect::Expand
+            | Effect::Implode
+            | Effect::Comet
+            | Effect::Police
+            | Effect::Wave
+            | Effect::Classic => {}
+        }
     }
 
     /// Render one animation frame and advance the animation by one tick.
@@ -143,7 +162,7 @@ impl Animator {
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         let phase = self.phase;
-        self.phase = phase.wrapping_add(1);
+        self.advance(effect);
         match effect {
             Effect::Off => fill_bar(pixels, BAR_LEN, [0; 3]),
             Effect::Solid => fill_bar(pixels, BAR_LEN, hsv_to_rgb(hue, intensity)),
@@ -165,7 +184,7 @@ impl Animator {
                 });
             }
             Effect::Fire => {
-                let flicker = self.next_random() & 31;
+                let flicker = self.random.to_le_bytes()[0] & 31;
                 paint(pixels, |position| {
                     let heat = intensity
                         .saturating_sub(position.saturating_mul(12))
@@ -195,7 +214,7 @@ impl Animator {
                 });
             }
             Effect::Sparkle => {
-                let random = self.next_random();
+                let random = self.random.to_le_bytes()[0];
                 let solid = hsv_to_rgb(hue, intensity);
                 paint(pixels, |position| {
                     if random.wrapping_add(position.wrapping_mul(29)) & 7 == 0 {

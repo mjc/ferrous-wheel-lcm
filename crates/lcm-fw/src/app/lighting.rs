@@ -46,14 +46,15 @@ enum BaseScene {
 }
 
 impl BaseScene {
-    const fn advances_animator(self) -> bool {
+    fn advance(self, animator: &mut Animator) {
         match self {
-            Self::Lock | Self::Effect { .. } => true,
+            Self::Lock => animator.advance(Effect::Breathe),
+            Self::Effect { effect, .. } => animator.advance(effect),
             Self::Charging { .. }
             | Self::CriticalBattery { .. }
             | Self::PresetPreview { .. }
             | Self::StatusBar
-            | Self::Off => false,
+            | Self::Off => {}
         }
     }
 }
@@ -111,10 +112,9 @@ impl Lighting {
             return;
         };
 
-        let mut lights = self.display.render(input.board, &t);
         let effective = self.brightness.observe_remote(t.brightness());
         let headlight = target_headlight(
-            lights.headlight,
+            self.display.headlight(&t),
             effective,
             input.prefs,
             input.safe,
@@ -130,40 +130,30 @@ impl Lighting {
             t.input_centiamps,
             self.curve.as_ref(),
         );
-        let allow_boot = core::mem::take(&mut self.boot_pending);
-        let base = self.select_base_scene(
-            t,
-            input.prefs,
-            input.mode,
-            input.safe,
-            estimate,
-            effective,
-            allow_boot,
-        );
-        let overlay = select_overlay_scene(t, input.mode, input.menu_status, input.tick);
-
-        let pixels = &mut lights.pixels;
-        if overlay.is_none() || base.advances_animator() {
-            self.render_base(base, input.prefs, input.tick, pixels);
-        }
-        if let Some(scene) = overlay {
-            self.render_overlay(scene, input.prefs.personal_color_hue, input.tick, pixels);
+        let base = self.select_base_scene(t, &input, estimate, effective);
+        let pixels = &mut [[0; 3]; BAR_PIXELS];
+        match select_overlay_scene(t, input.mode, input.menu_status, input.tick) {
+            Some(scene) => {
+                base.advance(&mut self.animator);
+                self.render_overlay(scene, input.prefs.personal_color_hue, input.tick, pixels);
+            }
+            None => self.render_base(base, &input, t, pixels),
         }
         platform.show_pixels(pixels);
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     fn select_base_scene(
         &mut self,
         t: Telemetry,
-        prefs: &Preferences,
-        mode: IdleMode,
-        safe: bool,
+        input: &LightingInput<'_>,
         estimate: BatteryEstimate,
         effective: Option<LcmBrightness>,
-        allow_boot: bool,
     ) -> BaseScene {
+        let allow_boot = core::mem::take(&mut self.boot_pending);
+        let LightingInput {
+            prefs, mode, safe, ..
+        } = *input;
         let refloat_charging = match t.source {
             Source::Refloat {
                 state: RefloatState::Charging,
@@ -223,10 +213,11 @@ impl Lighting {
     fn render_base(
         &mut self,
         scene: BaseScene,
-        prefs: &Preferences,
-        tick: u8,
+        input: &LightingInput<'_>,
+        t: Telemetry,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
+        let LightingInput { prefs, tick, .. } = *input;
         match scene {
             BaseScene::Charging { percent } => {
                 self.animator.render_charging(percent, tick, 255, pixels);
@@ -246,7 +237,7 @@ impl Lighting {
                 self.animator
                     .render_lock_breathe(LOCK_BREATHE_INTENSITY, pixels);
             }
-            BaseScene::StatusBar => {}
+            BaseScene::StatusBar => Display::status_bar(input.board, &t, pixels),
             BaseScene::Off => pixels.fill([0; 3]),
             BaseScene::Effect { effect, intensity } => {
                 self.animator

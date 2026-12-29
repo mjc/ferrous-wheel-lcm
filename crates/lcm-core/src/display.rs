@@ -362,6 +362,19 @@ pub struct Display {
 }
 
 impl Display {
+    /// Track direction for a client that renders its own status bar and alarms.
+    pub fn headlight(&mut self, t: &Telemetry) -> Headlight {
+        self.update_headlight(t, Brightness::from_raw(t.brightness()))
+            .0
+    }
+
+    /// Paint the standard status bar when no other scene has priority.
+    pub fn status_bar(board: Board, t: &Telemetry, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
+        let intensity = Brightness::from_raw(t.brightness()).bar_intensity;
+        pixels.fill([0; 3]);
+        classify_bar(board, t, intensity).paint(pixels, intensity);
+    }
+
     /// Compute a target from a fresh sample. A missing sample must not be
     /// interpreted as parked or as permission to switch power off.
     pub fn render(&mut self, board: Board, t: &Telemetry) -> Lights {
@@ -375,12 +388,10 @@ impl Display {
     #[inline(never)]
     pub fn render_into(&mut self, board: Board, t: &Telemetry, out: &mut Lights) {
         let brightness = Brightness::from_raw(t.brightness());
-        *out = Lights::default();
         let (headlight, duty) = self.update_headlight(t, brightness);
         out.headlight = headlight;
         out.alarm = self.update_alarm(t.fault, duty);
-        classify_bar(board, t, brightness.bar_intensity)
-            .paint(&mut out.pixels, brightness.bar_intensity);
+        Self::status_bar(board, t, &mut out.pixels);
     }
 
     /// Update latched riding direction and return `(headlight, active_duty)`.
