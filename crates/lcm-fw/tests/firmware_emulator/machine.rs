@@ -22,6 +22,8 @@ pub(super) struct EmuConfig {
     pub(super) reset_csr: u32,
     pub(super) wrpr: u32,
     pub(super) hold_ms: u32,
+    pub(super) app_click_at_poll: Option<usize>,
+    pub(super) eeprom: [u8; EEPROM_BYTES],
     pub(super) sender_image: Option<[u8; APP_SLOT_SIZE]>,
     pub(super) allow_flash_writes: bool,
     pub(super) writable_flash_range: Range<u64>,
@@ -41,6 +43,8 @@ impl EmuConfig {
             reset_csr: 0,
             wrpr: BOOTLOADER_WRPR_PROTECTED,
             hold_ms: 1,
+            app_click_at_poll: None,
+            eeprom: [0xff; EEPROM_BYTES],
             sender_image: None,
             allow_flash_writes: false,
             writable_flash_range: APP_ROM..ROM + FLASH_SIZE as u64,
@@ -63,6 +67,7 @@ struct EmuState {
     cut: Option<FlashCut>,
     cut_hit: bool,
     held_ticks: u32,
+    app_click_at_poll: Option<usize>,
     ticks: u32,
     in_app: bool,
     bootloader_min_sp: u64,
@@ -183,6 +188,8 @@ pub(super) struct EmuResult {
     pub(super) eeprom_reads: usize,
     pub(super) eeprom_erases: usize,
     pub(super) eeprom_writes: usize,
+    pub(super) flash_unlocked: bool,
+    pub(super) flash_ecr: u32,
     pub(super) wrpr_reads: usize,
     pub(super) erase_count: usize,
     pub(super) halfword_writes: usize,
@@ -276,6 +283,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         cut: cfg.cut,
         cut_hit: false,
         held_ticks: cfg.hold_ms,
+        app_click_at_poll: cfg.app_click_at_poll,
         ticks: 0,
         in_app: false,
         bootloader_min_sp: u64::from(sp),
@@ -365,8 +373,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         cpu.mem_map(start, size, Prot::ALL).expect("map region");
     }
 
-    let eeprom_seed = [0xffu8; EEPROM_BYTES];
-    cpu.mem_write(EEPROM, &eeprom_seed)
+    cpu.mem_write(EEPROM, &cfg.eeprom)
         .expect("seed simulated EEPROM");
     cpu.mem_write(ROM, flash_in).expect("load flash image");
     cpu.reg_write(RegisterARM::SP, u64::from(sp))
@@ -465,7 +472,11 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                 put_u32(uc, addr, flag);
                 return advance_sim_tick(uc, flag & 0x1_0000 != 0);
             } else if addr == u64::from(GPIOC_BASE + GPIO_IDR) {
-                let pressed = !st.in_app && st.ticks < st.held_ticks;
+                let pressed = if st.in_app {
+                    st.app_click_at_poll == Some(st.refloat_polls)
+                } else {
+                    st.ticks < st.held_ticks
+                };
                 // PC3 is active-low (0 = pressed, bit 3 = released).
                 put_u32(uc, addr, if pressed { 0 } else { 1 << 3 });
             } else if addr == UART + u64::from(usart1::ISR) {
@@ -1413,6 +1424,8 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         eeprom_reads: st.eeprom_reads,
         eeprom_erases: st.eeprom_erases,
         eeprom_writes: st.eeprom_writes,
+        flash_unlocked: st.flash_unlocked,
+        flash_ecr: st.flash_ecr,
         wrpr_reads: st.wrpr_reads,
         erase_count: st.erase_count,
         halfword_writes: st.halfword_writes,
@@ -1482,6 +1495,8 @@ pub(super) fn assert_app_running_cleanly(res: &EmuResult) {
         "app did not read stored preferences from EEPROM"
     );
     assert!(res.refloat_polls >= 7);
+    assert!(!res.flash_unlocked);
+    assert_eq!(res.flash_ecr, 0);
     assert!(
         res.other_vesc_frames >= 1,
         "app did not emit IMU/VESC telemetry frame"

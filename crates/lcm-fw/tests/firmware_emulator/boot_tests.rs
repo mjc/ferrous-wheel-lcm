@@ -361,3 +361,37 @@ fn unicorn_bootloader_adv2_bench_ota_blank_flash_and_re_ota_without_refloat() {
         Some(ImageVersion::try_new(2).unwrap())
     );
 }
+
+#[test]
+fn unicorn_click_persists_both_preferences_and_reboot_only_programs_changes() {
+    let (bootloader, app) = build_firmware();
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
+    let flash = build_flash_image(&bootloader, &image);
+    let mut eeprom = [0xff; EEPROM_BYTES];
+
+    // Exact v1 records, including the big-endian CRC, independent of the encoder.
+    let mut expected = [0xff; EEPROM_BYTES];
+    for (flags, crc, writes) in [(0x1d, [0x44, 0xe5], 32), (0x1f, [0xe4, 0x56], 6)] {
+        let result = run_unicorn(
+            &flash,
+            EmuConfig {
+                app_click_at_poll: Some(3),
+                stop_after_refloat_polls: Some(14),
+                eeprom,
+                ..EmuConfig::cold_boot()
+            },
+        );
+        assert_app_running_cleanly(&result);
+        let record = [
+            b'L', b'P', 1, flags, 0, 100, 20, 0, 90, 2, 2, 5, 6, 0, crc[0], crc[1],
+        ];
+        for offset in [0, 64] {
+            expected[offset..offset + record.len()].copy_from_slice(&record);
+        }
+        assert_eq!(result.eeprom, expected);
+        assert_eq!(result.eeprom_erases, writes);
+        assert_eq!(result.eeprom_writes, writes);
+        assert_eq!(result.flash, flash);
+        eeprom = result.eeprom;
+    }
+}
