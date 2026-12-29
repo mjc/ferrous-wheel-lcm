@@ -583,8 +583,11 @@ Rectangle {
         // CMD_STATUS contains only CRC-checked short frames.
         var f = b.subarray(15)
         var framed = f[0] === 2 && f[1] + 5 === f.length && f[f.length - 1] === 3
-        var loader = framed && f.length === 16 && f[2] === 36 && f[3] === 245
-                     && f[4] === 80 && f[5] === 86 && (f[6] === 1 || f[6] === 3)
+        var legacyLoader = framed && f.length === 16 && f[2] === 36 && f[3] === 245
+                           && f[4] === 80 && f[5] === 86 && f[6] === 1
+        var rev3Loader = framed && f.length === 16 && f[2] === 36 && f[3] === 245
+                         && f[4] === 80 && f[5] === 86 && f[6] === 3
+        var loader = legacyLoader || rev3Loader
         var app = framed && ((f.length === 6 && f[2] === 4)
                   || (f[2] === 36 && f[3] === 101 && f[4] === 24))
         // Ignore cached frames. Once we see fresh traffic, treat later
@@ -604,7 +607,11 @@ Rectangle {
         } else if (phase === "rebootNewest" && fresh && loader) {
             bootSlotSeenLoader = true
         } else if (phase === "probe" && fresh) {
-            if (loader && f[7] < 2 && f[8] === 31) {
+            if (rev3Loader) {
+                finish("Rev 3 Stage 0 detected. Choose a Rev 3 .lcm file.", true)
+                return
+            }
+            if (legacyLoader && f[7] < 2 && f[8] === 31) {
                 var previous = u32(f, 9)
                 var delta = (version - previous) >>> 0
                 if (previous && (!delta || delta >= 0x80000000)) {

@@ -127,10 +127,19 @@ impl PendingTx {
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum TxAction {
     None,
-    Recovery { generation: SessionGen },
-    BootSlot { seq: u8 },
-    Stage0Recovery { generation: Stage0SessionGen },
-    Raw { len: NonZeroU8 },
+    Recovery {
+        generation: SessionGen,
+    },
+    BootSlot {
+        seq: u8,
+    },
+    Stage0Recovery {
+        generation: Stage0SessionGen,
+        page: lcm_protocol::stage0::Stage0PageIndex,
+    },
+    Raw {
+        len: NonZeroU8,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,12 +347,12 @@ impl BridgeState {
                 } => {
                     self.stage0_req_page = page.as_u8();
                     self.stage0_req_version = current_version;
-                    if let Stage0FrameStatus::Response { generation, .. } = self
+                    if let Stage0FrameStatus::Response { generation, page } = self
                         .stage0
                         .handle_frame(self.last_frame.as_slice(), stage0_reply)
                     {
                         self.stage0_state = OtaState::Sending;
-                        return TxAction::Stage0Recovery { generation };
+                        return TxAction::Stage0Recovery { generation, page };
                     }
                 }
                 lcm_protocol::stage0::Stage0WireEvent::Confirm { version } => {
@@ -375,8 +384,8 @@ impl BridgeState {
                     .record_sent(seq, lcm_protocol::recovery::BOOT_SLOT_SWITCH_LEN);
                 true
             }
-            TxAction::Stage0Recovery { generation } => {
-                self.record_stage0_sent(generation, RESPONSE_LEN);
+            TxAction::Stage0Recovery { generation, page } => {
+                self.record_stage0_sent(generation, page, lcm_protocol::stage0::RESPONSE_LEN);
                 true
             }
             TxAction::None | TxAction::Raw { .. } => false,
@@ -441,10 +450,24 @@ impl BridgeState {
         self.boot_slot.record_sent(seq, written);
     }
 
-    pub(crate) fn record_stage0_sent(&mut self, generation: Stage0SessionGen, written: usize) {
+    pub(crate) fn record_stage0_sent(
+        &mut self,
+        generation: Stage0SessionGen,
+        page: lcm_protocol::stage0::Stage0PageIndex,
+        written: usize,
+    ) {
         self.record_tx_bytes(written);
-        if self.stage0.accept_write_completion(generation) {
+        if written == lcm_protocol::stage0::RESPONSE_LEN
+            && self.stage0.record_response_sent(generation, page)
+        {
             self.stage0_pages_sent = self.stage0.served_count();
+        }
+    }
+
+    pub(crate) fn clear_pending_control_tx(&mut self) {
+        if self.pending_tx_wait_poll {
+            self.pending_tx.clear();
+            self.pending_tx_wait_poll = false;
         }
     }
 
@@ -461,6 +484,7 @@ impl BridgeState {
         self.ota.reset();
         self.stage0.begin();
         self.stage0_enter_gen = None;
+        self.clear_pending_control_tx();
         self.stage0_state = OtaState::Loading;
         self.stage0_pages_sent = 0;
         self.stage0_req_page = 0xff;
@@ -490,6 +514,7 @@ impl BridgeState {
     pub(crate) fn stage0_reset(&mut self) {
         self.stage0.reset();
         self.stage0_enter_gen = None;
+        self.clear_pending_control_tx();
         self.stage0_state = OtaState::Idle;
         self.stage0_pages_sent = 0;
         self.stage0_req_page = 0xff;
@@ -762,7 +787,7 @@ mod tests {
             SystemInstant::from_ticks(1),
             &mut output,
         );
-        let TxAction::Stage0Recovery { generation } = action else {
+        let TxAction::Stage0Recovery { generation, page } = action else {
             panic!("expected Stage 0 recovery action");
         };
         assert_eq!(output[1], 139);
@@ -770,7 +795,10 @@ mod tests {
             &output[13..141],
             &image[7 * lcm_protocol::recovery::PAGE_SIZE..8 * lcm_protocol::recovery::PAGE_SIZE]
         );
-        state.record_stage0_sent(generation, lcm_protocol::stage0::RESPONSE_LEN);
+        // A partial UART write must not advance pages_sent.
+        state.record_stage0_sent(generation, page, 12);
+        assert_eq!(state.stage0_snapshot().pages_sent, 0);
+        state.record_stage0_sent(generation, page, lcm_protocol::stage0::RESPONSE_LEN);
         assert_eq!(state.stage0_snapshot().pages_sent, 1);
         assert!(state.is_ota_active());
     }

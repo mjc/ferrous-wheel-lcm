@@ -302,7 +302,7 @@ impl Stage0Staging {
         let Phase::Armed {
             source,
             version: expected_version,
-            mut served,
+            served,
         } = self.phase
         else {
             return FrameStatus::Ignored;
@@ -334,26 +334,36 @@ impl Stage0Staging {
         if !stage0::encode_response_into(request_payload, source_page, response) {
             return FrameStatus::Ignored;
         }
-        served.mark(page);
-        self.phase = Phase::Armed {
-            source,
-            version: expected_version,
-            served,
-        };
         FrameStatus::Response {
             generation: self.generation,
             page,
         }
     }
 
-    /// Accept completion of a UART write only if its generation is still current.
-    #[must_use]
-    pub fn accept_write_completion(&self, generation: SessionGen) -> bool {
-        self.generation == generation
-            && match self.phase {
-                Phase::Armed { .. } => true,
-                Phase::Idle | Phase::Loading(_) | Phase::Done(_) => false,
-            }
+    /// Record a completed UART page write only if its session generation is still current.
+    pub fn record_response_sent(
+        &mut self,
+        generation: SessionGen,
+        page: stage0::Stage0PageIndex,
+    ) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let Phase::Armed {
+            source,
+            version,
+            mut served,
+        } = self.phase
+        else {
+            return false;
+        };
+        served.mark(page);
+        self.phase = Phase::Armed {
+            source,
+            version,
+            served,
+        };
+        true
     }
 }
 
@@ -482,6 +492,8 @@ mod tests {
                 transfer.handle_frame(&request(page.as_u8(), 1), &mut response),
                 FrameStatus::Response { generation, page }
             );
+            // Unsent UART write must not count toward served pages.
+            assert!(transfer.record_response_sent(generation, page));
             let Some(payload) = vesc_protocol::parse_short_frame(&response) else {
                 panic!("encoded response must be a valid short frame");
             };
@@ -500,16 +512,28 @@ mod tests {
                 page: stage0::Stage0PageIndex::FIRST
             }
         );
+        assert!(transfer.record_response_sent(generation, stage0::Stage0PageIndex::FIRST));
         assert_eq!(transfer.served_count(), 3);
 
-        // Serve all remaining pages.
+        // Serve all remaining pages, holding back completion of the last page to prove
+        // an incomplete UART write cannot satisfy CONFIRM.
         for raw_page in 0..stage0::APP_PAGES_U8 {
             let page = stage0::Stage0PageIndex::try_new(raw_page).unwrap();
             assert_eq!(
                 transfer.handle_frame(&request(page.as_u8(), 1), &mut response),
                 FrameStatus::Response { generation, page }
             );
+            if raw_page != 106 {
+                assert!(transfer.record_response_sent(generation, page));
+            }
         }
+        assert_eq!(transfer.served_count(), stage0::APP_PAGES_U8 - 1);
+        assert_eq!(
+            transfer.handle_frame(&request(stage0::DONE_PAGE_INDEX, 9), &mut response),
+            FrameStatus::Ignored
+        );
+        let page106 = stage0::Stage0PageIndex::try_new(106).unwrap();
+        assert!(transfer.record_response_sent(generation, page106));
         assert_eq!(transfer.served_count(), stage0::APP_PAGES_U8);
 
         // Wrong version CONFIRM must still be ignored.
@@ -523,7 +547,7 @@ mod tests {
                 generation: generation.next()
             }
         );
-        assert!(!transfer.accept_write_completion(generation));
+        assert!(!transfer.record_response_sent(generation, stage0::Stage0PageIndex::FIRST));
     }
 
     #[test]

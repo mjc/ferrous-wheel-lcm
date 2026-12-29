@@ -58,10 +58,11 @@ fn request_page(
     let mut request = [0; REQUEST_LEN];
     transfer.request_into(&mut request);
     let mut response = [0; RESPONSE_LEN];
-    assert!(matches!(
-        bridge.handle_frame(&request, &mut response),
-        FrameStatus::Response { .. }
-    ));
+    let FrameStatus::Response { generation, page } = bridge.handle_frame(&request, &mut response)
+    else {
+        panic!("expected Stage 0 response frame");
+    };
+    assert!(bridge.record_response_sent(generation, page));
     (request, response)
 }
 

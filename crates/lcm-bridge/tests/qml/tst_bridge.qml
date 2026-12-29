@@ -215,13 +215,27 @@ TestCase {
         compare(ui.image, null)
         verify(ui.fileError.indexOf(".lcm") >= 0)
 
-        // Rev 3 Stage 0 loader frame (protocol 3) must be recognized as Loader ready.
+        // Rev 3 Stage 0 loader frame (protocol 3) must be recognized as Loader ready,
+        // and a Rev 3 body page 31 frame must NOT trigger legacy CMD_OTA_BEGIN during probe!
         var rev3Loader = [2,11,36,245,80,86,3,0,107,1,0,0,0]
         var lcrc = ui.crc(rev3Loader, 2, rev3Loader.length, 0)
         rev3Loader = rev3Loader.concat([lcrc >> 8, lcrc & 255, 3])
         ui.statusReply(new Uint8Array(status(1, poll)), 1000)
         ui.statusReply(new Uint8Array(status(2, rev3Loader)), 1100)
         compare(ui.linkState, "Loader ready")
+
+        var rev3Page31 = [2,11,36,245,80,86,3,0,31,1,0,0,0]
+        var p31crc = ui.crc(rev3Page31, 2, rev3Page31.length, 0)
+        rev3Page31 = rev3Page31.concat([p31crc >> 8, p31crc & 255, 3])
+        begin(0)
+        request(1)
+        reply(status(1, poll))
+        request(1)
+        reply(status(2, rev3Page31))
+        compare(ui.phase, "idle")
+        verify(ui.failed)
+        verify(ui.message.indexOf("Rev 3") >= 0)
+        compare(VescIf.sent.length, 0)
 
         // Physical 4 s button hold while phase === "stage0Ready" must progress Sending -> Done!
         chooseStage0(stage0Firmware())

@@ -205,12 +205,12 @@ impl Worker for LcmBridgeWorker {
                         });
                     }
                 }
-                TxAction::Stage0Recovery { generation } => {
+                TxAction::Stage0Recovery { generation, page } => {
                     if let Some(frame) = tx_buf.get(..stage0::RESPONSE_LEN)
                         && let Ok(written) = uart.write(frame)
                     {
                         let _ = ctx.with_state_mut(|state| {
-                            state.record_stage0_sent(generation, written);
+                            state.record_stage0_sent(generation, page, written);
                         });
                     }
                 }

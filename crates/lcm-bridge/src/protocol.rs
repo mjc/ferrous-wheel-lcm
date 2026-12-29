@@ -523,11 +523,16 @@ pub fn handle_command_at(
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             let status_byte = match args {
                 Ok((slot, version)) => {
-                    state.boot_slot_mut().clear();
-                    state.app_id_mut().clear();
-                    state.stage0_reset();
-                    state.ota_mut().begin(slot, version);
-                    0
+                    if state.stage0_snapshot().state.is_active() {
+                        2
+                    } else {
+                        state.boot_slot_mut().clear();
+                        state.app_id_mut().clear();
+                        state.clear_pending_control_tx();
+                        state.stage0_reset();
+                        state.ota_mut().begin(slot, version);
+                        0
+                    }
                 }
                 Err(err) => err.as_u8(),
             };
@@ -580,6 +585,9 @@ fn handle_stage0_command(
     match command {
         Stage0Command::Begin => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            if state.ota().snapshot().state.is_active() {
+                return Some(encode_ack(ack, CMD_STAGE0_BEGIN, 1));
+            }
             state.stage0_begin();
             Some(encode_ack(ack, CMD_STAGE0_BEGIN, 0))
         }
