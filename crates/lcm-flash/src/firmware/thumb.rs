@@ -274,7 +274,8 @@ fn branch_target(pc: u32, halfword_offset: i32, pc_bias: i64) -> Option<u32> {
 /// (A6.1: `hw[15:11]` in `0b11101..=0b11111`).
 #[inline]
 const fn is_thumb32_prefix(hw: u16) -> bool {
-    matches!(hw >> 11, 0b11101..=0b11111)
+    let prefix = hw >> 11;
+    prefix >= 0b11101 && prefix <= 0b11111
 }
 
 /// Decode one ARMv6-M Thumb instruction at `pc` from the leading slice of the

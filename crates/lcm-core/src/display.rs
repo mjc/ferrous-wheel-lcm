@@ -222,19 +222,13 @@ impl BarPattern {
             } => paint_gauge(pixels, count, lead_q16, color, intensity),
             Self::Footpads { pads, color, scale } => {
                 let rgb = color.to_rgb(scale_channel(intensity, scale));
-                let start = if matches!(pads, FootpadState::Right) {
-                    HALF_BAR_PIXELS
-                } else {
-                    0
+                let (start, end) = match pads {
+                    FootpadState::None => (0, 0),
+                    FootpadState::Left => (0, HALF_BAR_PIXELS),
+                    FootpadState::Right => (HALF_BAR_PIXELS, BAR_PIXELS),
+                    FootpadState::Both => (0, BAR_PIXELS),
                 };
-                let end = if matches!(pads, FootpadState::Left) {
-                    HALF_BAR_PIXELS
-                } else {
-                    BAR_PIXELS
-                };
-                if !pads.is_clear()
-                    && let Some(slice) = pixels.get_mut(start..end)
-                {
+                if let Some(slice) = pixels.get_mut(start..end) {
                     slice.fill(rgb);
                 }
             }

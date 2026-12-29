@@ -249,12 +249,7 @@ impl BridgeState {
         let recorded = self.last_frame.record(frame);
         // The app drains RX before every request, then listens for just 25 ms.
         // Answer the next CRC-checked GET_VALUES or Refloat poll in this tick.
-        if recorded
-            && matches!(
-                self.last_frame.as_slice(),
-                [2, 1, 4, _, _, 3] | [2, _, 36, 101, 24, .., 3]
-            )
-        {
+        if recorded && is_app_poll_frame(self.last_frame.as_slice()) {
             if self.pending_tx_wait_poll
                 && let Some(len) = self.pending_tx.take_into(ota_reply)
             {
@@ -371,8 +366,12 @@ impl BridgeState {
         for &byte in remaining {
             *offset = offset.saturating_add(1);
             let action = self.push_rx_byte_deferred(byte, now, tx_buf);
-            if !matches!(action, TxAction::None) {
-                return action;
+            match action {
+                TxAction::None => {}
+                TxAction::Recovery { .. }
+                | TxAction::Stage0Recovery { .. }
+                | TxAction::BootSlot { .. }
+                | TxAction::Raw { .. } => return action,
             }
         }
         TxAction::None
@@ -538,6 +537,19 @@ impl BridgeState {
     pub(crate) fn app_id_mut(&mut self) -> &mut AppIdState {
         &mut self.app_id
     }
+}
+
+fn is_app_poll_frame(frame: &[u8]) -> bool {
+    let Some((&3, body)) = frame.split_last() else {
+        return false;
+    };
+    if let [2, 1, 4, _, _] = body {
+        return true;
+    }
+    if let [2, _, 36, 101, 24, ..] = body {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
