@@ -26,31 +26,27 @@ pub(super) struct PrefsStore {
 
 impl PrefsStore {
     pub(super) fn load(platform: &mut impl Platform) -> (Self, Option<CustomCurve>) {
-        let mut read = |region| {
-            platform
-                .read_eeprom(region)
+        let mut store = Self {
+            prefs: Preferences::defaults(),
+            order: [BACKUP, PRIMARY],
+            attempts_left: 0,
+        };
+        for [record, other] in [[PRIMARY, BACKUP], [BACKUP, PRIMARY]] {
+            if let Some(prefs) = platform
+                .read_eeprom(record)
                 .as_ref()
                 .and_then(Preferences::decode)
-        };
-        let (prefs, order) = match read(PRIMARY) {
-            Some(prefs) => (prefs, [BACKUP, PRIMARY]),
-            None => match read(BACKUP) {
-                Some(prefs) => (prefs, [PRIMARY, BACKUP]),
-                None => (Preferences::defaults(), [BACKUP, PRIMARY]),
-            },
-        };
+            {
+                store.prefs = prefs;
+                store.order = [other, record];
+                break;
+            }
+        }
         let curve = platform
             .read_eeprom(CURVE)
             .as_ref()
             .and_then(CustomCurve::decode);
-        (
-            Self {
-                prefs,
-                order,
-                attempts_left: 0,
-            },
-            curve,
-        )
+        (store, curve)
     }
 
     pub(super) fn mark_dirty(&mut self) {
