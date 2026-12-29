@@ -47,12 +47,13 @@ pub(crate) fn div_by_10(value: u8) -> u8 {
 
 #[inline(always)]
 pub(super) fn rem_by_10(value: u8) -> u8 {
-    value - div_by_10(value) * 10
+    vescpkg_rs_units::div_rem_permille_by_10(u16::from(value)).1
 }
 
 #[inline(always)]
 pub(super) fn ceil_div_by_10(value: u8) -> u8 {
-    div_by_10(value) + u8::from(rem_by_10(value) != 0)
+    let (quot, rem) = vescpkg_rs_units::div_rem_permille_by_10(u16::from(value));
+    quot + u8::from(rem != 0)
 }
 
 #[inline(always)]
