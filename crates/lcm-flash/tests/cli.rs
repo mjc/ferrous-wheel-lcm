@@ -1,12 +1,13 @@
 //! End-to-end CLI integration tests for the compiled `lcm-flash` binary.
 #![forbid(unsafe_code)]
 
+use hk32f030m::VECTORS_LEN;
 use lcm_flash::{
     chip,
-    firmware::dual_slot::{APP_MARKER, CODE_OFFSET, LOADER_MARKER, MARKER_LEN},
+    firmware::stage0::{CODE_OFFSET, MARKER_LEN},
     programmer,
 };
-use lcm_protocol::recovery::{VECTORS_LEN, slot_base};
+use lcm_protocol::stage0::{APP_BASE, STAGE1_APP_MARKER as APP_MARKER};
 use std::{
     fmt::Write as _,
     fs,
@@ -163,7 +164,7 @@ fn flash_dry_run_rejects_option_bytes_hex_swd_pin_reconfig_and_option_byte_write
 }
 
 #[test]
-fn audit_supports_standalone_bin_hex_and_slot_0_app_policy() {
+fn audit_supports_standalone_bin_hex_and_app_policy() {
     let dir = tempfile::tempdir().unwrap();
 
     let standalone = build_thumb_image(chip::FLASH_BASE, None, &[0xe7fe], &[]);
@@ -189,75 +190,35 @@ fn audit_supports_standalone_bin_hex_and_slot_0_app_policy() {
 
     // Safe app touching GPIOA BSRR/BRR only.
     let safe_app = build_thumb_image(
-        slot_base(0),
+        APP_BASE,
         Some(APP_MARKER),
         &[0x2048, 0x0600, 0x2102, 0x6181, 0x6281, 0xe7fe],
         &[],
     );
     let safe_app_path = write_file(dir.path(), "safe_app.bin", &safe_app);
-    let out = run(&["audit", "--slot", "0", &safe_app_path]);
+    let out = run(&["audit", "--app", &safe_app_path]);
     assert!(
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // App attempting to reconfigure GPIOA_MODER must fail under --slot 0.
+    // App attempting to reconfigure GPIOA_MODER must fail under --app.
     let bad_app = build_thumb_image(
-        slot_base(0),
+        APP_BASE,
         Some(APP_MARKER),
         &[0x4801, 0x2114, 0x6001, 0xe7fe],
         &[chip::GPIOA_BASE],
     );
     let bad_app_path = write_file(dir.path(), "bad_app.bin", &bad_app);
-    let out = run(&["audit", "--slot", "0", &bad_app_path]);
+    let out = run(&["audit", "--app", &bad_app_path]);
     assert!(!out.status.success());
-}
-
-#[test]
-fn bundle_create_and_plan_round_trip() {
-    let dir = tempfile::tempdir().unwrap();
-    let loader = build_thumb_image(chip::FLASH_BASE, Some(LOADER_MARKER), &[0xe7fe], &[]);
-    let app_a = build_thumb_image(slot_base(0), Some(APP_MARKER), &[0xe7fe], &[]);
-    let app_b = build_thumb_image(slot_base(1), Some(APP_MARKER), &[0xe7fe], &[]);
-
-    let loader_path = write_file(dir.path(), "loader.bin", &loader);
-    let a_path = write_file(dir.path(), "app_a.bin", &app_a);
-    let b_path = write_file(dir.path(), "app_b.bin", &app_b);
-    let bundle_path = dir.path().join("bundle.bin");
-    let bundle_str = bundle_path.to_str().unwrap();
-
-    let out = run(&[
-        "bundle",
-        "create",
-        &loader_path,
-        "1",
-        &a_path,
-        &b_path,
-        bundle_str,
-    ]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let out = run(&["bundle", "plan", bundle_str, &loader_path]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("SHA-256"), "stdout: {stdout}");
-    assert!(stdout.contains("128 pages"), "stdout: {stdout}");
 }
 
 #[test]
 fn write_commands_still_require_probe_current_and_write() {
     for (command, extras) in [
         (&["flash"][..], &[][..]),
-        (&["bundle", "install"][..], &["loader.bin"][..]),
         (&["probe", "restore"][..], &["--sha256", "deadbeef"][..]),
     ] {
         let mut args = command.to_vec();
@@ -311,10 +272,29 @@ fn probe_list_and_inspect_json_flags_are_recognized() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("--json"));
 
-    let out = run(&["ota", "ble", "--help"]);
+    let out = run(&["update", "ble", "--help"]);
     assert!(out.status.success());
     let ble_help = String::from_utf8_lossy(&out.stdout);
-    for flag in ["--device", "--device-profile", "--usb", "--port", "--slot"] {
+    for flag in [
+        "--device",
+        "--device-profile",
+        "--usb",
+        "--port",
+        "--no-reboot",
+    ] {
         assert!(ble_help.contains(flag), "missing {flag} in:\n{ble_help}");
+    }
+}
+
+#[test]
+fn only_current_update_workflows_are_exposed() {
+    assert!(run(&["update", "--help"]).status.success());
+    for args in [
+        &["stage0", "--help"][..],
+        &["ota", "--help"],
+        &["update", "migrate-ble", "--help"],
+        &["audit", "--slot", "0", "--help"],
+    ] {
+        assert!(!run(args).status.success(), "{args:?}");
     }
 }

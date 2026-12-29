@@ -1,9 +1,6 @@
 //! Direct 115200-baud UART and `unix:` socket updater for the LCM recovery loader.
 
 use anyhow::{Context, Result, bail, ensure};
-use lcm_protocol::recovery::{
-    CONFIRM_LEN, FRAME_START, REQUEST_LEN, SendStep, Sender, Slots, VerifiedImages,
-};
 use lcm_protocol::stage0::{self, Stage0Sender, Stage0WireEvent};
 use std::{
     io::{ErrorKind, Read, Write},
@@ -12,89 +9,10 @@ use std::{
 
 const BAUD: u32 = 115_200;
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
-const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
 const STAGE0_SESSION_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub(super) fn transfer(
-    mut port: impl Read + Write,
-    images: &Slots,
-    timeout: Duration,
-) -> Result<()> {
-    let verified = VerifiedImages::verify(images)?;
-    let deadline = Instant::now() + timeout;
-    let mut window = [0u8; CONFIRM_LEN];
-    let mut sender = Sender::default();
-
-    while Instant::now() < deadline {
-        // A payload byte (e.g. version 2) can look like a start delimiter.
-        // Keep overlapping candidates until a complete 48-byte CONFIRM or
-        // trailing 16-byte poll passes validation.
-        window.rotate_left(1);
-        match port.read_exact(&mut window[CONFIRM_LEN - 1..]) {
-            Ok(()) => {}
-            Err(err)
-                if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
-            {
-                window.fill(0);
-                continue;
-            }
-            Err(err) => return Err(err).context("failed reading loader request"),
-        }
-        if window[0] == FRAME_START && sender.confirm_verified(&verified, &window) {
-            return Ok(());
-        }
-        let poll: &[u8; REQUEST_LEN] = window[CONFIRM_LEN - REQUEST_LEN..].try_into().unwrap();
-        if poll[0] != FRAME_START {
-            continue;
-        }
-        match sender.respond_verified(&verified, poll)? {
-            SendStep::Ignore => {}
-            SendStep::Write(frame) => {
-                window.fill(0);
-                port.write_all(&frame)
-                    .context("failed writing loader response")?;
-                port.flush().context("failed flushing loader response")?;
-            }
-        }
-    }
-    bail!("no installation confirmation before timeout")
-}
-
-/// Serve recovery pages over a serial port or `unix:` emulator socket.
-///
-/// # Errors
-///
-/// Returns an error if an image fails verification, the port or socket cannot
-/// be opened, the loader rejects the update, or confirmation times out.
-pub fn update(port: &str, images: &Slots) -> Result<()> {
-    #[cfg(unix)]
-    if let Some(path) = port.strip_prefix("unix:") {
-        ensure!(!path.is_empty(), "unix socket path must not be empty");
-        let socket = std::os::unix::net::UnixStream::connect(path)
-            .with_context(|| format!("failed to connect to unix socket {path}"))?;
-        socket
-            .set_read_timeout(Some(IO_TIMEOUT))
-            .context("failed to set unix socket read timeout")?;
-        socket
-            .set_write_timeout(Some(IO_TIMEOUT))
-            .context("failed to set unix socket write timeout")?;
-        return transfer(socket, images, SESSION_TIMEOUT);
-    }
-
-    #[cfg(not(unix))]
-    if port.starts_with("unix:") {
-        bail!("unix socket transport is unavailable on this platform");
-    }
-
-    let serial = serialport::new(port, BAUD)
-        .timeout(IO_TIMEOUT)
-        .open()
-        .with_context(|| format!("failed to open serial port {port}"))?;
-    transfer(serial, images, SESSION_TIMEOUT)
-}
-
 /// Transfer a validated Rev 3 app slot over the Stage 0 UART request stream.
-pub fn transfer_stage0(
+pub fn transfer(
     mut port: impl Read + Write,
     image: &[u8; stage0::APP_SLOT_SIZE],
     timeout: Duration,
@@ -157,7 +75,7 @@ pub fn transfer_stage0(
 }
 
 /// Serve Stage 0 pages over a serial port or `unix:` emulator socket.
-pub fn update_stage0(port: &str, image: &[u8; stage0::APP_SLOT_SIZE]) -> Result<()> {
+pub fn update(port: &str, image: &[u8; stage0::APP_SLOT_SIZE]) -> Result<()> {
     #[cfg(unix)]
     if let Some(path) = port.strip_prefix("unix:") {
         ensure!(!path.is_empty(), "unix socket path must not be empty");
@@ -169,7 +87,7 @@ pub fn update_stage0(port: &str, image: &[u8; stage0::APP_SLOT_SIZE]) -> Result<
         socket
             .set_write_timeout(Some(IO_TIMEOUT))
             .context("failed to set unix socket write timeout")?;
-        return transfer_stage0(socket, image, STAGE0_SESSION_TIMEOUT);
+        return transfer(socket, image, STAGE0_SESSION_TIMEOUT);
     }
     #[cfg(not(unix))]
     if port.starts_with("unix:") {
@@ -179,7 +97,7 @@ pub fn update_stage0(port: &str, image: &[u8; stage0::APP_SLOT_SIZE]) -> Result<
         .timeout(IO_TIMEOUT)
         .open()
         .with_context(|| format!("failed to open serial port {port}"))?;
-    transfer_stage0(serial, image, STAGE0_SESSION_TIMEOUT)
+    transfer(serial, image, STAGE0_SESSION_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -280,7 +198,7 @@ mod stage0_tests {
         let request_count = Arc::new(AtomicUsize::new(0));
         let mut noise = VecDeque::new();
         // Inject a corrupt frame, a spoofed Confirm with bad CRC, AND a valid-CRC premature Confirm
-        // before any pages have been served; transfer_stage0 must ignore all three.
+        // before any pages have been served; transfer must ignore all three.
         let mut bad_confirm = [0u8; stage0::CONFIRM_LEN];
         bad_confirm[0] = 2;
         bad_confirm[1] = 11;
@@ -301,7 +219,7 @@ mod stage0_tests {
             request_count: Arc::clone(&request_count),
             request_active: false,
         };
-        transfer_stage0(loopback, &image, Duration::from_secs(2)).unwrap_or_else(|err| {
+        transfer(loopback, &image, Duration::from_secs(2)).unwrap_or_else(|err| {
             panic!(
                 "{err}; emitted {} requests",
                 request_count.load(Ordering::Relaxed)

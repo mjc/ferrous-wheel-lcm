@@ -2,7 +2,6 @@
 //! verification for `HK32F030MF4P6` images.
 
 pub mod audit;
-pub mod dual_slot;
 pub mod stage0;
 mod thumb;
 

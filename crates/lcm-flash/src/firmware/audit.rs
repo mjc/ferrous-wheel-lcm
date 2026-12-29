@@ -18,9 +18,6 @@
 //!   Option Byte addresses (`OB0..=OB5`), the unlock register
 //!   (`FLASH_OPTKEYR`), the STM32F4 unlock keys, or the option-byte control
 //!   bits in `FLASH_CR` (`OPTPG`, `OPTER`, `OPTWRE`, `OBL_LAUNCH`).
-//!   Because HK32F030M reuses its main-flash keys (`0x4567_0123`/`0xCDEF_89AB`)
-//!   for `OPT_KEY1`/`OPT_KEY2`, those words are forbidden only in
-//!   [`Policy::App`] images (standalone loaders need them for main flash).
 //!
 //!   Factory calibration values such as HSI clock trim live just after `OB5`
 //!   (for example at `0x1FFF_F820`), so standalone firmware is still allowed
@@ -38,7 +35,7 @@
 //!
 //! - **Charge MOSFET (`PC5`, apps only):**
 //!   On the `PintV` LCM board, pin `PC5` drives the battery charger switch.
-//!   Dual-slot apps share port C with the front and rear lights (`PC6`/`PC7`),
+//!   Applications share port C with the front and rear lights (`PC6`/`PC7`),
 //!   so [`Policy::App`] rejects `GPIOC_ODR` (which overwrites all 16 pins at
 //!   once) and allows `GPIOC_BSRR` only for known constant values whose `PC5`
 //!   set bit (`1 << 5`) is `0`.
@@ -51,12 +48,10 @@
 //!
 //! # Policies: `Standalone` vs `App`
 //!
-//! - [`Policy::Standalone`] applies to cold-boot images (the `lcm-loader`
+//! - [`Policy::Standalone`] applies to cold-boot images (the `lcm-bootloader`
 //!   bootloader or regular C/ALCM firmware) that initialize clocks and pins
 //!   themselves. It enforces Option Byte and SWD-pin safety.
-//! - [`Policy::App`] applies to dual-slot applications (`lcm-a`/`lcm-b`)
-//!   launched by the loader. Hardware initialization already happened, so apps
-//!   are additionally barred from touching `FLASH`, `RCC`, `SYSCFG`,
+//! - [`Policy::App`] allows EEPROM and clock gate access while blocking main flash writes,
 //!   any GPIO configuration register, `GPIOC_ODR`, `PC5` via `GPIOC_BSRR`, and
 //!   non-reload `IWDG` writes. `IOMUX` (`0x4001_7c00..0x4001_8000`) is
 //!   forbidden in both policies to close the `PB5`/`PD5` SWD pinmux gap.
@@ -97,15 +92,15 @@ use crate::chip::{
     FlashCrOptionBits, GPIO_BASE, GPIO_END, GpioAddress, GpioPort, GpioRegister,
     HK32_SWD_AFRL_MASK, HK32_SWD_MOD_MASK, HK32_SWD_MODER_AF, HK32_SWD_OTYPE_MASK, IOMUX_BASE,
     IOMUX_END, IWDG_BASE, IWDG_END, IWDG_KEY_RELOAD, IWDG_KR, OPT_BYTES_BASE, OPT_BYTES_END,
-    OPT_BYTES_WORD_END, OPT_KEY1, OPT_KEY2, RCC_BASE, RCC_END, SWD_AFRH_MASK, SWD_MOD_MASK,
-    SWD_MODER_AF, SWD_OTYPE_MASK, SYSCFG_BASE, SYSCFG_END, VECTORS_LEN, overlaps_u32,
+    OPT_BYTES_WORD_END, RCC_BASE, RCC_END, SWD_AFRH_MASK, SWD_MOD_MASK, SWD_MODER_AF,
+    SWD_OTYPE_MASK, SYSCFG_BASE, SYSCFG_END, VECTORS_LEN, overlaps_u32,
 };
 use hk32f030m::regs::{flash, rcc};
 use std::fmt;
 use vesc_protocol::LeReader;
 
-/// `FLASH_CR` bits permitted in [`Policy::Stage1App`] for data EEPROM erase/lock.
-const STAGE1_ALLOWED_FLASH_CR_BITS: u32 = flash::CR_STRT | flash::CR_LOCK;
+/// `FLASH_CR` bits permitted in [`Policy::App`] for data EEPROM erase/lock.
+const APP_ALLOWED_FLASH_CR_BITS: u32 = flash::CR_STRT | flash::CR_LOCK;
 /// `FLASH_KEYR` (`0x4002_2004`) address.
 const FLASH_KEYR: u32 = FLASH_CTRL_BASE + flash::KEYR;
 /// `FLASH_SR` (`0x4002_200C`) address.
@@ -114,8 +109,8 @@ const FLASH_SR: u32 = FLASH_CTRL_BASE + flash::SR;
 const FLASH_AR: u32 = FLASH_CTRL_BASE + flash::AR;
 /// `FLASH_ECR` (`0x4002_2070`) address.
 const FLASH_ECR: u32 = FLASH_CTRL_BASE + flash::ECR;
-/// `FLASH_ECR` bits permitted in [`Policy::Stage1App`] (data EEPROM only; excludes main-flash `ECR_BPG`).
-const STAGE1_ALLOWED_FLASH_ECR_BITS: u32 = flash::ECR_EEPROM_ER | flash::ECR_EEPROM_BPG;
+/// `FLASH_ECR` bits permitted in [`Policy::App`] (data EEPROM only; excludes main-flash `ECR_BPG`).
+const APP_ALLOWED_FLASH_ECR_BITS: u32 = flash::ECR_EEPROM_ER | flash::ECR_EEPROM_BPG;
 /// `RCC_AHBENR` (`0x4002_1014`) address.
 const RCC_AHBENR: u32 = RCC_BASE + rcc::AHBENR;
 /// `RCC_APB2ENR` (`0x4002_1018`) address.
@@ -128,34 +123,26 @@ const STM32F4_OPT_KEY2: u32 = 0x4c5d_6e7f;
 /// Safety policy applied to a Cortex-M0 firmware image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
-    /// Cold-boot standalone firmware (regular C/ALCM firmware or `lcm-loader`).
+    /// Cold-boot standalone firmware (regular C/ALCM firmware or `lcm-bootloader`).
     ///
     /// Allows normal clock and GPIO initialization while blocking Option Byte
     /// writes, `FLASH_CR` option-byte bits, and SWD debug pin reconfiguration
     /// (`PB5`, `PD5`, `PA13`, `PA14`).
     Standalone,
-    /// Dual-slot application (`lcm-a`/`lcm-b`) launched by `lcm-loader`.
-    ///
-    /// Blocks everything forbidden by [`Policy::Standalone`] plus `FLASH`,
-    /// `RCC`, and `SYSCFG` references/writes, HK32 `OPT_KEY1`/`OPT_KEY2`
-    /// constants, all GPIO configuration registers, `GPIOC_ODR`, `GPIOC_BSRR`
-    /// writes that may set `PC5` (charge MOSFET), and any `IWDG` write other
-    /// than `IWDG_KR = 0xAAAA`.
-    App,
-    /// Combined Stage 1 and application image linked at `stage0::APP_BASE`.
+    /// Combined App and application image linked at `stage0::APP_BASE`.
     ///
     /// Allows RCC clock gates and FLASH controller accesses needed for data
     /// EEPROM, while blocking main-flash programming and all unsafe controls.
-    Stage1App,
+    App,
 }
 
 impl Policy {
-    /// Return `true` when checking a loader-launched application (`App` or `Stage1App`).
+    /// Return `true` when checking a loader-launched application .
     #[must_use]
     pub const fn is_app(self) -> bool {
         match self {
             Self::Standalone => false,
-            Self::App | Self::Stage1App => true,
+            Self::App => true,
         }
     }
 }
@@ -236,7 +223,7 @@ pub enum AuditError {
         /// Offending 32-bit unlock key word.
         value: u32,
     },
-    /// A dual-slot app contains a literal-pool/data reference to a restricted peripheral.
+    /// A firmware app contains a literal-pool/data reference to a restricted peripheral.
     #[error("app contains forbidden {peripheral} address {value:#010x} at {addr:#010x}")]
     ForbiddenAppPeripheralConstant {
         /// Restricted peripheral block.
@@ -262,7 +249,7 @@ pub enum AuditError {
         /// Store destination address.
         addr: u32,
     },
-    /// A dual-slot app writes to `FLASH_CR` (`0x4002_2010`).
+    /// A firmware app writes to `FLASH_CR` (`0x4002_2010`).
     #[error("app attempts forbidden write to FLASH_CR ({addr:#010x}) at {pc:#010x}")]
     ForbiddenAppFlashCrWrite {
         /// Address of the offending instruction.
@@ -278,7 +265,7 @@ pub enum AuditError {
         /// Offending Option Byte control bits set by the store.
         bits: FlashCrOptionBits,
     },
-    /// A dual-slot app writes to a restricted peripheral block.
+    /// A firmware app writes to a restricted peripheral block.
     #[error("app attempts forbidden write to {peripheral} ({addr:#010x}) at {pc:#010x}")]
     ForbiddenAppPeripheralWrite {
         /// Restricted peripheral block.
@@ -288,7 +275,7 @@ pub enum AuditError {
         /// Store destination address.
         addr: u32,
     },
-    /// A dual-slot app performs an `IWDG` write other than `IWDG_KR = 0xAAAA`.
+    /// A firmware app performs an `IWDG` write other than `IWDG_KR = 0xAAAA`.
     #[error("app attempts forbidden write to IWDG ({addr:#010x}) at {pc:#010x}")]
     ForbiddenAppIwdgWrite {
         /// Address of the offending instruction.
@@ -296,7 +283,7 @@ pub enum AuditError {
         /// Store destination address.
         addr: u32,
     },
-    /// A dual-slot app writes to a GPIO configuration or lock register.
+    /// A firmware app writes to a GPIO configuration or lock register.
     #[error("app attempts forbidden GPIO reconfiguration ({addr:#010x}) at {pc:#010x}")]
     ForbiddenAppGpioConfigWrite {
         /// Address of the offending instruction.
@@ -304,7 +291,7 @@ pub enum AuditError {
         /// Store destination address.
         addr: u32,
     },
-    /// A dual-slot app writes to `GPIOC_ODR`, which could turn on `PC5`.
+    /// A firmware app writes to `GPIOC_ODR`, which could turn on `PC5`.
     #[error("app attempts forbidden GPIOC_ODR write ({addr:#010x}) at {pc:#010x}")]
     ForbiddenAppGpiocOdrWrite {
         /// Address of the offending instruction.
@@ -312,7 +299,7 @@ pub enum AuditError {
         /// Store destination address.
         addr: u32,
     },
-    /// A dual-slot app writes a value to `GPIOC_BSRR` that may set `PC5` (charge MOSFET).
+    /// A firmware app writes a value to `GPIOC_BSRR` that may set `PC5` (charge MOSFET).
     #[error("app attempts forbidden GPIOC_BSRR write (may set PC5 charge gate) at {pc:#010x}")]
     ForbiddenAppGpiocBsrrWrite {
         /// Address of the offending instruction.
@@ -579,9 +566,6 @@ fn scan_forbidden_constants(
         if word == STM32F4_OPT_KEY1 || word == STM32F4_OPT_KEY2 {
             return Err(AuditError::ForbiddenOptUnlockKeyConstant { addr, value: word });
         }
-        if policy == Policy::App && (word == OPT_KEY1 || word == OPT_KEY2) {
-            return Err(AuditError::ForbiddenOptUnlockKeyConstant { addr, value: word });
-        }
         if let Some(peripheral) = forbidden_peripheral_for_policy(policy, word) {
             return Err(AuditError::ForbiddenAppPeripheralConstant {
                 peripheral,
@@ -598,17 +582,6 @@ const fn forbidden_peripheral_for_policy(policy: Policy, word: u32) -> Option<Ap
     match policy {
         Policy::Standalone => None,
         Policy::App => {
-            if word >= FLASH_CTRL_BASE && word < FLASH_CTRL_END {
-                Some(AppPeripheral::FlashCtrl)
-            } else if word >= RCC_BASE && word < RCC_END {
-                Some(AppPeripheral::Rcc)
-            } else if word >= SYSCFG_BASE && word < SYSCFG_END {
-                Some(AppPeripheral::Syscfg)
-            } else {
-                None
-            }
-        }
-        Policy::Stage1App => {
             if word >= SYSCFG_BASE && word < SYSCFG_END {
                 Some(AppPeripheral::Syscfg)
             } else {
@@ -1021,8 +994,7 @@ fn check_store(
 
     // FLASH_CR policy:
     // - Standalone: forbid Option Byte control bits; allow main-flash programming.
-    // - App: forbid all FLASH_CR writes.
-    // - Stage1App: allow only known writes/RMWs restricted to CR_STRT | CR_LOCK
+    // - App: allow only known writes/RMWs restricted to CR_STRT | CR_LOCK
     //   (needed by data EEPROM); forbid PG, PER, Option Byte bits, and unknown writes.
     if overlaps_u32(addr, end, FLASH_CR, FLASH_CR + 4) {
         match policy {
@@ -1044,16 +1016,13 @@ fn check_store(
                     return Err(AuditError::ForbiddenFlashCrOptionBits { pc, bits });
                 }
             }
-            Policy::App => {
-                return Err(AuditError::ForbiddenAppFlashCrWrite { pc, addr });
-            }
-            Policy::Stage1App => match val {
+            Policy::App => match val {
                 KnownValue::Constant(v) => {
                     let bits = FlashCrOptionBits::from_bits_truncate(v);
                     if !bits.is_empty() {
                         return Err(AuditError::ForbiddenFlashCrOptionBits { pc, bits });
                     }
-                    if (v & !STAGE1_ALLOWED_FLASH_CR_BITS) != 0 {
+                    if (v & !APP_ALLOWED_FLASH_CR_BITS) != 0 {
                         return Err(AuditError::ForbiddenAppFlashCrWrite { pc, addr });
                     }
                 }
@@ -1063,7 +1032,7 @@ fn check_store(
                         return Err(AuditError::ForbiddenFlashCrOptionBits { pc, bits });
                     }
                     if rmw.source_addr != FLASH_CR
-                        || (rmw.modified_bits & !STAGE1_ALLOWED_FLASH_CR_BITS) != 0
+                        || (rmw.modified_bits & !APP_ALLOWED_FLASH_CR_BITS) != 0
                     {
                         return Err(AuditError::ForbiddenAppFlashCrWrite { pc, addr });
                     }
@@ -1078,11 +1047,10 @@ fn check_store(
     match policy {
         Policy::Standalone => check_standalone_gpio_store(pc, addr, end, val),
         Policy::App => check_app_store(pc, addr, end, val),
-        Policy::Stage1App => check_stage1_app_store(pc, addr, end, val),
     }
 }
 
-fn check_stage1_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Result<(), AuditError> {
+fn check_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Result<(), AuditError> {
     check_standalone_gpio_store(pc, addr, end, val)?;
     if overlaps_u32(addr, end, FLASH_CTRL_BASE, FLASH_CTRL_END) {
         let allowed_reg = addr == FLASH_KEYR
@@ -1100,10 +1068,10 @@ fn check_stage1_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Resu
     }
     if overlaps_u32(addr, end, FLASH_ECR, FLASH_ECR + 4) {
         let disallowed = match val {
-            KnownValue::Constant(v) => (v & !STAGE1_ALLOWED_FLASH_ECR_BITS) != 0,
+            KnownValue::Constant(v) => (v & !APP_ALLOWED_FLASH_ECR_BITS) != 0,
             KnownValue::ModifiedRegister(rmw) => {
                 rmw.source_addr != FLASH_ECR
-                    || (rmw.modified_bits & !STAGE1_ALLOWED_FLASH_ECR_BITS) != 0
+                    || (rmw.modified_bits & !APP_ALLOWED_FLASH_ECR_BITS) != 0
             }
             KnownValue::Unknown => true,
         };
@@ -1150,53 +1118,6 @@ fn check_stage1_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Resu
                     KnownValue::Constant(v) if (v & CHARGER_ENABLE_PIN.bit()) == 0 => {}
                     _ => return Err(AuditError::ForbiddenAppGpiocBsrrWrite { pc, addr }),
                 },
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Result<(), AuditError> {
-    for (range_start, range_end, peripheral) in [
-        (FLASH_CTRL_BASE, FLASH_CTRL_END, AppPeripheral::FlashCtrl),
-        (RCC_BASE, RCC_END, AppPeripheral::Rcc),
-        (SYSCFG_BASE, SYSCFG_END, AppPeripheral::Syscfg),
-    ] {
-        if overlaps_u32(addr, end, range_start, range_end) {
-            return Err(AuditError::ForbiddenAppPeripheralWrite {
-                peripheral,
-                pc,
-                addr,
-            });
-        }
-    }
-
-    if overlaps_u32(addr, end, IWDG_BASE, IWDG_END)
-        && (addr != IWDG_KR || val != KnownValue::Constant(IWDG_KEY_RELOAD))
-    {
-        return Err(AuditError::ForbiddenAppIwdgWrite { pc, addr });
-    }
-
-    if overlaps_u32(addr, end, GPIO_BASE, GPIO_END) {
-        let gpio = GpioAddress::from_addr(addr);
-        if gpio.register.is_some_and(GpioRegister::is_configuration) {
-            return Err(AuditError::ForbiddenAppGpioConfigWrite { pc, addr });
-        }
-        if gpio.port == Some(GpioPort::C) {
-            match gpio.register {
-                Some(GpioRegister::Odr) => {
-                    return Err(AuditError::ForbiddenAppGpiocOdrWrite { pc, addr });
-                }
-                Some(GpioRegister::Bsrr) => {
-                    // Apps may toggle PC6/PC7 (front/rear lights) via BSRR, but
-                    // may never set bit 5 (PC5 charge MOSFET) or write an
-                    // unknown bitmask. Bit 21 (reset PC5 off) stays allowed.
-                    match val {
-                        KnownValue::Constant(v) if (v & CHARGER_ENABLE_PIN.bit()) == 0 => {}
-                        _ => return Err(AuditError::ForbiddenAppGpiocBsrrWrite { pc, addr }),
-                    }
-                }
                 _ => {}
             }
         }

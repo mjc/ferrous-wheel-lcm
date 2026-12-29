@@ -100,8 +100,6 @@ bitflags! {
 
 /// Bitmask of all forbidden Option Byte control bits in `FLASH_CR` (`0x2230`).
 pub const FLASH_CR_FORBIDDEN_MASK: u32 = FlashCrOptionBits::all().bits();
-/// Expected `FLASH_WRPR` value when only the 8 KiB loader is write-protected.
-pub const LOADER_PROTECTED: u32 = 0xffff_0000;
 /// `FLASH_OBR.OPTERR`: set when Option Bytes fail complement verification on boot.
 pub const OBR_OPTERR: u32 = 1 << 0;
 /// `FLASH_OBR.RDPRT1`: readout protection level 1 (reversible via mass erase).

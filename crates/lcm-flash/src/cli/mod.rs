@@ -1,7 +1,5 @@
 //! Command-line parser and dispatch for `lcm-flash`.
 
-pub mod bundle;
-pub mod ota;
 pub mod probe;
 pub mod stage0;
 
@@ -10,7 +8,6 @@ use crate::firmware::{self, audit};
 use crate::programmer::{self, swd};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use lcm_protocol::recovery::{ImageVersion, SlotId, Slots};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,7 +19,7 @@ use std::process::ExitCode;
     name = "lcm-flash",
     bin_name = "lcm-flash",
     version,
-    about = "HK32F030MF4P6 LCM programmer, static safety auditor, dual-slot bundle tool, and OTA updater. Isolate motor and charger before SWD access.",
+    about = "HK32F030MF4P6 LCM programmer, static safety auditor, factory image builder, and OTA updater. Isolate motor and charger before SWD access.",
     arg_required_else_help = true
 )]
 pub struct Cli {
@@ -40,12 +37,8 @@ pub enum Command {
     Flash(FlashArgs),
     /// Discover, inspect, back up, verify, or restore main flash over ST-Link SWD.
     Probe(probe::ProbeArgs),
-    /// Create, plan, or install 16 KiB dual-slot A/B initial install images.
-    Bundle(bundle::BundleArgs),
-    /// Update an inactive application slot over BLE (via `lcm-bridge`) or direct UART.
-    Ota(ota::OtaArgs),
-    /// Package or install Rev 3 Stage 0 firmware.
-    Stage0(stage0::Stage0Args),
+    /// Package or install LCM firmware.
+    Update(stage0::UpdateArgs),
 }
 
 /// Arguments for `lcm-flash audit`.
@@ -53,18 +46,9 @@ pub enum Command {
 pub struct AuditArgs {
     /// Firmware image (`.bin` or Intel `.hex`).
     pub image: PathBuf,
-    /// Check with the stricter dual-slot app policy (slot `0` or `1`) instead of standalone policy.
+    /// Check a combined application image linked at `0x0800_0A00`.
     #[arg(long)]
-    pub slot: Option<u8>,
-    /// Check a combined Stage 1 + App image linked at `0x0800_0A00`.
-    #[arg(long, conflicts_with_all = ["slot", "migrate", "migrate_slot"])]
-    pub stage1: bool,
-    /// Check a one-shot Stage 0 migrator image linked at legacy Slot A (`0x0800_2000`).
-    #[arg(long, conflicts_with = "stage1")]
-    pub migrate: bool,
-    /// Slot for `--migrate` (`0` = legacy Slot A, `1` = Slot B; defaults to 0).
-    #[arg(long, requires = "migrate", conflicts_with = "slot")]
-    pub migrate_slot: Option<u8>,
+    pub app: bool,
 }
 
 /// Arguments for `lcm-flash flash`.
@@ -146,38 +130,16 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Audit(args) => run_audit(&args),
         Command::Flash(args) => run_flash(&args),
         Command::Probe(args) => probe::run(args),
-        Command::Bundle(args) => bundle::run(args),
-        Command::Ota(args) => ota::run(args),
-        Command::Stage0(args) => stage0::run(args),
+        Command::Update(args) => stage0::run(args),
     }
 }
 
 fn run_audit(args: &AuditArgs) -> Result<()> {
-    if args.stage1 {
+    if args.app {
         let raw = read_file(&args.image)?;
-        firmware::stage0::validate_stage1_app(&raw)?;
+        firmware::stage0::validate_app(&raw)?;
         println!(
-            "Stage 1 + App audit passed ({} bytes). SHA-256 {}",
-            raw.len(),
-            programmer::digest(&raw)
-        );
-    } else if args.migrate {
-        let slot = SlotId::try_from_u8(args.migrate_slot.or(args.slot).unwrap_or(0))
-            .context("migrate slot must be 0 or 1")?;
-        let raw = read_file(&args.image)?;
-        firmware::stage0::validate_migrator(slot, &raw)?;
-        println!(
-            "Migrator audit passed at {:#010x} ({} bytes). SHA-256 {}",
-            slot.base(),
-            raw.len(),
-            programmer::digest(&raw)
-        );
-    } else if let Some(slot_idx) = args.slot {
-        let slot = SlotId::try_from_u8(slot_idx).context("slot must be 0 or 1")?;
-        let raw = read_file(&args.image)?;
-        audit::verify_binary(audit::Policy::App, slot.base(), &raw)?;
-        println!(
-            "App audit passed for slot {slot_idx} ({} bytes). SHA-256 {}",
+            "application audit passed ({} bytes). SHA-256 {}",
             raw.len(),
             programmer::digest(&raw)
         );
@@ -240,10 +202,6 @@ pub(crate) fn read_full_flash(path: &Path) -> Result<Vec<u8>> {
         path.display()
     );
     Ok(bytes)
-}
-
-pub(crate) fn package_slots(version: ImageVersion, app_a: &Path, app_b: &Path) -> Result<Slots> {
-    firmware::dual_slot::package(version, &read_file(app_a)?, &read_file(app_b)?)
 }
 
 #[cfg(test)]

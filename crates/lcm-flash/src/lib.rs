@@ -1,4 +1,4 @@
-//! Offline dual-slot bundler, ARMv6-M (Thumb-1) safety auditor, ST-Link SWD
+//! Offline factory image builder, ARMv6-M (Thumb-1) safety auditor, ST-Link SWD
 //! programmer, and UART/BLE OTA updater for the HK32F030MF4P6 LCM controller.
 //!
 //! # Architecture
@@ -9,8 +9,8 @@
 //!   [`chip::MemoryArea`] range classifier, and [`chip::WriteProtection`] /
 //!   [`chip::OptionBytes`] decoders and safety checks.
 //! - [`firmware`]: `.bin` and Intel `.hex` loader (via `ihex`) with strict
-//!   main-flash bounds checks, dual-slot A/B bundle creation and validation in
-//!   [`firmware::dual_slot`], and the compiler-agnostic Thumb-1 static safety
+//!   main-flash bounds checks, factory image bundle creation and validation in
+//!   [`firmware::stage0`], and the compiler-agnostic Thumb-1 static safety
 //!   verifier in [`firmware::audit`].
 //! - [`programmer`]: Probe-independent [`FlashDevice`] trait and guarded
 //!   backup/verify/write workflows, backed by ST-Link SWD ([`programmer::swd`]),

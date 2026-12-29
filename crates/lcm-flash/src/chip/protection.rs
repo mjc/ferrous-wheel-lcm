@@ -26,7 +26,7 @@ impl WriteProtection {
         self.0 == u32::MAX
     }
 
-    /// Whether only the 8 KiB loader region is write-protected (`0xffff_0000`).
+    /// Whether only the 2.5 KiB bootloader region is write-protected (`0xffff_ffe0`).
     #[must_use]
     pub const fn is_loader_only(self) -> bool {
         self.0 == LOADER_PROTECTED
@@ -36,11 +36,11 @@ impl WriteProtection {
     #[must_use]
     pub const fn status_text(self) -> &'static str {
         if self.is_unprotected() {
-            "main flash unprotected (UART updates remain disabled)"
+            "main flash unprotected"
         } else if self.is_loader_only() {
-            "8 KiB loader protected (matches UART update requirement)"
+            "2.5 KiB bootloader protected"
         } else {
-            "unexpected protection layout (SWD writes and UART updates blocked)"
+            "unexpected protection layout (SWD writes blocked)"
         }
     }
 }
@@ -294,7 +294,7 @@ impl OptionBytes {
         let wrp_bits = u32::from_le_bytes(self.wrp_bytes());
         let wrp_summary = match wrp_bits {
             u32::MAX => "all sectors unprotected",
-            LOADER_PROTECTED => "first 8 KiB protected (matches loader UART requirement)",
+            LOADER_PROTECTED => "first 2.5 KiB protected (bootloader only)",
             _ => "custom write protection active (0 = protected)",
         };
         let _ = writeln!(

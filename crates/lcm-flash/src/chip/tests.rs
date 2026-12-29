@@ -94,7 +94,7 @@ fn write_protection_classifies_and_formats_register_values() {
     assert_eq!(loader.raw(), LOADER_PROTECTED);
     assert!(!loader.is_unprotected());
     assert!(loader.is_loader_only());
-    assert!(loader.to_string().contains("0xffff0000"));
+    assert!(loader.to_string().contains("0xffffffe0"));
     assert!(loader.to_string().contains("loader protected"));
 
     let other = WriteProtection(0xffff_fffe);
@@ -173,7 +173,7 @@ fn option_bytes_decodes_fields_and_formats_summary() {
         "RDP1 (read-protected)",
         "OPTERR",
         "IWDG_HW (hardware always-on)",
-        "first 8 KiB protected",
+        "custom write protection active",
         "enabled (custom hardware IWDG reload)",
         "IWDG_RL_IV = 0xabc",
         "LSI follows LSION in Stop/Standby",
