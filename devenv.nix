@@ -20,6 +20,38 @@
     doCheck = false;
   };
 in {
+  # Stable Cargo has no per-package default target. Keep host builds native.
+  scripts.cargo.exec = ''
+    cargo=${rust}/bin/cargo
+    case "''${1-}" in
+      build|b) ;;
+      *) exec "$cargo" "$@" ;;
+    esac
+
+    packages=()
+    next_package=false
+    release=true
+    for arg in "$@"; do
+      if "$next_package"; then
+        packages+=("$arg")
+        next_package=false
+        continue
+      fi
+      case "$arg" in
+        -p|--package) next_package=true ;;
+        -p?*) packages+=("''${arg#-p}") ;;
+        --package=*) packages+=("''${arg#--package=}") ;;
+        --example*|--all-targets|--tests|--target|--target=*|--workspace|--all) exec "$cargo" "$@" ;;
+        --release|-r|--profile|--profile=*) release=false ;;
+      esac
+    done
+    if [ "''${packages[*]}" = lcm-fw ]; then
+      set -- "$@" --target thumbv6m-none-eabi
+      if "$release"; then set -- "$@" --release; fi
+    fi
+    exec "$cargo" "$@"
+  '';
+
   # Extend the pinned Cargo subcommand only in this checkout.
   scripts.cargo-vesc.exec = ''
     if [ "$#" -gt 0 ] && [ "$1" = vesc ]; then
