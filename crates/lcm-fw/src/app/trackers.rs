@@ -24,11 +24,17 @@ pub(super) enum TelemetryAccess {
 
 impl TelemetryAccess {
     pub(super) const fn allows_parked_actions(self) -> bool {
-        matches!(self, Self::SafeParked)
+        match self {
+            Self::SafeParked => true,
+            Self::Unsafe | Self::StationaryPadsActive => false,
+        }
     }
 
     pub(super) const fn allows_menu(self) -> bool {
-        matches!(self, Self::StationaryPadsActive | Self::SafeParked)
+        match self {
+            Self::StationaryPadsActive | Self::SafeParked => true,
+            Self::Unsafe => false,
+        }
     }
 }
 
