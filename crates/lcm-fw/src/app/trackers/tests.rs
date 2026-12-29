@@ -174,7 +174,7 @@ fn initial_state_is_unavailable_and_allows_only_bench_ota() {
     assert_eq!(tracker.fresh_current(), None);
     assert!(!tracker.allows_enter_ota::<false>());
     assert!(tracker.allows_enter_ota::<true>());
-    assert!(tracker.allows_missing_shutdown());
+    assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
 
     let input = tracker.fresh_input();
     assert_eq!(input.access, TelemetryAccess::Unsafe);
@@ -346,7 +346,7 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     let vesc_ok = vesc_values_payload(3, 0, 0);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
-        (ShutdownEvidence::VescParked, None)
+        (ShutdownEvidence::Missing, None)
     );
     let sample = tracker.fresh_current().expect("vesc fallback sample");
     assert_eq!(sample.source, Source::Vesc);
@@ -355,8 +355,8 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     assert_eq!(input.access, TelemetryAccess::Unsafe);
     assert!(!input.locked);
     assert!(input.fault);
-    // Stationary VESC fallback allows manual shutdown but still blocks bench OTA.
-    assert!(tracker.allows_missing_shutdown());
+    // Stationary VESC fallback allows manual shutdown (Missing) but still blocks bench OTA.
+    assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
     assert!(!tracker.allows_enter_ota::<false>());
     assert!(!tracker.allows_enter_ota::<true>());
 }
@@ -429,11 +429,11 @@ fn rejected_payloads_count_as_misses_without_clearing_cached_early_or_guard() {
     let cached = tracker.fresh_current();
     assert!(cached.is_some());
 
-    // Malformed payload counts as miss #1 (cached kept, fresh dropped, guard sticky).
+    // Malformed payload while guard is Blocked reports Unsafe (cached kept, fresh dropped).
     let _ = tracker.request(Board::PintV);
     assert_eq!(
         tracker.observe_poll(Some(&[0xff, 0x00])),
-        (ShutdownEvidence::Missing, None)
+        (ShutdownEvidence::Unsafe, None)
     );
     assert_eq!(tracker.fresh_current(), None);
     assert_eq!(tracker.current(), cached);
@@ -444,7 +444,7 @@ fn rejected_payloads_count_as_misses_without_clearing_cached_early_or_guard() {
     let _ = tracker.request(Board::PintV);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_reply)),
-        (ShutdownEvidence::Missing, None)
+        (ShutdownEvidence::Unsafe, None)
     );
     assert_eq!(tracker.fresh_current(), None);
     assert_eq!(tracker.current(), cached);
@@ -467,10 +467,10 @@ fn sticky_bench_guard_persists_across_expiry_disabled_errors_and_vesc_until_park
     assert!(!tracker.allows_enter_ota::<false>());
     assert!(!tracker.allows_enter_ota::<true>());
 
-    // Header-only Disabled clears current but keeps guard blocked.
+    // Header-only Disabled clears current and stays Unsafe while guard is Blocked.
     assert_eq!(
         poll_refloat(&mut tracker, &disabled),
-        (ShutdownEvidence::Missing, None)
+        (ShutdownEvidence::Unsafe, None)
     );
     assert_eq!(tracker.current(), None);
     assert!(!tracker.allows_enter_ota::<true>());
@@ -480,30 +480,27 @@ fn sticky_bench_guard_persists_across_expiry_disabled_errors_and_vesc_until_park
     assert_eq!(tx, VALUES_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
-        (ShutdownEvidence::VescParked, None)
+        (ShutdownEvidence::Missing, None)
     );
-    assert!(tracker.allows_missing_shutdown());
+    assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
     assert!(!tracker.allows_enter_ota::<true>());
 
-    // Moving VESC sample blocks both manual missing-telemetry shutdown and bench OTA.
-    let vesc_moving = vesc_values_payload(0, 50, 0);
+    // Moving VESC sample (above Motion::Parked threshold) blocks manual shutdown and bench OTA.
+    let vesc_moving = vesc_values_payload(0, 150, 0);
     let tx = tracker.request(Board::PintV);
     assert_eq!(tx, VALUES_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_moving)),
         (ShutdownEvidence::Unsafe, None)
     );
-    assert!(!tracker.allows_missing_shutdown());
+    assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Unsafe);
     assert!(!tracker.allows_enter_ota::<true>());
 
     // Misses past stale expiry and u8::MAX still do not clear the guard.
     for _ in 0..270 {
         let _ = tracker.request(Board::PintV);
-        assert_eq!(
-            tracker.observe_poll(None),
-            (ShutdownEvidence::Missing, None)
-        );
-        assert!(!tracker.allows_missing_shutdown());
+        assert_eq!(tracker.observe_poll(None), (ShutdownEvidence::Unsafe, None));
+        assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Unsafe);
         assert!(!tracker.allows_enter_ota::<true>());
     }
     assert_eq!(tracker.current(), None);
@@ -523,7 +520,7 @@ fn sticky_bench_guard_persists_across_expiry_disabled_errors_and_vesc_until_park
         }
         assert_eq!(
             tracker.observe_poll(Some(&vesc_ok)),
-            (ShutdownEvidence::VescParked, None)
+            (ShutdownEvidence::Missing, None)
         );
     }
     assert!(cleared, "expected link to reprobe Refloat");
@@ -553,9 +550,9 @@ fn sticky_bench_guard_persists_across_expiry_disabled_errors_and_vesc_until_park
     assert_eq!(tx, VALUES_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
-        (ShutdownEvidence::VescParked, None)
+        (ShutdownEvidence::Missing, None)
     );
-    assert!(tracker.allows_missing_shutdown());
+    assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
     assert!(!tracker.allows_enter_ota::<false>());
     assert!(!tracker.allows_enter_ota::<true>());
 }

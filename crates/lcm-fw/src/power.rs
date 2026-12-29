@@ -151,17 +151,18 @@ impl IdleTimer {
 
     /// Advance the idle timer for one foreground tick.
     ///
-    /// - A button press, [`ShutdownEvidence::Unsafe`], or [`ShutdownEvidence::VescParked`]
-    ///   (no Refloat/FOB balance/footpad state) immediately resets to [`IdleMode::Active`].
+    /// - A button press or [`ShutdownEvidence::Unsafe`] (riding, charging, active
+    ///   footpads, handtest, or motion) immediately resets to [`IdleMode::Active`].
     /// - [`ShutdownEvidence::Parked`] advances through all tiers to [`IdleMode::Off`].
-    /// - [`ShutdownEvidence::Missing`] never advances and clamps below
-    ///   [`IdleMode::ShuttingDown`] so lost telemetry can never finish an automatic shutdown.
+    /// - [`ShutdownEvidence::Missing`] (including stationary VESC fallback) never
+    ///   advances and clamps below [`IdleMode::ShuttingDown`] so unconfirmed or
+    ///   non-Refloat telemetry can never finish an automatic shutdown.
     pub fn update(&mut self, pressed: bool, evidence: ShutdownEvidence) -> IdleMode {
         if pressed {
             self.ticks = 0;
         } else {
             match evidence {
-                ShutdownEvidence::Unsafe | ShutdownEvidence::VescParked => self.ticks = 0,
+                ShutdownEvidence::Unsafe => self.ticks = 0,
                 ShutdownEvidence::Parked if self.ticks < IDLE_OFF_AT => self.ticks += 1,
                 ShutdownEvidence::Parked => {}
                 ShutdownEvidence::Missing if self.ticks >= IDLE_SHUTDOWN_AT => {
@@ -189,12 +190,11 @@ enum ShutdownHold {
 pub enum ShutdownEvidence {
     /// Fresh, idle Refloat/FOB telemetry qualifying for guarded and automatic idle shutdown.
     Parked,
-    /// Fresh, stationary generic VESC `GET_VALUES` fallback (no Refloat/FOB present).
-    /// Allows deliberate manual button-hold shutdown only.
-    VescParked,
-    /// Fresh telemetry that does not qualify (riding, charging, pads, handtest, or motion/load).
+    /// Fresh telemetry that does not qualify (riding, charging, pads, handtest, or motion/load),
+    /// or missing telemetry while the sticky riding guard is blocked.
     Unsafe,
-    /// No telemetry received this tick (missed poll, decode error, or disabled Refloat module).
+    /// No confirmed Refloat/FOB parked telemetry (missed poll, disabled header, or stationary
+    /// generic VESC fallback) when no recent unsafe telemetry blocks manual shutdown.
     Missing,
 }
 
@@ -214,22 +214,15 @@ impl Shutdown {
         }
     }
 
-    /// Require a released button followed by 31 qualifying samples.
+    /// Require a released button followed by 31 non-unsafe samples.
     ///
-    /// Both [`ShutdownEvidence::Parked`] and stationary generic VESC fallback
-    /// ([`ShutdownEvidence::VescParked`]) qualify for manual shutdown.
-    /// [`ShutdownEvidence::Missing`] qualifies only when `allow_missing` is
-    /// `true` (no recent unsafe riding/motion telemetry).
-    pub fn update(
-        &mut self,
-        pressed: bool,
-        evidence: ShutdownEvidence,
-        allow_missing: bool,
-    ) -> bool {
+    /// Both [`ShutdownEvidence::Parked`] and [`ShutdownEvidence::Missing`]
+    /// (no Refloat/FOB telemetry, or stationary generic VESC fallback with no
+    /// active riding guard) qualify for deliberate manual shutdown.
+    pub fn update(&mut self, pressed: bool, evidence: ShutdownEvidence) -> bool {
         let qualifies = match evidence {
-            ShutdownEvidence::Parked | ShutdownEvidence::VescParked => true,
+            ShutdownEvidence::Parked | ShutdownEvidence::Missing => true,
             ShutdownEvidence::Unsafe => false,
-            ShutdownEvidence::Missing => allow_missing,
         };
         self.sample_parked(pressed, qualifies)
     }

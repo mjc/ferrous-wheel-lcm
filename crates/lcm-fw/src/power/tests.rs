@@ -89,51 +89,27 @@ fn unsafe_or_missing_sample_cancels_until_released() {
 }
 
 #[test]
-fn update_allows_vesc_parked_and_gates_missing_by_allow_missing() {
-    // Disallowing Missing rejects Missing evidence and requires re-release.
-    let mut strict = Shutdown::default();
-    assert!(!strict.update(false, ShutdownEvidence::Missing, false));
-    for _ in 0..30 {
-        assert!(!strict.update(true, ShutdownEvidence::Parked, false));
-    }
-    assert!(!strict.update(true, ShutdownEvidence::Missing, false));
+fn update_allows_missing_and_blocks_unsafe_until_release() {
+    // Missing (no Refloat/FOB or stationary VESC fallback) allows manual hold after release.
+    let mut missing = Shutdown::default();
     for _ in 0..40 {
-        assert!(!strict.update(true, ShutdownEvidence::Parked, false));
+        assert!(!missing.update(true, ShutdownEvidence::Missing));
     }
-
-    // Allowing Missing permits shutdown on hold, but still requires release and 31 samples.
-    let mut allow = Shutdown::default();
-    for _ in 0..40 {
-        assert!(!allow.update(true, ShutdownEvidence::Missing, true));
-    }
-    assert!(!allow.update(false, ShutdownEvidence::Missing, true));
+    assert!(!missing.update(false, ShutdownEvidence::Missing));
     for _ in 0..30 {
-        assert!(!allow.update(true, ShutdownEvidence::Missing, true));
+        assert!(!missing.update(true, ShutdownEvidence::Missing));
     }
-    assert!(allow.update(true, ShutdownEvidence::Missing, true));
+    assert!(missing.update(true, ShutdownEvidence::Missing));
 
-    // Stationary VESC fallback allows manual hold even when allow_missing is false.
-    let mut vesc = Shutdown::default();
-    for _ in 0..40 {
-        assert!(!vesc.update(true, ShutdownEvidence::VescParked, false));
-    }
-    assert!(!vesc.update(false, ShutdownEvidence::VescParked, false));
+    // Unsafe evidence (including missing while riding guard is blocked) disarms until release.
+    let mut guard = Shutdown::default();
+    guard.update(false, ShutdownEvidence::Parked);
     for _ in 0..30 {
-        assert!(!vesc.update(true, ShutdownEvidence::VescParked, false));
+        assert!(!guard.update(true, ShutdownEvidence::Parked));
     }
-    assert!(vesc.update(true, ShutdownEvidence::VescParked, false));
-
-    // Unsafe evidence always disarms until release regardless of allow_missing.
-    for allow_missing in [false, true] {
-        let mut guard = Shutdown::default();
-        guard.update(false, ShutdownEvidence::Parked, allow_missing);
-        for _ in 0..30 {
-            assert!(!guard.update(true, ShutdownEvidence::Parked, allow_missing));
-        }
-        assert!(!guard.update(true, ShutdownEvidence::Unsafe, allow_missing));
-        for _ in 0..40 {
-            assert!(!guard.update(true, ShutdownEvidence::Parked, allow_missing));
-        }
+    assert!(!guard.update(true, ShutdownEvidence::Unsafe));
+    for _ in 0..40 {
+        assert!(!guard.update(true, ShutdownEvidence::Parked));
     }
 }
 
@@ -204,17 +180,17 @@ fn idle_timer_aborts_on_button_or_unsafe_and_holds_safe_on_missing() {
         assert_eq!(timer.ticks(), 0);
     }
 
-    // Unsafe and VESC fallback evidence reset to Active (never auto-shut-down).
-    for evidence in [ShutdownEvidence::Unsafe, ShutdownEvidence::VescParked] {
-        let mut timer = IdleTimer::new();
-        for _ in 0..IDLE_SHUTDOWN_AT {
-            timer.update(false, ShutdownEvidence::Parked);
-        }
-        assert_eq!(timer.mode(), IdleMode::ShuttingDown);
-        assert_eq!(timer.update(false, evidence), IdleMode::Active);
-        assert_eq!(timer.ticks(), 0);
-    }
+    // Unsafe evidence (riding, footpads, charging, handtest, moving VESC) resets to Active.
     let mut timer = IdleTimer::new();
+    for _ in 0..IDLE_SHUTDOWN_AT {
+        timer.update(false, ShutdownEvidence::Parked);
+    }
+    assert_eq!(timer.mode(), IdleMode::ShuttingDown);
+    assert_eq!(
+        timer.update(false, ShutdownEvidence::Unsafe),
+        IdleMode::Active
+    );
+    assert_eq!(timer.ticks(), 0);
 
     // Missing evidence never advances from Dozing.
     for _ in 0..IDLE_DOZING_AT {

@@ -159,18 +159,17 @@ impl Telemetry {
     /// Return `true` when this sample is a fresh, stationary generic VESC
     /// `GET_VALUES` fallback reading (no Refloat/FOB telemetry present).
     ///
+    /// Reuses [`Motion::Parked`] (`|erpm| <= 100`, `|input_centiamps| <= 100`)
+    /// from the `GET_VALUES` decoder so Thumb-1 avoids duplicate range checks.
     /// Generic VESC telemetry lacks footpad and balance state, so callers may
     /// use it only for a deliberate manual button-hold shutdown, never for
     /// automatic idle shutdown, menu access, or remote commands.
     #[inline(always)]
     #[must_use]
     pub const fn is_stationary_vesc_for_shutdown(&self) -> bool {
-        match self.source {
-            Source::Vesc => {
-                self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
-                    && self.input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
-            }
-            Source::Refloat { .. } => false,
+        match (self.source, self.motion) {
+            (Source::Vesc, Motion::Parked { .. }) => true,
+            (Source::Vesc, Motion::Riding { .. }) | (Source::Refloat { .. }, _) => false,
         }
     }
 }
@@ -452,37 +451,36 @@ mod tests {
     }
 
     #[test]
-    fn stationary_vesc_shutdown_check_enforces_erpm_and_current_bounds() {
-        for erpm in [i32::MIN, -11, -10, 0, 10, 11, i32::MAX] {
-            for input_centiamps in [i32::MIN, -101, -100, 0, 100, 101, i32::MAX] {
-                let expected = erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
-                    && input_centiamps.unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS;
-                let vesc = Telemetry {
-                    source: Source::Vesc,
-                    motion: Motion::Parked { pitch: 0 },
-                    pads: FootpadState::None,
-                    fault: None,
-                    erpm,
-                    input_centiamps,
-                    decivolts: Decivolts::try_new(600).unwrap(),
-                };
-                assert_eq!(
-                    vesc.is_stationary_vesc_for_shutdown(),
-                    expected,
-                    "erpm={erpm} input_centiamps={input_centiamps}"
-                );
-                assert!(!vesc.is_safe_parked_for_shutdown());
+    fn stationary_vesc_shutdown_check_follows_vesc_parked_motion() {
+        let parked = Telemetry {
+            source: Source::Vesc,
+            motion: Motion::Parked { pitch: 0 },
+            pads: FootpadState::None,
+            fault: None,
+            erpm: 0,
+            input_centiamps: 0,
+            decivolts: Decivolts::try_new(600).unwrap(),
+        };
+        assert!(parked.is_stationary_vesc_for_shutdown());
+        assert!(!parked.is_safe_parked_for_shutdown());
 
-                let refloat = Telemetry {
-                    source: Source::Refloat {
-                        state: RefloatState::FaultStartup,
-                        handtest: false,
-                        brightness: None,
-                    },
-                    ..vesc
-                };
-                assert!(!refloat.is_stationary_vesc_for_shutdown());
-            }
-        }
+        let riding = Telemetry {
+            motion: Motion::Riding {
+                duty: 10,
+                inverted: false,
+            },
+            ..parked
+        };
+        assert!(!riding.is_stationary_vesc_for_shutdown());
+
+        let refloat = Telemetry {
+            source: Source::Refloat {
+                state: RefloatState::FaultStartup,
+                handtest: false,
+                brightness: None,
+            },
+            ..parked
+        };
+        assert!(!refloat.is_stationary_vesc_for_shutdown());
     }
 }

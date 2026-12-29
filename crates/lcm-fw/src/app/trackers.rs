@@ -199,9 +199,12 @@ impl TelemetryTracker {
         }
     }
 
-    /// Return whether a missing-telemetry poll may advance a manual shutdown hold.
-    pub(super) const fn allows_missing_shutdown(&self) -> bool {
-        self.guard.allows_missing_shutdown()
+    const fn missing_evidence(&self) -> ShutdownEvidence {
+        if self.guard.allows_missing_shutdown() {
+            ShutdownEvidence::Missing
+        } else {
+            ShutdownEvidence::Unsafe
+        }
     }
 
     /// Return whether an OTA control frame may be accepted right now.
@@ -225,7 +228,7 @@ impl TelemetryTracker {
                 let access = TelemetryAccess::classify(telemetry);
                 let vesc_parked = telemetry.is_stationary_vesc_for_shutdown();
                 let evidence = if vesc_parked {
-                    ShutdownEvidence::VescParked
+                    ShutdownEvidence::Missing
                 } else {
                     access.shutdown_evidence()
                 };
@@ -237,7 +240,7 @@ impl TelemetryTracker {
             Some(Ok(None)) => {
                 self.current = None;
                 self.freshness = SampleFreshness::Unavailable;
-                (ShutdownEvidence::Missing, None)
+                (self.missing_evidence(), None)
             }
             Some(Err(_)) | None => {
                 match self.freshness {
@@ -253,7 +256,7 @@ impl TelemetryTracker {
                     },
                     SampleFreshness::Unavailable => {}
                 }
-                (ShutdownEvidence::Missing, None)
+                (self.missing_evidence(), None)
             }
         }
     }
