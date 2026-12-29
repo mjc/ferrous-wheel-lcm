@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand};
-use lcm_protocol::stage0::ImageVersion;
+use lcm_protocol::recovery::{ImageVersion, SlotId};
 use std::path::PathBuf;
 use vescpkg_client::DeviceArgs;
 
@@ -56,6 +56,8 @@ pub enum Stage0Command {
     },
     /// Install one Stage 0 app slot over BLE through lcm-bridge.
     Ble(Stage0BleArgs),
+    /// Install an audited one-shot Stage 0 migrator into a legacy inactive slot over BLE.
+    MigrateBle(Stage0MigrateBleArgs),
     /// Clear an armed or failed Rev 3 Stage 0 session on lcm-bridge.
     Reset(Stage0ResetArgs),
     /// Install one Stage 0 app slot over direct UART or a `unix:` socket.
@@ -82,6 +84,28 @@ pub struct Stage0BleArgs {
     pub version: u32,
     /// Stage 1 + App binary linked at the Stage 0 application base.
     pub stage1_app: PathBuf,
+}
+
+/// BLE one-shot Stage 0 migrator arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct Stage0MigrateBleArgs {
+    /// VESC BLE or USB target selector.
+    #[command(flatten)]
+    pub device: DeviceArgs,
+    /// Target inactive legacy slot (`0` = Slot A, `1` = Slot B).
+    #[arg(long)]
+    pub slot: u8,
+    /// Do not send the bench-ota UART reboot trigger (use if holding PC3 manually).
+    #[arg(long)]
+    pub no_reboot: bool,
+    /// Reference Rev 3 Stage 0 loader binary that both migrators must embed byte-for-byte.
+    pub stage0: PathBuf,
+    /// New legacy slot version (>= 2, strictly newer than the currently installed slots).
+    pub version: u32,
+    /// One-shot migrator binary linked at legacy Slot A (`0x0800_2000`).
+    pub migrate_a: PathBuf,
+    /// One-shot migrator binary linked at legacy Slot B (`0x0800_3000`).
+    pub migrate_b: PathBuf,
 }
 
 /// BLE Stage 0 reset arguments.
@@ -172,6 +196,23 @@ pub(crate) fn run(args: Stage0Args) -> Result<()> {
                 .with_context(|| format!("read {}", args.stage1_app.display()))?;
             let image = stage0::package_app(version, &raw)?;
             ble::update_stage0(&target, version, &image, !args.no_reboot)?;
+        }
+        Stage0Command::MigrateBle(args) => {
+            let slot = SlotId::try_from_u8(args.slot).context("slot must be 0 or 1")?;
+            let version =
+                ImageVersion::try_new(args.version).context("image version must be non-zero")?;
+            let target = args
+                .device
+                .try_into_target()
+                .map_err(|err| anyhow!("invalid VESC device target: {err}"))?;
+            let expected_stage0 = std::fs::read(&args.stage0)
+                .with_context(|| format!("read {}", args.stage0.display()))?;
+            let a = std::fs::read(&args.migrate_a)
+                .with_context(|| format!("read {}", args.migrate_a.display()))?;
+            let b = std::fs::read(&args.migrate_b)
+                .with_context(|| format!("read {}", args.migrate_b.display()))?;
+            let slots = stage0::package_migrator_slots(&expected_stage0, version, &a, &b)?;
+            ble::update(&target, slot, version, &slots, !args.no_reboot)?;
         }
         Stage0Command::Reset(args) => {
             let target = args

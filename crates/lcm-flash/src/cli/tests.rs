@@ -380,13 +380,32 @@ fn stage0_export_and_bundle_are_offline_validated_and_never_overwrite() -> Resul
         PathBuf::from("lcm-flash"),
         "stage0".into(),
         "migrate-export".into(),
-        loader_path,
+        loader_path.clone(),
         "11".into(),
-        mig_a_path,
-        mig_b_path,
+        mig_a_path.clone(),
+        mig_b_path.clone(),
         mig_lcm_path.clone(),
     ])?;
     dispatch(export_mig.command)?;
     assert_eq!(fs::read(&mig_lcm_path)?.len(), 8192);
+    let parsed_mig_ble = Cli::try_parse_from([
+        PathBuf::from("lcm-flash"),
+        "stage0".into(),
+        "migrate-ble".into(),
+        "--device".into(),
+        "VESC BLE UART".into(),
+        "--slot".into(),
+        "1".into(),
+        loader_path,
+        "10".into(),
+        mig_a_path,
+        mig_b_path,
+    ])?;
+    assert!(matches!(
+        parsed_mig_ble.command,
+        Command::Stage0(stage0::Stage0Args {
+            command: stage0::Stage0Command::MigrateBle(_)
+        })
+    ));
     Ok(())
 }
