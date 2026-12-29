@@ -303,10 +303,11 @@ fn audit_symbols(output: &str, elf: &Path) -> Result<()> {
     let mut reset = false;
     let mut defined = 0usize;
     for line in output.lines() {
-        let mut fields = line.split_whitespace();
-        let _addr = fields.next();
-        let _kind = fields.next();
-        let Some(symbol) = fields.next() else {
+        // Demangled Rust names can contain spaces, including before a forbidden tail.
+        let Some((_, rest)) = line.trim_start().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some((_, symbol)) = rest.trim_start().split_once(char::is_whitespace) else {
             continue;
         };
         let symbol = symbol.trim();
@@ -438,3 +439,6 @@ fn target_dir(root: &Path, value: Option<&std::ffi::OsStr>) -> PathBuf {
         None => root.join("target"),
     }
 }
+
+#[cfg(test)]
+mod tests;
