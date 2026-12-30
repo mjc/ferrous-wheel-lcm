@@ -2267,6 +2267,7 @@ Rectangle {
         modal: true
         focus: true
         padding: 6
+        Overlay.modal: Rectangle { color: root.dark ? "#99090812" : "#55151322" }
         background: Rectangle { radius: 14; color: root.surface; border.color: root.line }
         contentItem: ColumnLayout {
             spacing: 2
@@ -2299,6 +2300,7 @@ Rectangle {
         padding: root.inset
         modal: true
         focus: true
+        Overlay.modal: Rectangle { color: root.dark ? "#99090812" : "#55151322" }
         onClosed: {
             if (!root.settingsPreviewCommitted
                     && (root.settingsPreviewActive || root.settingsPendingKind === "previewEffect")) {
@@ -2362,7 +2364,7 @@ Rectangle {
             }
             Copy {
                 Layout.fillWidth: true
-                visible: !root.settingsCanEditPopup
+                visible: !root.settingsCanEditPopup && !root.settingsPreviewCommitted
                 color: root.warning
                 font.pixelSize: 12
                 text: root.settingsGuardReason() || "Waiting for the LCM…"
@@ -2374,7 +2376,7 @@ Rectangle {
                     objectName: "applyEffect"
                     Layout.fillWidth: true
                     primary: true
-                    enabled: root.settingsCanEditPopup
+                    enabled: root.settingsCanEditPopup || root.settingsPreviewCommitted
                     text: "Apply effect"
                     onClicked: {
                         root.settingsPreviewCommitted = true
@@ -2396,6 +2398,7 @@ Rectangle {
         padding: root.inset
         modal: true
         focus: true
+        Overlay.modal: Rectangle { color: root.dark ? "#99090812" : "#55151322" }
         onClosed: {
             if (!root.settingsPreviewCommitted
                     && (root.settingsPreviewActive || root.settingsPendingKind === "previewHue")) {
@@ -2575,7 +2578,7 @@ Rectangle {
             }
             Copy {
                 Layout.fillWidth: true
-                visible: !root.settingsCanEditPopup
+                visible: !root.settingsCanEditPopup && !root.settingsPreviewCommitted
                 color: root.warning
                 font.pixelSize: 12
                 text: root.settingsGuardReason() || "Waiting for the LCM…"
@@ -2587,7 +2590,7 @@ Rectangle {
                     objectName: "applyColor"
                     Layout.fillWidth: true
                     primary: true
-                    enabled: root.settingsCanEditPopup
+                    enabled: root.settingsCanEditPopup || root.settingsPreviewCommitted
                     text: "Apply color"
                     onClicked: {
                         root.settingsPreviewCommitted = true

@@ -789,6 +789,48 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
         let rec = stored[offset..offset + PREFS_BYTES].try_into().unwrap();
         assert_eq!(Preferences::decode(rec), Some(app.store.prefs));
     }
+
+    // PreviewPersonalColor falls back to Solid when the active effect ignores personal_color_hue
+    // (such as Flux) and overrides ChargeState::Full so bench color/effect previews stay visible.
+    app.store.prefs.set_animation(AnimSlot::Idle, Effect::Flux);
+    let r = send_settings_req(
+        &mut app,
+        &mut p,
+        4,
+        SettingsAction::PreviewPersonalColor(85),
+    );
+    assert_eq!(r.status, SettingsStatus::Ok);
+    let fallback = app.telemetry.current_ref().copied();
+    let charge_input = LightingInput {
+        telemetry: fallback.as_ref(),
+        prefs: &app.store.prefs,
+        mode: IdleMode::Active,
+        active_slot: None,
+        charge_state: super::trackers::ChargeState::Full,
+        flags: LIGHT_SAFE,
+        phase: 0,
+        dt_ms: 25,
+    };
+    app.lighting.render(&mut p, charge_input);
+    // Solid green across all 10 pixels (pure green hue 85: R=0, G>0, B=0).
+    assert!(p.pixels.iter().all(|&[r, g, b]| r == 0 && g > 0 && b == 0));
+
+    // Clearing the preview restores the Full charge bar.
+    let r = send_settings_req(&mut app, &mut p, 5, SettingsAction::PreviewBarEffect(None));
+    assert_eq!(r.status, SettingsStatus::Ok);
+    let charge_input = LightingInput {
+        telemetry: fallback.as_ref(),
+        prefs: &app.store.prefs,
+        mode: IdleMode::Active,
+        active_slot: None,
+        charge_state: super::trackers::ChargeState::Full,
+        flags: LIGHT_SAFE,
+        phase: 0,
+        dt_ms: 25,
+    };
+    app.lighting.render(&mut p, charge_input);
+    // ChargeState::Full renders pale green [50, 150, 50] scaled (non-zero R and B).
+    assert!(p.pixels[0][0] > 0 && p.pixels[0][1] > p.pixels[0][0] && p.pixels[0][2] > 0);
 }
 
 #[test]

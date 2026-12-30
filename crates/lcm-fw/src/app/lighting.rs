@@ -311,8 +311,7 @@ impl Lighting {
         if match t.motion {
             Motion::Riding { .. } => true,
             Motion::Parked { .. } => false,
-        } || input.charge_state != ChargeState::None
-            || t.is_flywheel()
+        } || t.is_flywheel()
             || t.fault.is_some()
             || is_disabled_refloat(t)
             || input.active_slot.is_some()
@@ -320,6 +319,7 @@ impl Lighting {
         {
             self.clear_previews();
         }
+        let has_preview = self.preview_effect.is_some() || self.preview_hue.is_some();
         if !input.flag(LIGHT_SAFE)
             || input.active_slot.is_some()
             || input.charge_state != ChargeState::None
@@ -331,7 +331,7 @@ impl Lighting {
             self.boot_ms_elapsed = BOOT_ANIM_MS;
         }
 
-        if input.charge_state != ChargeState::None {
+        if input.charge_state != ChargeState::None && !has_preview {
             if overlay_active {
                 return None;
             }
@@ -402,12 +402,12 @@ impl Lighting {
             } else if t.pads != FootpadState::None && Display::footpad_visible(t.motion, t.erpm) {
                 self.boot_ms_elapsed = BOOT_ANIM_MS;
                 None
-            } else if self.preview_effect.is_none() && !input.prefs.enable_status_leds() {
+            } else if !has_preview && !input.prefs.enable_status_leds() {
                 self.boot_ms_elapsed = BOOT_ANIM_MS;
                 draw_off = true;
                 None
             } else {
-                let effect = if let Some(preview) = self.preview_effect {
+                let mut effect = if let Some(preview) = self.preview_effect {
                     self.boot_ms_elapsed = BOOT_ANIM_MS;
                     preview
                 } else {
@@ -430,6 +430,25 @@ impl Lighting {
                     };
                     input.prefs.animation(slot)
                 };
+                // Effects that read `personal_color_hue` (bits 1,3,6,7,8,9,10,12,13,14,19,20).
+                const HUE_EFFECTS_MASK: u32 = (1 << 1)
+                    | (1 << 3)
+                    | (1 << 6)
+                    | (1 << 7)
+                    | (1 << 8)
+                    | (1 << 9)
+                    | (1 << 10)
+                    | (1 << 12)
+                    | (1 << 13)
+                    | (1 << 14)
+                    | (1 << 19)
+                    | (1 << 20);
+                if self.preview_hue.is_some()
+                    && self.preview_effect.is_none()
+                    && ((HUE_EFFECTS_MASK >> effect.id()) & 1 == 0)
+                {
+                    effect = Effect::Solid;
+                }
                 match effect {
                     Effect::Battery => None,
                     Effect::Off => {

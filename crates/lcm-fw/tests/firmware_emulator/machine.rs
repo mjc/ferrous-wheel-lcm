@@ -90,6 +90,7 @@ struct EmuState {
     app_clicks: &'static [usize],
     decivolts: u16,
     high_writes: u8,
+    ws2812_last_high_pc: Option<u64>,
     grb: Vec<u8>,
     bit_count: usize,
     ticks: u32,
@@ -340,6 +341,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         app_clicks: cfg.app_clicks,
         decivolts: cfg.decivolts,
         high_writes: 0,
+        ws2812_last_high_pc: None,
         grb: Vec::new(),
         bit_count: 0,
         ticks: 0,
@@ -848,7 +850,19 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                                 st.app_led_on_writes += 1;
                             }
                         } else if port == GPIOD_BASE && in_app && set_mask & PD4_BIT != 0 {
+                            let pc_now = uc.reg_read(RegisterARM::PC).unwrap_or(0);
                             let st = uc.get_data_mut();
+                            if let Some(prev_pc) = st.ws2812_last_high_pc
+                                && pc_now != prev_pc + 2
+                            {
+                                return fail_hook(
+                                    uc,
+                                    format!(
+                                        "non-contiguous WS2812 BSRR write inside HIGH pulse: prev={prev_pc:#x} now={pc_now:#x}"
+                                    ),
+                                );
+                            }
+                            st.ws2812_last_high_pc = Some(pc_now);
                             if st.rdr.is_some() || !st.rx.is_empty() || !st.tx.is_empty() {
                                 st.ws2812_during_uart += 1;
                             }
@@ -889,7 +903,18 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                                 st.app_led_on_writes += 1;
                             }
                         } else if port == GPIOD_BASE && in_app && val32 & PD4_BIT != 0 {
+                            let pc_now = uc.reg_read(RegisterARM::PC).unwrap_or(0);
                             let st = uc.get_data_mut();
+                            if let Some(prev_pc) = st.ws2812_last_high_pc.take()
+                                && pc_now != prev_pc + 2
+                            {
+                                return fail_hook(
+                                    uc,
+                                    format!(
+                                        "instructions hoisted between WS2812 BSRR and BRR: prev={prev_pc:#x} now={pc_now:#x}"
+                                    ),
+                                );
+                            }
                             st.ws2812_writes += 1;
                             st.finish_pulse();
                         }
