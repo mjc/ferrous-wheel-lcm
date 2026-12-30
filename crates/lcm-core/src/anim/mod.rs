@@ -110,11 +110,8 @@ pub fn solid_bar(pixels: &mut [[u8; 3]; BAR_PIXELS], color: [u8; 3]) {
 
 #[inline(always)]
 const fn center_dist(position: u8) -> u8 {
-    if position < 5 {
-        4 - position
-    } else {
-        position - 5
-    }
+    let x = i32::from_le_bytes([position, 0, 0, 0]) - 5;
+    (x ^ (x >> 31)).to_le_bytes()[0]
 }
 
 #[inline(always)]
@@ -161,12 +158,10 @@ pub fn render_color_split(intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
 
 /// Decay every channel in place toward zero by ~1/8 per frame (~750 ms at 40 Hz).
 pub fn decay_pixels(pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-    for pixel in pixels.iter_mut() {
-        for channel in pixel.iter_mut() {
-            let v = *channel;
-            if v != 0 {
-                *channel = v - (v >> 3).max(1);
-            }
+    for channel in pixels.as_flattened_mut() {
+        let v = *channel;
+        if v != 0 {
+            *channel = v - (v >> 3).max(1);
         }
     }
 }
@@ -180,25 +175,17 @@ pub fn fade_pixels(pixels: &mut [[u8; 3]; BAR_PIXELS], scale: u8) {
     }
 }
 
-struct EffectCtx {
-    effect: Effect,
-    hue: u8,
-    intensity: u8,
-    phase: u8,
-    random: u8,
-    flip_bar: bool,
-}
-
-/// Evaluate one pixel's `(hue, value)` for `ctx.effect` outside the 10-pixel loop
-/// so LLVM's LICM does not hoist all 21 effect arms onto a 116-byte Thumb-1 stack frame.
+/// Evaluate one pixel's `(hue, value)` with all parameters passed in `r0..=r3`
+/// (`packed = [phase, random, intensity, flip_bar]`) outside the 10-pixel loop
+/// so LLVM's LICM does not hoist all 21 effect arms onto a large Thumb-1 stack frame.
 #[inline(never)]
-fn effect_pixel(ctx: &EffectCtx, position: u8) -> (u8, u8) {
+fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) {
     const HUE_RED: u8 = 0;
     const HUE_FIRE: u8 = 12;
     const HUE_GREEN: u8 = 86;
     const HUE_BLUE: u8 = 172;
     // Remap interleaved wire IDs (0..=20) to 9 dense math groups so LLVM emits
-    // a 9-entry jump table (36 B) instead of a 21-entry table (84 B) full of duplicates.
+    // a 9-entry jump table instead of a 21-entry table full of duplicates.
     const GROUP: [u8; 21] = [
         0, // 0: Off
         0, // 1: Solid
@@ -223,12 +210,8 @@ fn effect_pixel(ctx: &EffectCtx, position: u8) -> (u8, u8) {
         3, // 20: PersonalScan
     ];
 
-    let effect = ctx.effect;
-    let hue = ctx.hue;
-    let intensity = ctx.intensity;
-    let phase = ctx.phase;
-    let random = ctx.random;
-    let flip_bar = ctx.flip_bar;
+    let [phase, random, intensity, flip_byte] = packed.to_le_bytes();
+    let flip_bar = flip_byte != 0;
     let group = GROUP.get(usize::from(effect.id())).copied().unwrap_or(0);
 
     match group {
@@ -266,20 +249,19 @@ fn effect_pixel(ctx: &EffectCtx, position: u8) -> (u8, u8) {
                 (
                     HUE_FIRE,
                     intensity
-                        .saturating_sub(position.saturating_mul(12))
+                        .saturating_sub(position.wrapping_mul(12))
                         .saturating_add(random & 31)
                         .min(intensity),
                 )
             } else {
                 let is_comet = effect == Effect::Comet;
                 let step = phase >> 3;
-                let head = if is_comet {
-                    rem_by_10(step)
+                let (head, fade, pos) = if is_comet {
+                    (rem_by_10(step), 48, bar_pos(position, flip_bar))
                 } else {
                     let raw = if step >= 18 { step - 18 } else { step };
-                    if raw >= 10 { 18 - raw } else { raw }
+                    (if raw >= 10 { 18 - raw } else { raw }, 44, position)
                 };
-                let fade = if is_comet { 48 } else { 44 };
                 let scan_hue = if effect == Effect::KnightRider {
                     HUE_RED
                 } else if effect == Effect::RainbowScan {
@@ -287,16 +269,13 @@ fn effect_pixel(ctx: &EffectCtx, position: u8) -> (u8, u8) {
                 } else {
                     hue
                 };
-                let pos = bar_pos(position, flip_bar && is_comet);
-                (
-                    scan_hue,
-                    intensity.saturating_sub(pos.abs_diff(head).saturating_mul(fade)),
-                )
+                let drop = i32::from(intensity) - i32::from(pos.abs_diff(head)) * fade;
+                (scan_hue, if drop > 0 { drop.to_le_bytes()[0] } else { 0 })
             }
         }
         4 => {
             let mirror = effect == Effect::RainbowMirror;
-            let flip = flip_bar && (effect == Effect::RainbowBar || effect == Effect::Scroll120);
+            let flip = flip_bar && effect.id() >= Effect::RainbowBar.id();
             let pos = if mirror {
                 center_dist(position)
             } else {
@@ -400,10 +379,7 @@ impl Animator {
 
     /// Advance the animation without drawing a bar hidden by a higher priority scene.
     pub fn advance(&mut self, effect: Effect) {
-        self.phase = self.phase.wrapping_add(1);
-        if effect == Effect::Fire || effect == Effect::Sparkle {
-            self.next_random();
-        }
+        self.step_effect_oriented(effect, 0, 0, false, None);
     }
 
     /// Render one animation frame and advance the animation by one tick.
@@ -418,7 +394,6 @@ impl Animator {
     }
 
     /// Render one animation frame with optional bar-direction reversal and advance one tick.
-    #[inline(never)]
     pub fn render_effect_oriented(
         &mut self,
         effect: Effect,
@@ -427,21 +402,34 @@ impl Animator {
         flip_bar: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
+        self.step_effect_oriented(effect, hue, intensity, flip_bar, Some(pixels));
+    }
+
+    #[inline(never)]
+    fn step_effect_oriented(
+        &mut self,
+        effect: Effect,
+        hue: u8,
+        intensity: u8,
+        flip_bar: bool,
+        pixels: Option<&mut [[u8; 3]; BAR_PIXELS]>,
+    ) {
         let phase = self.phase;
         self.phase = phase.wrapping_add(1);
         if effect == Effect::Fire || effect == Effect::Sparkle {
             self.next_random();
         }
-        let ctx = EffectCtx {
-            effect,
-            hue,
-            intensity,
-            phase,
-            random: self.random.to_le_bytes()[0],
-            flip_bar,
+        let Some(pixels) = pixels else {
+            return;
         };
+        let packed = u32::from_le_bytes([
+            phase,
+            self.random.to_le_bytes()[0],
+            intensity,
+            u8::from(flip_bar),
+        ]);
         for (position, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
-            let (pixel_hue, pixel_val) = effect_pixel(&ctx, position);
+            let (pixel_hue, pixel_val) = effect_pixel(effect, position, hue, packed);
             *pixel = hsv_to_rgb(pixel_hue, pixel_val);
         }
     }
@@ -474,16 +462,11 @@ impl Animator {
         let pulse = pulse_half(intensity, phase);
         fill_range(pixels, 3, 7, [pulse, pulse >> 1, 0]);
         let blue = [0, 0, intensity];
-        let (left, right) = match pads {
-            crate::FootpadState::None => (false, false),
-            crate::FootpadState::Left => (true, false),
-            crate::FootpadState::Right => (false, true),
-            crate::FootpadState::Both => (true, true),
-        };
-        if left {
+        let pad_bits = pads.id();
+        if pad_bits & 1 != 0 {
             pixels[0] = blue;
         }
-        if right {
+        if pad_bits & 2 != 0 {
             pixels[BAR_PIXELS - 1] = blue;
         }
     }

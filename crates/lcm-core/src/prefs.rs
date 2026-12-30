@@ -185,6 +185,39 @@ impl Preferences {
         }
     }
 
+    /// Valid minimal placeholder (`duty_alert_pct = 90`, all other bytes `0`)
+    /// so `App::new` can zero-init storage before `PrefsStore::load_into`.
+    #[must_use]
+    pub const fn blank() -> Self {
+        Self {
+            flags: 0,
+            headlight_preset: HeadlightPreset::Full,
+            headlight_brightness: Percent::try_new(0).unwrap(),
+            status_brightness: Percent::try_new(0).unwrap(),
+            personal_color_hue: 0,
+            duty_alert_pct: DutyAlertThreshold::DEFAULT,
+            animations: [Effect::Off; 5],
+        }
+    }
+
+    /// Reset all preference fields to [`Self::defaults`] in place, preserving
+    /// any latched hardware capability bits (`FLAG_ACTIVE_LOW_CHG_SENSE`).
+    #[inline(never)]
+    pub fn reset_to_defaults(&mut self, preserve_mask: u8) {
+        let kept = self.flags & preserve_mask;
+        self.flags = DEFAULT_FLAGS | kept;
+        self.headlight_preset = HeadlightPreset::Full;
+        self.headlight_brightness = Percent::MAX;
+        self.status_brightness = const { Percent::try_new(20).unwrap() };
+        self.personal_color_hue = 0;
+        self.duty_alert_pct = DutyAlertThreshold::DEFAULT;
+        self.animations[0] = Effect::Battery;
+        self.animations[1] = Effect::Battery;
+        self.animations[2] = Effect::Rainbow;
+        self.animations[3] = Effect::Breathe;
+        self.animations[4] = Effect::Off;
+    }
+
     /// Return whether a `FLAG_*` bit is enabled.
     #[inline(always)]
     #[must_use]
@@ -299,33 +332,52 @@ impl Preferences {
         record
     }
 
-    /// Decode a record, rejecting unknown versions, invalid animation values, or bad CRC.
+    /// Decode a record into `self`, leaving `self` untouched on failure.
     #[must_use]
-    pub fn decode(raw: &[u8; PREFS_BYTES]) -> Option<Self> {
+    pub fn decode_into(&mut self, raw: &[u8; PREFS_BYTES]) -> bool {
         if [raw[0], raw[1]] != MAGIC
             || raw[2] != VERSION
             || raw[3] & RESERVED_FLAGS_MASK != 0
             || u16::from_be_bytes([raw[14], raw[15]]) != crc16(&raw[..PREFS_BYTES - 2])
         {
-            return None;
+            return false;
         }
-        let headlight_preset = HeadlightPreset::from_wire_id(raw[4])?;
-        let headlight_brightness = Percent::try_new(raw[5])?;
-        let status_brightness = Percent::try_new(raw[6])?;
-        let duty_alert_pct = DutyAlertThreshold::try_new(raw[8])?;
-        let mut animations = [Effect::Off; 5];
-        for (slot, &wire_id) in animations.iter_mut().zip(&raw[9..14]) {
-            *slot = Effect::from_wire_id(wire_id)?;
+        let Some(headlight_preset) = HeadlightPreset::from_wire_id(raw[4]) else {
+            return false;
+        };
+        let Some(headlight_brightness) = Percent::try_new(raw[5]) else {
+            return false;
+        };
+        let Some(status_brightness) = Percent::try_new(raw[6]) else {
+            return false;
+        };
+        let Some(duty_alert_pct) = DutyAlertThreshold::try_new(raw[8]) else {
+            return false;
+        };
+        for &wire_id in &raw[9..14] {
+            if Effect::from_wire_id(wire_id).is_none() {
+                return false;
+            }
         }
-        Some(Self {
-            flags: raw[3],
-            headlight_preset,
-            headlight_brightness,
-            status_brightness,
-            personal_color_hue: raw[7],
-            duty_alert_pct,
-            animations,
-        })
+        self.flags = raw[3];
+        self.headlight_preset = headlight_preset;
+        self.headlight_brightness = headlight_brightness;
+        self.status_brightness = status_brightness;
+        self.personal_color_hue = raw[7];
+        self.duty_alert_pct = duty_alert_pct;
+        for (slot, &wire_id) in self.animations.iter_mut().zip(&raw[9..14]) {
+            if let Some(effect) = Effect::from_wire_id(wire_id) {
+                *slot = effect;
+            }
+        }
+        true
+    }
+
+    /// Decode a record, rejecting unknown versions, invalid animation values, or bad CRC.
+    #[must_use]
+    pub fn decode(raw: &[u8; PREFS_BYTES]) -> Option<Self> {
+        let mut prefs = Self::defaults();
+        prefs.decode_into(raw).then_some(prefs)
     }
 }
 

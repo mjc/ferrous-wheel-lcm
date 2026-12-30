@@ -70,8 +70,9 @@ impl LightingInput<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum OverlayKind {
+    None,
     ExternalShutdown,
     ShutdownFlash,
     Menu,
@@ -114,7 +115,7 @@ impl Lighting {
             timers_ms: [0; 3],
             low_batt_timer_ms: 0,
             toggle_flash_enabled: false,
-            pixels: [[0; 3]; BAR_PIXELS],
+            pixels: Default::default(),
         }
     }
 
@@ -143,6 +144,11 @@ impl Lighting {
     pub(super) fn trigger_toggle_flash(&mut self, enabled: bool) {
         self.toggle_flash_enabled = enabled;
         self.timers_ms[TIMER_TOGGLE_FLASH] = TOGGLE_FLASH_MS;
+    }
+
+    pub(super) fn clear_and_show<P: Platform>(&mut self, platform: &mut P) {
+        solid_bar(&mut self.pixels, [0; 3]);
+        platform.show_pixels(&self.pixels);
     }
 
     /// Update remote per-channel brightness baselines, light direction history,
@@ -233,7 +239,7 @@ impl Lighting {
             // Track 10 s low-battery (< 10%) flash timer while parked once SoC is known.
             let is_low_batt = self.battery.percent().is_some_and(|p| p.get() < 10);
             if input.flag(LIGHT_SAFE) && is_low_batt {
-                let next = self.low_batt_timer_ms.saturating_add(input.dt_ms);
+                let next = self.low_batt_timer_ms.wrapping_add(input.dt_ms);
                 self.low_batt_timer_ms =
                     if next >= LOW_BATT_FLASH_INTERVAL_MS + LOW_BATT_FLASH_WIDTH_MS {
                         0
@@ -245,10 +251,8 @@ impl Lighting {
             }
 
             let overlay = self.select_overlay(t, input);
-            self.render_base_or_advance(t, input, status_intensity, overlay.is_some());
-            if let Some(kind) = overlay {
-                self.render_overlay(kind, t, input, status_intensity);
-            }
+            self.render_base_or_advance(t, input, status_intensity, overlay != OverlayKind::None);
+            self.render_overlay(overlay, t, input, status_intensity);
         } else if input.flag(LIGHT_EXT_SHUTDOWN) {
             render_external_shutdown(input.phase, &mut self.pixels);
         } else {
@@ -435,24 +439,24 @@ impl Lighting {
         }
     }
 
-    fn select_overlay(&self, t: &Telemetry, input: &LightingInput<'_>) -> Option<OverlayKind> {
+    fn select_overlay(&self, t: &Telemetry, input: &LightingInput<'_>) -> OverlayKind {
         if input.flag(LIGHT_EXT_SHUTDOWN) {
-            Some(OverlayKind::ExternalShutdown)
+            OverlayKind::ExternalShutdown
         } else if input.mode == IdleMode::ShuttingDown && input.phase & 4 == 0 {
-            Some(OverlayKind::ShutdownFlash)
+            OverlayKind::ShutdownFlash
         } else if !matches_closed(input.menu_status) {
-            Some(OverlayKind::Menu)
+            OverlayKind::Menu
         } else if self.timers_ms[TIMER_TOGGLE_FLASH] != 0 {
-            Some(OverlayKind::ToggleFlash)
+            OverlayKind::ToggleFlash
         } else if let Source::Refloat { handtest: true, .. } = t.source {
             // Surfdado handtest: always show pulsing amber idle indicator whenever handtest is active.
-            Some(OverlayKind::Handtest)
+            OverlayKind::Handtest
         } else if input.flag(LIGHT_COMM_FAULT) {
-            Some(OverlayKind::CommFault)
+            OverlayKind::CommFault
         } else if t.fault.is_some() {
-            Some(OverlayKind::Fault)
+            OverlayKind::Fault
         } else {
-            None
+            OverlayKind::None
         }
     }
 
@@ -465,6 +469,7 @@ impl Lighting {
         status_intensity: u8,
     ) {
         match kind {
+            OverlayKind::None => {}
             OverlayKind::ExternalShutdown => {
                 render_external_shutdown(input.phase, &mut self.pixels);
             }
@@ -605,13 +610,13 @@ fn render_menu_preview(
             animator.render_effect(effect, hue, MENU_INTENSITY, pixels);
             return;
         }
-        MenuPreview::PersonalColor(color_hue) => hsv_to_rgb(color_hue, MENU_INTENSITY),
+        MenuPreview::PersonalColor(color_hue) => {
+            solid_bar(pixels, hsv_to_rgb(color_hue, MENU_INTENSITY));
+            return;
+        }
         MenuPreview::Toggle(enabled) => {
-            if enabled {
-                [0, MENU_INTENSITY, 0]
-            } else {
-                [MENU_INTENSITY, 0, 0]
-            }
+            render_toggle_flash(enabled, MENU_INTENSITY, pixels);
+            return;
         }
     };
     solid_bar(pixels, rgb);

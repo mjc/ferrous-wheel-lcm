@@ -23,31 +23,37 @@ const _: () = {
 };
 
 impl PrefsStore {
-    #[inline(never)]
-    pub(super) fn load(platform: &mut impl Platform) -> Self {
-        let mut raw = [0u8; PREFS_BYTES];
-        let mut primary_first = false;
-        loop {
-            let record = if primary_first { BACKUP } else { PRIMARY };
-            if platform.read_eeprom_into(record, &mut raw)
-                && let Some(prefs) = Preferences::decode(&raw)
-            {
-                return Self {
-                    prefs,
-                    primary_first,
-                    attempts_left: 0,
-                };
-            }
-            if primary_first {
-                break;
-            }
-            primary_first = true;
-        }
+    pub(super) const fn blank() -> Self {
         Self {
-            prefs: Preferences::defaults(),
+            prefs: Preferences::blank(),
             primary_first: false,
             attempts_left: 0,
         }
+    }
+
+    #[inline(never)]
+    pub(super) fn load_into(&mut self, platform: &mut impl Platform) {
+        let mut raw = [0u8; PREFS_BYTES];
+        self.primary_first = false;
+        loop {
+            let record = if self.primary_first { BACKUP } else { PRIMARY };
+            if platform.read_eeprom_into(record, &mut raw) && self.prefs.decode_into(&raw) {
+                return;
+            }
+            if self.primary_first {
+                self.primary_first = false;
+                self.prefs.reset_to_defaults(0);
+                return;
+            }
+            self.primary_first = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn load(platform: &mut impl Platform) -> Self {
+        let mut store = Self::blank();
+        store.load_into(platform);
+        store
     }
 
     pub(super) fn mark_dirty(&mut self) {

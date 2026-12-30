@@ -305,37 +305,50 @@ fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
     ))
 }
 
+#[inline(never)]
+fn read_be(bytes: &[u8]) -> u32 {
+    let mut acc = 0u32;
+    for &b in bytes {
+        acc = (acc << 8) | u32::from(b);
+    }
+    acc
+}
+
+#[inline(always)]
+fn be_u16(bytes: &[u8]) -> u16 {
+    (u16::from(bytes[0]) << 8) | u16::from(bytes[1])
+}
+
+#[inline(always)]
+fn be_i16(bytes: &[u8]) -> i16 {
+    be_u16(bytes).cast_signed()
+}
+
 /// Core decoder for `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) writing directly
 /// into `out` when provided and returning the raw battery percent (`0..=100` or
 /// `NO_VESC_BATTERY_PCT`) on success.
 #[inline(never)]
 fn decode_values_selective_into(body: &[u8], out: Option<&mut Option<Telemetry>>) -> Option<u8> {
     let prefix = body.first_chunk::<20>()?;
-    let [m0, m1, m2, m3] = VALUES_SETUP_SELECTIVE_MASK.to_be_bytes();
     if prefix[0] != COMM_GET_VALUES_SETUP_SELECTIVE
-        || prefix[1] != m0
-        || prefix[2] != m1
-        || prefix[3] != m2
-        || prefix[4] != m3
+        || read_be(&prefix[1..5]) != VALUES_SETUP_SELECTIVE_MASK
     {
         return None;
     }
-    let duty_abs = i16::from_be_bytes([prefix[9], prefix[10]]).unsigned_abs();
+    let duty_abs = be_i16(&prefix[9..11]).unsigned_abs();
     if duty_abs > 1000 {
         return None;
     }
-    let voltage = Decivolts::from_wire_i16(i16::from_be_bytes([prefix[15], prefix[16]]))?;
-    let battery_raw = u16::from_be_bytes([prefix[17], prefix[18]]);
+    let voltage = Decivolts::try_new(be_u16(&prefix[15..17]))?;
+    let battery_raw = be_u16(&prefix[17..19]);
     let raw_pct = if battery_raw <= 1000 {
         permille_to_percent(battery_raw)
     } else {
         NO_VESC_BATTERY_PCT
     };
     if let Some(slot) = out {
-        let input_current = CentiampCurrent::from_centiamps(i32::from_be_bytes([
-            prefix[5], prefix[6], prefix[7], prefix[8],
-        ]));
-        let erpm = i32::from_be_bytes([prefix[11], prefix[12], prefix[13], prefix[14]]);
+        let input_current = CentiampCurrent::from_centiamps(read_be(&prefix[5..9]).cast_signed());
+        let erpm = read_be(&prefix[11..15]).cast_signed();
         let duty = permille_to_percent(duty_abs);
         *slot = Some(vesc_telemetry(
             duty,
@@ -377,17 +390,68 @@ pub fn decode_values_selective(body: &[u8]) -> Result<(Telemetry, Option<Percent
 
 #[inline(never)]
 fn decode_refloat_into(body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
-    match decode_lcm_poll_payload(body) {
-        Ok(LcmPollReply::Disabled) => {
-            *out = None;
-            ReceiveStatus::Disabled
-        }
-        Ok(LcmPollReply::Active(sample)) => {
-            *out = Some(telemetry_from_refloat(&sample));
-            ReceiveStatus::Sample
-        }
-        Err(_) => ReceiveStatus::Error,
+    let [COMM_CUSTOM_APP_DATA, 101, 24, rest @ ..] = body else {
+        return ReceiveStatus::Error;
+    };
+    if rest.is_empty() {
+        *out = None;
+        return ReceiveStatus::Disabled;
     }
+    let Some((head, tail)) = rest.split_first_chunk::<9>() else {
+        return ReceiveStatus::Error;
+    };
+    let raw_flags = head[0];
+    if raw_flags & (1 << 6) != 0 {
+        return ReceiveStatus::Error;
+    }
+    let Some(state) = RefloatState::from_nibble(raw_flags & 0x0f) else {
+        return ReceiveStatus::Error;
+    };
+    let Some(pads) = FootpadState::from_wire_id((raw_flags >> 4) & 0b11) else {
+        return ReceiveStatus::Error;
+    };
+    let Ok(motion) = Motion::decode(state, head[2]) else {
+        return ReceiveStatus::Error;
+    };
+    let Some(decivolts) = Decivolts::try_new(be_u16(&head[7..9])) else {
+        return ReceiveStatus::Error;
+    };
+    let brightness = if tail.is_empty() {
+        None
+    } else {
+        let Some((b, relay)) = tail.split_first_chunk::<3>() else {
+            return ReceiveStatus::Error;
+        };
+        if relay.len() > 64 {
+            return ReceiveStatus::Error;
+        }
+        let Some(b0) = Percent::try_new(b[0]) else {
+            return ReceiveStatus::Error;
+        };
+        let Some(b1) = Percent::try_new(b[1]) else {
+            return ReceiveStatus::Error;
+        };
+        let Some(b2) = Percent::try_new(b[2]) else {
+            return ReceiveStatus::Error;
+        };
+        Some(LcmBrightness::new(b0, b1, b2))
+    };
+    let erpm = i32::from(be_i16(&head[3..5]));
+    let input_current = CentiampCurrent::from_centiamps(i32::from(be_i16(&head[5..7])) * 100);
+    *out = Some(Telemetry {
+        erpm,
+        input_current,
+        motion,
+        pads,
+        source: Source::Refloat {
+            state,
+            handtest: raw_flags & 0x80 != 0,
+            brightness,
+        },
+        decivolts,
+        fault: NonZeroU8::new(head[1]),
+    });
+    ReceiveStatus::Sample
 }
 
 /// Decode exactly one UART frame. The receive driver must discard partial
@@ -727,5 +791,143 @@ mod tests {
             ..parked
         };
         assert!(!refloat.is_stationary_vesc_for_shutdown());
+    }
+
+    #[test]
+    fn decode_refloat_into_matches_refloat_protocol_across_boundaries() {
+        let check = |body: &[u8]| {
+            let mut got = Some(Telemetry {
+                source: Source::Vesc,
+                motion: Motion::Parked { pitch: 0 },
+                pads: FootpadState::None,
+                fault: None,
+                erpm: 123,
+                input_current: CentiampCurrent::from_centiamps(456),
+                decivolts: Decivolts::try_new(500).unwrap(),
+            });
+            let sentinel = got;
+            let status = decode_refloat_into(body, &mut got);
+            match decode_lcm_poll_payload(body) {
+                Err(_) => {
+                    assert_eq!(status, ReceiveStatus::Error, "body={body:?}");
+                    assert_eq!(got, sentinel, "error must leave out untouched for {body:?}");
+                }
+                Ok(LcmPollReply::Disabled) => {
+                    assert_eq!(status, ReceiveStatus::Disabled, "body={body:?}");
+                    assert_eq!(got, None, "disabled must clear out for {body:?}");
+                }
+                Ok(LcmPollReply::Active(sample)) => {
+                    assert_eq!(status, ReceiveStatus::Sample, "body={body:?}");
+                    assert_eq!(
+                        got,
+                        Some(telemetry_from_refloat(&sample)),
+                        "mismatch for {body:?}"
+                    );
+                }
+            }
+        };
+
+        // Header / disabled / truncation boundaries.
+        check(&[]);
+        check(&[COMM_CUSTOM_APP_DATA, 101]);
+        check(&[COMM_CUSTOM_APP_DATA, 101, 23]);
+        check(&[COMM_CUSTOM_APP_DATA, 101, 24]);
+        for len in 4..12 {
+            let mut buf = [0u8; 12];
+            buf[..3].copy_from_slice(&[COMM_CUSTOM_APP_DATA, 101, 24]);
+            check(&buf[..len]);
+        }
+        // Reserved bit 6, all states (0..=15), all pads (0..=3), handtest, duty/pitch boundaries.
+        for state in 0u8..=15 {
+            for pads in 0u8..=3 {
+                for handtest in [0u8, 0x80] {
+                    for reserved in [0u8, 0x40] {
+                        let flags = state | (pads << 4) | reserved | handtest;
+                        for motion_byte in [0u8, 100, 101, 180, 181, 255] {
+                            let body = [
+                                COMM_CUSTOM_APP_DATA,
+                                101,
+                                24,
+                                flags,
+                                2,
+                                motion_byte,
+                                0xff,
+                                0xf6,
+                                0x00,
+                                0x05,
+                                0x02,
+                                0x58,
+                            ];
+                            check(&body);
+                        }
+                    }
+                }
+            }
+        }
+        // Voltage boundaries: 0, 1, 32767, 32768, 65535.
+        for voltage in [0u16, 1, 32_767, 32_768, u16::MAX] {
+            let [vhi, vlo] = voltage.to_be_bytes();
+            let body = [
+                COMM_CUSTOM_APP_DATA,
+                101,
+                24,
+                0x01,
+                0,
+                0,
+                0x01,
+                0x2c,
+                0xff,
+                0xfe,
+                vhi,
+                vlo,
+            ];
+            check(&body);
+        }
+        // Tail brightness and relay length boundaries (0, 1, 2, 3, 4, 67, 68).
+        for tail_len in [0usize, 1, 2, 3, 4, 67, 68] {
+            let mut buf = [0u8; 12 + 68];
+            buf[..12].copy_from_slice(&[
+                COMM_CUSTOM_APP_DATA,
+                101,
+                24,
+                0x01,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x02,
+                0x58,
+            ]);
+            if tail_len >= 3 {
+                buf[12] = 0;
+                buf[13] = 50;
+                buf[14] = 100;
+            }
+            check(&buf[..12 + tail_len]);
+        }
+        // Invalid brightness percent values.
+        for idx in 12..15 {
+            let mut buf = [
+                COMM_CUSTOM_APP_DATA,
+                101,
+                24,
+                0x01,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x02,
+                0x58,
+                50,
+                50,
+                50,
+            ];
+            buf[idx] = 101;
+            check(&buf);
+        }
     }
 }

@@ -114,15 +114,14 @@ macro_rules! flash_ramcode {
             // and must NEVER return into flash while `FLASH_SR.BSY` is set.
             #[inline(never)]
             #[unsafe(link_section = ".ramcode")]
-            unsafe fn __hk32_program_ramcode(
-                _ready: &RamcodeReady,
+            unsafe extern "C" fn __hk32_program_ramcode(
                 page: MainFlashPage,
                 data: &[u8; PAGE_SIZE],
             ) -> FlashProgramResult {
                 const CR: u32 = FLASH_CTRL_BASE + flash::CR;
                 const SR: u32 = FLASH_CTRL_BASE + flash::SR;
                 const IWDG_KR: u32 = IWDG_BASE + iwdg::KR;
-                const BSY_PET_INTERVAL: u32 = 250_000;
+                const BSY_PET_INTERVAL: u32 = 1 << 18;
 
                 // Enforce the SRAM-source contract at the RAM execution boundary so
                 // flash programming can never read source bytes from busy main flash.
@@ -145,14 +144,12 @@ macro_rules! flash_ramcode {
 
                 #[inline(always)]
                 unsafe fn wait_idle_post_erase() {
-                    let mut remaining = BSY_PET_INTERVAL;
+                    let mut polls: u32 = 0;
                     // SAFETY: polling `FLASH_SR.BSY` and reloading `IWDG_KR` from SRAM.
                     while unsafe { read(SR) } & flash::SR_BSY != 0 {
-                        if remaining == 0 {
+                        polls = polls.wrapping_add(1);
+                        if polls & (BSY_PET_INTERVAL - 1) == 0 {
                             unsafe { write(IWDG_KR, IWDG_KEY_RELOAD) };
-                            remaining = BSY_PET_INTERVAL;
-                        } else {
-                            remaining = remaining.wrapping_sub(1);
                         }
                     }
                 }
@@ -212,8 +209,26 @@ macro_rules! flash_ramcode {
                 }
             }
 
+            let _ = ready;
+            // Indirect `blx` avoids the 12 B `__Thumbv6MABSLongThunk` veneer for flash -> SRAM `bl`.
+            let mut ram_fn: unsafe extern "C" fn(
+                MainFlashPage,
+                &[u8; PAGE_SIZE],
+            ) -> FlashProgramResult = __hk32_program_ramcode;
+            // SAFETY: no-op barrier prevents LLVM from folding `blx` into a veneer-requiring `bl`.
+            #[expect(
+                clippy::pointers_in_nomem_asm_block,
+                reason = "empty barrier does not dereference the function pointer"
+            )]
+            unsafe {
+                core::arch::asm!(
+                    "/* {0} */",
+                    inout(reg) ram_fn,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
             // SAFETY: caller guarantees writable app region destination and SRAM input.
-            match unsafe { __hk32_program_ramcode(ready, page, data) } {
+            match unsafe { ram_fn(page, data) } {
                 FlashProgramResult::RefusedBeforeErase => {
                     return FlashProgramResult::RefusedBeforeErase;
                 }

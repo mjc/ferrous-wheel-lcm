@@ -11,8 +11,8 @@ mod trackers;
 use hk32f030m::EepromRegion;
 
 use lcm_core::{
-    Headlight, Motion, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, anim::BAR_PIXELS,
-    imu::COMM_GET_IMU_DATA_FRAME, is_external_shutdown_payload, prefs::Preferences,
+    Headlight, Motion, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, imu::COMM_GET_IMU_DATA_FRAME,
+    is_external_shutdown_payload, prefs::Preferences,
 };
 use lcm_protocol::update::ENTER_OTA_FRAME;
 use vesc_protocol::parse_short_frame;
@@ -150,13 +150,18 @@ pub struct App {
 impl App {
     /// Load stored preferences (falling back to the mirrored backup slot if
     /// power dropped mid-write) and initialize all application state.
+    #[cfg(not(target_os = "none"))]
     #[must_use]
     pub fn new<P: Platform>(platform: &mut P) -> Self {
-        // Load EEPROM preferences before constructing the rest of `App` so
-        // `Lighting`'s 30-byte pixel buffer does not spill across the load call.
-        let store = PrefsStore::load(platform);
+        let mut app = Self::new_blank();
+        app.load_prefs(platform);
+        app
+    }
+
+    #[must_use]
+    pub(crate) fn new_blank() -> Self {
         Self {
-            store,
+            store: PrefsStore::blank(),
             telemetry: TelemetryTracker::new(),
             imu: ImuTracker::new(),
             lighting: Lighting::new(),
@@ -175,6 +180,10 @@ impl App {
             headlight_div: Divider::fire_first(),
             ws_div: Divider::fire_first(),
         }
+    }
+
+    pub(crate) fn load_prefs<P: Platform>(&mut self, platform: &mut P) {
+        self.store.load_into(platform);
     }
 
     /// Record the latest decoded `ADC1` footpad and `PD2` charge-sense state.
@@ -535,8 +544,7 @@ impl App {
     }
 
     fn shutdown_outputs<P: Platform>(&mut self, platform: &mut P, chirp_ms: u32) -> AppAction {
-        let blank = [[0; 3]; BAR_PIXELS];
-        platform.show_pixels(&blank);
+        self.lighting.clear_and_show(platform);
         platform.set_headlights(Headlight::OFF);
         platform.set_buzzer(true);
         platform.delay_ms(chirp_ms);
@@ -685,11 +693,10 @@ impl App {
         self.store.mark_dirty();
     }
 
-    #[inline(never)]
     fn reset_preferences(&mut self) {
-        let chg_flag = self.store.prefs.flags & Preferences::FLAG_ACTIVE_LOW_CHG_SENSE;
-        self.store.prefs = Preferences::defaults();
-        self.store.prefs.flags |= chg_flag;
+        self.store
+            .prefs
+            .reset_to_defaults(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE);
         self.store.mark_dirty();
     }
 }

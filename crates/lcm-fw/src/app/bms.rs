@@ -52,7 +52,7 @@ impl BmsState {
     /// Advance the 1 Hz `PA1` heartbeat counter by `dt_ms`.
     #[inline(always)]
     pub(super) fn tick_heartbeat_ms(&mut self, dt_ms: u16) {
-        let next = self.hb_ms.saturating_add(dt_ms);
+        let next = self.hb_ms.wrapping_add(dt_ms);
         self.hb_ms = if next >= HEARTBEAT_MS {
             next - HEARTBEAT_MS
         } else {

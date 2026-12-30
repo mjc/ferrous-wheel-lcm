@@ -116,7 +116,8 @@ pub fn run_app() -> ! {
         tick: inherited.tick,
         pwm,
     };
-    let mut app = App::new(&mut platform);
+    let mut app = App::new_blank();
+    app.load_prefs(&mut platform);
     let mut uart = UartSession::<PollKind>::new();
     let mut frame = [0u8; lcm_core::MAX_FRAME];
     let mut now_ms: u8 = 0;

@@ -6,7 +6,7 @@ use super::trackers::IMU_STALE_MISSES;
 use super::*;
 use crate::menu::MenuStatus;
 use core::num::NonZeroU8;
-use lcm_core::anim::{Animator, Effect};
+use lcm_core::anim::{Animator, BAR_PIXELS, Effect};
 use lcm_core::prefs::{AnimSlot, PREFS_BYTES};
 use lcm_core::{Display, FootpadState, LcmBrightness, Percent, Source, Telemetry};
 use refloat_protocol::{

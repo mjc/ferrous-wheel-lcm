@@ -63,7 +63,7 @@ pub fn rem_by_10(value: u8) -> u8 {
 
 #[inline(never)]
 pub(super) fn ceil_div_by_10(value: u8) -> u8 {
-    vesc_math::div_ceil_const_u8::<10>(value)
+    div_by_10(value.saturating_add(9))
 }
 
 #[inline(always)]

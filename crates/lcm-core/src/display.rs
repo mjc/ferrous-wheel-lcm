@@ -92,6 +92,19 @@ impl Headlight {
         Self(-level.get().cast_signed())
     }
 
+    /// Signed headlight target clamped to `-100..=100`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_signed_clamped(value: i8) -> Self {
+        if value > 100 {
+            Self(100)
+        } else if value < -100 {
+            Self(-100)
+        } else {
+            Self(value)
+        }
+    }
+
     /// Return the signed percentage (`-100..=100`).
     #[inline(always)]
     #[must_use]

@@ -86,7 +86,9 @@ impl ChargeTracker {
             return ChargeState::None;
         }
         if is_full_soc {
-            self.full_dwell_ms = self.full_dwell_ms.saturating_add(dt_ms);
+            if self.full_dwell_ms < FULL_CHARGE_DWELL_MS {
+                self.full_dwell_ms = self.full_dwell_ms.wrapping_add(dt_ms);
+            }
             if self.full_dwell_ms >= FULL_CHARGE_DWELL_MS {
                 self.state = ChargeState::Full;
                 return ChargeState::Full;

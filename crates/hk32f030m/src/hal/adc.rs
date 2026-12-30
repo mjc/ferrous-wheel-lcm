@@ -32,11 +32,12 @@ impl AdcChannel {
     #[inline]
     #[must_use]
     pub const fn chselr_bit(self) -> u32 {
-        match self {
-            Self::Footpad1 => adc1::CHSEL_2,
-            Self::Footpad2 => adc1::CHSEL_3,
-            Self::ChargeSense => adc1::CHSEL_4,
-        }
+        let bit = match self {
+            Self::Footpad1 => 2,
+            Self::Footpad2 => 3,
+            Self::ChargeSense => 4,
+        };
+        1u32 << bit
     }
 }
 

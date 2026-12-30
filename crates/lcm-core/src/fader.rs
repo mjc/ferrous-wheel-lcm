@@ -159,7 +159,7 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
         } else {
             target
         };
-        self.current = signed_level(slew_toward_i8(current, target, STEP_RATE));
+        self.current = Headlight::from_signed_clamped(slew_toward_i8(current, target, STEP_RATE));
     }
 
     fn scaled_output(&self, idle_gain: u8) -> Headlight {
@@ -191,15 +191,6 @@ const fn scale_gain(val: u8, gain: u8) -> u8 {
     let factor = u16::from_le_bytes([gain, 0]) + u16::from_le_bytes([gain >> 7, 0]);
     let product = u16::from_le_bytes([val, 0]) * factor + 128;
     product.to_le_bytes()[1]
-}
-
-#[inline(always)]
-fn signed_level(value: i8) -> Headlight {
-    if value < 0 {
-        directed(-1, value.unsigned_abs())
-    } else {
-        directed(1, value.cast_unsigned())
-    }
 }
 
 #[inline(always)]

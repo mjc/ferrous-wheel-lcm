@@ -17,8 +17,6 @@ const MENU_CONFIRM_IDX: u8 = 6;
 const FIRST_CRITICAL_IDX: u8 = 7;
 const FAULT_IDX: u8 = 8;
 
-const TONE_TICKS_4_BIT: u8 = 8;
-const TONE_TICKS_8_BIT: u8 = 16;
 const TONE_TICKS_16_BIT: u8 = 32;
 
 const MODE_IDLE: u8 = 0;
@@ -198,21 +196,21 @@ impl BuzzerEngine {
                     Some(&b) => b,
                     None => 0,
                 };
-                let total_ticks = match idx {
-                    MENU_TICK_IDX => TONE_TICKS_4_BIT,
-                    MENU_CONFIRM_IDX => TONE_TICKS_8_BIT,
-                    _ => TONE_TICKS_16_BIT,
+                let total_ticks = if idx == MENU_TICK_IDX || idx == MENU_CONFIRM_IDX {
+                    (idx - 4) << 3
+                } else {
+                    TONE_TICKS_16_BIT
                 };
                 let bit_idx = (self.tick >> 1) & 15;
                 ((bits >> bit_idx) & 1 != 0, total_ticks)
             };
 
             let critical = self.mode >= MODE_FIRST_CRITICAL;
-            let next_tick = self.tick.saturating_add(1);
+            let next_tick = self.tick.wrapping_add(1);
             if next_tick >= total_ticks {
                 self.tick = 0;
                 if self.mode != MODE_FAULT_LOOP {
-                    self.remaining = self.remaining.saturating_sub(1);
+                    self.remaining = self.remaining.wrapping_sub(1);
                     if self.remaining == 0 {
                         self.mode = MODE_IDLE;
                     }
