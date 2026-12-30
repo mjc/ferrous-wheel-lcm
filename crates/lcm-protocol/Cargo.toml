@@ -11,3 +11,6 @@ workspace = true
 [dependencies]
 hk32f030m = { path = "../hk32f030m" }
 vesc-protocol = { workspace = true }
+
+[target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
+proptest.workspace = true

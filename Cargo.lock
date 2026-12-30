@@ -921,6 +921,7 @@ dependencies = [
  "cortex-m",
  "embedded-hal 1.0.0",
  "embedded-io",
+ "proptest",
 ]
 
 [[package]]
@@ -1145,6 +1146,7 @@ dependencies = [
  "lcm-core",
  "lcm-fw",
  "lcm-protocol",
+ "proptest",
  "refloat-protocol",
  "vesc-protocol",
  "vescpkg-build-support",
@@ -1175,6 +1177,7 @@ dependencies = [
  "ihex",
  "lcm-protocol",
  "probe-rs",
+ "proptest",
  "serde",
  "serde_json",
  "serialport",
@@ -1196,6 +1199,7 @@ dependencies = [
  "hk32f030m",
  "lcm-core",
  "lcm-protocol",
+ "proptest",
  "refloat-protocol",
  "unicorn-engine",
  "vesc-math",
@@ -1207,6 +1211,7 @@ name = "lcm-protocol"
 version = "0.1.0"
 dependencies = [
  "hk32f030m",
+ "proptest",
  "vesc-protocol",
 ]
 

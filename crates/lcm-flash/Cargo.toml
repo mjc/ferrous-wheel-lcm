@@ -26,3 +26,6 @@ vesc-protocol = { workspace = true }
 vescpkg-client = { workspace = true, features = ["cli"] }
 yaxpeax-arch = { version = "0.3", default-features = false }
 yaxpeax-arm = { version = "0.5", default-features = false }
+
+[target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
+proptest.workspace = true
