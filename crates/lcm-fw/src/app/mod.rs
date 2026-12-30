@@ -25,7 +25,7 @@ use self::bms::BmsState;
 use self::eeprom_prefs::PrefsStore;
 use self::lighting::{LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_SAFE, Lighting, LightingInput};
 pub use self::trackers::AdcState;
-use self::trackers::{ChargeTracker, FreshInput, ImuTracker, TelemetryTracker};
+use self::trackers::{ChargeState, ChargeTracker, FreshInput, ImuTracker, TelemetryTracker};
 use crate::{
     buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
     divider::Divider,
@@ -610,7 +610,9 @@ impl App {
 
     #[inline(always)]
     fn idle_inhibited(&self) -> bool {
-        !self.store.prefs.idle_timeout_enabled() || self.menu.is_active()
+        !self.store.prefs.idle_timeout_enabled()
+            || self.menu.is_active()
+            || self.charge.state() != ChargeState::None
     }
 
     fn current_idle_mode(&self) -> IdleMode {

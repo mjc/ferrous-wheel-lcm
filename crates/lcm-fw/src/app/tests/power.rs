@@ -163,6 +163,44 @@ fn parked_idle_timer_reaches_off_and_returns_shutdown() {
 }
 
 #[test]
+fn charging_inhibits_idle_shutdown_even_with_parked_telemetry() {
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    app.store
+        .prefs
+        .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+    app.observe_adc(AdcState {
+        footpads: FootpadState::None,
+        pd2_high: false,
+    });
+    for _ in 0..usize::from(crate::power::IDLE_OFF_AT) + 50 {
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            AppAction::Continue
+        );
+        assert_eq!(app.charge.state(), ChargeState::Charging);
+        assert_eq!(app.idle.mode(), IdleMode::Active);
+    }
+
+    // Also verify unplugging clears ChargeState and allows normal idle shutoff again.
+    app.observe_adc(AdcState {
+        footpads: FootpadState::None,
+        pd2_high: true,
+    });
+    let mut shutdown = false;
+    for _ in 0..usize::from(crate::power::IDLE_OFF_AT) * 2 {
+        if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
+            shutdown = true;
+            break;
+        }
+    }
+    assert!(shutdown);
+}
+
+#[test]
 fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
     let mut p = Mock {
         reply: Some(parked_frame()),
