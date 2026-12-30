@@ -94,15 +94,6 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
         self.target
     }
 
-    /// Advance one ramp tick and return the output, optionally applying dozing breathe.
-    pub fn tick(&mut self, dozing: bool) -> Headlight {
-        if dozing {
-            self.tick_mode(HeadlightMode::Dozing)
-        } else {
-            self.tick_mode(HeadlightMode::Active)
-        }
-    }
-
     /// Advance one 20 ms tick using the explicit ALCM headlight mode.
     #[inline(never)]
     pub fn tick_mode(&mut self, mode: HeadlightMode) -> Headlight {
@@ -222,58 +213,6 @@ impl BrightnessTracker {
         }
     }
 
-    /// Return the last remote brightness baseline when all three channels are known.
-    #[must_use]
-    pub const fn baseline(&self) -> Option<LcmBrightness> {
-        match (
-            Percent::try_new(self.baseline[CH_RIDING]),
-            Percent::try_new(self.baseline[CH_IDLE]),
-            Percent::try_new(self.baseline[CH_STATUS]),
-        ) {
-            (Some(riding), Some(idle), Some(status)) => {
-                Some(LcmBrightness::new(riding, idle, status))
-            }
-            _ => None,
-        }
-    }
-
-    /// Return the effective brightness triplet when at least one channel has an
-    /// active local or changed-remote override.
-    #[must_use]
-    pub const fn brightness(&self) -> Option<LcmBrightness> {
-        if self.active[CH_RIDING] == UNSET
-            && self.active[CH_IDLE] == UNSET
-            && self.active[CH_STATUS] == UNSET
-        {
-            return None;
-        }
-        let riding_raw = if self.active[CH_RIDING] != UNSET {
-            self.active[CH_RIDING]
-        } else {
-            self.baseline[CH_RIDING]
-        };
-        let idle_raw = if self.active[CH_IDLE] != UNSET {
-            self.active[CH_IDLE]
-        } else {
-            self.baseline[CH_IDLE]
-        };
-        let status_raw = if self.active[CH_STATUS] != UNSET {
-            self.active[CH_STATUS]
-        } else {
-            self.baseline[CH_STATUS]
-        };
-        match (
-            Percent::try_new(riding_raw),
-            Percent::try_new(idle_raw),
-            Percent::try_new(status_raw),
-        ) {
-            (Some(riding), Some(idle), Some(status)) => {
-                Some(LcmBrightness::new(riding, idle, status))
-            }
-            _ => None,
-        }
-    }
-
     /// Return the effective riding or idle headlight brightness, falling back to `saved`.
     #[must_use]
     pub const fn effective_headlight(&self, saved: Percent, safe: bool) -> Percent {
@@ -297,13 +236,6 @@ impl BrightnessTracker {
         }
     }
 
-    /// Set a local override across all three brightness channels.
-    pub fn set_local(&mut self, brightness: LcmBrightness) {
-        self.active[CH_RIDING] = brightness.riding().get();
-        self.active[CH_IDLE] = brightness.idle().get();
-        self.active[CH_STATUS] = brightness.status().get();
-    }
-
     /// Set a local override for riding and idle headlight brightness only,
     /// leaving status-bar brightness untouched.
     pub fn set_local_headlight(&mut self, percent: Percent) {
@@ -312,24 +244,17 @@ impl BrightnessTracker {
         self.active[CH_IDLE] = raw;
     }
 
-    /// Set a local override for status-bar brightness only, leaving headlight
-    /// channels untouched.
-    pub fn set_local_status(&mut self, percent: Percent) {
-        self.active[CH_STATUS] = percent.get();
-    }
-
     /// Observe a phone brightness sample.
     ///
     /// The first observation records each channel's baseline without setting an
     /// active override. Later observations adopt only channels whose value
     /// changed from their last-seen baseline.
-    pub fn observe_remote(&mut self, remote: Option<LcmBrightness>) -> Option<LcmBrightness> {
+    pub fn observe_remote(&mut self, remote: Option<LcmBrightness>) {
         if let Some(value) = remote {
             self.observe_channel(CH_RIDING, value.riding());
             self.observe_channel(CH_IDLE, value.idle());
             self.observe_channel(CH_STATUS, value.status());
         }
-        self.brightness()
     }
 
     #[inline(always)]
@@ -359,18 +284,18 @@ mod tests {
     fn ramps_smoothly_to_target() {
         let mut fader = HeadlightFader::<15>::new(Headlight::OFF);
         fader.set_target(Headlight::forward(pct(40)));
-        assert_eq!(fader.tick(false).signed_percent(), 15);
-        assert_eq!(fader.tick(false).signed_percent(), 30);
-        assert_eq!(fader.tick(false).signed_percent(), 40);
+        assert_eq!(fader.tick_mode(HeadlightMode::Active).signed_percent(), 15);
+        assert_eq!(fader.tick_mode(HeadlightMode::Active).signed_percent(), 30);
+        assert_eq!(fader.tick_mode(HeadlightMode::Active).signed_percent(), 40);
     }
 
     #[test]
     fn direction_crossfade_visits_off_before_reverse() {
         let mut fader = HeadlightFader::<10>::new(Headlight::forward(pct(20)));
         fader.set_target(Headlight::reverse(pct(20)));
-        assert_eq!(fader.tick(false).signed_percent(), 10);
-        assert_eq!(fader.tick(false), Headlight::OFF);
-        assert_eq!(fader.tick(false).signed_percent(), -10);
+        assert_eq!(fader.tick_mode(HeadlightMode::Active).signed_percent(), 10);
+        assert_eq!(fader.tick_mode(HeadlightMode::Active), Headlight::OFF);
+        assert_eq!(fader.tick_mode(HeadlightMode::Active).signed_percent(), -10);
     }
 
     #[test]
@@ -379,7 +304,10 @@ mod tests {
         let mut low = u8::MAX;
         let mut high = 0;
         for _ in 0..128 {
-            let level = fader.tick(true).signed_percent().cast_unsigned();
+            let level = fader
+                .tick_mode(HeadlightMode::Dozing)
+                .signed_percent()
+                .cast_unsigned();
             low = low.min(level);
             high = high.max(level);
         }
@@ -472,16 +400,13 @@ mod tests {
     #[test]
     fn first_remote_sample_records_baseline_without_clobbering_saved() {
         let mut tracker = BrightnessTracker::new();
-        assert_eq!(tracker.baseline(), None);
-        assert_eq!(tracker.brightness(), None);
-        assert_eq!(tracker.observe_remote(Some(brightness(40))), None);
-        assert_eq!(tracker.baseline(), Some(brightness(40)));
+        tracker.observe_remote(Some(brightness(40)));
         assert_eq!(tracker.effective_headlight(pct(100), false), pct(100));
         assert_eq!(tracker.effective_headlight(pct(65), true), pct(65));
         assert_eq!(tracker.effective_status(pct(20)), pct(20));
 
         // Unchanged sample still leaves saved values intact.
-        assert_eq!(tracker.observe_remote(Some(brightness(40))), None);
+        tracker.observe_remote(Some(brightness(40)));
         assert_eq!(tracker.effective_headlight(pct(100), false), pct(100));
         assert_eq!(tracker.effective_status(pct(20)), pct(20));
     }
@@ -490,7 +415,7 @@ mod tests {
     fn independent_channel_updates_and_local_overrides() {
         let mut tracker = BrightnessTracker::new();
         let initial = LcmBrightness::new(pct(80), pct(60), pct(30));
-        assert_eq!(tracker.observe_remote(Some(initial)), None);
+        tracker.observe_remote(Some(initial));
 
         // Local headlight override does not touch status brightness.
         tracker.set_local_headlight(pct(45));
@@ -498,22 +423,16 @@ mod tests {
         assert_eq!(tracker.effective_headlight(pct(100), true), pct(45));
         assert_eq!(tracker.effective_status(pct(20)), pct(20));
 
-        // Local status override does not touch headlight brightness.
-        tracker.set_local_status(pct(15));
-        assert_eq!(tracker.effective_headlight(pct(100), false), pct(45));
-        assert_eq!(tracker.effective_status(pct(20)), pct(15));
-
-        // Changing only remote riding adopts riding while preserving idle and status overrides.
+        // Changing only remote riding adopts riding while preserving idle override.
         let riding_changed = LcmBrightness::new(pct(90), pct(60), pct(30));
-        let _ = tracker.observe_remote(Some(riding_changed));
-        assert_eq!(tracker.baseline(), Some(riding_changed));
+        tracker.observe_remote(Some(riding_changed));
         assert_eq!(tracker.effective_headlight(pct(100), false), pct(90));
         assert_eq!(tracker.effective_headlight(pct(100), true), pct(45));
-        assert_eq!(tracker.effective_status(pct(20)), pct(15));
+        assert_eq!(tracker.effective_status(pct(20)), pct(20));
 
         // Changing only remote status adopts status without touching headlight channels.
         let status_changed = LcmBrightness::new(pct(90), pct(60), pct(55));
-        let _ = tracker.observe_remote(Some(status_changed));
+        tracker.observe_remote(Some(status_changed));
         assert_eq!(tracker.effective_headlight(pct(100), false), pct(90));
         assert_eq!(tracker.effective_headlight(pct(100), true), pct(45));
         assert_eq!(tracker.effective_status(pct(20)), pct(55));
@@ -522,17 +441,15 @@ mod tests {
     #[test]
     fn changed_remote_wins_but_unchanged_remote_preserves_local_override() {
         let mut tracker = BrightnessTracker::new();
-        assert_eq!(tracker.observe_remote(Some(brightness(40))), None);
-        tracker.set_local(brightness(70));
-        assert_eq!(
-            tracker.observe_remote(Some(brightness(40))),
-            Some(brightness(70))
-        );
-        assert_eq!(
-            tracker.observe_remote(Some(brightness(55))),
-            Some(brightness(55))
-        );
-        assert_eq!(tracker.baseline(), Some(brightness(55)));
+        tracker.observe_remote(Some(brightness(40)));
+        tracker.set_local_headlight(pct(70));
+        tracker.observe_remote(Some(brightness(40)));
+        assert_eq!(tracker.effective_headlight(pct(100), false), pct(70));
+        assert_eq!(tracker.effective_headlight(pct(100), true), pct(70));
+        tracker.observe_remote(Some(brightness(55)));
+        assert_eq!(tracker.effective_headlight(pct(100), false), pct(55));
+        assert_eq!(tracker.effective_headlight(pct(100), true), pct(55));
+        assert_eq!(tracker.effective_status(pct(20)), pct(55));
     }
 
     #[cfg(not(target_arch = "arm"))]

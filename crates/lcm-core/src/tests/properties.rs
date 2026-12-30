@@ -13,26 +13,17 @@ fn series_of(board: Board) -> u32 {
 
 proptest! {
     #[test]
-    fn battery_curve_matches_board_and_is_monotonic(
+    fn board_battery_percent_is_monotonic_and_bounded(
         board in arb_board(),
         dv1 in any::<u16>(),
         dv2 in any::<u16>(),
     ) {
         let (lo, hi) = if dv1 <= dv2 { (dv1, dv2) } else { (dv2, dv1) };
-        let curve = board.battery_curve();
-
         let pct_lo = board.battery(lo);
         let pct_hi = board.battery(hi);
-        prop_assert_eq!(pct_lo, curve.percent(lo));
-        prop_assert_eq!(pct_hi, curve.percent(hi));
         prop_assert!(pct_lo <= pct_hi);
         prop_assert!(pct_hi <= 100);
-
-        let mv_lo = board.cell_mv(lo);
-        let mv_hi = board.cell_mv(hi);
-        prop_assert_eq!(mv_lo, curve.cell_mv(lo));
-        prop_assert_eq!(mv_hi, curve.cell_mv(hi));
-        prop_assert!(mv_lo <= mv_hi);
+        prop_assert!(board.cell_mv(lo) <= board.cell_mv(hi));
     }
 
     #[test]

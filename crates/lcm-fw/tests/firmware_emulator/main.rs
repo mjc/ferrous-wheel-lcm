@@ -129,6 +129,15 @@ fn build_firmware() -> FirmwareBinaries {
         .clone()
 }
 
+const FIRMWARE_LLVM_ARGS: &str = include_str!("../../firmware-llvm-args.txt");
+
+fn firmware_llvm_args() -> impl Iterator<Item = &'static str> {
+    FIRMWARE_LLVM_ARGS
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+}
+
 fn compile_firmware(cache_name: &str) -> FirmwareBinaries {
     let root = target_root();
     let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref()).join(cache_name);
@@ -148,12 +157,8 @@ fn compile_firmware(cache_name: &str) -> FirmwareBinaries {
                 "--target-dir",
             ])
             .arg(&cache)
-            .args([
-                "--",
-                "-Cllvm-args=-inline-threshold=40",
-                "-Cllvm-args=-enable-ipra",
-                "-Cllvm-args=-min-jump-table-entries=8",
-            ])
+            .arg("--")
+            .args(firmware_llvm_args())
             .status()
             .expect("run cargo rustc for bootloader firmware");
         assert!(status.success(), "failed to build {name}");

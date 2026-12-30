@@ -1,5 +1,7 @@
 use super::*;
-use crate::strategies::{arb_board, arb_brightness, arb_footpad_state, arb_percent};
+use crate::strategies::{arb_brightness, arb_footpad_state, arb_percent};
+use crate::{Decivolts, RefloatState};
+use core::num::NonZeroU8;
 use proptest::prelude::*;
 
 fn arb_source() -> impl Strategy<Value = Source> {
@@ -141,7 +143,7 @@ proptest! {
             ((u32::from(intensity) * u32::from(rem)) / 10).max(1) as u8
         };
         prop_assert_eq!(scale_q16_nonzero(intensity, u16::from(rem) * TENTH_Q16), expected_q16);
-        let bar = Brightness::from_raw(Some(LcmBrightness::new(pct, pct, pct))).bar_intensity;
+        let bar = crate::anim::scale_pct_to_u8(pct.get());
         prop_assert_eq!(bar, (u16::from(pct.get()) * 255 / 100) as u8);
     }
 
@@ -165,101 +167,36 @@ proptest! {
     }
 
     #[test]
-    fn display_sequence_matches_independent_model_and_render_into(
-        board in arb_board(),
+    fn headlight_dir_sequence_matches_independent_model(
         frames in prop::collection::vec(arb_telemetry(), 1..40),
     ) {
-        let mut d_render = Display::default();
-        let mut d_into = Display::default();
         let mut d_dir = Display::default();
-        let mut d_hl = Display::default();
-
         let mut model_reverse = false;
-        let mut model_warning = false;
 
         for t in frames {
-            let out = d_render.render(board, &t);
-            let mut dirty = Lights {
-                headlight: Headlight::reverse(Percent::MAX),
-                pixels: [[99; 3]; BAR_PIXELS],
-                alarm: !out.alarm,
-            };
-            d_into.render_into(board, &t, &mut dirty);
-            prop_assert_eq!(dirty, out);
-
             let dir = d_dir.headlight_dir(&t);
-            let hl = d_hl.headlight(&t);
-            prop_assert_eq!(hl, out.headlight);
-
-            let b = t.brightness().unwrap_or(DEFAULT_BRIGHTNESS);
-            let bar_intensity = (u16::from(b.status().get()) * 255 / 100) as u8;
-            let (expected_hl, expected_dir, duty) = match t.motion {
-                Motion::Riding { duty, inverted } => {
+            let expected_dir = match t.motion {
+                Motion::Riding { inverted, .. } => {
                     if t.erpm.unsigned_abs() > DIRECTION_ERPM_DEADBAND {
                         model_reverse = (t.erpm < 0) ^ inverted;
                     }
                     if model_reverse {
-                        (Headlight::reverse(b.riding()), HeadlightDir::Reverse, duty)
+                        HeadlightDir::Reverse
                     } else {
-                        (Headlight::forward(b.riding()), HeadlightDir::Forward, duty)
+                        HeadlightDir::Forward
                     }
                 }
                 Motion::Parked { pitch } => {
                     model_reverse = false;
                     if (76..105).contains(&pitch) {
-                        (Headlight::OFF, HeadlightDir::Off, 0)
+                        HeadlightDir::Off
                     } else {
-                        (Headlight::forward(b.idle()), HeadlightDir::Forward, 0)
+                        HeadlightDir::Forward
                     }
                 }
             };
-            model_warning = duty >= DUTY_ALARM_SET || (model_warning && duty >= DUTY_ALARM_CLEAR);
-            let expected_alarm = t.fault.is_some() || model_warning;
-
-            prop_assert_eq!(out.headlight, expected_hl);
             prop_assert_eq!(dir, expected_dir);
-            prop_assert_eq!(out.alarm, expected_alarm);
-
-            let expected_pixels = if t.fault.is_some() {
-                [[bar_intensity, 0, 0]; BAR_PIXELS]
-            } else if let Motion::Riding { duty: d @ 70.., .. } = t.motion {
-                let count = usize::from(d.min(100) / 10);
-                let color = if d >= 90 { [bar_intensity, 0, 0] } else { [0, bar_intensity, 0] };
-                let mut p = [[0; 3]; BAR_PIXELS];
-                for px in &mut p[..count] {
-                    *px = color;
-                }
-                p
-            } else if let Some(scale) = (!t.pads.is_clear())
-                .then(|| model_fade(t.motion, t.erpm))
-                .flatten()
-                .filter(|&sc| scale_u8(bar_intensity, sc) > 0)
-            {
-                let lvl = scale_u8(bar_intensity, scale);
-                let rgb = match t.source {
-                    Source::Refloat { .. } => [0, lvl, lvl],
-                    Source::Vesc => [0, 0, lvl],
-                };
-                model_footpad_pixels(t.pads, rgb)
-            } else {
-                let pct = board.battery(t.decivolts.get());
-                model_battery_pixels(pct, bar_intensity, matches!(t.motion, Motion::Parked { .. }))
-            };
-            prop_assert_eq!(out.pixels, expected_pixels);
         }
-    }
-
-    #[test]
-    fn status_bar_into_blank_matches_for_percent_without_fault(
-        pct in arb_percent(),
-        mut t in arb_telemetry(),
-    ) {
-        t.fault = None;
-        let mut blank = [[0u8; 3]; BAR_PIXELS];
-        let mut full = [[55u8; 3]; BAR_PIXELS];
-        Display::status_bar_into_blank(pct, &t, &mut blank);
-        Display::status_bar_for_percent(pct, &t, &mut full);
-        prop_assert_eq!(blank, full);
     }
 
     #[test]

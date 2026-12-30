@@ -5,9 +5,6 @@ mod originals;
 #[cfg(test)]
 mod tests;
 
-use core::num::NonZeroU8;
-
-pub(crate) use color::div_by_10;
 use color::rem_by_6;
 pub use color::{
     BAR_PIXELS, ceil_div_by_10, fill_bar, fill_range, hsv_to_rgb, rem_by_10, scale_pct_to_u8,
@@ -165,48 +162,12 @@ pub fn pulse_half(intensity: u8, phase: u8) -> u8 {
     scale_u8(intensity, 128 + (tri_wave(phase) >> 1))
 }
 
-/// Render an ALCM toggle-feedback bar: green when enabled, red when disabled.
-pub fn render_toggle_flash(enabled: bool, intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-    solid_bar(
-        pixels,
-        if enabled {
-            [0, intensity, 0]
-        } else {
-            [intensity, 0, 0]
-        },
-    );
-}
-
-/// Render the ALCM `3R-4G-3B` color split for personal-color category feedback.
-pub fn render_color_split(intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-    for (position, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
-        *pixel = [0; 3];
-        let ch = if position < 3 {
-            0
-        } else if position < 7 {
-            1
-        } else {
-            2
-        };
-        pixel[ch] = intensity;
-    }
-}
-
 /// Decay every channel in place toward zero by ~1/8 per frame (~750 ms at 40 Hz).
 pub fn decay_pixels(pixels: &mut [[u8; 3]; BAR_PIXELS]) {
     for channel in pixels.as_flattened_mut() {
         let v = *channel;
         if v != 0 {
             *channel = v - (v >> 3).max(1);
-        }
-    }
-}
-
-/// Scale every channel of every pixel in place for fade transitions.
-pub fn fade_pixels(pixels: &mut [[u8; 3]; BAR_PIXELS], scale: u8) {
-    for pixel in pixels.iter_mut() {
-        for channel in pixel.iter_mut() {
-            *channel = scale_u8(*channel, scale);
         }
     }
 }
@@ -333,6 +294,8 @@ fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) 
         }
     }
 }
+
+pub(crate) use color::div_by_10;
 
 impl Animator {
     const RNG_SEED: u16 = 0xace1;
@@ -474,23 +437,6 @@ impl Animator {
         }
     }
 
-    /// Render Surfdado `Charge_Flag = 3` solid green-tinted white.
-    pub fn render_fully_charged(&mut self, intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-        solid_bar(
-            pixels,
-            [
-                scale_u8(50, intensity),
-                scale_u8(150, intensity),
-                scale_u8(50, intensity),
-            ],
-        );
-    }
-
-    /// Render the Refloat disabled-state breathing bar.
-    pub fn render_lock_breathe(&mut self, intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-        self.render_effect(Effect::Breathe, 0, intensity, pixels);
-    }
-
     /// Render Surfdado handtest feedback, lighting the pressed half of the bar.
     pub fn render_handtest(
         &mut self,
@@ -507,65 +453,6 @@ impl Animator {
         fill_range(pixels, start, end, [0, intensity, 0]);
     }
 
-    /// Render a pulsing charging progress bar, selecting green, amber, or red by charge.
-    pub fn render_charging(
-        &mut self,
-        percent: crate::Percent,
-        phase: u8,
-        intensity: u8,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        let bounded = percent.get();
-        let count = ceil_div_by_10(bounded);
-        let pulse = pulse_half(intensity, phase);
-        let color = if bounded < 20 {
-            [pulse, 0, 0]
-        } else if bounded < 50 {
-            [pulse, pulse >> 1, 0]
-        } else {
-            [0, pulse, 0]
-        };
-        fill_bar(pixels, count, color);
-    }
-
-    /// Render a fault-code blink followed by a red fault bar.
-    pub fn render_fault_bar(
-        &mut self,
-        fault_code: NonZeroU8,
-        phase: u8,
-        intensity: u8,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        let blink = (phase >> 5) & 1 == 0;
-        let count = fault_code.get().min(10);
-        fill_bar(
-            pixels,
-            count,
-            if blink {
-                [intensity, 0, 0]
-            } else {
-                [intensity >> 2, 0, 0]
-            },
-        );
-    }
-
-    /// Preview one of four brightness presets as a bar.
-    pub fn render_preset_preview(
-        &mut self,
-        preset: crate::prefs::HeadlightPreset,
-        intensity: u8,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        use crate::prefs::HeadlightPreset;
-        let count = match preset {
-            HeadlightPreset::Full => 2,
-            HeadlightPreset::Bright => 4,
-            HeadlightPreset::Medium => 7,
-            HeadlightPreset::Dim => 10,
-        };
-        fill_bar(pixels, count, [intensity; 3]);
-    }
-
     /// Render a compact category/value marker for the local configuration menu.
     pub fn render_menu_bar(
         &mut self,
@@ -578,16 +465,5 @@ impl Animator {
         let count = ceil_div_by_10(value.get());
         let color = hsv_to_rgb(hue.wrapping_add(category.wrapping_mul(32)), intensity);
         fill_bar(pixels, count, color);
-    }
-
-    /// Render a red critical-battery pulse spanning 10%..=100% of `intensity`.
-    pub fn render_critical_battery_pulse(
-        &mut self,
-        phase: u8,
-        intensity: u8,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        let pulse = scale_u8(intensity, 26 + scale_u8(229, tri_wave(phase)));
-        solid_bar(pixels, [pulse, 0, 0]);
     }
 }

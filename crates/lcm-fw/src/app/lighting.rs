@@ -2,8 +2,6 @@
 //! fade-to-black transitions, and startup/charging/flywheel/handtest policies.
 
 use core::num::NonZeroU32;
-#[cfg(test)]
-use lcm_core::LcmBrightness;
 use lcm_core::{
     Display, FootpadState, Headlight, HeadlightDir, Motion, Percent, Source, Telemetry,
     anim::{
@@ -96,19 +94,20 @@ impl PackedSpan {
 
 /// Owns display history, pixel animator, 4-factor headlight fader, per-channel
 /// brightness arbitration, board-agnostic VESC SoC, timers, and pixel buffer.
+#[repr(C)]
 pub(super) struct Lighting {
-    fader: HeadlightFader<HEADLIGHT_RAMP_STEP>,
-    display: Display,
-    animator: Animator,
-    brightness: BrightnessTracker,
-    battery: BatterySoc,
-    display_dir: Option<HeadlightDir>,
     boot_ms_elapsed: u16,
     toggle_flash_ms: u16,
     low_batt_timer_ms: u16,
+    battery: BatterySoc,
+    display_dir: Option<HeadlightDir>,
     toggle_flash_enabled: bool,
     preview_effect: Option<Effect>,
     preview_hue: Option<u8>,
+    brightness: BrightnessTracker,
+    display: Display,
+    animator: Animator,
+    fader: HeadlightFader<HEADLIGHT_RAMP_STEP>,
     pixels: [[u8; 3]; BAR_PIXELS],
 }
 
@@ -581,18 +580,13 @@ impl Lighting {
     }
 
     #[cfg(test)]
-    pub(super) const fn brightness(&self) -> Option<LcmBrightness> {
-        self.brightness.brightness()
-    }
-
-    #[cfg(test)]
     pub(super) const fn effective_headlight(&self, saved: Percent, safe: bool) -> Percent {
         self.brightness.effective_headlight(saved, safe)
     }
 
     #[cfg(test)]
-    pub(super) const fn baseline(&self) -> Option<LcmBrightness> {
-        self.brightness.baseline()
+    pub(super) const fn effective_status(&self, saved: Percent) -> Percent {
+        self.brightness.effective_status(saved)
     }
 
     #[cfg(test)]

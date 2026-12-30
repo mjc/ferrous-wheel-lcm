@@ -5,8 +5,8 @@
 //! of truth for chip addresses, register offsets, and safety bitmasks.
 //!
 //! Bare-metal `thumbv6m-none-eabi` firmware additionally gets the `hal`
-//! peripheral drivers (backed by `cortex-m`, `embedded-hal` 1.0, and
-//! `embedded-io`) and the `boot_image!` startup macro.
+//! peripheral drivers (backed by `cortex-m` and `embedded-hal` 1.0) and the
+//! `boot_image!` startup macro.
 
 #![no_std]
 #![deny(warnings, clippy::pedantic)]

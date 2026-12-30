@@ -35,15 +35,21 @@ pub fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
     let region = div_by_43(hue);
     let remainder = hue - region * 43;
     let ramp = remainder.wrapping_mul(6);
-    let rising = scale_u8(val, ramp);
-    let falling = scale_u8(val, u8::MAX - ramp);
+    let mid = scale_u8(
+        val,
+        if region & 1 == 0 {
+            ramp
+        } else {
+            u8::MAX - ramp
+        },
+    );
     match region {
-        0 => [val, rising, 0],
-        1 => [falling, val, 0],
-        2 => [0, val, rising],
-        3 => [0, falling, val],
-        4 => [rising, 0, val],
-        _ => [val, 0, falling],
+        0 => [val, mid, 0],
+        1 => [mid, val, 0],
+        2 => [0, val, mid],
+        3 => [0, mid, val],
+        4 => [mid, 0, val],
+        _ => [val, 0, mid],
     }
 }
 

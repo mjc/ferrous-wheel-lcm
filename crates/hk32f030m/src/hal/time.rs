@@ -1,19 +1,16 @@
 //! Cortex-M0 `SysTick` 1 ms timer implementing `embedded-hal::delay::DelayNs`.
 
-use super::clock::Hsi32Clocks;
 pub use crate::regs::SysTickReload;
 use cortex_m::peripheral::SYST;
 use embedded_hal::delay::DelayNs;
 
 const SYST_CSR_COUNTFLAG: u32 = 1 << 16;
-const SYST_CSR_ENABLE_PROCESSOR_CLK: u32 = (1 << 2) | (1 << 0);
 
 /// Zero-sized capability proving `SysTick` is configured for a 1 kHz (1 ms)
 /// polling tick at 32 MHz `HCLK`.
 ///
-/// Obtained from [`Hsi32Clocks::start_millisecond_tick`] in a cold-boot loader,
-/// or explicitly via [`Self::inherited`] in a separately linked application
-/// inheriting the loader's configuration.
+/// Obtained via [`BootPeripherals::from_bootloader`](super::clock::BootPeripherals::from_bootloader)
+/// or [`Self::inherited`].
 ///
 /// # Delay semantics
 ///
@@ -34,11 +31,6 @@ const _: () = {
 };
 
 impl MillisecondTick {
-    #[inline]
-    pub(crate) const fn new_unchecked() -> Self {
-        Self { _private: () }
-    }
-
     /// Construct a handle for a 1 ms `SysTick` already initialized by the bootloader.
     ///
     /// # Safety
@@ -114,23 +106,6 @@ impl DelayNs for &MillisecondTick {
     #[inline]
     fn delay_ms(&mut self, ms: u32) {
         self.wait_ms_at_least(ms);
-    }
-}
-
-/// Configure the Cortex-M0 `SysTick` timer with a validated 24-bit [`SysTickReload`]
-/// using the processor clock and no `SysTick` interrupt.
-///
-/// Kept `pub(crate)` so external code cannot silently reconfigure the period
-/// underneath an active [`MillisecondTick`].
-pub(crate) fn init_systick(_clocks: &Hsi32Clocks, reload: SysTickReload) {
-    // SAFETY: single-owner bare-metal initialization of the Cortex-M0 SysTick block.
-    // Disable before updating RVR/CVR per ARMv6-M Architecture Reference Manual B3.3.1.
-    unsafe {
-        let syst = &*SYST::PTR;
-        syst.csr.write(0);
-        syst.rvr.write(reload.raw());
-        syst.cvr.write(0);
-        syst.csr.write(SYST_CSR_ENABLE_PROCESSOR_CLK);
     }
 }
 

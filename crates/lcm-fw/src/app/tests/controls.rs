@@ -304,11 +304,17 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
         Some(remote),
         &[],
     ));
-    let local = app.lighting.brightness();
-    assert_ne!(local, Some(remote));
+    let saved_st = Percent::try_new(20).unwrap();
+    let local_hl = app.lighting.effective_headlight(Percent::MAX, true);
+    assert_eq!(local_hl, lcm_core::prefs::HeadlightPreset::Bright.percent());
+    assert_ne!(local_hl, remote.idle());
+    assert_eq!(app.lighting.effective_status(saved_st), saved_st);
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    assert_eq!(app.lighting.baseline(), Some(remote));
-    assert_eq!(app.lighting.brightness(), local);
+    assert_eq!(
+        app.lighting.effective_headlight(Percent::MAX, true),
+        local_hl
+    );
+    assert_eq!(app.lighting.effective_status(saved_st), saved_st);
     let changed = LcmBrightness::new(
         Percent::try_new(71).unwrap(),
         Percent::try_new(61).unwrap(),
@@ -323,7 +329,15 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
         &[],
     ));
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    assert_eq!(app.lighting.brightness(), Some(changed));
+    assert_eq!(
+        app.lighting.effective_headlight(Percent::MAX, false),
+        changed.riding()
+    );
+    assert_eq!(
+        app.lighting.effective_headlight(Percent::MAX, true),
+        changed.idle()
+    );
+    assert_eq!(app.lighting.effective_status(saved_st), changed.status());
 }
 
 proptest! {

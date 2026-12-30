@@ -3,7 +3,7 @@ pub(crate) mod strategies;
 extern crate std;
 
 use super::*;
-use lcm_core::{Board, Error, Link};
+use lcm_core::{Board, Link};
 use proptest::prelude::*;
 
 const RUN: [u8; 20] = [
@@ -29,62 +29,27 @@ fn final_hold_sample_agrees_with_full_telemetry() {
                 full.request(BOARD);
                 compact.request(BOARD);
                 let mut guard = power::Shutdown::default();
-                guard.sample(false, None);
+                guard.update(false, power::ShutdownEvidence::Missing);
                 for _ in 0..30 {
-                    assert!(!guard.sample_parked(true, true));
+                    assert!(!guard.update(true, power::ShutdownEvidence::Parked));
                 }
-                let expected = full
-                    .receive(&frame)
-                    .map(|reply| guard.sample(true, reply.as_ref()));
+                let expected = full.receive(&frame).map(|reply| {
+                    let ev = if reply
+                        .as_ref()
+                        .is_some_and(lcm_core::Telemetry::is_safe_parked_for_shutdown)
+                    {
+                        power::ShutdownEvidence::Parked
+                    } else {
+                        power::ShutdownEvidence::Unsafe
+                    };
+                    guard.update(true, ev)
+                });
                 assert_eq!(
                     compact.receive_parked(&frame),
                     expected,
                     "flags={flags:#x} rpm={rpm} amps={amps}"
                 );
             }
-        }
-    }
-}
-
-#[test]
-fn timeout_discards_partial_packet() {
-    let mut m = Module::default();
-    m.request(BOARD);
-    for &byte in &RUN[..12] {
-        assert_eq!(m.push(BOARD, byte), Ok(None));
-    }
-    m.request(BOARD);
-    for &byte in &RUN[..19] {
-        assert_eq!(m.push(BOARD, byte), Ok(None));
-    }
-    assert_eq!(
-        m.push(BOARD, 3)
-            .unwrap()
-            .unwrap()
-            .headlight
-            .signed_percent(),
-        -90
-    );
-}
-
-#[test]
-fn bad_lengths_and_crc_do_not_consume_the_slot() {
-    let mut m = Module::default();
-    m.request(BOARD);
-    for len in [0, 80, 255] {
-        assert_eq!(m.push(BOARD, 2), Ok(None));
-        assert_eq!(m.push(BOARD, len), Err(Error::Frame));
-    }
-    let mut broken = RUN;
-    broken[18] ^= 1;
-    for frame in [broken, RUN] {
-        for &byte in &frame[..19] {
-            assert_eq!(m.push(BOARD, byte), Ok(None));
-        }
-        if frame == broken {
-            assert_eq!(m.push(BOARD, 3), Err(Error::Frame));
-        } else {
-            assert!(m.push(BOARD, 3).unwrap().unwrap().alarm);
         }
     }
 }
@@ -121,59 +86,21 @@ proptest! {
         full.request(BOARD);
         compact.request(BOARD);
         let mut guard = power::Shutdown::default();
-        guard.sample(false, None);
+        guard.update(false, power::ShutdownEvidence::Missing);
         for _ in 0..30 {
-            prop_assert!(!guard.sample_parked(true, true));
+            prop_assert!(!guard.update(true, power::ShutdownEvidence::Parked));
         }
-        let expected = full
-            .receive(&frame)
-            .map(|reply| guard.sample(true, reply.as_ref()));
+        let expected = full.receive(&frame).map(|reply| {
+            let ev = if reply
+                .as_ref()
+                .is_some_and(lcm_core::Telemetry::is_safe_parked_for_shutdown)
+            {
+                power::ShutdownEvidence::Parked
+            } else {
+                power::ShutdownEvidence::Unsafe
+            };
+            guard.update(true, ev)
+        });
         prop_assert_eq!(compact.receive_parked(&frame), expected);
-    }
-
-    #[test]
-    fn request_resets_partial_packet_at_any_split(
-        prefix_len in 0usize..RUN.len(),
-    ) {
-        let mut m = Module::default();
-        m.request(BOARD);
-        for &byte in &RUN[..prefix_len] {
-            prop_assert_eq!(m.push(BOARD, byte), Ok(None));
-        }
-        m.request(BOARD);
-        for &byte in &RUN[..19] {
-            prop_assert_eq!(m.push(BOARD, byte), Ok(None));
-        }
-        let lights = m.push(BOARD, 3).unwrap().unwrap();
-        prop_assert_eq!(lights.headlight.signed_percent(), -90);
-    }
-
-    #[test]
-    fn corrupted_crc_or_payload_never_consumes_slot_and_arbitrary_bytes_never_panic(
-        idx in 2usize..19,
-        xor in 1u8..=u8::MAX,
-        garbage in prop::collection::vec(any::<u8>(), 0..=96),
-    ) {
-        let mut m = Module::default();
-        m.request(BOARD);
-        let mut broken = RUN;
-        broken[idx] ^= xor;
-        for &byte in &broken[..19] {
-            prop_assert_eq!(m.push(BOARD, byte), Ok(None));
-        }
-        prop_assert_eq!(m.push(BOARD, 3), Err(Error::Frame));
-
-        // Slot remains open for the subsequent valid frame.
-        for &byte in &RUN[..19] {
-            prop_assert_eq!(m.push(BOARD, byte), Ok(None));
-        }
-        prop_assert!(m.push(BOARD, 3).unwrap().unwrap().alarm);
-
-        // Arbitrary streams never panic.
-        let mut fuzz = Module::default();
-        fuzz.request(BOARD);
-        for byte in garbage {
-            let _ = fuzz.push(BOARD, byte);
-        }
     }
 }

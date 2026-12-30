@@ -5,8 +5,6 @@
 use core::num::NonZeroU16;
 use core::time::Duration;
 
-use lcm_core::Telemetry;
-
 /// Target foreground period, including time spent waiting for UART replies.
 const FRAME: Duration = Duration::from_millis(76);
 /// Nominal foreground period in milliseconds for the board clock.
@@ -231,16 +229,11 @@ impl Shutdown {
     /// (no Refloat/FOB telemetry, or stationary generic VESC fallback with no
     /// active riding guard) qualify for deliberate manual shutdown.
     pub fn update(&mut self, pressed: bool, evidence: ShutdownEvidence) -> bool {
-        self.sample_parked(pressed, evidence != ShutdownEvidence::Unsafe)
-    }
-
-    /// Require a released button followed by 31 fresh parked samples.
-    pub fn sample_parked(&mut self, pressed: bool, parked: bool) -> bool {
         if !pressed {
             self.state = 1;
             return false;
         }
-        if !parked {
+        if evidence == ShutdownEvidence::Unsafe {
             self.state = 0;
             return false;
         }
@@ -252,14 +245,6 @@ impl Shutdown {
         }
         self.state += 1;
         false
-    }
-
-    /// Require a released button followed by 31 fresh parked samples.
-    pub fn sample(&mut self, pressed: bool, t: Option<&Telemetry>) -> bool {
-        self.sample_parked(
-            pressed,
-            t.is_some_and(Telemetry::is_safe_parked_for_shutdown),
-        )
     }
 
     /// Allow an immediate shutdown on a fresh button press while a fault is active.
@@ -353,6 +338,7 @@ pub const COMM_TIMEOUT_MISSES: u8 = 5;
 pub struct CommHealth {
     vesc_ever_alive: bool,
     consecutive_misses: u8,
+    #[cfg(test)]
     silent_since_boot_ms: u32,
 }
 
@@ -364,6 +350,7 @@ impl CommHealth {
         Self {
             vesc_ever_alive: false,
             consecutive_misses: 0,
+            #[cfg(test)]
             silent_since_boot_ms: 0,
         }
     }
@@ -384,9 +371,12 @@ impl CommHealth {
     /// Advance boot-silence time by `dt_ms` while no valid VESC reply has ever arrived.
     #[inline(always)]
     pub fn tick_ms(&mut self, dt_ms: u32) {
+        #[cfg(test)]
         if !self.vesc_ever_alive {
             self.silent_since_boot_ms = self.silent_since_boot_ms.saturating_add(dt_ms);
         }
+        #[cfg(not(test))]
+        let _ = dt_ms;
     }
 
     /// Whether at least one valid VESC reply has been observed since boot.
@@ -404,6 +394,7 @@ impl CommHealth {
     }
 
     /// Milliseconds elapsed since boot with no valid VESC reply (freezes once alive).
+    #[cfg(test)]
     #[inline(always)]
     #[must_use]
     pub const fn silent_since_boot_ms(self) -> u32 {

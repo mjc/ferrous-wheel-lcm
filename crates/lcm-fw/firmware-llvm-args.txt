@@ -1,0 +1,3 @@
+-Cllvm-args=-inline-threshold=40
+-Cllvm-args=-enable-ipra
+-Cllvm-args=-min-jump-table-entries=16

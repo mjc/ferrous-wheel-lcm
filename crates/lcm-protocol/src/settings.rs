@@ -337,27 +337,85 @@ pub fn encode_request_into(request: SettingsRequest, out: &mut [u8; REQUEST_FRAM
     seal_short_frame(out)
 }
 
+/// Three-way outcome of classifying a candidate remote settings request payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodedSettingsRequest {
+    /// Payload is not a 9-byte v1 remote settings request frame.
+    NotSettings,
+    /// Payload matched the settings prefix and version, but `(op, value)` was invalid.
+    InvalidValue {
+        /// Sequence byte echoed in the `InvalidValue` reply.
+        seq: u8,
+    },
+    /// Validated settings request.
+    Valid(SettingsRequest),
+}
+
+/// Classify a candidate settings request payload in a single pass without
+/// re-checking the 6-byte prefix on invalid operands.
+#[must_use]
+pub fn classify_request_payload(payload: &[u8]) -> DecodedSettingsRequest {
+    if payload.len() != REQUEST_PAYLOAD_LEN
+        || payload[0] != FRAME_PREFIX[0]
+        || payload[1] != FRAME_PREFIX[1]
+        || payload[2] != FRAME_PREFIX[2]
+        || payload[3] != FRAME_PREFIX[3]
+        || payload[4] != FRAME_PREFIX[4]
+        || payload[5] != KIND_REQUEST
+    {
+        return DecodedSettingsRequest::NotSettings;
+    }
+    let seq = payload[6];
+    match SettingsAction::from_raw(payload[7], payload[8]) {
+        Some(action) => DecodedSettingsRequest::Valid(SettingsRequest { seq, action }),
+        None => DecodedSettingsRequest::InvalidValue { seq },
+    }
+}
+
 /// Decode a settings request payload (excluding short-frame header and trailer).
 #[must_use]
 pub fn decode_request_payload(payload: &[u8]) -> Option<SettingsRequest> {
-    if payload.len() != REQUEST_PAYLOAD_LEN {
-        return None;
+    match classify_request_payload(payload) {
+        DecodedSettingsRequest::Valid(req) => Some(req),
+        DecodedSettingsRequest::NotSettings | DecodedSettingsRequest::InvalidValue { .. } => None,
     }
-    let mut reader = LeReader::new(payload);
-    if reader.read_array::<5>().ok()? != FRAME_PREFIX || reader.read_u8().ok()? != KIND_REQUEST {
-        return None;
-    }
-    let seq = reader.read_u8().ok()?;
-    let op = reader.read_u8().ok()?;
-    let value = reader.read_u8().ok()?;
-    let action = SettingsAction::from_raw(op, value)?;
-    Some(SettingsRequest { seq, action })
 }
 
 /// Decode a complete short-framed settings request.
 #[must_use]
 pub fn decode_request_frame(frame: &[u8]) -> Option<SettingsRequest> {
     decode_request_payload(parse_short_frame(frame)?)
+}
+
+/// Encode a settings response whose snapshot fields were already validated by
+/// the caller's typed representation (e.g. `lcm_core::prefs::Preferences`).
+///
+/// Trust-boundary callers constructing raw [`SettingsSnapshot`] values should
+/// use [`encode_response_into`] so domain validation runs before framing.
+#[must_use]
+pub fn encode_response_validated_into(
+    response: SettingsResponse,
+    out: &mut [u8; RESPONSE_FRAME_LEN],
+) -> bool {
+    let snap = response.snapshot;
+    let payload = &mut out[2..2 + RESPONSE_PAYLOAD_LEN];
+    payload[0] = FRAME_PREFIX[0];
+    payload[1] = FRAME_PREFIX[1];
+    payload[2] = FRAME_PREFIX[2];
+    payload[3] = FRAME_PREFIX[3];
+    payload[4] = FRAME_PREFIX[4];
+    payload[5] = KIND_RESPONSE;
+    payload[6] = response.seq;
+    payload[7] = response.status.id();
+    payload[8] = snap.guard_flags;
+    payload[9] = snap.pref_flags;
+    payload[10] = snap.headlight_preset;
+    payload[11] = snap.headlight_brightness;
+    payload[12] = snap.idle_effect;
+    payload[13] = snap.ride_effect;
+    payload[14] = snap.duty_alert_pct;
+    payload[15] = snap.personal_color_hue;
+    seal_short_frame(out)
 }
 
 /// Encode a settings response into a complete VESC short frame.
@@ -369,24 +427,7 @@ pub fn encode_response_into(
     if !response.snapshot.is_valid() {
         return false;
     }
-    let snap = response.snapshot;
-    let mut writer = LeWriter::new(&mut out[2..2 + RESPONSE_PAYLOAD_LEN]);
-    if writer.write_bytes(&FRAME_PREFIX).is_err()
-        || writer.write_u8(KIND_RESPONSE).is_err()
-        || writer.write_u8(response.seq).is_err()
-        || writer.write_u8(response.status.id()).is_err()
-        || writer.write_u8(snap.guard_flags).is_err()
-        || writer.write_u8(snap.pref_flags).is_err()
-        || writer.write_u8(snap.headlight_preset).is_err()
-        || writer.write_u8(snap.headlight_brightness).is_err()
-        || writer.write_u8(snap.idle_effect).is_err()
-        || writer.write_u8(snap.ride_effect).is_err()
-        || writer.write_u8(snap.duty_alert_pct).is_err()
-        || writer.write_u8(snap.personal_color_hue).is_err()
-    {
-        return false;
-    }
-    seal_short_frame(out)
+    encode_response_validated_into(response, out)
 }
 
 /// Decode a settings response payload (excluding short-frame header and trailer).
@@ -463,6 +504,20 @@ mod tests {
         let payload = parse_short_frame(&frame).unwrap();
         assert_eq!(decode_response_payload(payload), Some(resp));
         assert_eq!(decode_request_payload(payload), None);
+        assert_eq!(
+            classify_request_payload(payload),
+            DecodedSettingsRequest::NotSettings
+        );
+        let mut bad_req = [0u8; REQUEST_PAYLOAD_LEN];
+        bad_req[..5].copy_from_slice(&FRAME_PREFIX);
+        bad_req[5] = KIND_REQUEST;
+        bad_req[6] = 9;
+        bad_req[7] = SettingsOp::SetDutyAlarm.id();
+        bad_req[8] = 75;
+        assert_eq!(
+            classify_request_payload(&bad_req),
+            DecodedSettingsRequest::InvalidValue { seq: 9 }
+        );
 
         // Legacy 15-byte response payload still decodes with hue defaulted to 0.
         let legacy_payload = &payload[..LEGACY_RESPONSE_PAYLOAD_LEN];

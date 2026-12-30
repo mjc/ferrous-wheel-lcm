@@ -262,11 +262,6 @@ fn battery_curves_match_reference_division_exactly() {
                 "mismatch for {board:?} at {dv} dV"
             );
             assert_eq!(
-                board.battery_curve().percent(dv),
-                reference(series, curve, dv),
-                "curve mismatch for {board:?} at {dv} dV"
-            );
-            assert_eq!(
                 board.cell_mv(dv),
                 u32::from(dv) * 100 / series,
                 "cell_mv mismatch for {board:?} at {dv} dV"
@@ -277,11 +272,6 @@ fn battery_curves_match_reference_division_exactly() {
     for dv in 0..=u16::MAX {
         let expected = u32::from(dv) * 100 / 22;
         assert_eq!(Board::Atom.cell_mv(dv), expected, "22S mismatch at {dv} dV");
-        assert_eq!(
-            Board::Atom.battery_curve().cell_mv(dv),
-            expected,
-            "22S curve mismatch at {dv} dV"
-        );
     }
 }
 
@@ -383,94 +373,48 @@ proptest::proptest! {
             proptest::prop_assert_eq!(full.request(Board::PintV), fast.request(Board::PintV));
         }
     }
-
-    #[test]
-    fn display_render_and_render_into_agree_on_decoded_streams(
-        board_idx in 0usize..7,
-        erpm_seq in proptest::collection::vec(proptest::prelude::any::<i16>(), 1..30),
-        duty_seq in proptest::collection::vec(0u8..=100, 1..30),
-        fault_seq in proptest::collection::vec(0u8..=3, 1..30),
-    ) {
-        let boards = [
-            Board::PintV,
-            Board::Xrv,
-            Board::Gtv,
-            Board::AdvP42a,
-            Board::AdvDg40,
-            Board::Adv2,
-            Board::Atom,
-        ];
-        let board = boards[board_idx];
-        let mut d_ret = lcm_core::Display::default();
-        let mut d_into = lcm_core::Display::default();
-        let mut lights = lcm_core::Lights::default();
-        let len = erpm_seq.len().min(duty_seq.len()).min(fault_seq.len());
-
-        for i in 0..len {
-            let mut body = RUN[2..17].to_vec();
-            body[4] = fault_seq[i];
-            body[5] = duty_seq[i];
-            body[6..8].copy_from_slice(&erpm_seq[i].to_be_bytes());
-            let Reply::Sample(t) = decode(&frame(&body)).expect("valid sample") else {
-                proptest::prop_assert!(false, "expected sample");
-                unreachable!();
-            };
-            let ret = d_ret.render(board, &t);
-            d_into.render_into(board, &t, &mut lights);
-            proptest::prop_assert_eq!(lights, ret);
-        }
-    }
 }
 
 #[test]
-fn reverse_duty_and_alarm_hysteresis() {
+fn reverse_duty_and_headlight_dir() {
     let mut display = lcm_core::Display::default();
     let mut body = RUN[2..17].to_vec();
-    for (level, alarm, count) in [
-        (69, false, 0),
-        (70, false, 7),
-        (89, false, 8),
-        (90, true, 9),
-        (85, true, 8),
-        (84, false, 8),
-        (100, true, 10),
-    ] {
+    let mut pixels = [[0u8; 3]; lcm_core::anim::BAR_PIXELS];
+    for (level, count) in [(69, 0), (70, 7), (89, 8), (90, 9), (100, 10)] {
         body[5] = level;
         let Ok(Reply::Sample(t)) = decode(&frame(&body)) else {
             panic!()
         };
-        let lights = display.render(Board::PintV, &t);
-        assert_eq!(lights.headlight.signed_percent(), -90);
-        assert_eq!(lights.alarm, alarm);
-        assert_eq!(
-            lights.pixels.iter().filter(|&&p| p != [0; 3]).count(),
-            count
-        );
+        assert_eq!(display.headlight_dir(&t), lcm_core::HeadlightDir::Reverse);
+        let pct = Percent::try_new(Board::PintV.battery(t.decivolts.get())).unwrap();
+        lcm_core::Display::status_bar_with_options(pct, &t, 127, 90, None, false, &mut pixels);
+        assert_eq!(pixels.iter().filter(|&&p| p != [0; 3]).count(), count);
     }
 }
 
 #[test]
-fn idle_lift_and_contacts_and_fault() {
+fn idle_lift_and_contacts() {
     let mut display = lcm_core::Display::default();
     let mut body = RUN[2..17].to_vec();
     body[3] = 0x1b;
-    for (pitch, headlight) in [(75, 15), (76, 0), (90, 0), (104, 0), (105, 15)] {
+    let mut pixels = [[0u8; 3]; lcm_core::anim::BAR_PIXELS];
+    for (pitch, dir) in [
+        (75, lcm_core::HeadlightDir::Forward),
+        (76, lcm_core::HeadlightDir::Off),
+        (90, lcm_core::HeadlightDir::Off),
+        (104, lcm_core::HeadlightDir::Off),
+        (105, lcm_core::HeadlightDir::Forward),
+    ] {
         body[5] = pitch;
         let Ok(Reply::Sample(t)) = decode(&frame(&body)) else {
             panic!()
         };
-        let lights = display.render(Board::PintV, &t);
-        assert_eq!(lights.headlight.signed_percent(), headlight);
-        assert_eq!(lights.pixels[..5], [[0, 127, 127]; 5]);
-        assert_eq!(lights.pixels[5..], [[0; 3]; 5]);
+        assert_eq!(display.headlight_dir(&t), dir);
+        let pct = Percent::try_new(Board::PintV.battery(t.decivolts.get())).unwrap();
+        lcm_core::Display::status_bar_with_options(pct, &t, 127, 90, None, false, &mut pixels);
+        assert_eq!(pixels[..5], [[0, 127, 127]; 5]);
+        assert_eq!(pixels[5..], [[0; 3]; 5]);
     }
-    body[4] = 1;
-    let Ok(Reply::Sample(t)) = decode(&frame(&body)) else {
-        panic!()
-    };
-    let lights = display.render(Board::PintV, &t);
-    assert!(lights.alarm);
-    assert_eq!(lights.pixels, [[127, 0, 0]; 10]);
 }
 
 #[test]
@@ -481,9 +425,11 @@ fn low_pack_remains_visible_on_a_quiet_ride() {
     let Ok(Reply::Sample(t)) = decode(&frame(&body)) else {
         panic!()
     };
-    let lights = lcm_core::Display::default().render(Board::PintV, &t);
-    assert_eq!(lights.pixels[0], [127, 0, 0]);
-    assert_eq!(lights.pixels[1..], [[0; 3]; 9]);
+    let mut pixels = [[0u8; 3]; lcm_core::anim::BAR_PIXELS];
+    let pct = Percent::try_new(Board::PintV.battery(t.decivolts.get())).unwrap();
+    lcm_core::Display::status_bar_with_options(pct, &t, 127, 90, None, false, &mut pixels);
+    assert_eq!(pixels[0], [127, 0, 0]);
+    assert_eq!(pixels[1..], [[0; 3]; 9]);
 }
 
 #[test]
@@ -797,37 +743,35 @@ fn external_shutdown_payload_and_flywheel_flag() {
 }
 
 #[test]
-fn render_into_erases_old_pixels_and_clears_alarm_and_direction_on_park() {
+fn status_bar_erases_old_pixels_and_clears_direction_on_park() {
     let Ok(Reply::Sample(mut sample)) = decode(&RUN) else {
         panic!("expected fixture telemetry");
     };
     let mut display = lcm_core::Display::default();
-    let mut lights = lcm_core::Lights::default();
+    let mut pixels = [[9u8; 3]; lcm_core::anim::BAR_PIXELS];
 
-    sample.fault = NonZeroU8::new(1);
-    display.render_into(Board::PintV, &sample, &mut lights);
-    assert_eq!(lights.headlight.signed_percent(), -90);
-    assert!(lights.alarm);
-    assert_eq!(lights.pixels, [[127, 0, 0]; 10]);
-
-    sample.fault = None;
     sample.motion = Motion::Parked { pitch: 0 };
     sample.pads = FootpadState::Right;
-    display.render_into(Board::PintV, &sample, &mut lights);
-    assert_eq!(lights.headlight.signed_percent(), 15);
-    assert!(!lights.alarm);
-    assert_eq!(lights.pixels[..5], [[0; 3]; 5]);
-    assert_eq!(lights.pixels[5..], [[0, 127, 127]; 5]);
+    assert_eq!(
+        display.headlight_dir(&sample),
+        lcm_core::HeadlightDir::Forward
+    );
+    let pct = Percent::try_new(Board::PintV.battery(sample.decivolts.get())).unwrap();
+    lcm_core::Display::status_bar_with_options(pct, &sample, 127, 90, None, false, &mut pixels);
+    assert_eq!(pixels[..5], [[0; 3]; 5]);
+    assert_eq!(pixels[5..], [[0, 127, 127]; 5]);
 
     sample.motion = Motion::Riding {
         duty: 69,
         inverted: false,
     };
     sample.erpm = -100; // At the deadband edge, preserve the direction set while parked.
-    display.render_into(Board::PintV, &sample, &mut lights);
-    assert_eq!(lights.headlight.signed_percent(), 90);
-    assert!(!lights.alarm);
+    assert_eq!(
+        display.headlight_dir(&sample),
+        lcm_core::HeadlightDir::Forward
+    );
     // At |erpm| = 100 (inside the 250 ERPM footpad hold), right pad stays teal while direction holds.
-    assert_eq!(lights.pixels[..5], [[0; 3]; 5]);
-    assert_eq!(lights.pixels[5..], [[0, 127, 127]; 5]);
+    lcm_core::Display::status_bar_with_options(pct, &sample, 127, 90, None, false, &mut pixels);
+    assert_eq!(pixels[..5], [[0; 3]; 5]);
+    assert_eq!(pixels[5..], [[0, 127, 127]; 5]);
 }

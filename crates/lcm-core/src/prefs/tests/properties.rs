@@ -130,11 +130,7 @@ proptest! {
     }
 
     #[test]
-    fn preset_cycle_and_clamped_step_invariants(preset in arb_preset()) {
-        prop_assert_eq!(preset.next().prev(), preset);
-        prop_assert_eq!(preset.prev().next(), preset);
-        prop_assert_eq!(preset.next().next().next().next(), preset);
-
+    fn preset_clamped_step_invariants(preset in arb_preset()) {
         match preset.step_clamped(true) {
             None => prop_assert_eq!(preset, HeadlightPreset::Full),
             Some(brighter) => {
@@ -185,30 +181,10 @@ proptest! {
         effect in arb_effect(),
         preset in arb_preset(),
         duty in arb_duty(),
-        increment in any::<bool>(),
         enabled in any::<bool>(),
         preserve_mask in 0u8..=!RESERVED_FLAGS_MASK,
         bit in (0u8..6).prop_map(|s| 1u8 << s),
     ) {
-        let mut p = prefs;
-        let before_hl = p.headlight_brightness.get();
-        p.step_headlight_brightness(increment);
-        let expected_hl = if increment {
-            before_hl.saturating_add(5).min(100)
-        } else {
-            before_hl.saturating_sub(5)
-        };
-        prop_assert_eq!(p.headlight_brightness.get(), expected_hl);
-
-        let before_st = p.status_brightness.get();
-        p.step_status_brightness(increment);
-        let expected_st = if increment {
-            before_st.saturating_add(5).min(100)
-        } else {
-            before_st.saturating_sub(5)
-        };
-        prop_assert_eq!(p.status_brightness.get(), expected_st);
-
         let mut s = prefs;
         s.set_animation(slot, effect);
         prop_assert_eq!(s.animation(slot), effect);

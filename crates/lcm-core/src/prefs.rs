@@ -16,27 +16,6 @@ const DEFAULT_FLAGS: u8 = Preferences::FLAG_BEEP
     | Preferences::FLAG_DUTY_ALERTS
     | Preferences::FLAG_IDLE_TIMEOUT;
 const RESERVED_FLAGS_MASK: u8 = !(DEFAULT_FLAGS | Preferences::FLAG_ACTIVE_LOW_CHG_SENSE);
-/// Step size used for continuous config-mode brightness adjustment.
-const BRIGHTNESS_STEP_PCT: u8 = 5;
-
-#[inline(always)]
-const fn step_percent(current: Percent, increment: bool) -> Percent {
-    let raw = current.get();
-    let next = if increment {
-        let sum = raw.saturating_add(BRIGHTNESS_STEP_PCT);
-        if sum > Percent::MAX.get() {
-            Percent::MAX.get()
-        } else {
-            sum
-        }
-    } else {
-        raw.saturating_sub(BRIGHTNESS_STEP_PCT)
-    };
-    match Percent::try_new(next) {
-        Some(percent) => percent,
-        None => current,
-    }
-}
 
 wire_enum! {
     /// Headlight brightness presets in EEPROM order.
@@ -55,24 +34,6 @@ wire_enum! {
 }
 
 impl HeadlightPreset {
-    /// Advance one preset, wrapping at the dimmest setting.
-    #[must_use]
-    pub const fn next(self) -> Self {
-        match Self::from_wire_id(self.id().wrapping_add(1) & 3) {
-            Some(preset) => preset,
-            None => Self::Full,
-        }
-    }
-
-    /// Go back one preset, wrapping at full brightness.
-    #[must_use]
-    pub const fn prev(self) -> Self {
-        match Self::from_wire_id(self.id().wrapping_sub(1) & 3) {
-            Some(preset) => preset,
-            None => Self::Full,
-        }
-    }
-
     /// Step brightness one stop without wrapping (`Dim=15%` <-> `Full=100%`).
     ///
     /// Returns `None` when already at the requested end stop.
@@ -350,16 +311,6 @@ impl Preferences {
         self.animations[usize::from(slot.id())] = effect;
     }
 
-    /// Step manual headlight brightness by 5% within `0..=100%`.
-    pub fn step_headlight_brightness(&mut self, increment: bool) {
-        self.headlight_brightness = step_percent(self.headlight_brightness, increment);
-    }
-
-    /// Step status-bar brightness by 5% within `0..=100%`.
-    pub fn step_status_brightness(&mut self, increment: bool) {
-        self.status_brightness = step_percent(self.status_brightness, increment);
-    }
-
     /// Select a headlight preset and synchronize manual headlight brightness.
     #[inline(always)]
     pub fn apply_headlight_preset(&mut self, preset: HeadlightPreset) {
@@ -496,8 +447,6 @@ mod tests {
             let preset = HeadlightPreset::try_from(id).unwrap();
             assert_eq!(u8::from(preset), id);
             assert_eq!(preset.percent().get(), brightness);
-            assert_eq!(preset.next().prev(), preset);
-            assert_eq!(preset.next().id(), (id + 1) % 4);
             let p = Preferences {
                 headlight_preset: preset,
                 ..Preferences::defaults()
@@ -557,40 +506,7 @@ mod tests {
             b = Preferences::defaults().encode();
         }
         assert_eq!(HeadlightPreset::Full.percent().get(), 100);
-        assert_eq!(HeadlightPreset::Full.next().prev(), HeadlightPreset::Full);
-    }
-
-    #[test]
-    fn step_brightness_helpers_move_by_5_and_clamp() {
-        let mut p = Preferences::defaults();
-        assert_eq!(p.headlight_brightness.get(), 100);
-        p.step_headlight_brightness(true);
-        assert_eq!(p.headlight_brightness.get(), 100);
-        p.step_headlight_brightness(false);
-        assert_eq!(p.headlight_brightness.get(), 95);
-        p.headlight_brightness = Percent::try_new(3).unwrap();
-        p.step_headlight_brightness(false);
-        assert_eq!(p.headlight_brightness.get(), 0);
-        p.step_headlight_brightness(false);
-        assert_eq!(p.headlight_brightness.get(), 0);
-        p.headlight_brightness = Percent::try_new(97).unwrap();
-        p.step_headlight_brightness(true);
-        assert_eq!(p.headlight_brightness.get(), 100);
-
-        assert_eq!(p.status_brightness.get(), 20);
-        p.step_status_brightness(true);
-        assert_eq!(p.status_brightness.get(), 25);
-        p.step_status_brightness(false);
-        assert_eq!(p.status_brightness.get(), 20);
-        p.status_brightness = Percent::try_new(2).unwrap();
-        p.step_status_brightness(false);
-        assert_eq!(p.status_brightness.get(), 0);
-        p.status_brightness = Percent::try_new(98).unwrap();
-        p.step_status_brightness(true);
-        assert_eq!(p.status_brightness.get(), 100);
-
         assert_eq!(PREFS_BYTES, 16);
-        assert_eq!(Preferences::decode(&p.encode()), Some(p));
     }
 
     #[cfg(not(target_arch = "arm"))]

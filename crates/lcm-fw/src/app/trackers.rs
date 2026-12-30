@@ -16,7 +16,10 @@ pub(super) const IMU_STALE_MISSES: u8 = 4;
 /// Dwell time at full charge (`>= 99%`) before transitioning to [`ChargeState::Full`].
 const FULL_CHARGE_DWELL_MS: u16 = 2_000;
 /// Interval between single-pip reminders while staying plugged in at full charge (1 hour).
-pub(super) const FULL_CHARGE_REMINDER_MS: u32 = 3_600_000;
+pub(super) const FULL_CHARGE_REMINDER_SECS: u16 = 3_600;
+const FULL_REMIND_TICKS_20MS: u8 = 50;
+#[cfg(not(target_os = "none"))]
+const FULL_REMIND_SUB_MS: u16 = 1_000;
 /// Minimum smoothed pack-voltage drop (`1/64 dV`) from entering `Dozing` before
 /// permitting idle auto-shutdown (`64` requires a sustained `>= 0.2 V` drop with
 /// rounded integer EMA, rejecting `0.1 V` ADC jitter and charger ripple).
@@ -59,6 +62,8 @@ impl VoltageDropWatch {
 const _: () = {
     assert!(TELEMETRY_STALE_MISSES >= 2);
     assert!(IMU_STALE_MISSES >= 2);
+    assert!(FULL_REMIND_TICKS_20MS == 50);
+    assert!(FULL_CHARGE_REMINDER_SECS == 225 << 4);
 };
 
 /// Decoded analog inputs from `ADC1` (`PC4`/`PD3` footpads and `PD2` charge sense).
@@ -88,16 +93,24 @@ pub(super) enum ChargeState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ChargeTracker {
     full_dwell_ms: u16,
+    full_remind_secs: u16,
+    #[cfg(target_os = "none")]
+    full_remind_ticks: u8,
+    #[cfg(not(target_os = "none"))]
+    full_remind_sub_ms: u16,
     state: ChargeState,
-    full_remind_ms: u32,
 }
 
 impl ChargeTracker {
     pub(super) const fn new() -> Self {
         Self {
             full_dwell_ms: 0,
+            full_remind_secs: 0,
+            #[cfg(target_os = "none")]
+            full_remind_ticks: 0,
+            #[cfg(not(target_os = "none"))]
+            full_remind_sub_ms: 0,
             state: ChargeState::None,
-            full_remind_ms: 0,
         }
     }
 
@@ -105,9 +118,44 @@ impl ChargeTracker {
         self.state
     }
 
+    fn reset_reminder(&mut self) {
+        #[cfg(target_os = "none")]
+        {
+            self.full_remind_ticks = 0;
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.full_remind_sub_ms = 0;
+        }
+        self.full_remind_secs = 0;
+    }
+
+    fn tick_reminder(&mut self, _dt_ms: u16) {
+        #[cfg(target_os = "none")]
+        {
+            let ticks = self.full_remind_ticks + 1;
+            if ticks >= FULL_REMIND_TICKS_20MS {
+                self.full_remind_ticks = 0;
+                self.full_remind_secs = self.full_remind_secs.saturating_add(1);
+            } else {
+                self.full_remind_ticks = ticks;
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let sub = self.full_remind_sub_ms + _dt_ms;
+            if sub >= FULL_REMIND_SUB_MS {
+                self.full_remind_sub_ms = sub - FULL_REMIND_SUB_MS;
+                self.full_remind_secs = self.full_remind_secs.saturating_add(1);
+            } else {
+                self.full_remind_sub_ms = sub;
+            }
+        }
+    }
+
     pub(super) fn take_full_reminder(&mut self) -> bool {
-        if self.state == ChargeState::Full && self.full_remind_ms >= FULL_CHARGE_REMINDER_MS {
-            self.full_remind_ms -= FULL_CHARGE_REMINDER_MS;
+        if self.state == ChargeState::Full && self.full_remind_secs >= FULL_CHARGE_REMINDER_SECS {
+            self.full_remind_secs -= FULL_CHARGE_REMINDER_SECS;
             true
         } else {
             false
@@ -133,31 +181,30 @@ impl ChargeTracker {
         };
         if !refloat_charging && !charger_present {
             self.full_dwell_ms = 0;
-            self.full_remind_ms = 0;
+            self.reset_reminder();
             self.state = ChargeState::None;
             return ChargeState::None;
         }
+        let mut entered_full = false;
         if is_full_soc {
             if self.full_dwell_ms < FULL_CHARGE_DWELL_MS {
                 self.full_dwell_ms = self.full_dwell_ms.wrapping_add(dt_ms);
             }
             if self.full_dwell_ms >= FULL_CHARGE_DWELL_MS {
-                if self.state == ChargeState::Full {
-                    self.full_remind_ms = self.full_remind_ms.saturating_add(u32::from(dt_ms));
-                } else {
-                    self.state = ChargeState::Full;
-                    self.full_remind_ms = 0;
-                }
-                return ChargeState::Full;
+                entered_full = true;
             }
         } else {
             self.full_dwell_ms = 0;
         }
         if self.state == ChargeState::Full {
-            self.full_remind_ms = self.full_remind_ms.saturating_add(u32::from(dt_ms));
+            self.tick_reminder(dt_ms);
         } else {
-            self.full_remind_ms = 0;
-            self.state = ChargeState::Charging;
+            self.reset_reminder();
+            self.state = if entered_full {
+                ChargeState::Full
+            } else {
+                ChargeState::Charging
+            };
         }
         self.state
     }

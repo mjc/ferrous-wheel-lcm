@@ -221,7 +221,7 @@ fn display_scene_precedence_and_override_state_advancement() {
         &[],
     ));
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    ref_anim.render_lock_breathe(96, &mut expected);
+    ref_anim.render_effect(Effect::Breathe, 0, 96, &mut expected);
     assert_eq!(p.pixels, expected, "Lock must beat footpads and status-off");
 
     // Verify CriticalBattery renders non-black pulse when parked.
@@ -231,11 +231,12 @@ fn display_scene_precedence_and_override_state_advancement() {
     crit_app.lighting.observe_battery(crit_pct);
     p.reply = Some(parked_frame());
     let _ = crit_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    ref_anim.render_critical_battery_pulse(
-        crit_app.tick,
-        scale_percent(crit_app.store.prefs.status_brightness.get()).max(64),
-        &mut expected,
+    let crit_intensity = scale_percent(crit_app.store.prefs.status_brightness.get()).max(64);
+    let crit_pulse = lcm_core::anim::scale_u8(
+        crit_intensity,
+        26 + lcm_core::anim::scale_u8(229, lcm_core::anim::tri_wave(crit_app.tick)),
     );
+    expected = [[crit_pulse, 0, 0]; BAR_PIXELS];
     assert_eq!(
         p.pixels, expected,
         "CriticalBattery must render non-black pulse"
@@ -244,11 +245,12 @@ fn display_scene_precedence_and_override_state_advancement() {
     // Verify Charging beats CriticalBattery.
     p.reply = Some(charging_frame(460));
     let _ = crit_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    ref_anim.render_charging(
-        crit_pct,
-        crit_app.tick,
-        scale_percent(crit_app.store.prefs.status_brightness.get()).max(128),
+    let chg_intensity = scale_percent(crit_app.store.prefs.status_brightness.get()).max(128);
+    let chg_pulse = lcm_core::anim::pulse_half(chg_intensity, crit_app.tick);
+    lcm_core::anim::fill_bar(
         &mut expected,
+        lcm_core::anim::ceil_div_by_10(crit_pct.get()),
+        [chg_pulse, 0, 0],
     );
     assert_eq!(
         p.pixels, expected,
@@ -261,7 +263,12 @@ fn display_scene_precedence_and_override_state_advancement() {
     p.reply = Some(fault_frame(3));
     let _ = f_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     ref_anim = Animator::new();
-    ref_anim.render_fault_bar(NonZeroU8::new(3).unwrap(), f_app.tick, 255, &mut expected);
+    let fault_rgb = if (f_app.tick >> 5) & 1 == 0 {
+        [255, 0, 0]
+    } else {
+        [63, 0, 0]
+    };
+    lcm_core::anim::fill_bar(&mut expected, 3, fault_rgb);
     assert_eq!(p.pixels, expected, "Fault must render fault bar");
 
     // Handtest beats Fault (Surfdado pulsing amber + outer blue pads).

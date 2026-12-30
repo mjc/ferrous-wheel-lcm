@@ -16,7 +16,7 @@ use lcm_core::{
     is_external_shutdown_payload, prefs::Preferences,
 };
 use lcm_protocol::{
-    settings::{self, SettingsStatus},
+    settings::{self, DecodedSettingsRequest},
     update::ENTER_OTA_FRAME,
 };
 use vesc_protocol::parse_short_frame;
@@ -110,9 +110,6 @@ pub enum PollKind {
     SettingsReply = 4,
 }
 
-// Rust niche-packs ExchangeOutcome<PollKind> into 2 bytes (smaller than ExchangeOutcome<u8>'s 3 bytes!).
-const _: () = assert!(core::mem::size_of::<crate::uart::ExchangeOutcome<PollKind>>() == 2);
-
 /// Actions the board loop must perform after one application tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AppAction {
@@ -150,21 +147,12 @@ pub trait Platform {
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]);
     /// Platform-specific failure when storing a record.
     type WriteError;
-    /// Read one fixed-size image, or return None when storage is unavailable.
-    fn read_eeprom<const N: usize>(&mut self, region: EepromRegion<N>) -> Option<[u8; N]>;
     /// Read one fixed-size image directly into `dst`, returning `false` when storage is unavailable.
     fn read_eeprom_into<const N: usize>(
         &mut self,
         region: EepromRegion<N>,
         dst: &mut [u8; N],
-    ) -> bool {
-        if let Some(bytes) = self.read_eeprom(region) {
-            *dst = bytes;
-            true
-        } else {
-            false
-        }
-    }
+    ) -> bool;
     /// Store a complete image at its validated location.
     ///
     /// # Errors
@@ -195,7 +183,6 @@ pub struct App {
     pending_tone: Option<ToneId>,
     boot_batt_announced: bool,
     last_hold_step: u8,
-    pending_settings: Option<(u8, SettingsStatus)>,
     adc: AdcState,
     imu: ImuTracker,
     idle: IdleTimer,
@@ -205,6 +192,7 @@ pub struct App {
     shutdown: Shutdown,
     button: Button,
     menu: SlotEditor,
+    pending_settings: Option<remote::PendingSettings>,
     store: PrefsStore,
     telemetry: TelemetryTracker,
     lighting: Lighting,
@@ -249,8 +237,18 @@ impl App {
         }
     }
 
+    #[cfg(not(target_os = "none"))]
     pub(crate) fn load_prefs<P: Platform>(&mut self, platform: &mut P) {
-        self.store.load_into(platform);
+        let mut raw = [0u8; lcm_core::prefs::PREFS_BYTES];
+        self.load_prefs_with_buf(platform, &mut raw);
+    }
+
+    pub(crate) fn load_prefs_with_buf<P: Platform>(
+        &mut self,
+        platform: &mut P,
+        buf: &mut [u8; lcm_core::prefs::PREFS_BYTES],
+    ) {
+        self.store.load_into_with_buf(platform, buf);
     }
 
     /// Record the latest decoded `ADC1` footpad and `PD2` charge-sense state.
@@ -315,23 +313,22 @@ impl App {
                 self.bms.trigger_external_shutdown();
                 return AppAction::Continue;
             }
-            if let Some(req) = settings::decode_request_payload(body) {
-                let action = self.observe_settings_slot(kind, platform);
-                if action == AppAction::Continue {
-                    self.handle_settings_request(req, platform);
+            match settings::classify_request_payload(body) {
+                DecodedSettingsRequest::Valid(req) => {
+                    let action = self.observe_settings_slot(kind, platform);
+                    if action == AppAction::Continue {
+                        self.handle_settings_request(req, platform);
+                    }
+                    return action;
                 }
-                return action;
-            }
-            const _: () = assert!(settings::REQUEST_PAYLOAD_LEN == 9);
-            if let &[p0, p1, p2, p3, p4, ver, seq, _, _] = body
-                && [p0, p1, p2, p3, p4] == settings::FRAME_PREFIX
-                && ver == (settings::PROTOCOL_VERSION << 4)
-            {
-                let action = self.observe_settings_slot(kind, platform);
-                if action == AppAction::Continue {
-                    self.queue_settings_reply(seq, SettingsStatus::InvalidValue);
+                DecodedSettingsRequest::InvalidValue { seq } => {
+                    let action = self.observe_settings_slot(kind, platform);
+                    if action == AppAction::Continue {
+                        self.queue_invalid_settings_reply(seq);
+                    }
+                    return action;
                 }
-                return action;
+                DecodedSettingsRequest::NotSettings => {}
             }
         }
         self.apply_poll_result(kind, payload, platform)
@@ -449,6 +446,9 @@ impl App {
         }
 
         let ext_active = self.bms.tick_external_shutdown_ms(1);
+        #[cfg(target_os = "none")]
+        self.handle_button_and_slots(sample, input);
+        #[cfg(not(target_os = "none"))]
         self.handle_button_and_slots(sample, input, 1);
 
         let mode = self.current_idle_mode();
@@ -730,8 +730,25 @@ impl App {
         AppAction::Shutdown
     }
 
+    #[cfg(target_os = "none")]
+    #[inline(never)]
+    fn handle_button_and_slots(&mut self, sample: ButtonSample, input: FreshInput) {
+        self.handle_button_and_slots_with_dt(sample, input, 1);
+    }
+
+    #[cfg(not(target_os = "none"))]
     #[inline(never)]
     fn handle_button_and_slots(&mut self, sample: ButtonSample, input: FreshInput, dt_ms: u16) {
+        self.handle_button_and_slots_with_dt(sample, input, dt_ms);
+    }
+
+    #[inline(always)]
+    fn handle_button_and_slots_with_dt(
+        &mut self,
+        sample: ButtonSample,
+        input: FreshInput,
+        dt_ms: u16,
+    ) {
         if input.locked() {
             if sample.click != 0 {
                 self.pending_tone = Some(ToneId::LockInhibited);

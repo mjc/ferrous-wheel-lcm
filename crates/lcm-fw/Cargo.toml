@@ -16,9 +16,6 @@ lcm-protocol = { path = "../lcm-protocol" }
 vesc-protocol = { workspace = true }
 vesc-math = { workspace = true }
 
-[target.'cfg(target_os = "none")'.dependencies]
-embedded-io = { version = "0.7", default-features = false }
-
 [target.'cfg(not(target_os = "none"))'.dependencies]
 unicorn-engine = { version = "2.1.5", default-features = false, features = ["arch_arm", "dynamic_linkage"], optional = true }
 
@@ -29,12 +26,6 @@ refloat-protocol = { workspace = true }
 [features]
 default = []
 emulator = ["dep:unicorn-engine"]
-
-[[bin]]
-name = "lcm-size"
-path = "src/bin/lcm-size.rs"
-test = false
-bench = false
 
 [[bin]]
 name = "lcm-bootloader"

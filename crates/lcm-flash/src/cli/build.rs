@@ -15,6 +15,14 @@ use std::{
 mod elf;
 
 const TARGET: &str = "thumbv6m-none-eabi";
+const FIRMWARE_LLVM_ARGS: &str = include_str!("../../../lcm-fw/firmware-llvm-args.txt");
+
+fn firmware_llvm_args() -> impl Iterator<Item = &'static str> {
+    FIRMWARE_LLVM_ARGS
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+}
 
 // Image IDs are non-zero integers on the wire. Only named releases have a
 // separate display label, so existing custom image numbers stay unambiguous.
@@ -101,26 +109,44 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
 pub(crate) fn run_size() -> Result<()> {
     let root = workspace_root()?;
     let target_dir = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref());
-    let elf = target_dir.join(TARGET).join("release/lcm-size");
-    eprintln!("Checking universal LCM budget");
-    run(Command::new(cargo_program())
-        .current_dir(&root)
-        .args([
-            "build",
-            "--locked",
-            "--release",
-            "-p",
-            "lcm-fw",
-            "--bin",
-            "lcm-size",
-            "--target",
-            TARGET,
-            "--target-dir",
-        ])
-        .arg(&target_dir))?;
-    run(Command::new("arm-none-eabi-size")
-        .current_dir(&root)
-        .arg(&elf))?;
+    let release = target_dir.join(TARGET).join("release");
+    let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
+    let mut rows = Vec::new();
+    for (bin, region, budget) in [
+        ("lcm-bootloader", FLASH_BASE..APP_BASE, BOOTLOADER_SIZE),
+        (
+            "lcm-app",
+            APP_BASE..APP_BASE + APP_BODY_SIZE_U32,
+            usize::try_from(APP_BODY_SIZE_U32)?,
+        ),
+    ] {
+        build_binary(&root, &target_dir, bin)?;
+        let elf = release.join(bin);
+        let ramcode = elf::audit(&elf, region)?;
+        let bin_path = release.join(format!("{bin}.bin"));
+        run(Command::new("arm-none-eabi-objcopy")
+            .args(["-O", "binary"])
+            .arg(&elf)
+            .arg(&bin_path))?;
+        let flash = fs::metadata(&bin_path)
+            .with_context(|| format!("stat {}", bin_path.display()))?
+            .len();
+        let flash = usize::try_from(flash)?;
+        ensure!(
+            flash <= budget,
+            "{bin} ({flash} B) exceeds flash budget ({budget} B)"
+        );
+        rows.push((
+            format!("{bin} (/ {budget} B)"),
+            flash,
+            ramcode,
+            sram - ramcode,
+        ));
+        run(Command::new("arm-none-eabi-size")
+            .current_dir(&root)
+            .arg(&elf))?;
+    }
+    print_budget_table(&rows);
     Ok(())
 }
 
@@ -140,12 +166,8 @@ fn build_binary(root: &Path, target_dir: &Path, bin: &str) -> Result<()> {
             "--target-dir",
         ])
         .arg(target_dir)
-        .args([
-            "--",
-            "-Cllvm-args=-inline-threshold=40",
-            "-Cllvm-args=-enable-ipra",
-            "-Cllvm-args=-min-jump-table-entries=8",
-        ]))
+        .arg("--")
+        .args(firmware_llvm_args()))
 }
 
 fn print_budget_table(rows: &[(String, usize, usize, usize)]) {

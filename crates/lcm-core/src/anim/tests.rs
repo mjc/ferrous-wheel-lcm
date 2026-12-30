@@ -1,7 +1,6 @@
 use super::color::{div_by_10, div_by_43, rem_by_6, rem_by_10, rem_by_18};
 use super::*;
 use crate::FootpadState;
-use core::num::NonZeroU8;
 
 #[test]
 fn every_effect_renders_and_advances_phase() {
@@ -34,25 +33,12 @@ fn special_patterns_clamp_and_respect_pixel_bounds() {
     a.render_handtest(FootpadState::Left, 40, &mut p);
     assert!(p[..5].iter().all(|v| *v == [0, 40, 0]));
     assert!(p[5..].iter().all(|v| *v == [0; 3]));
-    a.render_charging(crate::Percent::MAX, 255, 100, &mut p);
-    assert!(
-        p.iter()
-            .all(|v| v[0] == 0 && v[1] > 0 && v[1] <= 100 && v[2] == 0)
-    );
-    a.render_preset_preview(crate::prefs::HeadlightPreset::Full, 50, &mut p);
-    assert_eq!(p.iter().filter(|v| **v != [0; 3]).count(), 2);
-    a.render_fault_bar(NonZeroU8::new(255).unwrap(), 0, 80, &mut p);
-    assert!(p.iter().all(|v| *v == [80, 0, 0]));
-    a.render_critical_battery_pulse(0, 0, &mut p);
-    assert_eq!(p, [[0; 3]; BAR_PIXELS]);
 }
 
 #[test]
 fn remaining_overrides_render_the_requested_ranges() {
     let mut a = Animator::new();
     let mut p = [[0; 3]; BAR_PIXELS];
-    a.render_lock_breathe(255, &mut p);
-    assert_eq!(a.phase(), 1);
     a.render_menu_bar(2, crate::Percent::MAX, 0, 100, &mut p);
     assert!(p.iter().all(|pixel| *pixel != [0; 3]));
 }
@@ -325,34 +311,6 @@ fn special_surfdado_and_alcm_renderers_match_spec() {
     a.render_handtest_idle(FootpadState::Both, 0, 100, &mut p);
     assert_eq!(p[0], [0, 0, 100]);
     assert_eq!(p[9], [0, 0, 100]);
-
-    // Fully charged is solid green-tinted white.
-    a.render_fully_charged(255, &mut p);
-    assert_eq!(p, [[50, 150, 50]; BAR_PIXELS]);
-
-    // Toggle flash is green when enabled and red when disabled.
-    render_toggle_flash(true, 80, &mut p);
-    assert_eq!(p, [[0, 80, 0]; BAR_PIXELS]);
-    render_toggle_flash(false, 80, &mut p);
-    assert_eq!(p, [[80, 0, 0]; BAR_PIXELS]);
-
-    // Color split is 3R-4G-3B.
-    render_color_split(60, &mut p);
-    assert!(p[..3].iter().all(|px| *px == [60, 0, 0]));
-    assert!(p[3..7].iter().all(|px| *px == [0, 60, 0]));
-    assert!(p[7..].iter().all(|px| *px == [0, 0, 60]));
-
-    // fade_pixels scales every channel in place.
-    fade_pixels(&mut p, 255);
-    assert_eq!(p[0], [60, 0, 0]);
-    fade_pixels(&mut p, 128);
-    assert_eq!(p[0], [scale_u8(60, 128), 0, 0]);
-    fade_pixels(&mut p, 0);
-    assert_eq!(p, [[0; 3]; BAR_PIXELS]);
-
-    // Critical battery pulse stays visible at phase 0 when intensity > 0.
-    a.render_critical_battery_pulse(0, 100, &mut p);
-    assert!(p.iter().all(|px| px[0] > 0 && px[1] == 0 && px[2] == 0));
 }
 
 #[cfg(not(target_arch = "arm"))]

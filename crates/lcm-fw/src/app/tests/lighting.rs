@@ -17,13 +17,11 @@ fn preview_and_output_paths_drive_buzzer_led_and_refloat_charging_display() {
     app.store
         .prefs
         .set_flag(Preferences::FLAG_STATUS_LEDS, true);
-    app.buzzer.step(
-        0,
-        app.store.prefs.duty_alert_pct,
-        false,
-        false,
-        Some(ToneId::MuteOn),
-    );
+    app.buzzer.step_10ms(BuzzerInput {
+        duty_alert_pct: app.store.prefs.duty_alert_pct,
+        trigger: Some(ToneId::MuteOn),
+        ..BuzzerInput::default()
+    });
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert!(p.pixels.iter().any(|pixel| *pixel != [0; 3]));
     assert!(p.buzz);
@@ -53,17 +51,19 @@ proptest! {
             ..Mock::default()
         };
         let mut app = App::new(&mut p);
+        let saved_pct = Percent::try_new(saved).unwrap();
+        let saved_st = Percent::try_new(20).unwrap();
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         // First observation records baseline without populating active overrides.
-        prop_assert_eq!(app.lighting.baseline(), Some(brightness));
-        prop_assert_eq!(app.lighting.brightness(), None);
+        prop_assert_eq!(app.lighting.effective_headlight(saved_pct, safe), saved_pct);
+        prop_assert_eq!(app.lighting.effective_status(saved_st), saved_st);
 
         // Local override holds while remote baseline repeats, and clears on any remote change.
-        let local = Percent::try_new(saved).unwrap();
+        let local = saved_pct;
         app.lighting.set_local_headlight(local);
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-        prop_assert_eq!(app.lighting.baseline(), Some(brightness));
-        prop_assert_eq!(app.lighting.effective_headlight(local, safe), local);
+        prop_assert_eq!(app.lighting.effective_headlight(Percent::MAX, safe), local);
+        prop_assert_eq!(app.lighting.effective_status(saved_st), saved_st);
 
         p.reply = Some(refloat_frame(
             lcm_core::RefloatState::FaultStartup,
@@ -74,28 +74,26 @@ proptest! {
             &[],
         ));
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-        prop_assert_eq!(app.lighting.baseline(), Some(changed));
-        if changed.riding() != brightness.riding()
-            && changed.idle() != brightness.idle()
-            && changed.status() != brightness.status()
-        {
-            prop_assert_eq!(app.lighting.brightness(), Some(changed));
+        let expected_riding = if changed.riding() != brightness.riding() {
+            changed.riding()
         } else {
-            let expected_riding = if changed.riding() != brightness.riding() {
-                changed.riding()
-            } else {
-                local
-            };
-            let expected_idle = if changed.idle() != brightness.idle() {
-                changed.idle()
-            } else {
-                local
-            };
-            prop_assert_eq!(
-                app.lighting.effective_headlight(local, safe),
-                if safe { expected_idle } else { expected_riding }
-            );
-        }
+            local
+        };
+        let expected_idle = if changed.idle() != brightness.idle() {
+            changed.idle()
+        } else {
+            local
+        };
+        let expected_status = if changed.status() != brightness.status() {
+            changed.status()
+        } else {
+            saved_st
+        };
+        prop_assert_eq!(
+            app.lighting.effective_headlight(Percent::MAX, safe),
+            if safe { expected_idle } else { expected_riding }
+        );
+        prop_assert_eq!(app.lighting.effective_status(saved_st), expected_status);
     }
 }
 #[test]
@@ -157,9 +155,13 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
     let mut parked = safe_telemetry();
     parked.decivolts = lcm_core::Decivolts::try_new(560).unwrap();
     let mut expected_battery = [[0; 3]; BAR_PIXELS];
-    Display::status_bar_for_percent(
+    Display::status_bar_with_options(
         Percent::try_new(55).unwrap(),
         &parked,
+        scale_percent(app.store.prefs.status_brightness.get()),
+        app.store.prefs.duty_alert_pct.get(),
+        None,
+        true,
         &mut expected_battery,
     );
     for _ in 0..8 {
@@ -177,7 +179,15 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
     let mut with_pad = safe_telemetry();
     with_pad.pads = FootpadState::Left;
     let mut expected_pad = [[0; 3]; BAR_PIXELS];
-    Display::status_bar_for_percent(Percent::try_new(55).unwrap(), &with_pad, &mut expected_pad);
+    Display::status_bar_with_options(
+        Percent::try_new(55).unwrap(),
+        &with_pad,
+        scale_percent(app.store.prefs.status_brightness.get()),
+        app.store.prefs.duty_alert_pct.get(),
+        None,
+        true,
+        &mut expected_pad,
+    );
     p.reply = Some(refloat_frame(
         lcm_core::RefloatState::FaultStartup,
         FootpadState::Left,
@@ -267,7 +277,15 @@ proptest! {
         prop_assert_eq!(p_a.pixels, p_b.pixels);
 
         let mut expected = [[0; 3]; lcm_core::anim::BAR_PIXELS];
-        Display::status_bar_for_percent(soc, &parked_a, &mut expected);
+        Display::status_bar_with_options(
+            soc,
+            &parked_a,
+            scale_percent(prefs.status_brightness.get()),
+            prefs.duty_alert_pct.get(),
+            None,
+            true,
+            &mut expected,
+        );
         prop_assert_eq!(p_a.pixels, expected);
     }
 }
