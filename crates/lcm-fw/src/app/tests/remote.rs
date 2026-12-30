@@ -941,3 +941,173 @@ fn consecutive_displaced_refloat_probes_do_not_enter_vesc_fallback() {
     assert_eq!(kind, PollKind::Telemetry);
     assert_ne!(next_tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
 }
+
+#[test]
+fn consecutive_settings_requests_age_freshness_raise_comm_fault_and_allow_shutdown() {
+    use lcm_protocol::settings::{self, SettingsAction, SettingsStatus};
+
+    let encode_req = |seq: u8, action: SettingsAction| {
+        let mut req_frame = [0u8; settings::REQUEST_FRAME_LEN];
+        assert!(settings::encode_request_into(
+            settings::SettingsRequest { seq, action },
+            &mut req_frame
+        ));
+        req_frame
+    };
+    let take_reply = |app: &mut App| {
+        let mut resp_frame = [0u8; settings::RESPONSE_FRAME_LEN];
+        let len = app
+            .take_settings_reply_into(&mut resp_frame)
+            .expect("settings reply queued");
+        settings::decode_response_payload(parse_short_frame(&resp_frame[..len]).unwrap()).unwrap()
+    };
+
+    // 1. Repeated valid settings requests displacing cmd 51 on PollKind::SettingsReply.
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    assert!(app.telemetry.is_fresh());
+
+    // First settings request on PollKind::Telemetry preserves freshness for normal bridge cadence.
+    let get1 = encode_req(1, SettingsAction::Get);
+    let (_, kind) = app.next_poll_request();
+    assert_eq!(
+        app.observe_frame(kind, Some(&get1), &mut p),
+        AppAction::Continue
+    );
+    let r1 = take_reply(&mut app);
+    assert_eq!(r1.status, SettingsStatus::Ok);
+    assert_ne!(r1.snapshot.guard_flags & settings::GUARD_CAN_WRITE, 0);
+    assert!(app.telemetry.is_fresh());
+
+    // Consecutive request on PollKind::SettingsReply (no cmd 51) ages freshness and blocks writes.
+    let set2 = encode_req(2, SettingsAction::SetSound(false));
+    assert_eq!(
+        app.observe_frame(PollKind::SettingsReply, Some(&set2), &mut p),
+        AppAction::Continue
+    );
+    let r2 = take_reply(&mut app);
+    assert_eq!(r2.status, SettingsStatus::StaleTelemetry);
+    assert_eq!(r2.snapshot.guard_flags & settings::GUARD_TELEMETRY_FRESH, 0);
+    assert!(app.store.prefs.enable_beep());
+    assert!(!app.telemetry.is_fresh());
+    assert!(!app.telemetry.comm_timeout_fault());
+
+    // Four more displaced replies hit the 5-miss comm-timeout fault; 20 total expire cache.
+    for seq in 3u8..=21 {
+        let req = encode_req(seq, SettingsAction::Get);
+        assert_eq!(
+            app.observe_frame(PollKind::SettingsReply, Some(&req), &mut p),
+            AppAction::Continue
+        );
+        let _ = take_reply(&mut app);
+        assert_eq!(app.telemetry.comm_timeout_fault(), seq >= 6);
+    }
+    assert!(app.telemetry.current().is_none());
+
+    // 2. Repeated observe_frame(PollKind::Telemetry, ...) while pending_settings is already queued.
+    let mut p2 = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app2 = App::new(&mut p2);
+    assert_eq!(app2.step(&mut p2, &mut rx), AppAction::Continue);
+    let (_, kind) = app2.next_poll_request();
+    assert_eq!(
+        app2.observe_frame(kind, Some(&get1), &mut p2),
+        AppAction::Continue
+    );
+    assert!(app2.telemetry.is_fresh());
+    assert_eq!(
+        app2.observe_frame(kind, Some(&set2), &mut p2),
+        AppAction::Continue
+    );
+    let r = take_reply(&mut app2);
+    assert_eq!(r.status, SettingsStatus::StaleTelemetry);
+    assert!(app2.store.prefs.enable_beep());
+
+    // 3. Before any VESC reply (so immediate_fault_kill is inactive), a manual hold still
+    // reaches AppAction::Shutdown via Shutdown::update under consecutive settings requests.
+    let mut p3 = Mock::default();
+    let mut app3 = App::new(&mut p3);
+    p3.button = false;
+    assert_eq!(app3.step(&mut p3, &mut rx), AppAction::Continue);
+    p3.button = true;
+    let mut req_buf = [0u8; 24];
+    let get = encode_req(10, SettingsAction::Get);
+    req_buf[..get.len()].copy_from_slice(&get);
+    p3.reply = Some(req_buf);
+    let mut shut_down = false;
+    for _ in 0..40 {
+        if app3.step(&mut p3, &mut rx) == AppAction::Shutdown {
+            shut_down = true;
+            break;
+        }
+    }
+    assert!(
+        shut_down,
+        "manual hold must finish under consecutive settings requests"
+    );
+}
+
+#[test]
+fn malformed_settings_prefix_frames_age_freshness_and_allow_shutdown() {
+    use lcm_protocol::settings;
+
+    let mut bad = [0u8; settings::REQUEST_FRAME_LEN];
+    bad[2..7].copy_from_slice(&settings::FRAME_PREFIX);
+    bad[7] = settings::PROTOCOL_VERSION << 4;
+    bad[8] = 6;
+    bad[9] = settings::SettingsOp::SetDutyAlarm.id();
+    bad[10] = 75;
+    assert!(seal_short_frame(&mut bad));
+    let mut bad_buf = [0u8; 24];
+    bad_buf[..bad.len()].copy_from_slice(&bad);
+
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    assert!(app.telemetry.is_fresh());
+
+    // Repeated malformed prefix frames age freshness, trip comm timeout, and expire cache.
+    p.reply = Some(bad_buf);
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    assert!(app.telemetry.is_fresh());
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    assert!(!app.telemetry.is_fresh());
+    for _ in 0..4 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert!(app.telemetry.comm_timeout_fault());
+    for _ in 0..15 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert!(app.telemetry.current().is_none());
+
+    // Before any VESC reply, a manual hold still completes under malformed prefix frames.
+    let mut p2 = Mock::default();
+    let mut app2 = App::new(&mut p2);
+    p2.button = false;
+    assert_eq!(app2.step(&mut p2, &mut rx), AppAction::Continue);
+    p2.button = true;
+    p2.reply = Some(bad_buf);
+    let mut shut_down = false;
+    for _ in 0..40 {
+        if app2.step(&mut p2, &mut rx) == AppAction::Shutdown {
+            shut_down = true;
+            break;
+        }
+    }
+    assert!(
+        shut_down,
+        "manual hold must finish under malformed settings prefix frames"
+    );
+}

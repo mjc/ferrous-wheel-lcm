@@ -196,7 +196,7 @@ fn deduplicated_classics_and_flip_bar_behave_as_specified() {
 }
 
 #[test]
-fn effect_step_cycles_19_visible_looks_and_skips_retired_ids() {
+fn effect_step_cycles_17_visible_looks_and_skips_retired_ids() {
     let expected = [
         Effect::Off,
         Effect::Solid,
@@ -240,6 +240,20 @@ fn effect_step_cycles_19_visible_looks_and_skips_retired_ids() {
     ] {
         assert!(expected.contains(&retired.next()), "{retired:?}.next()");
         assert!(expected.contains(&retired.prev()), "{retired:?}.prev()");
+    }
+}
+
+#[test]
+fn battery_fallback_scales_uniformly_without_treating_intensity_as_percent() {
+    let mut a = Animator::new();
+    let mut p = [[0; 3]; BAR_PIXELS];
+    for intensity in [1u8, 30, 50, 90, 200] {
+        a.render_effect(Effect::Battery, 0, intensity, &mut p);
+        assert_eq!(
+            p,
+            [hsv_to_rgb(86, intensity); BAR_PIXELS],
+            "intensity {intensity}"
+        );
     }
 }
 

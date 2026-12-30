@@ -312,22 +312,45 @@ impl App {
                 return AppAction::Continue;
             }
             if let Some(req) = settings::decode_request_payload(body) {
-                self.handle_settings_request(req, platform);
-                self.shutdown
-                    .observe_button_without_poll(platform.button_pressed());
-                return AppAction::Continue;
+                let action = self.observe_settings_slot(kind, platform);
+                if action == AppAction::Continue {
+                    self.handle_settings_request(req, platform);
+                }
+                return action;
             }
-            if body.len() == settings::REQUEST_PAYLOAD_LEN
-                && body[..5] == settings::FRAME_PREFIX
-                && body[5] == (settings::PROTOCOL_VERSION << 4)
+            const _: () = assert!(settings::REQUEST_PAYLOAD_LEN == 9);
+            if let &[p0, p1, p2, p3, p4, ver, seq, _, _] = body
+                && [p0, p1, p2, p3, p4] == settings::FRAME_PREFIX
+                && ver == (settings::PROTOCOL_VERSION << 4)
             {
-                self.queue_settings_reply(body[6], SettingsStatus::InvalidValue);
-                self.shutdown
-                    .observe_button_without_poll(platform.button_pressed());
-                return AppAction::Continue;
+                let action = self.observe_settings_slot(kind, platform);
+                if action == AppAction::Continue {
+                    self.queue_settings_reply(seq, SettingsStatus::InvalidValue);
+                }
+                return action;
             }
         }
         self.apply_poll_result(kind, payload, platform)
+    }
+
+    // Normal bridge cadence alternates one settings request with a cmd 51 reply
+    // on PollKind::SettingsReply. Repeated or malformed prefix frames without
+    // fresh telemetry must still age freshness and advance shutdown.
+    fn observe_settings_slot<P: Platform>(
+        &mut self,
+        kind: PollKind,
+        platform: &mut P,
+    ) -> AppAction {
+        if self.pending_settings.is_some()
+            || kind == PollKind::SettingsReply
+            || !self.telemetry.is_fresh()
+        {
+            self.apply_poll_result(PollKind::Telemetry, None, platform)
+        } else {
+            self.shutdown
+                .observe_button_without_poll(platform.button_pressed());
+            AppAction::Continue
+        }
     }
 
     fn apply_poll_result<P: Platform>(
@@ -401,11 +424,10 @@ impl App {
     ) -> AppAction {
         platform.pet_watchdog();
 
-        let raw_pressed = platform.button_pressed();
-        if !raw_pressed {
+        let sample = self.button.sample_ms(platform.button_pressed());
+        if !sample.pressed {
             self.shutdown.observe_button_without_poll(false);
         }
-        let sample = self.button.sample_ms(raw_pressed);
         let input = self.telemetry.fresh_input();
 
         if self.shutdown.immediate_fault_kill(
@@ -443,7 +465,7 @@ impl App {
                 self.lighting.battery_soc().is_full(),
                 u16::from(HEADLIGHT_PERIOD_MS),
             );
-            if self.charge.take_full_reminder() && self.pending_tone.is_none() {
+            if self.pending_tone.is_none() && self.charge.take_full_reminder() {
                 self.pending_tone = Some(ToneId::Ack);
             }
         }
@@ -524,7 +546,7 @@ impl App {
             self.lighting.battery_soc().is_full(),
             dt_ms,
         );
-        if self.charge.take_full_reminder() && self.pending_tone.is_none() {
+        if self.pending_tone.is_none() && self.charge.take_full_reminder() {
             self.pending_tone = Some(ToneId::Ack);
         }
         self.phase = self.tick;

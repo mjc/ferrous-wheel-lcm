@@ -243,6 +243,143 @@ fn full_charge_reminds_once_per_hour_and_resets_when_unplugged() {
 }
 
 #[test]
+fn full_charge_reminder_waits_when_pending_tone_is_occupied() {
+    let mut p = Mock::default();
+    let mut app = App::new(&mut p);
+    app.boot_batt_announced = true;
+    app.store
+        .prefs
+        .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+    app.observe_adc(AdcState {
+        footpads: FootpadState::None,
+        pd2_high: false,
+    });
+    app.lighting.observe_battery(Percent::MAX);
+
+    let ticks_per_hour = crate::app::trackers::FULL_CHARGE_REMINDER_MS / 20;
+    for _ in 0..100 + ticks_per_hour - 1 {
+        let _ = app.charge.update(None, true, true, 20);
+    }
+    assert_eq!(app.charge.state(), ChargeState::Full);
+
+    // Trigger the 20 ms reminder check on a tick where buzzer does not run and pending_tone is full.
+    app.pending_tone = Some(ToneId::Nack);
+    app.headlight_div = Divider::fire_first();
+    app.buzz_div = Divider::new();
+    assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    assert_eq!(app.pending_tone, Some(ToneId::Nack));
+
+    // Call 9 consumes Nack; call 20 runs headlight_div with pending_tone cleared and fires Ack.
+    for _ in 0..20 {
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    }
+    assert_eq!(app.pending_tone, Some(ToneId::Ack));
+    assert!(!app.charge.take_full_reminder());
+
+    // App::step uses the same short-circuit ordering when pending_tone is occupied.
+    let mut step_p = Mock::default();
+    let mut step_app = App::new(&mut step_p);
+    step_app.boot_batt_announced = true;
+    step_app
+        .store
+        .prefs
+        .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+    step_app.observe_adc(AdcState {
+        footpads: FootpadState::None,
+        pd2_high: false,
+    });
+    step_app.lighting.observe_battery(Percent::MAX);
+    for _ in 0..100 + ticks_per_hour - 1 {
+        let _ = step_app.charge.update(None, true, true, 20);
+    }
+    step_app.pending_tone = Some(ToneId::Nack);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    assert_eq!(step_app.step(&mut step_p, &mut rx), AppAction::Continue);
+    step_p.buzz_seen = false;
+    assert_eq!(step_app.step(&mut step_p, &mut rx), AppAction::Continue);
+    assert!(step_p.buzz_seen);
+    assert!(!step_app.charge.take_full_reminder());
+}
+
+#[test]
+fn one_ms_button_glitch_does_not_reset_shutdown_hold_until_debounced_release() {
+    let mut p = Mock::default();
+    let mut app = App::new(&mut p);
+    let parked = parked_frame();
+    let len = usize::from(parked[1]) + SHORT_FRAME_OVERHEAD;
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, Some(&parked[..len]), &mut p),
+        AppAction::Continue
+    );
+
+    // Arm button and shutdown with a debounced release, then press for DEBOUNCE_MS.
+    p.button = false;
+    for _ in 0..crate::input::DEBOUNCE_MS {
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    }
+    p.button = true;
+    for _ in 0..crate::input::DEBOUNCE_MS {
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    }
+
+    // Advance shutdown hold to step 30 (one parked sample short of shutdown).
+    for _ in 0..30 {
+        assert_eq!(
+            app.observe_frame(PollKind::Telemetry, Some(&parked[..len]), &mut p),
+            AppAction::Continue
+        );
+    }
+    assert_eq!(app.shutdown.hold_step(), 30);
+
+    // Contact bounces shorter than DEBOUNCE_MS (1 ms and 4 ms) must not reset the hold.
+    for bounce_ms in [1u8, crate::input::DEBOUNCE_MS - 1] {
+        p.button = false;
+        for _ in 0..bounce_ms {
+            assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+        }
+        p.button = true;
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+        assert_eq!(app.shutdown.hold_step(), 30);
+    }
+
+    // A full debounced release cancels the hold immediately.
+    p.button = false;
+    for _ in 0..crate::input::DEBOUNCE_MS {
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    }
+    assert_eq!(app.shutdown.hold_step(), 0);
+    p.button = true;
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, Some(&parked[..len]), &mut p),
+        AppAction::Continue
+    );
+
+    // Rebuild to step 30, glitch for 1 ms, and confirm the next parked sample shuts down.
+    p.button = false;
+    for _ in 0..crate::input::DEBOUNCE_MS {
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    }
+    p.button = true;
+    for _ in 0..crate::input::DEBOUNCE_MS {
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    }
+    for _ in 0..30 {
+        assert_eq!(
+            app.observe_frame(PollKind::Telemetry, Some(&parked[..len]), &mut p),
+            AppAction::Continue
+        );
+    }
+    p.button = false;
+    assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    p.button = true;
+    assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, Some(&parked[..len]), &mut p),
+        AppAction::Shutdown
+    );
+}
+
+#[test]
 fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
     let mut p = Mock {
         reply: Some(parked_frame()),
