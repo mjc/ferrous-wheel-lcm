@@ -14,7 +14,7 @@ Rectangle {
     property bool connected: VescIf.isPortConnected()
 
     readonly property var cmd: ({
-        status: 0x01,
+        status: 0x01, hello: 0x02,
         updateBegin: 0x30, updatePage: 0x31, updateArm: 0x32,
         updateStatus: 0x33, enterRecovery: 0x34, updateReset: 0x35,
         updateEmbedded: 0x36,
@@ -97,7 +97,7 @@ Rectangle {
         && (!lastApp || live)
         && (settingsBusy
             ? (settingsInFlightKind === "preview" || settingsInFlightKind === "clear")
-            : (!pending || pending === cmd.status || pending === cmd.updateEmbedded))
+            : (!pending || pending === cmd.status || pending === cmd.hello || pending === cmd.updateEmbedded))
 
     function hueRgb(hue) {
         var h = Math.max(0, Math.min(255, Math.round(hue)))
@@ -310,7 +310,7 @@ Rectangle {
     // the displaced reply because it has a different command byte.
     readonly property bool settingsAvailable: !confirming && !demoMode && connected && bridgeReady
         && !busy && bridgeTxState < 2 && !settingsBusy
-        && (!pending || pending === cmd.status || pending === cmd.updateEmbedded)
+        && (!pending || pending === cmd.status || pending === cmd.hello || pending === cmd.updateEmbedded)
     function settingsRead() {
         if (!settingsAvailable) return
         settingsAttempted = true
@@ -512,6 +512,7 @@ Rectangle {
         pending = bytes[0]
         sentAt = Date.now()
         commands.sendCustomAppData(new Uint8Array(bytes).buffer)
+        schedulePoll()
     }
     function startUpload() {
         if (demoMode || busy || settingsBusy || !connected || !bridgeReady || !hasSelection || writeConfirmed || !confirming || bridgeTxState >= 2) return
@@ -682,16 +683,73 @@ Rectangle {
             nextPoll = now + (phase === "waiting" ? 150 : 1000)
             send([cmd.updateStatus])
         } else if (settingsPhase === "polling") {
-            nextPoll = now + 100
+            nextPoll = now + 50
             send([cmd.settingsPoll])
-        } else if (!busy && bridgeReady && !embeddedChecked && !image && !confirming) {
-            send([cmd.updateEmbedded])
         } else if (live && !settingsAttempted && settingsAvailable
                    && !firmwareMenu.visible && !picker.visible && (!image || writeConfirmed)) {
             settingsRead()
         } else if (!busy) {
-            send([cmd.status])
+            var wantSettings = !settingsAttempted && !confirming && !settingsBusy
+                && !firmwareMenu.visible && !picker.visible && (!image || writeConfirmed)
+                && bridgeTxState < 2
+            send(wantSettings ? [cmd.hello, 1] : [cmd.hello])
         }
+    }
+    function helloReply(b, now) {
+        if (b.length !== 18 || b[1] !== 1 || b[8] > 2 || b[9] > 1 || b[14] > 5 || b[17] > 5) {
+            resetLink()
+            linkState = b[1] === 3 ? "UART busy" : "UART unavailable"
+            if (busy) finish("Check the bridge and UART connection.", true)
+            return
+        }
+        var wasBridgeReady = bridgeReady
+        var wasLive = live
+        if (!bridgeReady) listeningSince = now
+        bridgeReady = true
+        if (!embeddedChecked) {
+            embeddedChecked = true
+            embeddedVersion = b[9] === 1 ? u32(b, 10) : 0
+            if (embeddedVersion > 0 && !image && !fileError && !busy) {
+                selectBundle()
+            }
+        }
+        var rxFrames = u32(b, 2)
+        var rxAgeMs = b[6] | (b[7] << 8)
+        var kind = b[8]
+        var app = kind === 1
+        var loader = kind === 2
+        var counterAdvanced = frames >= 0 && rxFrames > frames
+        var recent = rxFrames > 0 && rxAgeMs < 1500
+        var fresh = counterAdvanced || recent
+        frames = rxFrames
+        if (fresh && (app || loader)) lcmSeen = true
+        showInstallHint = !lcmSeen && now - listeningSince >= 3000
+        if (fresh && loader && settingsLoaded && !settingsBusy) resetSettings()
+        if (fresh && app) {
+            var age = recent ? rxAgeMs : 0
+            lastApp = Math.max(1, now - age)
+            ++seenFrames
+        }
+        live = app && lastApp > 0 && now - lastApp < 1500
+        linkState = live ? "LCM connected" : loader && fresh ? "Recovery mode" : "Waiting for LCM"
+        var settingsAck = b[15]
+        var settingsSeqReply = b[16]
+        if (settingsAck === 0 && !settingsBusy && !busy && !confirming) {
+            settingsAttempted = true
+            settingsInFlightKind = ""
+            settingsOp = 0
+            settingsSeq = settingsSeqReply
+            settingsUnsupported = false
+            settingsTimedOut = false
+            settingsPhase = "polling"
+            settingsFailed = false
+            settingsMessage = "Reading…"
+            settingsDeadline = now + 3500
+            nextPoll = now + 50
+            return
+        }
+        // Advance startup handshake steps on the next event-loop turn instead of sleeping 750 ms.
+        if (!wasBridgeReady || (!wasLive && live && !settingsAttempted)) nextPoll = 0
     }
     function statusReply(b, now) {
         if (b.length < 15 || b.length !== 15 + b[14] || b[14] > 64 || b[1] !== 1) {
@@ -809,6 +867,7 @@ Rectangle {
             return
         }
         if (b[0] === cmd.status) return statusReply(b, now)
+        if (b[0] === cmd.hello) return helloReply(b, now)
         if (b[0] === cmd.settingsGet || b[0] === cmd.settingsSet) {
             if (b.length !== 3) {
                 finishSettings("Unexpected settings reply.", true)
@@ -837,7 +896,7 @@ Rectangle {
             settingsSeq = b[2]
             settingsPhase = "polling"
             settingsDeadline = now + 3500
-            nextPoll = now + 100
+            nextPoll = now + 50
             return
         }
         if (b[0] === cmd.settingsCancel) {
@@ -858,7 +917,7 @@ Rectangle {
             if (b[2] !== settingsSeq || b[3] !== settingsOp) return
             var sPhase = b[1]
             if (sPhase === 1 || sPhase === 2) {
-                nextPoll = now + 100
+                nextPoll = now + 50
                 return
             }
             if (sPhase === 5) {
@@ -984,7 +1043,11 @@ Rectangle {
 
     Connections {
         target: root.commands
-        function onCustomAppDataReceived(data) { root.receive(data) }
+        function onCustomAppDataReceived(data) {
+            var wasPending = root.pending
+            root.receive(data)
+            if (wasPending && !root.pending) root.schedulePoll()
+        }
     }
     Connections {
         target: VescIf
@@ -1001,13 +1064,35 @@ Rectangle {
             root.watchingExisting = false
             root.confirming = false
             root.finish(root.busy ? "Connection changed. Reconnect to check the bridge." : "", root.busy)
+            root.schedulePoll()
         }
     }
+    readonly property bool pollingActive: root.connected && !root.demoMode
+        && (root.busy || root.settingsBusy || (root.visible && Qt.application.state === Qt.ApplicationActive))
+    function schedulePoll() {
+        pollTimer.stop()
+        if (!root.pollingActive) return
+        var now = Date.now()
+        var wait = root.pending ? Math.min(250, Math.max(10, root.sentAt + 3000 - now))
+                                : Math.max(0, root.nextPoll - now)
+        if (root.busy) wait = Math.min(wait, Math.max(0, root.deadline - now))
+        if (root.settingsBusy) wait = Math.min(wait, Math.max(0, root.settingsDeadline - now))
+        if (!root.pending && root.live && root.lastApp > 0)
+            wait = Math.min(wait, Math.max(0, root.lastApp + 1500 - now))
+        if (!root.pending && !root.lcmSeen && root.bridgeReady && root.listeningSince > 0
+                && !root.showInstallHint && root.listeningSince + 3000 > now)
+            wait = Math.min(wait, root.listeningSince + 3000 - now)
+        pollTimer.interval = Math.max(0, Math.min(1000, wait))
+        pollTimer.start()
+    }
+    onPollingActiveChanged: schedulePoll()
     Timer {
-        interval: 100
-        repeat: true
-        running: root.connected && !root.demoMode && (root.busy || root.settingsBusy || (root.visible && Qt.application.state === Qt.ApplicationActive))
-        onTriggered: root.tick(Date.now())
+        id: pollTimer
+        repeat: false
+        onTriggered: {
+            root.tick(Date.now())
+            root.schedulePoll()
+        }
     }
     Native.FileDialog {
         id: picker

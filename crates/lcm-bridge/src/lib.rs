@@ -6,6 +6,7 @@
 //!
 //! Host commands over `COMM_CUSTOM_APP_DATA`:
 //! - `0x01`: Bridge status + latest valid VESC frame from LCM
+//! - `0x02`: Compact startup status, embedded version, liveness age, and optional auto-read
 //! - `0x30` through `0x36` upload, verify, monitor, start, clear and arm firmware updates
 //! - `0x40` through `0x43` read, edit, poll and cancel remote LCM settings.
 
@@ -53,10 +54,10 @@ use vescpkg_rs::{
 };
 
 pub use protocol::{
-    CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET, CMD_STATUS,
-    CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE,
-    CMD_UPDATE_RESET, CMD_UPDATE_STATUS, MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState,
-    UartStatus, handle_command,
+    CMD_HELLO, CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET,
+    CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED, CMD_UPDATE_ENTER_OTA,
+    CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, FrameKind, LIVE_FRAME_MAX_AGE_MS,
+    MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState, UartStatus, handle_command,
 };
 pub use state::BridgeState;
 use state::TxAction;
@@ -122,15 +123,17 @@ fn encode_refloat_poll_reply(
 const UART_BAUD_RATE: u32 = 115_200;
 const UART_RX_CHUNK_LEN: usize = 64;
 const WORKER_STACK_BYTES: usize = 2_048;
+const UNAVAILABLE_POLL_INTERVAL_MS: u16 = 50;
 const UNAVAILABLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const UART_RETRY_POLLS: u8 = 20;
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(5);
-const OTA_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const IDLE_POLL_INTERVAL_MS: u16 = 5;
+const OTA_POLL_INTERVAL_MS: u16 = 2;
 
 /// Worker owning `HW_UART_DEV` (`USART3` on `ADV200`) at 115200 8N1.
 pub struct LcmBridgeWorker {
     uart: Option<UartSession>,
     uart_retry_ticks: u8,
+    last_sleep_ms: u16,
 }
 
 impl LcmBridgeWorker {
@@ -258,6 +261,7 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
         Some(Self {
             uart,
             uart_retry_ticks: 0,
+            last_sleep_ms: 0,
         })
     }
 
@@ -267,23 +271,30 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
         fw: &Firmware,
         io: &mut FirmwareEffects,
     ) -> Option<Duration> {
+        let elapsed_ms = self.last_sleep_ms;
         let Some(uart) = self.uart.as_mut() else {
             self.uart_retry_ticks = self.uart_retry_ticks.saturating_add(1);
-            if self.uart_retry_ticks >= UART_RETRY_POLLS {
+            let new_status = if self.uart_retry_ticks >= UART_RETRY_POLLS {
                 self.uart_retry_ticks = 0;
-                if let Ok(baud) = BaudRate::try_new(UART_BAUD_RATE) {
-                    let status = match fw.uart().take_over(baud, UartDuplexMode::FullDuplex) {
+                BaudRate::try_new(UART_BAUD_RATE).ok().map(|baud| {
+                    match fw.uart().take_over(baud, UartDuplexMode::FullDuplex) {
                         Ok(session) => {
                             self.uart = Some(session);
                             UartStatus::Ready
                         }
                         Err(err) => UartStatus::from_error(err),
-                    };
-                    shared.with_lock(io, |state| {
-                        state.set_uart_status(status);
-                    });
+                    }
+                })
+            } else {
+                None
+            };
+            shared.with_lock(io, |state| {
+                state.advance_rx_age_ms(elapsed_ms);
+                if let Some(status) = new_status {
+                    state.set_uart_status(status);
                 }
-            }
+            });
+            self.last_sleep_ms = UNAVAILABLE_POLL_INTERVAL_MS;
             return Some(UNAVAILABLE_POLL_INTERVAL);
         };
 
@@ -293,23 +304,33 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
 
         let mut rx_offset = 0_usize;
         let rx_slice = rx_chunk.get(..rx_n).unwrap_or(&[]);
+        let mut aged = false;
         while rx_offset < rx_n {
             let action = shared.with_lock(io, |state| {
+                if !aged {
+                    state.advance_rx_age_ms(elapsed_ms);
+                    aged = true;
+                }
                 state.process_rx_until_action(rx_slice, &mut rx_offset, &mut tx_buf)
             });
             Self::dispatch_tx_action(uart, shared, *fw, io, action, &mut tx_buf);
         }
 
         let ota_active = shared.with_lock(io, |state| {
+            if !aged {
+                state.advance_rx_age_ms(elapsed_ms);
+            }
             state.tick_settings();
             state.is_ota_active()
         });
 
-        Some(if ota_active {
-            OTA_POLL_INTERVAL
+        let next_ms = if ota_active {
+            OTA_POLL_INTERVAL_MS
         } else {
-            IDLE_POLL_INTERVAL
-        })
+            IDLE_POLL_INTERVAL_MS
+        };
+        self.last_sleep_ms = next_ms;
+        Some(Duration::from_millis(u64::from(next_ms)))
     }
 }
 
@@ -376,6 +397,113 @@ mod support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hello_reports_liveness_age_frame_kind_and_auto_queues_settings() {
+        let mut state = BridgeState::new();
+        state.set_uart_status(UartStatus::Ready);
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+
+        // Fresh bridge has no frames and must not auto-queue settings.
+        let len = handle_command(&mut state, &[CMD_HELLO, 1], &mut reply).unwrap();
+        assert_eq!(len, 18);
+        assert_eq!(reply[0], CMD_HELLO);
+        assert_eq!(reply[1], UartStatus::Ready.id());
+        assert_eq!(u32::from_le_bytes(reply[2..6].try_into().unwrap()), 0);
+        assert_eq!(
+            u16::from_le_bytes(reply[6..8].try_into().unwrap()),
+            u16::MAX
+        );
+        assert_eq!(reply[8], FrameKind::None.id());
+        assert_eq!(reply[15], 0xff);
+        assert!(!state.is_settings_in_flight());
+
+        // Short reply buffer must not auto-queue settings.
+        let mut tiny = [0xa5_u8; 17];
+        assert_eq!(handle_command(&mut state, &[CMD_HELLO, 1], &mut tiny), None);
+        assert!(tiny.iter().all(|&b| b == 0xa5));
+        assert!(!state.is_settings_in_flight());
+
+        // Receiving a valid app poll resets rx_age_ms to 0 and marks FrameKind::App.
+        let poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+        let mut tx = [0_u8; MAX_TX_CHUNK];
+        let mut offset = 0;
+        let _ = state.process_rx_until_action(&poll, &mut offset, &mut tx);
+        state.advance_rx_age_ms(40);
+        assert!(state.is_app_live());
+
+        // Read-only [0x02] reports live state without queueing settings.
+        let len = handle_command(&mut state, &[CMD_HELLO], &mut reply).unwrap();
+        assert_eq!(len, 18);
+        assert_eq!(u32::from_le_bytes(reply[2..6].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(reply[6..8].try_into().unwrap()), 40);
+        assert_eq!(reply[8], FrameKind::App.id());
+        assert_eq!(reply[15], 0xff);
+        assert!(!state.is_settings_in_flight());
+
+        // [0x02, 0x01] queues a fresh settings GET in the same round-trip.
+        let len = handle_command(&mut state, &[CMD_HELLO, 1], &mut reply).unwrap();
+        assert_eq!(len, 18);
+        assert_eq!(reply[15], 0);
+        assert_eq!(reply[16], 1);
+        assert_eq!(reply[17], 1);
+        assert!(state.is_settings_in_flight());
+
+        // Second [0x02, 0x01] reports busy request (2) with the active seq.
+        let len = handle_command(&mut state, &[CMD_HELLO, 1], &mut reply).unwrap();
+        assert_eq!(len, 18);
+        assert_eq!(reply[15], 2);
+        assert_eq!(reply[16], 1);
+
+        // Cancel and let rx_age_ms reach LIVE_FRAME_MAX_AGE_MS: stale frame must not auto-queue.
+        handle_command(&mut state, &[CMD_SETTINGS_CANCEL], &mut reply).unwrap();
+        state.advance_rx_age_ms(LIVE_FRAME_MAX_AGE_MS - 40);
+        assert!(!state.is_app_live());
+        let len = handle_command(&mut state, &[CMD_HELLO, 1], &mut reply).unwrap();
+        assert_eq!(len, 18);
+        assert_eq!(
+            u16::from_le_bytes(reply[6..8].try_into().unwrap()),
+            LIVE_FRAME_MAX_AGE_MS
+        );
+        assert_eq!(reply[15], 0xff);
+        assert!(!state.is_settings_in_flight());
+
+        // Unrecognized valid short frame classifies as FrameKind::None (fail-closed).
+        let unknown_payload = [99_u8, 1, 2];
+        let crc = lcm_protocol::crc(&unknown_payload).to_be_bytes();
+        let unknown = [0x02, 3, 99, 1, 2, crc[0], crc[1], 0x03];
+        offset = 0;
+        let _ = state.process_rx_until_action(&unknown, &mut offset, &mut tx);
+        let len = handle_command(&mut state, &[CMD_HELLO, 1], &mut reply).unwrap();
+        assert_eq!(len, 18);
+        assert_eq!(u16::from_le_bytes(reply[6..8].try_into().unwrap()), 0);
+        assert_eq!(reply[8], FrameKind::None.id());
+        assert_eq!(reply[15], 0xff);
+
+        // Bootloader frame classifies as FrameKind::Loader and does not auto-queue settings.
+        let mut req = [0_u8; update::REQUEST_LEN];
+        req[2..7].copy_from_slice(&update::FRAME_PREFIX);
+        req[8] = 0;
+        req[9..13].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(seal_short_frame(&mut req));
+        offset = 0;
+        let _ = state.process_rx_until_action(&req, &mut offset, &mut tx);
+        let len = handle_command(&mut state, &[CMD_HELLO, 1], &mut reply).unwrap();
+        assert_eq!(len, 18);
+        assert_eq!(reply[8], FrameKind::Loader.id());
+        assert_eq!(reply[15], 0xff);
+
+        // Armed OTA blocks auto-queue with SETTINGS_ACK_BUSY_OTA (1).
+        arm_update_via_commands(&mut state, &support::valid_image(9, 0x5a));
+        offset = 0;
+        let _ = state.process_rx_until_action(&poll, &mut offset, &mut tx);
+        let len = handle_command(&mut state, &[CMD_HELLO, 1], &mut reply).unwrap();
+        assert_eq!(len, 18);
+        assert_eq!(reply[8], FrameKind::App.id());
+        assert_eq!(reply[14], OtaState::Armed.id());
+        assert_eq!(reply[15], 1);
+        assert!(!state.is_settings_in_flight());
+    }
 
     #[test]
     fn bridge_state_fits_the_vesc_lisp_memory_pool_budget() {

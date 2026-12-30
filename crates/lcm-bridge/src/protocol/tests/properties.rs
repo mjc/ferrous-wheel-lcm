@@ -3,8 +3,9 @@ use lcm_protocol::settings::{SettingsSnapshot, SettingsStatus};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
-const KNOWN_OPCODES: [u8; 12] = [
+const KNOWN_OPCODES: [u8; 13] = [
     CMD_STATUS,
+    CMD_HELLO,
     CMD_UPDATE_BEGIN,
     CMD_UPDATE_PAGE,
     CMD_UPDATE_ARM,
@@ -21,6 +22,12 @@ const KNOWN_OPCODES: [u8; 12] = [
 fn zero_arg_command() -> impl Strategy<Value = (u8, Command<'static>)> {
     prop_oneof![
         Just((CMD_STATUS, Command::Status)),
+        Just((
+            CMD_HELLO,
+            Command::Hello {
+                auto_read_settings: false,
+            },
+        )),
         Just((CMD_UPDATE_BEGIN, Command::Update(UpdateCommand::Begin))),
         Just((CMD_UPDATE_STATUS, Command::Update(UpdateCommand::Status))),
         Just((
@@ -38,6 +45,14 @@ fn zero_arg_command() -> impl Strategy<Value = (u8, Command<'static>)> {
             CMD_SETTINGS_CANCEL,
             Command::Settings(SettingsCommand::Cancel),
         )),
+    ]
+}
+
+fn frame_kind_strategy() -> impl Strategy<Value = FrameKind> {
+    prop_oneof![
+        Just(FrameKind::None),
+        Just(FrameKind::App),
+        Just(FrameKind::Loader),
     ]
 }
 
@@ -120,11 +135,18 @@ proptest! {
         prop_assert_eq!(Command::parse(&single), Some(expected));
         let mut extended = std::vec![opcode];
         extended.extend_from_slice(&tail);
-        // CMD_UPDATE_EMBEDDED uniquely accepts [0x36, 0x01].
+        // CMD_UPDATE_EMBEDDED uniquely accepts [0x36, 0x01]; CMD_HELLO accepts [0x02, 0x01].
         if opcode == CMD_UPDATE_EMBEDDED && tail.as_slice() == [EMBEDDED_ACTION_ARM] {
             prop_assert_eq!(
                 Command::parse(&extended),
                 Some(Command::Update(UpdateCommand::ArmEmbedded))
+            );
+        } else if opcode == CMD_HELLO && tail.as_slice() == [HELLO_ACTION_AUTO_SETTINGS] {
+            prop_assert_eq!(
+                Command::parse(&extended),
+                Some(Command::Hello {
+                    auto_read_settings: true,
+                })
             );
         } else {
             prop_assert_eq!(Command::parse(&extended), None);
@@ -327,6 +349,88 @@ proptest! {
                 confirm_version
             );
             prop_assert!(buf[UPDATE_STATUS_LEN..].iter().all(|&b| b == 0xa5));
+        }
+    }
+
+    #[test]
+    fn hello_accepts_only_query_or_auto_settings_action(
+        tail in prop_oneof![Just(std::vec![]), Just(std::vec![1]), vec(any::<u8>(), 1..16)],
+    ) {
+        let mut packet = std::vec![CMD_HELLO];
+        packet.extend_from_slice(&tail);
+        let expected = match tail.as_slice() {
+            [] => Some(Command::Hello {
+                auto_read_settings: false,
+            }),
+            [HELLO_ACTION_AUTO_SETTINGS] => Some(Command::Hello {
+                auto_read_settings: true,
+            }),
+            _ => None,
+        };
+        prop_assert_eq!(Command::parse(&packet), expected);
+    }
+
+    #[test]
+    fn encode_hello_roundtrips_and_preflights(
+        uart_status in uart_status_strategy(),
+        rx_frames in any::<u32>(),
+        rx_age_ms in any::<u16>(),
+        frame_kind in frame_kind_strategy(),
+        ota_state in ota_state_strategy(),
+        embedded_version in proptest::option::of(any::<u32>()),
+        settings_ack in any::<u8>(),
+        settings_seq in any::<u8>(),
+        settings_phase in any::<u8>(),
+        buf_len in 0..=24_usize,
+    ) {
+        let snapshot = HelloSnapshot {
+            uart_status,
+            rx_frames,
+            rx_age_ms,
+            frame_kind,
+            ota_state,
+        };
+        let mut buf = std::vec![0xa5_u8; buf_len];
+        if buf_len < HELLO_LEN {
+            prop_assert_eq!(
+                encode_hello(
+                    &mut buf,
+                    snapshot,
+                    embedded_version,
+                    settings_ack,
+                    settings_seq,
+                    settings_phase
+                ),
+                None
+            );
+            prop_assert!(buf.iter().all(|&b| b == 0xa5));
+        } else {
+            prop_assert_eq!(
+                encode_hello(
+                    &mut buf,
+                    snapshot,
+                    embedded_version,
+                    settings_ack,
+                    settings_seq,
+                    settings_phase
+                ),
+                Some(HELLO_LEN)
+            );
+            prop_assert_eq!(buf[0], CMD_HELLO);
+            prop_assert_eq!(buf[1], uart_status.as_u8());
+            prop_assert_eq!(u32::from_le_bytes(buf[2..6].try_into().unwrap()), rx_frames);
+            prop_assert_eq!(u16::from_le_bytes(buf[6..8].try_into().unwrap()), rx_age_ms);
+            prop_assert_eq!(buf[8], frame_kind.id());
+            prop_assert_eq!(buf[9], u8::from(embedded_version.is_some()));
+            prop_assert_eq!(
+                u32::from_le_bytes(buf[10..14].try_into().unwrap()),
+                embedded_version.unwrap_or(0)
+            );
+            prop_assert_eq!(buf[14], ota_state.as_u8());
+            prop_assert_eq!(buf[15], settings_ack);
+            prop_assert_eq!(buf[16], settings_seq);
+            prop_assert_eq!(buf[17], settings_phase);
+            prop_assert!(buf[HELLO_LEN..].iter().all(|&b| b == 0xa5));
         }
     }
 

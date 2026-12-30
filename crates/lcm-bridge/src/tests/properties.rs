@@ -29,6 +29,8 @@ fn battery_fraction_strategy() -> impl Strategy<Value = f32> {
 fn valid_bridge_commands() -> impl Strategy<Value = (std::vec::Vec<u8>, usize)> {
     prop_oneof![
         Just((std::vec![CMD_STATUS], 15)),
+        Just((std::vec![CMD_HELLO], 18)),
+        Just((std::vec![CMD_HELLO, 1], 18)),
         Just((std::vec![CMD_UPDATE_BEGIN], 2)),
         Just((std::vec![CMD_UPDATE_STATUS], 12)),
         Just((std::vec![CMD_UPDATE_ENTER_OTA], 2)),
@@ -252,6 +254,7 @@ proptest! {
     fn ui_status_replies_never_leak_stale_scratch_bytes(
         cmd in prop_oneof![
             Just(CMD_STATUS),
+            Just(CMD_HELLO),
             Just(CMD_UPDATE_STATUS),
             Just(CMD_SETTINGS_POLL),
             Just(CMD_UPDATE_EMBEDDED),

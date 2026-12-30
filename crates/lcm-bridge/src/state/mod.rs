@@ -13,7 +13,10 @@ use vesc_protocol::ShortFrameDecoder;
 pub(crate) use self::settings_session::SettingsPollSnapshot;
 use self::settings_session::SettingsSession;
 use self::update_session::UpdateSession;
-use crate::protocol::{MAX_CAPTURED_FRAME, MAX_TX_CHUNK, OtaState, PageStatus, UartStatus};
+use crate::protocol::{
+    FrameKind, LIVE_FRAME_MAX_AGE_MS, MAX_CAPTURED_FRAME, MAX_TX_CHUNK, OtaState, PageStatus,
+    UartStatus,
+};
 use crate::staging::{ArmError, SessionGen};
 
 /// Most recently captured valid short VESC frame seen on the LCM UART.
@@ -96,12 +99,24 @@ pub(crate) struct StatusSnapshot<'a> {
     pub(crate) last_frame: &'a [u8],
 }
 
+/// Compact read-only snapshot encoded into `CMD_HELLO`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HelloSnapshot {
+    pub(crate) uart_status: UartStatus,
+    pub(crate) rx_frames: u32,
+    pub(crate) rx_age_ms: u16,
+    pub(crate) frame_kind: FrameKind,
+    pub(crate) ota_state: OtaState,
+}
+
 /// Shared state between the UART polling worker and BLE `COMM_CUSTOM_APP_DATA`.
 pub struct BridgeState {
     uart_status: UartStatus,
     rx_bytes: u32,
     tx_bytes: u32,
     rx_frames: u32,
+    ms_since_frame_rx: u16,
+    last_frame_kind: FrameKind,
     last_frame: CapturedFrame,
     parser: ShortFrameDecoder<MAX_CAPTURED_FRAME>,
     update: UpdateSession,
@@ -125,6 +140,8 @@ impl BridgeState {
             rx_bytes: 0,
             tx_bytes: 0,
             rx_frames: 0,
+            ms_since_frame_rx: u16::MAX,
+            last_frame_kind: FrameKind::None,
             last_frame: CapturedFrame::init_in_place(),
             parser: ShortFrameDecoder::new(),
             update: UpdateSession::init_in_place(),
@@ -141,6 +158,8 @@ impl BridgeState {
             rx_bytes: 0,
             tx_bytes: 0,
             rx_frames: 0,
+            ms_since_frame_rx: u16::MAX,
+            last_frame_kind: FrameKind::None,
             last_frame: CapturedFrame::new(),
             parser: ShortFrameDecoder::new(),
             update: UpdateSession::new(),
@@ -155,11 +174,17 @@ impl BridgeState {
         };
         self.rx_frames = self.rx_frames.wrapping_add(1);
         if !self.last_frame.record(frame) {
+            self.last_frame_kind = FrameKind::None;
+            self.ms_since_frame_rx = 0;
             return TxAction::None;
         }
         let Some(payload) = vesc_protocol::parse_short_frame(self.last_frame.as_slice()) else {
+            self.last_frame_kind = FrameKind::None;
+            self.ms_since_frame_rx = 0;
             return TxAction::None;
         };
+        self.last_frame_kind = classify_frame_kind(payload);
+        self.ms_since_frame_rx = 0;
         // The app drains RX before every request, then listens for just 30 ms.
         // Answer the next CRC-checked GET_VALUES or Refloat poll in this tick.
         if let Some(poll) = classify_app_poll(payload) {
@@ -330,6 +355,16 @@ impl BridgeState {
         self.settings.tick();
     }
 
+    pub(crate) fn advance_rx_age_ms(&mut self, elapsed_ms: u16) {
+        self.ms_since_frame_rx = self.ms_since_frame_rx.saturating_add(elapsed_ms);
+    }
+
+    pub(crate) const fn is_app_live(&self) -> bool {
+        self.rx_frames > 0
+            && self.last_frame_kind.is_app()
+            && self.ms_since_frame_rx < LIVE_FRAME_MAX_AGE_MS
+    }
+
     pub(crate) const fn settings_snapshot(&self) -> SettingsPollSnapshot {
         self.settings.poll_snapshot()
     }
@@ -347,6 +382,29 @@ impl BridgeState {
             last_frame: self.last_frame.as_slice(),
         }
     }
+
+    pub(crate) const fn hello_snapshot(&self) -> HelloSnapshot {
+        HelloSnapshot {
+            uart_status: self.uart_status,
+            rx_frames: self.rx_frames,
+            rx_age_ms: self.ms_since_frame_rx,
+            frame_kind: self.last_frame_kind,
+            ota_state: self.update.snapshot().state,
+        }
+    }
+}
+
+fn classify_frame_kind(payload: &[u8]) -> FrameKind {
+    if lcm_protocol::update::decode_request_payload(payload).is_some() {
+        return FrameKind::Loader;
+    }
+    if classify_app_poll(payload).is_some()
+        || settings::decode_response_payload(payload).is_some()
+        || (payload.len() == 3 && payload.first() == Some(&65))
+    {
+        return FrameKind::App;
+    }
+    FrameKind::None
 }
 
 enum AppPoll {

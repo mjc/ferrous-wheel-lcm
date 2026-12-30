@@ -31,6 +31,24 @@ TestCase {
     function status(n, frame) {
         return [1, 1, 0,0,0,0, 0,0,0,0, n,0,0,0, frame.length].concat(frame)
     }
+    function hello(n, ageMs, kind, embPresent, embVer, otaState, settingsAck, settingsSeq, settingsPhase) {
+        if (ageMs === undefined) ageMs = 40
+        if (kind === undefined) kind = 1
+        if (embPresent === undefined) embPresent = 0
+        if (embVer === undefined) embVer = 0
+        if (otaState === undefined) otaState = 0
+        if (settingsAck === undefined) settingsAck = 0xff
+        if (settingsSeq === undefined) settingsSeq = 0
+        if (settingsPhase === undefined) settingsPhase = 0
+        return [
+            2, 1,
+            n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255,
+            ageMs & 255, (ageMs >> 8) & 255,
+            kind, embPresent,
+            embVer & 255, (embVer >> 8) & 255, (embVer >> 16) & 255, (embVer >> 24) & 255,
+            otaState, settingsAck, settingsSeq, settingsPhase
+        ]
+    }
     function firmware(appVersion) {
         if (appVersion === undefined) appVersion = 19
         var file = new Uint8Array(13824)
@@ -94,8 +112,8 @@ TestCase {
     function test_firmwareUploadArmStatusAndEnter() {
         choose(firmware())
         compare(ui.version, 19)
-        request(1)
-        reply(status(1, poll))
+        request(2)
+        reply(hello(1))
         ui.confirming = true
         ui.startUpload()
         compare(Array.from(request(0x33)), [0x33])
@@ -205,8 +223,8 @@ TestCase {
     }
     function test_updatePreflightWatchAndClearArmedSession() {
         choose(firmware())
-        request(1)
-        reply(status(1, poll))
+        request(2)
+        reply(hello(1))
         // Preflight detects an already-armed session: blocks clobber and offers Watch / Clear.
         ui.confirming = true
         ui.startUpload()
@@ -242,8 +260,8 @@ TestCase {
     }
     function test_confirmAndCancel() {
         choose(firmware())
-        request(1)
-        reply(status(1, poll))
+        request(2)
+        reply(hello(1))
         ui.startUpload()
         verify(!ui.busy)
         var review = findChild(ui, "installOrCancel")
@@ -292,7 +310,7 @@ TestCase {
 
     function test_pageAckMismatch() {
         choose(firmware())
-        request(1); reply(status(1, poll))
+        request(2); reply(hello(1))
         ui.confirming = true
         ui.startUpload()
         request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -303,7 +321,7 @@ TestCase {
     }
     function test_disconnectDuringUpload() {
         choose(firmware())
-        request(1); reply(status(1, poll))
+        request(2); reply(hello(1))
         ui.confirming = true
         ui.startUpload()
         request(0x33)
@@ -324,11 +342,8 @@ TestCase {
 
     function test_fileAcceptedDuringSettingsRead() {
         visible = ui.visible = true
-        request(1); reply(status(1, poll))
-        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
-        request(1); reply(status(2, poll))
-        ui.nextPoll = 0
-        request(0x40)
+        compare(Array.from(request(2)), [2, 1])
+        reply(hello(1, 40, 1, 1, 2, 0, 0, 1, 1))
         // The native dialog can return after a settings request has started.
         var file = firmware(19)
         choose(file)
@@ -337,7 +352,6 @@ TestCase {
         compare(ui.version, 19)
         var review = findChild(ui, "installOrCancel")
         verify(!review.enabled)
-        reply([0x40, 0, 1])
         request(0x42); reply(settingsPollReply(5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
         ui.nextPoll = Date.now() + 2000
         var confirm = findChild(ui, "chooseOrConfirm")
@@ -352,8 +366,7 @@ TestCase {
     }
 
     function stageBundledUpdate() {
-        request(1); reply(status(1, poll))
-        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
+        request(2); reply(hello(1, 40, 1, 1, 2))
         findChild(ui, "installOrCancel").clicked()
         findChild(ui, "chooseOrConfirm").clicked()
         request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -418,28 +431,25 @@ TestCase {
     }
 
     function test_staleArmAckCannotStartAnInstall() {
-        request(1); reply(status(1, poll))
-        request(0x36); reply([0x36, 0])
+        request(2); reply(hello(1))
+        ui.pending = 0x36
+        ui.sentAt = Date.now()
+        reply([0x36, 0])
         verify(!ui.busy && !ui.writeConfirmed)
         compare(VescIf.sent.length, 0)
     }
 
     function test_filePreventsAnAutomaticReadBeforeInstall() {
-        request(1); reply(status(1, poll))
-        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
-        request(1); reply(status(2, poll))
-        ui.nextPoll = 0
         choose(firmware(19))
-        request(1); reply(status(3, poll))
+        compare(Array.from(request(2)), [2])
+        reply(hello(1, 40, 1, 1, 2))
         verify(!ui.settingsBusy && !ui.useEmbedded)
         compare(ui.version, 19)
     }
 
     function test_bundledFirmwareArmAndInstall() {
-        request(1)
-        reply(status(1, poll))
-        compare(Array.from(request(0x36)), [0x36])
-        reply([0x36, 1, 1, 0, 0, 0])
+        request(2)
+        reply(hello(1, 40, 1, 1, 1))
         verify(ui.useEmbedded)
         compare(ui.version, 1)
         ui.confirming = true
@@ -461,7 +471,7 @@ TestCase {
 
     function test_timeoutAndInvalidStatus() {
         choose(firmware())
-        request(1); reply(status(1, poll))
+        request(2); reply(hello(1))
         ui.confirming = true
         ui.startUpload()
         request(0x33)
@@ -514,8 +524,8 @@ TestCase {
     function test_directSettingsReadEditAndSafety() {
         visible = true
         ui.visible = true
-        request(1)
-        reply(status(1, poll))
+        request(2)
+        reply(hello(1, 40, 0))
 
         var lights = findChild(ui, "toggleLights")
         var sound = findChild(ui, "toggleSound")
@@ -761,8 +771,8 @@ TestCase {
 
     function test_settingsAndFirmwareAreMutuallyExclusive() {
         choose(firmware())
-        request(1)
-        reply(status(1, poll))
+        request(2)
+        reply(hello(1))
         ui.settingsRead()
         compare(Array.from(request(0x40)), [0x40])
         reply([0x40, 0, 1])
@@ -781,15 +791,14 @@ TestCase {
     function test_automaticSettingsReadAndFirmwareOptions() {
         visible = true
         ui.visible = true
-        request(1); reply(status(1, poll))
-        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
-        request(1); reply(status(2, poll))
-        ui.nextPoll = 0 // Keep synthetic ticks within the fresh frame window.
-        request(0x40); reply([0x40, 0, 1])
+        compare(Array.from(request(2)), [2, 1])
+        reply(hello(1, 40, 1, 1, 2, 0, 0, 1, 1))
         request(0x42); reply(settingsPollReply(5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
         verify(ui.settingsUnsupported)
-        request(1); reply(status(3, poll))
-        request(1); reply(status(4, poll))
+        compare(Array.from(request(2)), [2])
+        reply(hello(3))
+        compare(Array.from(request(2)), [2])
+        reply(hello(4))
         ui.nextPoll = Date.now() + 60000
         verify(!findChild(ui, "selectionStatus").visible)
         choose(firmware(19))
@@ -820,11 +829,8 @@ TestCase {
         height = data.h
         visible = true
         ui.visible = true
-        request(1); reply(status(1, poll))
-        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
-        request(1); reply(status(2, poll))
-        ui.nextPoll = 0 // Keep synthetic ticks within the fresh frame window.
-        request(0x40); reply([0x40, 0, 1])
+        compare(Array.from(request(2)), [2, 1])
+        reply(hello(1, 40, 1, 1, 2, 0, 0, 1, 1))
         request(0x42); reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70))
         ui.nextPoll = Date.now() + 60000
         tryVerify(function() { return findChild(ui, "toggleIdle").height >= 44 })
@@ -880,10 +886,8 @@ TestCase {
         var statusLabel = findChild(ui, "selectionStatus")
 
         // Bundled firmware ID 2 renders as v0.0.2 across filename, buttons, and completion.
-        request(1)
-        reply(status(1, poll))
-        compare(Array.from(request(0x36)), [0x36])
-        reply([0x36, 1, 2, 0, 0, 0])
+        request(2)
+        reply(hello(1, 40, 1, 1, 2))
         verify(ui.useEmbedded)
         compare(ui.version, 2)
         compare(ui.filename, "Universal LCM v0.0.2 (bundled)")
@@ -1205,8 +1209,8 @@ TestCase {
     function test_demoAndSettingsAreMutuallyExclusive() {
         visible = true
         ui.visible = true
-        request(1)
-        reply(status(1, poll))
+        request(2)
+        reply(hello(1))
         ui.settingsRead()
         request(0x40)
         ui.enterDemo()
@@ -1272,31 +1276,31 @@ TestCase {
 
     function test_backgroundStatusCannotSwallowSettingsClicksOrRestoreStaleValues() {
         choose(firmware())
-        request(1)
-        reply(status(1, poll))
-        request(1)
+        request(2)
+        reply(hello(1))
+        request(2)
         ui.settingsRead()
         verify(ui.settingsBusy)
-        reply(status(2, poll))
+        reply(hello(2))
         request(0x40)
         reply([0x40, 0, 1])
         request(0x42)
         reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70))
-        request(1)
+        request(2)
         ui.settingsWrite(6, 0)
         verify(ui.settingsBusy)
-        reply(status(3, poll))
+        reply(hello(3))
         compare(Array.from(request(0x41)), [0x41, 6, 0])
         ui.tick(ui.sentAt + 3001)
         verify(!ui.settingsLoaded && !ui.settingsBusy)
-        request(1)
-        reply(status(4, poll))
+        request(2)
+        reply(hello(4))
         verify(!ui.settingsEditable)
     }
 
     function test_missingSnapshotAndStaleOperationNeverConfirmWrites() {
-        request(1)
-        reply(status(1, poll))
+        request(2)
+        reply(hello(1))
         ui.settingsRead()
         request(0x40)
         reply([0x40, 0, 1])
@@ -1326,8 +1330,7 @@ TestCase {
         chooseBtn.clicked()
         compare(VescIf.sent.length, 0)
 
-        request(1); reply(status(1, poll))
-        request(0x36); reply([0x36, 0, 0, 0, 0, 0])
+        request(2); reply(hello(1, 40, 1, 0, 0))
         verify(ui.embeddedChecked && ui.embeddedVersion === 0 && !ui.hasSelection)
         verify(more.visible && chooseBtn.visible && chooseBtn.enabled)
         compare(chooseBtn.text, "Choose firmware")
@@ -1337,8 +1340,7 @@ TestCase {
         reply([0x36, 1, 2, 0, 0, 0]) // Ignored without pending; reset to test fresh bundle reply.
         VescIf.connected = false; VescIf.portConnectedChanged()
         VescIf.connected = true; VescIf.portConnectedChanged()
-        request(1); reply(status(1, poll))
-        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
+        request(2); reply(hello(1, 40, 1, 1, 2))
         verify(more.visible && installBtn.visible)
         compare(installBtn.text, "Install v0.0.2")
         verify(!chooseBtn.visible)
@@ -1348,7 +1350,7 @@ TestCase {
     function test_settingsCancelAndAckInvalidValue() {
         visible = true
         ui.visible = true
-        request(1); reply(status(1, poll))
+        request(2); reply(hello(1))
         var refreshBtn = findChild(ui, "settingsRefresh")
 
         // Tapping Cancel while reading sends settingsCancel and clears pending.
@@ -1389,7 +1391,7 @@ TestCase {
     function test_queuedApplyFailsWhenPreviewPollTurnsReadOnly() {
         visible = true
         ui.visible = true
-        request(1); reply(status(1, poll))
+        request(2); reply(hello(1))
         ui.settingsRead()
         request(0x40); reply([0x40, 0, 1])
         request(0x42); reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70, 0))
@@ -1422,7 +1424,7 @@ TestCase {
     }
 
     function test_settingsDeadlineCancelsWhenPendingIsSettingsCmd() {
-        request(1); reply(status(1, poll))
+        request(2); reply(hello(1))
         ui.settingsRead()
         request(0x40)
         compare(ui.pending, 0x40)
@@ -1457,8 +1459,9 @@ TestCase {
         verify(ui.writeConfirmed && !ui.failed && !ui.busy && hero.rideLoaded && hero.finishMode)
 
         // Post-install idle status poll timeout must not set failed or tear down the hero.
+        ui.live = false
         ui.nextPoll = 0
-        request(0x01)
+        request(0x02)
         ui.tick(ui.sentAt + 3000)
         compare(ui.pending, 0)
         verify(ui.writeConfirmed && !ui.failed && !ui.busy)
@@ -1469,7 +1472,7 @@ TestCase {
     function test_hueBarPointerAndKeyboard() {
         visible = true
         ui.visible = true
-        request(1); reply(status(1, poll))
+        request(2); reply(hello(1))
         ui.settingsRead()
         request(0x40); reply([0x40, 0, 1])
         request(0x42); reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70, 0))
@@ -1553,54 +1556,65 @@ TestCase {
 
     function test_startupHandshakePollsImmediately() {
         var t = Date.now()
-        // First status reply marks bridgeReady and advances immediately to updateEmbedded.
+        // A single [0x02, 0x01] hello reply marks bridgeReady, live, embeddedChecked,
+        // and immediately enters settings polling without extra round-trips.
         ui.tick(t)
-        compare(Array.from(VescIf.sent.shift()), [0x01])
-        verify(ui.nextPoll - t <= 200)
-        reply(status(1, poll))
-        verify(ui.bridgeReady && !ui.live)
-        compare(ui.nextPoll, 0)
+        compare(Array.from(VescIf.sent.shift()), [0x02, 0x01])
+        reply(hello(42, 35, 1, 1, 2, 0, 0, 1, 1))
+        verify(ui.bridgeReady && ui.live && ui.embeddedChecked && ui.useEmbedded)
+        compare(ui.embeddedVersion, 2)
+        compare(ui.seenFrames, 1)
+        compare(ui.linkState, "LCM connected")
+        verify(ui.settingsAttempted && ui.settingsBusy && ui.settingsPhase === "polling")
+        compare(ui.settingsSeq, 1)
+        verify(ui.nextPoll - Date.now() <= 50)
 
-        // updateEmbedded reply advances immediately to the second status poll.
-        ui.tick(t + 100)
-        compare(Array.from(VescIf.sent.shift()), [0x36])
-        verify(ui.nextPoll - (t + 100) <= 200)
-        reply([0x36, 1, 2, 0, 0, 0])
-        verify(ui.embeddedChecked)
-        compare(ui.nextPoll, 0)
-
-        // Fresh status reply marks live and advances immediately to settingsRead.
-        ui.tick(t + 200)
-        compare(Array.from(VescIf.sent.shift()), [0x01])
-        reply(status(2, poll))
-        verify(ui.live && !ui.settingsAttempted)
-        compare(ui.nextPoll, 0)
-
-        // settingsRead polls at 100 ms intervals instead of 200 ms.
-        ui.tick(t + 300)
-        compare(Array.from(VescIf.sent.shift()), [0x40])
-        reply([0x40, 0, 1])
-        verify(ui.nextPoll - Date.now() <= 100)
+        // settingsPoll runs on 50 ms intervals.
         ui.tick(ui.nextPoll)
         compare(Array.from(VescIf.sent.shift()), [0x42])
         reply(settingsPollReply(2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
-        verify(ui.nextPoll - Date.now() <= 100)
+        verify(ui.nextPoll - Date.now() <= 50)
         ui.tick(ui.nextPoll)
         compare(Array.from(VescIf.sent.shift()), [0x42])
         reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70))
         verify(ui.settingsLoaded)
 
-        // Steady-state idle polls stay at 750 ms; missing LCM backs off after showInstallHint.
+        // Steady-state idle polls send read-only [0x02] at 750 ms; missing LCM backs off after showInstallHint.
         ui.tick(Date.now())
-        compare(Array.from(VescIf.sent.shift()), [0x01])
+        compare(Array.from(VescIf.sent.shift()), [0x02])
         verify(ui.nextPoll - Date.now() >= 700)
-        reply(status(3, poll))
+        reply(hello(43, 35, 1, 1, 2))
         ui.live = false
         ui.showInstallHint = true
         ui.nextPoll = 0
         var t2 = Date.now()
         ui.tick(t2)
-        compare(Array.from(VescIf.sent.shift()), [0x01])
+        compare(Array.from(VescIf.sent.shift()), [0x02])
         verify(ui.nextPoll - t2 >= 700)
+    }
+
+    function test_helloRejectsStaleCachedFramesForLivenessAndWarning() {
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        var warning = findChild(ui, "firstInstallWarning")
+        verify(!warning.visible)
+
+        // A stale cached frame (rx_age_ms >= 1500) must never mark the LCM live or hide the warning.
+        ui.helloReply(new Uint8Array(hello(42, 1500, 1, 1, 2)), 1000)
+        verify(ui.bridgeReady && !ui.live && !ui.lcmSeen && !warning.visible)
+        compare(ui.seenFrames, 0)
+        ui.helloReply(new Uint8Array(hello(42, 4500, 1, 1, 2)), 4000)
+        verify(!ui.live && !ui.lcmSeen && ui.showInstallHint && warning.visible)
+
+        // Fresh bridge-measured age immediately clears the warning and sets live.
+        ui.helloReply(new Uint8Array(hello(43, 120, 1, 1, 2)), 4500)
+        verify(ui.live && ui.lcmSeen && !warning.visible)
+        compare(ui.seenFrames, 1)
+        // lastApp reflects bridge-reported rx_age_ms so dropout detection doesn't lag.
+        compare(ui.lastApp, 4380)
+        ui.tick(5880)
+        verify(!ui.live)
+        visible = false
     }
 }

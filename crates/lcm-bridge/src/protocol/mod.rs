@@ -4,10 +4,17 @@ use lcm_protocol::settings::SettingsAction;
 use vesc_protocol::{LeReader, LeWriter, wire_enum};
 use vescpkg_rs::UartError;
 
-use crate::state::{BridgeState, SettingsPollSnapshot, StatusSnapshot, UpdateSnapshot};
+use crate::state::{
+    BridgeState, HelloSnapshot, SettingsPollSnapshot, StatusSnapshot, UpdateSnapshot,
+};
 
 /// Command ID: read bridge status and the latest valid VESC frame seen from the LCM.
 pub const CMD_STATUS: u8 = 0x01;
+/// Command ID: compact startup/liveness status, embedded firmware version, and
+/// optional auto-queued fresh settings read (`[0x02]` or `[0x02, 0x01]`).
+pub const CMD_HELLO: u8 = 0x02;
+/// Maximum age in milliseconds for a captured frame to count as live on initial connect.
+pub const LIVE_FRAME_MAX_AGE_MS: u16 = 1_500;
 /// Begin loading a Rev 3 single-slot image.
 pub const CMD_UPDATE_BEGIN: u8 = 0x30;
 /// Upload one 128-byte Rev 3 application page.
@@ -39,6 +46,8 @@ pub const MAX_CAPTURED_FRAME: usize = 64;
 pub const MAX_REPLY_LEN: usize = STATUS_HEADER_LEN + MAX_CAPTURED_FRAME;
 
 const ACK_LEN: usize = 2;
+const HELLO_LEN: usize = 18;
+const HELLO_ACTION_AUTO_SETTINGS: u8 = 0x01;
 const SETTINGS_ACK_LEN: usize = 3;
 const SETTINGS_POLL_LEN: usize = 14;
 const STATUS_HEADER_LEN: usize = 15;
@@ -52,6 +61,7 @@ const SETTINGS_ACK_BUSY_REQUEST: u8 = 2;
 const SETTINGS_ACK_UART_UNAVAILABLE: u8 = 3;
 const SETTINGS_ACK_NOT_READ: u8 = 4;
 const SETTINGS_ACK_INVALID_VALUE: u8 = 5;
+const SETTINGS_ACK_NOT_REQUESTED: u8 = 0xff;
 
 const _: () = assert!(MAX_TX_CHUNK >= lcm_protocol::update::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
 
@@ -84,6 +94,29 @@ impl UartStatus {
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         self.id()
+    }
+}
+
+wire_enum! {
+    /// Classification of the most recently captured short VESC frame for `CMD_HELLO`.
+    pub enum FrameKind {
+        /// No valid app or loader frame recorded yet (or unrecognized frame).
+        None = 0,
+        /// Frame originated from the running LCM application.
+        App = 1,
+        /// Frame originated from the LCM bootloader/recovery loader.
+        Loader = 2,
+    }
+}
+
+impl FrameKind {
+    /// Return `true` when the frame came from the running LCM app.
+    #[must_use]
+    pub const fn is_app(self) -> bool {
+        match self {
+            Self::App => true,
+            Self::None | Self::Loader => false,
+        }
     }
 }
 
@@ -174,6 +207,7 @@ pub(crate) enum SettingsCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command<'a> {
     Status,
+    Hello { auto_read_settings: bool },
     Update(UpdateCommand<'a>),
     Settings(SettingsCommand),
 }
@@ -183,6 +217,20 @@ impl<'a> Command<'a> {
         let mut reader = LeReader::new(packet);
         match reader.read_u8().ok()? {
             CMD_STATUS => reader.is_empty().then_some(Self::Status),
+            CMD_HELLO => {
+                if reader.is_empty() {
+                    Some(Self::Hello {
+                        auto_read_settings: false,
+                    })
+                } else {
+                    let action = reader.read_u8().ok()?;
+                    (action == HELLO_ACTION_AUTO_SETTINGS && reader.is_empty()).then_some(
+                        Self::Hello {
+                            auto_read_settings: true,
+                        },
+                    )
+                }
+            }
             CMD_UPDATE_BEGIN => reader
                 .is_empty()
                 .then_some(Self::Update(UpdateCommand::Begin)),
@@ -308,6 +356,46 @@ fn encode_settings_poll(reply: &mut [u8], poll: SettingsPollSnapshot) -> Option<
     Some(writer.written())
 }
 
+fn encode_hello(
+    reply: &mut [u8],
+    hello: HelloSnapshot,
+    embedded_version: Option<u32>,
+    settings_ack_status: u8,
+    settings_seq: u8,
+    settings_phase: u8,
+) -> Option<usize> {
+    let (dst, _) = reply.split_first_chunk_mut::<HELLO_LEN>()?;
+    let mut writer = LeWriter::new(dst);
+    writer.write_u8(CMD_HELLO).ok()?;
+    writer.write_u8(hello.uart_status.id()).ok()?;
+    writer.write_u32(hello.rx_frames).ok()?;
+    writer.write_u16(hello.rx_age_ms).ok()?;
+    writer.write_u8(hello.frame_kind.id()).ok()?;
+    writer.write_u8(u8::from(embedded_version.is_some())).ok()?;
+    writer.write_u32(embedded_version.unwrap_or(0)).ok()?;
+    writer.write_u8(hello.ota_state.id()).ok()?;
+    writer.write_u8(settings_ack_status).ok()?;
+    writer.write_u8(settings_seq).ok()?;
+    writer.write_u8(settings_phase).ok()?;
+    Some(writer.written())
+}
+
+fn try_queue_settings_get(state: &mut BridgeState) -> (u8, u8) {
+    if state.is_update_busy() {
+        return (SETTINGS_ACK_BUSY_OTA, 0);
+    }
+    if state.is_settings_in_flight() {
+        return (SETTINGS_ACK_BUSY_REQUEST, state.settings_snapshot().seq);
+    }
+    if state.uart_status() != UartStatus::Ready {
+        return (SETTINGS_ACK_UART_UNAVAILABLE, 0);
+    }
+    (
+        SETTINGS_ACK_QUEUED,
+        state.queue_settings(SettingsAction::Get),
+    )
+}
+
 /// Handle one BLE `COMM_CUSTOM_APP_DATA` command against [`BridgeState`].
 pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) -> Option<usize> {
     let command = Command::parse(packet)?;
@@ -315,6 +403,27 @@ pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) 
         Command::Status => {
             let status = state.status_snapshot();
             encode_status(reply, &status)
+        }
+        Command::Hello { auto_read_settings } => {
+            if reply.len() < HELLO_LEN {
+                return None;
+            }
+            let (settings_ack, settings_seq) = if auto_read_settings && state.is_app_live() {
+                try_queue_settings_get(state)
+            } else {
+                (SETTINGS_ACK_NOT_REQUESTED, state.settings_snapshot().seq)
+            };
+            let hello = state.hello_snapshot();
+            let embedded_version = crate::embedded::EMBEDDED_APP.map(|app| app.version);
+            let settings_phase = state.settings_snapshot().phase.id();
+            encode_hello(
+                reply,
+                hello,
+                embedded_version,
+                settings_ack,
+                settings_seq,
+                settings_phase,
+            )
         }
         Command::Update(command) => handle_update_command(state, command, reply),
         Command::Settings(command) => handle_settings_command(state, command, reply),
@@ -329,37 +438,8 @@ fn handle_settings_command(
     match command {
         SettingsCommand::Get => {
             let (ack, _) = reply.split_first_chunk_mut::<SETTINGS_ACK_LEN>()?;
-            if state.is_update_busy() {
-                return Some(encode_settings_ack(
-                    ack,
-                    CMD_SETTINGS_GET,
-                    SETTINGS_ACK_BUSY_OTA,
-                    0,
-                ));
-            }
-            if state.is_settings_in_flight() {
-                return Some(encode_settings_ack(
-                    ack,
-                    CMD_SETTINGS_GET,
-                    SETTINGS_ACK_BUSY_REQUEST,
-                    state.settings_snapshot().seq,
-                ));
-            }
-            if state.uart_status() != UartStatus::Ready {
-                return Some(encode_settings_ack(
-                    ack,
-                    CMD_SETTINGS_GET,
-                    SETTINGS_ACK_UART_UNAVAILABLE,
-                    0,
-                ));
-            }
-            let seq = state.queue_settings(SettingsAction::Get);
-            Some(encode_settings_ack(
-                ack,
-                CMD_SETTINGS_GET,
-                SETTINGS_ACK_QUEUED,
-                seq,
-            ))
+            let (status, seq) = try_queue_settings_get(state);
+            Some(encode_settings_ack(ack, CMD_SETTINGS_GET, status, seq))
         }
         SettingsCommand::Set { op, value } => {
             let (ack, _) = reply.split_first_chunk_mut::<SETTINGS_ACK_LEN>()?;
