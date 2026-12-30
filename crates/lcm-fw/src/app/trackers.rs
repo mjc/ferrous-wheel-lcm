@@ -363,7 +363,7 @@ impl TelemetryTracker {
 
     #[inline(always)]
     pub(super) fn prepare_settings_reply_poll(&mut self) {
-        self.link.expect_vesc_reply_if_fallback();
+        self.link.expect_settings_telemetry();
     }
 
     /// Decode a dedicated slow-slot `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`)

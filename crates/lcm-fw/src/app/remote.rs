@@ -13,7 +13,7 @@ use lcm_protocol::settings::{
 
 impl App {
     /// Encode a queued remote settings response, clearing the pending slot and
-    /// arming VESC telemetry reception when running in generic fallback mode.
+    /// preparing for the bridge's selective VESC telemetry reply.
     pub fn take_settings_reply_into(
         &mut self,
         out: &mut [u8; settings::RESPONSE_FRAME_LEN],

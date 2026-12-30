@@ -550,13 +550,12 @@ impl Link {
         }
     }
 
-    /// Expect a `COMM_GET_VALUES_SETUP_SELECTIVE` reply when an out-of-band
-    /// settings response is sent while in VESC fallback mode.
+    /// The Update Bridge answers a settings response with selective VESC
+    /// telemetry, even when its request displaced a Refloat discovery reply.
     #[inline(always)]
-    pub fn expect_vesc_reply_if_fallback(&mut self) {
-        if self.in_vesc_fallback() {
-            self.pending = Some(PendingSource::Vesc);
-        }
+    pub fn expect_settings_telemetry(&mut self) {
+        self.account_for_unanswered_refloat();
+        self.pending = Some(PendingSource::Vesc);
     }
 
     /// Return the next short packet for universal board-agnostic firmware.
@@ -582,7 +581,7 @@ impl Link {
     }
 
     #[inline(always)]
-    fn request_with(&mut self, identify_frame: &'static [u8]) -> &'static [u8] {
+    fn account_for_unanswered_refloat(&mut self) {
         if self.pending == Some(PendingSource::Refloat) {
             self.phase = if self.phase == PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
                 || self.phase >= PHASE_REFLOAT_IDENTIFIED_MAX_MISS
@@ -592,6 +591,11 @@ impl Link {
                 self.phase + 1
             };
         }
+    }
+
+    #[inline(always)]
+    fn request_with(&mut self, identify_frame: &'static [u8]) -> &'static [u8] {
+        self.account_for_unanswered_refloat();
         if self.phase >= PHASE_VESC_FALLBACK_MIN {
             self.phase = if self.phase > PHASE_VESC_FALLBACK_MIN {
                 self.phase - 1
