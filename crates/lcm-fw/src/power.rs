@@ -340,11 +340,16 @@ impl ExternalShutdown {
 /// Consecutive missed polls after the VESC has been alive before raising a comm-timeout fault.
 pub const COMM_TIMEOUT_MISSES: u8 = 5;
 
+// An ESC package install briefly stops UART replies. Keep the visual fault
+// and control guards active during the audible grace period.
+const COMM_ALARM_DELAY_MS: u16 = 60_000;
+
 /// Tracks VESC communication health for ALCM comm-timeout faults and dead-VESC boot silence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CommHealth {
     vesc_ever_alive: bool,
     consecutive_misses: u8,
+    silence_ms: u16,
     silent_since_boot_ms: u32,
 }
 
@@ -356,6 +361,7 @@ impl CommHealth {
         Self {
             vesc_ever_alive: false,
             consecutive_misses: 0,
+            silence_ms: 0,
             silent_since_boot_ms: 0,
         }
     }
@@ -365,6 +371,7 @@ impl CommHealth {
     pub fn record_reply(&mut self) {
         self.vesc_ever_alive = true;
         self.consecutive_misses = 0;
+        self.silence_ms = 0;
     }
 
     /// Record a missed VESC poll, saturating at `u8::MAX`.
@@ -373,10 +380,14 @@ impl CommHealth {
         self.consecutive_misses = self.consecutive_misses.saturating_add(1);
     }
 
-    /// Advance boot-silence time by `dt_ms` while no valid VESC reply has ever arrived.
+    /// Track silence since the last reply, keeping initial boot silence separate.
     #[inline(always)]
     pub fn tick_ms(&mut self, dt_ms: u32) {
-        if !self.vesc_ever_alive {
+        if self.vesc_ever_alive {
+            self.silence_ms = self
+                .silence_ms
+                .saturating_add(u16::try_from(dt_ms).unwrap_or(u16::MAX));
+        } else {
             self.silent_since_boot_ms = self.silent_since_boot_ms.saturating_add(dt_ms);
         }
     }
@@ -400,6 +411,11 @@ impl CommHealth {
     #[must_use]
     pub const fn silent_since_boot_ms(self) -> u32 {
         self.silent_since_boot_ms
+    }
+
+    /// Whether a lost link has been silent long enough to sound the buzzer.
+    pub(crate) const fn alarm_due(self) -> bool {
+        self.silence_ms >= COMM_ALARM_DELAY_MS
     }
 
     /// Whether a VESC comm-timeout fault is active (`vesc_ever_alive` and `>= 5` misses).

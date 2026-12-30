@@ -401,6 +401,7 @@ impl App {
     ) -> AppAction {
         platform.pet_watchdog();
 
+        self.telemetry.tick_comm_ms(1);
         let raw_pressed = platform.button_pressed();
         if !raw_pressed {
             self.shutdown.observe_button_without_poll(false);
@@ -672,7 +673,7 @@ impl App {
             duty,
             duty_alert_pct: self.store.prefs.duty_alert_pct,
             flywheel_active: self.telemetry.is_flywheel(),
-            fault_active: input.fault(),
+            fault_active: self.telemetry.audible_fault(input),
             lock_alarm_active: input.locked()
                 && (mode_flags & BUZZER_PRESSED != 0 || !input.pads().is_clear()),
             force_unmuted,

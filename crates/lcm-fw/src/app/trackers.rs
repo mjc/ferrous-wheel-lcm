@@ -300,7 +300,10 @@ impl TelemetryTracker {
         self.comm.comm_timeout_fault()
     }
 
-    #[cfg(not(target_os = "none"))]
+    pub(super) const fn audible_fault(&self, input: FreshInput) -> bool {
+        input.fault() && (self.is_fresh() || self.comm.alarm_due())
+    }
+
     pub(super) fn tick_comm_ms(&mut self, dt_ms: u32) {
         self.comm.tick_ms(dt_ms);
     }

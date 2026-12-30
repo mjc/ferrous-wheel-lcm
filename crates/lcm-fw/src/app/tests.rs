@@ -218,6 +218,7 @@ fn starts_and_pets_watchdog_and_delays_loop() {
     assert_eq!(p.delay, crate::power::IDLE_TICK_MS);
 }
 
+mod comm_alarm;
 mod controls;
 mod lighting;
 mod power;
