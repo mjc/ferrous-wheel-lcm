@@ -96,19 +96,20 @@ impl PackedSpan {
 
 /// Owns display history, pixel animator, 4-factor headlight fader, per-channel
 /// brightness arbitration, board-agnostic VESC SoC, timers, and pixel buffer.
+#[repr(C)]
 pub(super) struct Lighting {
-    fader: HeadlightFader<HEADLIGHT_RAMP_STEP>,
-    display: Display,
-    animator: Animator,
-    brightness: BrightnessTracker,
-    battery: BatterySoc,
-    display_dir: Option<HeadlightDir>,
     boot_ms_elapsed: u16,
     toggle_flash_ms: u16,
     low_batt_timer_ms: u16,
+    battery: BatterySoc,
+    display_dir: Option<HeadlightDir>,
     toggle_flash_enabled: bool,
     preview_effect: Option<Effect>,
     preview_hue: Option<u8>,
+    brightness: BrightnessTracker,
+    display: Display,
+    animator: Animator,
+    fader: HeadlightFader<HEADLIGHT_RAMP_STEP>,
     pixels: [[u8; 3]; BAR_PIXELS],
 }
 
