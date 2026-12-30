@@ -15,6 +15,8 @@ pub(super) const IMU_STALE_MISSES: u8 = 4;
 
 /// Dwell time at full charge (`>= 99%`) before transitioning to [`ChargeState::Full`].
 const FULL_CHARGE_DWELL_MS: u16 = 2_000;
+/// Interval between single-pip reminders while staying plugged in at full charge (1 hour).
+pub(super) const FULL_CHARGE_REMINDER_MS: u32 = 3_600_000;
 
 const _: () = {
     assert!(TELEMETRY_STALE_MISSES >= 2);
@@ -49,6 +51,7 @@ pub(super) enum ChargeState {
 pub(super) struct ChargeTracker {
     full_dwell_ms: u16,
     state: ChargeState,
+    full_remind_ms: u32,
 }
 
 impl ChargeTracker {
@@ -56,11 +59,21 @@ impl ChargeTracker {
         Self {
             full_dwell_ms: 0,
             state: ChargeState::None,
+            full_remind_ms: 0,
         }
     }
 
     pub(super) const fn state(self) -> ChargeState {
         self.state
+    }
+
+    pub(super) fn take_full_reminder(&mut self) -> bool {
+        if self.state == ChargeState::Full && self.full_remind_ms >= FULL_CHARGE_REMINDER_MS {
+            self.full_remind_ms -= FULL_CHARGE_REMINDER_MS;
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn update(
@@ -82,6 +95,7 @@ impl ChargeTracker {
         };
         if !refloat_charging && !charger_present {
             self.full_dwell_ms = 0;
+            self.full_remind_ms = 0;
             self.state = ChargeState::None;
             return ChargeState::None;
         }
@@ -90,13 +104,21 @@ impl ChargeTracker {
                 self.full_dwell_ms = self.full_dwell_ms.wrapping_add(dt_ms);
             }
             if self.full_dwell_ms >= FULL_CHARGE_DWELL_MS {
-                self.state = ChargeState::Full;
+                if self.state == ChargeState::Full {
+                    self.full_remind_ms = self.full_remind_ms.saturating_add(u32::from(dt_ms));
+                } else {
+                    self.state = ChargeState::Full;
+                    self.full_remind_ms = 0;
+                }
                 return ChargeState::Full;
             }
         } else {
             self.full_dwell_ms = 0;
         }
-        if self.state != ChargeState::Full {
+        if self.state == ChargeState::Full {
+            self.full_remind_ms = self.full_remind_ms.saturating_add(u32::from(dt_ms));
+        } else {
+            self.full_remind_ms = 0;
             self.state = ChargeState::Charging;
         }
         self.state

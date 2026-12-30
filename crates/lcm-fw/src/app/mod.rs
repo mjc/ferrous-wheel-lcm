@@ -444,6 +444,9 @@ impl App {
                 self.lighting.battery_soc().is_full(),
                 u16::from(HEADLIGHT_PERIOD_MS),
             );
+            if self.charge.take_full_reminder() && self.pending_tone.is_none() {
+                self.pending_tone = Some(ToneId::Ack);
+            }
         }
 
         let idle_now = uart_idle.is_some();
@@ -522,6 +525,9 @@ impl App {
             self.lighting.battery_soc().is_full(),
             dt_ms,
         );
+        if self.charge.take_full_reminder() && self.pending_tone.is_none() {
+            self.pending_tone = Some(ToneId::Ack);
+        }
         self.phase = self.tick;
 
         let flags = self.lighting_flags(ext_active, input);

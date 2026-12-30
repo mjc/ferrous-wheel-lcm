@@ -201,6 +201,48 @@ fn charging_inhibits_idle_shutdown_even_with_parked_telemetry() {
 }
 
 #[test]
+fn full_charge_reminds_once_per_hour_and_resets_when_unplugged() {
+    let mut charge = ChargeTracker::new();
+    // 2 s dwell enters Full without firing a reminder.
+    for _ in 0..99 {
+        assert_eq!(charge.update(None, true, true, 20), ChargeState::Charging);
+        assert!(!charge.take_full_reminder());
+    }
+    assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+    assert!(!charge.take_full_reminder());
+
+    // Silent through 59:59.980, fires once at exactly 1 hour (3,600,000 ms).
+    let ticks_per_hour = crate::app::trackers::FULL_CHARGE_REMINDER_MS / 20;
+    for _ in 0..ticks_per_hour - 1 {
+        assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+        assert!(!charge.take_full_reminder());
+    }
+    assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+    assert!(charge.take_full_reminder());
+    assert!(!charge.take_full_reminder());
+
+    // Fires once more at 2 hours.
+    for _ in 0..ticks_per_hour - 1 {
+        assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+        assert!(!charge.take_full_reminder());
+    }
+    assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+    assert!(charge.take_full_reminder());
+
+    // Unplugging resets the reminder timer completely.
+    for _ in 0..10 {
+        assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+    }
+    assert_eq!(charge.update(None, false, true, 20), ChargeState::None);
+    assert!(!charge.take_full_reminder());
+    for _ in 0..100 {
+        let _ = charge.update(None, true, true, 20);
+    }
+    assert_eq!(charge.state(), ChargeState::Full);
+    assert!(!charge.take_full_reminder());
+}
+
+#[test]
 fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
     let mut p = Mock {
         reply: Some(parked_frame()),
