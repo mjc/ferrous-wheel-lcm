@@ -85,7 +85,7 @@ Select **Demo** and drag the slider through the 108 pages in either direction. T
 
 1. With the board parked, install the Update Bridge package on the ESC. Open **Ferrous Wheel** in VESC Tool.
 2. Tap **Install v0.2** for the bundled app or **•••** to choose a different `.lcm` file. If the package has no bundled app, tap **Choose firmware**. Check the file and version, then confirm the installation.
-3. Keep the board powered. If the app cannot enter recovery automatically, hold the power button for four seconds at startup and release it when the status LED lights.
+3. Keep the board parked and powered with both footpads clear. The bridge requests an LCM restart once the image is ready. If automatic recovery fails, tap **Restart LCM** or hold the power button for four seconds at startup and release it when the status LED lights.
 4. Wait for the LCM to confirm the version. Restore Refloat before riding.
 
 ## Recovery

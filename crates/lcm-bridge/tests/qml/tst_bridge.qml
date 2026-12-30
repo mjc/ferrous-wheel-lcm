@@ -115,8 +115,6 @@ TestCase {
         reply([0x32, 0])
         compare(Array.from(request(0x33)), [0x33])
         reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
-        compare(ui.phase, "ready")
-        ui.enterRecovery()
         compare(Array.from(request(0x34)), [0x34])
         reply([0x34, 0])
         verify(ui.phase === "waiting")
@@ -148,7 +146,7 @@ TestCase {
         compare(ui.linkState,"Recovery mode")
         compare(VescIf.sent.length, 0)
 
-        // Physical 4 s button hold while phase === "ready" must progress Sending -> Done!
+        // Recovery may already be sending pages before the first status reply.
         choose(firmware())
         ui.confirming = true
         ui.startUpload()
@@ -156,9 +154,6 @@ TestCase {
         request(0x30); reply([0x30, 0])
         for (var i = 0; i < 108; ++i) { request(0x31); reply([0x31, i]) }
         request(0x32); reply([0x32, 0])
-        request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
-        compare(ui.phase, "ready")
-        // Do NOT call enterRecovery; simulate physical button recovery starting immediately.
         request(0x33); reply([0x33, 3, 42, 41, 1, 0, 0, 0, 0, 0, 0, 0])
         compare(ui.phase, "waiting")
         request(0x33); reply([0x33, 4, 108, 107, 1, 0, 0, 0, 19, 0, 0, 0])
@@ -175,12 +170,13 @@ TestCase {
         for (var j = 0; j < 108; ++j) { request(0x31); reply([0x31, j]) }
         request(0x32); reply([0x32, 0])
         request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        request(0x34); reply([0x34, 0])
         request(0x33); reply([0x33, 4, 5, 4, 1, 0, 0, 0, 19, 0, 0, 0])
         compare(ui.phase, "idle")
         verify(ui.failed)
         verify(!ui.writeConfirmed)
 
-        // Error state (5) and unexpected Idle reset (0) while ready must fail cleanly.
+        // Error and unexpected idle status after a restart must fail cleanly.
         choose(firmware())
         ui.confirming = true
         ui.startUpload()
@@ -189,6 +185,7 @@ TestCase {
         for (var k = 0; k < 108; ++k) { request(0x31); reply([0x31, k]) }
         request(0x32); reply([0x32, 0])
         request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        request(0x34); reply([0x34, 0])
         request(0x33); reply([0x33, 5, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         compare(ui.phase, "idle")
         verify(ui.failed)
@@ -201,6 +198,7 @@ TestCase {
         for (var m = 0; m < 108; ++m) { request(0x31); reply([0x31, m]) }
         request(0x32); reply([0x32, 0])
         request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        request(0x34); reply([0x34, 0])
         request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         compare(ui.phase, "idle")
         verify(ui.failed)
@@ -324,6 +322,105 @@ TestCase {
         verify(ui.failed && !ui.writeConfirmed)
     }
 
+    function test_fileAcceptedDuringSettingsRead() {
+        visible = ui.visible = true
+        request(1); reply(status(1, poll))
+        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
+        request(1); reply(status(2, poll))
+        ui.nextPoll = 0
+        request(0x40)
+        // The native dialog can return after a settings request has started.
+        var file = firmware(19)
+        choose(file)
+        verify(!ui.useEmbedded && ui.settingsBusy)
+        compare(ui.image, file)
+        compare(ui.version, 19)
+        var review = findChild(ui, "installOrCancel")
+        verify(!review.enabled)
+        reply([0x40, 0, 1])
+        request(0x42); reply(settingsPollReply(5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
+        ui.nextPoll = Date.now() + 2000
+        var confirm = findChild(ui, "chooseOrConfirm")
+        tryVerify(function() { return review.enabled && review.width > 0 })
+        mouseClick(review)
+        tryVerify(function() { return confirm.visible && confirm.width > 0 && review.x >= confirm.width })
+        mouseClick(confirm)
+        request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        request(0x30); reply([0x30, 0])
+        compare(request(0x31).subarray(2), file.subarray(0, 128))
+        visible = false
+    }
+
+    function stageBundledUpdate() {
+        request(1); reply(status(1, poll))
+        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
+        findChild(ui, "installOrCancel").clicked()
+        findChild(ui, "chooseOrConfirm").clicked()
+        request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        compare(Array.from(request(0x36)), [0x36, 1])
+        reply([0x36, 0])
+    }
+    function test_restartRetriesStopAtFirstPage() {
+        stageBundledUpdate()
+        verify(ui.deadline - Date.now() > 40000)
+        var armed = [0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]
+        request(0x33); reply(armed)
+        request(0x34); reply([0x34, 0])
+        request(0x33); reply(armed)
+        compare(VescIf.sent.length, 0)
+        ui.retryAfter = Date.now()
+        request(0x33); reply(armed)
+        request(0x34); reply([0x34, 0])
+        request(0x33); reply([0x33, 3, 1, 107, 1, 0, 0, 0, 0, 0, 0, 0])
+        ui.retryAfter = Date.now()
+        request(0x33); reply([0x33, 4, 108, 106, 1, 0, 0, 0, 2, 0, 0, 0])
+        verify(ui.writeConfirmed)
+        compare(VescIf.sent.length, 0)
+    }
+    function test_missedRestartOffersManualRecovery() {
+        stageBundledUpdate()
+        var armed = [0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]
+        for (var i = 0; i < 6; ++i) {
+            ui.retryAfter = Date.now()
+            request(0x33); reply(armed)
+            request(0x34); reply([0x34, 0])
+        }
+        ui.retryAfter = Date.now()
+        request(0x33); reply(armed)
+        compare(ui.phase, "ready")
+        request(0x33); reply(armed)
+        compare(VescIf.sent.length, 0)
+        request(0x33); reply([0x33, 3, 7, 5, 1, 0, 0, 0, 0, 0, 0, 0])
+        request(0x33); reply([0x33, 4, 108, 106, 1, 0, 0, 0, 2, 0, 0, 0])
+        verify(ui.writeConfirmed)
+    }
+    function test_watchNeverRestartsAnExistingSession() {
+        ui.bridgeReady = true
+        ui.bridgeTxState = 2
+        ui.watchBridge()
+        request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        compare(ui.phase, "ready")
+        compare(VescIf.sent.length, 0)
+    }
+
+    function test_staleArmAckCannotStartAnInstall() {
+        request(1); reply(status(1, poll))
+        request(0x36); reply([0x36, 0])
+        verify(!ui.busy && !ui.writeConfirmed)
+        compare(VescIf.sent.length, 0)
+    }
+
+    function test_filePreventsAnAutomaticReadBeforeInstall() {
+        request(1); reply(status(1, poll))
+        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
+        request(1); reply(status(2, poll))
+        ui.nextPoll = 0
+        choose(firmware(19))
+        request(1); reply(status(3, poll))
+        verify(!ui.settingsBusy && !ui.useEmbedded)
+        compare(ui.version, 19)
+    }
+
     function test_bundledFirmwareArmAndInstall() {
         request(1)
         reply(status(1, poll))
@@ -339,8 +436,6 @@ TestCase {
         reply([0x36, 0])
         compare(Array.from(request(0x33)), [0x33])
         reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
-        compare(ui.phase, "ready")
-        ui.enterRecovery()
         compare(Array.from(request(0x34)), [0x34])
         reply([0x34, 0])
         compare(Array.from(request(0x33)), [0x33])
@@ -642,7 +737,6 @@ TestCase {
         reply([0x36, 0])
         compare(Array.from(request(0x33)), [0x33])
         reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
-        ui.enterRecovery()
         request(0x34); reply([0x34, 0])
         request(0x33); reply([0x33, 4, 108, 107, 1, 0, 0, 0, 2, 0, 0, 0])
         verify(ui.writeConfirmed)

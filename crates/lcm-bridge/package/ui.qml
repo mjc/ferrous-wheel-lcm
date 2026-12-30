@@ -232,7 +232,9 @@ Rectangle {
     }
 
     function openImage(url) {
-        if (busy || demoMode || settingsBusy) return
+        // A native picker can return during a settings read. Selection is local.
+        // startUpload still serializes all bridge writes with settings traffic.
+        if (busy || demoMode) return
         failed = false
         confirming = false
         message = ""
@@ -288,6 +290,7 @@ Rectangle {
         confirmClear = false
         resetSettings()
         watchingExisting = true
+        restartsLeft = 0
         var sending = bridgeTxState === 3
         clearBridgeState()
         phase = sending ? "waiting" : "ready"
@@ -375,10 +378,34 @@ Rectangle {
         send(packet)
     }
 
-    function enterRecovery() {
-        if (demoMode || !connected || phase !== "ready") return
+    // Match the BLE updater. Only a newly staged, explicitly confirmed image
+    // gets automatic recovery requests. Watching an existing session is passive.
+    readonly property int maxRestarts: 6
+    property int restartsLeft: 0
+    property double retryAfter: 0
+
+    function startTransfer(now) {
+        nextPoll = 0
+        phase = "waiting"
+        restartsLeft = maxRestarts
+        retryAfter = 0
+        deadline = now + 45000
+        message = "Checking LCM update status…"
+        send([cmd.updateStatus])
+    }
+
+    function requestRestart() {
+        nextPoll = 0
         phase = "restarting"
+        message = "Requesting LCM restart…"
         send([cmd.enterRecovery])
+    }
+
+    function enterRecovery() {
+        if (demoMode || !connected || phase !== "ready" || confirmClear) return
+        restartsLeft = 0
+        deadline = Date.now() + 45000
+        requestRestart()
     }
     property int updateState: 0
     property int pagesSent: 0
@@ -447,7 +474,8 @@ Rectangle {
             send([cmd.settingsPoll])
         } else if (!busy && bridgeReady && !embeddedChecked && !image && !confirming) {
             send([cmd.updateEmbedded])
-        } else if (live && !settingsAttempted && settingsAvailable && !firmwareMenu.visible) {
+        } else if (live && !settingsAttempted && settingsAvailable
+                   && !firmwareMenu.visible && !picker.visible && (!image || writeConfirmed)) {
             settingsRead()
         } else if (!busy) {
             send([cmd.status])
@@ -541,6 +569,7 @@ Rectangle {
                 }
             } else if (monitoring && updateState === 3) {
                 phase = "waiting"
+                restartsLeft = 0
                 confirmClear = false
                 message = "Installing firmware (" + pagesSent + " / 108). Keep power on."
             } else if (monitoring && updateState === 5) {
@@ -550,8 +579,15 @@ Rectangle {
                 watchingExisting = false
                 finish("Bridge reset before update completed. Retry.", true)
             } else if (phase === "waiting" && updateState === 2) {
-                phase = "ready"
-                message = "Firmware ready. Restart the LCM to install it."
+                if (now < retryAfter) return
+                if (!watchingExisting && pagesSent === 0 && restartsLeft > 0) {
+                    --restartsLeft
+                    requestRestart()
+                } else {
+                    phase = "ready"
+                    deadline = now + 120000
+                    message = "LCM hasn’t restarted. Park the board, release both footpads and retry, or hold the power button for four seconds at startup."
+                }
             }
             return
         }
@@ -634,18 +670,17 @@ Rectangle {
             return
         }
         if (b[0] === cmd.updateEmbedded) {
-            if (b.length === 6) {
+            if (phase !== "armEmbedded") {
+                if (b.length !== 6) return
                 embeddedChecked = true
                 embeddedVersion = b[1] === 1 ? u32(b, 2) : 0
-                if (embeddedVersion > 0 && !image && !busy) {
+                if (embeddedVersion > 0 && !image && !fileError && !busy) {
                     selectBundle()
                 }
                 return
             }
             if (b.length === 2 && b[1] === 0) {
-                phase = "waiting"
-                nextPoll = now
-                send([cmd.updateStatus])
+                startTransfer(now)
                 return
             }
             if (b.length === 2 && b[1] === 1) {
@@ -681,14 +716,13 @@ Rectangle {
             return
         }
         if (b[0] === cmd.updateArm) {
-            phase = "waiting"
-            nextPoll = now
-            send([cmd.updateStatus])
+            startTransfer(now)
             return
         }
         if (b[0] === cmd.enterRecovery) {
             phase = "waiting"
-            message = "Recovery request queued. Waiting for the bootloader…"
+            retryAfter = now + 1500
+            message = "Waiting for the LCM to restart…"
             nextPoll = now + 1000
             return
         }
@@ -2376,7 +2410,7 @@ Rectangle {
                              && (root.confirming || !!root.fileError || !!root.image || root.writeConfirmed)
                     color: root.fileError ? root.warning : root.writeConfirmed ? root.good : root.secondary
                     text: root.fileError || (root.writeConfirmed ? "Installed " + root.lastCommit
-                          : root.confirming ? "Install " + root.filename + "? Keep power on until the LCM restarts."
+                          : root.confirming ? "Restart the LCM and install " + root.filename + "? Keep the board parked and powered on."
                           : root.filename)
                     maximumLineCount: root.confirming ? 4 : 2
                     elide: Text.ElideMiddle
