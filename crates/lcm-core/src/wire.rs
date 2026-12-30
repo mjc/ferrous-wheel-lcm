@@ -25,23 +25,8 @@ pub const VALUES_SETUP_SELECTIVE_MASK: u32 = vesc_protocol::telemetry::VALUES_SE
 
 /// Pre-sealed short UART frame requesting `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`)
 /// with [`VALUES_SETUP_SELECTIVE_MASK`].
-pub const VALUES_SETUP_SELECTIVE_REQUEST_FRAME: [u8; 10] = {
-    let [m0, m1, m2, m3] = VALUES_SETUP_SELECTIVE_MASK.to_be_bytes();
-    let mut frame = [
-        0,
-        0,
-        COMM_GET_VALUES_SETUP_SELECTIVE,
-        m0,
-        m1,
-        m2,
-        m3,
-        0,
-        0,
-        0,
-    ];
-    let _ = vesc_protocol::seal_short_frame(&mut frame);
-    frame
-};
+pub const VALUES_SETUP_SELECTIVE_REQUEST_FRAME: [u8; 10] =
+    vesc_protocol::telemetry::VALUES_SETUP_LCM_REQUEST_FRAME;
 
 /// Surfdado LCM custom app-data command ID (`COMM_CUSTOM_APP_DATA = 36`).
 pub const LCM_COMMAND_ID: u8 = 202;

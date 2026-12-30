@@ -67,15 +67,15 @@ fn encode_selective_values_reply(
     telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     out: &mut [u8; MAX_TX_CHUNK],
 ) -> Option<usize> {
-    let (fault_active, fault_code) = telemetry.firmware_fault().active_and_wire_code();
+    let snap = telemetry.poll_snapshot();
     let sample = vesc_protocol::telemetry::SelectiveValuesLcm::try_from_telemetry_f32(
-        telemetry.battery_current().as_amps(),
-        telemetry.duty_cycle().as_ratio(),
-        telemetry.electrical_speed().as_revolutions_per_minute(),
-        telemetry.input_voltage().as_volts(),
-        telemetry.battery_level().as_fraction(),
-        fault_active,
-        fault_code.wire_code(),
+        snap.input_current_amps,
+        snap.duty_ratio,
+        snap.erpm,
+        snap.input_volts,
+        snap.battery_fraction,
+        snap.fault_active,
+        snap.fault_wire_code,
     )?;
     let (dst, _) =
         out.split_first_chunk_mut::<{ vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN }>()?;
@@ -98,14 +98,14 @@ fn sample_footpads(gpio: vescpkg_rs::Gpio) -> refloat_protocol::FootpadState {
 }
 
 fn motor_sample(telemetry: vescpkg_rs::FirmwareMotorTelemetry) -> refloat_protocol::LcmMotorSample {
-    let (fault_active, fault_code) = telemetry.firmware_fault().active_and_wire_code();
+    let snap = telemetry.poll_snapshot();
     refloat_protocol::LcmMotorSample {
-        input_current_amps: telemetry.battery_current().as_amps(),
-        duty_ratio: telemetry.duty_cycle().as_ratio(),
-        erpm: telemetry.electrical_speed().as_revolutions_per_minute(),
-        input_volts: telemetry.input_voltage().as_volts(),
-        fault_active,
-        fault_wire_code: fault_code.wire_code(),
+        input_current_amps: snap.input_current_amps,
+        duty_ratio: snap.duty_ratio,
+        erpm: snap.erpm,
+        input_volts: snap.input_volts,
+        fault_active: snap.fault_active,
+        fault_wire_code: snap.fault_wire_code,
     }
 }
 
