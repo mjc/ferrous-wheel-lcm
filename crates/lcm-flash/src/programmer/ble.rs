@@ -310,4 +310,7 @@ mod update_tests {
             AppDataReply::Match(reply.to_vec())
         );
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

@@ -97,3 +97,6 @@ fn rejects_overlapping_bytes_missing_eof_and_record_after_eof() {
             .contains("after EOF")
     );
 }
+
+#[cfg(not(target_arch = "arm"))]
+mod properties;

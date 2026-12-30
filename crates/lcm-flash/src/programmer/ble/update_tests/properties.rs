@@ -1,0 +1,90 @@
+use super::*;
+use proptest::prelude::*;
+
+proptest! {
+    #[test]
+    fn bridge_status_roundtrips_all_valid_states_and_rejects_invalid(
+        state_id in 0u8..=5,
+        pages_sent in any::<u8>(),
+        req_page in any::<u8>(),
+        req_version in any::<u32>(),
+        confirm_version in any::<u32>(),
+    ) {
+        let mut reply = [0u8; 12];
+        reply[0] = CMD_UPDATE_STATUS;
+        reply[1] = state_id;
+        reply[2] = pages_sent;
+        reply[3] = req_page;
+        reply[4..8].copy_from_slice(&req_version.to_le_bytes());
+        reply[8..12].copy_from_slice(&confirm_version.to_le_bytes());
+
+        let parsed = BridgeStatus::parse(&reply).unwrap();
+        prop_assert_eq!(parsed.state, BridgeOtaState::from_wire_id(state_id).unwrap());
+        prop_assert_eq!(parsed.pages_sent, pages_sent);
+        prop_assert_eq!(parsed.req_page, req_page);
+        prop_assert_eq!(parsed.req_version, req_version);
+        prop_assert_eq!(parsed.confirm_version, confirm_version);
+    }
+
+    #[test]
+    fn bridge_status_rejects_wrong_opcode_state_or_length(
+        bad_opcode in any::<u8>().prop_filter("not status opcode", |&b| b != CMD_UPDATE_STATUS),
+        bad_state in 6u8..=u8::MAX,
+        bad_len in prop_oneof![0usize..12, 13usize..=32],
+        payload in proptest::collection::vec(any::<u8>(), 0..=32),
+    ) {
+        let mut valid = [CMD_UPDATE_STATUS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        valid[0] = bad_opcode;
+        prop_assert!(BridgeStatus::parse(&valid).is_err());
+
+        let mut invalid_state = [CMD_UPDATE_STATUS, bad_state, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        invalid_state[1] = bad_state;
+        prop_assert!(BridgeStatus::parse(&invalid_state).is_err());
+
+        let mut wrong_len = payload;
+        wrong_len.resize(bad_len, 0);
+        if !wrong_len.is_empty() {
+            wrong_len[0] = CMD_UPDATE_STATUS;
+        }
+        prop_assert!(BridgeStatus::parse(&wrong_len).is_err());
+    }
+
+    #[test]
+    fn update_arm_command_matches_crc16_big_endian(
+        fill in any::<u8>(),
+        patches in proptest::collection::vec((0usize..APP_SLOT_SIZE, any::<u8>()), 0..=64),
+    ) {
+        let mut image = [fill; APP_SLOT_SIZE];
+        for (idx, byte) in patches {
+            image[idx] = byte;
+        }
+        let cmd = update_arm_command(&image);
+        let [hi, lo] = lcm_protocol::crc(&image).to_be_bytes();
+        prop_assert_eq!(cmd, [CMD_UPDATE_ARM, hi, lo]);
+    }
+
+    #[test]
+    fn update_page_command_roundtrips_valid_pages(
+        page_idx in 0u8..update::APP_PAGES_U8,
+        data in proptest::array::uniform::<_, PAGE_SIZE>(any::<u8>()),
+    ) {
+        let page = update::PageIndex::try_new(page_idx).unwrap();
+        let cmd = update_page_command(page, &data);
+        prop_assert_eq!(cmd[0], CMD_UPDATE_PAGE);
+        prop_assert_eq!(cmd[1], page_idx);
+        prop_assert_eq!(&cmd[2..], data.as_slice());
+    }
+
+    #[test]
+    fn classify_app_data_reply_matches_opcode_prefix(
+        expected in any::<u8>(),
+        reply in proptest::collection::vec(any::<u8>(), 0..=64),
+    ) {
+        let actual = classify_app_data_reply(expected, &reply);
+        if reply.first().copied() == Some(expected) {
+            prop_assert_eq!(actual, AppDataReply::Match(reply));
+        } else {
+            prop_assert_eq!(actual, AppDataReply::Ignore);
+        }
+    }
+}

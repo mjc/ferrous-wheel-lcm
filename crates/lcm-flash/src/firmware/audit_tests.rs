@@ -931,3 +931,7 @@ fn bl_preserves_proven_callee_saved_constants_and_rejects_rogue_callees() {
         })
     ));
 }
+
+#[cfg(not(target_arch = "arm"))]
+#[path = "audit_tests/properties.rs"]
+mod properties;

@@ -210,3 +210,6 @@ fn build_custom_app_and_update_bundle_are_offline_validated_and_never_overwrite(
     }
     Ok(())
 }
+
+#[cfg(not(target_arch = "arm"))]
+mod properties;

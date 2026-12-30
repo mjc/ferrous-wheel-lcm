@@ -70,3 +70,6 @@ fn target_directory_honors_cargo_overrides() {
         Path::new("/custom")
     );
 }
+
+#[cfg(not(target_arch = "arm"))]
+mod properties;

@@ -1103,4 +1103,7 @@ mod tests {
         // Non-BL 32-bit Thumb-2 barrier (DSB SY: 0xf3bf 0x8f4f) yields length 4.
         assert_eq!(decode_pair(pc, 0xf3bf, 0x8f4f), (Insn::NoRegWrite, 4));
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

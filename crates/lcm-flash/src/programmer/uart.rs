@@ -302,4 +302,7 @@ mod update_tests {
             usize::from(update::APP_PAGES_U8) + 1
         );
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

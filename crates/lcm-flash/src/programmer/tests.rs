@@ -619,3 +619,6 @@ fn select_unique_stlink_requires_single_accessible_unique_serial() {
 }
 
 // --- UART transport tests ---
+
+#[cfg(not(target_arch = "arm"))]
+mod properties;

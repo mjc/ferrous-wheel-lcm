@@ -185,3 +185,6 @@ fn option_bytes_decodes_fields_and_formats_summary() {
         );
     }
 }
+
+#[cfg(not(target_arch = "arm"))]
+mod properties;
