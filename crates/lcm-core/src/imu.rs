@@ -10,11 +10,11 @@ use vesc_protocol::telemetry::decode_imu_roll_pitch;
 // while avoiding 32-bit float conversion (`radians_bits_to_degrees`, 80 B) and
 // `__aeabi_uread4` on Cortex-M0.
 const BF16_ABS_MASK: u16 = 0x7fff;
-const BF16_NEGATIVE_0_5_DEG: u16 = 0xbc0f; // negative roll >= 0.5 deg
-const BF16_64_5_DEG: u16 = 0x3f90; // separates 64 deg (0x3f8e) and 65 deg (0x3f91)
-const BF16_76_DEG: u16 = 0x3fa9; // separates 75 deg (0x3fa7) and 76 deg (0x3fa9)
-const BF16_LIFT_SPAN: u16 = 0x40; // 0x3fa9..=0x3fe9 separates 76..=104 from 105 (0x3fea)
-const BF16_180_DEG: u16 = 0x4049; // accepts 180 deg (0x4049), rejects >= 181 deg / Inf / NaN
+const BF16_NEGATIVE_0_5_DEG: u16 = 0xbc0f; // >= 0xbc0f matches roll <= ~-0.5001 deg (not -0.5 deg = 0xbc0e)
+const BF16_64_5_DEG: u16 = 0x3f90; // >= ~64.46 deg; separates 64 deg (0x3f8e) and 65 deg (0x3f91)
+const BF16_76_DEG: u16 = 0x3fa9; // >= ~75.65 deg; separates 75 deg (0x3fa7) and 76 deg (0x3fa9)
+const BF16_LIFT_SPAN: u16 = 0x40; // 0x3fa9..=0x3fe9 covers ~75.65..=104.74 deg; rejects 105 deg (0x3fea)
+const BF16_180_DEG: u16 = 0x4049; // accepts |angle| <= ~180.84 deg (incl. 180 deg = 0x4049); rejects 181 deg / Inf / NaN
 
 /// Packed orientation flags decoded directly from IEEE-754 `COMM_GET_IMU_DATA` bits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -25,7 +25,8 @@ impl ImuFlags {
     pub const LIFTED: u8 = 1 << 0;
     /// Roll magnitude exceeds the side-roll threshold (`>= 65` degrees).
     pub const SIDE_ROLL: u8 = 1 << 1;
-    /// Roll angle is strictly negative (`<= -1` degree).
+    /// Roll angle is negative (matches `<= ~-0.5001` degrees in bfloat16,
+    /// covering every integer degree `<= -1`).
     pub const ROLL_NEGATIVE: u8 = 1 << 2;
 
     /// Return the raw flag bits.
@@ -83,8 +84,8 @@ pub fn decode_imu_flags(payload: &[u8]) -> Option<ImuFlags> {
     if roll_abs >= BF16_64_5_DEG {
         bits |= ImuFlags::SIDE_ROLL;
     }
-    // The earlier magnitude check caps valid values at 180 deg, so this one
-    // unsigned comparison covers negative roll from 0.5 through 180 deg.
+    // The earlier magnitude check caps valid values at ~180.84 deg, so this one
+    // unsigned comparison covers negative roll from ~-0.5001 through ~-180.84 deg.
     if roll_bf16 >= BF16_NEGATIVE_0_5_DEG {
         bits |= ImuFlags::ROLL_NEGATIVE;
     }
@@ -284,6 +285,20 @@ mod tests {
                 "{roll_deg},{pitch_deg}"
             );
         }
+        // Exact bfloat16 rounding edges: 0xbc0e_ffff (~-0.5001 deg) is not flagged,
+        // 0xbc0f_0000 (~-0.5001 deg) is; 0x4049_ffff (~180.84 deg) is accepted, 0x404a_0000 is rejected.
+        assert!(
+            !decode_imu_flags(&sample(0xbc0e_ffff, 0))
+                .unwrap()
+                .is_roll_negative()
+        );
+        assert!(
+            decode_imu_flags(&sample(0xbc0f_0000, 0))
+                .unwrap()
+                .is_roll_negative()
+        );
+        assert!(decode_imu_flags(&sample(0x4049_ffff, 0)).is_some());
+        assert_eq!(decode_imu_flags(&sample(0x404a_0000, 0)), None);
         // Reject NaN, Inf, > 180 deg, and bad header/length.
         assert_eq!(decode_imu_flags(&sample(0x7fc0_0000, 0)), None);
         assert_eq!(decode_imu_flags(&sample(0, 0x7f80_0000)), None);

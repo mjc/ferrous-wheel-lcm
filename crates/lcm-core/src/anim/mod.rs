@@ -261,14 +261,9 @@ fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) 
                 (hue, intensity)
             }
         }
-        1 => (
-            HUE_GREEN,
-            if position < ceil_div_by_10(intensity) {
-                intensity
-            } else {
-                0
-            },
-        ),
+        // Render a uniform green preview when called without battery SoC; callers
+        // with a known SoC render Effect::Battery via Display::status_bar_with_options.
+        1 => (HUE_GREEN, intensity),
         2 => {
             let step = phase >> 4;
             let sub = phase & 0x0f;
