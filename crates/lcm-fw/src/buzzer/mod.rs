@@ -161,6 +161,7 @@ impl BuzzerEngine {
     /// (`Fault`, `Shutdown`, `FactoryReset`) override mute and duty alerts. Setting
     /// `force_unmuted` overrides `muted` for all feedback. Flywheel mode suppresses
     /// the duty warning completely.
+    #[inline(never)]
     pub fn step_10ms(&mut self, input: BuzzerInput) -> bool {
         if input.fault_active {
             if self.mode != MODE_FAULT_LOOP {

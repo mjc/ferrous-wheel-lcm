@@ -353,6 +353,7 @@ pub const COMM_TIMEOUT_MISSES: u8 = 5;
 pub struct CommHealth {
     vesc_ever_alive: bool,
     consecutive_misses: u8,
+    #[cfg(test)]
     silent_since_boot_ms: u32,
 }
 
@@ -364,6 +365,7 @@ impl CommHealth {
         Self {
             vesc_ever_alive: false,
             consecutive_misses: 0,
+            #[cfg(test)]
             silent_since_boot_ms: 0,
         }
     }
@@ -384,9 +386,12 @@ impl CommHealth {
     /// Advance boot-silence time by `dt_ms` while no valid VESC reply has ever arrived.
     #[inline(always)]
     pub fn tick_ms(&mut self, dt_ms: u32) {
+        #[cfg(test)]
         if !self.vesc_ever_alive {
             self.silent_since_boot_ms = self.silent_since_boot_ms.saturating_add(dt_ms);
         }
+        #[cfg(not(test))]
+        let _ = dt_ms;
     }
 
     /// Whether at least one valid VESC reply has been observed since boot.
@@ -404,6 +409,7 @@ impl CommHealth {
     }
 
     /// Milliseconds elapsed since boot with no valid VESC reply (freezes once alive).
+    #[cfg(test)]
     #[inline(always)]
     #[must_use]
     pub const fn silent_since_boot_ms(self) -> u32 {

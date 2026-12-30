@@ -458,6 +458,9 @@ impl App {
         }
 
         let ext_active = self.bms.tick_external_shutdown_ms(1);
+        #[cfg(target_os = "none")]
+        self.handle_button_and_slots(sample, input);
+        #[cfg(not(target_os = "none"))]
         self.handle_button_and_slots(sample, input, 1);
 
         let mode = self.current_idle_mode();
@@ -739,8 +742,25 @@ impl App {
         AppAction::Shutdown
     }
 
+    #[cfg(target_os = "none")]
+    #[inline(never)]
+    fn handle_button_and_slots(&mut self, sample: ButtonSample, input: FreshInput) {
+        self.handle_button_and_slots_with_dt(sample, input, 1);
+    }
+
+    #[cfg(not(target_os = "none"))]
     #[inline(never)]
     fn handle_button_and_slots(&mut self, sample: ButtonSample, input: FreshInput, dt_ms: u16) {
+        self.handle_button_and_slots_with_dt(sample, input, dt_ms);
+    }
+
+    #[inline(always)]
+    fn handle_button_and_slots_with_dt(
+        &mut self,
+        sample: ButtonSample,
+        input: FreshInput,
+        dt_ms: u16,
+    ) {
         if input.locked() {
             if sample.click != 0 {
                 self.pending_tone = Some(ToneId::LockInhibited);
