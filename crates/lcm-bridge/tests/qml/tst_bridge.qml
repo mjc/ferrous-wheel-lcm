@@ -865,6 +865,30 @@ TestCase {
         visible = false
     }
 
+    function test_backgroundStatusCannotSwallowSettingsClicksOrRestoreStaleValues() {
+        choose(firmware())
+        request(1)
+        reply(status(1, poll))
+        request(1)
+        ui.settingsRead()
+        verify(ui.settingsBusy)
+        reply(status(2, poll))
+        request(0x40)
+        reply([0x40, 0, 1])
+        request(0x42)
+        reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70))
+        request(1)
+        ui.settingsWrite(6, 0)
+        verify(ui.settingsBusy)
+        reply(status(3, poll))
+        compare(Array.from(request(0x41)), [0x41, 6, 0])
+        ui.tick(ui.sentAt + 3001)
+        verify(!ui.settingsLoaded && !ui.settingsBusy)
+        request(1)
+        reply(status(4, poll))
+        verify(!ui.settingsEditable)
+    }
+
     function test_missingSnapshotAndStaleOperationNeverConfirmWrites() {
         request(1)
         reply(status(1, poll))

@@ -67,8 +67,7 @@ Rectangle {
     readonly property bool settingsStatusLedsOn: (settingsPrefFlags & 0x04) !== 0
     readonly property bool settingsDutyAlertsOn: (settingsPrefFlags & 0x08) !== 0
     readonly property bool settingsIdleOn: (settingsPrefFlags & 0x10) !== 0
-    readonly property bool settingsEditable: !demoMode && connected && bridgeReady && !busy && bridgeTxState < 2
-                                             && !settingsBusy && settingsCanWrite && !settingsUnsupported
+    readonly property bool settingsEditable: settingsAvailable && settingsCanWrite && !settingsUnsupported
 
     function settingsGuardReason() {
         if (!settingsLoaded) return ""
@@ -144,8 +143,13 @@ Rectangle {
         settingsLoaded = true
         if (syncDraft) settingsDraftEffect = settingsIdleEffect
     }
+    // A tap supersedes an idle status or bundle query. receive() ignores
+    // the displaced reply because it has a different command byte.
+    readonly property bool settingsAvailable: !demoMode && connected && bridgeReady
+        && !busy && bridgeTxState < 2 && !settingsBusy
+        && (!pending || pending === cmd.status || pending === cmd.updateEmbedded)
     function settingsRead() {
-        if (demoMode || !connected || !bridgeReady || busy || bridgeTxState >= 2 || settingsBusy || pending) return
+        if (!settingsAvailable) return
         settingsOp = 0
         settingsSeq = 0
         settingsUnsupported = false
@@ -157,7 +161,7 @@ Rectangle {
         send([cmd.settingsGet])
     }
     function settingsWrite(op, value) {
-        if (!settingsEditable || pending) return
+        if (!settingsEditable) return
         settingsOp = op
         settingsSeq = 0
         settingsTimedOut = false
@@ -284,6 +288,7 @@ Rectangle {
         if (demoMode || settingsBusy || busy || !connected || !bridgeReady || bridgeTxState < 2) return
         confirming = false
         confirmClear = false
+        resetSettings()
         watchingExisting = true
         var sending = bridgeTxState === 3
         clearBridgeState()
@@ -321,6 +326,7 @@ Rectangle {
         linkState = "Waiting for LCM"
     }
     function resetLink() {
+        resetSettings()
         confirming = bridgeReady = false
         showInstallHint = false
         embeddedChecked = false
@@ -348,6 +354,7 @@ Rectangle {
         updateState = 0
         pagesSent = 0
         confirmedVersion = 0
+        resetSettings()
         phase = "preflight"
         page = 0
         failed = false
@@ -716,7 +723,6 @@ Rectangle {
             root.confirmedVersion = 0
             root.watchingExisting = false
             root.confirming = false
-            root.resetSettings()
             root.finish(root.busy ? "Connection changed. Reconnect to check the bridge." : "", root.busy)
         }
     }
@@ -2317,12 +2323,12 @@ Rectangle {
                         }
                         Action {
                             objectName: "settingsReadOrCancel"
-                        visible: root.settingsLoaded || root.settingsBusy || root.settingsUnsupported
+                            visible: root.settingsLoaded || root.settingsBusy || root.settingsUnsupported
                             flat: true
                             implicitHeight: 36
                             text: root.settingsBusy ? "Cancel" : root.settingsLoaded ? "Refresh" : "Read"
                             symbol: root.settingsBusy ? "" : "refresh"
-                            enabled: root.connected && root.bridgeReady && !root.busy && root.bridgeTxState < 2
+                            enabled: root.settingsBusy || root.settingsAvailable
                             onClicked: root.settingsBusy ? root.settingsCancel() : root.settingsRead()
                         }
                     }
@@ -2346,7 +2352,7 @@ Rectangle {
                         Layout.fillWidth: true
                         text: root.settingsTimedOut ? "Retry read" : "Read board settings"
                         symbol: "refresh"
-                        enabled: root.connected && root.bridgeReady && !root.busy && root.bridgeTxState < 2
+                        enabled: root.settingsAvailable
                         onClicked: root.settingsRead()
                     }
                     RowLayout {
