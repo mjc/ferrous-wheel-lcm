@@ -71,15 +71,21 @@ The package includes the app you just built. Omit `--features embed-app` to buil
 
 ## Settings in VESC Tool
 
+<p align="center">
+  <img src="docs/images/vesc-tool-main.png" alt="Ferrous Wheel screen in iOS VESC Tool showing LCM connected, Install v0.0.2, and the Settings card" width="280">
+  &nbsp;&nbsp;
+  <img src="docs/images/vesc-tool-bar-effects.png" alt="Bar effect picker overlay in iOS VESC Tool with Rainbow Bar selected" width="280">
+</p>
+
 Open **Ferrous Wheel** in VESC Tool. The Update Bridge reads settings automatically when the LCM connects. Remote settings require LCM v0.0.2 or later.
 
-Park the board, release both footpad zones and exit the power-button menu. You can switch **Lights**, **Sound** and **Idle shutoff** on or off, or tap a percentage for **Brightness** or **Duty alarm**. Each tap saves the change. For **Bar effect**, choose an effect and tap **Apply effect**.
+Park the board, release both footpad zones and exit the power-button menu. You can switch **Lights**, **Sound** and **Idle shutoff** on or off, or tap a percentage for **Brightness** or **Duty alarm**. Each tap saves the change. For **Bar effect**, choose an effect and tap **Apply effect**. For **Color**, pick a hue and tap **Apply color**.
 
 Wait for **Saved**. Tap the refresh icon beside **Settings** to read the board again after a cancelled save or a lost connection. Reinstall Refloat before riding.
 
-### Preview the update animation
+### Preview settings offline
 
-Select **Demo** and drag the slider through the 108 pages in either direction. The preview works offline and sends no commands. **Exit demo** returns to the update screen. Reaching page 108 in the preview leaves the installed firmware unchanged.
+Tap **Demo** to try the settings controls without connecting to a board. Changes stay local, send no commands, and aren't saved. Tap **Exit demo** to return to the live screen.
 
 ## Install an update with VESC Tool
 
