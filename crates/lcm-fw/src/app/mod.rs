@@ -131,15 +131,15 @@ pub struct App {
     headlight_div: Divider<HEADLIGHT_PERIOD_MS>,
     ws_div: Divider<WS2812_PERIOD_MS>,
     tick: u8,
+    buzzer: BuzzerEngine,
     phase: u8,
     pending_tone: Option<ToneId>,
     adc: AdcState,
     imu: ImuTracker,
-    shutdown: Shutdown,
     idle: IdleTimer,
     bms: BmsState,
     charge: ChargeTracker,
-    buzzer: BuzzerEngine,
+    shutdown: Shutdown,
     gestures: GestureRecognizer,
     menu: SettingsMenu,
     store: PrefsStore,
@@ -152,11 +152,14 @@ impl App {
     /// power dropped mid-write) and initialize all application state.
     #[must_use]
     pub fn new<P: Platform>(platform: &mut P) -> Self {
+        // Load EEPROM preferences before constructing the rest of `App` so
+        // `Lighting`'s 30-byte pixel buffer does not spill across the load call.
+        let store = PrefsStore::load(platform);
         Self {
+            store,
             telemetry: TelemetryTracker::new(),
             imu: ImuTracker::new(),
             lighting: Lighting::new(),
-            store: PrefsStore::load(platform),
             gestures: GestureRecognizer::new(),
             menu: SettingsMenu::new(),
             idle: IdleTimer::new(),

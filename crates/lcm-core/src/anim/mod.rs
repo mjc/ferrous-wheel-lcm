@@ -64,13 +64,16 @@ impl Effect {
     /// Number of stable effect identifiers.
     pub const COUNT: u8 = 21;
 
-    /// Return the next effect, wrapping from the last to the first.
+    /// Step forward or backward by one effect, wrapping at both ends.
     #[must_use]
-    pub const fn next(self) -> Self {
-        let next_id = if self.id() + 1 >= Self::COUNT {
-            0
+    pub const fn step(self, forward: bool) -> Self {
+        let id = self.id();
+        let next_id = if forward {
+            if id + 1 >= Self::COUNT { 0 } else { id + 1 }
+        } else if id == 0 {
+            Self::COUNT - 1
         } else {
-            self.id() + 1
+            id - 1
         };
         match Self::from_wire_id(next_id) {
             Some(effect) => effect,
@@ -78,18 +81,16 @@ impl Effect {
         }
     }
 
+    /// Return the next effect, wrapping from the last to the first.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        self.step(true)
+    }
+
     /// Return the previous effect, wrapping from the first to the last.
     #[must_use]
     pub const fn prev(self) -> Self {
-        let prev_id = if self.id() == 0 {
-            Self::COUNT - 1
-        } else {
-            self.id() - 1
-        };
-        match Self::from_wire_id(prev_id) {
-            Some(effect) => effect,
-            None => Self::Off,
-        }
+        self.step(false)
     }
 }
 
@@ -196,17 +197,51 @@ fn effect_pixel(ctx: &EffectCtx, position: u8) -> (u8, u8) {
     const HUE_FIRE: u8 = 12;
     const HUE_GREEN: u8 = 86;
     const HUE_BLUE: u8 = 172;
+    // Remap interleaved wire IDs (0..=20) to 9 dense math groups so LLVM emits
+    // a 9-entry jump table (36 B) instead of a 21-entry table (84 B) full of duplicates.
+    const GROUP: [u8; 21] = [
+        0, // 0: Off
+        0, // 1: Solid
+        1, // 2: Battery
+        3, // 3: KnightRider
+        3, // 4: Fire
+        4, // 5: Rainbow
+        0, // 6: Breathe
+        5, // 7: Expand
+        5, // 8: Implode
+        6, // 9: Sparkle
+        3, // 10: Comet
+        7, // 11: Police
+        8, // 12: Wave
+        2, // 13: Classic
+        3, // 14: RainbowScan
+        4, // 15: RainbowMirror
+        4, // 16: RainbowBar
+        7, // 17: TheFuzz
+        4, // 18: Scroll120
+        8, // 19: ComplementaryWave
+        3, // 20: PersonalScan
+    ];
 
+    let effect = ctx.effect;
     let hue = ctx.hue;
     let intensity = ctx.intensity;
     let phase = ctx.phase;
     let random = ctx.random;
     let flip_bar = ctx.flip_bar;
+    let group = GROUP.get(usize::from(effect.id())).copied().unwrap_or(0);
 
-    match ctx.effect {
-        Effect::Off => (HUE_RED, 0),
-        Effect::Solid => (hue, intensity),
-        Effect::Battery => (
+    match group {
+        0 => {
+            if effect == Effect::Off {
+                (HUE_RED, 0)
+            } else if effect == Effect::Breathe {
+                (hue, scale_u8(tri_wave(phase), intensity))
+            } else {
+                (hue, intensity)
+            }
+        }
+        1 => (
             HUE_GREEN,
             if position < ceil_div_by_10(intensity) {
                 intensity
@@ -214,15 +249,7 @@ fn effect_pixel(ctx: &EffectCtx, position: u8) -> (u8, u8) {
                 0
             },
         ),
-        Effect::Fire => (
-            HUE_FIRE,
-            intensity
-                .saturating_sub(position.saturating_mul(12))
-                .saturating_add(random & 31)
-                .min(intensity),
-        ),
-        Effect::Breathe => (hue, scale_u8(tri_wave(phase), intensity)),
-        Effect::Classic => {
+        2 => {
             let step = phase >> 4;
             let sub = phase & 0x0f;
             let val = if position < step {
@@ -234,29 +261,42 @@ fn effect_pixel(ctx: &EffectCtx, position: u8) -> (u8, u8) {
             };
             (hue, val)
         }
-        Effect::KnightRider | Effect::Comet | Effect::RainbowScan | Effect::PersonalScan => {
-            let is_comet = ctx.effect == Effect::Comet;
-            let step = phase >> 3;
-            let head = if is_comet {
-                rem_by_10(step)
+        3 => {
+            if effect == Effect::Fire {
+                (
+                    HUE_FIRE,
+                    intensity
+                        .saturating_sub(position.saturating_mul(12))
+                        .saturating_add(random & 31)
+                        .min(intensity),
+                )
             } else {
-                let raw = if step >= 18 { step - 18 } else { step };
-                if raw >= 10 { 18 - raw } else { raw }
-            };
-            let fade = if is_comet { 48 } else { 44 };
-            let scan_hue = match ctx.effect {
-                Effect::KnightRider => HUE_RED,
-                Effect::RainbowScan => phase,
-                _ => hue,
-            };
-            let pos = bar_pos(position, flip_bar && is_comet);
-            let val = intensity.saturating_sub(pos.abs_diff(head).saturating_mul(fade));
-            (scan_hue, val)
+                let is_comet = effect == Effect::Comet;
+                let step = phase >> 3;
+                let head = if is_comet {
+                    rem_by_10(step)
+                } else {
+                    let raw = if step >= 18 { step - 18 } else { step };
+                    if raw >= 10 { 18 - raw } else { raw }
+                };
+                let fade = if is_comet { 48 } else { 44 };
+                let scan_hue = if effect == Effect::KnightRider {
+                    HUE_RED
+                } else if effect == Effect::RainbowScan {
+                    phase
+                } else {
+                    hue
+                };
+                let pos = bar_pos(position, flip_bar && is_comet);
+                (
+                    scan_hue,
+                    intensity.saturating_sub(pos.abs_diff(head).saturating_mul(fade)),
+                )
+            }
         }
-        Effect::Rainbow | Effect::RainbowMirror | Effect::RainbowBar | Effect::Scroll120 => {
-            let mirror = ctx.effect == Effect::RainbowMirror;
-            let flip =
-                flip_bar && (ctx.effect == Effect::RainbowBar || ctx.effect == Effect::Scroll120);
+        4 => {
+            let mirror = effect == Effect::RainbowMirror;
+            let flip = flip_bar && (effect == Effect::RainbowBar || effect == Effect::Scroll120);
             let pos = if mirror {
                 center_dist(position)
             } else {
@@ -264,24 +304,24 @@ fn effect_pixel(ctx: &EffectCtx, position: u8) -> (u8, u8) {
             };
             let step = if mirror { 51 } else { 25 };
             let local = phase.wrapping_add(pos.wrapping_mul(step));
-            let pixel_hue = if ctx.effect == Effect::Scroll120 {
+            let pixel_hue = if effect == Effect::Scroll120 {
                 hue.wrapping_add(scale_u8(85, tri_wave(local)))
             } else {
                 local
             };
             (pixel_hue, intensity)
         }
-        Effect::Expand | Effect::Implode => {
+        5 => {
             let radius = rem_by_6(phase >> 4);
             let dist = center_dist(position);
-            let lit = if ctx.effect == Effect::Expand {
+            let lit = if effect == Effect::Expand {
                 dist <= radius
             } else {
                 dist >= radius
             };
             (hue, if lit { intensity } else { 0 })
         }
-        Effect::Sparkle => (
+        6 => (
             hue,
             if random.wrapping_add(position.wrapping_mul(29)) & 7 == 0 {
                 intensity
@@ -289,28 +329,31 @@ fn effect_pixel(ctx: &EffectCtx, position: u8) -> (u8, u8) {
                 0
             },
         ),
-        Effect::Police => (
-            if (position + (phase >> 4)) & 1 == 0 {
-                HUE_RED
+        7 => {
+            if effect == Effect::Police {
+                (
+                    if (position + (phase >> 4)) & 1 == 0 {
+                        HUE_RED
+                    } else {
+                        HUE_BLUE
+                    },
+                    intensity,
+                )
             } else {
-                HUE_BLUE
-            },
-            intensity,
-        ),
-        Effect::TheFuzz => {
-            let slot = (phase >> 2) & 0x0f;
-            let right = slot >= 8;
-            (
-                if right { HUE_BLUE } else { HUE_RED },
-                if (slot & 1) == 0 && (position >= 5) == right {
-                    intensity
-                } else {
-                    0
-                },
-            )
+                let slot = (phase >> 2) & 0x0f;
+                let right = slot >= 8;
+                (
+                    if right { HUE_BLUE } else { HUE_RED },
+                    if (slot & 1) == 0 && (position >= 5) == right {
+                        intensity
+                    } else {
+                        0
+                    },
+                )
+            }
         }
-        Effect::Wave | Effect::ComplementaryWave => {
-            let comp = ctx.effect == Effect::ComplementaryWave;
+        _ => {
+            let comp = effect == Effect::ComplementaryWave;
             let second = comp && position >= 5;
             let dist = if comp {
                 center_dist(position)

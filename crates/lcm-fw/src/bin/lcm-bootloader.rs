@@ -775,13 +775,13 @@ mod target {
         // On an IWDG reset with a valid app, offer a brief recovery window so an armed bridge can
         // recover a crash-looping app, then boot the valid app instead of dropping PA2.
         let mut can_boot = initial.is_some();
-        if !can_boot {
-            remaining = MAINTENANCE_POLLS;
-        }
         const {
             assert!(APP_WRITABLE_MASK == !0x1f);
         }
         if (!flash::wrpr()) >> 5 == 0 {
+            if !can_boot {
+                remaining = MAINTENANCE_POLLS;
+            }
             let mut storage = core::mem::MaybeUninit::<WorkBuf>::uninit();
             let work = init_work_ff(&mut storage);
             let mut ver = initial.map_or(0, ImageVersion::get);

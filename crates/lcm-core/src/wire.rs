@@ -147,8 +147,10 @@ fn telemetry_from_refloat(sample: &refloat_protocol::LcmSample<'_>) -> Telemetry
 
 /// One complete sample. No pointers into the receive buffer survive decoding.
 ///
-/// 4-byte fields come first with `#[repr(C, align(4))]` so Cortex-M0 accesses
-/// `erpm` and `input_current` with native `ldr`/`str` instead of `__aeabi_uread4`/`uwrite4`.
+/// Field layout (`#[repr(C, align(4))]`) keeps `erpm` (`0..4`), `input_current`
+/// (`4..8`), and the 4-byte payload tail of `source` (`12..16`, with its tag at
+/// `11`) on 4-byte boundaries so Cortex-M0 uses native `ldr`/`str` instead of
+/// `__aeabi_uread4`/`__aeabi_uwrite4`, while staying 20 bytes total.
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Telemetry {
@@ -156,14 +158,14 @@ pub struct Telemetry {
     pub erpm: i32,
     /// Signed battery current in hundredths of an amp.
     pub input_current: CentiampCurrent,
-    /// Wire format and protocol-specific fields (4-byte aligned at offset 8).
-    pub source: Source,
-    /// Validated positive pack voltage in tenths of a volt (`1..=32767`).
-    pub decivolts: Decivolts,
     /// State used for display only.
     pub motion: Motion,
     /// Left and right footpad contact state.
     pub pads: FootpadState,
+    /// Wire format and protocol-specific fields (tag at 11, 4-byte payload at 12..16).
+    pub source: Source,
+    /// Validated positive pack voltage in tenths of a volt (`1..=32767`).
+    pub decivolts: Decivolts,
     /// Non-zero motor fault code, or `None` when healthy.
     pub fault: Option<NonZeroU8>,
 }
@@ -303,6 +305,59 @@ fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
     ))
 }
 
+/// Core decoder for `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) writing directly
+/// into `out` when provided and returning the raw battery percent (`0..=100` or
+/// `NO_VESC_BATTERY_PCT`) on success.
+#[inline(never)]
+fn decode_values_selective_into(body: &[u8], out: Option<&mut Option<Telemetry>>) -> Option<u8> {
+    let prefix = body.first_chunk::<20>()?;
+    let [m0, m1, m2, m3] = VALUES_SETUP_SELECTIVE_MASK.to_be_bytes();
+    if prefix[0] != COMM_GET_VALUES_SETUP_SELECTIVE
+        || prefix[1] != m0
+        || prefix[2] != m1
+        || prefix[3] != m2
+        || prefix[4] != m3
+    {
+        return None;
+    }
+    let duty_abs = i16::from_be_bytes([prefix[9], prefix[10]]).unsigned_abs();
+    if duty_abs > 1000 {
+        return None;
+    }
+    let voltage = Decivolts::from_wire_i16(i16::from_be_bytes([prefix[15], prefix[16]]))?;
+    let battery_raw = u16::from_be_bytes([prefix[17], prefix[18]]);
+    let raw_pct = if battery_raw <= 1000 {
+        permille_to_percent(battery_raw)
+    } else {
+        NO_VESC_BATTERY_PCT
+    };
+    if let Some(slot) = out {
+        let input_current = CentiampCurrent::from_centiamps(i32::from_be_bytes([
+            prefix[5], prefix[6], prefix[7], prefix[8],
+        ]));
+        let erpm = i32::from_be_bytes([prefix[11], prefix[12], prefix[13], prefix[14]]);
+        let duty = permille_to_percent(duty_abs);
+        *slot = Some(vesc_telemetry(
+            duty,
+            erpm,
+            input_current,
+            voltage,
+            NonZeroU8::new(prefix[19]),
+        ));
+    }
+    Some(raw_pct)
+}
+
+/// Validate a `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) payload and return only
+/// its optional `battery_level` percentage without constructing a [`Telemetry`]
+/// sample on the stack.
+///
+/// Returns `None` when the payload is invalid, or `Some(pct)` when valid.
+#[must_use]
+pub fn decode_values_selective_battery(body: &[u8]) -> Option<Option<Percent>> {
+    decode_values_selective_into(body, None).map(Percent::try_new)
+}
+
 /// Decode a `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) payload matching
 /// [`VALUES_SETUP_SELECTIVE_MASK`], returning `(telemetry, battery_level)`.
 ///
@@ -313,47 +368,26 @@ fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
 ///
 /// Returns [`Error::Payload`] when the command, echoed mask, length, duty,
 /// or pack voltage is invalid.
-#[inline(never)]
 pub fn decode_values_selective(body: &[u8]) -> Result<(Telemetry, Option<Percent>), Error> {
-    let Some(prefix) = body.first_chunk::<20>() else {
-        return Err(Error::Payload);
-    };
-    let [m0, m1, m2, m3] = VALUES_SETUP_SELECTIVE_MASK.to_be_bytes();
-    if prefix[0] != COMM_GET_VALUES_SETUP_SELECTIVE
-        || prefix[1] != m0
-        || prefix[2] != m1
-        || prefix[3] != m2
-        || prefix[4] != m3
-    {
-        return Err(Error::Payload);
+    let mut slot = None;
+    let raw_pct = decode_values_selective_into(body, Some(&mut slot)).ok_or(Error::Payload)?;
+    let telemetry = slot.ok_or(Error::Payload)?;
+    Ok((telemetry, Percent::try_new(raw_pct)))
+}
+
+#[inline(never)]
+fn decode_refloat_into(body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
+    match decode_lcm_poll_payload(body) {
+        Ok(LcmPollReply::Disabled) => {
+            *out = None;
+            ReceiveStatus::Disabled
+        }
+        Ok(LcmPollReply::Active(sample)) => {
+            *out = Some(telemetry_from_refloat(&sample));
+            ReceiveStatus::Sample
+        }
+        Err(_) => ReceiveStatus::Error,
     }
-    let duty_abs = i16::from_be_bytes([prefix[9], prefix[10]]).unsigned_abs();
-    if duty_abs > 1000 {
-        return Err(Error::Payload);
-    }
-    let voltage = Decivolts::from_wire_i16(i16::from_be_bytes([prefix[15], prefix[16]]))
-        .ok_or(Error::Payload)?;
-    let battery_raw = u16::from_be_bytes([prefix[17], prefix[18]]);
-    let battery_pct = if battery_raw <= 1000 {
-        Percent::try_new(permille_to_percent(battery_raw))
-    } else {
-        None
-    };
-    let input_current = CentiampCurrent::from_centiamps(i32::from_be_bytes([
-        prefix[5], prefix[6], prefix[7], prefix[8],
-    ]));
-    let erpm = i32::from_be_bytes([prefix[11], prefix[12], prefix[13], prefix[14]]);
-    let duty = permille_to_percent(duty_abs);
-    Ok((
-        vesc_telemetry(
-            duty,
-            erpm,
-            input_current,
-            voltage,
-            NonZeroU8::new(prefix[19]),
-        ),
-        battery_pct,
-    ))
 }
 
 /// Decode exactly one UART frame. The receive driver must discard partial
@@ -372,38 +406,21 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
     }
 }
 
-/// Protocol discovery and fallback state for [`Link`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LinkPhase {
-    /// Polling Refloat (`identified == false` sends the board identity string);
-    /// counts consecutive missed probes (`0..=2`).
-    Refloat { identified: bool, misses: u8 },
-    /// Spending `remaining` slots (`1..=49`) on generic VESC `GET_VALUES` before reprobing.
-    VescFallback { remaining: u8 },
-}
+/// Compact 1-byte protocol discovery and fallback state for [`Link`]:
+/// - `0..=2`: Refloat identified with `misses = 0..=2`
+/// - `3..=5`: Refloat unidentified with `misses = 0..=2`
+/// - `6..=54`: Generic VESC fallback with `remaining = state - 5` (`1..=49`)
+const PHASE_REFLOAT_IDENTIFIED: u8 = 0;
+const PHASE_REFLOAT_UNIDENTIFIED: u8 = 3;
+const PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS: u8 = PHASE_REFLOAT_UNIDENTIFIED + REFLOAT_MAX_MISSES;
+const PHASE_VESC_FALLBACK_MIN: u8 = PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS + 1;
+const PHASE_VESC_FALLBACK_FULL: u8 = PHASE_VESC_FALLBACK_MIN - 1 + VESC_FALLBACK_SLOTS;
 
-impl Default for LinkPhase {
-    fn default() -> Self {
-        Self::Refloat {
-            identified: false,
-            misses: 0,
-        }
-    }
-}
-
-impl LinkPhase {
-    const fn on_miss(self) -> Self {
-        match self {
-            Self::Refloat { identified, misses } if misses < REFLOAT_MAX_MISSES => Self::Refloat {
-                identified,
-                misses: misses + 1,
-            },
-            Self::Refloat { .. } | Self::VescFallback { .. } => Self::VescFallback {
-                remaining: VESC_FALLBACK_SLOTS,
-            },
-        }
-    }
-}
+const _: () = {
+    assert!(PHASE_REFLOAT_IDENTIFIED + REFLOAT_MAX_MISSES < PHASE_REFLOAT_UNIDENTIFIED);
+    assert!(PHASE_VESC_FALLBACK_MIN == 6);
+    assert!(PHASE_VESC_FALLBACK_FULL == 54);
+};
 
 /// Wire protocol of the single outstanding request in [`Link`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,7 +432,7 @@ enum PendingSource {
 /// Single outstanding request. Start a new slot only after a reply or timeout.
 pub struct Link {
     pending: Option<PendingSource>,
-    phase: LinkPhase,
+    phase: u8,
     last_vesc_battery_pct: u8,
 }
 
@@ -423,7 +440,7 @@ impl Default for Link {
     fn default() -> Self {
         Self {
             pending: None,
-            phase: LinkPhase::default(),
+            phase: PHASE_REFLOAT_UNIDENTIFIED,
             last_vesc_battery_pct: NO_VESC_BATTERY_PCT,
         }
     }
@@ -445,10 +462,7 @@ impl Link {
     #[inline(always)]
     #[must_use]
     pub const fn in_vesc_fallback(&self) -> bool {
-        match self.phase {
-            LinkPhase::VescFallback { .. } => true,
-            LinkPhase::Refloat { .. } => false,
-        }
+        self.phase >= PHASE_VESC_FALLBACK_MIN
     }
 
     /// Return the next short packet for universal board-agnostic firmware.
@@ -476,33 +490,27 @@ impl Link {
     #[inline(always)]
     fn request_with(&mut self, identify_frame: &'static [u8]) -> &'static [u8] {
         if self.pending == Some(PendingSource::Refloat) {
-            self.phase = self.phase.on_miss();
+            self.phase = if self.phase == REFLOAT_MAX_MISSES
+                || self.phase >= PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
+            {
+                PHASE_VESC_FALLBACK_FULL
+            } else {
+                self.phase + 1
+            };
         }
-        match self.phase {
-            LinkPhase::VescFallback { remaining } => {
-                self.phase = if remaining > 1 {
-                    LinkPhase::VescFallback {
-                        remaining: remaining - 1,
-                    }
-                } else {
-                    LinkPhase::Refloat {
-                        identified: false,
-                        misses: REFLOAT_MAX_MISSES,
-                    }
-                };
-                self.pending = Some(PendingSource::Vesc);
-                &VALUES_SETUP_SELECTIVE_REQUEST_FRAME
-            }
-            LinkPhase::Refloat {
-                identified: true, ..
-            } => {
-                self.pending = Some(PendingSource::Refloat);
+        if self.phase >= PHASE_VESC_FALLBACK_MIN {
+            self.phase = if self.phase > PHASE_VESC_FALLBACK_MIN {
+                self.phase - 1
+            } else {
+                PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
+            };
+            self.pending = Some(PendingSource::Vesc);
+            &VALUES_SETUP_SELECTIVE_REQUEST_FRAME
+        } else {
+            self.pending = Some(PendingSource::Refloat);
+            if self.phase < PHASE_REFLOAT_UNIDENTIFIED {
                 &const { encode_lcm_poll_frame::<8>(b"") }
-            }
-            LinkPhase::Refloat {
-                identified: false, ..
-            } => {
-                self.pending = Some(PendingSource::Refloat);
+            } else {
                 identify_frame
             }
         }
@@ -520,14 +528,9 @@ impl Link {
         self.pending = None;
         self.last_vesc_battery_pct = vesc_battery_pct;
         if disabled {
-            self.phase = LinkPhase::VescFallback {
-                remaining: VESC_FALLBACK_SLOTS,
-            };
+            self.phase = PHASE_VESC_FALLBACK_FULL;
         } else if source == PendingSource::Refloat {
-            self.phase = LinkPhase::Refloat {
-                identified: true,
-                misses: 0,
-            };
+            self.phase = PHASE_REFLOAT_IDENTIFIED;
         }
         Ok(())
     }
@@ -551,16 +554,47 @@ impl Link {
     /// 1-byte [`ReceiveStatus`] without copying [`Telemetry`] across the ABI boundary.
     #[inline(always)]
     pub fn receive_body_into(&mut self, body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
-        match self.receive_body(body) {
-            Ok(Some(sample)) => {
-                *out = Some(sample);
+        match body.first() {
+            #[cfg(not(target_os = "none"))]
+            Some(&COMM_GET_VALUES) => match self.receive_body(body) {
+                Ok(Some(sample)) => {
+                    *out = Some(sample);
+                    ReceiveStatus::Sample
+                }
+                Ok(None) => {
+                    *out = None;
+                    ReceiveStatus::Disabled
+                }
+                Err(_) => ReceiveStatus::Error,
+            },
+            Some(&COMM_GET_VALUES_SETUP_SELECTIVE) => {
+                if self.pending != Some(PendingSource::Vesc) {
+                    return ReceiveStatus::Error;
+                }
+                let Some(raw_pct) = decode_values_selective_into(body, Some(out)) else {
+                    return ReceiveStatus::Error;
+                };
+                let _ = self.accept_source(PendingSource::Vesc, false, raw_pct);
                 ReceiveStatus::Sample
             }
-            Ok(None) => {
-                *out = None;
-                ReceiveStatus::Disabled
+            _ => {
+                if self.pending != Some(PendingSource::Refloat) {
+                    return ReceiveStatus::Error;
+                }
+                let status = decode_refloat_into(body, out);
+                match status {
+                    ReceiveStatus::Sample => {
+                        let _ =
+                            self.accept_source(PendingSource::Refloat, false, NO_VESC_BATTERY_PCT);
+                    }
+                    ReceiveStatus::Disabled => {
+                        let _ =
+                            self.accept_source(PendingSource::Refloat, true, NO_VESC_BATTERY_PCT);
+                    }
+                    ReceiveStatus::Error => {}
+                }
+                status
             }
-            Err(_) => ReceiveStatus::Error,
         }
     }
 

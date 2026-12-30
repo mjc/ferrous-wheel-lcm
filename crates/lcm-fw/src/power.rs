@@ -182,16 +182,6 @@ impl IdleTimer {
     }
 }
 
-/// Armed/disarmed state of the guarded shutdown hold counter.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ShutdownHold {
-    /// Hold canceled or not yet armed by observing a released button.
-    #[default]
-    Disarmed,
-    /// Released button observed; counting consecutive parked-and-pressed samples.
-    Armed { held_samples: u8 },
-}
-
 /// Classification of the current tick's telemetry for guarded shutdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShutdownEvidence {
@@ -206,10 +196,15 @@ pub enum ShutdownEvidence {
 }
 
 /// Sample at intervals of at least 50 ms. Unsafe telemetry always cancels the hold.
+///
+/// Compact 1-byte encoding: `0` = disarmed (button not yet released since boot/cancel),
+/// `1..=SHUTDOWN_HOLD_SAMPLES` = armed with `state - 1` consecutive parked-and-pressed samples.
 #[derive(Default)]
 pub struct Shutdown {
-    hold: ShutdownHold,
+    state: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<Shutdown>() == 1);
 
 impl Shutdown {
     /// Process button state on a scheduled non-telemetry tick (e.g. IMU poll):
@@ -217,7 +212,7 @@ impl Shutdown {
     /// keeping the button pressed pauses without advancing toward shutdown.
     pub fn observe_button_without_poll(&mut self, pressed: bool) {
         if !pressed {
-            self.hold = ShutdownHold::Armed { held_samples: 0 };
+            self.state = 1;
         }
     }
 
@@ -227,35 +222,27 @@ impl Shutdown {
     /// (no Refloat/FOB telemetry, or stationary generic VESC fallback with no
     /// active riding guard) qualify for deliberate manual shutdown.
     pub fn update(&mut self, pressed: bool, evidence: ShutdownEvidence) -> bool {
-        let qualifies = match evidence {
-            ShutdownEvidence::Parked | ShutdownEvidence::Missing => true,
-            ShutdownEvidence::Unsafe => false,
-        };
-        self.sample_parked(pressed, qualifies)
+        self.sample_parked(pressed, evidence != ShutdownEvidence::Unsafe)
     }
 
     /// Require a released button followed by 31 fresh parked samples.
     pub fn sample_parked(&mut self, pressed: bool, parked: bool) -> bool {
-        match (self.hold, pressed, parked) {
-            (_, false, _) => {
-                self.hold = ShutdownHold::Armed { held_samples: 0 };
-                false
-            }
-            (_, true, false) => {
-                self.hold = ShutdownHold::Disarmed;
-                false
-            }
-            (ShutdownHold::Disarmed, true, true) => false,
-            (ShutdownHold::Armed { held_samples }, true, true) => {
-                let next = held_samples + 1;
-                if next >= SHUTDOWN_HOLD_SAMPLES {
-                    true
-                } else {
-                    self.hold = ShutdownHold::Armed { held_samples: next };
-                    false
-                }
-            }
+        if !pressed {
+            self.state = 1;
+            return false;
         }
+        if !parked {
+            self.state = 0;
+            return false;
+        }
+        if self.state == 0 {
+            return false;
+        }
+        if self.state >= SHUTDOWN_HOLD_SAMPLES {
+            return true;
+        }
+        self.state += 1;
+        false
     }
 
     /// Require a released button followed by 31 fresh parked samples.
@@ -272,16 +259,10 @@ impl Shutdown {
     /// disarmed) never triggers an immediate kill.
     pub fn immediate_fault_kill(&mut self, pressed: bool, fault_active: bool) -> bool {
         if !pressed {
-            self.hold = ShutdownHold::Armed { held_samples: 0 };
+            self.state = 1;
             return false;
         }
-        if !fault_active {
-            return false;
-        }
-        match self.hold {
-            ShutdownHold::Armed { .. } => true,
-            ShutdownHold::Disarmed => false,
-        }
+        fault_active && self.state != 0
     }
 }
 

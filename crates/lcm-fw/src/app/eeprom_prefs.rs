@@ -26,7 +26,8 @@ impl PrefsStore {
     #[inline(never)]
     pub(super) fn load(platform: &mut impl Platform) -> Self {
         let mut raw = [0u8; PREFS_BYTES];
-        for primary_first in [false, true] {
+        let mut primary_first = false;
+        loop {
             let record = if primary_first { BACKUP } else { PRIMARY };
             if platform.read_eeprom_into(record, &mut raw)
                 && let Some(prefs) = Preferences::decode(&raw)
@@ -37,6 +38,10 @@ impl PrefsStore {
                     attempts_left: 0,
                 };
             }
+            if primary_first {
+                break;
+            }
+            primary_first = true;
         }
         Self {
             prefs: Preferences::defaults(),

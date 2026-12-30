@@ -1,10 +1,8 @@
 //! Freshness-tracked telemetry, ADC fallback, charging, and IMU orientation state for [`super::App`].
 
-use core::num::NonZeroU8;
-
 use lcm_core::{
     FootpadState, Link, Percent, ReceiveStatus, RefloatState, Source, Telemetry,
-    decode_values_selective,
+    decode_values_selective_battery,
     imu::{ImuFlags, decode_imu_flags},
 };
 
@@ -128,36 +126,19 @@ impl TelemetryAccess {
     }
 }
 
-/// Non-zero consecutive miss count strictly in `1..TELEMETRY_STALE_MISSES`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StaleMisses(NonZeroU8);
+/// Compact 1-byte freshness + access state paired with [`TelemetryTracker::current`]:
+/// - `0`: Unavailable
+/// - `1..TELEMETRY_STALE_MISSES` (`1..=19`): Cached with miss count
+/// - `20` (`FRESH_UNSAFE`): Fresh, non-stationary / VESC fallback
+/// - `21..=24` (`FRESH_STATIONARY_BASE + pads.id()`): Fresh, stationary Refloat
+const FRESH_UNAVAILABLE: u8 = 0;
+const FRESH_UNSAFE: u8 = TELEMETRY_STALE_MISSES;
+const FRESH_STATIONARY_BASE: u8 = FRESH_UNSAFE + 1;
 
-impl StaleMisses {
-    const ONE: Self = Self(NonZeroU8::MIN);
-
-    const fn advance(self) -> Option<Self> {
-        let next = self.0.get() + 1;
-        if next < TELEMETRY_STALE_MISSES {
-            match NonZeroU8::new(next) {
-                Some(count) => Some(Self(count)),
-                None => None,
-            }
-        } else {
-            None
-        }
-    }
-}
-
-/// Mutually exclusive freshness state paired with [`TelemetryTracker::current`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SampleFreshness {
-    /// No telemetry available (initial state, Refloat disabled, or expired).
-    Unavailable,
-    /// Last accepted sample retained for display while waiting for a fresh reply.
-    Cached(StaleMisses),
-    /// Sample accepted on the most recent telemetry poll with precomputed access.
-    Fresh(TelemetryAccess),
-}
+const _: () = {
+    assert!(FRESH_STATIONARY_BASE == 21);
+    assert!(FootpadState::None.id() == 0);
+};
 
 /// Stack-local view of fresh telemetry inputs consumed during one control tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,7 +153,7 @@ pub(super) struct FreshInput {
 pub(super) struct TelemetryTracker {
     link: Link,
     current: Option<Telemetry>,
-    freshness: SampleFreshness,
+    freshness: u8,
     /// Sticky riding guard: `true` initially or after fresh parked/stationary telemetry;
     /// `false` after active riding, charging, footpads, handtest, or moving/loaded VESC.
     missing_shutdown_allowed: bool,
@@ -184,7 +165,7 @@ impl TelemetryTracker {
         Self {
             link: Link::default(),
             current: None,
-            freshness: SampleFreshness::Unavailable,
+            freshness: FRESH_UNAVAILABLE,
             missing_shutdown_allowed: true,
             comm: CommHealth::new(),
         }
@@ -208,9 +189,10 @@ impl TelemetryTracker {
     }
 
     pub(super) const fn fresh_current(&self) -> Option<&Telemetry> {
-        match self.freshness {
-            SampleFreshness::Fresh(_) => self.current.as_ref(),
-            SampleFreshness::Cached(_) | SampleFreshness::Unavailable => None,
+        if self.freshness >= FRESH_UNSAFE {
+            self.current.as_ref()
+        } else {
+            None
         }
     }
 
@@ -234,20 +216,27 @@ impl TelemetryTracker {
     }
 
     pub(super) fn fresh_input(&self) -> FreshInput {
-        match (self.freshness, self.current.as_ref()) {
-            (SampleFreshness::Fresh(access), Some(t)) => FreshInput {
+        if self.freshness >= FRESH_UNSAFE
+            && let Some(t) = self.current.as_ref()
+        {
+            let access = if self.freshness >= FRESH_STATIONARY_BASE {
+                TelemetryAccess::Stationary(t.pads)
+            } else {
+                TelemetryAccess::Unsafe
+            };
+            FreshInput {
                 access,
                 locked: is_disabled_refloat(t),
                 fault: t.fault.is_some(),
                 pads: t.pads,
-            },
-            (SampleFreshness::Fresh(_), None)
-            | (SampleFreshness::Cached(_) | SampleFreshness::Unavailable, _) => FreshInput {
+            }
+        } else {
+            FreshInput {
                 access: TelemetryAccess::Unsafe,
                 locked: false,
                 fault: self.comm.comm_timeout_fault(),
                 pads: FootpadState::None,
-            },
+            }
         }
     }
 
@@ -261,10 +250,7 @@ impl TelemetryTracker {
 
     /// Return whether an OTA control frame may be accepted right now.
     pub(super) fn allows_enter_ota(&self) -> bool {
-        match self.freshness {
-            SampleFreshness::Fresh(access) => access.allows_parked_actions(),
-            SampleFreshness::Cached(_) | SampleFreshness::Unavailable => false,
-        }
+        self.freshness == FRESH_STATIONARY_BASE
     }
 
     /// Decode a dedicated slow-slot `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`)
@@ -272,7 +258,7 @@ impl TelemetryTracker {
     /// altering Refloat telemetry freshness or safety guards.
     pub(super) fn observe_battery_poll(&mut self, payload: Option<&[u8]>) -> Option<Percent> {
         let body = payload?;
-        let (_, pct) = decode_values_selective(body).ok()?;
+        let pct = decode_values_selective_battery(body)?;
         self.comm.record_reply();
         pct
     }
@@ -292,7 +278,7 @@ impl TelemetryTracker {
         match status {
             ReceiveStatus::Sample => {
                 self.comm.record_reply();
-                let mut access = TelemetryAccess::Unsafe;
+                let mut freshness = FRESH_UNSAFE;
                 let mut allow_missing = false;
                 let mut evidence = ShutdownEvidence::Unsafe;
                 if let Some(telemetry) = self.current.as_mut() {
@@ -303,36 +289,34 @@ impl TelemetryTracker {
                             evidence = ShutdownEvidence::Missing;
                         }
                     } else if telemetry.is_stationary_for_menu() {
-                        access = TelemetryAccess::Stationary(telemetry.pads);
+                        freshness = FRESH_STATIONARY_BASE + telemetry.pads.id();
                         if telemetry.pads.is_clear() {
                             allow_missing = true;
                             evidence = ShutdownEvidence::Parked;
                         }
                     }
                 }
-                self.freshness = SampleFreshness::Fresh(access);
+                self.freshness = freshness;
                 self.missing_shutdown_allowed = allow_missing;
                 evidence
             }
             ReceiveStatus::Disabled => {
                 self.comm.record_reply();
-                self.freshness = SampleFreshness::Unavailable;
+                self.freshness = FRESH_UNAVAILABLE;
                 self.missing_evidence()
             }
             ReceiveStatus::Error => {
                 self.comm.record_miss();
-                match self.freshness {
-                    SampleFreshness::Fresh(_) => {
-                        self.freshness = SampleFreshness::Cached(StaleMisses::ONE);
+                if self.freshness >= FRESH_UNSAFE {
+                    self.freshness = 1;
+                } else if self.freshness != FRESH_UNAVAILABLE {
+                    let next = self.freshness + 1;
+                    if next < TELEMETRY_STALE_MISSES {
+                        self.freshness = next;
+                    } else {
+                        self.current = None;
+                        self.freshness = FRESH_UNAVAILABLE;
                     }
-                    SampleFreshness::Cached(misses) => match misses.advance() {
-                        Some(next) => self.freshness = SampleFreshness::Cached(next),
-                        None => {
-                            self.current = None;
-                            self.freshness = SampleFreshness::Unavailable;
-                        }
-                    },
-                    SampleFreshness::Unavailable => {}
                 }
                 self.missing_evidence()
             }

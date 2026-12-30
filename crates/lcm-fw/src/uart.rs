@@ -55,21 +55,9 @@ pub enum ExchangeOutcome<K: Copy = u8> {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase<K: Copy> {
-    Idle,
-    Tx {
-        tx: &'static [u8],
-        pos: u8,
-        kind: K,
-        started_ms: u8,
-    },
-    Rx {
-        used: u8,
-        kind: K,
-        started_ms: u8,
-    },
-}
+const STATE_IDLE: u8 = 0;
+const STATE_TX: u8 = 1;
+const STATE_RX: u8 = 2;
 
 /// Zero-sized mutable borrow token proving [`UartSession`] is idle.
 ///
@@ -94,7 +82,11 @@ impl<K: Copy> UartIdle<'static, K> {
 /// Single-owner nonblocking request/response session using wrapping 8-bit millisecond ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UartSession<K: Copy = u8> {
-    phase: Phase<K>,
+    tx: &'static [u8],
+    state: u8,
+    pos: u8,
+    started_ms: u8,
+    kind: Option<K>,
 }
 
 impl<K: Copy> Default for UartSession<K> {
@@ -107,7 +99,13 @@ impl<K: Copy> UartSession<K> {
     /// Create an idle UART session.
     #[must_use]
     pub const fn new() -> Self {
-        Self { phase: Phase::Idle }
+        Self {
+            tx: &[],
+            state: STATE_IDLE,
+            pos: 0,
+            started_ms: 0,
+            kind: None,
+        }
     }
 
     /// Return `true` when no TX or RX exchange is active.
@@ -116,10 +114,7 @@ impl<K: Copy> UartSession<K> {
     /// this check to avoid UART RX overrun.
     #[must_use]
     pub const fn is_idle(&self) -> bool {
-        match self.phase {
-            Phase::Idle => true,
-            Phase::Tx { .. } | Phase::Rx { .. } => false,
-        }
+        self.state == STATE_IDLE
     }
 
     /// Return a zero-sized borrow witness when no UART exchange is active.
@@ -146,12 +141,11 @@ impl<K: Copy> UartSession<K> {
                 RxByte::Byte(_) | RxByte::Error => remaining -= 1,
             }
         }
-        self.phase = Phase::Tx {
-            tx,
-            pos: 0,
-            kind,
-            started_ms: now_ms,
-        };
+        self.tx = tx;
+        self.state = STATE_TX;
+        self.pos = 0;
+        self.started_ms = now_ms;
+        self.kind = Some(kind);
     }
 
     /// Advance the active TX or RX exchange without blocking.
@@ -166,85 +160,64 @@ impl<K: Copy> UartSession<K> {
         rx_buf: &mut [u8],
         now_ms: u8,
     ) -> ExchangeOutcome<K> {
-        match self.phase {
-            Phase::Idle => ExchangeOutcome::Pending,
-            Phase::Tx {
-                tx,
-                mut pos,
-                kind,
-                started_ms,
-            } => {
-                if now_ms.wrapping_sub(started_ms) >= TX_TIMEOUT_MS {
-                    self.phase = Phase::Idle;
-                    return ExchangeOutcome::Timeout { kind };
+        let Some(kind) = self.kind else {
+            return ExchangeOutcome::Pending;
+        };
+        if self.state == STATE_IDLE {
+            return ExchangeOutcome::Pending;
+        }
+        let is_tx = self.state == STATE_TX;
+        let limit = if is_tx { TX_TIMEOUT_MS } else { RX_TIMEOUT_MS };
+        if now_ms.wrapping_sub(self.started_ms) >= limit {
+            self.state = STATE_IDLE;
+            return ExchangeOutcome::Timeout { kind };
+        }
+        if is_tx {
+            let mut pos = self.pos;
+            while let Some(&byte) = self.tx.get(usize::from(pos)) {
+                if !port.try_write_byte(byte) {
+                    self.pos = pos;
+                    return ExchangeOutcome::Pending;
                 }
-                while let Some(&byte) = tx.get(usize::from(pos)) {
-                    if !port.try_write_byte(byte) {
-                        self.phase = Phase::Tx {
-                            tx,
-                            pos,
-                            kind,
-                            started_ms,
-                        };
-                        return ExchangeOutcome::Pending;
-                    }
-                    match pos.checked_add(1) {
-                        Some(next) => pos = next,
-                        None => break,
-                    }
+                match pos.checked_add(1) {
+                    Some(next) => pos = next,
+                    None => break,
                 }
-                self.phase = Phase::Rx {
-                    used: 0,
-                    kind,
-                    started_ms: now_ms,
-                };
-                ExchangeOutcome::Pending
             }
-            Phase::Rx {
-                used,
-                kind,
-                started_ms,
-            } => {
-                if now_ms.wrapping_sub(started_ms) >= RX_TIMEOUT_MS {
-                    self.phase = Phase::Idle;
-                    return ExchangeOutcome::Timeout { kind };
+            self.state = STATE_RX;
+            self.pos = 0;
+            self.started_ms = now_ms;
+            return ExchangeOutcome::Pending;
+        }
+        let mut used_usize = usize::from(self.pos);
+        let mut budget = MAX_DRAIN_POLLS;
+        while budget != 0 {
+            budget -= 1;
+            let byte = match port.poll_rx() {
+                RxByte::Empty => break,
+                RxByte::Error => {
+                    used_usize = 0;
+                    continue;
                 }
-                let mut used_usize = usize::from(used);
-                let mut budget = MAX_DRAIN_POLLS;
-                while budget != 0 {
-                    budget -= 1;
-                    let byte = match port.poll_rx() {
-                        RxByte::Empty => break,
-                        RxByte::Error => {
-                            used_usize = 0;
-                            continue;
-                        }
-                        RxByte::Byte(b) => b,
-                    };
-                    match push_short_frame_byte(rx_buf, &mut used_usize, byte, false) {
-                        Ok(Some(len)) => match u8::try_from(len) {
-                            Ok(frame_len) => {
-                                self.phase = Phase::Idle;
-                                return ExchangeOutcome::Frame {
-                                    kind,
-                                    len: frame_len,
-                                };
-                            }
-                            Err(_) => used_usize = 0,
-                        },
-                        Ok(None) => {}
-                        Err(_) => used_usize = 0,
+                RxByte::Byte(b) => b,
+            };
+            match push_short_frame_byte(rx_buf, &mut used_usize, byte, false) {
+                Ok(Some(len)) => match u8::try_from(len) {
+                    Ok(frame_len) => {
+                        self.state = STATE_IDLE;
+                        return ExchangeOutcome::Frame {
+                            kind,
+                            len: frame_len,
+                        };
                     }
-                }
-                let next_used: u8 = u8::try_from(used_usize).unwrap_or_default();
-                self.phase = Phase::Rx {
-                    used: next_used,
-                    kind,
-                    started_ms,
-                };
-                ExchangeOutcome::Pending
+                    Err(_) => used_usize = 0,
+                },
+                Ok(None) => {}
+                Err(_) => used_usize = 0,
             }
         }
+        self.pos = u8::try_from(used_usize).unwrap_or_default();
+        ExchangeOutcome::Pending
     }
 }
 

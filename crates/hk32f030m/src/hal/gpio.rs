@@ -323,42 +323,39 @@ impl UnlockedGpio {
         if ahbenr & AhbClocks::GPIOB.bits() == 0 {
             return Err(GpioLockError::ClockDisabled(GpioPort::B));
         }
-        if !try_lock_port(GpioPort::A) {
-            return Err(GpioLockError::LockFailed(GpioPort::A));
-        }
-        if !try_lock_port(GpioPort::B) {
-            return Err(GpioLockError::LockFailed(GpioPort::B));
-        }
+        let locked_val = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
         let mut cd_confirmed = 0_u8;
-        if ahbenr & AhbClocks::GPIOC.bits() != 0 && try_lock_port(GpioPort::C) {
-            cd_confirmed |= GPIOC_LOCKED_BIT;
-        }
-        if ahbenr & AhbClocks::GPIOD.bits() != 0 && try_lock_port(GpioPort::D) {
-            cd_confirmed |= GPIOD_LOCKED_BIT;
+        let mut lckr = crate::regs::GPIOA_BASE + GPIO_LCKR;
+        let mut clk_mask = AhbClocks::GPIOA.bits();
+        let mut idx = 0_u8;
+        while idx < 4 {
+            if ahbenr & clk_mask != 0 {
+                // SAFETY: HK32F030M vendor `GPIO_PinLockConfig` sequence
+                // (LCKK=1, LCKK=0, LCKK=1, 2 reads; bits 7:0 only per UM §8.3.8).
+                let r2 = unsafe {
+                    write(lckr, locked_val);
+                    write(lckr, GPIO_LCKR_ALL_PINS);
+                    write(lckr, locked_val);
+                    let _ = read(lckr);
+                    read(lckr)
+                };
+                if (r2 & locked_val) != locked_val {
+                    if idx == 0 {
+                        return Err(GpioLockError::LockFailed(GpioPort::A));
+                    }
+                    if idx == 1 {
+                        return Err(GpioLockError::LockFailed(GpioPort::B));
+                    }
+                } else if idx == 2 {
+                    cd_confirmed |= GPIOC_LOCKED_BIT;
+                } else if idx == 3 {
+                    cd_confirmed |= GPIOD_LOCKED_BIT;
+                }
+            }
+            lckr += 0x0400;
+            clk_mask <<= 1;
+            idx += 1;
         }
         Ok(LockedGpio { cd_confirmed })
     }
-}
-
-/// Execute the vendor 3-write + 2-read `GPIOx_LCKR` lock sequence for all 8
-/// implemented HK32F030M pins (`0..=7`) on `port` and confirm
-/// `LCKK | GPIO_LCKR_ALL_PINS` (`0x0001_00ff`) on the second read.
-///
-/// The first read after the 3-write key sequence may return `LCKK == 0` on
-/// STM32F0/HK32 silicon while latching the lock, so only the second read is
-/// checked for confirmation. Reserved bits `15:8` are excluded because HK32F030M
-/// User Manual §8.3.8 defines only bits `7:0` as lockable.
-#[inline(never)]
-fn try_lock_port(port: GpioPort) -> bool {
-    let lckr = port.base() + GPIO_LCKR;
-    let locked_val = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
-    // SAFETY: HK32F030M vendor `GPIO_PinLockConfig` sequence (LCKK=1, LCKK=0, LCKK=1, 2 reads).
-    let r2 = unsafe {
-        write(lckr, locked_val);
-        write(lckr, GPIO_LCKR_ALL_PINS);
-        write(lckr, locked_val);
-        let _ = read(lckr);
-        read(lckr)
-    };
-    (r2 & locked_val) == locked_val
 }

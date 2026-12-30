@@ -500,7 +500,7 @@ fn adjust(p: &mut Preferences, c: MenuCategory, increment: bool) -> bool {
     let idx = c.index();
     if let Some(slot) = p.animations.get_mut(usize::from(idx.wrapping_sub(2))) {
         let prev = *slot;
-        *slot = if increment { prev.next() } else { prev.prev() };
+        *slot = prev.step(increment);
         *slot != prev
     } else if let Some(mask) = bool_flag_mask(c) {
         let _ = p.toggle_flag(mask);

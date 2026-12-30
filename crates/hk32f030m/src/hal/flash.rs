@@ -222,16 +222,19 @@ macro_rules! flash_ramcode {
                 }
                 FlashProgramResult::Ok => {}
             }
-            let dest = addr_to_usize(page.address());
-            let verified = data.iter().enumerate().all(|(i, byte)| {
-                // SAFETY: programming finished and the target page is readable.
-                unsafe { core::ptr::without_provenance::<u8>(dest + i).read_volatile() == *byte }
-            });
-            if verified {
-                FlashProgramResult::Ok
-            } else {
-                FlashProgramResult::FailedAfterErase
+            let mut src = data.as_ptr();
+            let mut dst = core::ptr::without_provenance::<u8>(addr_to_usize(page.address()));
+            let end = src.wrapping_add(PAGE_SIZE);
+            while src != end {
+                // SAFETY: programming finished; `dst` spans the 128-byte target flash page
+                // and `src` spans `data: &[u8; PAGE_SIZE]`.
+                if unsafe { dst.read_volatile() != *src } {
+                    return FlashProgramResult::FailedAfterErase;
+                }
+                src = src.wrapping_add(1);
+                dst = dst.wrapping_add(1);
             }
+            FlashProgramResult::Ok
         }
     };
 }

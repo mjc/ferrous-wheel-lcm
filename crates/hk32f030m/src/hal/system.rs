@@ -26,7 +26,8 @@ pub fn sys_reset() -> ! {
 }
 
 /// Halt the core in an infinite loop without emitting `yield` (Unicorn-safe).
-#[inline(never)]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 pub fn halt() -> ! {
     loop {
         cortex_m::asm::nop();
