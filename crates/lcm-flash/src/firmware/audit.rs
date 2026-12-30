@@ -512,13 +512,20 @@ fn collect_pools_and_blocks(image: &Image<'_>) -> ImageMap {
         let (insn, len) = image.decode_at(off);
         match insn {
             Insn::LdrLiteral { pool_addr, .. } => map.mark_pool(image, pool_addr),
-            Insn::BranchLink { target } | Insn::Branch { target } => {
+            Insn::Branch { target } => {
                 // Both the target and the fall-through instruction start with
                 // fresh register state.
                 map.mark_block(image, target);
                 if off + len < image.code_end {
                     map.is_block[off + len] = true;
                 }
+            }
+            Insn::BranchLink { target } => {
+                // Mark the callee entry as a basic block; the instruction right
+                // after `BL` keeps only those `r4..=r7` registers statically
+                // proven preserved by `target` (unless another branch also joins
+                // there, in which case that branch sets `is_block[off + len]`).
+                map.mark_block(image, target);
             }
             Insn::BranchCond { target } => map.mark_block(image, target),
             _ => {}
@@ -692,10 +699,15 @@ impl RegFile {
         self.0[..4].fill(KnownValue::Unknown);
     }
 
-    /// Clear ARM AAPCS caller-saved registers (`r0..=r3` and `r12`) across `BL`.
-    fn clear_caller_saved(&mut self) {
-        self.clear_arg_regs();
-        self.set(Reg::R12, KnownValue::Unknown);
+    /// Clear every register except the subset of `r4..=r7` encoded in
+    /// `preserved_mask` (bits `4..=7`).
+    fn keep_only_callee_saved(&mut self, preserved_mask: u8) {
+        let kept = preserved_mask & 0xf0;
+        for (idx, slot) in self.0.iter_mut().enumerate() {
+            if idx >= 8 || (kept & (1 << idx)) == 0 {
+                *slot = KnownValue::Unknown;
+            }
+        }
     }
 
     fn clear_low(&mut self, regs: LowRegList) {
@@ -803,10 +815,307 @@ fn eval_extend(op: ExtendOp, val: KnownValue) -> KnownValue {
     })
 }
 
+/// Interprocedural summary of a direct `BL` callee's effect on `r4..=r7` and
+/// the caller's stack frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CalleeSummary {
+    /// Subset of `r4..=r7` (bits `4..=7`) statically proven unchanged on every
+    /// return path from this callee.
+    preserved: u8,
+    /// `true` iff every store executed by the callee is proven to target MMIO
+    /// (`>= 0x4000_0000`) or strictly below its own entry `SP`, so it cannot
+    /// tamper with a caller's saved `PUSH` frame.
+    stack_safe: bool,
+}
+
+const MAX_CALLEE_INSNS: usize = 256;
+const MAX_CALLEE_DEPTH: usize = 4;
+const CALLEE_SAVED_MASK: u8 = 0xf0;
+
+/// Statically prove which of `r4..=r7` a direct `BL` target preserves on every
+/// reachable return path. Never trusts AAPCS blindly; fails closed to
+/// [`CalleeSummary::default`] (`preserved = 0, stack_safe = false`) on any
+/// unmodeled instruction, stack mismatch, indirect jump, or non-MMIO/non-local
+/// store that could overwrite saved stack slots.
+fn prove_callee_summary(
+    image: &Image<'_>,
+    map: &ImageMap,
+    target_addr: u32,
+    depth: usize,
+    cache: &mut std::collections::HashMap<u32, CalleeSummary>,
+) -> CalleeSummary {
+    if let Some(&cached) = cache.get(&target_addr) {
+        return cached;
+    }
+    if depth >= MAX_CALLEE_DEPTH {
+        return CalleeSummary::default();
+    }
+    // Insert a conservative placeholder before recursing to break call cycles safely.
+    cache.insert(target_addr, CalleeSummary::default());
+    let summary = compute_callee_summary(image, map, target_addr, depth, cache);
+    cache.insert(target_addr, summary);
+    summary
+}
+
+fn compute_callee_summary(
+    image: &Image<'_>,
+    map: &ImageMap,
+    target_addr: u32,
+    depth: usize,
+    cache: &mut std::collections::HashMap<u32, CalleeSummary>,
+) -> CalleeSummary {
+    let Some(entry_off) = image.code_addr_to_offset(target_addr) else {
+        return CalleeSummary::default();
+    };
+    if map.is_pool[entry_off] {
+        return CalleeSummary::default();
+    }
+
+    let (first_insn, first_len) = image.decode_at(entry_off);
+    let (entry_push_regs, saved_mask, entry_push_lr, start_off) = match first_insn {
+        Insn::Push {
+            regs,
+            push_lr: true,
+        } => (
+            regs,
+            regs.bits() & CALLEE_SAVED_MASK,
+            true,
+            entry_off + first_len,
+        ),
+        _ => (LowRegList::from_u16(0), 0, false, entry_off),
+    };
+
+    let mut visited = std::collections::HashMap::<usize, u32>::new();
+    let mut worklist = Vec::<(usize, u32, RegFile)>::new();
+    worklist.push((start_off, 0, RegFile::new()));
+
+    let mut written_mask: u8 = 0;
+    let mut restored_mask: u8 = saved_mask;
+    let mut stack_safe = true;
+    let mut saw_return = false;
+
+    while let Some((mut off, mut sp_delta, mut regs)) = worklist.pop() {
+        loop {
+            if off + 2 > image.code_end || map.is_pool[off] {
+                return CalleeSummary::default();
+            }
+            if let Some(&prev_sp) = visited.get(&off) {
+                if prev_sp != sp_delta {
+                    return CalleeSummary::default();
+                }
+                break;
+            }
+            if visited.len() >= MAX_CALLEE_INSNS {
+                return CalleeSummary::default();
+            }
+            visited.insert(off, sp_delta);
+
+            let (insn, len) = image.decode_at(off);
+            match insn {
+                Insn::NoRegWrite => {}
+                Insn::AddSubSpImm { imm, sub } => {
+                    let next = if sub {
+                        sp_delta.checked_add(imm)
+                    } else {
+                        sp_delta.checked_sub(imm)
+                    };
+                    let Some(next) = next else {
+                        return CalleeSummary::default();
+                    };
+                    sp_delta = next;
+                }
+                Insn::StrSp { offset, .. } => {
+                    if offset.checked_add(4).is_none_or(|end| end > sp_delta) {
+                        stack_safe = false;
+                    }
+                }
+                Insn::StrImm { rn, offset, .. } => {
+                    let mmio = regs
+                        .get(rn)
+                        .as_const()
+                        .and_then(|base| base.checked_add(offset))
+                        .is_some_and(|addr| addr >= 0x4000_0000);
+                    if !mmio {
+                        stack_safe = false;
+                    }
+                }
+                Insn::StrReg { rn, rm, .. } => {
+                    let mmio = eval_add_sub(regs.get(rn), regs.get(rm), false)
+                        .as_const()
+                        .is_some_and(|addr| addr >= 0x4000_0000);
+                    if !mmio {
+                        stack_safe = false;
+                    }
+                }
+                Insn::Stmia {
+                    rn,
+                    regs: store_regs,
+                } => {
+                    let mmio = regs
+                        .get(rn)
+                        .as_const()
+                        .is_some_and(|addr| addr >= 0x4000_0000);
+                    if !mmio {
+                        stack_safe = false;
+                    }
+                    written_mask |= rn.callee_saved_bit();
+                    let next = regs.get(rn).as_const().map_or(KnownValue::Unknown, |a| {
+                        KnownValue::Constant(a.wrapping_add(store_regs.count() * 4))
+                    });
+                    regs.set(rn, next);
+                }
+                Insn::MovImm { rd, imm } => {
+                    if rd == Reg::SP_REG || rd == Reg::PC_REG {
+                        return CalleeSummary::default();
+                    }
+                    written_mask |= rd.callee_saved_bit();
+                    regs.set(rd, KnownValue::Constant(imm));
+                }
+                Insn::AddSubImm { rd, rn, imm, sub } => {
+                    if rd == Reg::SP_REG || rd == Reg::PC_REG {
+                        return CalleeSummary::default();
+                    }
+                    written_mask |= rd.callee_saved_bit();
+                    regs.set(
+                        rd,
+                        eval_add_sub(regs.get(rn), KnownValue::Constant(imm), sub),
+                    );
+                }
+                Insn::AddSubReg { rd, rn, rm, sub } => {
+                    if rd == Reg::SP_REG || rd == Reg::PC_REG {
+                        return CalleeSummary::default();
+                    }
+                    written_mask |= rd.callee_saved_bit();
+                    regs.set(rd, eval_add_sub(regs.get(rn), regs.get(rm), sub));
+                }
+                Insn::ShiftImm { op, rd, rm, imm } => {
+                    written_mask |= rd.callee_saved_bit();
+                    regs.set(rd, eval_shift_imm(regs.get(rm), op, imm));
+                }
+                Insn::AluReg { op, rd, rm } => {
+                    if !matches!(op, AluOp::Tst | AluOp::Cmn) {
+                        written_mask |= rd.callee_saved_bit();
+                    }
+                    regs.set(rd, eval_alu_reg(op, regs.get(rd), regs.get(rm)));
+                }
+                Insn::AddHigh { rd, rm } => {
+                    if rd == Reg::SP_REG || rd == Reg::PC_REG {
+                        return CalleeSummary::default();
+                    }
+                    written_mask |= rd.callee_saved_bit();
+                    regs.set(rd, eval_add_sub(regs.get(rd), regs.get(rm), false));
+                }
+                Insn::MovHigh { rd, rm } => {
+                    if rd == Reg::SP_REG || rd == Reg::PC_REG {
+                        return CalleeSummary::default();
+                    }
+                    written_mask |= rd.callee_saved_bit();
+                    regs.set(rd, regs.get(rm));
+                }
+                Insn::Extend { op, rd, rm } => {
+                    written_mask |= rd.callee_saved_bit();
+                    regs.set(rd, eval_extend(op, regs.get(rm)));
+                }
+                Insn::Adr { rd, addr } => {
+                    written_mask |= rd.callee_saved_bit();
+                    regs.set(rd, KnownValue::Constant(addr));
+                }
+                Insn::AddSpImm { rd } | Insn::LdrSp { rt: rd } => {
+                    written_mask |= rd.callee_saved_bit();
+                    regs.set(rd, KnownValue::Unknown);
+                }
+                Insn::LdrLiteral { rt, pool_addr } => {
+                    written_mask |= rt.callee_saved_bit();
+                    let value = image
+                        .addr_to_offset(pool_addr, 4)
+                        .and_then(|poff| image.read_u32_le(poff))
+                        .map_or(KnownValue::Unknown, KnownValue::Constant);
+                    regs.set(rt, value);
+                }
+                Insn::LdrReg { rt, .. } | Insn::LdrImm { rt, .. } => {
+                    written_mask |= rt.callee_saved_bit();
+                    regs.set(rt, KnownValue::Unknown);
+                }
+                Insn::Ldmia {
+                    rn,
+                    regs: load_regs,
+                } => {
+                    written_mask |= (load_regs.bits() & CALLEE_SAVED_MASK) | rn.callee_saved_bit();
+                    step_ldmia(&mut regs, rn, load_regs);
+                }
+                Insn::Pop {
+                    regs: pop_regs,
+                    pop_pc: true,
+                } => {
+                    if !entry_push_lr || sp_delta != 0 || pop_regs != entry_push_regs {
+                        return CalleeSummary::default();
+                    }
+                    let popped = pop_regs.bits() & CALLEE_SAVED_MASK;
+                    // Any popped register is written from memory, so it only counts as
+                    // preserved if it was saved at entry AND the stack frame stayed intact.
+                    written_mask |= popped;
+                    restored_mask &= popped;
+                    saw_return = true;
+                    break;
+                }
+                Insn::BranchExchange { rm, link: false }
+                    if rm == Reg::LR && !entry_push_lr && sp_delta == 0 =>
+                {
+                    restored_mask = 0;
+                    saw_return = true;
+                    break;
+                }
+                Insn::BranchCond { target } => {
+                    let Some(branch_off) = target.and_then(|a| image.code_addr_to_offset(a)) else {
+                        return CalleeSummary::default();
+                    };
+                    worklist.push((branch_off, sp_delta, RegFile::new()));
+                }
+                Insn::Branch { target } => {
+                    let Some(branch_off) = target.and_then(|a| image.code_addr_to_offset(a)) else {
+                        return CalleeSummary::default();
+                    };
+                    off = branch_off;
+                    regs.clear_all();
+                    continue;
+                }
+                Insn::BranchLink { target } => {
+                    let sub = target.map_or_else(CalleeSummary::default, |addr| {
+                        prove_callee_summary(image, map, addr, depth + 1, cache)
+                    });
+                    written_mask |= CALLEE_SAVED_MASK & !sub.preserved;
+                    stack_safe &= sub.stack_safe;
+                    regs.keep_only_callee_saved(sub.preserved);
+                }
+                Insn::Push { .. }
+                | Insn::Pop { pop_pc: false, .. }
+                | Insn::BranchExchange { .. }
+                | Insn::Other => return CalleeSummary::default(),
+            }
+            off += len;
+        }
+    }
+
+    if !saw_return {
+        return CalleeSummary::default();
+    }
+    let untouched = CALLEE_SAVED_MASK & !written_mask;
+    let saved_and_restored = if stack_safe {
+        saved_mask & restored_mask
+    } else {
+        0
+    };
+    CalleeSummary {
+        preserved: untouched | saved_and_restored,
+        stack_safe,
+    }
+}
+
 /// Pass 3: walk each basic block tracking constants and RMW bitmasks,
 /// rejecting any store or helper call that violates `policy`.
 fn scan_thumb_blocks(policy: Policy, image: &Image<'_>, map: &ImageMap) -> Result<(), AuditError> {
     let mut regs = RegFile::new();
+    let mut callee_cache = std::collections::HashMap::<u32, CalleeSummary>::new();
     let mut off = image.code_start;
 
     while off + 2 <= image.code_end {
@@ -820,7 +1129,7 @@ fn scan_thumb_blocks(policy: Policy, image: &Image<'_>, map: &ImageMap) -> Resul
         }
         let pc = image.offset_to_addr(off);
         let (insn, len) = image.decode_at(off);
-        step_insn(policy, image, pc, insn, &mut regs)?;
+        step_insn(policy, image, map, pc, insn, &mut regs, &mut callee_cache)?;
         off += len;
     }
 
@@ -830,9 +1139,11 @@ fn scan_thumb_blocks(policy: Policy, image: &Image<'_>, map: &ImageMap) -> Resul
 fn step_insn(
     policy: Policy,
     image: &Image<'_>,
+    map: &ImageMap,
     pc: u32,
     insn: Insn,
     regs: &mut RegFile,
+    callee_cache: &mut std::collections::HashMap<u32, CalleeSummary>,
 ) -> Result<(), AuditError> {
     match insn {
         Insn::MovImm { rd, imm } => regs.set(rd, KnownValue::Constant(imm)),
@@ -858,7 +1169,12 @@ fn step_insn(
         Insn::Extend { op, rd, rm } => regs.set(rd, eval_extend(op, regs.get(rm))),
         Insn::Adr { rd, addr } => regs.set(rd, KnownValue::Constant(addr)),
         Insn::AddSpImm { rd } | Insn::LdrSp { rt: rd } => regs.set(rd, KnownValue::Unknown),
-        Insn::StrSp { .. } | Insn::BranchCond { .. } | Insn::Other => {}
+        Insn::StrSp { .. }
+        | Insn::AddSubSpImm { .. }
+        | Insn::Push { .. }
+        | Insn::BranchCond { .. }
+        | Insn::NoRegWrite
+        | Insn::Other => {}
         Insn::LdrLiteral { rt, pool_addr } => {
             let value = image
                 .addr_to_offset(pool_addr, 4)
@@ -910,12 +1226,15 @@ fn step_insn(
             rn,
             regs: store_regs,
         } => step_stmia(policy, pc, regs, rn, store_regs)?,
-        Insn::BranchLink { .. } => {
+        Insn::BranchLink { target } => {
             check_helper_call(policy, pc, regs)?;
-            regs.clear_caller_saved();
+            let preserved = target.map_or(0, |addr| {
+                prove_callee_summary(image, map, addr, 0, callee_cache).preserved
+            });
+            regs.keep_only_callee_saved(preserved);
         }
-        Insn::BranchExchange { link: true } => regs.clear_arg_regs(),
-        Insn::BranchExchange { link: false } | Insn::Branch { .. } => regs.clear_all(),
+        Insn::BranchExchange { link: true, .. } => regs.clear_arg_regs(),
+        Insn::BranchExchange { link: false, .. } | Insn::Branch { .. } => regs.clear_all(),
     }
     Ok(())
 }

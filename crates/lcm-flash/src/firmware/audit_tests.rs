@@ -788,3 +788,146 @@ fn verifies_real_built_firmware_binaries_if_present() {
         verify_binary(Policy::App, APP_BASE, &app).unwrap();
     }
 }
+
+fn encode_bl(pc: u32, target: u32) -> (u16, u16) {
+    let off = i64::from(target) - (i64::from(pc) + 4);
+    assert_eq!(off % 2, 0);
+    let raw = i32::try_from(off).unwrap().cast_unsigned();
+    let s = (raw >> 24) & 1;
+    let i1 = (raw >> 23) & 1;
+    let i2 = (raw >> 22) & 1;
+    let j1 = (!(i1 ^ s)) & 1;
+    let j2 = (!(i2 ^ s)) & 1;
+    let imm10 = (raw >> 12) & 0x03ff;
+    let imm11 = (raw >> 1) & 0x07ff;
+    let hw1 = 0xf000u16 | ((s as u16) << 10) | (imm10 as u16);
+    let hw2 = 0xd000u16 | ((j1 as u16) << 13) | ((j2 as u16) << 11) | (imm11 as u16);
+    (hw1, hw2)
+}
+
+#[test]
+fn bl_preserves_proven_callee_saved_constants_and_rejects_rogue_callees() {
+    // Caller pattern matching LLVM hoisting `movs r4, #0` across `bl callee`:
+    //   [0] movs r4, #0
+    //   [1..=2] bl callee
+    //   [3] ldr r3, =FLASH_ECR
+    //   [4] str r4, [r3, #0]
+    //   [5] b .
+    //   [6..] callee
+    let build_caller_with_callee = |callee: &[u16], extra_pool: &[u32]| -> Vec<u8> {
+        let bl_pc = APP_BASE + u32::try_from(CODE_OFFSET + 2).unwrap();
+        let callee_addr = APP_BASE + u32::try_from(CODE_OFFSET + 12).unwrap();
+        let (bl1, bl2) = encode_bl(bl_pc, callee_addr);
+        let mut insns = vec![
+            movs_imm(4, 0),
+            bl1,
+            bl2,
+            0u16, // patched to ldr r3, =FLASH_ECR
+            str_imm(4, 3, 0),
+            0xe7fe, // b .
+        ];
+        insns.extend_from_slice(callee);
+        let pool_off = (CODE_OFFSET + insns.len() * 2 + 3) & !3;
+        let pc = APP_BASE + u32::try_from(CODE_OFFSET + 6).unwrap();
+        let pool_addr = APP_BASE + u32::try_from(pool_off).unwrap();
+        let imm_words = u16::try_from((pool_addr - ((pc + 4) & !3)) / 4).unwrap();
+        insns[3] = ldr_lit(3, imm_words);
+        let mut pool = vec![FLASH_ECR];
+        pool.extend_from_slice(extra_pool);
+        build_thumb_image(APP_BASE, Some(APP_MARKER), &insns, &pool)
+    };
+
+    // 1. Safe callee using `push {r4, r7, lr}; add r7, sp, #4; movs r4, #9; pop {r4, r7, pc}`:
+    //    `r4` is provably saved and restored with an intact stack frame -> allowed.
+    let safe_push_pop = build_caller_with_callee(
+        &[
+            0xb590, // push {r4, r7, lr}
+            0xaf01, // add r7, sp, #4
+            movs_imm(4, 9),
+            0xbd90, // pop {r4, r7, pc}
+        ],
+        &[],
+    );
+    verify_binary(Policy::App, APP_BASE, &safe_push_pop)
+        .expect("verified push/pop callee must preserve r4 across BL");
+
+    // 2. Safe leaf callee that never touches `r4` (`movs r0, #1; bx lr`) -> allowed.
+    let safe_leaf = build_caller_with_callee(&[movs_imm(0, 1), 0x4770], &[]);
+    verify_binary(Policy::App, APP_BASE, &safe_leaf)
+        .expect("leaf callee untouched r4 must be preserved across BL");
+
+    // 3. Rogue callee clobbers `r4` without saving (`movs r4, #0x40; bx lr`) -> rejected!
+    let rogue_clobber = build_caller_with_callee(&[movs_imm(4, 0x40), 0x4770], &[]);
+    assert!(matches!(
+        verify_binary(Policy::App, APP_BASE, &rogue_clobber),
+        Err(AuditError::ForbiddenAppPeripheralWrite {
+            peripheral: AppPeripheral::FlashCtrl,
+            addr: FLASH_ECR,
+            ..
+        })
+    ));
+
+    // 4. Rogue callee overwrites its own saved `r4` slot (`push {r4, lr}; str r0, [sp, #0]; pop {r4, pc}`) -> rejected!
+    let rogue_stack_tamper = build_caller_with_callee(&[0xb510, 0x9000, 0xbd10], &[]);
+    assert!(matches!(
+        verify_binary(Policy::App, APP_BASE, &rogue_stack_tamper),
+        Err(AuditError::ForbiddenAppPeripheralWrite {
+            peripheral: AppPeripheral::FlashCtrl,
+            addr: FLASH_ECR,
+            ..
+        })
+    ));
+
+    // 5. Rogue callee stores through an unknown pointer before `pop {r4, pc}` -> rejected!
+    let rogue_unknown_store = build_caller_with_callee(&[0xb510, str_imm(0, 1, 0), 0xbd10], &[]);
+    assert!(matches!(
+        verify_binary(Policy::App, APP_BASE, &rogue_unknown_store),
+        Err(AuditError::ForbiddenAppPeripheralWrite {
+            peripheral: AppPeripheral::FlashCtrl,
+            addr: FLASH_ECR,
+            ..
+        })
+    ));
+
+    // 6. Rogue callee mismatches push/pop masks (`push {r4, lr}; pop {r5, pc}`) -> rejected!
+    let rogue_mismatch = build_caller_with_callee(&[0xb510, 0xbd20], &[]);
+    assert!(matches!(
+        verify_binary(Policy::App, APP_BASE, &rogue_mismatch),
+        Err(AuditError::ForbiddenAppPeripheralWrite {
+            peripheral: AppPeripheral::FlashCtrl,
+            addr: FLASH_ECR,
+            ..
+        })
+    ));
+
+    // 7. Join point right after `bl` (`beq +4; movs r4, #0; bl safe_leaf; str r4, [FLASH_ECR]`):
+    //    the conditional branch merges at `ldr r3, =FLASH_ECR`, resetting `r4` to Unknown -> rejected!
+    let bl_pc = APP_BASE + u32::try_from(CODE_OFFSET + 4).unwrap();
+    let callee_addr = APP_BASE + u32::try_from(CODE_OFFSET + 14).unwrap();
+    let (bl1, bl2) = encode_bl(bl_pc, callee_addr);
+    let mut join_insns = vec![
+        0xd002, // beq +8 (lands at index 4, right after BL!)
+        movs_imm(4, 0),
+        bl1,
+        bl2,
+        0u16, // index 4: ldr r3, =FLASH_ECR
+        str_imm(4, 3, 0),
+        0xe7fe, // b .
+        movs_imm(0, 1),
+        0x4770, // bx lr
+    ];
+    let pool_off = (CODE_OFFSET + join_insns.len() * 2 + 3) & !3;
+    let pc = APP_BASE + u32::try_from(CODE_OFFSET + 8).unwrap();
+    let pool_addr = APP_BASE + u32::try_from(pool_off).unwrap();
+    let imm_words = u16::try_from((pool_addr - ((pc + 4) & !3)) / 4).unwrap();
+    join_insns[4] = ldr_lit(3, imm_words);
+    let join_img = build_thumb_image(APP_BASE, Some(APP_MARKER), &join_insns, &[FLASH_ECR]);
+    assert!(matches!(
+        verify_binary(Policy::App, APP_BASE, &join_img),
+        Err(AuditError::ForbiddenAppPeripheralWrite {
+            peripheral: AppPeripheral::FlashCtrl,
+            addr: FLASH_ECR,
+            ..
+        })
+    ));
+}

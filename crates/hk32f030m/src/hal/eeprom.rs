@@ -86,28 +86,21 @@ impl Cell {
     }
 }
 
-fn wait_ready(clear_ecr: bool) -> Result<(), EepromError> {
-    let mut res = Err(EepromError::Timeout);
+fn wait_ready() -> Result<(), EepromError> {
     for _ in 0..=FLASH_TIMEOUT {
         // SAFETY: FLASH_SR is a readable status register.
         let status = unsafe { read(SR_ADDR) };
         if status & flash::SR_BSY == 0 {
             if status & flash::SR_ERR_MASK == 0 {
-                res = Ok(());
-            } else {
-                // SAFETY: writing ones clears the reported error flags.
-                unsafe { write(SR_ADDR, flash::SR_ERR_MASK) };
-                res = Err(EepromError::WriteProtected);
+                return Ok(());
             }
-            break;
+            // SAFETY: writing ones clears the reported error flags.
+            unsafe { write(SR_ADDR, flash::SR_ERR_MASK) };
+            return Err(EepromError::WriteProtected);
         }
         cortex_m::asm::nop();
     }
-    if clear_ecr {
-        // SAFETY: caller holds the unlock guard and exclusively owns EEPROM mode.
-        unsafe { write(ECR_ADDR, 0) };
-    }
-    res
+    Err(EepromError::Timeout)
 }
 
 /// Relocks the controller on both success and early error returns.
@@ -115,7 +108,7 @@ struct Unlocked;
 
 impl Unlocked {
     fn acquire() -> Result<Self, EepromError> {
-        wait_ready(false)?;
+        wait_ready()?;
         // SAFETY: FLASH_CR is a readable controller register.
         let cr = unsafe { read(FLASH_CR) };
         if cr & FLASH_CR_FORBIDDEN_MASK != 0 {
@@ -138,7 +131,7 @@ impl Unlocked {
             return Err(EepromError::ForbiddenControlBits);
         }
         let session = Self;
-        wait_ready(false)?;
+        wait_ready()?;
         Ok(session)
     }
 
@@ -148,7 +141,10 @@ impl Unlocked {
         reason = "only the unlock guard may end an EEPROM operation"
     )]
     fn finish(&mut self) -> Result<(), EepromError> {
-        wait_ready(true)
+        let result = wait_ready();
+        // SAFETY: the session exclusively controls EEPROM mode.
+        unsafe { write(ECR_ADDR, 0) };
+        result
     }
 
     fn program(&mut self, cell: Cell, value: u8) -> Result<(), EepromError> {

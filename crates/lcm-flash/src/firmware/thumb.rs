@@ -29,7 +29,14 @@ impl Reg {
     /// Third argument / scratch register (`r2`).
     pub(crate) const R2: Self = Self(2);
     /// Intra-procedure-call scratch register (`r12`).
+    #[cfg(test)]
     pub(crate) const R12: Self = Self(12);
+    /// Stack pointer (`r13`).
+    pub(crate) const SP_REG: Self = Self(13);
+    /// Link register (`r14`).
+    pub(crate) const LR: Self = Self(14);
+    /// Program counter (`r15`).
+    pub(crate) const PC_REG: Self = Self(15);
     /// Stack pointer (`r13`).
     const SP: u8 = 13;
     /// Program counter (`r15`).
@@ -38,6 +45,17 @@ impl Reg {
     #[inline]
     fn from_yax(reg: YaxReg) -> Self {
         Self(reg.number())
+    }
+
+    /// Return the single-bit mask (`1 << reg`) when this register is in `r4..=r7`,
+    /// or `0` otherwise.
+    #[inline]
+    pub(crate) const fn callee_saved_bit(self) -> u8 {
+        if self.0 >= 4 && self.0 <= 7 {
+            1 << self.0
+        } else {
+            0
+        }
     }
 
     /// Zero-based register index suitable for indexing a 16-element array.
@@ -63,6 +81,12 @@ impl LowRegList {
     #[inline]
     pub(crate) const fn from_u16(mask: u16) -> Self {
         Self(mask.to_le_bytes()[0])
+    }
+
+    /// Return the raw 8-bit register mask (`bit i` = `r_i`).
+    #[inline]
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
     }
 
     /// Return whether `reg` is present in this register list.
@@ -231,14 +255,18 @@ pub(crate) enum Insn {
     },
     /// `LDR Rt, [SP, #imm8*4]` (T2): load from stack slot (unknown value).
     LdrSp { rt: Reg },
-    /// `STR Rt, [SP, #imm8*4]` (T2): store to stack slot.
-    StrSp { rt: Reg },
+    /// `STR Rt, [SP, #imm8*4]` (T2): store to stack slot at byte `offset`.
+    StrSp { rt: Reg, offset: u32 },
+    /// `ADD`/`SUB SP, SP, #imm7*4` (T1/T2): adjust stack pointer.
+    AddSubSpImm { imm: u32, sub: bool },
     /// `ADR Rd, label` (T1): compute a PC-relative address.
     Adr { rd: Reg, addr: u32 },
     /// `ADD Rd, SP, #imm8*4` (T1): produces an unknown stack address.
     AddSpImm { rd: Reg },
     /// `SXTH`/`SXTB`/`UXTH`/`UXTB Rd, Rm` (T1).
     Extend { op: ExtendOp, rd: Reg, rm: Reg },
+    /// `PUSH {regs [, LR]}` (T1): save registers onto the stack.
+    Push { regs: LowRegList, push_lr: bool },
     /// `POP {regs [, PC]}` (T1): restore registers from stack (and optionally return).
     Pop { regs: LowRegList, pop_pc: bool },
     /// `LDMIA Rn!, {regs}` (T1): load multiple consecutive 32-bit words.
@@ -252,8 +280,10 @@ pub(crate) enum Insn {
     /// 32-bit `BL label` (T1): direct function call.
     BranchLink { target: Option<u32> },
     /// `BX Rm` (return / tail jump) or `BLX Rm` (indirect function call).
-    BranchExchange { link: bool },
-    /// Instruction ignored by dataflow/store tracking (`NOP`, `CMP`, `PUSH`, etc.).
+    BranchExchange { rm: Reg, link: bool },
+    /// Known pure instruction that writes no general-purpose registers (`CMP`, `NOP`, barriers, wait hints).
+    NoRegWrite,
+    /// Unmodeled instruction (conservatively assumed to clobber registers in callee proofs).
     Other,
 }
 
@@ -333,6 +363,10 @@ fn map_instruction(pc: u32, inst: &Instruction) -> Insn {
                 Nothing,
             ],
         ) => map_load_store_reg(opcode, rt, rn, rm),
+        (Opcode::PUSH, [RegList(mask), Nothing, Nothing, Nothing]) if !inst.wide() => Insn::Push {
+            regs: LowRegList::from_u16(mask),
+            push_lr: (mask & 0x4000) != 0,
+        },
         (Opcode::POP, [RegList(mask), Nothing, Nothing, Nothing]) if !inst.wide() => Insn::Pop {
             regs: LowRegList::from_u16(mask),
             pop_pc: (mask & 0x8000) != 0,
@@ -369,8 +403,25 @@ fn map_instruction(pc: u32, inst: &Instruction) -> Insn {
         (Opcode::BL, [BranchThumbOffset(offset), Nothing, Nothing, Nothing]) => Insn::BranchLink {
             target: branch_target(pc, offset, 4),
         },
-        (Opcode::BX, [OpReg(_), Nothing, Nothing, Nothing]) => Insn::BranchExchange { link: false },
-        (Opcode::BLX, [OpReg(_), Nothing, Nothing, Nothing]) => Insn::BranchExchange { link: true },
+        (Opcode::BX, [OpReg(rm), Nothing, Nothing, Nothing]) => Insn::BranchExchange {
+            rm: Reg::from_yax(rm),
+            link: false,
+        },
+        (Opcode::BLX, [OpReg(rm), Nothing, Nothing, Nothing]) => Insn::BranchExchange {
+            rm: Reg::from_yax(rm),
+            link: true,
+        },
+        (
+            Opcode::CMP
+            | Opcode::NOP
+            | Opcode::WFI
+            | Opcode::WFE
+            | Opcode::SEV
+            | Opcode::DMB
+            | Opcode::DSB
+            | Opcode::ISB,
+            _,
+        ) => Insn::NoRegWrite,
         _ => Insn::Other,
     }
 }
@@ -387,20 +438,36 @@ fn map_data_processing(opcode: Opcode, ops: [Operand; 4]) -> Option<Insn> {
             rd: Reg::from_yax(rd),
             rm: Reg::from_yax(rm),
         }),
-        (Opcode::ADD, [OpReg(rd), OpReg(rn), Imm32(imm), Nothing]) if rn.number() == Reg::SP => {
-            let _ = imm;
-            Some(Insn::AddSpImm {
-                rd: Reg::from_yax(rd),
-            })
+        (op @ (Opcode::ADD | Opcode::SUB), [OpReg(rd), OpReg(rn), Imm32(imm), Nothing])
+            if rn.number() == Reg::SP =>
+        {
+            if rd.number() == Reg::SP {
+                Some(Insn::AddSubSpImm {
+                    imm,
+                    sub: op == Opcode::SUB,
+                })
+            } else {
+                let _ = imm;
+                Some(Insn::AddSpImm {
+                    rd: Reg::from_yax(rd),
+                })
+            }
         }
         (op @ (Opcode::ADD | Opcode::SUB), [OpReg(rd), Imm32(imm), Nothing, Nothing]) => {
-            let rd = Reg::from_yax(rd);
-            Some(Insn::AddSubImm {
-                rd,
-                rn: rd,
-                imm,
-                sub: op == Opcode::SUB,
-            })
+            if rd.number() == Reg::SP {
+                Some(Insn::AddSubSpImm {
+                    imm,
+                    sub: op == Opcode::SUB,
+                })
+            } else {
+                let rd = Reg::from_yax(rd);
+                Some(Insn::AddSubImm {
+                    rd,
+                    rn: rd,
+                    imm,
+                    sub: op == Opcode::SUB,
+                })
+            }
         }
         (op @ (Opcode::ADD | Opcode::SUB), [OpReg(rd), OpReg(rn), Imm32(imm), Nothing]) => {
             Some(Insn::AddSubImm {
@@ -501,7 +568,7 @@ fn map_load_store_imm(pc: u32, opcode: Opcode, rt: YaxReg, rn: YaxReg, offset: u
             pool_addr: pc_relative_addr(pc, offset),
         },
         Opcode::LDR if rn.number() == Reg::SP => Insn::LdrSp { rt },
-        Opcode::STR if rn.number() == Reg::SP => Insn::StrSp { rt },
+        Opcode::STR if rn.number() == Reg::SP => Insn::StrSp { rt, offset },
         Opcode::LDR => Insn::LdrImm {
             rt,
             rn: Reg::from_yax(rn),
@@ -738,7 +805,11 @@ mod tests {
         );
         assert_eq!(
             decode_hw(0x0800_0010, 0x2800),
-            (Insn::Other, 2) // CMP r0, #0
+            (Insn::NoRegWrite, 2) // CMP r0, #0
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0xbf00),
+            (Insn::NoRegWrite, 2) // NOP
         );
     }
 
@@ -766,11 +837,23 @@ mod tests {
         );
         assert_eq!(
             decode_hw(0x0800_0010, 0x4770), // BX lr
-            (Insn::BranchExchange { link: false }, 2)
+            (
+                Insn::BranchExchange {
+                    rm: Reg::LR,
+                    link: false,
+                },
+                2
+            )
         );
         assert_eq!(
             decode_hw(0x0800_0010, 0x4798), // BLX r3
-            (Insn::BranchExchange { link: true }, 2)
+            (
+                Insn::BranchExchange {
+                    rm: Reg(3),
+                    link: true,
+                },
+                2
+            )
         );
         assert_eq!(
             decode_hw(0x0800_0010, 0xe7fe), // B .
@@ -894,7 +977,37 @@ mod tests {
         );
         assert_eq!(
             decode_hw(0x0800_0010, 0x9001), // STR r0, [sp, #4]
-            (Insn::StrSp { rt: Reg::R0 }, 2)
+            (
+                Insn::StrSp {
+                    rt: Reg::R0,
+                    offset: 4,
+                },
+                2
+            )
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0xb085), // SUB sp, #20
+            (Insn::AddSubSpImm { imm: 20, sub: true }, 2)
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0xb005), // ADD sp, #20
+            (
+                Insn::AddSubSpImm {
+                    imm: 20,
+                    sub: false,
+                },
+                2
+            )
+        );
+        assert_eq!(
+            decode_hw(0x0800_0010, 0xb5d0), // PUSH {r4, r6, r7, lr}
+            (
+                Insn::Push {
+                    regs: LowRegList::from_u16(0xd0),
+                    push_lr: true,
+                },
+                2
+            )
         );
     }
 
@@ -987,7 +1100,7 @@ mod tests {
         }
         // Truncated prefix at end of image yields length 2.
         assert_eq!(decode_hw(pc, 0xf000), (Insn::Other, 2));
-        // Non-BL 32-bit Thumb-2 instruction (DSB SY: 0xf3bf 0x8f4f) yields length 4.
-        assert_eq!(decode_pair(pc, 0xf3bf, 0x8f4f), (Insn::Other, 4));
+        // Non-BL 32-bit Thumb-2 barrier (DSB SY: 0xf3bf 0x8f4f) yields length 4.
+        assert_eq!(decode_pair(pc, 0xf3bf, 0x8f4f), (Insn::NoRegWrite, 4));
     }
 }
