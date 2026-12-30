@@ -272,7 +272,14 @@ impl BridgeState {
 fn is_app_poll_payload(payload: &[u8]) -> bool {
     let [h0, h1, h2] = refloat_protocol::LCM_POLL_HEADER;
     match payload {
-        [vesc_protocol::comm::COMM_GET_VALUES] => true,
+        [vesc_protocol::comm::COMM_GET_VALUES]
+        | [
+            vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE,
+            _,
+            _,
+            _,
+            _,
+        ] => true,
         [b0, b1, b2, ..] => *b0 == h0 && *b1 == h1 && *b2 == h2,
         _ => false,
     }

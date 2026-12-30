@@ -266,6 +266,7 @@ Rectangle {
         var loader = framed && f.length === 16 && f[2] === 36 && f[3] === 245
                          && f[4] === 80 && f[5] === 86 && f[6] === 3
         var app = framed && ((f.length === 6 && f[2] === 4)
+                  || (f.length === 10 && f[2] === 51)
                   || (f[2] === 36 && f[3] === 101 && f[4] === 24))
         // Ignore cached frames. Once we see fresh traffic, treat later
         // dropouts as link errors for the rest of this connection.
