@@ -1,8 +1,8 @@
 //! Bare-metal Cortex-M0 HAL for HK32F030MF4P6 (`thumbv6m-none-eabi`).
 //!
-//! Single-owner, polled peripherals (interrupts masked). Wraps `cortex-m`,
-//! `embedded-hal` 1.0, and `embedded-io` 0.6 while staying within the 16 KiB
-//! flash / 2 KiB SRAM budgets and passing `lcm-flash`'s static Thumb-1 audit.
+//! Single-owner, polled peripherals (interrupts masked). Wraps `cortex-m` and
+//! `embedded-hal` 1.0 while staying within the 16 KiB flash / 2 KiB SRAM
+//! budgets and passing `lcm-flash`'s static Thumb-1 audit.
 
 pub mod adc;
 pub mod clock;

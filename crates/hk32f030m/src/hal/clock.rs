@@ -1,33 +1,12 @@
-//! HK32F030M RCC reset-cause inspection and HSI 32 MHz clock initialization.
+//! Bootloader-inherited peripheral handles for HK32F030M applications.
 
 use super::adc::Adc1;
-use super::mmio::{modify, read, write};
-use super::tim1::{Pwm100Hz, Pwm977Hz};
-use super::time::{self, MillisecondTick};
+use super::mmio::{read, write};
+use super::tim1::Pwm977Hz;
+use super::time::MillisecondTick;
 use super::usart::Uart1Ready;
-use crate::memory::HSI_TRIM_ADDR;
 pub use crate::regs::{AhbClocks, Apb2Clocks, ResetCause};
-use crate::regs::{BaudDivider, FLASH_CTRL_BASE, RCC_BASE, SysTickReload, flash, rcc};
-
-/// Zero-sized proof that the HK32F030M system clock (`HCLK = PCLK`) is running
-/// on 32 MHz HSI (`RCC_CFGR.SWS` verified) with 2 conservative flash wait states.
-///
-/// Factory HSI trim (`0x1FFF_F820`) is applied when
-/// [`rcc::has_non_overlapping_hsi_trim`] holds (non-zero 11-bit `HSITRIM`
-/// value `(trim & CR_HSITRIM_VALUE_MASK) != 0` and no overlapping bits across
-/// low/high halfwords); otherwise the reset default `HSITRIM` value is
-/// retained. This rejects blank `0x0000_0000` and upper-bit-only words while
-/// preserving verified hardware behavior until vendor silicon encoding is
-/// confirmed (an exact complement check would be
-/// `(trim ^ (trim >> 16)) & 0xffff == 0xffff`).
-///
-/// Required by [`Self::start_millisecond_tick`], [`Self::start_uart1`], and
-/// [`Self::start_pwm100hz`] so baud rates and timer periods cannot be
-/// initialized before 32 MHz clock setup.
-#[derive(Debug)]
-pub struct Hsi32Clocks {
-    _private: (),
-}
+use crate::regs::{RCC_BASE, rcc};
 
 /// Peripherals the app inherits from the bootloader.
 ///
@@ -42,7 +21,6 @@ pub struct BootPeripherals {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<Hsi32Clocks>() == 0);
     assert!(core::mem::size_of::<BootPeripherals>() == 0);
 };
 
@@ -64,38 +42,6 @@ impl BootPeripherals {
         }
     }
 
-    /// Enable `TIM1` and initialize app 100 Hz inverted headlight PWM.
-    ///
-    /// The bootloader already configured 32 MHz HSI. This method only enables `TIM1EN`
-    /// and initializes `TIM1` without touching RCC clock setup.
-    #[must_use]
-    pub fn start_pwm(&self) -> Pwm100Hz {
-        enable_clocks(AhbClocks::empty(), Apb2Clocks::TIM1);
-        Pwm100Hz::init_100hz()
-    }
-
-    /// Enable `TIM1` and initialize app 976.5625 Hz inverted PWM
-    /// (`32 MHz / 32 / 1024`, `PSC = 31`, `ARR = 1023`).
-    ///
-    /// The bootloader already configured 32 MHz HSI. This method only enables
-    /// `TIM1EN` and initializes `TIM1` without touching RCC clock setup.
-    #[must_use]
-    pub fn start_pwm_977hz(&self) -> Pwm977Hz {
-        enable_clocks(AhbClocks::empty(), Apb2Clocks::TIM1);
-        Pwm977Hz::init_977hz()
-    }
-
-    /// Enable `ADC1`, calibrate it at synchronous `PCLK / 4` (8 MHz), and
-    /// return an enabled [`Adc1`] handle.
-    ///
-    /// The bootloader already configured 32 MHz HSI. This method only enables
-    /// `ADCEN` and initializes `ADC1` without touching RCC clock setup.
-    #[must_use]
-    pub fn start_adc1(&self) -> Adc1 {
-        enable_clocks(AhbClocks::empty(), Apb2Clocks::ADC1);
-        Adc1::init_clocked()
-    }
-
     /// Enable both `TIM1` and `ADC1` in one `RCC_APB2ENR` write and initialize
     /// 976.6 Hz inverted PWM and synchronous `PCLK / 4` `ADC1`.
     #[must_use]
@@ -110,149 +56,4 @@ impl BootPeripherals {
         }
         (Pwm977Hz::init_977hz(), Adc1::init_clocked())
     }
-}
-
-impl Hsi32Clocks {
-    /// Configured `SYSCLK`, `HCLK`, and `PCLK` frequency (32 MHz).
-    pub const SYSCLK_HZ: u32 = 32_000_000;
-
-    /// Compute the compile-time validated `USART1_BRR` divider for `BAUD` at 32 MHz `PCLK`.
-    #[inline]
-    #[must_use]
-    #[allow(clippy::unused_self)] // typestate token proves 32 MHz PCLK
-    pub const fn baud_divider<const BAUD: u32>(&self) -> BaudDivider {
-        const { BaudDivider::from_pclk(Self::SYSCLK_HZ, BAUD) }
-    }
-
-    /// Compute the compile-time validated 24-bit `SysTick` reload for `HZ` at 32 MHz `HCLK`.
-    #[inline]
-    #[must_use]
-    #[allow(clippy::unused_self)] // typestate token proves 32 MHz HCLK
-    pub const fn systick_reload_hz<const HZ: u32>(&self) -> SysTickReload {
-        const { SysTickReload::from_hz(Self::SYSCLK_HZ, HZ) }
-    }
-
-    /// Configure `SysTick` for a 1 kHz (1 ms) polling tick at 32 MHz `HCLK`
-    /// and return [`MillisecondTick`].
-    ///
-    /// Call once during cold boot; calling again resets `SYST->CVR` to `0`
-    /// while preserving the 1 kHz period.
-    #[must_use]
-    pub fn start_millisecond_tick(&self) -> MillisecondTick {
-        time::init_systick(self, self.systick_reload_hz::<1_000>());
-        MillisecondTick::new_unchecked()
-    }
-
-    /// Enable `USART1EN`, configure `USART1` (`8N1`, TX+RX) at compile-time
-    /// validated `BAUD` (with 32 MHz `PCLK`), and return [`Uart1Ready`].
-    #[must_use]
-    pub fn start_uart1<const BAUD: u32>(&self) -> Uart1Ready {
-        // SAFETY: enabling `USART1EN` in `RCC_APB2ENR` before touching `USART1`.
-        unsafe { modify(RCC_BASE + rcc::APB2ENR, 0, rcc::APB2ENR_USART1) };
-        Uart1Ready::init(self, self.baud_divider::<BAUD>())
-    }
-
-    /// Initialize the minimal bootloader set: `GPIOA..D`, `USART1`, and `SysTick`.
-    ///
-    /// This path intentionally does not enable or initialize `TIM1` or `ADC1`.
-    #[must_use]
-    pub fn start_bootloader<const BAUD: u32>(&self) -> BootPeripherals {
-        // SAFETY: bootloader owns the GPIO clocks before it configures pins.
-        unsafe { modify(RCC_BASE + rcc::AHBENR, 0, rcc::AHBENR_GPIOA_TO_D) };
-        BootPeripherals {
-            tick: self.start_millisecond_tick(),
-            uart1: self.start_uart1::<BAUD>(),
-        }
-    }
-
-    /// Enable `TIM1EN`, configure `TIM1_CH2N` (`PB4 AF3`) for 100 Hz inverted
-    /// PWM at 32 MHz `PCLK` (starting off), and return [`Pwm100Hz`].
-    #[must_use]
-    pub fn start_pwm100hz(&self) -> Pwm100Hz {
-        // SAFETY: enabling `TIM1EN` in `RCC_APB2ENR` before touching `TIM1`.
-        unsafe { modify(RCC_BASE + rcc::APB2ENR, 0, rcc::APB2ENR_TIM1) };
-        Pwm100Hz::init_100hz()
-    }
-}
-
-/// Read `RCC_CSR` reset flags and immediately clear them (`RMVF`).
-#[must_use]
-pub fn read_and_clear_reset_cause() -> ResetCause {
-    let csr_addr = RCC_BASE + rcc::CSR;
-    // SAFETY: `RCC_CSR` is a valid reset-control register; setting `RMVF` clears flags.
-    let csr = unsafe {
-        let csr = read(csr_addr);
-        write(csr_addr, csr | rcc::CSR_RMVF);
-        csr
-    };
-    ResetCause::from_csr(csr)
-}
-
-/// Enable typed AHB and APB2 peripheral clock gates.
-///
-/// Inputs are masked against [`AhbClocks::all`] and [`Apb2Clocks::all`] so
-/// unknown bits created via `bitflags::from_bits_retain` cannot be written.
-pub fn enable_clocks(ahb: AhbClocks, apb2: Apb2Clocks) {
-    let ahb_bits = ahb.bits() & AhbClocks::all().bits();
-    let apb2_bits = apb2.bits() & Apb2Clocks::all().bits();
-    // SAFETY: enabling validated clock gates in `RCC_AHBENR` and `RCC_APB2ENR`.
-    unsafe {
-        modify(RCC_BASE + rcc::AHBENR, 0, ahb_bits);
-        modify(RCC_BASE + rcc::APB2ENR, 0, apb2_bits);
-    }
-}
-
-/// Configure HK32F030M for 32 MHz HSI, `HCLK = PCLK = 32 MHz`, 2 conservative
-/// flash wait states, optional factory HSI trim (`0x1FFF_F820`), and flash
-/// interface clock `/8` (matching vendor `SystemInit`), returning [`Hsi32Clocks`].
-///
-/// - **Wait states:** HK32F030M User Manual §3.5.1 / datasheet Table 3-1 document
-///   1 wait state (`0b001`) at 32 MHz and mark `0b010` reserved, while Hangshun's
-///   SPL `SetSysClockToHSI_32M`, Floatwheel, and ALCM all run `0b010` (`FLASH_Latency_2`)
-///   with cycle-timed WS2812 bitbanging. This crate retains `0b010` defensively until
-///   `1 WS` + WS2812 pulse widths are re-characterized on an open bench chip.
-/// - **Calibration fallback:** If the factory trim word at `0x1FFF_F820` has
-///   zero active `HSITRIM` bits (`trim & 0x7ff == 0`) or overlapping set bits
-///   across its low and high halfwords (`!rcc::has_non_overlapping_hsi_trim(trim)`),
-///   the reset default `HSITRIM` value is retained (untrimmed nominal 32 MHz HSI).
-///   This avoids blank `0x0000_0000` or upper-bit-only words wiping `HSITRIM`
-///   to zero while preserving current verified hardware behavior until vendor
-///   silicon encoding is confirmed; an exact complement check would be
-///   `(trim ^ (trim >> 16)) & 0xffff == 0xffff`.
-/// - **Verification:** Explicitly sets `RCC_CR.HSION`, waits for `HSIRDY`,
-///   selects HSI with `/1` prescalers, and waits until `RCC_CFGR.SWS` confirms
-///   HSI is the active system clock.
-#[must_use]
-pub fn init_hsi32() -> Hsi32Clocks {
-    // SAFETY: loader-only clock initialization before flash or UART use.
-    unsafe {
-        modify(
-            FLASH_CTRL_BASE + flash::ACR,
-            flash::FLASH_ACR_LATENCY_MASK,
-            flash::FLASH_ACR_LATENCY_2WS,
-        );
-        let trim = read(HSI_TRIM_ADDR);
-        if rcc::has_non_overlapping_hsi_trim(trim) {
-            modify(
-                RCC_BASE + rcc::CR,
-                rcc::CR_HSITRIM_MASK,
-                (trim & rcc::CR_HSITRIM_VALUE_MASK) << rcc::CR_HSITRIM_SHIFT,
-            );
-        }
-        modify(RCC_BASE + rcc::CR, 0, rcc::CR_HSION);
-        while read(RCC_BASE + rcc::CR) & rcc::CR_HSIRDY == 0 {
-            cortex_m::asm::nop();
-        }
-        modify(
-            RCC_BASE + rcc::FLASH_CLK_DIV,
-            rcc::FLASH_CLK_DIV_MASK,
-            rcc::FLASH_CLK_DIV_8,
-        );
-        modify(RCC_BASE + rcc::CFGR, rcc::CFGR_HSI_PRESCALER_MASK, 0);
-        while read(RCC_BASE + rcc::CFGR) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI {
-            cortex_m::asm::nop();
-        }
-        modify(RCC_BASE + rcc::CFGR3, rcc::CFGR3_USART1SW_MASK, 0);
-    }
-    Hsi32Clocks { _private: () }
 }

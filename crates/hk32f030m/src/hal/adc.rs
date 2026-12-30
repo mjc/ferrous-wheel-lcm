@@ -5,8 +5,8 @@
 //! (`SMPR_239_5_CYCLES`). Both calibration and conversion polls are bounded so
 //! hardware stalls never hang the MCU.
 
-use super::mmio::{modify, read, write};
-use crate::regs::{ADC1_BASE, RCC_BASE, adc1, rcc};
+use super::mmio::{read, write};
+use crate::regs::{ADC1_BASE, adc1};
 
 /// Upper bound on status polling iterations (~1.6–2.5 ms at 32 MHz `HCLK`,
 /// >50x above the ~32 µs 239.5-cycle conversion and ~11 µs calibration times).
@@ -44,7 +44,7 @@ impl AdcChannel {
 /// Zero-sized capability proving `ADC1` is clocked, calibrated, and enabled.
 ///
 /// Apps should obtain this handle via
-/// [`BootPeripherals::start_adc1`](super::clock::BootPeripherals::start_adc1).
+/// [`BootPeripherals::start_pwm_977hz_and_adc1`](super::clock::BootPeripherals::start_pwm_977hz_and_adc1).
 #[derive(Debug)]
 pub struct Adc1 {
     _private: (),
@@ -69,19 +69,6 @@ unsafe fn poll_until(addr: u32, mask: u32, target: u32) -> bool {
 }
 
 impl Adc1 {
-    /// Enable `RCC_APB2ENR.ADCEN`, configure `ADC1` for synchronous `PCLK / 4`
-    /// single-conversion 12-bit right-aligned mode with 239.5-cycle sampling,
-    /// run calibration, and enable the converter.
-    ///
-    /// Both `ADCAL` and `ADRDY` wait loops are bounded by `POLL_LIMIT` so a
-    /// stalled peripheral cannot hang firmware.
-    #[must_use]
-    pub fn init() -> Self {
-        // SAFETY: enables `ADC1EN` before configuring `ADC1`.
-        unsafe { modify(RCC_BASE + rcc::APB2ENR, 0, rcc::APB2ENR_ADC1) };
-        Self::init_clocked()
-    }
-
     pub(crate) fn init_clocked() -> Self {
         // SAFETY: caller enabled `ADC1EN`; configures `ADC1` before `ADEN`,
         // calibrates, clears `ADRDY`, and enables the converter.
@@ -104,7 +91,7 @@ impl Adc1 {
     #[must_use]
     #[allow(clippy::unused_self)] // typestate token proves ADC1 init
     pub fn read_raw(&self, channel: AdcChannel) -> Option<u16> {
-        // SAFETY: `ADC1` is clocked, calibrated, and enabled by `Adc1::init`.
+        // SAFETY: `ADC1` is clocked, calibrated, and enabled by `Adc1::init_clocked`.
         unsafe {
             write(ADC1_BASE + adc1::CHSELR, channel.chselr_bit());
             write(ADC1_BASE + adc1::ISR, adc1::ISR_EOC);

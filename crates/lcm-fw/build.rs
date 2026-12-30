@@ -1,10 +1,8 @@
 //! Keep each Cortex-M0 image within its own linker region.
 fn main() {
-    println!("cargo:rerun-if-changed=budget.ld");
     println!("cargo:rerun-if-changed=lcm.ld");
     if std::env::var("TARGET").as_deref() == Ok("thumbv6m-none-eabi") {
         let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-        println!("cargo:rustc-link-arg-bin=lcm-size=-T{dir}/budget.ld");
         for (name, addr, size) in [
             ("lcm-bootloader", 0x08000000, 2560),
             ("lcm-app", 0x08000a00, 13696),
