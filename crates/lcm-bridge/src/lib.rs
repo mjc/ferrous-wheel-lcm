@@ -335,6 +335,9 @@ vescpkg_rs::vesc_package!(
 
 #[cfg(test)]
 mod settings_roundtrip;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 #[cfg(test)]
 mod tests {
@@ -345,18 +348,6 @@ mod tests {
         let size = core::mem::size_of::<BridgeState>();
         std::println!("BridgeState size: {size} bytes");
         assert!(size <= 20_480);
-    }
-
-    fn update_test_image(version: u32) -> [u8; lcm_protocol::update::APP_SLOT_SIZE] {
-        let mut body = [0x5a_u8; 256];
-        body[..4].copy_from_slice(&0x2000_0800_u32.to_le_bytes());
-        body[4..8].copy_from_slice(&(lcm_protocol::update::APP_BASE + 201).to_le_bytes());
-        body[192..200].copy_from_slice(lcm_protocol::update::APP_MARKER);
-        lcm_protocol::update::package_app(
-            lcm_protocol::update::ImageVersion::try_new(version).unwrap(),
-            &body,
-        )
-        .unwrap()
     }
 
     fn arm_update_via_commands(
@@ -410,7 +401,7 @@ mod tests {
         );
         assert_eq!(&reply[..2], &[CMD_UPDATE_PAGE, 0xff]);
 
-        let image = update_test_image(9);
+        let image = support::valid_image(9, 0x5a);
         arm_update_via_commands(&mut state, &image);
         // An armed session rejects a second upload until explicitly cleared.
         assert_eq!(
@@ -466,7 +457,7 @@ mod tests {
     fn update_enter_ota_is_session_bound_and_cancelled_by_update_traffic() {
         let mut state = BridgeState::new();
         let mut reply = [0_u8; MAX_REPLY_LEN];
-        arm_update_via_commands(&mut state, &update_test_image(9));
+        arm_update_via_commands(&mut state, &support::valid_image(9, 0x5a));
 
         assert_eq!(
             handle_command(&mut state, &[CMD_UPDATE_ENTER_OTA], &mut reply),
@@ -637,7 +628,7 @@ mod tests {
             handle_command(&mut state, &[CMD_UPDATE_BEGIN], &mut reply),
             Some(2)
         );
-        let img = update_test_image(1);
+        let img = support::valid_image(1, 0x5a);
         for page in 0..usize::from(update::APP_PAGES_U8) {
             let mut pkt = [0_u8; 2 + PAGE_SIZE];
             pkt[0] = CMD_UPDATE_PAGE;
@@ -741,7 +732,7 @@ mod tests {
 
         // Queued ENTER_OTA takes priority over replying with telemetry.
         let mut reply = [0_u8; MAX_REPLY_LEN];
-        arm_update_via_commands(&mut state, &update_test_image(9));
+        arm_update_via_commands(&mut state, &support::valid_image(9, 0x5a));
         assert_eq!(
             handle_command(&mut state, &[CMD_UPDATE_ENTER_OTA], &mut reply),
             Some(2)
@@ -939,7 +930,7 @@ mod tests {
         assert_eq!((reply[1], reply[8]), (0, 0));
 
         // Armed OTA rejects settings requests.
-        arm_update_via_commands(&mut state, &update_test_image(9));
+        arm_update_via_commands(&mut state, &support::valid_image(9, 0x5a));
         assert_eq!(
             handle_command(&mut state, &[CMD_SETTINGS_GET], &mut reply),
             Some(3)
@@ -1019,4 +1010,7 @@ mod tests {
         );
         assert_eq!(reply[1], 4);
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

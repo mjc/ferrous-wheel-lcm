@@ -2,78 +2,6 @@ use super::*;
 use lcm_protocol::PAGE_SIZE;
 
 #[test]
-fn parses_all_valid_commands_and_rejects_malformed_inputs() {
-    assert_eq!(Command::parse(&[]), None);
-    assert_eq!(Command::parse(&[0x99]), None);
-
-    assert_eq!(Command::parse(&[CMD_STATUS]), Some(Command::Status));
-    assert_eq!(Command::parse(&[CMD_STATUS, 0]), None);
-
-    for cmd in [
-        0x02, 0x03, 0x04, 0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23, 0x24,
-    ] {
-        assert_eq!(Command::parse(&[cmd]), None);
-    }
-}
-#[test]
-fn parses_update_commands_and_rejects_malformed_inputs() {
-    assert_eq!(
-        Command::parse(&[CMD_UPDATE_BEGIN]),
-        Some(Command::Update(UpdateCommand::Begin))
-    );
-    assert_eq!(Command::parse(&[CMD_UPDATE_BEGIN, 0]), None);
-    assert_eq!(
-        Command::parse(&[CMD_UPDATE_PAGE, 107, 0xaa]),
-        Some(Command::Update(UpdateCommand::Page {
-            page: lcm_protocol::update::PageIndex::try_new(107),
-            data: None,
-        }))
-    );
-    let mut valid_update_page = [0xaa_u8; 2 + PAGE_SIZE];
-    valid_update_page[0] = CMD_UPDATE_PAGE;
-    valid_update_page[1] = 107;
-    assert_eq!(
-        Command::parse(&valid_update_page),
-        Some(Command::Update(UpdateCommand::Page {
-            page: lcm_protocol::update::PageIndex::try_new(107),
-            data: Some(&[0xaa_u8; PAGE_SIZE]),
-        }))
-    );
-    assert_eq!(
-        Command::parse(&[CMD_UPDATE_PAGE, 108]),
-        Some(Command::Update(UpdateCommand::Page {
-            page: None,
-            data: None,
-        }))
-    );
-    assert_eq!(
-        Command::parse(&[CMD_UPDATE_PAGE]),
-        Some(Command::Update(UpdateCommand::Page {
-            page: None,
-            data: None,
-        }))
-    );
-    assert_eq!(
-        Command::parse(&[CMD_UPDATE_ARM, 0x12, 0x34]),
-        Some(Command::Update(UpdateCommand::Arm { crc16: 0x1234 }))
-    );
-    assert_eq!(Command::parse(&[CMD_UPDATE_ARM, 1]), None);
-    assert_eq!(Command::parse(&[CMD_UPDATE_ARM, 1, 2, 3]), None);
-    assert_eq!(
-        Command::parse(&[CMD_UPDATE_STATUS]),
-        Some(Command::Update(UpdateCommand::Status))
-    );
-    assert_eq!(
-        Command::parse(&[CMD_UPDATE_ENTER_OTA]),
-        Some(Command::Update(UpdateCommand::EnterOta))
-    );
-    assert_eq!(
-        Command::parse(&[CMD_UPDATE_RESET]),
-        Some(Command::Update(UpdateCommand::Reset))
-    );
-}
-
-#[test]
 fn encode_ack_and_status_enforces_bounds_without_panicking() {
     let mut ack = [0xa5_u8; ACK_LEN];
     assert_eq!(encode_ack(&mut ack, CMD_UPDATE_RESET, 0), ACK_LEN);
@@ -141,4 +69,25 @@ fn enum_wire_codes_match_protocol() {
     assert!(OtaState::Sending.is_active());
     assert!(!OtaState::Done.is_active());
     assert!(!OtaState::Error.is_active());
+
+    assert_eq!(
+        UartStatus::from_error(UartError::Unavailable),
+        UartStatus::Unavailable
+    );
+    assert_eq!(UartStatus::from_error(UartError::Busy), UartStatus::Busy);
+    assert_eq!(
+        UartStatus::from_error(UartError::Rejected),
+        UartStatus::Rejected
+    );
+    assert_eq!(
+        UartStatus::from_error(UartError::BufferTooLong),
+        UartStatus::Rejected
+    );
+    assert_eq!(
+        UartStatus::from_error(UartError::InvalidRead),
+        UartStatus::Rejected
+    );
 }
+
+#[cfg(not(target_arch = "arm"))]
+mod properties;

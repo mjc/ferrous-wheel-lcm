@@ -1,13 +1,7 @@
 use super::*;
 use vescpkg_rs::pin_init::PtrPinWith;
 
-fn valid_image(version: u32, fill: u8) -> [u8; update::APP_SLOT_SIZE] {
-    let mut body = [fill; 256];
-    body[..4].copy_from_slice(&0x2000_0800_u32.to_le_bytes());
-    body[4..8].copy_from_slice(&(update::APP_BASE + 201).to_le_bytes());
-    body[192..200].copy_from_slice(update::APP_MARKER);
-    update::package_app(update::ImageVersion::try_new(version).unwrap(), &body).unwrap()
-}
+use crate::support::{fallback, valid_image};
 
 fn upload(transfer: &mut StagedImage, image: &[u8; update::APP_SLOT_SIZE], missing: Option<usize>) {
     transfer.begin();
@@ -52,23 +46,6 @@ fn page_mask_tracks_all_pages_and_each_missing_page_blocks_arm() {
             "missing page {missing} must block arming"
         );
     }
-}
-
-#[test]
-fn arm_checks_crc16_xmodem_and_manifest() {
-    let image = valid_image(7, 0x5a);
-    let mut transfer = StagedImage::new();
-    upload(&mut transfer, &image, None);
-    assert_eq!(transfer.arm(0), Err(ArmError::CrcMismatch));
-    assert_eq!(transfer.arm(lcm_protocol::crc(&image)), Ok(()));
-
-    let junk = [0x5a; update::APP_SLOT_SIZE];
-    let mut transfer = StagedImage::new();
-    upload(&mut transfer, &junk, None);
-    assert_eq!(
-        transfer.arm(lcm_protocol::crc(&junk)),
-        Err(ArmError::InvalidImage)
-    );
 }
 
 #[test]
@@ -152,7 +129,7 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
 
 #[test]
 fn embedded_rodata_fallback_arms_and_serves_without_upload() {
-    let fallback = std::boxed::Box::leak(std::boxed::Box::new(valid_image(4, 0xa6)));
+    let fallback = fallback(4);
     let mut transfer = StagedImage::new();
     assert_eq!(
         transfer.arm_fallback(fallback, lcm_protocol::crc(fallback)),
@@ -189,3 +166,6 @@ fn staging_metadata_is_compact() {
     let metadata_size = core::mem::size_of::<StagedImage>() - image_size;
     assert!(metadata_size <= 48);
 }
+
+#[cfg(not(target_arch = "arm"))]
+mod properties;

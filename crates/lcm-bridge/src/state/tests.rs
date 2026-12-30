@@ -68,3 +68,6 @@ fn armed_update_request_returns_a_144_byte_recovery_action() {
     assert_eq!(state.update_snapshot().pages_sent, 1);
     assert!(state.is_ota_active());
 }
+
+#[cfg(not(target_arch = "arm"))]
+mod properties;

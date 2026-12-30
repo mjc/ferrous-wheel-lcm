@@ -1,5 +1,7 @@
 //! Interoperability between the Update Bridge and the bootloader.
 
+mod support;
+
 use std::boxed::Box;
 use vescpkg_rs::pin_init::PtrPinWith;
 
@@ -184,10 +186,8 @@ fn loader_restart_at_page_50_reuses_the_armed_bridge_image() {
 
 #[test]
 fn persistent_fallback_can_install_v5_then_downgrade_to_known_good_v2() {
-    let v5 = package_app(ImageVersion::try_new(5).unwrap(), &body()).unwrap();
-    let v2 = package_app(ImageVersion::try_new(2).unwrap(), &body()).unwrap();
-    let v5 = Box::leak(Box::new(v5));
-    let v2 = Box::leak(Box::new(v2));
+    let v5 = support::fallback(5);
+    let v2 = support::fallback(2);
     let mut staging = Box::pin_with(StagedImage::init_in_place()).unwrap();
     assert_eq!(staging.arm_fallback(v5, lcm_protocol::crc(v5)), Ok(()));
     let mut flash = Flash::blank();
@@ -217,4 +217,177 @@ fn in_place_initialization_reports_exact_buffer_and_metadata_sizes() {
     assert_eq!(image_size, 13_824);
     assert!(metadata_size <= 48);
     assert_eq!(staging.armed_generation(), None);
+}
+
+#[cfg(not(target_arch = "arm"))]
+mod prop_tests {
+    use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    fn body_with_fill(fill: u8, salt: u8) -> [u8; 256] {
+        let mut body = [fill; 256];
+        for (i, slot) in body[208..].iter_mut().enumerate() {
+            *slot = fill ^ salt.wrapping_add(u8::try_from(i).unwrap_or(0));
+        }
+        body[..4].copy_from_slice(&0x2000_0800_u32.to_le_bytes());
+        body[4..8].copy_from_slice(&(update::APP_BASE + 201).to_le_bytes());
+        body[192..200].copy_from_slice(update::APP_MARKER);
+        body
+    }
+
+    fn upload_in_order(staging: &mut StagedImage, image: &[u8; APP_SLOT_SIZE], order: &[u8]) {
+        staging.begin();
+        for &raw in order {
+            let page = PageIndex::try_new(raw).unwrap();
+            let start = usize::from(raw) * PAGE_SIZE;
+            let bytes = <&[u8; PAGE_SIZE]>::try_from(&image[start..start + PAGE_SIZE]).unwrap();
+            assert_eq!(staging.write_page(page, bytes), Ok(()));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn full_uart_install_roundtrips_for_arbitrary_versions_and_page_orders(
+            raw_version in prop_oneof![1_u32..=50, 1_u32..=u32::MAX],
+            fill in any::<u8>(),
+            salt in any::<u8>(),
+            order in Just((0..APP_PAGES_U8).collect::<Vec<_>>()).prop_shuffle(),
+        ) {
+            let version = ImageVersion::try_new(raw_version).unwrap();
+            let image = package_app(version, &body_with_fill(fill, salt)).unwrap();
+            let mut staging = Box::pin_with(StagedImage::init_in_place()).unwrap();
+            upload_in_order(&mut staging, &image, &order);
+            prop_assert_eq!(staging.arm(lcm_protocol::crc(&image)), Ok(()));
+
+            let mut flash = Flash::blank();
+            let installed = install(&mut staging, &mut flash, Installer::new(None));
+            prop_assert_eq!(installed, version);
+            prop_assert_eq!(verify_app(&flash.bytes), Some(version));
+            prop_assert_eq!(&flash.bytes[..], &image[..]);
+        }
+
+        #[test]
+        fn loader_restart_at_arbitrary_page_recovers_with_armed_bridge(
+            raw_version in 1_u32..=100,
+            fill in any::<u8>(),
+            restart_at in 1_u8..APP_PAGES_U8,
+            second_restart_at in proptest::option::of(1_u8..APP_PAGES_U8),
+        ) {
+            let version = ImageVersion::try_new(raw_version).unwrap();
+            let image = package_app(version, &body_with_fill(fill, 0x55)).unwrap();
+            let mut staging = Box::pin_with(StagedImage::init_in_place()).unwrap();
+            let order: Vec<u8> = (0..APP_PAGES_U8).collect();
+            upload_in_order(&mut staging, &image, &order);
+            prop_assert_eq!(staging.arm(lcm_protocol::crc(&image)), Ok(()));
+
+            let mut flash = Flash::blank();
+            let mut transfer = Installer::new(None);
+            let mut targets = vec![restart_at];
+            if let Some(second) = second_restart_at {
+                targets.push(second);
+            }
+            for target in targets {
+                let target_page = PageIndex::try_new(target).unwrap();
+                loop {
+                    let (_, mut response) = request_page(&mut staging, &transfer);
+                    match transfer.accept_in_place(&mut flash, &mut response) {
+                        InstallStep::Request(page) if page == target_page => break,
+                        InstallStep::Request(_) => {}
+                        InstallStep::Installed(_) => break,
+                        other => prop_assert!(false, "unexpected step before restart: {other:?}"),
+                    }
+                }
+                transfer = Installer::new(None);
+                prop_assert_eq!(transfer.requested_page(), update::MANIFEST_PAGE_INDEX);
+            }
+
+            prop_assert_eq!(install(&mut staging, &mut flash, transfer), version);
+            prop_assert_eq!(verify_app(&flash.bytes), Some(version));
+            prop_assert_eq!(&flash.bytes[..], &image[..]);
+        }
+
+        #[test]
+        fn fallback_sequences_install_upgrades_and_downgrades(
+            versions in vec(1u8..=5, 2..=8),
+        ) {
+            let mut staging = Box::pin_with(StagedImage::init_in_place()).unwrap();
+            let mut flash = Flash::blank();
+            for raw_version in versions {
+                let version = ImageVersion::try_new(u32::from(raw_version)).unwrap();
+                let image = support::fallback(raw_version);
+                prop_assert_eq!(staging.arm_fallback(image, lcm_protocol::crc(image)), Ok(()));
+                let installed = install(&mut staging, &mut flash, Installer::new(None));
+                prop_assert_eq!(installed, version);
+                prop_assert_eq!(verify_app(&flash.bytes), Some(version));
+                prop_assert_eq!(&flash.bytes[..], &image[..]);
+            }
+        }
+
+        #[test]
+        fn corrupted_request_or_unrecorded_final_page_blocks_confirmation(
+            raw_version in 1_u32..=100,
+            corrupt_byte in 0_usize..REQUEST_LEN,
+            corrupt_xor in 1_u8..=u8::MAX,
+        ) {
+            let version = ImageVersion::try_new(raw_version).unwrap();
+            let image = package_app(version, &body_with_fill(0x7a, 0x11)).unwrap();
+            let mut staging = Box::pin_with(StagedImage::init_in_place()).unwrap();
+            let order: Vec<u8> = (0..APP_PAGES_U8).collect();
+            upload_in_order(&mut staging, &image, &order);
+            prop_assert_eq!(staging.arm(lcm_protocol::crc(&image)), Ok(()));
+
+            let mut flash = Flash::blank();
+            let mut transfer = Installer::new(None);
+            let mut response = [0_u8; RESPONSE_LEN];
+
+            // Corrupted request frame must be ignored.
+            let mut bad_req = [0_u8; REQUEST_LEN];
+            transfer.request_into(&mut bad_req);
+            bad_req[corrupt_byte] ^= corrupt_xor;
+            if vesc_protocol::parse_short_frame(&bad_req)
+                .and_then(update::decode_request_payload)
+                .is_none()
+            {
+                prop_assert_eq!(staging.handle_frame(&bad_req, &mut response), FrameStatus::Ignored);
+            }
+
+            // Deliver all pages, withholding record_response_sent on the last page.
+            let mut held: Option<(lcm_bridge::staging::SessionGen, PageIndex)> = None;
+            loop {
+                let mut req = [0_u8; REQUEST_LEN];
+                transfer.request_into(&mut req);
+                let FrameStatus::Response { generation, page } =
+                    staging.handle_frame(&req, &mut response)
+                else {
+                    prop_assert!(false, "expected Response frame");
+                    unreachable!();
+                };
+                if let Some((prev_gen, prev_page)) = held.replace((generation, page)) {
+                    prop_assert!(staging.record_response_sent(prev_gen, prev_page));
+                }
+                match transfer.accept_in_place(&mut flash, &mut response) {
+                    InstallStep::Request(_) => {}
+                    InstallStep::Installed(installed) => {
+                        prop_assert_eq!(installed, version);
+                        break;
+                    }
+                    other => prop_assert!(false, "unexpected step: {other:?}"),
+                }
+            }
+
+            let mut confirm = [0_u8; update::CONFIRM_LEN];
+            prop_assert!(transfer.confirmation_into(&mut confirm));
+            prop_assert_eq!(staging.handle_frame(&confirm, &mut response), FrameStatus::Ignored);
+            let (last_gen, last_page) = held.expect("must have withheld final page");
+            prop_assert!(staging.record_response_sent(last_gen, last_page));
+            let confirmed = matches!(
+                staging.handle_frame(&confirm, &mut response),
+                FrameStatus::Confirmed { .. }
+            );
+            prop_assert!(confirmed, "expected Confirmed after final page recorded");
+        }
+    }
 }
