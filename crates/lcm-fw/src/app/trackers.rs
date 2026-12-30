@@ -104,6 +104,7 @@ impl ChargeTracker {
 }
 
 /// Fresh telemetry legality for parked shortcuts, idle display, and menu navigation.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TelemetryAccess {
     /// Missing, stale, VESC fallback, or non-stationary Refloat reading.
@@ -112,8 +113,8 @@ pub(super) enum TelemetryAccess {
     Stationary(FootpadState),
 }
 
+#[cfg(test)]
 impl TelemetryAccess {
-    #[cfg(test)]
     pub(super) const fn stationary_pads(self) -> Option<FootpadState> {
         match self {
             Self::Stationary(pads) => Some(pads),
@@ -146,15 +147,89 @@ const _: () = {
     assert!(FootpadState::None.id() == 0);
 };
 
-/// Stack-local view of fresh telemetry inputs consumed during one control tick.
+/// Bit-packed 1-byte view of fresh telemetry inputs consumed during one control tick.
+///
+/// Replaces a 6-byte struct that forced `sret` stack returns on Cortex-M0:
+/// - bits `0..=1`: `FootpadState` (`0..=3`)
+/// - bit `2`: fresh stationary Refloat access
+/// - bit `3`: local control qualified (stationary Refloat or strict 0-ERPM VESC)
+/// - bit `4`: Refloat disabled/locked
+/// - bit `5`: active motor or comm-timeout fault
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FreshInput {
-    pub(super) access: TelemetryAccess,
-    /// Stationary pad state qualified for local lighting/slot controls (Refloat or strict 0-ERPM VESC).
-    pub(super) control_pads: Option<FootpadState>,
-    pub(super) locked: bool,
-    pub(super) fault: bool,
-    pub(super) pads: FootpadState,
+pub(super) struct FreshInput(u8);
+
+const _: () = assert!(core::mem::size_of::<FreshInput>() == 1);
+
+const FI_STATIONARY: u8 = 1 << 2;
+const FI_CONTROL: u8 = 1 << 3;
+const FI_LOCKED: u8 = 1 << 4;
+const FI_FAULT: u8 = 1 << 5;
+
+impl FreshInput {
+    #[inline(always)]
+    const fn new(
+        pads: FootpadState,
+        stationary: bool,
+        control_ok: bool,
+        locked: bool,
+        fault: bool,
+    ) -> Self {
+        let mut bits = pads.id() & 0x03;
+        if stationary {
+            bits |= FI_STATIONARY;
+        }
+        if control_ok {
+            bits |= FI_CONTROL;
+        }
+        if locked {
+            bits |= FI_LOCKED;
+        }
+        if fault {
+            bits |= FI_FAULT;
+        }
+        Self(bits)
+    }
+
+    #[inline(always)]
+    pub(super) const fn pads(self) -> FootpadState {
+        match FootpadState::from_wire_id(self.0 & 0x03) {
+            Some(p) => p,
+            None => FootpadState::None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn access(self) -> TelemetryAccess {
+        if self.0 & FI_STATIONARY != 0 {
+            TelemetryAccess::Stationary(self.pads())
+        } else {
+            TelemetryAccess::Unsafe
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn allows_parked_actions(self) -> bool {
+        (self.0 & FI_STATIONARY != 0) && (self.0 & 0x03 == 0)
+    }
+
+    #[inline(always)]
+    pub(super) const fn control_pads(self) -> Option<FootpadState> {
+        if self.0 & FI_CONTROL != 0 {
+            Some(self.pads())
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn locked(self) -> bool {
+        self.0 & FI_LOCKED != 0
+    }
+
+    #[inline(always)]
+    pub(super) const fn fault(self) -> bool {
+        self.0 & FI_FAULT != 0
+    }
 }
 
 /// Freshness-tracked Refloat/VESC telemetry with sticky riding guard and comm health.
@@ -219,6 +294,7 @@ impl TelemetryTracker {
         self.comm.comm_timeout_fault()
     }
 
+    #[cfg(not(target_os = "none"))]
     pub(super) fn tick_comm_ms(&mut self, dt_ms: u32) {
         self.comm.tick_ms(dt_ms);
     }
@@ -227,26 +303,21 @@ impl TelemetryTracker {
         if self.freshness >= FRESH_UNSAFE
             && let Some(t) = self.current.as_ref()
         {
-            let access = if self.freshness >= FRESH_STATIONARY_BASE {
-                TelemetryAccess::Stationary(t.pads)
-            } else {
-                TelemetryAccess::Unsafe
-            };
-            FreshInput {
-                access,
-                control_pads: (self.freshness >= FRESH_VESC_STILL).then_some(t.pads),
-                locked: is_disabled_refloat(t),
-                fault: t.fault.is_some(),
-                pads: t.pads,
-            }
+            FreshInput::new(
+                t.pads,
+                self.freshness >= FRESH_STATIONARY_BASE,
+                self.freshness >= FRESH_VESC_STILL,
+                is_disabled_refloat(t),
+                t.fault.is_some(),
+            )
         } else {
-            FreshInput {
-                access: TelemetryAccess::Unsafe,
-                control_pads: None,
-                locked: false,
-                fault: self.comm.comm_timeout_fault(),
-                pads: FootpadState::None,
-            }
+            FreshInput::new(
+                FootpadState::None,
+                false,
+                false,
+                false,
+                self.comm.comm_timeout_fault(),
+            )
         }
     }
 

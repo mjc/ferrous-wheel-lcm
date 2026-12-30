@@ -589,7 +589,7 @@ fn generic_vesc_stationary_supports_local_controls_without_loosening_ota() {
         app.observe_frame(kind, Some(&vesc_still), &mut p),
         AppAction::Continue
     );
-    assert!(app.telemetry.fresh_input().control_pads.is_some());
+    assert!(app.telemetry.fresh_input().control_pads().is_some());
     assert!(
         !app.telemetry.allows_enter_ota(),
         "generic VESC must still block OTA entry"

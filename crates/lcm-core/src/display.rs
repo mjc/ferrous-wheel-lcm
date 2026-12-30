@@ -245,11 +245,14 @@ fn paint_gauge(
 
 #[inline(always)]
 fn paint_footpads(pixels: &mut [[u8; 3]; BAR_PIXELS], pads: FootpadState, rgb: [u8; 3]) {
-    let (start, end) = match pads {
-        FootpadState::None => (0, 0),
-        FootpadState::Left => (0, 5),
-        FootpadState::Right => (5, 10),
-        FootpadState::Both => (0, 10),
+    let id = pads.id();
+    let start = if id == 2 { 5 } else { 0 };
+    let end = if id == 1 {
+        5
+    } else if id == 0 {
+        0
+    } else {
+        10
     };
     crate::anim::fill_range(pixels, start, end, rgb);
 }
@@ -517,7 +520,15 @@ impl Display {
         }
         let show_healthy =
             is_parked(t.motion) || (slow_ride_battery && is_slow_riding(t.motion, t.erpm));
-        classify_battery_bar(percent, show_healthy).paint(pixels, bar_intensity);
+        match classify_battery_bar(percent, show_healthy) {
+            BarPattern::Off => crate::anim::fill_bar(pixels, 0, [0; 3]),
+            BarPattern::Gauge {
+                count,
+                lead_q16,
+                color,
+            } => paint_gauge(pixels, count, lead_q16, color, bar_intensity),
+            BarPattern::Footpads { .. } => {}
+        }
     }
 
     /// Paint the standard status bar using an already-computed battery percentage

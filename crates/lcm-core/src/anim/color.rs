@@ -61,8 +61,10 @@ pub fn rem_by_10(value: u8) -> u8 {
     vesc_math::rem_const_u8::<10>(value)
 }
 
+/// Compute `ceil(value / 10)` without linking software division on Thumb-1.
 #[inline(never)]
-pub(super) fn ceil_div_by_10(value: u8) -> u8 {
+#[must_use]
+pub fn ceil_div_by_10(value: u8) -> u8 {
     div_by_10(value.saturating_add(9))
 }
 
@@ -90,9 +92,9 @@ pub fn fill_bar(pixels: &mut [[u8; 3]; BAR_PIXELS], count: u8, color: [u8; 3]) {
     fill_range(pixels, 0, count, color);
 }
 
-// Share the same loop across the menu, battery, fault, handtest and preset overlays.
+/// Fill pixels in `[start..end)` with `color` and clear all other pixels.
 #[inline(never)]
-pub(crate) fn fill_range(pixels: &mut [[u8; 3]; BAR_PIXELS], start: u8, end: u8, color: [u8; 3]) {
+pub fn fill_range(pixels: &mut [[u8; 3]; BAR_PIXELS], start: u8, end: u8, color: [u8; 3]) {
     let lo = usize::from(start);
     let hi = usize::from(end);
     for (index, pixel) in pixels.iter_mut().enumerate() {

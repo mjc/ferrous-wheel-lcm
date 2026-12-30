@@ -2,9 +2,12 @@
 #![forbid(unsafe_code)]
 
 /// 1-byte tick divider that fires once every `PERIOD` calls to [`Self::tick`].
+///
+/// Counts down to `0` so [`Self::fire_first`] is all-zeros (`0x00`), allowing
+/// zero-initialized firmware state without per-field init code on Thumb-1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Divider<const PERIOD: u8> {
-    elapsed: u8,
+    rem: u8,
 }
 
 impl<const PERIOD: u8> Divider<PERIOD> {
@@ -15,57 +18,53 @@ impl<const PERIOD: u8> Divider<PERIOD> {
     #[must_use]
     pub const fn new() -> Self {
         let () = Self::CHECK;
-        Self { elapsed: 0 }
+        Self { rem: PERIOD - 1 }
     }
 
-    /// Create a divider primed so the very first [`Self::tick`] fires immediately.
+    /// Create a divider primed so the very first [`Self::tick`] fires immediately (`0x00`).
     #[inline(always)]
     #[must_use]
     pub const fn fire_first() -> Self {
         let () = Self::CHECK;
-        Self {
-            elapsed: PERIOD - 1,
-        }
+        Self { rem: 0 }
     }
 
     /// Advance by one tick and return `true` when `PERIOD` ticks have elapsed.
     #[inline(always)]
     pub fn tick(&mut self) -> bool {
         let () = Self::CHECK;
-        let next = self.elapsed.wrapping_add(1);
-        if next >= PERIOD {
-            self.elapsed = 0;
+        if self.rem == 0 {
+            self.rem = PERIOD - 1;
             true
         } else {
-            self.elapsed = next;
+            self.rem -= 1;
             false
         }
     }
 
     /// Advance by one tick and return `true` only when `PERIOD` ticks have elapsed
-    /// **and** `ready` is `true` (otherwise holds at `PERIOD - 1` so it fires as
-    /// soon as `ready` becomes `true`, matching the UART-idle poll gate).
+    /// **and** `ready` is `true` (otherwise holds at `0` so it fires as soon as
+    /// `ready` becomes `true`, matching the UART-idle poll gate).
     #[inline(always)]
     pub fn tick_when(&mut self, ready: bool) -> bool {
         let () = Self::CHECK;
-        let next = self.elapsed.saturating_add(1);
-        if next >= PERIOD {
+        if self.rem == 0 {
             if ready {
-                self.elapsed = 0;
-                return true;
+                self.rem = PERIOD - 1;
+                true
+            } else {
+                false
             }
-            self.elapsed = PERIOD - 1;
-            false
         } else {
-            self.elapsed = next;
+            self.rem -= 1;
             false
         }
     }
 
-    /// Reset the elapsed count back to zero.
+    /// Reset the remaining count back to a full period.
     #[inline(always)]
     pub fn reset(&mut self) {
-        self.elapsed = 0;
+        self.rem = PERIOD - 1;
     }
 }
 

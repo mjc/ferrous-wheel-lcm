@@ -37,7 +37,6 @@ impl BoardPlatform {
         StatusLed::default().deactivate();
         Buzzer::default().deactivate();
         set_headlights(&self.pwm, Headlight::OFF);
-        self.pwm.set_percent(0);
         PowerLatch::default().deactivate();
         let mut released = false;
         loop {
@@ -125,17 +124,14 @@ pub fn run_app() -> ! {
     let mut adc_div = Divider::<ADC_PERIOD_MS>::fire_first();
 
     loop {
-        let mut action = AppAction::Continue;
         // Service UART bytes on every tight-loop iteration so 115200 baud never overruns.
-        match uart.poll(&mut port, &mut frame, now_ms) {
-            ExchangeOutcome::Pending => {}
+        let mut action = match uart.poll(&mut port, &mut frame, now_ms) {
+            ExchangeOutcome::Pending => AppAction::Continue,
             ExchangeOutcome::Frame { kind, len } => {
-                action = app.observe_frame(kind, frame.get(..usize::from(len)), &mut platform);
+                app.observe_frame(kind, frame.get(..usize::from(len)), &mut platform)
             }
-            ExchangeOutcome::Timeout { kind } => {
-                action = app.observe_frame(kind, None, &mut platform);
-            }
-        }
+            ExchangeOutcome::Timeout { kind } => app.observe_frame(kind, None, &mut platform),
+        };
 
         if action == AppAction::Continue && platform.tick.tick() {
             now_ms = now_ms.wrapping_add(1);

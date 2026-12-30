@@ -6,9 +6,12 @@ mod tests;
 
 use core::num::NonZeroU8;
 
-pub use color::{BAR_PIXELS, fill_bar, hsv_to_rgb, rem_by_10, scale_pct_to_u8, scale_u8, tri_wave};
-use color::{ceil_div_by_10, rem_by_6};
-pub(crate) use color::{div_by_10, fill_range};
+pub(crate) use color::div_by_10;
+use color::rem_by_6;
+pub use color::{
+    BAR_PIXELS, ceil_div_by_10, fill_bar, fill_range, hsv_to_rgb, rem_by_10, scale_pct_to_u8,
+    scale_u8, tri_wave,
+};
 
 vesc_protocol::wire_enum! {
     /// Selectable bar animation.
@@ -124,8 +127,10 @@ const fn bar_pos(position: u8, flip_bar: bool) -> u8 {
 }
 
 // Shared half-range pulse curve for charging and handtest-idle overlays.
+/// Pulse `intensity` over `50%..=100%` using a triangle wave.
 #[inline(never)]
-fn pulse_half(intensity: u8, phase: u8) -> u8 {
+#[must_use]
+pub fn pulse_half(intensity: u8, phase: u8) -> u8 {
     scale_u8(intensity, 128 + (tri_wave(phase) >> 1))
 }
 
@@ -353,12 +358,14 @@ fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) 
 }
 
 impl Animator {
-    /// Create a new animation state.
+    const RNG_SEED: u16 = 0xace1;
+
+    /// Create a new animation state (all-zero representation, XOR-seeded with `0xace1`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
             phase: 0,
-            random: 0xace1,
+            random: 0,
         }
     }
 
@@ -370,11 +377,11 @@ impl Animator {
 
     #[inline(always)]
     fn next_random(&mut self) {
-        let mut x = self.random;
+        let mut x = self.random ^ Self::RNG_SEED;
         x ^= x << 7;
         x ^= x >> 9;
         x ^= x << 8;
-        self.random = x;
+        self.random = x ^ Self::RNG_SEED;
     }
 
     /// Advance the animation without drawing a bar hidden by a higher priority scene.
@@ -424,7 +431,7 @@ impl Animator {
         };
         let packed = u32::from_le_bytes([
             phase,
-            self.random.to_le_bytes()[0],
+            (self.random ^ Self::RNG_SEED).to_le_bytes()[0],
             intensity,
             u8::from(flip_bar),
         ]);

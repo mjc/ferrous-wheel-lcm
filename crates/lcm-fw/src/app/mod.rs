@@ -351,7 +351,7 @@ impl App {
         }
         match evidence {
             None => {
-                let safe = self.telemetry.fresh_input().access.allows_parked_actions();
+                let safe = self.telemetry.fresh_input().allows_parked_actions();
                 let _ = self.idle.observe_imu_slot(pressed, safe);
             }
             Some(ev) => {
@@ -376,7 +376,6 @@ impl App {
         uart_idle: Option<UartIdle<'_, PollKind>>,
     ) -> AppAction {
         platform.pet_watchdog();
-        self.telemetry.tick_comm_ms(1);
 
         let raw_pressed = platform.button_pressed();
         if !raw_pressed {
@@ -387,7 +386,7 @@ impl App {
 
         if self
             .shutdown
-            .immediate_fault_kill(sample.pressed, input.fault)
+            .immediate_fault_kill(sample.pressed, input.fault())
         {
             return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
         }
@@ -473,7 +472,7 @@ impl App {
         let sample = self.button.sample(pressed);
         let input = self.telemetry.fresh_input();
 
-        if self.shutdown.immediate_fault_kill(pressed, input.fault) {
+        if self.shutdown.immediate_fault_kill(pressed, input.fault()) {
             return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
         }
         let ext_active = self.bms.tick_external_shutdown_ms(dt_ms);
@@ -524,7 +523,7 @@ impl App {
             return;
         }
         let input = self.telemetry.fresh_input();
-        if input.control_pads.is_none() {
+        if input.control_pads().is_none() {
             if self.telemetry.current_ref().is_some() {
                 self.boot_batt_announced = true;
             }
@@ -532,7 +531,7 @@ impl App {
         }
         if let Some(pct) = self.lighting.battery_soc().percent() {
             self.boot_batt_announced = true;
-            if !self.menu.is_active() && !input.locked && !input.fault {
+            if !self.menu.is_active() && !input.locked() && !input.fault() {
                 self.buzzer.trigger_preset_beeps(battery_pips(pct));
             }
         }
@@ -541,7 +540,7 @@ impl App {
     #[inline(always)]
     fn lighting_flags(&self, ext_active: bool, input: FreshInput) -> u8 {
         let mut flags = self.imu.light_flags();
-        if input.access.allows_parked_actions() {
+        if input.allows_parked_actions() {
             flags |= LIGHT_SAFE;
         }
         if ext_active {
@@ -626,8 +625,8 @@ impl App {
             duty,
             duty_alert_pct: self.store.prefs.duty_alert_pct,
             flywheel_active: self.telemetry.is_flywheel(),
-            fault_active: input.fault,
-            lock_alarm_active: input.locked && (pressed || !input.pads.is_clear()),
+            fault_active: input.fault(),
+            lock_alarm_active: input.locked() && (pressed || !input.pads().is_clear()),
             force_unmuted,
             muted: !self.store.prefs.enable_beep(),
             trigger: tone,
@@ -647,7 +646,7 @@ impl App {
 
     #[inline(never)]
     fn handle_button_and_slots(&mut self, sample: ButtonSample, input: FreshInput, dt_ms: u16) {
-        if input.locked {
+        if input.locked() {
             if sample.click != 0 {
                 self.pending_tone = Some(ToneId::LockInhibited);
             }
@@ -655,86 +654,91 @@ impl App {
             return;
         }
 
+        let mut pips: u8 = 0;
         let click = sample.click;
         if click != 0 {
-            let Some(pads) = input.control_pads else {
+            let Some(pads) = input.control_pads() else {
                 self.menu.close();
                 return;
             };
             if self.menu.is_active() && click == 1 {
                 self.button.reset_chain();
                 match self.menu.step_next(pads) {
-                    Some(beeps) => self.buzzer.trigger_preset_beeps(beeps),
+                    Some(beeps) => pips = beeps,
                     None => self.pending_tone = Some(ToneId::Ack),
                 }
-                return;
-            }
-            let slot = match click {
-                1 | 2 => {
-                    let on = self.store.prefs.toggle_flag(Preferences::FLAG_HEADLIGHTS);
-                    self.store.prefs.set_flag(Preferences::FLAG_STATUS_LEDS, on);
-                    self.store.mark_dirty();
-                    if click == 1 {
-                        self.lighting.trigger_toggle_flash(on);
-                        if !on && let Some(pct) = self.lighting.battery_soc().percent() {
-                            self.buzzer.trigger_preset_beeps(battery_pips(pct));
+            } else {
+                let slot = match click {
+                    1 | 2 => {
+                        let on = self.store.prefs.toggle_flag(Preferences::FLAG_HEADLIGHTS);
+                        self.store.prefs.set_flag(Preferences::FLAG_STATUS_LEDS, on);
+                        self.store.mark_dirty();
+                        if click == 1 {
+                            self.lighting.trigger_toggle_flash(on);
+                            if !on && let Some(pct) = self.lighting.battery_soc().percent() {
+                                pips = battery_pips(pct);
+                            } else {
+                                self.pending_tone = Some(ToneId::Ack);
+                            }
+                            None
                         } else {
-                            self.pending_tone = Some(ToneId::Ack);
+                            self.lighting.clear_toggle_flash();
+                            Some(SettingSlot::Brightness)
                         }
-                        return;
                     }
-                    self.lighting.clear_toggle_flash();
-                    SettingSlot::Brightness
-                }
-                3 | 4 => {
-                    let on = self.store.prefs.toggle_flag(Preferences::FLAG_BEEP);
-                    self.store.mark_dirty();
-                    if click == 3 {
-                        self.menu.close();
-                        self.pending_tone = Some(if on { ToneId::MuteOff } else { ToneId::MuteOn });
-                        return;
+                    3 | 4 => {
+                        let on = self.store.prefs.toggle_flag(Preferences::FLAG_BEEP);
+                        self.store.mark_dirty();
+                        if click == 3 {
+                            self.menu.close();
+                            self.pending_tone =
+                                Some(if on { ToneId::MuteOff } else { ToneId::MuteOn });
+                            None
+                        } else {
+                            Some(SettingSlot::BarLook)
+                        }
                     }
-                    SettingSlot::BarLook
+                    5 => Some(SettingSlot::DutyAlarm),
+                    6 => Some(SettingSlot::IdleTimeout),
+                    _ => {
+                        self.pending_tone = Some(ToneId::Nack);
+                        None
+                    }
+                };
+                if let Some(slot) = slot {
+                    pips = self.menu.open(slot, pads);
+                    self.idle.pause_for_config();
                 }
-                5 => SettingSlot::DutyAlarm,
-                6 => SettingSlot::IdleTimeout,
-                _ => {
-                    self.pending_tone = Some(ToneId::Nack);
-                    return;
+            }
+        } else if self.menu.is_active() {
+            let (dirty, cue) = self
+                .menu
+                .update(&mut self.store.prefs, input.control_pads(), dt_ms);
+            if dirty {
+                self.store.mark_dirty();
+                if self.menu.active_slot() == Some(SettingSlot::Brightness) {
+                    self.lighting
+                        .set_local_headlight(self.store.prefs.headlight_brightness);
                 }
-            };
-            let beeps = self.menu.open(slot, pads);
-            self.idle.pause_for_config();
-            self.buzzer.trigger_preset_beeps(beeps);
-            return;
+            }
+            let raw_cue = cue.raw();
+            if raw_cue != 0 {
+                const CUE_TONES: [ToneId; 4] = [
+                    ToneId::MenuTick,
+                    ToneId::MenuConfirm,
+                    ToneId::Nack,
+                    ToneId::Ack,
+                ];
+                if raw_cue <= 4 {
+                    pips = raw_cue;
+                } else {
+                    self.pending_tone = CUE_TONES.get(usize::from(raw_cue - 5)).copied();
+                }
+            }
         }
 
-        if !self.menu.is_active() {
-            return;
-        }
-        let (dirty, cue) = self
-            .menu
-            .update(&mut self.store.prefs, input.control_pads, dt_ms);
-        if dirty {
-            self.store.mark_dirty();
-            if self.menu.active_slot() == Some(SettingSlot::Brightness) {
-                self.lighting
-                    .set_local_headlight(self.store.prefs.headlight_brightness);
-            }
-        }
-        let raw_cue = cue.raw();
-        if raw_cue != 0 {
-            const CUE_TONES: [ToneId; 4] = [
-                ToneId::MenuTick,
-                ToneId::MenuConfirm,
-                ToneId::Nack,
-                ToneId::Ack,
-            ];
-            if raw_cue <= 4 {
-                self.buzzer.trigger_preset_beeps(raw_cue);
-            } else {
-                self.pending_tone = CUE_TONES.get(usize::from(raw_cue - 5)).copied();
-            }
+        if pips != 0 {
+            self.buzzer.trigger_preset_beeps(pips);
         }
     }
 }

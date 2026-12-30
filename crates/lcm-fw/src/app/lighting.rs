@@ -1,13 +1,14 @@
-//! Lighting state, 4-factor headlight ramping, scene selection, live slot previews,
+//! Lighting state, 4-factor headlight ramping, register-packed single-pass scene painter,
 //! fade-to-black transitions, and startup/charging/flywheel/handtest policies.
 
+use core::num::NonZeroU32;
 #[cfg(test)]
 use lcm_core::LcmBrightness;
 use lcm_core::{
     Display, FootpadState, Headlight, HeadlightDir, Motion, Percent, Source, Telemetry,
     anim::{
-        Animator, BAR_PIXELS, Effect, decay_pixels, fill_bar, hsv_to_rgb, rem_by_10,
-        render_toggle_flash, solid_bar,
+        Animator, BAR_PIXELS, Effect, ceil_div_by_10, decay_pixels, fill_range, hsv_to_rgb,
+        pulse_half, rem_by_10, scale_u8, tri_wave,
     },
     battery::{BatteryAlert, BatterySoc},
     fader::{BrightnessTracker, HeadlightFader, HeadlightMode},
@@ -32,11 +33,10 @@ const LOCK_BREATHE_INTENSITY: u8 = 96;
 const HIGH_DUTY_DISPLAY_PCT: u8 = 70;
 /// Minimum red intensity for `CriticalBattery` pulse so 0% never goes black.
 const CRITICAL_MIN_INTENSITY: u8 = 64;
+const SLOT_INTENSITY: u8 = 200;
+const PRESET_BAR_COUNTS: [u8; 4] = [2, 4, 7, 10];
 
 /// Bitmask flags carried inside [`LightingInput::flags`].
-///
-/// Bits `0..=2` intentionally match [`lcm_core::imu::ImuFlags`] so `App::tick_1ms`
-/// forwards all three IMU flags in a single `ldrb` + `ands #7`.
 pub(super) const LIGHT_IMU_LIFTED: u8 = lcm_core::imu::ImuFlags::LIFTED;
 pub(super) const LIGHT_IMU_ROLLED: u8 = lcm_core::imu::ImuFlags::SIDE_ROLL;
 pub(super) const LIGHT_ROLL_NEG: u8 = lcm_core::imu::ImuFlags::ROLL_NEGATIVE;
@@ -63,16 +63,35 @@ impl LightingInput<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OverlayKind {
-    None,
-    ExternalShutdown,
-    ShutdownFlash,
-    Slot,
-    ToggleFlash,
-    Handtest,
-    CommFault,
-    Fault,
+/// One-register (`NonZeroU32`) spanned bar fill: `[r, g, b, end + 1]`.
+///
+/// Using `NonZeroU32` lets `Option<PackedSpan>` return in a single ARM `r0`
+/// register with zero stack `sret` spills (`0` = scene already painted).
+#[derive(Clone, Copy)]
+struct PackedSpan(NonZeroU32);
+
+const _: () = assert!(core::mem::size_of::<Option<PackedSpan>>() == 4);
+
+impl PackedSpan {
+    #[inline(always)]
+    const fn solid(rgb: [u8; 3]) -> Option<Self> {
+        Self::bar(10, rgb)
+    }
+
+    #[inline(always)]
+    const fn bar(end: u8, rgb: [u8; 3]) -> Option<Self> {
+        let raw = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], end.wrapping_add(1)]);
+        match NonZeroU32::new(raw) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[inline(always)]
+    fn paint(self, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
+        let [r, g, b, end_plus_1] = self.0.get().to_le_bytes();
+        fill_range(pixels, 0, end_plus_1.wrapping_sub(1), [r, g, b]);
+    }
 }
 
 /// Owns display history, pixel animator, 4-factor headlight fader, per-channel
@@ -84,7 +103,7 @@ pub(super) struct Lighting {
     brightness: BrightnessTracker,
     battery: BatterySoc,
     display_dir: Option<HeadlightDir>,
-    boot_ms_left: u16,
+    boot_ms_elapsed: u16,
     toggle_flash_ms: u16,
     low_batt_timer_ms: u16,
     toggle_flash_enabled: bool,
@@ -100,7 +119,7 @@ impl Lighting {
             brightness: BrightnessTracker::new(),
             battery: BatterySoc::UNKNOWN,
             display_dir: None,
-            boot_ms_left: BOOT_ANIM_MS,
+            boot_ms_elapsed: 0,
             toggle_flash_ms: 0,
             low_batt_timer_ms: 0,
             toggle_flash_enabled: false,
@@ -130,7 +149,7 @@ impl Lighting {
     }
 
     pub(super) fn clear_and_show<P: Platform>(&mut self, platform: &mut P) {
-        solid_bar(&mut self.pixels, [0; 3]);
+        fill_range(&mut self.pixels, 0, 0, [0; 3]);
         platform.show_pixels(&self.pixels);
     }
 
@@ -162,13 +181,11 @@ impl Lighting {
                 .effective_headlight(input.prefs.headlight_brightness, safe);
 
             let headlight = if preview_hl {
-                // Brightness slot forces headlights ON at the active level for live preview.
                 Headlight::forward(percent)
             } else if !enabled
                 || (safe && input.flag(LIGHT_IMU_LIFTED))
                 || (t.is_flywheel() && t.pads.is_clear())
             {
-                // Surfdado: flywheel mode suppresses headlights unless pads are pressed.
                 Headlight::OFF
             } else {
                 match display_dir {
@@ -210,13 +227,12 @@ impl Lighting {
     ) {
         self.toggle_flash_ms = self.toggle_flash_ms.saturating_sub(input.dt_ms);
 
-        if let (Some(t), Some(_)) = (input.telemetry, self.display_dir) {
+        let span = if let (Some(t), Some(_)) = (input.telemetry, self.display_dir) {
             let status_pct = self
                 .brightness
                 .effective_status(input.prefs.status_brightness);
             let status_intensity = scale_pct_to_u8(status_pct.get());
 
-            // Track 10 s low-battery (< 10%) flash timer while parked once SoC is known.
             let is_low_batt = self.battery.percent().is_some_and(|p| p.get() < 10);
             if input.flag(LIGHT_SAFE) && is_low_batt {
                 let next = self.low_batt_timer_ms.wrapping_add(input.dt_ms);
@@ -230,13 +246,20 @@ impl Lighting {
                 self.low_batt_timer_ms = 0;
             }
 
-            let overlay = self.select_overlay(t, input);
-            self.render_base_or_advance(t, input, status_intensity, overlay != OverlayKind::None);
-            self.render_overlay(overlay, t, input, status_intensity);
+            let has_overlay = self.has_overlay(t, input);
+            let base_span = self.render_base_or_advance(t, input, status_intensity, has_overlay);
+            if has_overlay {
+                self.render_overlay(t, input, status_intensity)
+            } else {
+                base_span
+            }
         } else if input.flag(LIGHT_EXT_SHUTDOWN) {
-            render_external_shutdown(input.phase, &mut self.pixels);
+            ext_shutdown_span(input.phase)
         } else {
-            render_comm_or_off(input.flag(LIGHT_COMM_FAULT), input.phase, &mut self.pixels);
+            comm_or_off_span(input.flag(LIGHT_COMM_FAULT), input.phase)
+        };
+        if let Some(s) = span {
+            s.paint(&mut self.pixels);
         }
         platform.show_pixels(&self.pixels);
     }
@@ -248,8 +271,21 @@ impl Lighting {
         self.render_pixels(platform, &input);
     }
 
-    /// Render the highest-priority base scene, or when an overlay hides the bar,
-    /// advance the underlying effect animator without drawing.
+    #[inline(always)]
+    fn has_overlay(&self, t: &Telemetry, input: &LightingInput<'_>) -> bool {
+        let handtest = match t.source {
+            Source::Refloat { handtest, .. } => handtest,
+            Source::Vesc => false,
+        };
+        input.flag(LIGHT_EXT_SHUTDOWN)
+            || (input.mode == IdleMode::ShuttingDown && input.phase & 4 == 0)
+            || input.active_slot.is_some()
+            || self.toggle_flash_ms != 0
+            || handtest
+            || input.flag(LIGHT_COMM_FAULT)
+            || t.fault.is_some()
+    }
+
     #[inline(never)]
     fn render_base_or_advance(
         &mut self,
@@ -257,44 +293,54 @@ impl Lighting {
         input: &LightingInput<'_>,
         status_intensity: u8,
         overlay_active: bool,
-    ) {
+    ) -> Option<PackedSpan> {
         if !input.flag(LIGHT_SAFE)
             || input.active_slot.is_some()
             || input.charge_state != ChargeState::None
         {
-            self.boot_ms_left = 0;
+            self.boot_ms_elapsed = BOOT_ANIM_MS;
         }
-        let boot_active = self.boot_ms_left != 0 && input.flag(LIGHT_SAFE);
+        let boot_active = self.boot_ms_elapsed < BOOT_ANIM_MS && input.flag(LIGHT_SAFE);
         if overlay_active {
-            self.boot_ms_left = 0;
+            self.boot_ms_elapsed = BOOT_ANIM_MS;
         }
 
         if input.charge_state != ChargeState::None {
-            if !overlay_active {
-                let intensity = status_intensity.max(128);
-                if input.charge_state == ChargeState::Full {
-                    self.animator
-                        .render_fully_charged(intensity, &mut self.pixels);
-                } else {
-                    let pct = self
-                        .battery
-                        .percent()
-                        .unwrap_or(const { Percent::try_new(10).unwrap() });
-                    self.animator
-                        .render_charging(pct, input.phase, intensity, &mut self.pixels);
-                }
+            if overlay_active {
+                return None;
             }
-            return;
+            let intensity = status_intensity.max(128);
+            return if input.charge_state == ChargeState::Full {
+                PackedSpan::solid([
+                    scale_u8(50, intensity),
+                    scale_u8(150, intensity),
+                    scale_u8(50, intensity),
+                ])
+            } else {
+                let bounded = self
+                    .battery
+                    .percent()
+                    .unwrap_or(const { Percent::try_new(10).unwrap() })
+                    .get();
+                let pulse = pulse_half(intensity, input.phase);
+                let rgb = if bounded < 20 {
+                    [pulse, 0, 0]
+                } else if bounded < 50 {
+                    [pulse, pulse >> 1, 0]
+                } else {
+                    [0, pulse, 0]
+                };
+                PackedSpan::bar(ceil_div_by_10(bounded), rgb)
+            };
         }
         if t.is_flywheel() {
             if !overlay_active {
                 self.animator
                     .render_flywheel(status_intensity.max(64), &mut self.pixels);
             }
-            return;
+            return None;
         }
 
-        // High riding duty (>= 70%) beats CriticalBattery so rider never loses duty warning.
         let duty_alarm_pct = if input.prefs.enable_duty_alerts() {
             input.prefs.duty_alert_pct.get()
         } else {
@@ -308,35 +354,37 @@ impl Lighting {
         let mut draw_off = false;
         if !high_duty {
             if self.battery.alert() == BatteryAlert::Critical {
-                self.boot_ms_left = 0;
-                if !overlay_active {
-                    self.animator.render_critical_battery_pulse(
-                        input.phase,
-                        status_intensity.max(CRITICAL_MIN_INTENSITY),
-                        &mut self.pixels,
-                    );
+                self.boot_ms_elapsed = BOOT_ANIM_MS;
+                if overlay_active {
+                    return None;
                 }
-                return;
+                let intensity = status_intensity.max(CRITICAL_MIN_INTENSITY);
+                let pulse = scale_u8(intensity, 26 + scale_u8(229, tri_wave(input.phase)));
+                return PackedSpan::solid([pulse, 0, 0]);
             }
             if self.low_batt_timer_ms >= LOW_BATT_FLASH_INTERVAL_MS {
-                if !overlay_active {
-                    solid_bar(&mut self.pixels, [255, 20, 20]);
-                }
-                return;
+                return if overlay_active {
+                    None
+                } else {
+                    PackedSpan::solid([255, 20, 20])
+                };
             }
             let effect_params = if is_disabled_refloat(t) {
-                self.boot_ms_left = 0;
+                self.boot_ms_elapsed = BOOT_ANIM_MS;
                 Some((Effect::Breathe, 0, LOCK_BREATHE_INTENSITY, false))
             } else if t.pads != FootpadState::None {
-                self.boot_ms_left = 0;
+                self.boot_ms_elapsed = BOOT_ANIM_MS;
                 None
             } else if !input.prefs.enable_status_leds() {
-                self.boot_ms_left = 0;
+                self.boot_ms_elapsed = BOOT_ANIM_MS;
                 draw_off = true;
                 None
             } else {
                 if boot_active {
-                    self.boot_ms_left = self.boot_ms_left.saturating_sub(input.dt_ms);
+                    self.boot_ms_elapsed = self
+                        .boot_ms_elapsed
+                        .saturating_add(input.dt_ms)
+                        .min(BOOT_ANIM_MS);
                 }
                 let slot = if input.mode == IdleMode::Dozing {
                     AnimSlot::Doze
@@ -375,98 +423,95 @@ impl Lighting {
                         &mut self.pixels,
                     );
                 }
-                return;
+                return None;
             }
         }
 
         if overlay_active {
-            return;
+            return None;
         }
         if draw_off {
             decay_pixels(&mut self.pixels);
-        } else {
-            let soc = self.battery.percent();
-            if soc.is_some() || high_duty || !t.pads.is_clear() {
-                let pad_rgb = (input.prefs.personal_color_hue != 0)
-                    .then(|| hsv_to_rgb(input.prefs.personal_color_hue, status_intensity));
-                Display::status_bar_with_options(
-                    soc.unwrap_or(Percent::MAX),
-                    t,
-                    status_intensity,
-                    duty_alarm_pct,
-                    pad_rgb,
-                    soc.is_some(),
-                    &mut self.pixels,
-                );
-            } else {
-                solid_bar(&mut self.pixels, [0; 3]);
-            }
+            return None;
         }
-    }
-
-    fn select_overlay(&self, t: &Telemetry, input: &LightingInput<'_>) -> OverlayKind {
-        if input.flag(LIGHT_EXT_SHUTDOWN) {
-            OverlayKind::ExternalShutdown
-        } else if input.mode == IdleMode::ShuttingDown && input.phase & 4 == 0 {
-            OverlayKind::ShutdownFlash
-        } else if input.active_slot.is_some() {
-            OverlayKind::Slot
-        } else if self.toggle_flash_ms != 0 {
-            OverlayKind::ToggleFlash
-        } else if let Source::Refloat { handtest: true, .. } = t.source {
-            OverlayKind::Handtest
-        } else if input.flag(LIGHT_COMM_FAULT) {
-            OverlayKind::CommFault
-        } else if t.fault.is_some() {
-            OverlayKind::Fault
+        let soc = self.battery.percent();
+        if soc.is_some() || high_duty || !t.pads.is_clear() {
+            let pad_rgb = (input.prefs.personal_color_hue != 0)
+                .then(|| hsv_to_rgb(input.prefs.personal_color_hue, status_intensity));
+            Display::status_bar_with_options(
+                soc.unwrap_or(Percent::MAX),
+                t,
+                status_intensity,
+                duty_alarm_pct,
+                pad_rgb,
+                soc.is_some(),
+                &mut self.pixels,
+            );
+            None
         } else {
-            OverlayKind::None
+            PackedSpan::bar(0, [0; 3])
         }
     }
 
     #[inline(never)]
     fn render_overlay(
         &mut self,
-        kind: OverlayKind,
         t: &Telemetry,
         input: &LightingInput<'_>,
         status_intensity: u8,
-    ) {
-        match kind {
-            OverlayKind::None => {}
-            OverlayKind::ExternalShutdown => {
-                render_external_shutdown(input.phase, &mut self.pixels);
-            }
-            OverlayKind::ShutdownFlash => solid_bar(&mut self.pixels, [255, 0, 0]),
-            OverlayKind::Slot => {
-                if let Some(slot) = input.active_slot {
-                    render_slot_preview(&mut self.animator, slot, input.prefs, &mut self.pixels);
+    ) -> Option<PackedSpan> {
+        if input.flag(LIGHT_EXT_SHUTDOWN) {
+            ext_shutdown_span(input.phase)
+        } else if input.mode == IdleMode::ShuttingDown && input.phase & 4 == 0 {
+            PackedSpan::solid([255, 0, 0])
+        } else if let Some(slot) = input.active_slot {
+            match slot {
+                SettingSlot::Brightness => {
+                    let count = match PRESET_BAR_COUNTS
+                        .get(usize::from(input.prefs.headlight_preset.id()))
+                    {
+                        Some(&c) => c,
+                        None => 10,
+                    };
+                    PackedSpan::bar(count, [SLOT_INTENSITY; 3])
+                }
+                SettingSlot::BarLook => {
+                    self.animator.render_effect(
+                        input.prefs.animation(AnimSlot::Idle),
+                        input.prefs.personal_color_hue,
+                        SLOT_INTENSITY,
+                        &mut self.pixels,
+                    );
+                    None
+                }
+                SettingSlot::DutyAlarm => {
+                    PackedSpan::bar(7 + input.prefs.duty_alert_pct.stop_index(), [255, 0, 0])
+                }
+                SettingSlot::IdleTimeout => {
+                    toggle_span(input.prefs.idle_timeout_enabled(), SLOT_INTENSITY)
                 }
             }
-            OverlayKind::ToggleFlash => {
-                let intensity = vesc_math::scale_ratio_floor::<255, 500, 500>(u32::from(
-                    self.toggle_flash_ms.min(TOGGLE_FLASH_MS),
-                ))
-                .to_le_bytes()[0];
-                render_toggle_flash(self.toggle_flash_enabled, intensity, &mut self.pixels);
-            }
-            OverlayKind::Handtest => {
-                self.animator.render_handtest_idle(
-                    t.pads,
-                    input.phase,
-                    status_intensity.max(128),
-                    &mut self.pixels,
-                );
-            }
-            OverlayKind::CommFault => {
-                render_comm_or_off(true, input.phase, &mut self.pixels);
-            }
-            OverlayKind::Fault => {
-                if let Some(code) = t.fault {
-                    self.animator
-                        .render_fault_bar(code, input.phase, 255, &mut self.pixels);
-                }
-            }
+        } else if self.toggle_flash_ms != 0 {
+            let intensity = vesc_math::scale_ratio_floor::<255, 500, 500>(u32::from(
+                self.toggle_flash_ms.min(TOGGLE_FLASH_MS),
+            ))
+            .to_le_bytes()[0];
+            toggle_span(self.toggle_flash_enabled, intensity)
+        } else if let Source::Refloat { handtest: true, .. } = t.source {
+            self.animator.render_handtest_idle(
+                t.pads,
+                input.phase,
+                status_intensity.max(128),
+                &mut self.pixels,
+            );
+            None
+        } else if input.flag(LIGHT_COMM_FAULT) {
+            comm_or_off_span(true, input.phase)
+        } else if let Some(code) = t.fault {
+            let blink = (input.phase >> 5) & 1 == 0;
+            PackedSpan::bar(code.get().min(10), [if blink { 255 } else { 63 }, 0, 0])
+        } else {
+            None
         }
     }
 
@@ -491,48 +536,24 @@ impl Lighting {
     }
 }
 
-fn render_external_shutdown(phase: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-    fill_bar(pixels, 10 - rem_by_10(phase >> 3), [255, 0, 0]);
+const fn toggle_span(enabled: bool, intensity: u8) -> Option<PackedSpan> {
+    PackedSpan::solid(if enabled {
+        [0, intensity, 0]
+    } else {
+        [intensity, 0, 0]
+    })
 }
 
-fn render_comm_or_off(comm_fault: bool, phase: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-    solid_bar(
-        pixels,
-        if comm_fault && (phase >> 3) & 1 == 0 {
-            [255, 0, 255]
-        } else {
-            [0; 3]
-        },
-    );
+fn ext_shutdown_span(phase: u8) -> Option<PackedSpan> {
+    PackedSpan::bar(10 - rem_by_10(phase >> 3), [255, 0, 0])
 }
 
-#[inline(never)]
-fn render_slot_preview(
-    animator: &mut Animator,
-    slot: SettingSlot,
-    prefs: &Preferences,
-    pixels: &mut [[u8; 3]; BAR_PIXELS],
-) {
-    const SLOT_INTENSITY: u8 = 200;
-    match slot {
-        SettingSlot::Brightness => {
-            animator.render_preset_preview(prefs.headlight_preset, SLOT_INTENSITY, pixels);
-        }
-        SettingSlot::BarLook => {
-            animator.render_effect(
-                prefs.animation(AnimSlot::Idle),
-                prefs.personal_color_hue,
-                SLOT_INTENSITY,
-                pixels,
-            );
-        }
-        SettingSlot::DutyAlarm => {
-            fill_bar(pixels, 7 + prefs.duty_alert_pct.stop_index(), [255, 0, 0]);
-        }
-        SettingSlot::IdleTimeout => {
-            render_toggle_flash(prefs.idle_timeout_enabled(), SLOT_INTENSITY, pixels);
-        }
-    }
+const fn comm_or_off_span(comm_fault: bool, phase: u8) -> Option<PackedSpan> {
+    PackedSpan::solid(if comm_fault && (phase >> 3) & 1 == 0 {
+        [255, 0, 255]
+    } else {
+        [0; 3]
+    })
 }
 
 #[inline(always)]

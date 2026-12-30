@@ -171,9 +171,9 @@ fn initial_state_is_unavailable_and_blocks_ota() {
     assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
 
     let input = tracker.fresh_input();
-    assert_eq!(input.access, TelemetryAccess::Unsafe);
-    assert!(!input.locked);
-    assert!(!input.fault);
+    assert_eq!(input.access(), TelemetryAccess::Unsafe);
+    assert!(!input.locked());
+    assert!(!input.fault());
 }
 
 #[test]
@@ -198,11 +198,11 @@ fn fresh_input_maps_parked_pads_riding_and_fault_while_ignoring_opaque_relay() {
 
     let input = tracker.fresh_input();
     assert_eq!(
-        input.access,
+        input.access(),
         TelemetryAccess::Stationary(FootpadState::None)
     );
-    assert!(!input.locked);
-    assert!(!input.fault);
+    assert!(!input.locked());
+    assert!(!input.fault());
 
     for pad_state in [FootpadState::Left, FootpadState::Right, FootpadState::Both] {
         let payload = pads_payload(pad_state);
@@ -211,9 +211,9 @@ fn fresh_input_maps_parked_pads_riding_and_fault_while_ignoring_opaque_relay() {
             ShutdownEvidence::Unsafe
         );
         let input = tracker.fresh_input();
-        assert_eq!(input.access, TelemetryAccess::Stationary(pad_state));
-        assert!(!input.locked);
-        assert!(!input.fault);
+        assert_eq!(input.access(), TelemetryAccess::Stationary(pad_state));
+        assert!(!input.locked());
+        assert!(!input.fault());
         assert!(!tracker.allows_enter_ota());
     }
 
@@ -223,9 +223,9 @@ fn fresh_input_maps_parked_pads_riding_and_fault_while_ignoring_opaque_relay() {
         ShutdownEvidence::Unsafe
     );
     let input = tracker.fresh_input();
-    assert_eq!(input.access, TelemetryAccess::Unsafe);
-    assert!(!input.locked);
-    assert!(input.fault);
+    assert_eq!(input.access(), TelemetryAccess::Unsafe);
+    assert!(!input.locked());
+    assert!(input.fault());
     assert!(!tracker.allows_enter_ota());
 }
 
@@ -241,8 +241,8 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
         ShutdownEvidence::Unsafe
     );
     let input = tracker.fresh_input();
-    assert_eq!(input.access, TelemetryAccess::Unsafe);
-    assert!(!input.locked);
+    assert_eq!(input.access(), TelemetryAccess::Unsafe);
+    assert!(!input.locked());
     assert!(!tracker.allows_enter_ota());
 
     // Active Refloat sample carrying RefloatState::Disabled reports locked=true.
@@ -260,9 +260,9 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
         }
     );
     let input = tracker.fresh_input();
-    assert!(input.locked);
+    assert!(input.locked());
     assert_eq!(
-        input.access,
+        input.access(),
         if expected_parked {
             TelemetryAccess::Stationary(FootpadState::None)
         } else {
@@ -338,9 +338,9 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     assert_eq!(sample.source, Source::Vesc);
     assert_eq!(sample.fault, NonZeroU8::new(3));
     let input = tracker.fresh_input();
-    assert_eq!(input.access, TelemetryAccess::Unsafe);
-    assert!(!input.locked);
-    assert!(input.fault);
+    assert_eq!(input.access(), TelemetryAccess::Unsafe);
+    assert!(!input.locked());
+    assert!(input.fault());
     // Stationary VESC fallback allows manual shutdown (Missing) while blocking OTA.
     assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
     assert!(!tracker.allows_enter_ota());
@@ -364,9 +364,9 @@ fn stale_expiry_retains_cached_until_timeout_and_never_wraps() {
     assert_eq!(tracker.current(), expected);
 
     let input = tracker.fresh_input();
-    assert_eq!(input.access, TelemetryAccess::Unsafe);
-    assert!(!input.locked);
-    assert!(!input.fault);
+    assert_eq!(input.access(), TelemetryAccess::Unsafe);
+    assert!(!input.locked());
+    assert!(!input.fault());
 
     // Misses #2 through TELEMETRY_STALE_MISSES - 1 retain cached telemetry.
     for _ in 1..usize::from(TELEMETRY_STALE_MISSES - 1) {
