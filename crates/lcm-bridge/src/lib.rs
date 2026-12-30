@@ -6,9 +6,6 @@
 //!
 //! Host commands over `COMM_CUSTOM_APP_DATA`:
 //! - `0x01`: Bridge status + latest valid VESC frame from LCM
-//! - `0x02 <bytes...>`: Queue up to 160 raw bytes for TX on the LCM UART
-//! - `0x03`: Drain up to 192 unread raw RX bytes from the LCM UART
-//! - `0x04`: Reset bridge counters and clear RX/TX buffers
 //! - `0x30` through `0x35` upload, verify, monitor, start and clear firmware updates.
 
 #![no_std]
@@ -40,7 +37,6 @@
 extern crate std;
 
 mod protocol;
-mod ring;
 /// Single-image RAM staging and firmware update UART page serving.
 pub mod staging;
 mod state;
@@ -52,9 +48,9 @@ use vescpkg_rs::prelude::*;
 use vescpkg_rs::{BaudRate, UartDuplexMode, UartSession};
 
 pub use protocol::{
-    CMD_DRAIN_RX, CMD_RESET, CMD_SEND_RAW, CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN,
-    CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, MAX_CAPTURED_FRAME,
-    MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState, RX_RING_CAP, UartStatus, handle_command,
+    CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE,
+    CMD_UPDATE_RESET, CMD_UPDATE_STATUS, MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState,
+    UartStatus, handle_command,
 };
 pub use state::BridgeState;
 use state::TxAction;
@@ -86,18 +82,6 @@ impl LcmBridgeWorker {
             }
         }
         count
-    }
-
-    fn write_uart_and_count(
-        uart: &mut UartSession,
-        ctx: &mut ThreadContext<BridgeState>,
-        bytes: &[u8],
-    ) {
-        if let Ok(written) = uart.write(bytes) {
-            let _ = ctx.with_state_mut(|state| {
-                state.record_tx_bytes(written);
-            });
-        }
     }
 }
 
@@ -169,28 +153,19 @@ impl Worker for LcmBridgeWorker {
                     }
                 }
                 TxAction::Raw { len } => {
-                    if let Some(bytes) = tx_buf.get(..usize::from(len.get())) {
-                        Self::write_uart_and_count(uart, ctx, bytes);
+                    if let Some(bytes) = tx_buf.get(..usize::from(len.get()))
+                        && let Ok(written) = uart.write(bytes)
+                    {
+                        let _ = ctx.with_state_mut(|state| {
+                            state.record_tx_bytes(written);
+                        });
                     }
                 }
                 TxAction::None => {}
             }
         }
 
-        let (raw_action, ota_active) = ctx.with_state_mut(|state| {
-            (
-                state.take_pending_tx_action(&mut tx_buf),
-                state.is_ota_active(),
-            )
-        })?;
-        match raw_action {
-            TxAction::Raw { len } => {
-                if let Some(bytes) = tx_buf.get(..usize::from(len.get())) {
-                    Self::write_uart_and_count(uart, ctx, bytes);
-                }
-            }
-            TxAction::None | TxAction::SendPage { .. } => {}
-        }
+        let ota_active = ctx.with_state_mut(|state| state.is_ota_active())?;
 
         Some(if ota_active {
             OTA_POLL_INTERVAL
@@ -414,73 +389,20 @@ mod tests {
     }
 
     #[test]
-    fn drains_rx_bytes_and_handles_short_reply_buffers() {
-        let mut state = BridgeState::new();
-        let mut ota_reply = [0_u8; MAX_TX_CHUNK];
-        for b in [0x11_u8, 0x22, 0x33] {
-            assert!(!state.push_rx_byte(b, &mut ota_reply));
-        }
-
-        // Reply buffer too short for header must not drop buffered RX bytes.
-        let mut tiny = [0_u8; 1];
-        assert_eq!(handle_command(&mut state, &[CMD_DRAIN_RX], &mut tiny), None);
-
-        let mut reply = [0_u8; MAX_REPLY_LEN];
-        assert_eq!(
-            handle_command(&mut state, &[CMD_DRAIN_RX], &mut reply),
-            Some(5)
-        );
-        assert_eq!(&reply[..5], &[CMD_DRAIN_RX, 3, 0x11, 0x22, 0x33]);
-
-        assert_eq!(
-            handle_command(&mut state, &[CMD_DRAIN_RX], &mut reply),
-            Some(2)
-        );
-        assert_eq!(&reply[..2], &[CMD_DRAIN_RX, 0]);
-    }
-
-    #[test]
-    fn send_raw_reports_busy_and_invalid_lengths_with_0xff() {
-        let mut state = BridgeState::new();
-        let mut reply = [0_u8; MAX_REPLY_LEN];
-
-        // Empty payload rejected.
-        assert_eq!(
-            handle_command(&mut state, &[CMD_SEND_RAW], &mut reply),
-            Some(2)
-        );
-        assert_eq!(&reply[..2], &[CMD_SEND_RAW, 0xff]);
-
-        // First valid chunk accepted, second while pending rejected.
-        assert_eq!(
-            handle_command(&mut state, &[CMD_SEND_RAW, 0xaa, 0xbb], &mut reply),
-            Some(2)
-        );
-        assert_eq!(&reply[..2], &[CMD_SEND_RAW, 2]);
-        assert_eq!(
-            handle_command(&mut state, &[CMD_SEND_RAW, 0xcc], &mut reply),
-            Some(2)
-        );
-        assert_eq!(&reply[..2], &[CMD_SEND_RAW, 0xff]);
-    }
-
-    #[test]
-    fn queues_tx_bytes_and_runs_in_firmware_test() {
+    fn runs_in_firmware_test_and_dispatches_update_commands() {
         let fw = FirmwareTest::new();
         let pkg = fw.start_package::<LcmBridgePackage>().unwrap();
 
-        let ack = pkg
-            .dispatch_app_data(&[CMD_SEND_RAW, 0x02, 0x01, 0xaa])
-            .unwrap();
-        assert_eq!(ack.as_bytes(), Some(&[CMD_SEND_RAW, 3][..]));
+        let status = pkg.dispatch_app_data(&[CMD_STATUS]).unwrap();
+        assert_eq!(status.as_bytes().map(<[u8]>::len), Some(15));
 
-        let reset = pkg.dispatch_app_data(&[CMD_RESET]).unwrap();
-        assert_eq!(reset.as_bytes(), Some(&[CMD_RESET, 0][..]));
+        let reset = pkg.dispatch_app_data(&[CMD_UPDATE_RESET]).unwrap();
+        assert_eq!(reset.as_bytes(), Some(&[CMD_UPDATE_RESET, 0][..]));
         assert!(pkg.stop());
     }
 
     #[test]
-    fn golden_vectors_for_diagnostic_commands_with_stale_scratch() {
+    fn golden_vector_for_status_with_stale_scratch() {
         let mut state = BridgeState::new();
         state.set_uart_status(UartStatus::Ready);
         let mut ota_reply = [0_u8; MAX_TX_CHUNK];
@@ -537,52 +459,13 @@ mod tests {
                 frame[7],
             ]
         );
-
-        // 0x02 SEND_RAW
-        assert_eq!(
-            run(&mut state, &[CMD_SEND_RAW, 0xde, 0xad]),
-            [CMD_SEND_RAW, 2]
-        );
-
-        // 0x03 DRAIN_RX
-        let mut expected_drain = std::vec![CMD_DRAIN_RX, 8];
-        expected_drain.extend_from_slice(&frame);
-        assert_eq!(run(&mut state, &[CMD_DRAIN_RX]), expected_drain);
-
-        // 0x04 RESET
-        assert_eq!(run(&mut state, &[CMD_RESET]), [CMD_RESET, 0]);
     }
 
     #[test]
     fn short_reply_buffer_preflights_without_mutating_state() {
         let mut state = BridgeState::new();
-        let mut ota_reply = [0_u8; MAX_TX_CHUNK];
         let mut reply = [0_u8; MAX_REPLY_LEN];
-
-        // Seed RX bytes and counters.
-        for b in [0x01_u8, 0x02, 0x03] {
-            assert!(!state.push_rx_byte(b, &mut ota_reply));
-        }
-
         let mut tiny1 = [0xa5_u8; 1];
-
-        // RESET must not clear counters or RX ring.
-        assert_eq!(handle_command(&mut state, &[CMD_RESET], &mut tiny1), None);
-        assert_eq!(state.status_snapshot().rx_bytes, 3);
-
-        // SEND_RAW must not enqueue pending TX.
-        assert_eq!(
-            handle_command(&mut state, &[CMD_SEND_RAW, 0xaa], &mut tiny1),
-            None
-        );
-        let mut tx = [0_u8; MAX_TX_CHUNK];
-        assert_eq!(state.take_pending_tx(&mut tx), 0);
-
-        // DRAIN_RX must not drain bytes.
-        assert_eq!(
-            handle_command(&mut state, &[CMD_DRAIN_RX], &mut tiny1),
-            None
-        );
 
         // OTA_BEGIN must not transition from Idle to Loading.
         assert_eq!(
@@ -631,13 +514,6 @@ mod tests {
         assert_eq!(handle_command(&mut state, &pkt0, &mut reply), Some(2));
         assert_eq!(handle_command(&mut state, &arm, &mut tiny1), None);
         assert_eq!(state.update_snapshot().state, OtaState::Loading);
-
-        // Verify RX bytes were preserved through the earlier failed DRAIN_RX / RESET.
-        assert_eq!(
-            handle_command(&mut state, &[CMD_DRAIN_RX], &mut reply),
-            Some(5)
-        );
-        assert_eq!(&reply[..5], &[CMD_DRAIN_RX, 3, 0x01, 0x02, 0x03]);
     }
 
     #[test]

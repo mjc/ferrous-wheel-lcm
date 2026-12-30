@@ -29,61 +29,46 @@ pub enum ToneId {
     Shutdown,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Pattern {
-    bits: u16,
-    ticks: u8,
-    critical: bool,
+const CRITICAL_FLAG: u8 = 0x80;
+
+const fn pack_pattern(bits: u16, ticks: u8, critical: bool) -> (u16, u8) {
+    (bits, ticks | if critical { CRITICAL_FLAG } else { 0 })
 }
 
-const fn pattern(id: ToneId) -> Pattern {
-    match id {
-        ToneId::Ack => Pattern {
-            bits: 0b1000_0000_0000_0000,
-            ticks: 5,
-            critical: false,
-        },
-        ToneId::MuteOn => Pattern {
-            bits: 0b1111_0000_0000_0000,
-            ticks: 8,
-            critical: false,
-        },
-        ToneId::MuteOff => Pattern {
-            bits: 0b1000_1111_0000_0000,
-            ticks: 8,
-            critical: false,
-        },
-        ToneId::LockInhibited => Pattern {
-            bits: 0b1010_1010_0000_0000,
-            ticks: 8,
-            critical: false,
-        },
-        ToneId::MenuTick => Pattern {
-            bits: 0b1000_0000_0000_0000,
-            ticks: 3,
-            critical: false,
-        },
-        ToneId::MenuConfirm => Pattern {
-            bits: 0b1100_1111_0000_0000,
-            ticks: 8,
-            critical: false,
-        },
-        ToneId::FactoryReset => Pattern {
-            bits: 0b1111_0011_1100_1111,
-            ticks: 16,
-            critical: true,
-        },
-        ToneId::Fault => Pattern {
-            bits: 0b1111_0000_1111_0000,
-            ticks: 16,
-            critical: true,
-        },
-        ToneId::Shutdown => Pattern {
-            bits: 0b1111_1100_1111_1100,
-            ticks: 16,
-            critical: true,
-        },
-    }
+const PATTERNS: [(u16, u8); 9] = [
+    pack_pattern(0b1000_0000_0000_0000, 5, false), // Ack
+    pack_pattern(0b1111_0000_0000_0000, 8, false), // MuteOn
+    pack_pattern(0b1000_1111_0000_0000, 8, false), // MuteOff
+    pack_pattern(0b1010_1010_0000_0000, 8, false), // LockInhibited
+    pack_pattern(0b1000_0000_0000_0000, 3, false), // MenuTick
+    pack_pattern(0b1100_1111_0000_0000, 8, false), // MenuConfirm
+    pack_pattern(0b1111_0011_1100_1111, 16, true), // FactoryReset
+    pack_pattern(0b1111_0000_1111_0000, 16, true), // Fault
+    pack_pattern(0b1111_1100_1111_1100, 16, true), // Shutdown
+];
+
+const DUTY_TIERS: [(u8, u8); 5] = [
+    (98, 0b1111_1111),
+    (96, 0b1111_1110),
+    (93, 0b1110_1110),
+    (90, 0b1010_1100),
+    (87, 0b1010_0000),
+];
+
+const fn pattern(id: ToneId) -> (u16, u8, bool) {
+    let idx = match id {
+        ToneId::Ack => 0,
+        ToneId::MuteOn => 1,
+        ToneId::MuteOff => 2,
+        ToneId::LockInhibited => 3,
+        ToneId::MenuTick => 4,
+        ToneId::MenuConfirm => 5,
+        ToneId::FactoryReset => 6,
+        ToneId::Fault => 7,
+        ToneId::Shutdown => 8,
+    };
+    let (bits, meta) = PATTERNS[idx];
+    (bits, meta & !CRITICAL_FLAG, meta & CRITICAL_FLAG != 0)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -154,15 +139,15 @@ impl BuzzerEngine {
         let (active_on, active_critical) = match self.playback {
             PlaybackState::Idle => (false, false),
             PlaybackState::Tone { id, tick } => {
-                let p = pattern(id);
-                let on = (p.critical || !muted) && (p.bits & (1_u16 << (15 - tick)) != 0);
+                let (bits, ticks, critical) = pattern(id);
+                let on = (critical || !muted) && (bits & (1_u16 << (15 - tick)) != 0);
                 let next = tick.saturating_add(1);
-                self.playback = if next >= p.ticks {
+                self.playback = if next >= ticks {
                     PlaybackState::Idle
                 } else {
                     PlaybackState::Tone { id, tick: next }
                 };
-                (on, p.critical)
+                (on, critical)
             }
         };
         if active_critical {
@@ -170,19 +155,13 @@ impl BuzzerEngine {
         }
 
         if duty >= duty_alert_pct.get() {
-            let pattern: u8 = if duty >= 98 {
-                0b1111_1111
-            } else if duty >= 96 {
-                0b1111_1110
-            } else if duty >= 93 {
-                0b1110_1110
-            } else if duty >= 90 {
-                0b1010_1100
-            } else if duty >= 87 {
-                0b1010_0000
-            } else {
-                0b1000_0000
-            };
+            let mut pattern = 0b1000_0000_u8;
+            for (threshold, bits) in DUTY_TIERS {
+                if duty >= threshold {
+                    pattern = bits;
+                    break;
+                }
+            }
             let bit = 1_u8 << (7 - (self.duty_phase & 0x07));
             self.duty_phase = self.duty_phase.wrapping_add(1) & 0x07;
             if !muted && (pattern & bit != 0) {

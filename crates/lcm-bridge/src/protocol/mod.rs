@@ -7,12 +7,6 @@ use crate::state::{BridgeState, StatusSnapshot, UpdateSnapshot};
 
 /// Command ID: read bridge status and the latest valid VESC frame seen from the LCM.
 pub const CMD_STATUS: u8 = 0x01;
-/// Command ID: queue raw bytes for transmission to the LCM over UART.
-pub const CMD_SEND_RAW: u8 = 0x02;
-/// Command ID: drain unread raw bytes received from the LCM over UART.
-pub const CMD_DRAIN_RX: u8 = 0x03;
-/// Command ID: reset counters and clear buffered RX/TX bytes.
-pub const CMD_RESET: u8 = 0x04;
 /// Begin loading a Rev 3 single-slot image.
 pub const CMD_UPDATE_BEGIN: u8 = 0x30;
 /// Upload one 128-byte Rev 3 application page.
@@ -26,14 +20,12 @@ pub const CMD_UPDATE_ENTER_OTA: u8 = 0x34;
 /// Reset Rev 3 staging state.
 pub const CMD_UPDATE_RESET: u8 = 0x35;
 
-/// Maximum raw TX chunk queued in a single `CMD_SEND_RAW` call.
-pub const MAX_TX_CHUNK: usize = 160;
-/// Maximum raw RX bytes buffered for `CMD_DRAIN_RX`.
-pub const RX_RING_CAP: usize = 192;
+/// Maximum UART TX frame built by the worker (Rev 3 page response).
+pub const MAX_TX_CHUNK: usize = lcm_protocol::update::RESPONSE_LEN;
 /// Maximum length of a captured short VESC frame (`0x02 <len> <payload> <crc16> 0x03`).
 pub const MAX_CAPTURED_FRAME: usize = 64;
-/// Maximum reply size returned by any command handler.
-pub const MAX_REPLY_LEN: usize = 2 + RX_RING_CAP;
+/// Maximum reply size returned by any command handler (`CMD_STATUS` + captured frame).
+pub const MAX_REPLY_LEN: usize = STATUS_HEADER_LEN + MAX_CAPTURED_FRAME;
 
 const ACK_LEN: usize = 2;
 const STATUS_HEADER_LEN: usize = 15;
@@ -149,9 +141,6 @@ pub(crate) enum UpdateCommand<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command<'a> {
     Status,
-    SendRaw(&'a [u8]),
-    DrainRx,
-    Reset,
     Update(UpdateCommand<'a>),
 }
 
@@ -160,9 +149,6 @@ impl<'a> Command<'a> {
         let mut reader = LeReader::new(packet);
         match reader.read_u8().ok()? {
             CMD_STATUS => reader.is_empty().then_some(Self::Status),
-            CMD_SEND_RAW => Some(Self::SendRaw(reader.rest())),
-            CMD_DRAIN_RX => reader.is_empty().then_some(Self::DrainRx),
-            CMD_RESET => reader.is_empty().then_some(Self::Reset),
             CMD_UPDATE_BEGIN => reader
                 .is_empty()
                 .then_some(Self::Update(UpdateCommand::Begin)),
@@ -235,23 +221,6 @@ pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) 
         Command::Status => {
             let status = state.status_snapshot();
             encode_status(reply, &status)
-        }
-        Command::SendRaw(payload) => {
-            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            let status_byte = state.queue_tx(payload).unwrap_or(0xff);
-            Some(encode_ack(ack, CMD_SEND_RAW, status_byte))
-        }
-        Command::DrainRx => {
-            let (hdr, body) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            let count = state.drain_rx(body);
-            let count_u8 = u8::try_from(count).ok()?;
-            *hdr = [CMD_DRAIN_RX, count_u8];
-            Some(ACK_LEN.wrapping_add(count))
-        }
-        Command::Reset => {
-            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            state.reset_stats();
-            Some(encode_ack(ack, CMD_RESET, 0))
         }
         Command::Update(command) => handle_update_command(state, command, reply),
     }

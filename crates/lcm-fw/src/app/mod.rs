@@ -13,7 +13,7 @@ use lcm_core::{
     BoardProfile, Headlight, LcmBrightness, Motion, anim::BAR_PIXELS, imu::COMM_GET_IMU_DATA_FRAME,
     prefs::Preferences,
 };
-use lcm_protocol::{BENCH_REBOOT_FRAME, update::ENTER_OTA_FRAME};
+use lcm_protocol::update::ENTER_OTA_FRAME;
 use vesc_protocol::parse_short_frame;
 
 use self::eeprom_prefs::PrefsStore;
@@ -112,7 +112,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     /// Load stored preferences (falling back to the mirrored backup slot if
     /// power dropped mid-write) and initialize all application state.
     #[must_use]
-    #[inline(never)]
     pub fn new<P: Platform>(platform: &mut P) -> Self {
         let store = PrefsStore::load(platform);
         Self {
@@ -183,10 +182,9 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         let frame = platform
             .exchange_uart_frame(tx, rx)
             .and_then(|n| rx.get(..n));
-        // Both constants include framing and CRC. Accept only an exact packet.
+        // The constant includes framing and CRC. Accept only an exact packet.
         if let Some(frame) = frame
-            && (same_frame(frame, &ENTER_OTA_FRAME)
-                || (BENCH_OTA && same_frame(frame, &BENCH_REBOOT_FRAME)))
+            && same_frame(frame, &ENTER_OTA_FRAME)
         {
             if self.telemetry.allows_enter_ota::<BENCH_OTA>() {
                 return Poll::EnterOta;
@@ -311,17 +309,13 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                     ToneId::MuteOff
                 });
             }
-            Some(GestureEvent::QuadClick) if stationary_pads.is_some() => {
-                if self.menu.is_active() {
-                    self.menu.close();
-                } else {
-                    let _ = self.menu.update(
-                        &mut self.store.prefs,
-                        MenuInput {
-                            click: true,
-                            stationary_pads,
-                        },
-                    );
+            Some(GestureEvent::QuadClick) => {
+                if let Some(pads) = stationary_pads {
+                    if self.menu.is_active() {
+                        self.menu.close();
+                    } else {
+                        self.menu.open(pads);
+                    }
                 }
             }
             Some(GestureEvent::PentaClick) if safe => {
@@ -329,10 +323,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 tone = Some(ToneId::FactoryReset);
             }
             Some(
-                GestureEvent::SingleClick
-                | GestureEvent::DoubleClick
-                | GestureEvent::QuadClick
-                | GestureEvent::PentaClick,
+                GestureEvent::SingleClick | GestureEvent::DoubleClick | GestureEvent::PentaClick,
             )
             | None => {}
         }

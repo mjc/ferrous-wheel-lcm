@@ -109,7 +109,7 @@ impl UpdateSession {
                 .ok()
                 .and_then(NonZeroU8::new)
         {
-            dst.copy_from_slice(&update::ENTER_OTA_FRAME);
+            *dst = update::ENTER_OTA_FRAME;
             return TxAction::Raw { len };
         }
         TxAction::None
@@ -118,7 +118,7 @@ impl UpdateSession {
     pub(super) fn handle_rx_event(
         &mut self,
         event: Message,
-        last_frame: &[u8],
+        payload: &[u8],
         ota_reply: &mut [u8; MAX_TX_CHUNK],
     ) -> TxAction {
         // Any bootloader frame proves the LCM already left the app;
@@ -131,31 +131,29 @@ impl UpdateSession {
         else {
             return TxAction::None;
         };
-        match event {
-            Message::Request {
-                page,
-                current_version,
-            } => {
-                self.req_page = page.as_u8();
-                self.req_version = current_version;
-                if let FrameStatus::Response { generation, page } =
-                    self.staging.handle_frame(last_frame, update_reply)
-                {
-                    self.state = OtaState::Sending;
-                    return TxAction::SendPage { generation, page };
-                }
+        if let Message::Request {
+            page,
+            current_version,
+        } = event
+        {
+            self.req_page = page.as_u8();
+            self.req_version = current_version;
+        }
+        match self.staging.handle_payload(payload, event, update_reply) {
+            FrameStatus::Response { generation, page } => {
+                self.state = OtaState::Sending;
+                TxAction::SendPage { generation, page }
             }
-            Message::Confirm { version } => {
-                if let FrameStatus::Confirmed { .. } =
-                    self.staging.handle_frame(last_frame, update_reply)
-                {
-                    self.state = OtaState::Done;
-                    self.pages_sent = self.staging.served_count();
+            FrameStatus::Confirmed { .. } => {
+                self.state = OtaState::Done;
+                self.pages_sent = self.staging.served_count();
+                if let Message::Confirm { version } = event {
                     self.confirm_version = version.get();
                 }
+                TxAction::None
             }
+            FrameStatus::Ignored => TxAction::None,
         }
-        TxAction::None
     }
 
     pub(super) fn record_sent(&mut self, generation: SessionGen, page: PageIndex, written: usize) {

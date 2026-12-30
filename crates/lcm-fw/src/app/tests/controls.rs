@@ -263,25 +263,10 @@ fn local_gesture_toggles_headlights_and_opens_menu() {
 }
 
 #[test]
-fn production_rejects_bench_reboot_and_bench_rejects_repeated_riding_reboots() {
-    let bench_reply = frame(parse_short_frame(&BENCH_REBOOT_FRAME).unwrap());
-    // Production must reject BENCH_REBOOT_FRAME even while parked.
-    let mut p = Mock {
-        reply: Some(parked_frame()),
-        ..Mock::default()
-    };
-    let mut prod = App::<lcm_core::PintV, false>::new(&mut p);
-    assert_eq!(
-        prod.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        AppAction::Continue
-    );
-    p.reply = Some(bench_reply);
-    assert_eq!(
-        prod.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        AppAction::Continue
-    );
+fn bench_rejects_repeated_riding_ota_frames_until_fresh_parked_sample() {
+    let ota_reply = frame(parse_short_frame(&ENTER_OTA_FRAME).unwrap());
 
-    // Bench build must reject repeated BENCH_REBOOT_FRAME while riding (never ageing out unsafe guard).
+    // Bench build must reject repeated ENTER_OTA_FRAME while riding (never ageing out unsafe guard).
     let mut bp = Mock {
         reply: Some(riding_frame(45)),
         ..Mock::default()
@@ -291,7 +276,7 @@ fn production_rejects_bench_reboot_and_bench_rejects_repeated_riding_reboots() {
         bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
     );
-    bp.reply = Some(bench_reply);
+    bp.reply = Some(ota_reply);
     for _ in 0..2 {
         assert_eq!(
             bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
@@ -304,7 +289,7 @@ fn production_rejects_bench_reboot_and_bench_rejects_repeated_riding_reboots() {
         bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
     );
-    bp.reply = Some(bench_reply);
+    bp.reply = Some(ota_reply);
     assert_eq!(
         bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::EnterOta

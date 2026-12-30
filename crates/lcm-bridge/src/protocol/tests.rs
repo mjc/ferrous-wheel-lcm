@@ -9,21 +9,9 @@ fn parses_all_valid_commands_and_rejects_malformed_inputs() {
     assert_eq!(Command::parse(&[CMD_STATUS]), Some(Command::Status));
     assert_eq!(Command::parse(&[CMD_STATUS, 0]), None);
 
-    assert_eq!(
-        Command::parse(&[CMD_SEND_RAW]),
-        Some(Command::SendRaw(&[][..]))
-    );
-    assert_eq!(
-        Command::parse(&[CMD_SEND_RAW, 1, 2, 3]),
-        Some(Command::SendRaw(&[1, 2, 3][..]))
-    );
-
-    assert_eq!(Command::parse(&[CMD_DRAIN_RX]), Some(Command::DrainRx));
-    assert_eq!(Command::parse(&[CMD_DRAIN_RX, 1]), None);
-
-    assert_eq!(Command::parse(&[CMD_RESET]), Some(Command::Reset));
-    assert_eq!(Command::parse(&[CMD_RESET, 1]), None);
-    for cmd in [0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23, 0x24] {
+    for cmd in [
+        0x02, 0x03, 0x04, 0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23, 0x24,
+    ] {
         assert_eq!(Command::parse(&[cmd]), None);
     }
 }
@@ -88,8 +76,8 @@ fn parses_update_commands_and_rejects_malformed_inputs() {
 #[test]
 fn encode_ack_and_status_enforces_bounds_without_panicking() {
     let mut ack = [0xa5_u8; ACK_LEN];
-    assert_eq!(encode_ack(&mut ack, CMD_RESET, 0), ACK_LEN);
-    assert_eq!(ack, [CMD_RESET, 0]);
+    assert_eq!(encode_ack(&mut ack, CMD_UPDATE_RESET, 0), ACK_LEN);
+    assert_eq!(ack, [CMD_UPDATE_RESET, 0]);
 
     let status = StatusSnapshot {
         uart_status: UartStatus::Ready,

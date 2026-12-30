@@ -213,7 +213,7 @@ impl StagedImage {
         else {
             return Err(WritePageError::NotLoading);
         };
-        dst.copy_from_slice(bytes);
+        *dst = *bytes;
         received.mark(page);
         self.phase = Phase::Loading(received);
         Ok(())
@@ -295,6 +295,17 @@ impl StagedImage {
         let Some(event) = update::decode_request_payload(payload) else {
             return FrameStatus::Ignored;
         };
+        self.handle_payload(payload, event, response)
+    }
+
+    /// Encode a page response or record completion from an already-parsed
+    /// bootloader payload and decoded event.
+    pub(crate) fn handle_payload(
+        &mut self,
+        payload: &[u8],
+        event: update::Message,
+        response: &mut [u8; update::RESPONSE_LEN],
+    ) -> FrameStatus {
         let Phase::Armed {
             source,
             version: expected_version,

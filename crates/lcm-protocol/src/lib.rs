@@ -26,24 +26,6 @@ pub const fn crc(bytes: &[u8]) -> u16 {
 pub use hk32f030m::PAGE_SIZE;
 /// Firmware update wire format, image verification and installation.
 pub mod update;
-/// Bench-only UART frame instructing a `bench-ota` app to perform a soft reset
-/// into the loader (`[0x02, 5, 36, 0xf5, b'P', b'V', 0xfe, crc_hi, crc_lo, 0x03]`).
-pub const BENCH_REBOOT_FRAME: [u8; 10] = {
-    let mut frame = [
-        0,
-        0,
-        vesc_protocol::comm::COMM_CUSTOM_APP_DATA,
-        0xf5,
-        b'P',
-        b'V',
-        0xfe,
-        0,
-        0,
-        0,
-    ];
-    assert!(vesc_protocol::seal_short_frame(&mut frame));
-    frame
-};
 /// Non-zero image version (`1..=u32::MAX`).
 ///
 /// Absent prior installed versions are represented as `Option<ImageVersion>` and

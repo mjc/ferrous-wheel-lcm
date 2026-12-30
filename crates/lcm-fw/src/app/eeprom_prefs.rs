@@ -22,6 +22,7 @@ pub(super) struct PrefsStore {
 }
 
 impl PrefsStore {
+    #[inline(never)]
     pub(super) fn load(platform: &mut impl Platform) -> Self {
         let mut store = Self {
             prefs: Preferences::defaults(),

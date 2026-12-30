@@ -79,6 +79,21 @@ impl MenuCategory {
         }
     }
 
+    const fn anim_slot(self) -> Option<AnimSlot> {
+        match self {
+            Self::BootAnim => Some(AnimSlot::Boot),
+            Self::IdleAnim => Some(AnimSlot::Idle),
+            Self::RideAnim => Some(AnimSlot::Ride),
+            Self::DozeAnim => Some(AnimSlot::Doze),
+            Self::ShutdownAnim => Some(AnimSlot::Shutdown),
+            Self::HeadlightPreset
+            | Self::StatusBrightness
+            | Self::PersonalColor
+            | Self::DutyAlerts
+            | Self::IdleTimeout => None,
+        }
+    }
+
     const fn allows_pad_repeat(self) -> bool {
         match self {
             Self::StatusBrightness | Self::PersonalColor => true,
@@ -142,21 +157,11 @@ pub struct MenuOutcome {
     pub feedback: Option<MenuFeedback>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PadDir {
-    #[default]
-    None,
-    Left,
-    Right,
-}
-
-impl PadDir {
-    const fn from_pads(pads: FootpadState) -> Self {
-        match pads {
-            FootpadState::Left => Self::Left,
-            FootpadState::Right => Self::Right,
-            FootpadState::None | FootpadState::Both => Self::None,
-        }
+/// Normalize footpad input to single-pad direction (`Both` behaves like `None`).
+const fn normalize_pad(pads: FootpadState) -> FootpadState {
+    match pads {
+        FootpadState::Both => FootpadState::None,
+        FootpadState::None | FootpadState::Left | FootpadState::Right => pads,
     }
 }
 
@@ -168,7 +173,7 @@ enum MenuState {
     Open {
         category: MenuCategory,
         idle_ticks: u16,
-        last_pad: PadDir,
+        last_pad: FootpadState,
         pad_hold_ticks: u8,
     },
 }
@@ -197,6 +202,16 @@ impl SettingsMenu {
         }
     }
 
+    /// Open the menu at the first category using the current stationary pad state.
+    pub fn open(&mut self, pads: FootpadState) {
+        self.state = MenuState::Open {
+            category: MenuCategory::HeadlightPreset,
+            idle_ticks: 0,
+            last_pad: normalize_pad(pads),
+            pad_hold_ticks: 0,
+        };
+    }
+
     /// Close the menu immediately after a second four-click sequence.
     pub fn close(&mut self) {
         self.state = MenuState::Closed;
@@ -213,16 +228,11 @@ impl SettingsMenu {
                 feedback: was_open.then_some(MenuFeedback::Exit),
             };
         };
-        let pad = PadDir::from_pads(pads);
+        let pad = normalize_pad(pads);
         let (mut category, mut idle_ticks, mut last_pad, mut pad_hold_ticks) = match self.state {
             MenuState::Closed => {
                 if input.click {
-                    self.state = MenuState::Open {
-                        category: MenuCategory::HeadlightPreset,
-                        idle_ticks: 0,
-                        last_pad: pad,
-                        pad_hold_ticks: 0,
-                    };
+                    self.open(pads);
                     return self.outcome(false, Some(MenuFeedback::Enter), prefs);
                 }
                 return MenuOutcome::default();
@@ -243,7 +253,7 @@ impl SettingsMenu {
             pad_hold_ticks = 0;
         }
         match pad {
-            PadDir::Left | PadDir::Right => {
+            FootpadState::Left | FootpadState::Right => {
                 let trigger = if pad != last_pad {
                     pad_hold_ticks = 0;
                     true
@@ -259,13 +269,13 @@ impl SettingsMenu {
                 last_pad = pad;
                 idle_ticks = 0;
                 if trigger {
-                    adjust(prefs, category, pad == PadDir::Right);
+                    adjust(prefs, category, pad == FootpadState::Right);
                     dirty = true;
                     feedback = Some(MenuFeedback::Tick);
                 }
             }
-            PadDir::None => {
-                last_pad = PadDir::None;
+            FootpadState::None | FootpadState::Both => {
+                last_pad = FootpadState::None;
                 pad_hold_ticks = 0;
                 if !input.click {
                     idle_ticks = idle_ticks.saturating_add(1);
@@ -289,6 +299,7 @@ impl SettingsMenu {
         self.outcome(dirty, feedback, prefs)
     }
 
+    #[inline(always)]
     fn outcome(
         &self,
         dirty: bool,
@@ -311,22 +322,38 @@ impl SettingsMenu {
 }
 
 fn value(p: &Preferences, c: MenuCategory) -> Percent {
-    let raw = match c {
-        MenuCategory::HeadlightPreset => p.headlight_preset.id().saturating_mul(25),
-        MenuCategory::StatusBrightness => p.status_brightness.get(),
-        MenuCategory::BootAnim => p.animation(AnimSlot::Boot).id(),
-        MenuCategory::IdleAnim => p.animation(AnimSlot::Idle).id(),
-        MenuCategory::RideAnim => p.animation(AnimSlot::Ride).id(),
-        MenuCategory::DozeAnim => p.animation(AnimSlot::Doze).id(),
-        MenuCategory::ShutdownAnim => p.animation(AnimSlot::Shutdown).id(),
-        MenuCategory::PersonalColor => p.personal_color_hue,
-        MenuCategory::DutyAlerts => u8::from(p.enable_duty_alerts),
-        MenuCategory::IdleTimeout => u8::from(p.idle_timeout_enabled),
+    let raw = if let Some(slot) = c.anim_slot() {
+        p.animation(slot).id()
+    } else {
+        match c {
+            MenuCategory::HeadlightPreset => p.headlight_preset.id().saturating_mul(25),
+            MenuCategory::StatusBrightness => p.status_brightness.get(),
+            MenuCategory::PersonalColor => p.personal_color_hue,
+            MenuCategory::DutyAlerts => u8::from(p.enable_duty_alerts),
+            MenuCategory::IdleTimeout => u8::from(p.idle_timeout_enabled),
+            MenuCategory::BootAnim
+            | MenuCategory::IdleAnim
+            | MenuCategory::RideAnim
+            | MenuCategory::DozeAnim
+            | MenuCategory::ShutdownAnim => 0,
+        }
     };
     Percent::try_new(raw.min(100)).unwrap_or(Percent::MAX)
 }
 
 fn adjust(p: &mut Preferences, c: MenuCategory, increment: bool) {
+    if let Some(slot) = c.anim_slot() {
+        let current = p.animation(slot);
+        p.set_animation(
+            slot,
+            if increment {
+                current.next()
+            } else {
+                current.prev()
+            },
+        );
+        return;
+    }
     match c {
         MenuCategory::HeadlightPreset => {
             p.headlight_preset = if increment {
@@ -344,11 +371,6 @@ fn adjust(p: &mut Preferences, c: MenuCategory, increment: bool) {
             })
             .unwrap_or(Percent::MAX);
         }
-        MenuCategory::BootAnim => adjust_effect(p, AnimSlot::Boot, increment),
-        MenuCategory::IdleAnim => adjust_effect(p, AnimSlot::Idle, increment),
-        MenuCategory::RideAnim => adjust_effect(p, AnimSlot::Ride, increment),
-        MenuCategory::DozeAnim => adjust_effect(p, AnimSlot::Doze, increment),
-        MenuCategory::ShutdownAnim => adjust_effect(p, AnimSlot::Shutdown, increment),
         MenuCategory::PersonalColor => {
             p.personal_color_hue =
                 p.personal_color_hue
@@ -356,17 +378,10 @@ fn adjust(p: &mut Preferences, c: MenuCategory, increment: bool) {
         }
         MenuCategory::DutyAlerts => p.enable_duty_alerts = !p.enable_duty_alerts,
         MenuCategory::IdleTimeout => p.idle_timeout_enabled = !p.idle_timeout_enabled,
+        MenuCategory::BootAnim
+        | MenuCategory::IdleAnim
+        | MenuCategory::RideAnim
+        | MenuCategory::DozeAnim
+        | MenuCategory::ShutdownAnim => {}
     }
-}
-
-fn adjust_effect(p: &mut Preferences, slot: AnimSlot, increment: bool) {
-    let current = p.animation(slot);
-    p.set_animation(
-        slot,
-        if increment {
-            current.next()
-        } else {
-            current.prev()
-        },
-    );
 }

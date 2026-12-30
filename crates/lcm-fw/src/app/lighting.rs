@@ -44,20 +44,6 @@ enum BaseScene {
     Effect { effect: Effect, intensity: u8 },
 }
 
-impl BaseScene {
-    fn advance(self, animator: &mut Animator) {
-        match self {
-            Self::Lock => animator.advance(Effect::Breathe),
-            Self::Effect { effect, .. } => animator.advance(effect),
-            Self::Charging { .. }
-            | Self::CriticalBattery { .. }
-            | Self::PresetPreview { .. }
-            | Self::StatusBar
-            | Self::Off => {}
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverlayScene {
     ShutdownFlash,
@@ -148,7 +134,15 @@ impl Lighting {
         let base = self.select_base_scene(t, &input, observed, effective);
         match select_overlay_scene(t, input.mode, input.menu_status, input.tick) {
             Some(scene) => {
-                base.advance(&mut self.animator);
+                match base {
+                    BaseScene::Lock => self.animator.advance(Effect::Breathe),
+                    BaseScene::Effect { effect, .. } => self.animator.advance(effect),
+                    BaseScene::Charging { .. }
+                    | BaseScene::CriticalBattery { .. }
+                    | BaseScene::PresetPreview { .. }
+                    | BaseScene::StatusBar
+                    | BaseScene::Off => {}
+                }
                 self.render_overlay(scene, input.prefs.personal_color_hue, input.tick, pixels);
             }
             None => self.render_base(base, &input, t, observed.battery_percent, pixels),
@@ -265,7 +259,7 @@ impl Lighting {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn render_overlay(
         &mut self,
         scene: OverlayScene,
@@ -335,7 +329,6 @@ fn target_headlight(
     }
 }
 
-#[inline(always)]
 fn select_overlay_scene(
     t: Telemetry,
     mode: IdleMode,
