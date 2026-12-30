@@ -90,21 +90,17 @@ fn multi_click_slots_toggle_brightness_mute_bar_duty_and_idle() {
     };
     let mut app = App::new(&mut p);
 
-    // 1x toggles lights immediately on release (no 380 ms wait); EEPROM write is debounced 2 s.
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    p.button = true;
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    p.button = false;
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    // The click window closes before the 2 s EEPROM debounce begins.
+    click_sequence(&mut app, &mut p, 1);
     assert!(!app.store.prefs.enable_headlights());
     assert!(!app.store.prefs.enable_status_leds());
     assert_eq!(p.writes.len(), 0, "EEPROM flush must debounce for 2 s");
     flush_debounce(&mut app, &mut p);
     assert_eq!(p.writes.len(), 2);
 
-    // 2x self-cancels click 1's light flip and opens Brightness slot.
+    // 3x enters settings without switching the lights back on.
     let lights_before = app.store.prefs.enable_headlights();
-    click_sequence(&mut app, &mut p, 2);
+    click_sequence(&mut app, &mut p, 3);
     assert_eq!(app.store.prefs.enable_headlights(), lights_before);
     assert_eq!(app.menu.active_slot(), Some(SettingSlot::Brightness));
     // Left pad steps brightness down Full (100%) -> Bright (70%).
@@ -136,22 +132,21 @@ fn multi_click_slots_toggle_brightness_mute_bar_duty_and_idle() {
     ));
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert!(!app.menu.is_active());
-    p.reply = Some(parked_frame());
 
-    // 3x toggles UI mute immediately with lights unchanged.
-    let lights_before = app.store.prefs.enable_headlights();
-    click_sequence(&mut app, &mut p, 3);
+    // Double-click changes sound alone.
+    p.reply = Some(parked_frame());
+    click_sequence(&mut app, &mut p, 2);
     assert_eq!(app.store.prefs.enable_headlights(), lights_before);
     assert!(!app.store.prefs.enable_beep());
     assert!(!app.menu.is_active());
 
-    // 4x self-cancels click 3's mute flip and opens BarLook slot.
+    // Three clicks open brightness, the next advances to effects.
     let mute_before = app.store.prefs.enable_beep();
     click_sequence(&mut app, &mut p, 4);
     assert_eq!(app.store.prefs.enable_beep(), mute_before);
     assert_eq!(app.menu.active_slot(), Some(SettingSlot::BarLook));
 
-    // Slow 1x while open steps BarLook -> DutyAlarm -> IdleTimeout -> Closed.
+    // Each click while open steps BarLook -> DutyAlarm -> IdleTimeout -> Closed.
     click_sequence(&mut app, &mut p, 1);
     assert_eq!(app.menu.active_slot(), Some(SettingSlot::DutyAlarm));
     // Right pad steps duty alarm 70% -> 80% (step twice in case the first lands on a slow poll slot).
@@ -203,7 +198,7 @@ fn saved_headlight_preset_survives_reboot_without_remote_brightness() {
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
-    click_sequence(&mut app, &mut p, 2); // Open Brightness slot
+    click_sequence(&mut app, &mut p, 3); // Open Brightness slot
     p.reply = Some(refloat_frame(
         lcm_core::RefloatState::FaultStartup,
         FootpadState::Left,
@@ -273,7 +268,7 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
     };
     let mut app = App::new(&mut p);
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    click_sequence(&mut app, &mut p, 2);
+    click_sequence(&mut app, &mut p, 3);
     p.reply = Some(refloat_frame(
         lcm_core::RefloatState::FaultStartup,
         FootpadState::Left,
@@ -314,28 +309,140 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
 }
 
 #[test]
-fn local_gesture_toggles_headlights_and_opens_slot() {
+fn menu_clicks_are_immediate_at_any_pace_and_never_toggle_shortcuts() {
+    for gap in [0, 2, 5, 12, 45] {
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
+        let mut app = App::new(&mut p);
+        let mut rx = [0; lcm_core::MAX_FRAME];
+        app.step(&mut p, &mut rx);
+        let prefs = app.store.prefs;
+        for (i, expected) in [
+            None,
+            None,
+            Some(SettingSlot::Brightness),
+            Some(SettingSlot::BarLook),
+            Some(SettingSlot::DutyAlarm),
+            Some(SettingSlot::IdleTimeout),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i > 2 {
+                for _ in 0..gap {
+                    app.step(&mut p, &mut rx);
+                }
+            }
+            p.button = true;
+            app.step(&mut p, &mut rx);
+            p.button = false;
+            app.step(&mut p, &mut rx);
+            assert_eq!(app.store.prefs, prefs, "click {} with gap {gap}", i + 1);
+            assert_eq!(app.menu.active_slot(), expected);
+            if expected.is_some() {
+                let mut marker = [[0; 3]; 10];
+                marker[i - 2] = [0, 200, 200];
+                assert_eq!(p.pixels, marker);
+            }
+        }
+        flush_debounce(&mut app, &mut p);
+        assert_eq!(app.store.prefs, prefs);
+        assert!(p.writes.is_empty());
+    }
+}
+
+#[test]
+fn starting_a_click_before_menu_timeout_keeps_it_in_the_menu() {
     let mut p = Mock {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    app.step(&mut p, &mut rx);
+    app.menu.open(SettingSlot::Brightness, FootpadState::None);
+    app.menu.update(
+        &mut app.store.prefs,
+        Some(FootpadState::None),
+        crate::menu::SLOT_TIMEOUT_MS - 30,
+    );
     p.button = true;
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    app.step(&mut p, &mut rx);
     p.button = false;
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    assert!(!app.store.prefs.enable_headlights());
-    for _ in 0..6 {
-        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    app.step(&mut p, &mut rx);
+    assert_eq!(app.menu.active_slot(), Some(SettingSlot::BarLook));
+}
+
+#[test]
+fn movement_cancels_a_pending_shortcut_even_if_the_board_stops_again() {
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    for pressed in [false, true, false] {
+        p.button = pressed;
+        app.step(&mut p, &mut rx);
     }
+    p.reply = Some(riding_frame(20));
+    app.step(&mut p, &mut rx);
+    p.reply = Some(parked_frame());
+    flush_debounce(&mut app, &mut p);
+    assert!(app.store.prefs.enable_headlights());
+    assert!(p.writes.is_empty());
+}
+
+#[test]
+fn setting_marker_gives_way_to_value_and_immediately_yields_to_edits() {
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    click_sequence(&mut app, &mut p, 3);
+    assert_eq!(p.pixels[0], [0, 200, 200]);
+    for _ in 0..8 {
+        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    }
+    assert_eq!(p.pixels, [[200; 3]; 10]);
+    for count in [7, 4, 2] {
+        for pads in [FootpadState::Left, FootpadState::None] {
+            p.reply = Some(refloat_frame(
+                lcm_core::RefloatState::FaultStartup,
+                pads,
+                0,
+                600,
+                None,
+                &[],
+            ));
+            // A slow poll can fall on the first tick.
+            for _ in 0..2 {
+                app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+            }
+        }
+        let mut expected = [[0; 3]; 10];
+        expected[..count].fill([200; 3]);
+        assert_eq!(p.pixels, expected);
+    }
+    click_sequence(&mut app, &mut p, 2);
+    assert_eq!(p.pixels[2], [0, 200, 200]);
+    p.reply = Some(refloat_frame(
+        lcm_core::RefloatState::FaultStartup,
+        FootpadState::Right,
+        0,
+        600,
+        None,
+        &[],
+    ));
     for _ in 0..2 {
-        p.button = true;
-        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-        p.button = false;
-        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
-    assert_eq!(app.menu.active_slot(), Some(SettingSlot::Brightness));
+    assert_eq!(p.pixels[..8], [[255, 0, 0]; 8]);
+    assert_eq!(p.pixels[8..], [[0; 3]; 2]);
 }
 
 #[test]
@@ -647,6 +754,10 @@ fn generic_vesc_stationary_supports_local_controls_and_guarded_ota() {
     }
     p.button = false;
     for _ in 0..5 {
+        let _ = app.tick_1ms(&mut p, None);
+    }
+    assert!(app.store.prefs.enable_headlights());
+    for _ in 0..=crate::input::INTER_CLICK_MS {
         let _ = app.tick_1ms(&mut p, None);
     }
     assert!(!app.store.prefs.enable_headlights());

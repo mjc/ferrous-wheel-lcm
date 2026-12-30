@@ -67,8 +67,8 @@ fn menu_walk_drives_the_bar_and_fits_the_stack() {
     prefs.set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
     let mut cfg = EmuConfig {
         decivolts: 800,
-        // 2x opens Brightness, then slow 1x clicks step BarLook -> DutyAlarm -> IdleTimeout -> exit.
-        app_clicks: &[2, 4, 14, 24, 34, 44],
+        // Three clicks open settings, then mix rapid clicks and pauses.
+        app_clicks: &[2, 4, 6, 8, 24, 26, 44],
         stop_after_refloat_polls: Some(54),
         max_insns: 200_000_000,
         ..EmuConfig::adv2_cold_boot()
@@ -86,11 +86,11 @@ fn menu_walk_drives_the_bar_and_fits_the_stack() {
         frames.len(),
         distinct.len(),
     );
-    assert!(
-        distinct.len() >= 4,
-        "slot walk across all 4 setting slots should render distinct previews (got {})",
-        distinct.len()
-    );
+    for index in 0..4 {
+        let mut marker = [0; 30];
+        marker[index * 3..index * 3 + 3].copy_from_slice(&[200, 0, 200]); // GRB
+        assert!(frames.contains(&marker), "missing setting {}", index + 1);
+    }
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Parked-only 4-slot settings editor driven by direct clicks and stationary footpads.
+//! Parked-only 4-slot settings editor driven by button clicks and stationary footpads.
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
@@ -15,32 +15,29 @@ pub const SLOT_TIMEOUT_MS: u16 = 8_000;
 /// Hold-repeat interval (ms) when stepping through the visible top-bar looks.
 pub const BAR_LOOK_REPEAT_MS: u16 = 400;
 
-/// On-board setting slots selected by direct multi-click or slow single-click stepping.
-///
-/// Beeper announcement count equals `slot.beep_count()` (`2 / 3 / 4 / 5`).
+/// The same one-based number selects the indicator LED and audible pip count.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingSlot {
-    /// `2x` (2 beeps): Headlight brightness (`15 / 40 / 70 / 100%`, clamped).
-    Brightness = 0,
-    /// `4x` (3 beeps): Top status bar look (cycles visible effects live).
-    BarLook = 1,
-    /// `5x` (4 beeps): LCM high-duty alarm threshold (`70 / 80 / 90 / 95%`, clamped).
-    DutyAlarm = 2,
-    /// `6x` (5 beeps): Idle auto-shutoff (`Left = Off`, `Right = On`).
-    IdleTimeout = 3,
+    /// Headlight brightness.
+    Brightness,
+    /// Top status bar effect (cycles visible effects live).
+    BarLook,
+    /// High-duty alarm threshold.
+    DutyAlarm,
+    /// Idle auto-shutoff.
+    IdleTimeout,
 }
 
 impl SettingSlot {
-    /// Number of announcement beeps played when entering this slot (`2..=5`).
-    #[inline(always)]
+    /// One-based position on the bar and number of announcement beeps.
     #[must_use]
-    pub const fn beep_count(self) -> u8 {
+    pub const fn number(self) -> u8 {
         match self {
-            Self::Brightness => 2,
-            Self::BarLook => 3,
-            Self::DutyAlarm => 4,
-            Self::IdleTimeout => 5,
+            Self::Brightness => 1,
+            Self::BarLook => 2,
+            Self::DutyAlarm => 3,
+            Self::IdleTimeout => 4,
         }
     }
 
@@ -99,6 +96,7 @@ pub struct SlotEditor {
     last_pad: u8,
     idle_ms: u16,
     repeat_ms: u16,
+    marker_ms: u16,
 }
 
 const _: () = assert!(core::mem::size_of::<SlotEditor>() <= 8);
@@ -115,6 +113,7 @@ impl SlotEditor {
             last_pad: PAD_NONE,
             idle_ms: 0,
             repeat_ms: 0,
+            marker_ms: 0,
         }
     }
 
@@ -132,7 +131,11 @@ impl SlotEditor {
         self.slot
     }
 
-    /// Open `slot` with the current stationary pad snapshot and return its beep count (`2..=5`).
+    pub(crate) const fn show_marker(&self) -> bool {
+        self.marker_ms != 0
+    }
+
+    /// Open a setting and announce its number for one second or until an edit.
     pub fn open(&mut self, slot: SettingSlot, pads: FootpadState) -> u8 {
         self.slot = Some(slot);
         self.last_pad = if pads == FootpadState::Both {
@@ -142,10 +145,11 @@ impl SlotEditor {
         };
         self.idle_ms = 0;
         self.repeat_ms = 0;
-        slot.beep_count()
+        self.marker_ms = 1_000;
+        slot.number()
     }
 
-    /// Advance to the next slot on a slow single click, or close after the last slot.
+    /// Advance to the next slot on each click, or close after the last slot.
     ///
     /// Returns `Some(beep_count)` when switching slots, or `None` when closing.
     pub fn step_next(&mut self, pads: FootpadState) -> Option<u8> {
@@ -163,6 +167,7 @@ impl SlotEditor {
     #[inline(always)]
     pub fn close(&mut self) {
         self.slot = None;
+        self.marker_ms = 0;
     }
 
     /// Process stationary footpad input and inactivity timeout for `dt_ms`.
@@ -180,12 +185,13 @@ impl SlotEditor {
         };
         let pads = match stationary_pads {
             None | Some(FootpadState::Both) => {
-                self.slot = None;
+                self.close();
                 return (false, SlotCue::EXIT);
             }
             Some(pads) => pads,
         };
 
+        self.marker_ms = self.marker_ms.saturating_sub(dt_ms);
         let dir = pads.id();
         let prev = self.last_pad;
         self.last_pad = dir;
@@ -193,7 +199,7 @@ impl SlotEditor {
             self.repeat_ms = 0;
             self.idle_ms = self.idle_ms.saturating_add(dt_ms);
             if self.idle_ms >= SLOT_TIMEOUT_MS {
-                self.slot = None;
+                self.close();
                 return (false, SlotCue::EXIT);
             }
             return (false, SlotCue::NONE);
@@ -218,6 +224,7 @@ impl SlotEditor {
             return (false, SlotCue::NONE);
         }
 
+        self.marker_ms = 0;
         apply_edit(prefs, slot, dir == PAD_RIGHT)
     }
 }

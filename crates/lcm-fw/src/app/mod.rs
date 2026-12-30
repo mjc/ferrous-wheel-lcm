@@ -25,7 +25,7 @@ use self::trackers::{ChargeTracker, FreshInput, ImuTracker, TelemetryTracker};
 use crate::{
     buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
     divider::Divider,
-    input::{Button, ButtonSample},
+    input::{Button, ButtonAction, ButtonSample},
     menu::{SettingSlot, SlotEditor},
     power::{IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
     uart::UartIdle,
@@ -573,6 +573,9 @@ impl App {
         if self.telemetry.comm_timeout_fault() {
             flags |= LIGHT_COMM_FAULT;
         }
+        if self.menu.show_marker() {
+            flags |= lighting::LIGHT_MENU_MARKER;
+        }
         flags
     }
 
@@ -667,70 +670,48 @@ impl App {
             if sample.click != 0 {
                 self.pending_tone = Some(ToneId::LockInhibited);
             }
+            self.button.reset_chain();
             self.menu.close();
             return;
         }
 
-        let mut pips: u8 = 0;
-        let click = sample.click;
-        if click != 0 {
-            let Some(pads) = input.control_pads() else {
-                self.menu.close();
-                return;
-            };
-            if self.menu.is_active() && click == 1 {
-                self.button.reset_chain();
-                match self.menu.step_next(pads) {
-                    Some(beeps) => pips = beeps,
-                    None => self.pending_tone = Some(ToneId::Ack),
+        let mut pips = 0;
+        let pads = input.control_pads();
+        if pads.is_none() {
+            self.button.reset_chain();
+        }
+        if let (Some(pads), Some(action)) = (pads, self.button.take_action(self.menu.is_active())) {
+            match action {
+                ButtonAction::ToggleLights => {
+                    let on = self.store.prefs.toggle_flag(Preferences::FLAG_HEADLIGHTS);
+                    self.store.prefs.set_flag(Preferences::FLAG_STATUS_LEDS, on);
+                    self.store.mark_dirty();
+                    self.lighting.trigger_toggle_flash(on);
+                    if !on && let Some(pct) = self.lighting.battery_soc().percent() {
+                        pips = battery_pips(pct);
+                    } else {
+                        self.pending_tone = Some(ToneId::Ack);
+                    }
                 }
-            } else {
-                let slot = match click {
-                    1 | 2 => {
-                        let on = self.store.prefs.toggle_flag(Preferences::FLAG_HEADLIGHTS);
-                        self.store.prefs.set_flag(Preferences::FLAG_STATUS_LEDS, on);
-                        self.store.mark_dirty();
-                        if click == 1 {
-                            self.lighting.trigger_toggle_flash(on);
-                            if !on && let Some(pct) = self.lighting.battery_soc().percent() {
-                                pips = battery_pips(pct);
-                            } else {
-                                self.pending_tone = Some(ToneId::Ack);
-                            }
-                            None
-                        } else {
-                            self.lighting.clear_toggle_flash();
-                            Some(SettingSlot::Brightness)
-                        }
-                    }
-                    3 | 4 => {
-                        let on = self.store.prefs.toggle_flag(Preferences::FLAG_BEEP);
-                        self.store.mark_dirty();
-                        if click == 3 {
-                            self.menu.close();
-                            self.pending_tone =
-                                Some(if on { ToneId::MuteOff } else { ToneId::MuteOn });
-                            None
-                        } else {
-                            Some(SettingSlot::BarLook)
-                        }
-                    }
-                    5 => Some(SettingSlot::DutyAlarm),
-                    6 => Some(SettingSlot::IdleTimeout),
-                    _ => {
-                        self.pending_tone = Some(ToneId::Nack);
-                        None
-                    }
-                };
-                if let Some(slot) = slot {
-                    pips = self.menu.open(slot, pads);
+                ButtonAction::ToggleSound => {
+                    let on = self.store.prefs.toggle_flag(Preferences::FLAG_BEEP);
+                    self.store.mark_dirty();
+                    self.pending_tone = Some(if on { ToneId::MuteOff } else { ToneId::MuteOn });
+                }
+                ButtonAction::OpenMenu => {
+                    pips = self.menu.open(SettingSlot::Brightness, pads);
                     self.idle.pause_for_config();
                 }
+                ButtonAction::NextSetting => match self.menu.step_next(pads) {
+                    Some(beeps) => pips = beeps,
+                    None => self.pending_tone = Some(ToneId::Ack),
+                },
             }
         } else if self.menu.is_active() {
-            let (dirty, cue) = self
-                .menu
-                .update(&mut self.store.prefs, input.control_pads(), dt_ms);
+            // A press begun inside the menu belongs to it through release.
+            // Keep checking motion and both pads even while the button is down.
+            let elapsed = if sample.pressed { 0 } else { dt_ms };
+            let (dirty, cue) = self.menu.update(&mut self.store.prefs, pads, elapsed);
             if dirty {
                 self.store.mark_dirty();
                 if self.menu.active_slot() == Some(SettingSlot::Brightness) {

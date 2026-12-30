@@ -5,13 +5,13 @@ use lcm_core::prefs::{DutyAlertThreshold, HeadlightPreset};
 fn open_step_next_and_beep_counts_cover_all_four_slots() {
     let mut e = SlotEditor::new();
     assert!(!e.is_active());
-    assert_eq!(e.open(SettingSlot::Brightness, FootpadState::None), 2);
+    assert_eq!(e.open(SettingSlot::Brightness, FootpadState::None), 1);
     assert_eq!(e.active_slot(), Some(SettingSlot::Brightness));
-    assert_eq!(e.step_next(FootpadState::None), Some(3));
+    assert_eq!(e.step_next(FootpadState::None), Some(2));
     assert_eq!(e.active_slot(), Some(SettingSlot::BarLook));
-    assert_eq!(e.step_next(FootpadState::None), Some(4));
+    assert_eq!(e.step_next(FootpadState::None), Some(3));
     assert_eq!(e.active_slot(), Some(SettingSlot::DutyAlarm));
-    assert_eq!(e.step_next(FootpadState::None), Some(5));
+    assert_eq!(e.step_next(FootpadState::None), Some(4));
     assert_eq!(e.active_slot(), Some(SettingSlot::IdleTimeout));
     assert_eq!(e.step_next(FootpadState::None), None);
     assert!(!e.is_active());

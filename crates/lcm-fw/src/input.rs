@@ -1,4 +1,4 @@
-//! Zero-latency debounced power-button click-chain recognizer.
+//! Debounced power button and parked shortcuts.
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_os = "none"))]
@@ -6,12 +6,20 @@ use crate::power::IDLE_TICK_MS;
 
 /// Consecutive identical 1 ms samples required before the debounced button state flips.
 pub const DEBOUNCE_MS: u8 = 5;
-/// Maximum released gap (in ms) between chained clicks (`1x -> 2x -> ... -> 6x`).
+/// Maximum released gap (in ms) between chained clicks (`1x -> 2x -> 3x`).
 pub const INTER_CLICK_MS: u16 = 380;
 /// Press duration (in ms) above which release is treated as a hold rather than a click.
 pub const HOLD_MS: u16 = 500;
-/// Maximum click-chain count reported on release (`7` = unknown/overflow).
-pub const MAX_CLICK_RUN: u8 = 7;
+/// Three clicks complete the longest shortcut.
+pub const MAX_CLICK_RUN: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ButtonAction {
+    ToggleLights,
+    ToggleSound,
+    OpenMenu,
+    NextSetting,
+}
 
 /// Result of one button sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +67,27 @@ impl Button {
     #[inline(always)]
     pub fn reset_chain(&mut self) {
         self.run = 0;
+    }
+
+    /// Commit a shortcut only once a longer one is impossible. In the menu
+    /// each release stands alone, even immediately after the entry click.
+    pub(crate) fn take_action(&mut self, in_menu: bool) -> Option<ButtonAction> {
+        if self.down || self.run == 0 {
+            return None;
+        }
+        let action = if in_menu {
+            ButtonAction::NextSetting
+        } else if self.run == MAX_CLICK_RUN {
+            ButtonAction::OpenMenu
+        } else if self.timer_ms < INTER_CLICK_MS {
+            return None;
+        } else if self.run == 1 {
+            ButtonAction::ToggleLights
+        } else {
+            ButtonAction::ToggleSound
+        };
+        self.reset_chain();
+        Some(action)
     }
 
     /// Sample the normalized active-low button (`true` = pressed) at 1 kHz (1 ms cadence).
@@ -188,6 +217,26 @@ mod tests {
         // Waiting past INTER_CLICK_MS starts a fresh 1x click.
         assert_eq!(feed_ms(&mut b, false, INTER_CLICK_MS + 10), 0);
         assert_eq!(click_ms(&mut b, 50), 1);
+    }
+
+    #[test]
+    fn shortcuts_wait_for_the_last_possible_click_and_fire_once() {
+        let mut b = Button::new();
+        arm_ms(&mut b);
+        for (count, action) in [
+            (1, ButtonAction::ToggleLights),
+            (2, ButtonAction::ToggleSound),
+        ] {
+            for n in 1..=count {
+                assert_eq!(click_ms(&mut b, 40), n);
+                assert_eq!(b.take_action(false), None);
+            }
+            feed_ms(&mut b, false, INTER_CLICK_MS - 1);
+            assert_eq!(b.take_action(false), None);
+            feed_ms(&mut b, false, 1);
+            assert_eq!(b.take_action(false), Some(action));
+            assert_eq!(b.take_action(false), None);
+        }
     }
 
     #[test]

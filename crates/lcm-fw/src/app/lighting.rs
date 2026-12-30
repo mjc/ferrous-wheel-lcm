@@ -34,7 +34,6 @@ const HIGH_DUTY_DISPLAY_PCT: u8 = 70;
 /// Minimum red intensity for `CriticalBattery` pulse so 0% never goes black.
 const CRITICAL_MIN_INTENSITY: u8 = 64;
 const SLOT_INTENSITY: u8 = 200;
-const PRESET_BAR_COUNTS: [u8; 4] = [2, 4, 7, 10];
 
 /// Bitmask flags carried inside [`LightingInput::flags`].
 pub(super) const LIGHT_IMU_LIFTED: u8 = lcm_core::imu::ImuFlags::LIFTED;
@@ -43,6 +42,7 @@ pub(super) const LIGHT_ROLL_NEG: u8 = lcm_core::imu::ImuFlags::ROLL_NEGATIVE;
 pub(super) const LIGHT_SAFE: u8 = 1 << 3;
 pub(super) const LIGHT_EXT_SHUTDOWN: u8 = 1 << 4;
 pub(super) const LIGHT_COMM_FAULT: u8 = 1 << 5;
+pub(super) const LIGHT_MENU_MARKER: u8 = 1 << 6;
 
 /// Per-frame inputs needed to update headlights and status-bar pixels.
 pub(super) struct LightingInput<'a> {
@@ -142,10 +142,6 @@ impl Lighting {
     pub(super) fn trigger_toggle_flash(&mut self, enabled: bool) {
         self.toggle_flash_enabled = enabled;
         self.toggle_flash_ms = TOGGLE_FLASH_MS;
-    }
-
-    pub(super) fn clear_toggle_flash(&mut self) {
-        self.toggle_flash_ms = 0;
     }
 
     pub(super) fn clear_and_show<P: Platform>(&mut self, platform: &mut P) {
@@ -463,14 +459,19 @@ impl Lighting {
         } else if input.mode == IdleMode::ShuttingDown && input.phase & 4 == 0 {
             PackedSpan::solid([255, 0, 0])
         } else if let Some(slot) = input.active_slot {
+            if input.flag(LIGHT_MENU_MARKER) {
+                let end = slot.number();
+                fill_range(
+                    &mut self.pixels,
+                    end - 1,
+                    end,
+                    [0, SLOT_INTENSITY, SLOT_INTENSITY],
+                );
+                return None;
+            }
             match slot {
                 SettingSlot::Brightness => {
-                    let count = match PRESET_BAR_COUNTS
-                        .get(usize::from(input.prefs.headlight_preset.id()))
-                    {
-                        Some(&c) => c,
-                        None => 10,
-                    };
+                    let count = ceil_div_by_10(input.prefs.headlight_preset.percent().get());
                     PackedSpan::bar(count, [SLOT_INTENSITY; 3])
                 }
                 SettingSlot::BarLook => {

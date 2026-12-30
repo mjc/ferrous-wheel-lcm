@@ -13,21 +13,39 @@ Ferrous Wheel is experimental firmware. It runs the lights and power button on t
 
 ## Controls
 
-All button shortcuts act immediately on release (no multi-click wait) and only run while the board is parked.
+Park the board and step off both footpad zones.
 
-| Action | Beeper cue | What it does |
-| --- | --- | --- |
-| **1× click** | Chirp (or 1–4 battery pips on off) | Toggle front/rear lights and status bar on or off. |
-| **2× click** | 2 beeps | **Headlight brightness**: Left = dimmer, Right = brighter (`15 / 40 / 70 / 100%`). |
-| **3× click** | Mute chirp | Toggle UI beep mute. High-duty, fault, lock, and shutdown alarms always stay on. |
-| **4× click** | 3 beeps | **Top bar look**: Left / Right cycles all 21 effects live (hold pad to step continuously). |
-| **5× click** | 4 beeps | **LCM duty alarm**: Left / Right sets threshold (`70%` default, `80%`, `90%`, `95%`). |
-| **6× click** | 5 beeps | **Idle auto-shutoff**: Left = off, Right = on. |
-| **Slow 1× while a slot is open** | Next slot's beeps | Step through remaining slots (`Brightness → Bar look → Duty alarm → Idle shutoff → Exit`). |
-| **Long hold (~2.3 s)** | Accelerating ticks | Guarded power off (release cancels). |
-| **4 s hold at boot** | Status LED solid | Enter bootloader OTA recovery. |
+| Power button | Action |
+| --- | --- |
+| **1 click** | Turn the headlights, taillights, and normal status display on or off. |
+| **2 clicks** | Mute or unmute button sounds and battery pips. Settings feedback and alarms stay audible. |
+| **3 clicks** | Open settings at headlight brightness. |
+| **Hold while parked** | Power off. Hold through the accelerating ticks until the final chirp. Release early to cancel. |
+| **Hold for 4 seconds at startup** | Enter bootloader recovery. Release when the small status LED lights. |
 
-While a slot is open, press both footpads, move the wheel, or wait 8 s to exit. Rest the board on its tail when tapping footpads if single-zone start is enabled in Refloat. On boards without a top status bar (such as stock XRV), the LCM plays 1–4 battery pips on boot (one per 25% quartile) and again when you turn the lights off.
+Make two or three clicks in quick succession. The LCM waits 380 ms after a single or double click to see if another follows. The third click opens settings immediately.
+
+### Change a setting
+
+**Click once to advance.** You can click again immediately or take your time. One cyan LED lights for a second to identify the setting, then the bar shows its current value. The number of beeps matches the LED position, so you can also navigate without a top bar.
+
+Tap the left or right footpad zone to change the value. You can make a change while the cyan LED is still on. The preview updates immediately.
+
+> [!CAUTION]
+> If you use single-zone start in Refloat, rest the board on its tail before pressing a footpad. The motor controller still sees those presses while you're changing settings.
+
+| LED and beep count | Setting | Left zone | Right zone |
+| --- | --- | --- | --- |
+| **1** | Headlight brightness | Dimmer | Brighter |
+| **2** | Status bar effect | Previous effect | Next effect |
+| **3** | Duty alarm threshold | Lower | Higher |
+| **4** | Idle shutoff | Off | On |
+
+Brightness steps through 15%, 40%, 70%, and 100%. The duty alarm starts at 70% by default and can also start at 80%, 90%, or 95%. Hold one zone to scroll through the 21 bar effects.
+
+Click once after idle shutoff to exit. You can also press both zones together or leave the controls alone for eight seconds. The menu closes if the board starts moving or loses stationary telemetry. Changes take effect immediately and save automatically.
+
+With sound enabled, the buzzer reports battery level in 1–4 pips at startup and when you turn off the lights. This also works on boards without a top bar, such as a stock XRV.
 
 ## Build the firmware
 

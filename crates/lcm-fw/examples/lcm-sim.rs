@@ -1039,6 +1039,15 @@ Commands:
                 }
             }
             sim.set_button_held(false);
+            // Release and let the multi-click window expire before the next shortcut.
+            let wait_ticks =
+                u32::from(lcm_fw::input::INTER_CLICK_MS).div_ceil(lcm_fw::power::IDLE_TICK_MS);
+            for _ in 0..=wait_ticks {
+                let step = run_step_emit(sim, out, None)?;
+                if step != AppAction::Continue {
+                    return Ok(sim.summary(step));
+                }
+            }
             let label = format!("Headlights toggled {action}");
             let step = run_step_emit(sim, out, Some(&label))?;
             if step != AppAction::Continue {
