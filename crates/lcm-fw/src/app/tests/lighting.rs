@@ -31,27 +31,72 @@ fn preview_and_output_paths_drive_buzzer_led_and_refloat_charging_display() {
     assert_eq!(p.delay, crate::power::IDLE_TICK_MS);
 }
 
-#[test]
-fn refloat_telemetry_updates_remote_brightness_baseline() {
-    let brightness = LcmBrightness::new(
-        Percent::try_new(80).unwrap(),
-        Percent::try_new(60).unwrap(),
-        Percent::try_new(40).unwrap(),
-    );
-    let mut p = Mock {
-        reply: Some(refloat_frame(
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn refloat_telemetry_updates_remote_brightness_baseline(
+        brightness in arb_brightness(),
+        changed in arb_brightness(),
+        saved in 0u8..=100,
+        safe in any::<bool>(),
+    ) {
+        let mut p = Mock {
+            reply: Some(refloat_frame(
+                lcm_core::RefloatState::FaultStartup,
+                FootpadState::None,
+                0,
+                600,
+                Some(brightness),
+                &[],
+            )),
+            ..Mock::default()
+        };
+        let mut app = App::new(&mut p);
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        // First observation records baseline without populating active overrides.
+        prop_assert_eq!(app.lighting.baseline(), Some(brightness));
+        prop_assert_eq!(app.lighting.brightness(), None);
+
+        // Local override holds while remote baseline repeats, and clears on any remote change.
+        let local = Percent::try_new(saved).unwrap();
+        app.lighting.set_local_headlight(local);
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        prop_assert_eq!(app.lighting.baseline(), Some(brightness));
+        prop_assert_eq!(app.lighting.effective_headlight(local, safe), local);
+
+        p.reply = Some(refloat_frame(
             lcm_core::RefloatState::FaultStartup,
             FootpadState::None,
             0,
             600,
-            Some(brightness),
+            Some(changed),
             &[],
-        )),
-        ..Mock::default()
-    };
-    let mut app = App::new(&mut p);
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    assert_eq!(app.lighting.baseline(), Some(brightness));
+        ));
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        prop_assert_eq!(app.lighting.baseline(), Some(changed));
+        if changed.riding() != brightness.riding()
+            && changed.idle() != brightness.idle()
+            && changed.status() != brightness.status()
+        {
+            prop_assert_eq!(app.lighting.brightness(), Some(changed));
+        } else {
+            let expected_riding = if changed.riding() != brightness.riding() {
+                changed.riding()
+            } else {
+                local
+            };
+            let expected_idle = if changed.idle() != brightness.idle() {
+                changed.idle()
+            } else {
+                local
+            };
+            prop_assert_eq!(
+                app.lighting.effective_headlight(local, safe),
+                if safe { expected_idle } else { expected_riding }
+            );
+        }
+    }
 }
 #[test]
 fn framed_imu_suppresses_lifted_light_tracks_side_roll_and_expires_on_miss() {
@@ -170,31 +215,61 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
     assert_eq!(p.pixels, expected_duty);
 }
 
-#[test]
-fn status_bar_uses_vesc_battery_soc_independent_of_pack_voltage() {
-    let prefs = Preferences::defaults();
-    let mut p = Mock::default();
-    // Same 75.6 V pack voltage renders 100% on 18S or 58% on 20S strictly from VESC SoC.
-    let mut parked = safe_telemetry();
-    parked.decivolts = lcm_core::Decivolts::try_new(756).unwrap();
-    let mut lighting = super::super::lighting::Lighting::new();
-    lighting.observe_sample(&parked, Some(Percent::try_new(58).unwrap()));
-    lighting.render(
-        &mut p,
-        super::super::lighting::LightingInput {
-            telemetry: Some(&parked),
-            prefs: &prefs,
-            mode: IdleMode::Active,
-            active_slot: None,
-            charge_state: super::super::trackers::ChargeState::None,
-            flags: super::super::lighting::LIGHT_SAFE,
-            phase: 2,
-            dt_ms: 76,
-        },
-    );
-    let mut expected = [[0; 3]; lcm_core::anim::BAR_PIXELS];
-    Display::status_bar_for_percent(Percent::try_new(58).unwrap(), &parked, &mut expected);
-    assert_eq!(p.pixels, expected);
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn status_bar_uses_vesc_battery_soc_independent_of_pack_voltage(
+        dv_a in 300u16..=1000u16,
+        dv_b in 300u16..=1000u16,
+        soc_raw in 10u8..=100u8,
+        phase in any::<u8>(),
+    ) {
+        let prefs = Preferences::defaults();
+        let soc = Percent::try_new(soc_raw).unwrap();
+        let mut p_a = Mock::default();
+        let mut p_b = Mock::default();
+        let mut parked_a = safe_telemetry();
+        parked_a.decivolts = lcm_core::Decivolts::try_new(dv_a).unwrap();
+        let mut parked_b = safe_telemetry();
+        parked_b.decivolts = lcm_core::Decivolts::try_new(dv_b).unwrap();
+
+        let mut la = super::super::lighting::Lighting::new();
+        la.observe_sample(&parked_a, Some(soc));
+        la.render(
+            &mut p_a,
+            super::super::lighting::LightingInput {
+                telemetry: Some(&parked_a),
+                prefs: &prefs,
+                mode: IdleMode::Active,
+                active_slot: None,
+                charge_state: super::super::trackers::ChargeState::None,
+                flags: super::super::lighting::LIGHT_SAFE,
+                phase,
+                dt_ms: 76,
+            },
+        );
+        let mut lb = super::super::lighting::Lighting::new();
+        lb.observe_sample(&parked_b, Some(soc));
+        lb.render(
+            &mut p_b,
+            super::super::lighting::LightingInput {
+                telemetry: Some(&parked_b),
+                prefs: &prefs,
+                mode: IdleMode::Active,
+                active_slot: None,
+                charge_state: super::super::trackers::ChargeState::None,
+                flags: super::super::lighting::LIGHT_SAFE,
+                phase,
+                dt_ms: 76,
+            },
+        );
+        prop_assert_eq!(p_a.pixels, p_b.pixels);
+
+        let mut expected = [[0; 3]; lcm_core::anim::BAR_PIXELS];
+        Display::status_bar_for_percent(soc, &parked_a, &mut expected);
+        prop_assert_eq!(p_a.pixels, expected);
+    }
 }
 
 #[test]
@@ -242,11 +317,18 @@ fn battery_slot_updates_soc_without_clobbering_refloat_telemetry_across_tick_wra
     );
 }
 
-#[test]
-fn expired_headlights_restart_from_dark_in_either_direction() {
-    for erpm in [-500, 500] {
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn expired_headlights_restart_from_dark_in_either_direction(
+        negative in any::<bool>(),
+        erpm_mag in 200i16..=5000i16,
+        duty in 5i8..=80i8,
+    ) {
+        let erpm = if negative { -erpm_mag } else { erpm_mag };
         let mut p = Mock {
-            reply: Some(riding_frame(20)),
+            reply: Some(riding_frame(duty)),
             ..Mock::default()
         };
         let mut app = App::new(&mut p);
@@ -254,14 +336,14 @@ fn expired_headlights_restart_from_dark_in_either_direction() {
         for _ in 0..14 {
             app.step(&mut p, &mut rx);
         }
-        assert!(p.lights.signed_percent() > 8);
+        prop_assert!(p.lights.signed_percent() > 8);
         p.reply = None;
         app.step(&mut p, &mut rx);
-        assert_ne!(p.lights, Headlight::OFF);
+        prop_assert_ne!(p.lights, Headlight::OFF);
         for _ in 0..24 {
             app.step(&mut p, &mut rx);
         }
-        assert_eq!(p.lights, Headlight::OFF);
+        prop_assert_eq!(p.lights, Headlight::OFF);
 
         let flags = LcmFlags {
             state: lcm_core::RefloatState::Running,
@@ -271,7 +353,7 @@ fn expired_headlights_restart_from_dark_in_either_direction() {
         let sample = LcmSample::try_new(
             flags,
             0,
-            20,
+            u8::try_from(duty).unwrap(),
             erpm,
             0,
             lcm_core::Decivolts::try_new(600).unwrap(),
@@ -288,7 +370,76 @@ fn expired_headlights_restart_from_dark_in_either_direction() {
                 break;
             }
         }
-        assert_eq!(p.lights.signed_percent(), if erpm < 0 { -2 } else { 2 });
+        prop_assert_eq!(p.lights.signed_percent(), if erpm < 0 { -2 } else { 2 });
+    }
+
+    #[test]
+    fn scale_percent_is_monotone_and_bounded(a in 0u8..=100u8, b in 0u8..=100u8) {
+        prop_assert_eq!(scale_percent(0), 0);
+        prop_assert_eq!(scale_percent(100), 255);
+        if a <= b {
+            prop_assert!(scale_percent(a) <= scale_percent(b));
+        } else {
+            prop_assert!(scale_percent(a) >= scale_percent(b));
+        }
+    }
+
+    #[test]
+    fn headlight_safety_suppression_and_ramp_bounds(
+        steps in prop::collection::vec(
+            (
+                any::<bool>(), // has_telemetry
+                arb_footpad(),
+                any::<bool>(), // flywheel
+                any::<bool>(), // headlights_enabled
+                any::<bool>(), // lifted
+                any::<bool>(), // safe
+                any::<bool>(), // preview_brightness
+                prop::sample::select(&[IdleMode::Active, IdleMode::Parked, IdleMode::Dozing, IdleMode::ShuttingDown][..]),
+            ),
+            1..=30,
+        ),
+        prefs_base in arb_prefs(),
+    ) {
+        let mut p = Mock::default();
+        let mut lighting = super::super::lighting::Lighting::new();
+        for (has_tel, pads, flywheel, hl_on, lifted, safe, preview, mode) in steps {
+            let mut prefs = prefs_base;
+            prefs.set_flag(Preferences::FLAG_HEADLIGHTS, hl_on);
+            let mut t = safe_telemetry();
+            t.pads = pads;
+            if flywheel {
+                t.source = Source::Refloat {
+                    state: lcm_core::RefloatState::RunningFlywheel,
+                    handtest: false,
+                    brightness: None,
+                };
+            }
+            if has_tel {
+                lighting.observe_sample(&t, None);
+            }
+            let flags = (if safe { super::super::lighting::LIGHT_SAFE } else { 0 })
+                | (if lifted { super::super::lighting::LIGHT_IMU_LIFTED } else { 0 });
+            lighting.update_headlights(
+                &mut p,
+                &super::super::lighting::LightingInput {
+                    telemetry: has_tel.then_some(&t),
+                    prefs: &prefs,
+                    mode,
+                    active_slot: preview.then_some(SettingSlot::Brightness),
+                    charge_state: super::super::trackers::ChargeState::None,
+                    flags,
+                    phase: 0,
+                    dt_ms: 20,
+                },
+            );
+            prop_assert!(p.lights.signed_percent().unsigned_abs() <= 100);
+            if !has_tel {
+                prop_assert_eq!(p.lights, Headlight::OFF);
+            } else if !preview && (!hl_on || (safe && lifted) || (flywheel && pads.is_clear())) {
+                prop_assert_eq!(lighting.fader_target(), Headlight::OFF);
+            }
+        }
     }
 }
 

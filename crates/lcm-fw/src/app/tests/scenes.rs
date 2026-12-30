@@ -417,3 +417,202 @@ fn display_scene_precedence_and_override_state_advancement() {
     let _ = sb_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert_eq!(p.pixels, expected, "Footpads must beat status-off");
 }
+
+fn arb_setting_slot() -> impl Strategy<Value = SettingSlot> {
+    prop::sample::select(
+        &[
+            SettingSlot::Brightness,
+            SettingSlot::BarLook,
+            SettingSlot::DutyAlarm,
+            SettingSlot::IdleTimeout,
+        ][..],
+    )
+}
+
+fn arb_charge_state() -> impl Strategy<Value = super::super::trackers::ChargeState> {
+    use super::super::trackers::ChargeState;
+    prop::sample::select(&[ChargeState::None, ChargeState::Charging, ChargeState::Full][..])
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn lighting_overlay_precedence_matrix(
+        has_telemetry in any::<bool>(),
+        ext_shutdown in any::<bool>(),
+        mode in prop::sample::select(&[IdleMode::Active, IdleMode::Parked, IdleMode::Dozing, IdleMode::ShuttingDown][..]),
+        active_slot in prop::option::of(arb_setting_slot()),
+        menu_marker in any::<bool>(),
+        toggle_flash in prop::option::of(any::<bool>()),
+        handtest in any::<bool>(),
+        comm_fault in any::<bool>(),
+        fault_code in prop::option::of(1u8..=15u8),
+        charge_state in arb_charge_state(),
+        soc_pct in prop::option::of(0u8..=100u8),
+        pads in arb_footpad(),
+        phase in any::<u8>(),
+        prefs in arb_prefs(),
+    ) {
+        use super::super::lighting::{LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_MENU_MARKER, LIGHT_SAFE};
+
+        let mut p = Mock::default();
+        let mut lighting = Lighting::new();
+        if let Some(pct) = soc_pct {
+            lighting.observe_battery(Percent::try_new(pct).unwrap());
+        }
+        let mut t = safe_telemetry();
+        t.source = Source::Refloat {
+            state: lcm_core::RefloatState::FaultStartup,
+            handtest,
+            brightness: None,
+        };
+        t.pads = pads;
+        t.fault = fault_code.and_then(NonZeroU8::new);
+        if has_telemetry {
+            lighting.observe_sample(&t, None);
+        }
+        if let Some(en) = toggle_flash {
+            lighting.trigger_toggle_flash(en);
+        }
+
+        let flags = LIGHT_SAFE
+            | if ext_shutdown { LIGHT_EXT_SHUTDOWN } else { 0 }
+            | if comm_fault { LIGHT_COMM_FAULT } else { 0 }
+            | if menu_marker { LIGHT_MENU_MARKER } else { 0 };
+        let dt_ms = 20u16;
+        lighting.render_pixels(
+            &mut p,
+            &LightingInput {
+                telemetry: has_telemetry.then_some(&t),
+                prefs: &prefs,
+                mode,
+                active_slot,
+                charge_state,
+                flags,
+                phase,
+                dt_ms,
+            },
+        );
+
+        if !has_telemetry {
+            if ext_shutdown {
+                let end = usize::from(10 - lcm_core::anim::rem_by_10(phase >> 3));
+                prop_assert_eq!(&p.pixels[..end], &[[255, 0, 0]; BAR_PIXELS][..end]);
+                prop_assert_eq!(&p.pixels[end..], &[[0; 3]; BAR_PIXELS][end..]);
+            } else if comm_fault && (phase >> 3) & 1 == 0 {
+                prop_assert_eq!(p.pixels, [[255, 0, 255]; BAR_PIXELS]);
+            } else {
+                prop_assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);
+            }
+            return Ok(());
+        }
+
+        if ext_shutdown {
+            let end = usize::from(10 - lcm_core::anim::rem_by_10(phase >> 3));
+            prop_assert_eq!(&p.pixels[..end], &[[255, 0, 0]; BAR_PIXELS][..end]);
+            prop_assert_eq!(&p.pixels[end..], &[[0; 3]; BAR_PIXELS][end..]);
+        } else if mode == IdleMode::ShuttingDown && phase & 4 == 0 {
+            prop_assert_eq!(p.pixels, [[255, 0, 0]; BAR_PIXELS]);
+        } else if let Some(slot) = active_slot {
+            if menu_marker {
+                let idx = usize::from(slot.number() - 1);
+                prop_assert_eq!(p.pixels[idx], [0, 200, 200]);
+            } else {
+                match slot {
+                    SettingSlot::Brightness => {
+                        let count = usize::from(lcm_core::anim::ceil_div_by_10(
+                            prefs.headlight_preset.percent().get(),
+                        ));
+                        prop_assert_eq!(&p.pixels[..count], &[[200; 3]; BAR_PIXELS][..count]);
+                        prop_assert_eq!(&p.pixels[count..], &[[0; 3]; BAR_PIXELS][count..]);
+                    }
+                    SettingSlot::DutyAlarm => {
+                        let count = usize::from(7 + prefs.duty_alert_pct.stop_index());
+                        prop_assert_eq!(&p.pixels[..count], &[[255, 0, 0]; BAR_PIXELS][..count]);
+                        prop_assert_eq!(&p.pixels[count..], &[[0; 3]; BAR_PIXELS][count..]);
+                    }
+                    SettingSlot::IdleTimeout => {
+                        let rgb = if prefs.idle_timeout_enabled() {
+                            [0, 200, 0]
+                        } else {
+                            [200, 0, 0]
+                        };
+                        prop_assert_eq!(p.pixels, [rgb; BAR_PIXELS]);
+                    }
+                    SettingSlot::BarLook => {}
+                }
+            }
+        } else if let Some(enabled) = toggle_flash {
+            let intensity = vesc_math::scale_ratio_floor::<255, 500, 500>(u32::from(500 - dt_ms))
+                .to_le_bytes()[0];
+            let rgb = if enabled { [0, intensity, 0] } else { [intensity, 0, 0] };
+            prop_assert_eq!(p.pixels, [rgb; BAR_PIXELS]);
+        } else if handtest {
+            let mut expected = [[0; 3]; BAR_PIXELS];
+            let mut anim = Animator::new();
+            let st_int = scale_percent(prefs.status_brightness.get()).max(128);
+            anim.render_handtest_idle(pads, phase, st_int, &mut expected);
+            prop_assert_eq!(p.pixels, expected);
+        } else if comm_fault {
+            let rgb = if (phase >> 3) & 1 == 0 { [255, 0, 255] } else { [0; 3] };
+            prop_assert_eq!(p.pixels, [rgb; BAR_PIXELS]);
+        } else if let Some(code) = fault_code {
+            let count = usize::from(code.min(10));
+            let blink = if (phase >> 5) & 1 == 0 { 255 } else { 63 };
+            prop_assert_eq!(&p.pixels[..count], &[[blink, 0, 0]; BAR_PIXELS][..count]);
+            prop_assert_eq!(&p.pixels[count..], &[[0; 3]; BAR_PIXELS][count..]);
+        }
+    }
+
+    #[test]
+    fn boot_animation_never_replays_after_completion_or_override(
+        override_kind in 0u8..7u8,
+        extra_ticks in 1u8..=40u8,
+    ) {
+        let (initial_frame, status_leds_on, low_soc) = match override_kind {
+            0 => (riding_frame(20), true, false),
+            1 => (charging_frame(600), true, false),
+            2 => (parked_frame(), true, true),
+            3 => (
+                refloat_frame(lcm_core::RefloatState::Disabled, FootpadState::None, 0, 600, None, &[]),
+                true,
+                false,
+            ),
+            4 => (fault_frame(3), true, false),
+            5 => (
+                refloat_frame(lcm_core::RefloatState::FaultStartup, FootpadState::Left, 0, 600, None, &[]),
+                true,
+                false,
+            ),
+            _ => (parked_frame(), false, false),
+        };
+        let mut p = Mock {
+            reply: Some(initial_frame),
+            ..Mock::default()
+        };
+        let mut app = App::new(&mut p);
+        app.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
+        app.store.prefs.set_flag(Preferences::FLAG_STATUS_LEDS, status_leds_on);
+        if low_soc {
+            app.lighting.observe_battery(Percent::try_new(3).unwrap());
+        }
+        let boot_pixels = expected_solid_red(255);
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+
+        app.store.prefs.set_flag(Preferences::FLAG_STATUS_LEDS, true);
+        if low_soc {
+            app.lighting.observe_battery(Percent::try_new(80).unwrap());
+        }
+        p.reply = Some(parked_frame());
+        for _ in 0..extra_ticks {
+            let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+            prop_assert_ne!(
+                p.pixels,
+                boot_pixels,
+                "Boot must not replay after override kind {}",
+                override_kind
+            );
+        }
+    }
+}

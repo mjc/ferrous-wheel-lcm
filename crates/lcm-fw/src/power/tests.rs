@@ -1,5 +1,10 @@
+extern crate std;
+
 use super::*;
+use crate::tests::strategies::{arb_footpad, arb_refloat_state};
 use lcm_core::{CentiampCurrent, Decivolts, FootpadState, Motion, RefloatState, Source};
+use proptest::prelude::*;
+
 const IDLE: Telemetry = Telemetry {
     source: Source::Refloat {
         state: RefloatState::FaultStartup,
@@ -13,6 +18,188 @@ const IDLE: Telemetry = Telemetry {
     input_current: CentiampCurrent::ZERO,
     decivolts: const { Decivolts::try_new(600).unwrap() },
 };
+
+fn evidence_strategy() -> impl Strategy<Value = ShutdownEvidence> {
+    prop_oneof![
+        Just(ShutdownEvidence::Parked),
+        Just(ShutdownEvidence::Unsafe),
+        Just(ShutdownEvidence::Missing),
+    ]
+}
+
+fn motion_strategy() -> impl Strategy<Value = Motion> {
+    prop_oneof![
+        any::<u8>().prop_map(|pitch| Motion::Parked { pitch }),
+        (0u8..=100, any::<bool>()).prop_map(|(duty, inverted)| Motion::Riding { duty, inverted }),
+    ]
+}
+
+fn boundary_i32_strategy(limit: i32) -> impl Strategy<Value = i32> {
+    prop_oneof![
+        3 => -(limit + 2)..=(limit + 2),
+        1 => Just(i32::MIN),
+        1 => Just(i32::MAX),
+        1 => any::<i32>(),
+    ]
+}
+
+fn telemetry_strategy() -> impl Strategy<Value = Option<Telemetry>> {
+    let source = prop_oneof![
+        3 => (arb_refloat_state(), any::<bool>()).prop_map(|(state, handtest)| {
+            Source::Refloat {
+                state,
+                handtest,
+                brightness: None,
+            }
+        }),
+        1 => Just(Source::Vesc),
+    ];
+    let tele = (
+        source,
+        motion_strategy(),
+        arb_footpad(),
+        boundary_i32_strategy(10),
+        boundary_i32_strategy(100),
+    )
+        .prop_map(|(source, motion, pads, erpm, centiamps)| Telemetry {
+            source,
+            motion,
+            pads,
+            fault: None,
+            erpm,
+            input_current: CentiampCurrent::from_centiamps(centiamps),
+            decivolts: const { Decivolts::try_new(600).unwrap() },
+        });
+    prop_oneof![
+        1 => Just(None),
+        4 => tele.prop_map(Some),
+    ]
+}
+
+fn initial_idle_ticks_strategy() -> impl Strategy<Value = u16> {
+    prop_oneof![
+        2 => Just(0u16),
+        2 => (IDLE_PARKED_AT - 1)..=(IDLE_PARKED_AT + 1),
+        2 => (IDLE_DOZING_AT - 1)..=(IDLE_DOZING_AT + 1),
+        3 => (IDLE_SHUTDOWN_AT - 2)..=(IDLE_SHUTDOWN_AT + 1),
+        3 => (IDLE_OFF_AT - 2)..=IDLE_OFF_AT,
+        2 => 0u16..=IDLE_OFF_AT,
+    ]
+}
+
+#[derive(Clone, Copy, Debug)]
+enum IdleOp {
+    Update {
+        pressed: bool,
+        evidence: ShutdownEvidence,
+    },
+    ImuSlot {
+        pressed: bool,
+        last_fresh_parked: bool,
+    },
+    PauseForConfig,
+}
+
+fn idle_op_strategy() -> impl Strategy<Value = IdleOp> {
+    prop_oneof![
+        4 => (any::<bool>(), evidence_strategy())
+            .prop_map(|(pressed, evidence)| IdleOp::Update { pressed, evidence }),
+        4 => (any::<bool>(), any::<bool>())
+            .prop_map(|(pressed, last_fresh_parked)| IdleOp::ImuSlot { pressed, last_fresh_parked }),
+        1 => Just(IdleOp::PauseForConfig),
+    ]
+}
+
+fn model_idle_mode(ticks: u16) -> IdleMode {
+    if ticks < IDLE_PARKED_AT {
+        IdleMode::Active
+    } else if ticks < IDLE_DOZING_AT {
+        IdleMode::Parked
+    } else if ticks < IDLE_SHUTDOWN_AT {
+        IdleMode::Dozing
+    } else if ticks < IDLE_OFF_AT {
+        IdleMode::ShuttingDown
+    } else {
+        IdleMode::Off
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ShutdownOp {
+    SampleParked {
+        pressed: bool,
+        parked: bool,
+    },
+    Update {
+        pressed: bool,
+        evidence: ShutdownEvidence,
+    },
+    ObserveButtonWithoutPoll {
+        pressed: bool,
+    },
+    ImmediateFaultKill {
+        pressed: bool,
+        fault_active: bool,
+    },
+}
+
+fn shutdown_op_strategy() -> impl Strategy<Value = ShutdownOp> {
+    prop_oneof![
+        3 => (any::<bool>(), any::<bool>())
+            .prop_map(|(pressed, parked)| ShutdownOp::SampleParked { pressed, parked }),
+        3 => (any::<bool>(), evidence_strategy())
+            .prop_map(|(pressed, evidence)| ShutdownOp::Update { pressed, evidence }),
+        2 => any::<bool>()
+            .prop_map(|pressed| ShutdownOp::ObserveButtonWithoutPoll { pressed }),
+        2 => (any::<bool>(), any::<bool>())
+            .prop_map(|(pressed, fault_active)| ShutdownOp::ImmediateFaultKill { pressed, fault_active }),
+    ]
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ExtOp {
+    Trigger,
+    Cancel,
+    Tick(u16),
+}
+
+fn ext_dt_strategy() -> impl Strategy<Value = u16> {
+    prop_oneof![
+        1 => Just(0u16),
+        3 => 1u16..=50,
+        2 => (EXTERNAL_SHUTDOWN_WAIT_MS - 2)..=(EXTERNAL_SHUTDOWN_WAIT_MS + 2),
+        1 => any::<u16>(),
+    ]
+}
+
+fn ext_op_strategy() -> impl Strategy<Value = ExtOp> {
+    prop_oneof![
+        2 => Just(ExtOp::Trigger),
+        1 => Just(ExtOp::Cancel),
+        5 => ext_dt_strategy().prop_map(ExtOp::Tick),
+    ]
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CommOp {
+    Reply,
+    Miss,
+    TickMs(u32),
+}
+
+fn comm_op_strategy() -> impl Strategy<Value = CommOp> {
+    prop_oneof![
+        2 => Just(CommOp::Reply),
+        4 => Just(CommOp::Miss),
+        3 => prop_oneof![
+            1 => Just(0u32),
+            3 => 1u32..=1000,
+            1 => Just(30_000u32),
+            2 => 59_999u32..=60_001,
+            1 => (u32::MAX - 20)..=u32::MAX,
+        ].prop_map(CommOp::TickMs),
+    ]
+}
 
 #[test]
 fn requires_release_and_full_hold() {
@@ -86,150 +273,6 @@ fn unsafe_or_missing_sample_cancels_until_released() {
             assert!(!guard.sample(true, Some(&IDLE)))
         }
     }
-}
-
-#[test]
-fn update_allows_missing_and_blocks_unsafe_until_release() {
-    // Missing (no Refloat/FOB or stationary VESC fallback) allows manual hold after release.
-    let mut missing = Shutdown::default();
-    for _ in 0..40 {
-        assert!(!missing.update(true, ShutdownEvidence::Missing));
-    }
-    assert!(!missing.update(false, ShutdownEvidence::Missing));
-    for _ in 0..30 {
-        assert!(!missing.update(true, ShutdownEvidence::Missing));
-    }
-    assert!(missing.update(true, ShutdownEvidence::Missing));
-
-    // Unsafe evidence (including missing while riding guard is blocked) disarms until release.
-    let mut guard = Shutdown::default();
-    guard.update(false, ShutdownEvidence::Parked);
-    for _ in 0..30 {
-        assert!(!guard.update(true, ShutdownEvidence::Parked));
-    }
-    assert!(!guard.update(true, ShutdownEvidence::Unsafe));
-    for _ in 0..40 {
-        assert!(!guard.update(true, ShutdownEvidence::Parked));
-    }
-}
-
-#[test]
-fn idle_timer_transitions_through_all_tiers_on_parked_evidence() {
-    let mut timer = IdleTimer::new();
-    assert_eq!(timer.mode(), IdleMode::Active);
-    assert_eq!(timer.ticks(), 0);
-
-    for expected_tick in 1..IDLE_PARKED_AT {
-        assert_eq!(
-            timer.update(false, ShutdownEvidence::Parked),
-            IdleMode::Active
-        );
-        assert_eq!(timer.ticks(), expected_tick);
-    }
-    assert_eq!(
-        timer.update(false, ShutdownEvidence::Parked),
-        IdleMode::Parked
-    );
-    assert_eq!(timer.ticks(), IDLE_PARKED_AT);
-
-    for _ in (IDLE_PARKED_AT + 1)..IDLE_DOZING_AT {
-        assert_eq!(
-            timer.update(false, ShutdownEvidence::Parked),
-            IdleMode::Parked
-        );
-    }
-    assert_eq!(
-        timer.update(false, ShutdownEvidence::Parked),
-        IdleMode::Dozing
-    );
-
-    for _ in (IDLE_DOZING_AT + 1)..IDLE_SHUTDOWN_AT {
-        assert_eq!(
-            timer.update(false, ShutdownEvidence::Parked),
-            IdleMode::Dozing
-        );
-    }
-    assert_eq!(
-        timer.update(false, ShutdownEvidence::Parked),
-        IdleMode::ShuttingDown
-    );
-
-    for _ in (IDLE_SHUTDOWN_AT + 1)..IDLE_OFF_AT {
-        assert_eq!(
-            timer.update(false, ShutdownEvidence::Parked),
-            IdleMode::ShuttingDown
-        );
-    }
-    assert_eq!(timer.update(false, ShutdownEvidence::Parked), IdleMode::Off);
-    // Stays Off on continued parked samples without wrapping u16.
-    assert_eq!(timer.update(false, ShutdownEvidence::Parked), IdleMode::Off);
-}
-
-#[test]
-fn idle_timer_aborts_on_button_or_unsafe_and_holds_safe_on_missing() {
-    // Button press resets from every tier including ShuttingDown.
-    for target in [IDLE_PARKED_AT, IDLE_DOZING_AT, IDLE_SHUTDOWN_AT] {
-        let mut timer = IdleTimer::new();
-        for _ in 0..target {
-            timer.update(false, ShutdownEvidence::Parked);
-        }
-        assert_eq!(
-            timer.update(true, ShutdownEvidence::Parked),
-            IdleMode::Active
-        );
-        assert_eq!(timer.ticks(), 0);
-    }
-
-    // Unsafe evidence (riding, footpads, charging, handtest, moving VESC) resets to Active.
-    let mut timer = IdleTimer::new();
-    for _ in 0..IDLE_SHUTDOWN_AT {
-        timer.update(false, ShutdownEvidence::Parked);
-    }
-    assert_eq!(timer.mode(), IdleMode::ShuttingDown);
-    assert_eq!(
-        timer.update(false, ShutdownEvidence::Unsafe),
-        IdleMode::Active
-    );
-    assert_eq!(timer.ticks(), 0);
-
-    // Missing evidence never advances from Dozing.
-    for _ in 0..IDLE_DOZING_AT {
-        timer.update(false, ShutdownEvidence::Parked);
-    }
-    assert_eq!(timer.mode(), IdleMode::Dozing);
-    assert_eq!(
-        timer.update(false, ShutdownEvidence::Missing),
-        IdleMode::Dozing
-    );
-    assert_eq!(timer.ticks(), IDLE_DOZING_AT);
-
-    // Missing evidence during ShuttingDown clamps below ShuttingDown so Off cannot fire.
-    let mut warn = IdleTimer::new();
-    for _ in 0..(IDLE_OFF_AT - 1) {
-        warn.update(false, ShutdownEvidence::Parked);
-    }
-    assert_eq!(warn.mode(), IdleMode::ShuttingDown);
-    assert_eq!(
-        warn.update(false, ShutdownEvidence::Missing),
-        IdleMode::Dozing
-    );
-    assert_eq!(warn.ticks(), IDLE_SHUTDOWN_AT - 1);
-    assert_eq!(
-        warn.update(false, ShutdownEvidence::Missing),
-        IdleMode::Dozing
-    );
-    // Resuming parked telemetry plays the full warning window again before Off.
-    assert_eq!(
-        warn.update(false, ShutdownEvidence::Parked),
-        IdleMode::ShuttingDown
-    );
-    for _ in 1..IDLE_SHUTDOWN_WARN_TICKS {
-        assert_eq!(
-            warn.update(false, ShutdownEvidence::Parked),
-            IdleMode::ShuttingDown
-        );
-    }
-    assert_eq!(warn.update(false, ShutdownEvidence::Parked), IdleMode::Off);
 }
 
 #[test]
@@ -380,82 +423,6 @@ fn imu_slot_never_starts_warning_or_issues_off_even_with_fresh_parked() {
 }
 
 #[test]
-fn imu_slot_with_missing_or_stale_telemetry_is_conservative() {
-    // Missing/stale/non-parked evidence never advances in Active, Parked, or Dozing.
-    for target in [0, IDLE_PARKED_AT, IDLE_DOZING_AT, IDLE_SHUTDOWN_AT - 1] {
-        let mut timer = IdleTimer::new();
-        for _ in 0..target {
-            timer.update(false, ShutdownEvidence::Parked);
-        }
-        let before = timer.mode();
-        for _ in 0..16 {
-            assert_eq!(timer.observe_imu_slot(false, false), before);
-            assert_eq!(timer.ticks(), target);
-        }
-    }
-
-    // Missing/stale evidence during ShuttingDown cancels the warning and clamps to Dozing.
-    for target in [IDLE_SHUTDOWN_AT, IDLE_OFF_AT - 1] {
-        let mut timer = IdleTimer::new();
-        for _ in 0..target {
-            timer.update(false, ShutdownEvidence::Parked);
-        }
-        assert_eq!(timer.mode(), IdleMode::ShuttingDown);
-        assert_eq!(timer.observe_imu_slot(false, false), IdleMode::Dozing);
-        assert_eq!(timer.ticks(), IDLE_SHUTDOWN_AT - 1);
-
-        // Resuming fresh parked polls requires the full warning window again.
-        assert_eq!(
-            timer.update(false, ShutdownEvidence::Parked),
-            IdleMode::ShuttingDown
-        );
-        for _ in 1..IDLE_SHUTDOWN_WARN_TICKS {
-            assert_eq!(
-                timer.update(false, ShutdownEvidence::Parked),
-                IdleMode::ShuttingDown
-            );
-        }
-        assert_eq!(timer.update(false, ShutdownEvidence::Parked), IdleMode::Off);
-    }
-
-    // Simulated missed poll followed immediately by an IMU slot never advances or warns.
-    let mut timer = IdleTimer::new();
-    for _ in 0..(IDLE_SHUTDOWN_AT - 1) {
-        timer.update(false, ShutdownEvidence::Parked);
-    }
-    assert_eq!(
-        timer.update(false, ShutdownEvidence::Missing),
-        IdleMode::Dozing
-    );
-    assert_eq!(timer.observe_imu_slot(false, false), IdleMode::Dozing);
-    assert_eq!(timer.ticks(), IDLE_SHUTDOWN_AT - 1);
-}
-
-#[test]
-fn imu_slot_button_press_resets_from_every_tier() {
-    for target in [
-        0,
-        IDLE_PARKED_AT,
-        IDLE_DOZING_AT,
-        IDLE_SHUTDOWN_AT,
-        IDLE_OFF_AT - 1,
-        IDLE_OFF_AT,
-    ] {
-        for last_fresh_parked in [false, true] {
-            let mut timer = IdleTimer::new();
-            for _ in 0..target {
-                timer.update(false, ShutdownEvidence::Parked);
-            }
-            assert_eq!(
-                timer.observe_imu_slot(true, last_fresh_parked),
-                IdleMode::Active
-            );
-            assert_eq!(timer.ticks(), 0);
-        }
-    }
-}
-
-#[test]
 fn exact_idle_thresholds_are_preserved() {
     assert_eq!(IDLE_TICK_MS, 76);
     assert_eq!(IDLE_ACTIVE_TICKS, 53);
@@ -470,53 +437,6 @@ fn exact_idle_thresholds_are_preserved() {
 }
 
 #[test]
-fn idle_timer_pause_for_config_resets_from_every_tier() {
-    for target in [
-        0,
-        IDLE_PARKED_AT,
-        IDLE_DOZING_AT,
-        IDLE_SHUTDOWN_AT,
-        IDLE_OFF_AT - 1,
-        IDLE_OFF_AT,
-    ] {
-        let mut timer = IdleTimer::new();
-        for _ in 0..target {
-            timer.update(false, ShutdownEvidence::Parked);
-        }
-        timer.pause_for_config();
-        assert_eq!(timer.mode(), IdleMode::Active);
-        assert_eq!(timer.ticks(), 0);
-    }
-}
-
-#[test]
-fn immediate_fault_kill_requires_release_and_active_fault() {
-    // Boot-held button never triggers immediate fault kill even when fault is active.
-    let mut boot_held = Shutdown::default();
-    for _ in 0..10 {
-        assert!(!boot_held.immediate_fault_kill(true, true));
-    }
-    // Releasing arms the guard; a fresh press with fault active triggers immediately.
-    assert!(!boot_held.immediate_fault_kill(false, true));
-    assert!(boot_held.immediate_fault_kill(true, true));
-
-    // Armed guard does not kill when fault_active is false.
-    let mut no_fault = Shutdown::default();
-    assert!(!no_fault.immediate_fault_kill(false, false));
-    assert!(!no_fault.immediate_fault_kill(true, false));
-    // If a fault becomes active during a press made after prior release, it kills immediately.
-    assert!(no_fault.immediate_fault_kill(true, true));
-
-    // Unsafe cancel disarms the guard until the button is released again.
-    let mut canceled = Shutdown::default();
-    assert!(!canceled.update(false, ShutdownEvidence::Parked));
-    assert!(!canceled.update(true, ShutdownEvidence::Unsafe));
-    assert!(!canceled.immediate_fault_kill(true, true));
-    assert!(!canceled.immediate_fault_kill(false, true));
-    assert!(canceled.immediate_fault_kill(true, true));
-}
-
-#[test]
 fn external_shutdown_is_niche_packed_to_two_bytes() {
     assert_eq!(core::mem::size_of::<ExternalShutdown>(), 2);
 }
@@ -527,44 +447,14 @@ fn external_shutdown_waits_four_seconds_then_recovers() {
 
     let mut ext = ExternalShutdown::new();
     assert_eq!(ext, ExternalShutdown::default());
-    assert!(!ext.is_active());
-    assert_eq!(ext.elapsed_ms(), 0);
-    assert!(!ext.tick_ms(100));
-
     ext.trigger();
-    assert!(ext.is_active());
-    assert_eq!(ext.elapsed_ms(), 0);
-    assert!(ext.tick_ms(0));
-    assert_eq!(ext.elapsed_ms(), 0);
-
     assert!(ext.tick_ms(1_500));
-    assert_eq!(ext.elapsed_ms(), 1_500);
-    // Repeated trigger while already waiting does not reset the recovery deadline.
     ext.trigger();
     assert_eq!(ext.elapsed_ms(), 1_500);
-
     assert!(ext.tick_ms(2_499));
-    assert!(ext.is_active());
     assert_eq!(ext.elapsed_ms(), 3_999);
-
-    // At 4,000 ms, false-positive external shutdown recovers cleanly to Idle.
     assert!(!ext.tick_ms(1));
     assert_eq!(ext, ExternalShutdown::new());
-    assert!(!ext.is_active());
-    assert_eq!(ext.elapsed_ms(), 0);
-
-    // Can re-trigger, cancel early, and saturate on large dt_ms.
-    ext.trigger();
-    assert!(ext.tick_ms(500));
-    ext.cancel();
-    assert_eq!(ext, ExternalShutdown::new());
-    assert!(!ext.is_active());
-    assert_eq!(ext.elapsed_ms(), 0);
-    ext.trigger();
-    assert!(!ext.tick_ms(u16::MAX));
-    assert_eq!(ext, ExternalShutdown::new());
-    assert!(!ext.is_active());
-    assert_eq!(ext.elapsed_ms(), 0);
 }
 
 #[test]
@@ -572,57 +462,306 @@ fn comm_health_faults_only_after_alive_and_five_misses() {
     assert_eq!(COMM_TIMEOUT_MISSES, 5);
 
     let mut health = CommHealth::new();
-    assert!(!health.vesc_ever_alive());
-    assert_eq!(health.consecutive_misses(), 0);
-    assert_eq!(health.silent_since_boot_ms(), 0);
-    assert!(!health.comm_timeout_fault());
-
-    // Never raises comm-timeout fault before the VESC has ever replied.
     for _ in 0..10 {
         health.record_miss();
     }
-    assert_eq!(health.consecutive_misses(), 10);
     assert!(!health.comm_timeout_fault());
-
-    // Tracks boot silence beyond 30 s and saturates cleanly.
     health.tick_ms(30_000);
-    assert_eq!(health.silent_since_boot_ms(), 30_000);
     health.tick_ms(1);
     assert_eq!(health.silent_since_boot_ms(), 30_001);
 
-    // First valid reply latches alive, clears misses, and freezes silent_since_boot_ms.
     health.record_reply();
     assert!(health.vesc_ever_alive());
-    assert_eq!(health.consecutive_misses(), 0);
-    assert!(!health.comm_timeout_fault());
     health.tick_ms(5_000);
     assert_eq!(health.silent_since_boot_ms(), 30_001);
 
-    // Fault raises only on the 5th consecutive miss.
     for expected in 1..COMM_TIMEOUT_MISSES {
         health.record_miss();
         assert_eq!(health.consecutive_misses(), expected);
         assert!(!health.comm_timeout_fault());
     }
     health.record_miss();
-    assert_eq!(health.consecutive_misses(), COMM_TIMEOUT_MISSES);
     assert!(health.comm_timeout_fault());
-
-    // Miss counter saturates at u8::MAX without wrapping the fault off.
-    for _ in 0..300 {
-        health.record_miss();
-    }
-    assert_eq!(health.consecutive_misses(), u8::MAX);
-    assert!(health.comm_timeout_fault());
-
-    // Any valid reply clears the fault immediately.
     health.record_reply();
-    assert_eq!(health.consecutive_misses(), 0);
     assert!(!health.comm_timeout_fault());
+}
 
-    // Boot-silence counter saturates cleanly on u32::MAX.
-    let mut silent = CommHealth::new();
-    silent.tick_ms(u32::MAX - 10);
-    silent.tick_ms(50);
-    assert_eq!(silent.silent_since_boot_ms(), u32::MAX);
+proptest! {
+    #[test]
+    fn idle_timer_state_machine_matches_reference_model(
+        start_ticks in initial_idle_ticks_strategy(),
+        ops in prop::collection::vec(idle_op_strategy(), 0..=64),
+    ) {
+        let mut timer = IdleTimer::new();
+        for _ in 0..start_ticks {
+            timer.update(false, ShutdownEvidence::Parked);
+        }
+        let mut model_ticks = start_ticks;
+        prop_assert_eq!(timer.ticks(), model_ticks);
+        prop_assert_eq!(timer.mode(), model_idle_mode(model_ticks));
+
+        for op in ops {
+            let prev_ticks = model_ticks;
+            let prev_mode = model_idle_mode(prev_ticks);
+            match op {
+                IdleOp::Update { pressed, evidence } => {
+                    if pressed || evidence == ShutdownEvidence::Unsafe {
+                        model_ticks = 0;
+                    } else if evidence == ShutdownEvidence::Parked {
+                        model_ticks = model_ticks.saturating_add(1).min(IDLE_OFF_AT);
+                    } else if model_ticks >= IDLE_SHUTDOWN_AT {
+                        model_ticks = IDLE_SHUTDOWN_AT - 1;
+                    }
+                    let got = timer.update(pressed, evidence);
+                    let expected = model_idle_mode(model_ticks);
+                    prop_assert_eq!(got, expected);
+                    if pressed || evidence == ShutdownEvidence::Unsafe {
+                        prop_assert_eq!(got, IdleMode::Active);
+                    }
+                    if evidence == ShutdownEvidence::Missing && !pressed {
+                        prop_assert!(model_ticks <= prev_ticks);
+                        prop_assert!(got < IdleMode::ShuttingDown);
+                    }
+                    if got == IdleMode::Off && prev_mode != IdleMode::Off {
+                        prop_assert!(!pressed && evidence == ShutdownEvidence::Parked);
+                        prop_assert_eq!(prev_ticks, IDLE_OFF_AT - 1);
+                    }
+                }
+                IdleOp::ImuSlot { pressed, last_fresh_parked } => {
+                    if pressed {
+                        model_ticks = 0;
+                    } else if !last_fresh_parked {
+                        if model_ticks >= IDLE_SHUTDOWN_AT {
+                            model_ticks = IDLE_SHUTDOWN_AT - 1;
+                        }
+                    } else {
+                        let limit = if prev_ticks < IDLE_SHUTDOWN_AT {
+                            IDLE_SHUTDOWN_AT - 1
+                        } else {
+                            IDLE_OFF_AT - 1
+                        };
+                        model_ticks = (prev_ticks + 1).min(limit);
+                    }
+                    let got = timer.observe_imu_slot(pressed, last_fresh_parked);
+                    let expected = model_idle_mode(model_ticks);
+                    prop_assert_eq!(got, expected);
+                    // Safety invariants: IMU slots never issue Off or initiate warning.
+                    prop_assert_ne!(got, IdleMode::Off);
+                    if prev_mode < IdleMode::ShuttingDown {
+                        prop_assert!(got < IdleMode::ShuttingDown);
+                    }
+                    if pressed {
+                        prop_assert_eq!(got, IdleMode::Active);
+                    } else if !last_fresh_parked {
+                        prop_assert!(model_ticks <= prev_ticks);
+                        prop_assert!(got < IdleMode::ShuttingDown);
+                    }
+                }
+                IdleOp::PauseForConfig => {
+                    model_ticks = 0;
+                    timer.pause_for_config();
+                    prop_assert_eq!(timer.mode(), IdleMode::Active);
+                }
+            }
+            prop_assert_eq!(timer.ticks(), model_ticks);
+            prop_assert_eq!(timer.mode(), model_idle_mode(model_ticks));
+            prop_assert!(timer.ticks() <= IDLE_OFF_AT);
+        }
+    }
+
+    #[test]
+    fn shutdown_guard_state_machine_matches_reference_model(
+        ops in prop::collection::vec(shutdown_op_strategy(), 0..=80),
+    ) {
+        let mut guard = Shutdown::default();
+        let mut armed = false;
+        let mut count = 0u8;
+
+        for op in ops {
+            let (actual, expected) = match op {
+                ShutdownOp::SampleParked { pressed, parked } => {
+                    let prev_armed = armed;
+                    let exp = if !pressed {
+                        armed = true;
+                        count = 0;
+                        false
+                    } else if !parked {
+                        armed = false;
+                        count = 0;
+                        false
+                    } else if !armed {
+                        false
+                    } else if count >= SHUTDOWN_HOLD_SAMPLES - 1 {
+                        true
+                    } else {
+                        count += 1;
+                        false
+                    };
+                    let act = guard.sample_parked(pressed, parked);
+                    if act {
+                        prop_assert!(prev_armed && pressed && parked);
+                    }
+                    (act, exp)
+                }
+                ShutdownOp::Update { pressed, evidence } => {
+                    let parked = evidence != ShutdownEvidence::Unsafe;
+                    let prev_armed = armed;
+                    let exp = if !pressed {
+                        armed = true;
+                        count = 0;
+                        false
+                    } else if !parked {
+                        armed = false;
+                        count = 0;
+                        false
+                    } else if !armed {
+                        false
+                    } else if count >= SHUTDOWN_HOLD_SAMPLES - 1 {
+                        true
+                    } else {
+                        count += 1;
+                        false
+                    };
+                    let act = guard.update(pressed, evidence);
+                    if act {
+                        prop_assert!(prev_armed && pressed && parked);
+                    }
+                    (act, exp)
+                }
+                ShutdownOp::ObserveButtonWithoutPoll { pressed } => {
+                    if !pressed {
+                        armed = true;
+                        count = 0;
+                    }
+                    guard.observe_button_without_poll(pressed);
+                    (false, false)
+                }
+                ShutdownOp::ImmediateFaultKill { pressed, fault_active } => {
+                    let exp = if !pressed {
+                        armed = true;
+                        count = 0;
+                        false
+                    } else {
+                        armed && fault_active
+                    };
+                    let act = guard.immediate_fault_kill(pressed, fault_active);
+                    if act {
+                        prop_assert!(armed && pressed && fault_active);
+                    }
+                    (act, exp)
+                }
+            };
+            prop_assert_eq!(actual, expected);
+            prop_assert_eq!(guard.hold_step(), count);
+            prop_assert!(guard.hold_step() < SHUTDOWN_HOLD_SAMPLES);
+        }
+    }
+
+    #[test]
+    fn shutdown_sample_matches_parked_predicate_on_arbitrary_telemetry(
+        steps in prop::collection::vec((any::<bool>(), telemetry_strategy()), 0..=80),
+    ) {
+        let mut by_sample = Shutdown::default();
+        let mut by_bool = Shutdown::default();
+
+        for (pressed, tele) in steps {
+            let parked = tele.as_ref().is_some_and(Telemetry::is_safe_parked_for_shutdown);
+            prop_assert_eq!(
+                by_sample.sample(pressed, tele.as_ref()),
+                by_bool.sample_parked(pressed, parked),
+            );
+            prop_assert_eq!(by_sample.hold_step(), by_bool.hold_step());
+        }
+    }
+
+    #[test]
+    fn external_shutdown_state_machine_matches_reference_model(
+        ops in prop::collection::vec(ext_op_strategy(), 0..=64),
+    ) {
+        let mut ext = ExternalShutdown::new();
+        let mut elapsed: Option<u16> = None;
+
+        for op in ops {
+            match op {
+                ExtOp::Trigger => {
+                    let before = elapsed;
+                    ext.trigger();
+                    if elapsed.is_none() {
+                        elapsed = Some(0);
+                    } else {
+                        // Idempotent while active: deadline never resets.
+                        prop_assert_eq!(elapsed, before);
+                    }
+                }
+                ExtOp::Cancel => {
+                    ext.cancel();
+                    elapsed = None;
+                }
+                ExtOp::Tick(dt_ms) => {
+                    let expected = match elapsed {
+                        None => false,
+                        Some(e) => {
+                            let next = e.saturating_add(dt_ms);
+                            if next >= EXTERNAL_SHUTDOWN_WAIT_MS {
+                                elapsed = None;
+                                false
+                            } else {
+                                elapsed = Some(next);
+                                true
+                            }
+                        }
+                    };
+                    prop_assert_eq!(ext.tick_ms(dt_ms), expected);
+                }
+            }
+            prop_assert_eq!(ext.is_active(), elapsed.is_some());
+            prop_assert_eq!(ext.elapsed_ms(), elapsed.unwrap_or(0));
+            if let Some(e) = elapsed {
+                prop_assert!(e < EXTERNAL_SHUTDOWN_WAIT_MS);
+            } else {
+                prop_assert_eq!(ext, ExternalShutdown::new());
+            }
+        }
+    }
+
+    #[test]
+    fn comm_health_state_machine_matches_reference_model(
+        ops in prop::collection::vec(comm_op_strategy(), 0..=64),
+    ) {
+        let mut health = CommHealth::new();
+        let mut ever_alive = false;
+        let mut misses = 0u8;
+        let mut silent_ms = 0u32;
+        let mut since_reply = None;
+
+        for op in ops {
+            match op {
+                CommOp::Reply => {
+                    health.record_reply();
+                    ever_alive = true;
+                    since_reply = Some(0u64);
+                    misses = 0;
+                }
+                CommOp::Miss => {
+                    health.record_miss();
+                    misses = misses.saturating_add(1);
+                }
+                CommOp::TickMs(dt_ms) => {
+                    since_reply = since_reply.map(|ms| ms + u64::from(dt_ms));
+                    health.tick_ms(dt_ms);
+                    if !ever_alive {
+                        silent_ms = silent_ms.saturating_add(dt_ms);
+                    }
+                }
+            }
+            prop_assert_eq!(health.alarm_due(), since_reply.is_some_and(|ms| ms >= 60_000));
+            prop_assert_eq!(health.vesc_ever_alive(), ever_alive);
+            prop_assert_eq!(health.consecutive_misses(), misses);
+            prop_assert_eq!(health.silent_since_boot_ms(), silent_ms);
+            prop_assert_eq!(
+                health.comm_timeout_fault(),
+                ever_alive && misses >= COMM_TIMEOUT_MISSES
+            );
+        }
+    }
 }

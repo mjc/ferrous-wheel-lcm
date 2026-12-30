@@ -1,36 +1,54 @@
 use super::*;
 
-#[test]
-fn opaque_refloat_relay_and_raw_outer_payloads_have_no_command_side_effects() {
-    let mut p = Mock {
-        reply: Some(parked_frame()),
-        ..Mock::default()
-    };
-    let mut app = App::new(&mut p);
-    assert_eq!(
-        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        AppAction::Continue
-    );
-    p.reply = Some(frame(&[9]));
-    assert_eq!(
-        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        AppAction::Continue
-    );
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
 
-    // Opaque relay bytes appended to Refloat poll replies are accepted and ignored.
-    for relay in [&[9][..], &[10][..], &[1, 50][..]] {
-        p.reply = Some(refloat_frame(
-            lcm_core::RefloatState::FaultStartup,
-            FootpadState::None,
-            0,
-            600,
-            None,
-            relay,
-        ));
-        assert_eq!(
+    #[test]
+    fn opaque_refloat_relay_and_raw_outer_payloads_have_no_command_side_effects(
+        raw_payload in prop_oneof![Just(std::vec![9]), prop::collection::vec(any::<u8>(), 0..=16usize)],
+        relay in prop_oneof![
+            1 => Just(std::vec![9]), 1 => Just(std::vec![10]), 1 => Just(std::vec![1, 50]),
+            4 => prop::collection::vec(any::<u8>(), 0..=4usize),
+        ],
+        state in arb_refloat_state(),
+        pads in arb_footpad(),
+    ) {
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
+        let mut app = App::new(&mut p);
+        let initial_prefs = app.store.prefs;
+        prop_assert_eq!(
             app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
             AppAction::Continue
         );
+
+        // Exclude intentional control frames (ENTER_OTA, external shutdown, settings prefix).
+        let is_control = lcm_core::is_external_shutdown_payload(&raw_payload)
+            || (raw_payload.len() == lcm_protocol::settings::REQUEST_PAYLOAD_LEN
+                && raw_payload[..5] == lcm_protocol::settings::FRAME_PREFIX)
+            || parse_short_frame(&ENTER_OTA_FRAME) == Some(raw_payload.as_slice());
+        if !is_control && !raw_payload.is_empty() {
+            p.reply = Some(frame(&raw_payload));
+            prop_assert_eq!(
+                app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+                AppAction::Continue
+            );
+            prop_assert!(!app.bms.is_external_shutdown_active());
+            prop_assert!(app.pending_settings.is_none());
+            prop_assert_eq!(app.store.prefs, initial_prefs);
+        }
+
+        // Opaque relay bytes appended to Refloat poll replies are accepted and ignored.
+        p.reply = Some(refloat_frame(state, pads, 0, 600, None, &relay));
+        prop_assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            AppAction::Continue
+        );
+        prop_assert!(!app.bms.is_external_shutdown_active());
+        prop_assert!(app.pending_settings.is_none());
+        prop_assert_eq!(app.store.prefs, initial_prefs);
     }
 }
 #[test]
@@ -308,9 +326,13 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
     assert_eq!(app.lighting.brightness(), Some(changed));
 }
 
-#[test]
-fn menu_clicks_are_immediate_at_any_pace_and_never_toggle_shortcuts() {
-    for gap in [0, 2, 5, 12, 45] {
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn menu_clicks_are_immediate_at_any_pace_and_never_toggle_shortcuts(
+        gaps in prop::array::uniform4(0usize..=45),
+    ) {
         let mut p = Mock {
             reply: Some(parked_frame()),
             ..Mock::default()
@@ -332,7 +354,7 @@ fn menu_clicks_are_immediate_at_any_pace_and_never_toggle_shortcuts() {
         .enumerate()
         {
             if i > 2 {
-                for _ in 0..gap {
+                for _ in 0..gaps[i - 3] {
                     app.step(&mut p, &mut rx);
                 }
             }
@@ -340,17 +362,17 @@ fn menu_clicks_are_immediate_at_any_pace_and_never_toggle_shortcuts() {
             app.step(&mut p, &mut rx);
             p.button = false;
             app.step(&mut p, &mut rx);
-            assert_eq!(app.store.prefs, prefs, "click {} with gap {gap}", i + 1);
-            assert_eq!(app.menu.active_slot(), expected);
+            prop_assert_eq!(app.store.prefs, prefs, "click {} with gaps {:?}", i + 1, gaps);
+            prop_assert_eq!(app.menu.active_slot(), expected);
             if expected.is_some() {
                 let mut marker = [[0; 3]; 10];
                 marker[i - 2] = [0, 200, 200];
-                assert_eq!(p.pixels, marker);
+                prop_assert_eq!(p.pixels, marker);
             }
         }
         flush_debounce(&mut app, &mut p);
-        assert_eq!(app.store.prefs, prefs);
-        assert!(p.writes.is_empty());
+        prop_assert_eq!(app.store.prefs, prefs);
+        prop_assert!(p.writes.is_empty());
     }
 }
 
@@ -478,21 +500,161 @@ fn rejects_repeated_riding_ota_frames_until_fresh_parked_sample() {
     );
 }
 
-#[test]
-fn parked_control_requires_an_exact_frame_including_checksum() {
-    for index in 0..ENTER_OTA_FRAME.len() {
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn parked_control_requires_an_exact_frame_including_checksum(
+        index in 0usize..ENTER_OTA_FRAME.len(),
+        mask in 1u8..=u8::MAX,
+    ) {
         let mut platform = Mock {
             reply: Some(parked_frame()),
             ..Mock::default()
         };
         let mut app = App::new(&mut platform);
         let mut rx = [0; lcm_core::MAX_FRAME];
-        assert_eq!(app.step(&mut platform, &mut rx), AppAction::Continue);
-        let mut corrupted = [0; 24];
-        corrupted[..ENTER_OTA_FRAME.len()].copy_from_slice(&ENTER_OTA_FRAME);
-        corrupted[index] ^= 1;
-        platform.reply = Some(corrupted);
-        assert_eq!(app.step(&mut platform, &mut rx), AppAction::Continue);
+        prop_assert_eq!(app.step(&mut platform, &mut rx), AppAction::Continue);
+        let mut corrupted = [0u8; ENTER_OTA_FRAME.len()];
+        corrupted.copy_from_slice(&ENTER_OTA_FRAME);
+        corrupted[index] ^= mask;
+        let (_, kind) = app.next_poll_request();
+        prop_assert_eq!(
+            app.observe_frame(kind, Some(&corrupted), &mut platform),
+            AppAction::Continue
+        );
+    }
+
+    #[test]
+    fn ota_requires_fresh_stationary_clear_pads_across_sequences(
+        events in prop::collection::vec(
+            prop_oneof![
+                Just(0u8), // parked Refloat
+                Just(1u8), // riding Refloat
+                Just(2u8), // charging Refloat
+                Just(3u8), // disabled Refloat
+                Just(4u8), // left pad Refloat
+                Just(5u8), // handtest Refloat
+                Just(6u8), // missing reply
+                Just(7u8), // corrupt frame
+                Just(8u8), // stationary VESC (clear ADC)
+                Just(9u8), // stationary VESC (left ADC)
+            ],
+            1..=25,
+        ),
+    ) {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        let vesc_still = vesc_selective_frame(600, 720);
+
+        for ev in events {
+            let kind = loop {
+                let (_, k) = app.next_poll_request();
+                if k == PollKind::Telemetry {
+                    break k;
+                }
+            };
+            let action = match ev {
+                0 => {
+                    let f = parked_frame();
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                }
+                1 => {
+                    let f = riding_frame(30);
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                }
+                2 => {
+                    let f = refloat_frame(lcm_core::RefloatState::Charging, FootpadState::None, 0, 600, None, &[]);
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                }
+                3 => {
+                    let f = refloat_frame(lcm_core::RefloatState::Disabled, FootpadState::None, 0, 600, None, &[]);
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                }
+                4 => {
+                    let f = refloat_frame(lcm_core::RefloatState::FaultStartup, FootpadState::Left, 0, 600, None, &[]);
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                }
+                5 => {
+                    let mut payload = [0u8; 12];
+                    payload[0] = 36;
+                    payload[1] = 101;
+                    payload[2] = 24;
+                    payload[3] = (lcm_core::RefloatState::FaultStartup.as_u8() & 0x0f) | 0x80;
+                    let v = 600i16.to_be_bytes();
+                    payload[10] = v[0];
+                    payload[11] = v[1];
+                    let f = frame(&payload);
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                }
+                6 => app.observe_frame(kind, None, &mut p),
+                7 => {
+                    let f = frame(&[0xff, 0xaa]);
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                }
+                8 => {
+                    app.observe_adc(AdcState::default());
+                    app.observe_frame(kind, Some(&vesc_still), &mut p)
+                }
+                _ => {
+                    app.observe_adc(AdcState {
+                        footpads: FootpadState::Left,
+                        pd2_high: false,
+                    });
+                    app.observe_frame(kind, Some(&vesc_still), &mut p)
+                }
+            };
+            prop_assert_eq!(action, AppAction::Continue);
+
+            let expected_ota = app.telemetry.allows_enter_ota();
+            let ota_action = app.observe_frame(PollKind::Telemetry, Some(&ENTER_OTA_FRAME), &mut p);
+            prop_assert_eq!(
+                ota_action == AppAction::EnterOta,
+                expected_ota,
+                "event {} produced mismatching OTA gate decision",
+                ev
+            );
+        }
+    }
+
+    #[test]
+    fn button_menu_lock_and_motion_sequence_preserves_safety_invariants(
+        steps in prop::collection::vec(
+            (any::<bool>(), arb_refloat_state(), arb_footpad(), 0i8..=80i8, any::<bool>()),
+            1..=35,
+        ),
+    ) {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        let mut rx = [0; lcm_core::MAX_FRAME];
+
+        for (pressed, state, pads, duty, handtest) in steps {
+            let mut payload = [0u8; 12];
+            payload[0] = 36;
+            payload[1] = 101;
+            payload[2] = 24;
+            payload[3] = (state.as_u8() & 0x0f)
+                | ((pads.id() & 0x03) << 4)
+                | if handtest { 0x80 } else { 0 };
+            payload[5] = u8::try_from(duty).unwrap();
+            let v = 600i16.to_be_bytes();
+            payload[10] = v[0];
+            payload[11] = v[1];
+            p.reply = Some(frame(&payload));
+            p.button = pressed;
+            let prefs_before = app.store.prefs;
+            let action = app.step(&mut p, &mut rx);
+            if action != AppAction::Continue {
+                break;
+            }
+            let input = app.telemetry.fresh_input();
+            if input.locked() {
+                prop_assert!(!app.menu.is_active());
+                prop_assert_eq!(app.store.prefs, prefs_before);
+            } else if input.control_pads().is_none() || pads == FootpadState::Both {
+                prop_assert!(!app.menu.is_active());
+            }
+        }
     }
 }
 

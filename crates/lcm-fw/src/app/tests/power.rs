@@ -115,24 +115,33 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
     }
 }
 
-#[test]
-fn framed_remote_shutdown_is_blocked_while_riding() {
-    let mut p = Mock {
-        reply: Some(refloat_frame(
-            lcm_core::RefloatState::Running,
-            FootpadState::None,
-            30,
-            600,
-            None,
-            &[9],
-        )),
-        ..Mock::default()
-    };
-    let mut app = App::new(&mut p);
-    assert_eq!(
-        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        AppAction::Continue
-    );
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn framed_remote_shutdown_is_blocked_while_riding(
+        duty in 1i8..=100i8,
+        pads in arb_footpad(),
+        relay in prop::collection::vec(any::<u8>(), 0..=4usize),
+        decivolts in 400u16..=900u16,
+    ) {
+        let mut p = Mock {
+            reply: Some(refloat_frame(
+                lcm_core::RefloatState::Running,
+                pads,
+                duty,
+                decivolts,
+                None,
+                &relay,
+            )),
+            ..Mock::default()
+        };
+        let mut app = App::new(&mut p);
+        prop_assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            AppAction::Continue
+        );
+    }
 }
 
 #[test]
@@ -411,4 +420,133 @@ fn missing_telemetry_after_riding_still_blocks_manual_shutdown_until_stationary(
         shut_down,
         "stationary VESC fallback after riding must re-enable manual shutdown"
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PowerFrame {
+    Parked,
+    Riding(i8),
+    Charging,
+    Pads(FootpadState),
+    Missing,
+    VescStill,
+    VescMoving,
+}
+
+fn arb_power_frame() -> impl Strategy<Value = PowerFrame> {
+    prop_oneof![
+        2 => Just(PowerFrame::Parked),
+        2 => (1i8..=90i8).prop_map(PowerFrame::Riding),
+        1 => Just(PowerFrame::Charging),
+        1 => prop::sample::select(&[FootpadState::Left, FootpadState::Right, FootpadState::Both][..])
+            .prop_map(PowerFrame::Pads),
+        2 => Just(PowerFrame::Missing),
+        1 => Just(PowerFrame::VescStill),
+        1 => Just(PowerFrame::VescMoving),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn manual_shutdown_hold_respects_sticky_riding_guard_across_sequences(
+        steps in prop::collection::vec((any::<bool>(), arb_power_frame()), 1..=50),
+    ) {
+        let mut p = WideMock::default();
+        let mut app = App::new(&mut p);
+        let mut rx = [0; lcm_core::MAX_FRAME];
+        let mut guard_blocked = false;
+
+        for (pressed, pf) in steps {
+            p.button = pressed;
+            p.reply = match pf {
+                PowerFrame::Parked => {
+                    let f = parked_frame();
+                    Some(f[..usize::from(f[1]) + 5].to_vec())
+                }
+                PowerFrame::Riding(d) => {
+                    let f = riding_frame(d);
+                    Some(f[..usize::from(f[1]) + 5].to_vec())
+                }
+                PowerFrame::Charging => {
+                    let f = refloat_frame(lcm_core::RefloatState::Charging, FootpadState::None, 0, 600, None, &[]);
+                    Some(f[..usize::from(f[1]) + 5].to_vec())
+                }
+                PowerFrame::Pads(pads) => {
+                    let f = refloat_frame(lcm_core::RefloatState::FaultStartup, pads, 0, 600, None, &[]);
+                    Some(f[..usize::from(f[1]) + 5].to_vec())
+                }
+                PowerFrame::Missing => None,
+                PowerFrame::VescStill => Some(vesc_values_frame(0, 0)),
+                PowerFrame::VescMoving => Some(vesc_values_frame(250, 0)),
+            };
+            let next_tick = app.tick.wrapping_add(1);
+            let is_slow_slot = next_tick.is_multiple_of(SLOW_SLOT_PERIOD);
+            let action = app.step(&mut p, &mut rx);
+            if !is_slow_slot {
+                match pf {
+                    PowerFrame::Riding(_) | PowerFrame::Charging | PowerFrame::Pads(_) | PowerFrame::VescMoving => {
+                        if app.telemetry.fresh_current().is_some() {
+                            guard_blocked = true;
+                        }
+                    }
+                    PowerFrame::Parked | PowerFrame::VescStill => {
+                        if app.telemetry.fresh_current().is_some() && app.telemetry.allows_fault_kill() {
+                            guard_blocked = false;
+                        }
+                    }
+                    PowerFrame::Missing => {}
+                }
+            }
+            if guard_blocked {
+                prop_assert_ne!(
+                    action,
+                    AppAction::Shutdown,
+                    "sticky riding guard must block shutdown for frame {:?}",
+                    pf
+                );
+            }
+            if action == AppAction::Shutdown {
+                prop_assert!(app.telemetry.allows_fault_kill());
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn bms_heartbeat_and_external_shutdown_invariants(
+        deltas in prop::collection::vec(0u16..=1_000u16, 1..=30),
+        trigger_at in 0usize..30,
+        has_telemetry in any::<bool>(),
+    ) {
+        let mut bms = super::super::bms::BmsState::new();
+        let mut elapsed_hb: u32 = 0;
+        let mut ext_remaining: Option<u32> = None;
+
+        for (i, dt) in deltas.into_iter().enumerate() {
+            if i == trigger_at {
+                bms.trigger_external_shutdown();
+                ext_remaining = Some(u32::from(crate::power::EXTERNAL_SHUTDOWN_WAIT_MS));
+            }
+            bms.tick_heartbeat_ms(dt);
+            elapsed_hb = (elapsed_hb + u32::from(dt)) % 1_000;
+            prop_assert_eq!(bms.status_led_steady(true, has_telemetry), elapsed_hb < 500);
+            prop_assert_eq!(bms.status_led_steady(false, has_telemetry), has_telemetry);
+
+            let active = bms.tick_external_shutdown_ms(dt);
+            if let Some(rem) = ext_remaining.as_mut() {
+                *rem = rem.saturating_sub(u32::from(dt));
+                let expected = *rem > 0;
+                prop_assert_eq!(active, expected);
+                prop_assert_eq!(bms.is_external_shutdown_active(), expected);
+                if !expected {
+                    ext_remaining = None;
+                }
+            } else {
+                prop_assert!(!active);
+                prop_assert!(!bms.is_external_shutdown_active());
+            }
+        }
+    }
 }

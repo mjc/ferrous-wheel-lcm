@@ -151,7 +151,10 @@ impl Button {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+    use proptest::prelude::*;
 
     fn feed_ms(b: &mut Button, raw: bool, ms: u16) -> u8 {
         let mut click = 0;
@@ -174,6 +177,123 @@ mod tests {
         feed_ms(b, false, u16::from(DEBOUNCE_MS))
     }
 
+    struct ButtonModel {
+        down: bool,
+        timer_ms: u16,
+        bounce: u8,
+        run: u8,
+        dt_ms: u16,
+        debounce_ticks: u8,
+        seen_release: bool,
+        seen_press_after_release: bool,
+    }
+
+    impl ButtonModel {
+        fn new(dt_ms: u16, debounce_ticks: u8) -> Self {
+            Self {
+                down: true,
+                timer_ms: HOLD_MS,
+                bounce: 0,
+                run: 0,
+                dt_ms,
+                debounce_ticks,
+                seen_release: false,
+                seen_press_after_release: false,
+            }
+        }
+
+        fn reset_chain(&mut self) {
+            self.run = 0;
+        }
+
+        fn take_action(&mut self, in_menu: bool) -> Option<ButtonAction> {
+            if self.down || self.run == 0 {
+                return None;
+            }
+            let action = if in_menu {
+                ButtonAction::NextSetting
+            } else if self.run == MAX_CLICK_RUN {
+                ButtonAction::OpenMenu
+            } else if self.timer_ms < INTER_CLICK_MS {
+                return None;
+            } else if self.run == 1 {
+                ButtonAction::ToggleLights
+            } else {
+                ButtonAction::ToggleSound
+            };
+            self.run = 0;
+            Some(action)
+        }
+
+        fn sample(&mut self, raw: bool) -> ButtonSample {
+            self.timer_ms = self.timer_ms.saturating_add(self.dt_ms);
+            if raw == self.down {
+                self.bounce = 0;
+                return ButtonSample {
+                    pressed: self.down,
+                    click: 0,
+                };
+            }
+            self.bounce = self.bounce.wrapping_add(1);
+            if self.bounce < self.debounce_ticks {
+                return ButtonSample {
+                    pressed: self.down,
+                    click: 0,
+                };
+            }
+            self.bounce = 0;
+            self.down = raw;
+            let elapsed = core::mem::take(&mut self.timer_ms);
+            if raw {
+                if self.seen_release {
+                    self.seen_press_after_release = true;
+                }
+                if elapsed > INTER_CLICK_MS {
+                    self.run = 0;
+                }
+                return ButtonSample {
+                    pressed: true,
+                    click: 0,
+                };
+            }
+            self.seen_release = true;
+            let click = if elapsed >= HOLD_MS {
+                self.run = 0;
+                0
+            } else {
+                self.run = (self.run + 1).min(MAX_CLICK_RUN);
+                self.run
+            };
+            ButtonSample {
+                pressed: false,
+                click,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ButtonOp {
+        Feed { raw: bool, ticks: u16 },
+        ResetChain,
+        TakeAction { in_menu: bool },
+    }
+
+    fn button_op_strategy() -> impl Strategy<Value = ButtonOp> {
+        prop_oneof![
+            6 => (
+                any::<bool>(),
+                prop_oneof![
+                    3 => 1u16..=u16::from(DEBOUNCE_MS) + 2,
+                    2 => 10u16..=80,
+                    1 => (INTER_CLICK_MS - 2)..=(INTER_CLICK_MS + 2),
+                    1 => (HOLD_MS - 2)..=(HOLD_MS + 2),
+                ],
+            ).prop_map(|(raw, ticks)| ButtonOp::Feed { raw, ticks }),
+            1 => Just(ButtonOp::ResetChain),
+            2 => any::<bool>().prop_map(|in_menu| ButtonOp::TakeAction { in_menu }),
+        ]
+    }
+
     #[test]
     fn boot_held_and_boot_released_never_emit_spurious_click() {
         let mut held = Button::new();
@@ -186,37 +306,6 @@ mod tests {
         assert_eq!(feed_ms(&mut released, true, 3), 0);
         assert_eq!(feed_ms(&mut released, false, 20), 0);
         assert_eq!(click_ms(&mut released, 40), 1);
-    }
-
-    #[test]
-    fn glitches_shorter_than_debounce_are_ignored() {
-        let mut b = Button::new();
-        arm_ms(&mut b);
-        for _ in 0..5 {
-            assert_eq!(feed_ms(&mut b, true, u16::from(DEBOUNCE_MS) - 1), 0);
-            assert_eq!(feed_ms(&mut b, false, 10), 0);
-        }
-        // Short release glitch during a press does not emit early.
-        assert_eq!(feed_ms(&mut b, true, 30), 0);
-        assert_eq!(feed_ms(&mut b, false, u16::from(DEBOUNCE_MS) - 1), 0);
-        assert_eq!(feed_ms(&mut b, true, 20), 0);
-        assert_eq!(feed_ms(&mut b, false, u16::from(DEBOUNCE_MS)), 1);
-    }
-
-    #[test]
-    fn clicks_fire_immediately_on_release_and_chain_within_window() {
-        let mut b = Button::new();
-        arm_ms(&mut b);
-        for expected in 1..=MAX_CLICK_RUN {
-            assert_eq!(click_ms(&mut b, 50), expected);
-            assert_eq!(feed_ms(&mut b, false, 100), 0);
-        }
-        // Saturates at MAX_CLICK_RUN.
-        assert_eq!(click_ms(&mut b, 50), MAX_CLICK_RUN);
-
-        // Waiting past INTER_CLICK_MS starts a fresh 1x click.
-        assert_eq!(feed_ms(&mut b, false, INTER_CLICK_MS + 10), 0);
-        assert_eq!(click_ms(&mut b, 50), 1);
     }
 
     #[test]
@@ -239,32 +328,147 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hold_emits_no_click_and_resets_chain() {
-        let mut b = Button::new();
-        arm_ms(&mut b);
-        assert_eq!(click_ms(&mut b, 40), 1);
-        assert_eq!(feed_ms(&mut b, false, 50), 0);
-        // Holding >= HOLD_MS emits 0 and breaks the chain.
-        assert_eq!(click_ms(&mut b, HOLD_MS + 20), 0);
-        assert_eq!(feed_ms(&mut b, false, 50), 0);
-        assert_eq!(click_ms(&mut b, 40), 1);
-    }
+    proptest! {
+        #[test]
+        fn button_1ms_matches_reference_model_and_safety_invariants(
+            ops in prop::collection::vec(button_op_strategy(), 0..=40),
+        ) {
+            let mut dut = Button::new();
+            let mut model = ButtonModel::new(1, DEBOUNCE_MS);
 
-    #[test]
-    fn legacy_76ms_host_sampling_chains_and_times_out() {
-        let mut b = Button::new();
-        assert_eq!(b.sample(true).click, 0);
-        assert_eq!(b.sample(false).click, 0);
-        assert_eq!(b.sample(true).click, 0);
-        assert_eq!(b.sample(false).click, 1);
-        assert_eq!(b.sample(true).click, 0);
-        assert_eq!(b.sample(false).click, 2);
-        // 6 * 76 ms = 456 ms > INTER_CLICK_MS resets chain.
-        for _ in 0..6 {
-            assert_eq!(b.sample(false).click, 0);
+            for op in ops {
+                match op {
+                    ButtonOp::Feed { raw, ticks } => {
+                        for _ in 0..ticks {
+                            let prev_pressed = model.down;
+                            let prev_armed_press = model.seen_press_after_release;
+                            let got = dut.sample_ms(raw);
+                            let exp = model.sample(raw);
+                            prop_assert_eq!(got, exp);
+                            prop_assert!(got.click <= MAX_CLICK_RUN);
+                            if got.click != 0 {
+                                // Never emits a click before a full release + fresh press.
+                                prop_assert!(prev_armed_press);
+                                // Only emits on the falling edge of the debounced level.
+                                prop_assert!(prev_pressed && !got.pressed);
+                            }
+                        }
+                    }
+                    ButtonOp::ResetChain => {
+                        dut.reset_chain();
+                        model.reset_chain();
+                    }
+                    ButtonOp::TakeAction { in_menu } => {
+                        let got = dut.take_action(in_menu);
+                        let exp = model.take_action(in_menu);
+                        prop_assert_eq!(got, exp);
+                        if got.is_some() {
+                            // Double-take never fires twice for the same release.
+                            prop_assert_eq!(dut.take_action(in_menu), None);
+                            prop_assert_eq!(model.take_action(in_menu), None);
+                        }
+                    }
+                }
+            }
         }
-        assert_eq!(b.sample(true).click, 0);
-        assert_eq!(b.sample(false).click, 1);
+
+        #[test]
+        fn glitches_shorter_than_debounce_never_flip_state(
+            start_released in any::<bool>(),
+            glitches in prop::collection::vec(
+                (1u16..u16::from(DEBOUNCE_MS), 1u16..=20),
+                1..=16,
+            ),
+        ) {
+            let mut b = Button::new();
+            let steady = !start_released;
+            if start_released {
+                arm_ms(&mut b);
+            }
+            for (glitch_len, stable_len) in glitches {
+                for _ in 0..glitch_len {
+                    let s = b.sample_ms(!steady);
+                    prop_assert_eq!(s.pressed, steady);
+                    prop_assert_eq!(s.click, 0);
+                }
+                for _ in 0..stable_len {
+                    let s = b.sample_ms(steady);
+                    prop_assert_eq!(s.pressed, steady);
+                    prop_assert_eq!(s.click, 0);
+                }
+            }
+        }
+
+        #[test]
+        fn click_chains_holds_and_shortcuts_obey_timing_bounds(
+            clicks in 1u8..=5,
+            holds in prop::collection::vec(u16::from(DEBOUNCE_MS)..HOLD_MS, 5..=5),
+            gaps in prop::collection::vec(0u16..=(INTER_CLICK_MS - u16::from(DEBOUNCE_MS)), 4..=4),
+            post_hold in HOLD_MS..=(HOLD_MS + 300),
+            timeout_extra in 1u16..=100,
+        ) {
+            let mut b = Button::new();
+            arm_ms(&mut b);
+
+            let mut last = 0u8;
+            for i in 0..usize::from(clicks) {
+                if i > 0 {
+                    prop_assert_eq!(feed_ms(&mut b, false, gaps[i - 1]), 0);
+                }
+                let got = click_ms(&mut b, holds[i]);
+                let expected = (u8::try_from(i).unwrap() + 1).min(MAX_CLICK_RUN);
+                prop_assert_eq!(got, expected);
+                last = got;
+            }
+
+            // 3x opens menu immediately; 1x/2x wait for INTER_CLICK_MS.
+            if last == MAX_CLICK_RUN {
+                prop_assert_eq!(b.take_action(false), Some(ButtonAction::OpenMenu));
+                prop_assert_eq!(b.take_action(false), None);
+            } else {
+                prop_assert_eq!(b.take_action(false), None);
+                feed_ms(&mut b, false, INTER_CLICK_MS - 1);
+                prop_assert_eq!(b.take_action(false), None);
+                feed_ms(&mut b, false, 1);
+                let expected_action = if last == 1 {
+                    ButtonAction::ToggleLights
+                } else {
+                    ButtonAction::ToggleSound
+                };
+                prop_assert_eq!(b.take_action(false), Some(expected_action));
+                prop_assert_eq!(b.take_action(false), None);
+            }
+
+            // In menu mode, every click fires NextSetting immediately with no wait.
+            prop_assert_eq!(click_ms(&mut b, holds[0]), 1);
+            prop_assert_eq!(b.take_action(true), Some(ButtonAction::NextSetting));
+            prop_assert_eq!(b.take_action(true), None);
+
+            // A hold >= HOLD_MS emits 0 and resets any active chain.
+            prop_assert_eq!(click_ms(&mut b, holds[0]), 1);
+            prop_assert_eq!(feed_ms(&mut b, false, 20), 0);
+            prop_assert_eq!(click_ms(&mut b, post_hold), 0);
+            prop_assert_eq!(feed_ms(&mut b, false, 20), 0);
+            prop_assert_eq!(click_ms(&mut b, holds[0]), 1);
+
+            // Waiting strictly past INTER_CLICK_MS resets the chain to 1.
+            prop_assert_eq!(feed_ms(&mut b, false, INTER_CLICK_MS + timeout_extra), 0);
+            prop_assert_eq!(click_ms(&mut b, holds[0]), 1);
+        }
+
+        #[test]
+        fn legacy_76ms_sampling_matches_reference_model(
+            samples in prop::collection::vec(any::<bool>(), 0..=80),
+        ) {
+            let mut dut = Button::new();
+            let [lo, hi, ..] = IDLE_TICK_MS.to_le_bytes();
+            let mut model = ButtonModel::new(u16::from_le_bytes([lo, hi]), 1);
+
+            for raw in samples {
+                let got = dut.sample(raw);
+                let exp = model.sample(raw);
+                prop_assert_eq!(got, exp);
+            }
+        }
     }
 }

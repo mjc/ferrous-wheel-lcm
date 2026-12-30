@@ -144,3 +144,266 @@ fn every_interrupted_mirror_write_recovers_a_complete_record() {
     check_cuts(&mut store, &mut board, a);
     assert_eq!(board.writes, [0, 64]);
 }
+
+#[derive(Debug, Clone)]
+enum StoreOp {
+    Mutate(Preferences),
+    MarkDirty,
+    TickDebounce(u8),
+    FlushNow {
+        fail_first: bool,
+        fail_second: bool,
+    },
+    FlushDebounced {
+        fail_first: bool,
+        fail_second: bool,
+    },
+    Reboot,
+    CorruptByte {
+        primary: bool,
+        offset: usize,
+        xor_mask: u8,
+    },
+}
+
+fn arb_store_op() -> impl Strategy<Value = StoreOp> {
+    prop_oneof![
+        3 => arb_prefs().prop_map(StoreOp::Mutate),
+        2 => Just(StoreOp::MarkDirty),
+        3 => (0u8..=120).prop_map(StoreOp::TickDebounce),
+        3 => (any::<bool>(), any::<bool>()).prop_map(|(fail_first, fail_second)| {
+            StoreOp::FlushNow {
+                fail_first,
+                fail_second,
+            }
+        }),
+        3 => (any::<bool>(), any::<bool>()).prop_map(|(fail_first, fail_second)| {
+            StoreOp::FlushDebounced {
+                fail_first,
+                fail_second,
+            }
+        }),
+        1 => Just(StoreOp::Reboot),
+        1 => (any::<bool>(), 0usize..PREFS_BYTES, 1u8..=u8::MAX).prop_map(
+            |(primary, offset, xor_mask)| StoreOp::CorruptByte {
+                primary,
+                offset,
+                xor_mask,
+            }
+        ),
+    ]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelSave {
+    Clean,
+    Pending(u8),
+    Failed,
+}
+
+fn decode_slot(
+    storage: Option<&[u8; hk32f030m::EEPROM_SIZE]>,
+    offset: usize,
+) -> Option<Preferences> {
+    let bytes = storage?;
+    let raw: [u8; PREFS_BYTES] = bytes[offset..offset + PREFS_BYTES].try_into().unwrap();
+    Preferences::decode(&raw)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn interrupted_mirror_writes_always_recover_complete_record(
+        initial in arb_prefs(),
+        updates in prop::collection::vec(arb_prefs(), 1..=6),
+    ) {
+        let mut board = Mock::default();
+        let mut store = PrefsStore::load(&mut board);
+        check_cuts(&mut store, &mut board, initial);
+
+        for next in updates {
+            let prev = store.prefs;
+            let changed = check_cuts(&mut store, &mut board, next);
+            if next == prev {
+                prop_assert_eq!(changed, 0);
+            } else {
+                // At minimum the changed field(s) and CRC differ.
+                prop_assert!(changed >= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn prefs_store_model_matches_failure_retry_and_reboot_sequence(
+        ops in prop::collection::vec(arb_store_op(), 1..=40),
+    ) {
+        let mut board = Mock::default();
+        let mut store = PrefsStore::load(&mut board);
+        let mut model_prefs = Preferences::defaults();
+        let mut model_save = ModelSave::Clean;
+        let mut model_primary_first = false;
+        let mut model_debounce = 0u8;
+        let mut consecutive_failures = 0u8;
+
+        for op in ops {
+            match op {
+                StoreOp::Mutate(next) => {
+                    store.prefs = next;
+                    model_prefs = next;
+                }
+                StoreOp::MarkDirty => {
+                    store.mark_dirty();
+                    model_save = ModelSave::Pending(MAX_WRITE_ATTEMPTS);
+                    model_debounce = super::super::eeprom_prefs::EEPROM_DEBOUNCE_20MS;
+                    consecutive_failures = 0;
+                }
+                StoreOp::TickDebounce(steps) => {
+                    store.tick_debounce_20ms(steps);
+                    model_debounce = model_debounce.saturating_sub(steps);
+                }
+                StoreOp::FlushNow { fail_first, fail_second } => {
+                    board.writes.clear();
+                    board.fail_eeprom_writes = false;
+                    board.fail_write = if fail_first {
+                        Some(1)
+                    } else if fail_second {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                    let prev_storage = board.storage;
+                    let prev_primary = decode_slot(prev_storage.as_ref(), 0);
+                    let prev_backup = decode_slot(prev_storage.as_ref(), 64);
+
+                    let ok = store.flush_now(&mut board);
+                    model_debounce = 0;
+                    match model_save {
+                        ModelSave::Clean => {
+                            prop_assert!(ok);
+                            prop_assert!(board.writes.is_empty());
+                        }
+                        ModelSave::Failed => {
+                            prop_assert!(!ok);
+                            prop_assert!(board.writes.is_empty());
+                        }
+                        ModelSave::Pending(attempts) => {
+                            let (first, second) = if model_primary_first {
+                                (0usize, 64usize)
+                            } else {
+                                (64usize, 0usize)
+                            };
+                            if fail_first {
+                                prop_assert_eq!(&board.writes, &[first]);
+                                // Failed first write never touches existing valid copy or flips order.
+                                prop_assert_eq!(board.storage, prev_storage);
+                                prop_assert!(!ok);
+                                consecutive_failures += 1;
+                                model_save = if attempts == 1 {
+                                    ModelSave::Failed
+                                } else {
+                                    ModelSave::Pending(attempts - 1)
+                                };
+                            } else if fail_second {
+                                prop_assert_eq!(&board.writes, &[first, second]);
+                                model_primary_first = !model_primary_first;
+                                prop_assert!(!ok);
+                                consecutive_failures += 1;
+                                model_save = if attempts == 1 {
+                                    ModelSave::Failed
+                                } else {
+                                    ModelSave::Pending(attempts - 1)
+                                };
+                                // Second slot (the previously trusted one) remains untouched.
+                                let kept_slot = decode_slot(board.storage.as_ref(), second);
+                                let prev_kept = if second == 0 { prev_primary } else { prev_backup };
+                                prop_assert_eq!(kept_slot, prev_kept);
+                            } else {
+                                prop_assert_eq!(&board.writes, &[first, second]);
+                                model_primary_first = !model_primary_first;
+                                model_save = ModelSave::Clean;
+                                consecutive_failures = 0;
+                                prop_assert!(ok);
+                                prop_assert_eq!(decode_slot(board.storage.as_ref(), 0), Some(model_prefs));
+                                prop_assert_eq!(decode_slot(board.storage.as_ref(), 64), Some(model_prefs));
+                            }
+                            prop_assert!(consecutive_failures <= MAX_WRITE_ATTEMPTS);
+                        }
+                    }
+                    prop_assert_eq!(store.is_dirty(), model_save != ModelSave::Clean);
+                }
+                StoreOp::FlushDebounced { fail_first, fail_second } => {
+                    board.writes.clear();
+                    board.fail_eeprom_writes = false;
+                    board.fail_write = if fail_first {
+                        Some(1)
+                    } else if fail_second {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                    let failed_now = store.flush_debounced(&mut board);
+                    if model_debounce > 0 {
+                        prop_assert!(!failed_now);
+                        prop_assert!(board.writes.is_empty());
+                    } else {
+                        match model_save {
+                            ModelSave::Clean | ModelSave::Failed => {
+                                prop_assert!(!failed_now);
+                                prop_assert!(board.writes.is_empty());
+                            }
+                            ModelSave::Pending(attempts) => {
+                                if fail_first {
+                                    model_save = if attempts == 1 {
+                                        ModelSave::Failed
+                                    } else {
+                                        ModelSave::Pending(attempts - 1)
+                                    };
+                                    prop_assert_eq!(failed_now, attempts == 1);
+                                } else if fail_second {
+                                    model_primary_first = !model_primary_first;
+                                    model_save = if attempts == 1 {
+                                        ModelSave::Failed
+                                    } else {
+                                        ModelSave::Pending(attempts - 1)
+                                    };
+                                    prop_assert_eq!(failed_now, attempts == 1);
+                                } else {
+                                    model_primary_first = !model_primary_first;
+                                    model_save = ModelSave::Clean;
+                                    prop_assert!(!failed_now);
+                                }
+                            }
+                        }
+                    }
+                    prop_assert_eq!(store.is_dirty(), model_save != ModelSave::Clean);
+                }
+                StoreOp::Reboot => {
+                    let expected_primary = decode_slot(board.storage.as_ref(), 0);
+                    let expected_backup = decode_slot(board.storage.as_ref(), 64);
+                    let (expected_prefs, expected_pf) = if let Some(p) = expected_primary {
+                        (p, false)
+                    } else if let Some(b) = expected_backup {
+                        (b, true)
+                    } else {
+                        (Preferences::defaults(), false)
+                    };
+                    store = PrefsStore::load(&mut board);
+                    model_prefs = expected_prefs;
+                    model_primary_first = expected_pf;
+                    model_save = ModelSave::Clean;
+                    model_debounce = 0;
+                    consecutive_failures = 0;
+                    prop_assert_eq!(store.prefs, model_prefs);
+                    prop_assert!(!store.is_dirty());
+                }
+                StoreOp::CorruptByte { primary, offset, xor_mask } => {
+                    let base = if primary { 0 } else { 64 };
+                    if let Some(bytes) = board.storage.as_mut() {
+                        bytes[base + offset] ^= xor_mask;
+                    }
+                }
+            }
+        }
+    }
+}

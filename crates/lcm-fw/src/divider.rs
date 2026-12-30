@@ -77,7 +77,65 @@ impl<const PERIOD: u8> Default for Divider<PERIOD> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::Divider;
+    use proptest::prelude::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum DivOp {
+        Tick,
+        TickWhen(bool),
+        Reset,
+    }
+
+    fn div_op_strategy() -> impl Strategy<Value = DivOp> {
+        prop_oneof![
+            4 => Just(DivOp::Tick),
+            4 => any::<bool>().prop_map(DivOp::TickWhen),
+            1 => Just(DivOp::Reset),
+        ]
+    }
+
+    fn check_divider_model<const PERIOD: u8>(
+        prime: bool,
+        ops: &[DivOp],
+    ) -> Result<(), TestCaseError> {
+        let mut div = if prime {
+            Divider::<PERIOD>::fire_first()
+        } else {
+            Divider::<PERIOD>::new()
+        };
+        let period = u16::from(PERIOD);
+        // Independent count-up model: `elapsed == period` means ready to fire.
+        let mut elapsed = if prime { period } else { 0 };
+
+        for &op in ops {
+            match op {
+                DivOp::Tick => {
+                    elapsed = (elapsed + 1).min(period);
+                    let expected = elapsed == period;
+                    if expected {
+                        elapsed = 0;
+                    }
+                    prop_assert_eq!(div.tick(), expected);
+                }
+                DivOp::TickWhen(ready) => {
+                    elapsed = (elapsed + 1).min(period);
+                    let expected = elapsed == period && ready;
+                    if expected {
+                        elapsed = 0;
+                    }
+                    prop_assert_eq!(div.tick_when(ready), expected);
+                }
+                DivOp::Reset => {
+                    elapsed = 0;
+                    div.reset();
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn assert_period<const PERIOD: u8>() {
         let mut div = Divider::<PERIOD>::new();
@@ -87,39 +145,6 @@ mod tests {
         for tick in 1..=(period * 3) {
             assert_eq!(div.tick(), tick % period == 0);
         }
-    }
-
-    fn assert_fire_first<const PERIOD: u8>() {
-        let mut div = Divider::<PERIOD>::fire_first();
-        let period = u16::from(PERIOD);
-        for tick in 1..=(period * 3) {
-            assert_eq!(div.tick(), (tick - 1) % period == 0);
-        }
-    }
-
-    fn assert_tick_when<const PERIOD: u8>() {
-        let mut div = Divider::<PERIOD>::new();
-        for _ in 0..(PERIOD - 1) {
-            assert!(!div.tick_when(false));
-        }
-
-        // Stay held at PERIOD - 1 across extra unready ticks without wrapping.
-        for _ in 0..5 {
-            assert!(!div.tick_when(false));
-        }
-
-        // Fire immediately once ready becomes true, then resume normal period.
-        assert!(div.tick_when(true));
-        for _ in 0..(PERIOD - 1) {
-            assert!(!div.tick_when(true));
-        }
-        assert!(div.tick_when(true));
-
-        let mut primed = Divider::<PERIOD>::fire_first();
-        for _ in 0..3 {
-            assert!(!primed.tick_when(false));
-        }
-        assert!(primed.tick_when(true));
     }
 
     #[test]
@@ -139,41 +164,19 @@ mod tests {
         assert_period::<255>();
     }
 
-    #[test]
-    fn fire_first_fires_immediately_then_every_period() {
-        assert_fire_first::<1>();
-        assert_fire_first::<10>();
-        assert_fire_first::<20>();
-        assert_fire_first::<25>();
-        assert_fire_first::<76>();
-        assert_fire_first::<255>();
-    }
-
-    #[test]
-    fn tick_when_defers_while_unready_and_fires_when_ready() {
-        assert_tick_when::<1>();
-        assert_tick_when::<20>();
-        assert_tick_when::<76>();
-        assert_tick_when::<255>();
-    }
-
-    #[test]
-    fn reset_restarts_period() {
-        let mut div = Divider::<10>::new();
-        for _ in 0..9 {
-            assert!(!div.tick());
+    proptest! {
+        #[test]
+        fn divider_state_machine_matches_count_up_model(
+            prime in any::<bool>(),
+            ops in prop::collection::vec(div_op_strategy(), 0..=120),
+        ) {
+            check_divider_model::<1>(prime, &ops)?;
+            check_divider_model::<2>(prime, &ops)?;
+            check_divider_model::<10>(prime, &ops)?;
+            check_divider_model::<20>(prime, &ops)?;
+            check_divider_model::<25>(prime, &ops)?;
+            check_divider_model::<76>(prime, &ops)?;
+            check_divider_model::<255>(prime, &ops)?;
         }
-        div.reset();
-        for _ in 0..9 {
-            assert!(!div.tick());
-        }
-        assert!(div.tick());
-
-        let mut primed = Divider::<76>::fire_first();
-        primed.reset();
-        for _ in 0..75 {
-            assert!(!primed.tick());
-        }
-        assert!(primed.tick());
     }
 }

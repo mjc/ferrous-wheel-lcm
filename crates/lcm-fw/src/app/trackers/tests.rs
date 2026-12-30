@@ -1,11 +1,12 @@
 extern crate std;
 
+use crate::tests::strategies::{arb_brightness, arb_footpad, arb_refloat_state};
 use core::num::NonZeroU8;
 
 use lcm_core::{
-    Decivolts, FootpadState, LcmBrightness, Motion, Percent, RefloatFlags, RefloatState, Source,
-    Telemetry,
+    Decivolts, FootpadState, LcmBrightness, Motion, RefloatFlags, RefloatState, Source, Telemetry,
 };
+use proptest::prelude::*;
 use refloat_protocol::{
     LCM_POLL_HEADER, LcmExtension, LcmPollReply, LcmSample, Relay, encode_lcm_poll_reply,
 };
@@ -146,19 +147,487 @@ fn enter_vesc_fallback(tracker: &mut TelemetryTracker) {
     }
 }
 
-#[test]
-fn telemetry_access_predicates_match_contract() {
-    assert!(!TelemetryAccess::Unsafe.allows_parked_actions());
-    assert_eq!(TelemetryAccess::Unsafe.stationary_pads(), None);
-    for pads in [
-        FootpadState::None,
-        FootpadState::Left,
-        FootpadState::Right,
-        FootpadState::Both,
-    ] {
-        let access = TelemetryAccess::Stationary(pads);
-        assert_eq!(access.stationary_pads(), Some(pads));
-        assert_eq!(access.allows_parked_actions(), pads == FootpadState::None);
+#[derive(Debug, Clone)]
+enum TrackerEvent {
+    Refloat {
+        state: RefloatState,
+        pads: FootpadState,
+        handtest: bool,
+        fault: u8,
+        duty_or_pitch: i8,
+        erpm: i16,
+        input_amps: i16,
+        decivolts: u16,
+        brightness: Option<LcmBrightness>,
+        relay: std::vec::Vec<u8>,
+    },
+    DisabledHeader,
+    Vesc {
+        fault: u8,
+        erpm: i32,
+        input_centiamps: i32,
+        adc_pads: FootpadState,
+    },
+    Miss,
+    Malformed(std::vec::Vec<u8>),
+    BatteryPoll(u16),
+}
+
+fn arb_tracker_event() -> impl Strategy<Value = TrackerEvent> {
+    prop_oneof![
+        4 => (
+            arb_refloat_state(),
+            arb_footpad(),
+            any::<bool>(),
+            0u8..=15u8,
+            0i8..=100i8,
+            prop_oneof![Just(0i16), -20i16..=20i16, -2000i16..=2000i16],
+            prop_oneof![Just(0i16), -2i16..=2i16, -50i16..=50i16],
+            400u16..=900u16,
+            prop::option::of(arb_brightness()),
+            prop::collection::vec(any::<u8>(), 0..=8usize),
+        ).prop_map(|(state, pads, handtest, fault, duty_or_pitch, erpm, input_amps, decivolts, brightness, relay)| {
+            TrackerEvent::Refloat {
+                state,
+                pads,
+                handtest,
+                fault,
+                duty_or_pitch,
+                erpm,
+                input_amps,
+                decivolts,
+                brightness,
+                relay,
+            }
+        }),
+        1 => Just(TrackerEvent::DisabledHeader),
+        3 => (
+            0u8..=15u8,
+            prop_oneof![Just(0i32), -200i32..=200i32, -2000i32..=2000i32],
+            prop_oneof![Just(0i32), -150i32..=150i32, -500i32..=500i32],
+            arb_footpad(),
+        ).prop_map(|(fault, erpm, input_centiamps, adc_pads)| TrackerEvent::Vesc {
+            fault,
+            erpm,
+            input_centiamps,
+            adc_pads,
+        }),
+        2 => Just(TrackerEvent::Miss),
+        1 => prop::collection::vec(any::<u8>(), 0..=6usize).prop_map(TrackerEvent::Malformed),
+        1 => (0u16..=1000u16).prop_map(TrackerEvent::BatteryPoll),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn telemetry_access_predicates_match_contract(pads in prop::option::of(arb_footpad())) {
+        let access = match pads {
+            Some(p) => TelemetryAccess::Stationary(p),
+            None => TelemetryAccess::Unsafe,
+        };
+        prop_assert_eq!(access.stationary_pads(), pads);
+        prop_assert_eq!(access.allows_parked_actions(), pads == Some(FootpadState::None));
+    }
+
+    #[test]
+    fn fresh_input_bit_packing_round_trips(
+        pads in arb_footpad(),
+        stationary in any::<bool>(),
+        control_ok in any::<bool>(),
+        locked in any::<bool>(),
+        fault in any::<bool>(),
+    ) {
+        let fi = super::FreshInput::new(pads, stationary, control_ok, locked, fault);
+        prop_assert_eq!(fi.pads(), pads);
+        prop_assert_eq!(
+            fi.access(),
+            if stationary {
+                TelemetryAccess::Stationary(pads)
+            } else {
+                TelemetryAccess::Unsafe
+            }
+        );
+        prop_assert_eq!(fi.allows_parked_actions(), stationary && pads.is_clear());
+        prop_assert_eq!(fi.control_pads(), control_ok.then_some(pads));
+        prop_assert_eq!(fi.locked(), locked);
+        prop_assert_eq!(fi.fault(), fault);
+    }
+
+    #[test]
+    fn fresh_input_maps_parked_pads_riding_and_fault_while_ignoring_opaque_relay(
+        state in arb_refloat_state(),
+        pads in arb_footpad(),
+        handtest in any::<bool>(),
+        fault in 0u8..=15u8,
+        duty_or_pitch in 0i8..=100i8,
+        erpm in prop_oneof![Just(0i16), -2000i16..=2000i16],
+        input_amps in prop_oneof![Just(0i16), -50i16..=50i16],
+        decivolts in 400u16..=900u16,
+        brightness in prop::option::of(arb_brightness()),
+        relay in prop::collection::vec(any::<u8>(), 0..=8usize),
+    ) {
+        let mut t_plain = TelemetryTracker::new();
+        let mut t_relay = TelemetryTracker::new();
+        let (buf_plain, len_plain) = refloat_payload(RefloatSpec {
+            state,
+            pads,
+            handtest,
+            fault,
+            duty_or_pitch,
+            erpm,
+            input_amps,
+            decivolts,
+            brightness,
+            relay: &[],
+        });
+        let (buf_relay, len_relay) = refloat_payload(RefloatSpec {
+            state,
+            pads,
+            handtest,
+            fault,
+            duty_or_pitch,
+            erpm,
+            input_amps,
+            decivolts,
+            brightness,
+            relay: &relay,
+        });
+        let ev_plain = poll_refloat(&mut t_plain, &buf_plain[..len_plain]);
+        let ev_relay = poll_refloat(&mut t_relay, &buf_relay[..len_relay]);
+
+        prop_assert_eq!(ev_plain, ev_relay);
+        prop_assert_eq!(t_plain.fresh_input(), t_relay.fresh_input());
+        prop_assert_eq!(t_plain.allows_enter_ota(), t_relay.allows_enter_ota());
+        prop_assert_eq!(t_plain.is_stationary_for_settings(), t_relay.is_stationary_for_settings());
+        prop_assert_eq!(t_plain.allows_fault_kill(), t_relay.allows_fault_kill());
+
+        let sample = t_plain.fresh_current().expect("valid sample");
+        prop_assert_eq!(t_plain.current(), Some(*sample));
+        prop_assert_eq!(t_plain.fresh_input().locked(), state == RefloatState::Disabled);
+        prop_assert_eq!(t_plain.fresh_input().fault(), fault != 0);
+        prop_assert_eq!(
+            t_plain.allows_enter_ota(),
+            sample.is_safe_parked_for_shutdown()
+        );
+        prop_assert_eq!(
+            t_plain.is_stationary_for_settings(),
+            sample.is_stationary_for_menu()
+        );
+        prop_assert_eq!(
+            ev_plain,
+            if sample.is_safe_parked_for_shutdown() {
+                ShutdownEvidence::Parked
+            } else {
+                ShutdownEvidence::Unsafe
+            }
+        );
+    }
+
+    #[test]
+    fn is_disabled_refloat_matches_only_refloat_disabled_source(
+        is_vesc in any::<bool>(),
+        state in arb_refloat_state(),
+        handtest in any::<bool>(),
+        brightness in prop::option::of(arb_brightness()),
+        pads in arb_footpad(),
+        decivolts in 1u16..=32767u16,
+    ) {
+        let source = if is_vesc {
+            Source::Vesc
+        } else {
+            Source::Refloat {
+                state,
+                handtest,
+                brightness,
+            }
+        };
+        let t = Telemetry {
+            source,
+            motion: Motion::Parked { pitch: 0 },
+            pads,
+            fault: None,
+            erpm: 0,
+            input_current: lcm_core::CentiampCurrent::ZERO,
+            decivolts: Decivolts::try_new(decivolts).unwrap(),
+        };
+        prop_assert_eq!(
+            is_disabled_refloat(&t),
+            !is_vesc && state == RefloatState::Disabled
+        );
+    }
+
+    #[test]
+    fn stale_expiry_retains_cached_until_timeout_and_never_wraps(
+        erpm in prop_oneof![Just(0i16), -500i16..=500i16],
+        extra_misses in 0usize..=300usize,
+    ) {
+        let mut tracker = TelemetryTracker::new();
+        let (buf, len) = refloat_payload(RefloatSpec {
+            erpm,
+            ..RefloatSpec::default()
+        });
+        let _ = poll_refloat(&mut tracker, &buf[..len]);
+        let expected = tracker.fresh_current().copied();
+        prop_assert!(expected.is_some());
+
+        for miss in 1..=usize::from(TELEMETRY_STALE_MISSES) + extra_misses {
+            let _ = tracker.request(false);
+            let _ = tracker.observe_poll(None);
+            prop_assert_eq!(tracker.fresh_current(), None);
+            if miss < usize::from(TELEMETRY_STALE_MISSES) {
+                prop_assert_eq!(tracker.current(), expected);
+            } else {
+                prop_assert_eq!(tracker.current(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn telemetry_tracker_state_machine_matches_model(
+        events in prop::collection::vec(arb_tracker_event(), 1..=60),
+    ) {
+        let mut tracker = TelemetryTracker::new();
+        let mut blocked = false;
+        let mut consecutive_misses = 0u16;
+
+        for event in events {
+            match event {
+                TrackerEvent::BatteryPoll(permille) => {
+                    let prev_current = tracker.current();
+                    let prev_fresh = tracker.is_fresh();
+                    let prev_ota = tracker.allows_enter_ota();
+                    let prev_kill = tracker.allows_fault_kill();
+                    let mut payload = [0u8; 20];
+                    payload[0] = vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE;
+                    payload[1..5].copy_from_slice(&lcm_core::VALUES_SETUP_SELECTIVE_MASK.to_be_bytes());
+                    payload[15..17].copy_from_slice(&600i16.to_be_bytes());
+                    payload[17..19].copy_from_slice(&i16::try_from(permille).unwrap().to_be_bytes());
+                    let _ = tracker.observe_battery_poll(Some(&payload));
+                    prop_assert_eq!(tracker.current(), prev_current);
+                    prop_assert_eq!(tracker.is_fresh(), prev_fresh);
+                    prop_assert_eq!(tracker.allows_enter_ota(), prev_ota);
+                    prop_assert_eq!(tracker.allows_fault_kill(), prev_kill);
+                }
+                TrackerEvent::Refloat {
+                    state,
+                    pads,
+                    handtest,
+                    fault,
+                    duty_or_pitch,
+                    erpm,
+                    input_amps,
+                    decivolts,
+                    brightness,
+                    relay,
+                } => {
+                    let (buf, len) = refloat_payload(RefloatSpec {
+                        state,
+                        pads,
+                        handtest,
+                        fault,
+                        duty_or_pitch,
+                        erpm,
+                        input_amps,
+                        decivolts,
+                        brightness,
+                        relay: &relay,
+                    });
+                    let _ = tracker.request(false);
+                    let ev = tracker.observe_poll(Some(&buf[..len]));
+                    if tracker.is_fresh() {
+                        consecutive_misses = 0;
+                        let sample = tracker.fresh_current().unwrap();
+                        blocked = !sample.is_safe_parked_for_shutdown();
+                        prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Parked });
+                    } else {
+                        consecutive_misses = consecutive_misses.saturating_add(1);
+                        prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Missing });
+                    }
+                }
+                TrackerEvent::DisabledHeader => {
+                    let _ = tracker.request(false);
+                    let ev = tracker.observe_poll(Some(&disabled_header_payload()));
+                    prop_assert!(!tracker.is_fresh());
+                    prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Missing });
+                }
+                TrackerEvent::Vesc { fault, erpm, input_centiamps, adc_pads } => {
+                    let payload = vesc_values_payload(fault, erpm, input_centiamps);
+                    let _ = tracker.request(false);
+                    let ev = tracker.observe_poll_with_adc(Some(&payload), adc_pads);
+                    if tracker.is_fresh() {
+                        consecutive_misses = 0;
+                        let sample = tracker.fresh_current().unwrap();
+                        blocked = !(sample.is_stationary_vesc_for_shutdown() && adc_pads.is_clear());
+                        prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Missing });
+                    } else {
+                        consecutive_misses = consecutive_misses.saturating_add(1);
+                        prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Missing });
+                    }
+                }
+                TrackerEvent::Miss => {
+                    let _ = tracker.request(false);
+                    let ev = tracker.observe_poll(None);
+                    consecutive_misses = consecutive_misses.saturating_add(1);
+                    prop_assert!(!tracker.is_fresh());
+                    prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Missing });
+                }
+                TrackerEvent::Malformed(bytes) => {
+                    let _ = tracker.request(false);
+                    let _ = tracker.observe_poll(Some(&bytes));
+                    if !tracker.is_fresh() {
+                        consecutive_misses = consecutive_misses.saturating_add(1);
+                    } else {
+                        consecutive_misses = 0;
+                        if let Some(s) = tracker.fresh_current() {
+                            blocked = match s.source {
+                                Source::Vesc => !(s.is_stationary_vesc_for_shutdown() && s.pads.is_clear()),
+                                Source::Refloat { .. } => !s.is_safe_parked_for_shutdown(),
+                            };
+                        }
+                    }
+                }
+            }
+
+            // Core cross-cutting invariants hold after every single event.
+            prop_assert_eq!(tracker.fresh_current().is_some(), tracker.is_fresh());
+            if tracker.is_fresh() {
+                prop_assert!(tracker.current().is_some());
+            }
+            prop_assert_eq!(tracker.allows_fault_kill(), !blocked);
+            if consecutive_misses >= u16::from(TELEMETRY_STALE_MISSES) {
+                prop_assert_eq!(tracker.current(), None);
+            }
+            if let Some(s) = tracker.fresh_current() {
+                match s.source {
+                    Source::Vesc => {
+                        let strict_still = s.erpm == 0 && s.input_current.as_centiamps().unsigned_abs() <= 100;
+                        prop_assert_eq!(tracker.is_stationary_for_settings(), strict_still);
+                        prop_assert_eq!(tracker.allows_enter_ota(), strict_still && s.pads.is_clear());
+                    }
+                    Source::Refloat { .. } => {
+                        prop_assert_eq!(tracker.is_stationary_for_settings(), s.is_stationary_for_menu());
+                        prop_assert_eq!(tracker.allows_enter_ota(), s.is_safe_parked_for_shutdown());
+                    }
+                }
+            } else {
+                prop_assert!(!tracker.allows_enter_ota());
+                prop_assert!(!tracker.is_stationary_for_settings());
+            }
+        }
+    }
+
+    #[test]
+    fn imu_tracker_cadence_retention_rejection_and_expiry(
+        ops in prop::collection::vec(
+            prop_oneof![
+                3 => (
+                    prop_oneof![Just(ZERO_RAD), Just(NINETY_DEG_RAD), Just(NEG_NINETY_DEG_RAD), any::<u32>()],
+                    prop_oneof![Just(ZERO_RAD), Just(NINETY_DEG_RAD), Just(NEG_NINETY_DEG_RAD), any::<u32>()],
+                ).prop_map(|(r, p)| Some(std::vec::Vec::from(encode_imu_roll_pitch(r, p)))),
+                2 => Just(None),
+                1 => prop::collection::vec(any::<u8>(), 0..=6usize).prop_map(Some),
+            ],
+            1..=80,
+        ),
+    ) {
+        use lcm_core::imu::{ImuFlags, decode_imu_flags};
+        use super::IMU_PREV_SIDE_ROLL;
+
+        let mut imu = ImuTracker::new();
+        let mut model_flags = 0u8;
+        let mut model_fresh = 0u8;
+
+        for op in ops {
+            let slice = op.as_deref();
+            imu.observe(slice);
+            if let Some(decoded) = slice.and_then(decode_imu_flags) {
+                model_fresh = IMU_STALE_MISSES;
+                let mut next = decoded.bits() & (ImuFlags::LIFTED | ImuFlags::ROLL_NEGATIVE);
+                if decoded.is_side_roll() {
+                    next |= IMU_PREV_SIDE_ROLL;
+                    if model_flags & IMU_PREV_SIDE_ROLL != 0 {
+                        next |= ImuFlags::SIDE_ROLL;
+                    }
+                }
+                model_flags = next;
+            } else if let Some(next) = model_fresh.checked_sub(1) {
+                model_fresh = next;
+                if next == 0 {
+                    model_flags = 0;
+                }
+            }
+            prop_assert_eq!(imu.lifted(), model_flags & ImuFlags::LIFTED != 0);
+            prop_assert_eq!(imu.rolled_on_side(), model_flags & ImuFlags::SIDE_ROLL != 0);
+            prop_assert_eq!(imu.roll_negative(), model_flags & ImuFlags::ROLL_NEGATIVE != 0);
+            prop_assert_eq!(
+                imu.light_flags(),
+                model_flags & (ImuFlags::LIFTED | ImuFlags::SIDE_ROLL | ImuFlags::ROLL_NEGATIVE)
+            );
+            if model_fresh == 0 {
+                prop_assert_eq!(imu.light_flags(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn charge_tracker_tracks_refloat_and_hw_charge_full_dwell_and_resets(
+        steps in prop::collection::vec(
+            (
+                prop::option::of(prop_oneof![Just(None), arb_refloat_state().prop_map(Some)]),
+                any::<bool>(),
+                any::<bool>(),
+                0u16..=4_000u16,
+            ),
+            1..=50,
+        ),
+    ) {
+        let mut tracker = ChargeTracker::new();
+        let mut model_dwell = 0u16;
+        let mut model_state = ChargeState::None;
+
+        for (tel_kind, charger_present, is_full_soc, dt_ms) in steps {
+            let tel = tel_kind.map(|src| {
+                let source = match src {
+                    None => Source::Vesc,
+                    Some(state) => Source::Refloat {
+                        state,
+                        handtest: false,
+                        brightness: None,
+                    },
+                };
+                telemetry_with(source, 600)
+            });
+            let refloat_charging = matches!(
+                tel_kind,
+                Some(Some(RefloatState::Charging))
+            );
+            let out = tracker.update(tel.as_ref(), charger_present, is_full_soc, dt_ms);
+
+            if !refloat_charging && !charger_present {
+                model_dwell = 0;
+                model_state = ChargeState::None;
+            } else {
+                if is_full_soc {
+                    if model_dwell < FULL_CHARGE_DWELL_MS {
+                        model_dwell = model_dwell.saturating_add(dt_ms);
+                    }
+                    if model_dwell >= FULL_CHARGE_DWELL_MS {
+                        model_state = ChargeState::Full;
+                    } else if model_state != ChargeState::Full {
+                        model_state = ChargeState::Charging;
+                    }
+                } else {
+                    model_dwell = 0;
+                    if model_state != ChargeState::Full {
+                        model_state = ChargeState::Charging;
+                    }
+                }
+            }
+            prop_assert_eq!(out, model_state);
+            prop_assert_eq!(tracker.state(), model_state);
+        }
     }
 }
 
@@ -174,59 +643,6 @@ fn initial_state_is_unavailable_and_blocks_ota() {
     assert_eq!(input.access(), TelemetryAccess::Unsafe);
     assert!(!input.locked());
     assert!(!input.fault());
-}
-
-#[test]
-fn fresh_input_maps_parked_pads_riding_and_fault_while_ignoring_opaque_relay() {
-    let mut tracker = TelemetryTracker::new();
-    let brightness = LcmBrightness::new(
-        Percent::try_new(80).unwrap(),
-        Percent::try_new(60).unwrap(),
-        Percent::try_new(40).unwrap(),
-    );
-    let relay = [6u8];
-    let (buf, len) = refloat_payload(RefloatSpec {
-        brightness: Some(brightness),
-        relay: &relay,
-        ..RefloatSpec::default()
-    });
-    let evidence = poll_refloat(&mut tracker, &buf[..len]);
-    assert_eq!(evidence, ShutdownEvidence::Parked);
-    assert!(tracker.fresh_current().is_some());
-    assert_eq!(tracker.current(), tracker.fresh_current().copied());
-    assert!(tracker.allows_enter_ota());
-
-    let input = tracker.fresh_input();
-    assert_eq!(
-        input.access(),
-        TelemetryAccess::Stationary(FootpadState::None)
-    );
-    assert!(!input.locked());
-    assert!(!input.fault());
-
-    for pad_state in [FootpadState::Left, FootpadState::Right, FootpadState::Both] {
-        let payload = pads_payload(pad_state);
-        assert_eq!(
-            poll_refloat(&mut tracker, &payload),
-            ShutdownEvidence::Unsafe
-        );
-        let input = tracker.fresh_input();
-        assert_eq!(input.access(), TelemetryAccess::Stationary(pad_state));
-        assert!(!input.locked());
-        assert!(!input.fault());
-        assert!(!tracker.allows_enter_ota());
-    }
-
-    let riding = riding_payload(35, 7);
-    assert_eq!(
-        poll_refloat(&mut tracker, &riding),
-        ShutdownEvidence::Unsafe
-    );
-    let input = tracker.fresh_input();
-    assert_eq!(input.access(), TelemetryAccess::Unsafe);
-    assert!(!input.locked());
-    assert!(input.fault());
-    assert!(!tracker.allows_enter_ota());
 }
 
 #[test]
@@ -273,42 +689,6 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
 }
 
 #[test]
-fn is_disabled_refloat_matches_only_refloat_disabled_source() {
-    let base = Telemetry {
-        source: Source::Vesc,
-        motion: Motion::Parked { pitch: 0 },
-        pads: FootpadState::None,
-        fault: None,
-        erpm: 0,
-        input_current: lcm_core::CentiampCurrent::ZERO,
-        decivolts: Decivolts::try_new(600).unwrap(),
-    };
-    assert!(!is_disabled_refloat(&base));
-
-    for state in [
-        RefloatState::FaultStartup,
-        RefloatState::Running,
-        RefloatState::Charging,
-    ] {
-        let mut t = base;
-        t.source = Source::Refloat {
-            state,
-            handtest: false,
-            brightness: None,
-        };
-        assert!(!is_disabled_refloat(&t));
-    }
-
-    let mut disabled = base;
-    disabled.source = Source::Refloat {
-        state: RefloatState::Disabled,
-        handtest: false,
-        brightness: None,
-    };
-    assert!(is_disabled_refloat(&disabled));
-}
-
-#[test]
 fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     let mut tracker = TelemetryTracker::new();
     let parked = parked_payload();
@@ -344,51 +724,6 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     // Stationary VESC fallback with clear ADC pads allows manual shutdown (Missing) and OTA.
     assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
     assert!(tracker.allows_enter_ota());
-}
-
-#[test]
-fn stale_expiry_retains_cached_until_timeout_and_never_wraps() {
-    let mut tracker = TelemetryTracker::new();
-    let parked = parked_payload();
-    assert_eq!(
-        poll_refloat(&mut tracker, &parked),
-        ShutdownEvidence::Parked
-    );
-    let expected = tracker.fresh_current().copied();
-    assert!(expected.is_some());
-
-    // Miss #1 makes fresh_current None immediately, but keeps current cached.
-    let _ = tracker.request(false);
-    assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
-    assert_eq!(tracker.fresh_current(), None);
-    assert_eq!(tracker.current(), expected);
-
-    let input = tracker.fresh_input();
-    assert_eq!(input.access(), TelemetryAccess::Unsafe);
-    assert!(!input.locked());
-    assert!(!input.fault());
-
-    // Misses #2 through TELEMETRY_STALE_MISSES - 1 retain cached telemetry.
-    for _ in 1..usize::from(TELEMETRY_STALE_MISSES - 1) {
-        let _ = tracker.request(false);
-        assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
-        assert_eq!(tracker.fresh_current(), None);
-        assert_eq!(tracker.current(), expected);
-    }
-
-    // Miss #TELEMETRY_STALE_MISSES clears cached telemetry.
-    let _ = tracker.request(false);
-    assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
-    assert_eq!(tracker.current(), None);
-    assert_eq!(tracker.fresh_current(), None);
-
-    // Extra misses well past u8::MAX must never wrap back to fresh.
-    for _ in 0..270 {
-        let _ = tracker.request(false);
-        assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
-        assert_eq!(tracker.current(), None);
-        assert_eq!(tracker.fresh_current(), None);
-    }
 }
 
 #[test]
@@ -568,86 +903,6 @@ fn vesc_fallback_defers_refloat_reprobe_while_menu_open() {
     );
 }
 
-#[test]
-fn imu_tracker_cadence_retention_rejection_and_expiry() {
-    let mut imu = ImuTracker::new();
-    assert!(!imu.lifted());
-    assert!(!imu.rolled_on_side());
-    assert!(!imu.roll_negative());
-
-    // Valid negative-roll sample sets roll_negative until IMU_STALE_MISSES.
-    let neg_roll = encode_imu_roll_pitch(NEG_NINETY_DEG_RAD, ZERO_RAD);
-    imu.observe(Some(&neg_roll));
-    assert!(imu.roll_negative());
-    for _ in 0..usize::from(IMU_STALE_MISSES - 1) {
-        imu.observe(None);
-        assert!(imu.roll_negative());
-    }
-    imu.observe(None);
-    assert!(!imu.roll_negative());
-
-    // Valid lifted sample (pitch 90, roll 0).
-    let lifted = encode_imu_roll_pitch(ZERO_RAD, NINETY_DEG_RAD);
-    imu.observe(Some(&lifted));
-    assert!(imu.lifted());
-    assert!(!imu.rolled_on_side());
-    assert!(!imu.roll_negative());
-
-    // Retained across IMU_STALE_MISSES - 1 misses / invalid payloads.
-    for _ in 0..usize::from(IMU_STALE_MISSES - 1) {
-        imu.observe(None);
-        assert!(imu.lifted());
-    }
-    // Expires on the IMU_STALE_MISSES-th consecutive miss.
-    imu.observe(Some(&[0xff]));
-    assert!(!imu.lifted());
-    assert!(!imu.rolled_on_side());
-
-    // Sustained roll requires 2 valid rolled samples; up to 3 misses preserve dwell.
-    let rolled = encode_imu_roll_pitch(NINETY_DEG_RAD, ZERO_RAD);
-    imu.observe(Some(&rolled));
-    assert!(!imu.rolled_on_side());
-    for _ in 0..usize::from(IMU_STALE_MISSES - 1) {
-        imu.observe(None);
-        assert!(!imu.rolled_on_side());
-    }
-    imu.observe(Some(&rolled));
-    assert!(imu.rolled_on_side());
-
-    // Level sample clears roll dwell immediately.
-    let level = encode_imu_roll_pitch(ZERO_RAD, ZERO_RAD);
-    imu.observe(Some(&level));
-    assert!(!imu.lifted());
-    assert!(!imu.rolled_on_side());
-
-    // 4 consecutive misses after 1 rolled sample reset dwell completely.
-    imu.observe(Some(&rolled));
-    assert!(!imu.rolled_on_side());
-    for _ in 0..usize::from(IMU_STALE_MISSES) {
-        imu.observe(None);
-    }
-    imu.observe(Some(&rolled));
-    assert!(!imu.rolled_on_side());
-    imu.observe(Some(&rolled));
-    assert!(imu.rolled_on_side());
-
-    // First IMU_STALE_MISSES - 1 misses keep rolled_on_side true, miss IMU_STALE_MISSES clears it.
-    for _ in 0..usize::from(IMU_STALE_MISSES - 1) {
-        imu.observe(None);
-        assert!(imu.rolled_on_side());
-    }
-    imu.observe(None);
-    assert!(!imu.lifted());
-    assert!(!imu.rolled_on_side());
-
-    // Extra misses well past u8::MAX never wrap.
-    for _ in 0..270 {
-        imu.observe(None);
-        assert!(!imu.lifted());
-        assert!(!imu.rolled_on_side());
-    }
-}
-
 fn telemetry_with(source: Source, decivolts: u16) -> Telemetry {
     Telemetry {
         source,
@@ -669,58 +924,12 @@ fn adc_state_is_two_bytes_and_defaults_low() {
 }
 
 #[test]
-fn charge_tracker_tracks_refloat_and_hw_charge_full_dwell_and_resets() {
+fn charge_tracker_full_dwell_exact_boundary() {
     let mut tracker = ChargeTracker::new();
-    assert_eq!(tracker.state(), ChargeState::None);
-
-    let refloat_charging = telemetry_with(
-        Source::Refloat {
-            state: RefloatState::Charging,
-            handtest: false,
-            brightness: None,
-        },
-        600,
-    );
-    // Refloat Charging without full SoC stays Charging.
-    assert_eq!(
-        tracker.update(Some(&refloat_charging), false, false, FULL_CHARGE_DWELL_MS),
-        ChargeState::Charging
-    );
-    // Unplugged + non-charging returns None.
-    assert_eq!(
-        tracker.update(None, false, true, FULL_CHARGE_DWELL_MS),
-        ChargeState::None
-    );
-
-    // Hardware charger enters Charging immediately without telemetry.
-    assert_eq!(
-        tracker.update(None, true, false, 1_000),
-        ChargeState::Charging
-    );
-    // Partial dwell at full SoC stays Charging.
-    assert_eq!(
-        tracker.update(None, true, true, 1_500),
-        ChargeState::Charging
-    );
-    // SoC dip resets dwell.
-    assert_eq!(
-        tracker.update(None, true, false, 500),
-        ChargeState::Charging
-    );
-    // Must accumulate the full 2,000 ms again after the dip.
     assert_eq!(
         tracker.update(None, true, true, 1_000),
         ChargeState::Charging
     );
     assert_eq!(tracker.update(None, true, true, 999), ChargeState::Charging);
     assert_eq!(tracker.update(None, true, true, 1), ChargeState::Full);
-    // Stays Full across a SoC dip while still plugged in.
-    assert_eq!(tracker.update(None, true, false, 500), ChargeState::Full);
-    // Unplug resets state and dwell.
-    assert_eq!(tracker.update(None, false, true, 500), ChargeState::None);
-    assert_eq!(
-        tracker.update(None, true, true, 1_000),
-        ChargeState::Charging
-    );
-    assert_eq!(tracker.update(None, true, true, 1_000), ChargeState::Full);
 }

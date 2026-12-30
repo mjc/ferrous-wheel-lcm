@@ -5,10 +5,12 @@ use super::lighting::scale_percent;
 use super::trackers::IMU_STALE_MISSES;
 use super::*;
 use crate::menu::SettingSlot;
+use crate::tests::strategies::{arb_brightness, arb_footpad, arb_refloat_state};
 use core::num::NonZeroU8;
 use lcm_core::anim::{Animator, BAR_PIXELS, Effect};
 use lcm_core::prefs::{AnimSlot, PREFS_BYTES};
 use lcm_core::{Display, FootpadState, LcmBrightness, Percent, Source, Telemetry};
+use proptest::prelude::*;
 use refloat_protocol::{
     LcmExtension, LcmFlags, LcmPollReply, LcmSample, Relay, encode_lcm_poll_reply_frame_into,
 };
@@ -206,6 +208,43 @@ fn flush_debounce(app: &mut App, p: &mut Mock) {
         let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
     }
 }
+
+fn arb_effect() -> impl Strategy<Value = Effect> {
+    (0u8..Effect::COUNT).prop_map(|id| Effect::from_wire_id(id).unwrap())
+}
+
+fn arb_headlight_preset() -> impl Strategy<Value = lcm_core::prefs::HeadlightPreset> {
+    (0u8..4).prop_map(|id| lcm_core::prefs::HeadlightPreset::from_wire_id(id).unwrap())
+}
+
+fn arb_duty_alarm() -> impl Strategy<Value = lcm_core::prefs::DutyAlertThreshold> {
+    (lcm_protocol::settings::DUTY_ALARM_MIN..=lcm_protocol::settings::DUTY_ALARM_MAX)
+        .prop_map(|pct| lcm_core::prefs::DutyAlertThreshold::try_new(pct).unwrap())
+}
+
+fn arb_prefs() -> impl Strategy<Value = Preferences> {
+    (
+        0u8..=0x3f,
+        arb_headlight_preset(),
+        0u8..=100,
+        0u8..=100,
+        any::<u8>(),
+        arb_duty_alarm(),
+        prop::array::uniform5(arb_effect()),
+    )
+        .prop_map(
+            |(flags, preset, hl_pct, st_pct, hue, duty_alert_pct, animations)| Preferences {
+                flags,
+                headlight_preset: preset,
+                headlight_brightness: Percent::try_new(hl_pct).unwrap(),
+                status_brightness: Percent::try_new(st_pct).unwrap(),
+                personal_color_hue: hue,
+                duty_alert_pct,
+                animations,
+            },
+        )
+}
+
 #[test]
 fn starts_and_pets_watchdog_and_delays_loop() {
     let mut p = Mock::default();

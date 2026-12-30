@@ -89,8 +89,11 @@ impl<P: OutputPin<Error = Infallible>, const ACTIVE_HIGH: bool> ActiveOutput
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use embedded_hal::digital::ErrorType;
+    use proptest::prelude::*;
 
     #[derive(Default)]
     struct MockPin {
@@ -123,37 +126,67 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum PinOp {
+        SetActive(bool),
+        Activate,
+        Deactivate,
+        Read,
+    }
+
+    fn pin_op_strategy() -> impl Strategy<Value = PinOp> {
+        prop_oneof![
+            any::<bool>().prop_map(PinOp::SetActive),
+            Just(PinOp::Activate),
+            Just(PinOp::Deactivate),
+            Just(PinOp::Read),
+        ]
+    }
+
     #[test]
     fn wrappers_preserve_zero_size() {
         assert_eq!(core::mem::size_of::<ActiveLow<()>>(), 0);
         assert_eq!(core::mem::size_of::<ActiveHigh<()>>(), 0);
     }
 
-    #[test]
-    fn active_low_inverts_electrical_state() {
-        let mut pin = ActiveLow::new(MockPin { high: true });
-        assert!(!pin.is_active());
+    proptest! {
+        #[test]
+        fn active_low_and_active_high_are_exact_duals(
+            initial_logical in any::<bool>(),
+            ops in prop::collection::vec(pin_op_strategy(), 0..=40),
+        ) {
+            let mut low = ActiveLow::new(MockPin { high: !initial_logical });
+            let mut high = ActiveHigh::new(MockPin { high: initial_logical });
+            let mut logical = initial_logical;
 
-        pin.activate();
-        assert!(!pin.inner().high);
-        assert!(pin.is_active());
-
-        pin.deactivate();
-        assert!(pin.inner().high);
-        assert!(!pin.is_active());
-    }
-
-    #[test]
-    fn active_high_matches_electrical_state() {
-        let mut pin = ActiveHigh::new(MockPin { high: false });
-        assert!(!pin.is_active());
-
-        pin.activate();
-        assert!(pin.inner().high);
-        assert!(pin.is_active());
-
-        pin.deactivate();
-        assert!(!pin.inner().high);
-        assert!(!pin.is_active());
+            for op in ops {
+                match op {
+                    PinOp::SetActive(active) => {
+                        low.set_active(active);
+                        high.set_active(active);
+                        logical = active;
+                    }
+                    PinOp::Activate => {
+                        low.activate();
+                        high.activate();
+                        logical = true;
+                    }
+                    PinOp::Deactivate => {
+                        low.deactivate();
+                        high.deactivate();
+                        logical = false;
+                    }
+                    PinOp::Read => {
+                        prop_assert_eq!(low.is_active(), logical);
+                        prop_assert_eq!(high.is_active(), logical);
+                    }
+                }
+                prop_assert_eq!(low.inner().high, !logical);
+                prop_assert_eq!(high.inner().high, logical);
+                prop_assert_eq!(low.inner().high, !high.inner().high);
+                prop_assert_eq!(low.is_active(), logical);
+                prop_assert_eq!(high.is_active(), logical);
+            }
+        }
     }
 }
