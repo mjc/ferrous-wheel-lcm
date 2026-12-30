@@ -323,6 +323,32 @@ TestCase {
         verify(ui.failed && !ui.writeConfirmed)
     }
 
+    function test_bundledFirmwareArmAndInstall() {
+        request(1)
+        reply(status(1, poll))
+        compare(Array.from(request(0x36)), [0x36])
+        reply([0x36, 1, 1, 0, 0, 0])
+        verify(ui.useEmbedded)
+        compare(ui.version, 1)
+        ui.confirming = true
+        ui.startUpload()
+        compare(Array.from(request(0x33)), [0x33])
+        reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        compare(Array.from(request(0x36)), [0x36, 1])
+        reply([0x36, 0])
+        compare(Array.from(request(0x33)), [0x33])
+        reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        compare(ui.phase, "ready")
+        ui.enterRecovery()
+        compare(Array.from(request(0x34)), [0x34])
+        reply([0x34, 0])
+        compare(Array.from(request(0x33)), [0x33])
+        reply([0x33, 4, 108, 107, 1, 0, 0, 0, 1, 0, 0, 0])
+        compare(ui.phase, "idle")
+        verify(ui.writeConfirmed)
+        compare(ui.lastCommit, "v1")
+    }
+
     function test_timeoutAndInvalidStatus() {
         choose(firmware())
         request(1); reply(status(1, poll))

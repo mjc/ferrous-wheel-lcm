@@ -79,6 +79,21 @@ impl UpdateSession {
         Ok(())
     }
 
+    pub(super) fn arm_fallback(
+        &mut self,
+        image: &'static [u8; update::APP_SLOT_SIZE],
+        crc16: u16,
+    ) -> Result<(), ArmError> {
+        self.staging.arm_fallback(image, crc16)?;
+        self.enter_gen = None;
+        self.state = OtaState::Armed;
+        self.pages_sent = 0;
+        self.req_page = UNSET_REQ_PAGE;
+        self.req_version = 0;
+        self.confirm_version = 0;
+        Ok(())
+    }
+
     pub(super) fn reset(&mut self) {
         self.staging.reset();
         self.enter_gen = None;

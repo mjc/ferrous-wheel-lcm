@@ -16,10 +16,15 @@ Rectangle {
     readonly property var cmd: ({
         status: 0x01,
         updateBegin: 0x30, updatePage: 0x31, updateArm: 0x32,
-        updateStatus: 0x33, enterRecovery: 0x34, updateReset: 0x35
+        updateStatus: 0x33, enterRecovery: 0x34, updateReset: 0x35,
+        updateEmbedded: 0x36
     })
 
     property var image: null
+    property bool useEmbedded: false
+    property double embeddedVersion: 0
+    property bool embeddedChecked: false
+    readonly property bool hasSelection: !!image || useEmbedded
     property string filename
     property double version: 0
     property string fileError
@@ -72,6 +77,7 @@ Rectangle {
         message = ""
         writeConfirmed = false
         image = null
+        useEmbedded = false
         version = 0
         fileError = "Choose a valid .lcm file."
         var path = decodeURIComponent(url.toString()).replace(/^file:\/\//, "")
@@ -158,6 +164,13 @@ Rectangle {
     function resetLink() {
         confirming = bridgeReady = false
         showInstallHint = false
+        embeddedChecked = false
+        embeddedVersion = 0
+        if (useEmbedded) {
+            useEmbedded = false
+            filename = ""
+            version = 0
+        }
         seenFrames = 0
         clearTraffic()
         linkState = "Waiting for bridge"
@@ -168,7 +181,7 @@ Rectangle {
         commands.sendCustomAppData(new Uint8Array(bytes).buffer)
     }
     function startUpload() {
-        if (busy || !connected || !bridgeReady || !image || writeConfirmed || !confirming || bridgeTxState >= 2) return
+        if (busy || !connected || !bridgeReady || !hasSelection || writeConfirmed || !confirming || bridgeTxState >= 2) return
         confirming = false
         clearBridgeState()
         watchingExisting = false
@@ -229,6 +242,8 @@ Rectangle {
         if (phase === "waiting" || phase === "ready") {
             nextPoll = now + 1000
             send([cmd.updateStatus])
+        } else if (!busy && bridgeReady && !embeddedChecked && !image) {
+            send([cmd.updateEmbedded])
         } else if (!busy) {
             send([cmd.status])
         }
@@ -286,6 +301,13 @@ Rectangle {
                            : "An update is already queued. Watch it finish or discard it.", true)
                     return
                 }
+                if (useEmbedded) {
+                    phase = "armEmbedded"
+                    message = "Arming bundled firmware…"
+                    deadline = now + 15000
+                    send([cmd.updateEmbedded, 1])
+                    return
+                }
                 phase = "updateBegin"
                 page = 0
                 message = "Preparing upload…"
@@ -322,6 +344,33 @@ Rectangle {
             return
         }
         if (b[0] === cmd.status) return statusReply(b, now)
+        if (b[0] === cmd.updateEmbedded) {
+            if (b.length === 6) {
+                embeddedChecked = true
+                embeddedVersion = b[1] === 1 ? u32(b, 2) : 0
+                if (embeddedVersion > 0 && !image && !busy) {
+                    useEmbedded = true
+                    version = embeddedVersion
+                    filename = "Universal LCM v" + embeddedVersion + " (bundled)"
+                    fileError = ""
+                }
+                return
+            }
+            if (b.length === 2 && b[1] === 0) {
+                phase = "waiting"
+                nextPoll = now
+                send([cmd.updateStatus])
+                return
+            }
+            if (b.length === 2 && b[1] === 1) {
+                bridgeTxState = 2
+                confirmClear = false
+                finish("Another update is already active on the bridge. Watch it finish or discard it.", true)
+                return
+            }
+            finish("Bundled firmware unavailable. Choose a .lcm file instead.", true)
+            return
+        }
         var expected = b[0] === cmd.updatePage ? page : 0
         if (b.length !== 2 || b[1] !== expected) {
             if (b[0] === cmd.updateBegin && b[1] === 1) {
@@ -819,7 +868,7 @@ Rectangle {
                     }
                 }
                 Rectangle {
-                    visible: !!root.image
+                    visible: root.hasSelection
                     Layout.fillWidth: true
                     implicitHeight: fileInfo.implicitHeight + 14
                     color: root.surface
@@ -848,7 +897,8 @@ Rectangle {
                                 Icon { kind: "check"; tint: root.good; width: 13; height: 13 }
                                 Copy {
                                     Layout.fillWidth: true
-                                    text: root.writeConfirmed ? "Written to " + root.lastCommit : "Checksums passed"
+                                    text: root.writeConfirmed ? "Written to " + root.lastCommit
+                                          : root.useEmbedded ? "Bundled in package" : "Checksums passed"
                                     font.pixelSize: 12
                                     color: root.good
                                 }
@@ -939,7 +989,7 @@ Rectangle {
                     Action {
                         objectName: "chooseOrConfirm"
                         Layout.fillWidth: true
-                        visible: !root.image || root.confirming
+                        visible: !root.hasSelection || root.confirming
                         text: root.confirming ? "Install v" + root.version : "Choose firmware"
                         symbol: root.confirming ? "upload" : "folder"
                         primary: true
@@ -948,11 +998,11 @@ Rectangle {
                     Action {
                         objectName: "installOrCancel"
                         Layout.fillWidth: !root.confirming
-                        visible: !!root.image
+                        visible: root.hasSelection
                         text: root.confirming ? "Cancel" : "Install v" + root.version + "…"
                         symbol: root.confirming ? "" : "upload"
                         primary: !root.confirming
-                        enabled: root.connected && root.bridgeReady && !!root.image && !root.busy && !root.writeConfirmed && root.bridgeTxState < 2
+                        enabled: root.connected && root.bridgeReady && root.hasSelection && !root.busy && !root.writeConfirmed && root.bridgeTxState < 2
                         onClicked: root.confirming = !root.confirming
                     }
                 }

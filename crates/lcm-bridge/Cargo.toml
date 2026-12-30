@@ -33,4 +33,5 @@ vescpkg-rs = { workspace = true, features = ["macros", "in-place-init", "global-
 vescpkg-build-support = { workspace = true }
 
 [features]
+embed-app = []
 test-support = ["vescpkg-rs/test-support"]

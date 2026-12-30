@@ -19,6 +19,8 @@ pub const CMD_UPDATE_STATUS: u8 = 0x33;
 pub const CMD_UPDATE_ENTER_OTA: u8 = 0x34;
 /// Reset Rev 3 staging state.
 pub const CMD_UPDATE_RESET: u8 = 0x35;
+/// Query (`[0x36]`) or arm (`[0x36, 0x01]`) the compile-time bundled `.lcm` image.
+pub const CMD_UPDATE_EMBEDDED: u8 = 0x36;
 
 /// Maximum UART TX frame built by the worker (Rev 3 page response).
 pub const MAX_TX_CHUNK: usize = lcm_protocol::update::RESPONSE_LEN;
@@ -30,6 +32,8 @@ pub const MAX_REPLY_LEN: usize = STATUS_HEADER_LEN + MAX_CAPTURED_FRAME;
 const ACK_LEN: usize = 2;
 const STATUS_HEADER_LEN: usize = 15;
 const UPDATE_STATUS_LEN: usize = 12;
+const EMBEDDED_INFO_LEN: usize = 6;
+const EMBEDDED_ACTION_ARM: u8 = 0x01;
 
 const _: () = assert!(MAX_TX_CHUNK >= lcm_protocol::update::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
 
@@ -135,6 +139,8 @@ pub(crate) enum UpdateCommand<'a> {
     Status,
     EnterOta,
     Reset,
+    EmbeddedInfo,
+    ArmEmbedded,
 }
 
 /// Decoded `COMM_CUSTOM_APP_DATA` bridge command.
@@ -175,6 +181,15 @@ impl<'a> Command<'a> {
             CMD_UPDATE_RESET => reader
                 .is_empty()
                 .then_some(Self::Update(UpdateCommand::Reset)),
+            CMD_UPDATE_EMBEDDED => {
+                if reader.is_empty() {
+                    Some(Self::Update(UpdateCommand::EmbeddedInfo))
+                } else {
+                    let action = reader.read_u8().ok()?;
+                    (action == EMBEDDED_ACTION_ARM && reader.is_empty())
+                        .then_some(Self::Update(UpdateCommand::ArmEmbedded))
+                }
+            }
             _ => None,
         }
     }
@@ -211,6 +226,15 @@ fn encode_update_status(reply: &mut [u8], status: UpdateSnapshot) -> Option<usiz
     writer.write_u8(status.req_page).ok()?;
     writer.write_u32(status.req_version).ok()?;
     writer.write_u32(status.confirm_version).ok()?;
+    Some(writer.written())
+}
+
+fn encode_embedded_info(reply: &mut [u8], version: Option<u32>) -> Option<usize> {
+    let (dst, _) = reply.split_first_chunk_mut::<EMBEDDED_INFO_LEN>()?;
+    let mut writer = LeWriter::new(dst);
+    writer.write_u8(CMD_UPDATE_EMBEDDED).ok()?;
+    writer.write_u8(u8::from(version.is_some())).ok()?;
+    writer.write_u32(version.unwrap_or(0)).ok()?;
     Some(writer.written())
 }
 
@@ -270,6 +294,24 @@ fn handle_update_command(
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             state.update_reset();
             Some(encode_ack(ack, CMD_UPDATE_RESET, 0))
+        }
+        UpdateCommand::EmbeddedInfo => {
+            let version = crate::embedded::EMBEDDED_APP.map(|app| app.version);
+            encode_embedded_info(reply, version)
+        }
+        UpdateCommand::ArmEmbedded => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            if state.update_snapshot().state.is_active() {
+                return Some(encode_ack(ack, CMD_UPDATE_EMBEDDED, 1));
+            }
+            let Some(app) = crate::embedded::EMBEDDED_APP else {
+                return Some(encode_ack(ack, CMD_UPDATE_EMBEDDED, 2));
+            };
+            let status = match state.update_arm_fallback(app.bytes, app.crc16) {
+                Ok(()) => 0,
+                Err(_) => 3,
+            };
+            Some(encode_ack(ack, CMD_UPDATE_EMBEDDED, status))
         }
     }
 }

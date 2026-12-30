@@ -238,6 +238,14 @@ impl BridgeState {
         self.update.arm(crc16)
     }
 
+    pub(crate) fn update_arm_fallback(
+        &mut self,
+        image: &'static [u8; lcm_protocol::update::APP_SLOT_SIZE],
+        crc16: u16,
+    ) -> Result<(), ArmError> {
+        self.update.arm_fallback(image, crc16)
+    }
+
     pub(crate) fn update_reset(&mut self) {
         self.update.reset();
     }

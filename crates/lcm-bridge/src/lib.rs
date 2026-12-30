@@ -36,6 +36,7 @@
 #[cfg(test)]
 extern crate std;
 
+mod embedded;
 mod protocol;
 /// Single-image RAM staging and firmware update UART page serving.
 pub mod staging;
@@ -48,9 +49,9 @@ use vescpkg_rs::prelude::*;
 use vescpkg_rs::{BaudRate, UartDuplexMode, UartSession};
 
 pub use protocol::{
-    CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE,
-    CMD_UPDATE_RESET, CMD_UPDATE_STATUS, MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState,
-    UartStatus, handle_command,
+    CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED, CMD_UPDATE_ENTER_OTA,
+    CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, MAX_CAPTURED_FRAME, MAX_REPLY_LEN,
+    MAX_TX_CHUNK, OtaState, UartStatus, handle_command,
 };
 pub use state::BridgeState;
 use state::TxAction;
@@ -309,6 +310,37 @@ mod tests {
         );
         assert_eq!(&reply[..2], &[CMD_UPDATE_RESET, 0]);
         assert_eq!(state.update_snapshot().state, OtaState::Idle);
+
+        // Querying embedded firmware info always returns a 6-byte frame;
+        // arming reports either 0 (when built with embed-app) or 2 (no bundled image).
+        assert_eq!(
+            handle_command(&mut state, &[CMD_UPDATE_EMBEDDED], &mut reply),
+            Some(6)
+        );
+        assert_eq!(reply[0], CMD_UPDATE_EMBEDDED);
+        let has_embedded = reply[1];
+        assert!(has_embedded <= 1);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_UPDATE_EMBEDDED, 1], &mut reply),
+            Some(2)
+        );
+        assert_eq!(
+            &reply[..2],
+            &[CMD_UPDATE_EMBEDDED, if has_embedded == 1 { 0 } else { 2 }]
+        );
+        if has_embedded == 1 {
+            assert_eq!(state.update_snapshot().state, OtaState::Armed);
+            // Second arm while active reports busy (1).
+            assert_eq!(
+                handle_command(&mut state, &[CMD_UPDATE_EMBEDDED, 1], &mut reply),
+                Some(2)
+            );
+            assert_eq!(&reply[..2], &[CMD_UPDATE_EMBEDDED, 1]);
+            assert_eq!(
+                handle_command(&mut state, &[CMD_UPDATE_RESET], &mut reply),
+                Some(2)
+            );
+        }
     }
 
     #[test]
