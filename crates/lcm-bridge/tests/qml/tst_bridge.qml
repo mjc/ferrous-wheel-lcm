@@ -396,4 +396,154 @@ TestCase {
         verify(!hero.rideLoaded && !hero.rideRunning && !hero.finishMode)
         visible = false
     }
+
+    function settingsPollReply(phase, seq, op, hasSnap, st, guard, pref, preset, hlPct, idleFx, rideFx, duty) {
+        return [0x42, phase, seq, op, hasSnap, st, guard, pref, preset, hlPct, idleFx, rideFx, duty]
+    }
+
+    function test_settingsWalkthroughReadEditAndSafety() {
+        visible = true
+        ui.visible = true
+        request(1)
+        reply(status(1, poll))
+
+        var lights = findChild(ui, "toggleLights")
+        var sound = findChild(ui, "toggleSound")
+        var banner = findChild(ui, "settingsBanner")
+        var next = findChild(ui, "settingsNext")
+        var back = findChild(ui, "settingsBack")
+
+        // Before reading board state, edits are disabled.
+        verify(!ui.settingsLoaded)
+        verify(!lights.enabled && !sound.enabled)
+        verify(banner.text.indexOf("Read the board") >= 0)
+
+        // Read actual state from board.
+        ui.settingsRead()
+        compare(Array.from(request(0x40)), [0x40])
+        reply([0x40, 0, 1])
+        verify(ui.settingsBusy)
+        // WaitingReply keeps polling until Done.
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
+        verify(ui.settingsBusy)
+        // Stale seq must be ignored.
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 9, 0, 1, 0, 0x87, 0x1f, 3, 15, 1, 1, 95))
+        verify(ui.settingsBusy && !ui.settingsLoaded)
+        // Matching seq loads actual snapshot (defaults: Full 100%, Idle Battery / Ride Rainbow, 70%, Idle On).
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70))
+        verify(!ui.settingsBusy && ui.settingsLoaded && ui.settingsCanWrite)
+        verify(lights.enabled && sound.enabled)
+        compare(ui.settingsPreset, 0)
+        compare(ui.settingsIdleEffect, 2)
+        compare(ui.settingsRideEffect, 5)
+        compare(ui.settingsDutyPct, 70)
+        verify(ui.settingsIdleOn)
+
+        // Step 0 -> Brightness edit to Medium (2 = 40%).
+        var medium = findChild(ui, "brightnessChoice2")
+        verify(medium.enabled)
+        medium.clicked()
+        compare(Array.from(request(0x41)), [0x41, 1, 2])
+        reply([0x41, 0, 2])
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 2, 1, 1, 0, 0x87, 0x1f, 2, 40, 2, 5, 70))
+        compare(ui.settingsPreset, 2)
+        compare(ui.settingsHeadlightPct, 40)
+        compare(banner.text, "Saved to board.")
+
+        // Step 1 -> Bar effect browse (draft only, no write) then explicit Apply.
+        next.clicked()
+        compare(ui.settingsStep, 1)
+        findChild(ui, "effectNext").clicked()
+        compare(ui.settingsDraftEffect, 3)
+        compare(VescIf.sent.length, 0)
+        findChild(ui, "applyEffect").clicked()
+        compare(Array.from(request(0x41)), [0x41, 2, 3])
+        reply([0x41, 0, 3])
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 3, 2, 1, 0, 0x87, 0x1f, 2, 40, 3, 3, 70))
+        compare(ui.settingsIdleEffect, 3)
+        compare(ui.settingsRideEffect, 3)
+
+        // Step 2 -> Duty alarm shows custom 85% readback honestly, then saves 90%.
+        next.clicked()
+        compare(ui.settingsStep, 2)
+        findChild(ui, "dutyChoice90").clicked()
+        compare(Array.from(request(0x41)), [0x41, 3, 90])
+        reply([0x41, 0, 4])
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 4, 3, 1, 0, 0x87, 0x1f, 2, 40, 3, 3, 90))
+        compare(ui.settingsDutyPct, 90)
+
+        // Step 3 -> Idle shutoff explicit Off.
+        next.clicked()
+        compare(ui.settingsStep, 3)
+        findChild(ui, "idleOff").clicked()
+        compare(Array.from(request(0x41)), [0x41, 4, 0])
+        reply([0x41, 0, 5])
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 5, 4, 1, 0, 0x87, 0x0f, 2, 40, 3, 3, 90))
+        verify(!ui.settingsIdleOn)
+        back.clicked()
+        compare(ui.settingsStep, 2)
+
+        // SaveFailed must NOT claim saved and must display actual board values.
+        lights.clicked()
+        compare(Array.from(request(0x41)), [0x41, 5, 0])
+        reply([0x41, 0, 6])
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 6, 5, 1, 8, 0x07, 0x0f, 2, 40, 3, 3, 90))
+        verify(ui.settingsFailed)
+        verify(banner.text.indexOf("Not saved to EEPROM") >= 0)
+        verify(ui.settingsHeadlightsOn)
+
+        // Read-only state (moving) disables toggles and choices.
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 7])
+        request(0x42); reply(settingsPollReply(3, 7, 0, 1, 0, 0x82, 0x0f, 2, 40, 3, 3, 90))
+        verify(!ui.settingsCanWrite && !lights.enabled && !sound.enabled)
+        verify(banner.text.indexOf("moving") >= 0)
+
+        // Unsupported firmware disables edits with explicit upgrade message.
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 8])
+        request(0x42); reply(settingsPollReply(5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
+        verify(ui.settingsUnsupported && !ui.settingsEditable)
+        verify(banner.text.indexOf("does not support") >= 0)
+
+        // Timeout reports error cleanly.
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 9])
+        request(0x42); reply(settingsPollReply(4, 9, 0, 1, 0, 0x82, 0x0f, 2, 40, 3, 3, 90))
+        verify(ui.settingsTimedOut && ui.settingsFailed)
+        verify(banner.text.indexOf("No settings reply") >= 0)
+
+        // Disconnect clears all settings state.
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        verify(!ui.settingsLoaded && !ui.settingsUnsupported && !ui.settingsTimedOut && !ui.settingsBusy)
+        visible = false
+    }
+
+    function test_settingsAndFirmwareAreMutuallyExclusive() {
+        choose(firmware())
+        request(1)
+        reply(status(1, poll))
+        ui.settingsRead()
+        compare(Array.from(request(0x40)), [0x40])
+        reply([0x40, 0, 1])
+        verify(ui.settingsBusy)
+        var install = findChild(ui, "installOrCancel")
+        verify(!install.enabled)
+        ui.confirming = true
+        ui.startUpload()
+        verify(!ui.busy)
+        request(0x42)
+        reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70))
+        verify(!ui.settingsBusy && install.enabled)
+        visible = false
+    }
 }

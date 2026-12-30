@@ -17,8 +17,165 @@ Rectangle {
         status: 0x01,
         updateBegin: 0x30, updatePage: 0x31, updateArm: 0x32,
         updateStatus: 0x33, enterRecovery: 0x34, updateReset: 0x35,
-        updateEmbedded: 0x36
+        updateEmbedded: 0x36,
+        settingsGet: 0x40, settingsSet: 0x41, settingsPoll: 0x42,
+        settingsCancel: 0x43
     })
+
+    readonly property var brightnessChoices: [
+        { id: 0, label: "Full", pct: "100%" },
+        { id: 1, label: "Bright", pct: "70%" },
+        { id: 2, label: "Medium", pct: "40%" },
+        { id: 3, label: "Dim", pct: "15%" }
+    ]
+    readonly property var effectNames: [
+        "Off", "Solid", "Battery", "Knight Rider", "Fire", "Rainbow",
+        "Breathe", "Expand", "Implode", "Sparkle", "Comet", "Police",
+        "Wave", "Classic", "Rainbow Scan", "Rainbow Mirror", "Rainbow Bar",
+        "The Fuzz", "Scroll 120", "Comp. Wave", "Personal Scan"
+    ]
+    readonly property var dutyStops: [70, 80, 90, 95]
+    readonly property var stepTitles: ["Brightness", "Bar effect", "Duty alarm", "Idle shutoff"]
+
+    // Remote settings walkthrough state (single-flight with firmware commands).
+    property int settingsStep: 0
+    property string settingsPhase: "idle" // "idle" | "sending" | "polling"
+    readonly property bool settingsBusy: settingsPhase !== "idle"
+    property int settingsSeq: 0
+    property int settingsOp: 0
+    property double settingsDeadline: 0
+    property bool settingsLoaded: false
+    property bool settingsUnsupported: false
+    property bool settingsTimedOut: false
+    property int settingsStatus: 0
+    property int settingsGuardFlags: 0
+    property int settingsPrefFlags: 0
+    property int settingsPreset: 0
+    property int settingsHeadlightPct: 0
+    property int settingsIdleEffect: 0
+    property int settingsRideEffect: 0
+    property int settingsDutyPct: 70
+    property int settingsDraftEffect: 2
+    property string settingsMessage: ""
+    property bool settingsFailed: false
+
+    readonly property bool settingsCanWrite: settingsLoaded && (settingsGuardFlags & 0x01) !== 0
+    readonly property bool settingsPrefsSaved: settingsLoaded && (settingsGuardFlags & 0x80) !== 0
+    readonly property bool settingsSoundOn: (settingsPrefFlags & 0x01) !== 0
+    readonly property bool settingsHeadlightsOn: (settingsPrefFlags & 0x02) !== 0
+    readonly property bool settingsStatusLedsOn: (settingsPrefFlags & 0x04) !== 0
+    readonly property bool settingsDutyAlertsOn: (settingsPrefFlags & 0x08) !== 0
+    readonly property bool settingsIdleOn: (settingsPrefFlags & 0x10) !== 0
+    readonly property bool settingsEditable: connected && bridgeReady && !busy && bridgeTxState < 2
+                                             && !settingsBusy && settingsCanWrite && !settingsUnsupported
+
+    function settingsGuardReason() {
+        if (!settingsLoaded) return ""
+        var g = settingsGuardFlags
+        if ((g & 0x02) === 0) return "Read-only: waiting for fresh telemetry."
+        if ((g & 0x08) !== 0) return "Read-only: board is locked."
+        if ((g & 0x40) !== 0) return "Read-only: fault active."
+        if ((g & 0x04) === 0) return "Read-only: board is moving."
+        if ((g & 0x10) !== 0) return "Read-only: footpad active."
+        if ((g & 0x20) !== 0) return "Read-only: local menu is open."
+        return ""
+    }
+    function settingsStatusError(code) {
+        switch (code) {
+        case 1: return "Not saved: board is moving."
+        case 2: return "Not saved: telemetry is stale."
+        case 3: return "Not saved: board is locked."
+        case 4: return "Not saved: footpad active."
+        case 5: return "Not saved: local menu is open."
+        case 6: return "Not saved: fault active."
+        case 7: return "Not saved: invalid value."
+        case 8: return "Not saved to EEPROM. Current board values shown below."
+        default: return "Not saved."
+        }
+    }
+    function effectName(id) {
+        return id >= 0 && id < effectNames.length ? effectNames[id] : ("#" + id)
+    }
+    function presetLabel(id) {
+        for (var i = 0; i < brightnessChoices.length; ++i)
+            if (brightnessChoices[i].id === id) return brightnessChoices[i].label + " " + brightnessChoices[i].pct
+        return "#" + id
+    }
+    function isDutyStop(pct) {
+        for (var i = 0; i < dutyStops.length; ++i)
+            if (dutyStops[i] === pct) return true
+        return false
+    }
+    function resetSettings() {
+        settingsPhase = "idle"
+        settingsSeq = 0
+        settingsOp = 0
+        settingsDeadline = 0
+        settingsLoaded = false
+        settingsUnsupported = false
+        settingsTimedOut = false
+        settingsStatus = 0
+        settingsGuardFlags = 0
+        settingsPrefFlags = 0
+        settingsPreset = 0
+        settingsHeadlightPct = 0
+        settingsIdleEffect = 0
+        settingsRideEffect = 0
+        settingsDutyPct = 70
+        settingsDraftEffect = 2
+        settingsMessage = ""
+        settingsFailed = false
+    }
+    function finishSettings(text, error) {
+        settingsPhase = "idle"
+        settingsMessage = text
+        settingsFailed = error
+        nextPoll = 0
+    }
+    function applySettingsSnapshot(b, syncDraft) {
+        settingsGuardFlags = b[6]
+        settingsPrefFlags = b[7]
+        settingsPreset = b[8]
+        settingsHeadlightPct = b[9]
+        settingsIdleEffect = b[10]
+        settingsRideEffect = b[11]
+        settingsDutyPct = b[12]
+        settingsLoaded = true
+        if (syncDraft) settingsDraftEffect = settingsIdleEffect
+    }
+    function settingsRead() {
+        if (!connected || !bridgeReady || busy || bridgeTxState >= 2 || settingsBusy || pending) return
+        settingsOp = 0
+        settingsSeq = 0
+        settingsUnsupported = false
+        settingsTimedOut = false
+        settingsPhase = "sending"
+        settingsFailed = false
+        settingsMessage = "Reading board…"
+        settingsDeadline = Date.now() + 4000
+        send([cmd.settingsGet])
+    }
+    function settingsWrite(op, value) {
+        if (!settingsEditable || pending) return
+        settingsOp = op
+        settingsSeq = 0
+        settingsTimedOut = false
+        settingsPhase = "sending"
+        settingsFailed = false
+        settingsMessage = "Saving to board…"
+        settingsDeadline = Date.now() + 4000
+        send([cmd.settingsSet, op, value])
+    }
+    function settingsCancel() {
+        if (!connected || !settingsBusy) return
+        if (pending === cmd.settingsGet || pending === cmd.settingsSet || pending === cmd.settingsPoll)
+            pending = 0
+        settingsPhase = "idle"
+        settingsSeq = 0
+        settingsMessage = "Cancelled."
+        settingsFailed = false
+        if (!pending) send([cmd.settingsCancel])
+    }
 
     property var image: null
     property bool useEmbedded: false
@@ -181,7 +338,7 @@ Rectangle {
         commands.sendCustomAppData(new Uint8Array(bytes).buffer)
     }
     function startUpload() {
-        if (busy || !connected || !bridgeReady || !hasSelection || writeConfirmed || !confirming || bridgeTxState >= 2) return
+        if (busy || settingsBusy || !connected || !bridgeReady || !hasSelection || writeConfirmed || !confirming || bridgeTxState >= 2) return
         confirming = false
         clearBridgeState()
         watchingExisting = false
@@ -230,9 +387,21 @@ Rectangle {
             else finish("Update unconfirmed. Keep power on and check the bridge.", true)
             return
         }
+        if (settingsBusy && now >= settingsDeadline) {
+            settingsTimedOut = true
+            settingsSeq = 0
+            finishSettings("No settings reply from the LCM. Check the connection and retry.", true)
+            return
+        }
         if (pending) {
             if (now - sentAt >= 3000) {
+                var wasSettings = settingsBusy
                 resetLink()
+                if (wasSettings) {
+                    settingsTimedOut = true
+                    settingsSeq = 0
+                    finishSettings("No bridge reply. Check the connection and retry.", true)
+                }
                 finish(busy ? "No bridge reply. Keep power on." : "", true)
             }
             return
@@ -242,6 +411,9 @@ Rectangle {
         if (phase === "waiting" || phase === "ready") {
             nextPoll = now + 1000
             send([cmd.updateStatus])
+        } else if (settingsPhase === "polling") {
+            nextPoll = now + 200
+            send([cmd.settingsPoll])
         } else if (!busy && bridgeReady && !embeddedChecked && !image) {
             send([cmd.updateEmbedded])
         } else if (!busy) {
@@ -267,7 +439,8 @@ Rectangle {
                          && f[4] === 80 && f[5] === 86 && f[6] === 3
         var app = framed && ((f.length === 6 && f[2] === 4)
                   || (f.length === 10 && f[2] === 51)
-                  || (f[2] === 36 && f[3] === 101 && f[4] === 24))
+                  || (f[2] === 36 && f[3] === 101 && f[4] === 24)
+                  || (f.length === 20 && f[2] === 36 && f[3] === 245 && f[4] === 80 && f[5] === 86 && f[6] === 252))
         // Ignore cached frames. Once we see fresh traffic, treat later
         // dropouts as link errors for the rest of this connection.
         if (fresh && (app || loader)) lcmSeen = true
@@ -345,6 +518,76 @@ Rectangle {
             return
         }
         if (b[0] === cmd.status) return statusReply(b, now)
+        if (b[0] === cmd.settingsGet || b[0] === cmd.settingsSet) {
+            if (b.length !== 3) {
+                finishSettings("Unexpected settings reply.", true)
+                return
+            }
+            if (b[1] !== 0) {
+                var err = "Settings unavailable."
+                if (b[1] === 1) err = "Wait for the firmware update to finish."
+                else if (b[1] === 2) err = "Another settings request is in flight."
+                else if (b[1] === 3) err = "UART is unavailable."
+                else if (b[1] === 4) err = "Read the board before changing settings."
+                else if (b[1] === 5) err = "Invalid setting value."
+                finishSettings(err, true)
+                return
+            }
+            settingsSeq = b[2]
+            settingsPhase = "polling"
+            settingsDeadline = now + 3500
+            nextPoll = now + 100
+            return
+        }
+        if (b[0] === cmd.settingsCancel) {
+            return
+        }
+        if (b[0] === cmd.settingsPoll) {
+            if (b.length !== 13 || b[1] > 5 || b[5] > 8 || b[8] > 3 || b[9] > 100 || b[10] > 20 || b[11] > 20 || b[12] < 70 || b[12] > 95) {
+                finishSettings("Unexpected settings status.", true)
+                return
+            }
+            if (settingsPhase !== "polling") return
+            if (settingsSeq && b[2] !== settingsSeq) return
+            var sPhase = b[1]
+            if (sPhase === 1 || sPhase === 2) {
+                nextPoll = now + 200
+                return
+            }
+            if (sPhase === 5) {
+                settingsUnsupported = true
+                settingsTimedOut = false
+                settingsSeq = 0
+                finishSettings("This LCM firmware does not support remote settings. Update firmware to configure from here.", true)
+                return
+            }
+            if (sPhase === 4) {
+                settingsTimedOut = true
+                settingsSeq = 0
+                if (b[4] === 1) applySettingsSnapshot(b, false)
+                finishSettings("No settings reply from the LCM. Check the connection and retry.", true)
+                return
+            }
+            if (sPhase === 3) {
+                settingsStatus = b[5]
+                settingsUnsupported = false
+                settingsTimedOut = false
+                settingsSeq = 0
+                if (b[4] === 1) applySettingsSnapshot(b, true)
+                if (b[3] === 0) {
+                    var reason = settingsGuardReason()
+                    finishSettings(reason ? reason : "Board state loaded.", false)
+                } else if (settingsStatus === 0) {
+                    finishSettings("Saved to board.", false)
+                } else {
+                    finishSettings(settingsStatusError(settingsStatus), true)
+                }
+                return
+            }
+            settingsSeq = 0
+            finishSettings("", false)
+            return
+        }
         if (b[0] === cmd.updateEmbedded) {
             if (b.length === 6) {
                 embeddedChecked = true
@@ -436,13 +679,14 @@ Rectangle {
             root.confirmedVersion = 0
             root.watchingExisting = false
             root.confirming = false
+            root.resetSettings()
             root.finish(root.busy ? "Connection changed. Reconnect to check the bridge." : "", root.busy)
         }
     }
     Timer {
         interval: 100
         repeat: true
-        running: root.connected && (root.busy || (root.visible && Qt.application.state === Qt.ApplicationActive))
+        running: root.connected && (root.busy || root.settingsBusy || (root.visible && Qt.application.state === Qt.ApplicationActive))
         onTriggered: root.tick(Date.now())
     }
     Native.FileDialog {
@@ -1552,6 +1796,11 @@ Rectangle {
             case "file":
                 stroke([5,21, 5,3, 14,3, 19,8, 19,21, 5,21])
                 stroke([14,3, 14,8, 19,8]); stroke([9,13, 15,13]); stroke([9,17, 13,17]); break
+            case "prev": stroke([15,6, 9,12, 15,18]); break
+            case "next": stroke([9,6, 15,12, 9,18]); break
+            case "refresh":
+                c.beginPath(); c.arc(12, 12, 7, 0.5, Math.PI * 1.9); c.stroke()
+                stroke([16,4, 19,7, 15,9]); break
             }
             c.restore()
         }
@@ -1797,14 +2046,14 @@ Rectangle {
                         text: "Watch update"
                         symbol: "pulse"
                         primary: true
-                        enabled: root.connected && root.bridgeReady
+                        enabled: root.connected && root.bridgeReady && !root.settingsBusy
                         onClicked: root.watchBridge()
                     }
                     Action {
                         objectName: "clearBridge"
                         Layout.fillWidth: root.confirmClear
                         text: root.confirmClear ? "Confirm discard" : "Discard update"
-                        enabled: root.connected && root.bridgeReady
+                        enabled: root.connected && root.bridgeReady && !root.settingsBusy
                         onClicked: root.clearBridge()
                     }
                     Action {
@@ -1828,14 +2077,14 @@ Rectangle {
                         visible: !root.confirmClear
                         primary: true
                         text: "Restart LCM"
-                        enabled: root.connected
+                        enabled: root.connected && !root.settingsBusy
                         onClicked: root.enterRecovery()
                     }
                     Action {
                         objectName: "discardUpdate"
                         Layout.fillWidth: root.confirmClear
                         text: root.confirmClear ? "Confirm discard" : "Discard update"
-                        enabled: root.connected && root.bridgeReady
+                        enabled: root.connected && root.bridgeReady && !root.settingsBusy
                         onClicked: root.clearBridge()
                     }
                     Action {
@@ -1860,6 +2109,7 @@ Rectangle {
                         text: root.confirming ? "Install v" + root.version : "Choose firmware"
                         symbol: root.confirming ? "upload" : "folder"
                         primary: true
+                        enabled: !root.settingsBusy
                         onClicked: root.confirming ? root.startUpload() : picker.open()
                     }
                     Action {
@@ -1869,8 +2119,400 @@ Rectangle {
                         text: root.confirming ? "Cancel" : "Install v" + root.version + "…"
                         symbol: root.confirming ? "" : "upload"
                         primary: !root.confirming
-                        enabled: root.connected && root.bridgeReady && root.hasSelection && !root.busy && !root.writeConfirmed && root.bridgeTxState < 2
+                        enabled: root.connected && root.bridgeReady && root.hasSelection && !root.busy && !root.settingsBusy && !root.writeConfirmed && root.bridgeTxState < 2
                         onClicked: root.confirming = !root.confirming
+                    }
+                }
+
+                // ── Settings walkthrough (reads live board state before enabling writes)
+                Rectangle { Layout.fillWidth: true; height: 1; color: root.line; Layout.topMargin: 8 }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 3
+                    Copy {
+                        text: "Settings"
+                        font.pixelSize: 17
+                        font.weight: Font.DemiBold
+                        Layout.fillWidth: true
+                    }
+                    Action {
+                        objectName: "settingsReadOrCancel"
+                        flat: true
+                        implicitHeight: 36
+                        text: root.settingsBusy ? "Cancel" : root.settingsLoaded ? "Refresh" : "Read"
+                        symbol: root.settingsBusy ? "" : "refresh"
+                        enabled: root.connected && root.bridgeReady && !root.busy && root.bridgeTxState < 2
+                        onClicked: root.settingsBusy ? root.settingsCancel() : root.settingsRead()
+                    }
+                }
+                Copy {
+                    objectName: "settingsBanner"
+                    Layout.fillWidth: true
+                    color: root.settingsFailed || root.settingsUnsupported || root.settingsTimedOut ? root.warning
+                           : root.settingsLoaded && !root.settingsCanWrite ? root.warning
+                           : root.settingsMessage === "Saved to board." ? root.good
+                           : root.secondary
+                    text: !root.connected ? "Connect to the Update Bridge to read settings."
+                          : !root.bridgeReady ? "Waiting for the Update Bridge."
+                          : root.busy || root.bridgeTxState >= 2 ? "Settings pause during firmware updates."
+                          : root.settingsMessage ? root.settingsMessage
+                          : !root.settingsLoaded ? "Read the board before changing settings."
+                          : root.settingsGuardReason() || "Ready to edit while parked."
+                }
+                Action {
+                    objectName: "settingsReadPrimary"
+                    visible: !root.settingsLoaded && !root.settingsBusy && !root.settingsUnsupported
+                    Layout.fillWidth: true
+                    text: root.settingsTimedOut ? "Retry read" : "Read board settings"
+                    symbol: "refresh"
+                    enabled: root.connected && root.bridgeReady && !root.busy && root.bridgeTxState < 2
+                    onClicked: root.settingsRead()
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Action {
+                        objectName: "toggleLights"
+                        Layout.fillWidth: true
+                        enabled: root.settingsEditable
+                        text: "Lights: " + (!root.settingsLoaded ? "—" : root.settingsHeadlightsOn ? "On" : "Off")
+                        primary: root.settingsLoaded && root.settingsHeadlightsOn
+                        onClicked: root.settingsWrite(5, root.settingsHeadlightsOn ? 0 : 1)
+                    }
+                    Action {
+                        objectName: "toggleSound"
+                        Layout.fillWidth: true
+                        enabled: root.settingsEditable
+                        text: "Sound: " + (!root.settingsLoaded ? "—" : root.settingsSoundOn ? "On" : "Off")
+                        primary: root.settingsLoaded && root.settingsSoundOn
+                        onClicked: root.settingsWrite(6, root.settingsSoundOn ? 0 : 1)
+                    }
+                }
+                Copy {
+                    visible: root.settingsLoaded && !root.settingsPrefsSaved
+                    Layout.fillWidth: true
+                    font.pixelSize: 12
+                    color: root.warning
+                    text: "Unsaved change pending on board."
+                }
+
+                // 4-step selector matching the LCM menu order.
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Repeater {
+                        model: root.stepTitles.length
+                        AbstractButton {
+                            objectName: "settingsStepTab" + index
+                            Layout.fillWidth: true
+                            implicitHeight: 36
+                            focusPolicy: Qt.StrongFocus
+                            onClicked: root.settingsStep = index
+                            contentItem: Copy {
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                                text: (index + 1)
+                                font.weight: root.settingsStep === index ? Font.Bold : Font.DemiBold
+                                color: root.settingsStep === index ? "#27192a" : root.ink
+                            }
+                            background: Rectangle {
+                                radius: 10
+                                color: root.settingsStep === index ? root.peach : root.surface
+                                border.width: parent.visualFocus ? 2 : root.settingsStep === index ? 0 : 1
+                                border.color: parent.visualFocus ? root.ink : root.line
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    objectName: "settingsCard"
+                    Layout.fillWidth: true
+                    implicitHeight: stepContent.implicitHeight + 24
+                    radius: 12
+                    color: root.surface
+                    border.width: 1
+                    border.color: root.line
+                    ColumnLayout {
+                        id: stepContent
+                        anchors.fill: parent
+                        anchors.margins: 12
+                        spacing: 10
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Copy {
+                                Layout.fillWidth: true
+                                text: (root.settingsStep + 1) + ". " + root.stepTitles[root.settingsStep]
+                                font.pixelSize: 15
+                                font.weight: Font.DemiBold
+                            }
+                            Copy {
+                                font.pixelSize: 12
+                                color: root.secondary
+                                text: root.settingsStep === 0 ? "Default: Full"
+                                      : root.settingsStep === 1 ? "Default: Battery"
+                                      : root.settingsStep === 2 ? "Default: 70%"
+                                      : "Default: On"
+                            }
+                        }
+
+                        // Step 0: Brightness (Full 100%, Bright 70%, Medium 40%, Dim 15%).
+                        ColumnLayout {
+                            visible: root.settingsStep === 0
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Copy {
+                                Layout.fillWidth: true
+                                font.pixelSize: 12
+                                color: root.secondary
+                                text: !root.settingsLoaded ? "On board: Not read"
+                                      : "On board: " + root.presetLabel(root.settingsPreset)
+                                        + (root.settingsHeadlightPct !== [100, 70, 40, 15][root.settingsPreset]
+                                           ? " (manual " + root.settingsHeadlightPct + "%)" : "")
+                            }
+                            GridLayout {
+                                Layout.fillWidth: true
+                                columns: 2
+                                columnSpacing: 8
+                                rowSpacing: 8
+                                Repeater {
+                                    model: root.brightnessChoices
+                                    Action {
+                                        objectName: "brightnessChoice" + modelData.id
+                                        Layout.fillWidth: true
+                                        enabled: root.settingsEditable
+                                        primary: root.settingsLoaded && root.settingsPreset === modelData.id
+                                        text: modelData.label + " " + modelData.pct
+                                        onClicked: root.settingsWrite(1, modelData.id)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Step 1: Bar effect (21 effects, preserves Battery -> Ride: Rainbow split).
+                        ColumnLayout {
+                            visible: root.settingsStep === 1
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Copy {
+                                Layout.fillWidth: true
+                                font.pixelSize: 12
+                                color: root.secondary
+                                text: !root.settingsLoaded ? "On board: Not read"
+                                      : "On board: Idle " + root.effectName(root.settingsIdleEffect)
+                                        + " · Ride " + root.effectName(root.settingsRideEffect)
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Action {
+                                    objectName: "effectPrev"
+                                    implicitWidth: 44
+                                    enabled: root.settingsLoaded && !root.settingsBusy && !root.settingsUnsupported
+                                    symbol: "prev"
+                                    Accessible.name: "Previous effect"
+                                    onClicked: root.settingsDraftEffect = (root.settingsDraftEffect + 20) % 21
+                                }
+                                AbstractButton {
+                                    id: effectPicker
+                                    objectName: "effectPicker"
+                                    Layout.fillWidth: true
+                                    implicitHeight: 44
+                                    focusPolicy: Qt.StrongFocus
+                                    enabled: root.settingsLoaded && !root.settingsBusy && !root.settingsUnsupported
+                                    opacity: enabled ? 1 : 0.55
+                                    Accessible.name: "Choose bar effect"
+                                    onClicked: effectPopup.open()
+                                    contentItem: RowLayout {
+                                        spacing: 4
+                                        Copy {
+                                            Layout.fillWidth: true
+                                            Layout.leftMargin: 10
+                                            verticalAlignment: Text.AlignVCenter
+                                            wrapMode: Text.NoWrap
+                                            elide: Text.ElideRight
+                                            text: root.effectName(root.settingsDraftEffect)
+                                            font.weight: Font.DemiBold
+                                        }
+                                        Copy {
+                                            Layout.rightMargin: 10
+                                            text: "▾"
+                                            color: root.secondary
+                                        }
+                                    }
+                                    background: Rectangle {
+                                        radius: 12
+                                        color: effectPicker.down ? root.line : root.surface
+                                        border.width: effectPicker.visualFocus ? 2 : 1
+                                        border.color: effectPicker.visualFocus ? root.ink : root.line
+                                    }
+                                    Popup {
+                                        id: effectPopup
+                                        y: effectPicker.height + 4
+                                        width: effectPicker.width
+                                        implicitHeight: Math.min(240, effectList.contentHeight + 2)
+                                        padding: 1
+                                        focus: true
+                                        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                                        contentItem: ListView {
+                                            id: effectList
+                                            clip: true
+                                            model: root.effectNames
+                                            currentIndex: root.settingsDraftEffect
+                                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                            delegate: AbstractButton {
+                                                width: effectList.width
+                                                implicitHeight: 38
+                                                focusPolicy: Qt.StrongFocus
+                                                onClicked: {
+                                                    root.settingsDraftEffect = index
+                                                    effectPopup.close()
+                                                }
+                                                contentItem: Copy {
+                                                    leftPadding: 10
+                                                    rightPadding: 10
+                                                    verticalAlignment: Text.AlignVCenter
+                                                    text: modelData
+                                                    font.weight: index === root.settingsDraftEffect ? Font.Bold : Font.Normal
+                                                    color: index === root.settingsDraftEffect ? "#27192a" : root.ink
+                                                }
+                                                background: Rectangle {
+                                                    color: index === root.settingsDraftEffect ? root.peach
+                                                           : down ? root.line : root.surface
+                                                }
+                                            }
+                                        }
+                                        background: Rectangle {
+                                            radius: 10
+                                            color: root.surface
+                                            border.width: 1
+                                            border.color: root.line
+                                        }
+                                    }
+                                }
+                                Action {
+                                    objectName: "effectNext"
+                                    implicitWidth: 44
+                                    enabled: root.settingsLoaded && !root.settingsBusy && !root.settingsUnsupported
+                                    symbol: "next"
+                                    Accessible.name: "Next effect"
+                                    onClicked: root.settingsDraftEffect = (root.settingsDraftEffect + 1) % 21
+                                }
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                font.pixelSize: 12
+                                color: root.secondary
+                                text: root.settingsDraftEffect === 2 ? "Ride effect uses Rainbow automatically."
+                                      : root.settingsDraftEffect === 0 ? "Turns the status bar off."
+                                      : "Ride effect matches " + root.effectName(root.settingsDraftEffect) + "."
+                            }
+                            Action {
+                                objectName: "applyEffect"
+                                Layout.fillWidth: true
+                                primary: root.settingsEditable && root.settingsDraftEffect !== root.settingsIdleEffect
+                                enabled: root.settingsEditable
+                                text: root.settingsLoaded && root.settingsDraftEffect === root.settingsIdleEffect
+                                      ? "Current: " + root.effectName(root.settingsDraftEffect)
+                                      : "Apply " + root.effectName(root.settingsDraftEffect)
+                                onClicked: root.settingsWrite(2, root.settingsDraftEffect)
+                            }
+                        }
+
+                        // Step 2: Duty alarm (70%, 80%, 90%, 95%, always enabled).
+                        ColumnLayout {
+                            visible: root.settingsStep === 2
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Copy {
+                                Layout.fillWidth: true
+                                font.pixelSize: 12
+                                color: root.secondary
+                                text: !root.settingsLoaded ? "On board: Not read · Always enabled"
+                                      : "On board: " + root.settingsDutyPct + "%"
+                                        + (root.isDutyStop(root.settingsDutyPct) ? "" : " (custom)")
+                                        + " · Always enabled"
+                            }
+                            GridLayout {
+                                Layout.fillWidth: true
+                                columns: 2
+                                columnSpacing: 8
+                                rowSpacing: 8
+                                Repeater {
+                                    model: root.dutyStops
+                                    Action {
+                                        objectName: "dutyChoice" + modelData
+                                        Layout.fillWidth: true
+                                        enabled: root.settingsEditable
+                                        primary: root.settingsLoaded && root.settingsDutyPct === modelData
+                                        text: modelData + "%"
+                                        onClicked: root.settingsWrite(3, modelData)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Step 3: Idle shutoff (explicit On / Off).
+                        ColumnLayout {
+                            visible: root.settingsStep === 3
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Copy {
+                                Layout.fillWidth: true
+                                font.pixelSize: 12
+                                color: root.secondary
+                                text: !root.settingsLoaded ? "On board: Not read"
+                                      : "On board: " + (root.settingsIdleOn ? "On" : "Off")
+                                        + " · Turns off automatically when parked"
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Action {
+                                    objectName: "idleOn"
+                                    Layout.fillWidth: true
+                                    enabled: root.settingsEditable
+                                    primary: root.settingsLoaded && root.settingsIdleOn
+                                    text: "On"
+                                    onClicked: root.settingsWrite(4, 1)
+                                }
+                                Action {
+                                    objectName: "idleOff"
+                                    Layout.fillWidth: true
+                                    enabled: root.settingsEditable
+                                    primary: root.settingsLoaded && !root.settingsIdleOn
+                                    text: "Off"
+                                    onClicked: root.settingsWrite(4, 0)
+                                }
+                            }
+                        }
+
+                        Rectangle { Layout.fillWidth: true; height: 1; color: root.line }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Action {
+                                objectName: "settingsBack"
+                                text: "Back"
+                                symbol: "prev"
+                                enabled: root.settingsStep > 0
+                                onClicked: root.settingsStep = Math.max(0, root.settingsStep - 1)
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                horizontalAlignment: Text.AlignHCenter
+                                font.pixelSize: 12
+                                color: root.secondary
+                                text: (root.settingsStep + 1) + " / " + root.stepTitles.length
+                            }
+                            Action {
+                                objectName: "settingsNext"
+                                text: root.settingsStep < root.stepTitles.length - 1 ? "Next" : "Start"
+                                symbol: "next"
+                                onClicked: root.settingsStep = (root.settingsStep + 1) % root.stepTitles.length
+                            }
+                        }
                     }
                 }
             }
