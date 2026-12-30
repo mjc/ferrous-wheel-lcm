@@ -562,7 +562,10 @@ fn vesc_fallback_defers_refloat_reprobe_while_menu_open() {
         }
         let _ = tracker.observe_poll(Some(&vesc_ok));
     }
-    assert!(saw_refloat_probe, "expected Refloat re-probe after menu closed");
+    assert!(
+        saw_refloat_probe,
+        "expected Refloat re-probe after menu closed"
+    );
 }
 
 #[test]

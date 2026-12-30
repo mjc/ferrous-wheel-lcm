@@ -269,7 +269,10 @@ impl App {
                 (&COMM_GET_IMU_DATA_FRAME[..], PollKind::Imu)
             }
         } else {
-            (self.telemetry.request(self.menu.is_active()), PollKind::Telemetry)
+            (
+                self.telemetry.request(self.menu.is_active()),
+                PollKind::Telemetry,
+            )
         }
     }
 

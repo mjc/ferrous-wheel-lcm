@@ -693,7 +693,10 @@ mod tests {
         assert_eq!(len, SELECTIVE_VALUES_REPLY_FRAME_LEN);
         let body = vesc_protocol::parse_short_frame(&tx[..len]).expect("valid short frame");
         assert_eq!(body.len(), 20);
-        assert_eq!(body[0], vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE);
+        assert_eq!(
+            body[0],
+            vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE
+        );
         assert_eq!(&body[1..5], &SELECTIVE_VALUES_MASK.to_be_bytes());
         assert_eq!(i32::from_be_bytes(body[5..9].try_into().unwrap()), 25);
         assert_eq!(i16::from_be_bytes(body[9..11].try_into().unwrap()), 0);
