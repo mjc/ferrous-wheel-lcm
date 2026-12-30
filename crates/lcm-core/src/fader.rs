@@ -183,6 +183,7 @@ const fn slew_toward_u8(current: u8, target: u8, step: u8) -> u8 {
 }
 
 /// Rounded fixed-point scaling by `gain / 255` without division (`gain = 255` is exact identity).
+#[inline(never)]
 const fn scale_gain(val: u8, gain: u8) -> u8 {
     if val == 0 || gain == 0 {
         return 0;

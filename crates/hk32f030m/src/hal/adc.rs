@@ -53,7 +53,7 @@ const _: () = {
     assert!(core::mem::size_of::<Adc1>() == 0);
 };
 
-#[inline]
+#[inline(never)]
 unsafe fn poll_until(addr: u32, mask: u32, target: u32) -> bool {
     let mut remaining = POLL_LIMIT;
     loop {
@@ -77,10 +77,15 @@ impl Adc1 {
     /// stalled peripheral cannot hang firmware.
     #[must_use]
     pub fn init() -> Self {
-        // SAFETY: enables `ADC1EN`, configures `ADC1` before `ADEN`, calibrates,
-        // clears `ADRDY`, and enables the converter.
+        // SAFETY: enables `ADC1EN` before configuring `ADC1`.
+        unsafe { modify(RCC_BASE + rcc::APB2ENR, 0, rcc::APB2ENR_ADC1) };
+        Self::init_clocked()
+    }
+
+    pub(crate) fn init_clocked() -> Self {
+        // SAFETY: caller enabled `ADC1EN`; configures `ADC1` before `ADEN`,
+        // calibrates, clears `ADRDY`, and enables the converter.
         unsafe {
-            modify(RCC_BASE + rcc::APB2ENR, 0, rcc::APB2ENR_ADC1);
             write(ADC1_BASE + adc1::CFGR2, adc1::CFGR2_CKMODE_PCLK_DIV4);
             write(ADC1_BASE + adc1::CFGR1, 0);
             write(ADC1_BASE + adc1::SMPR, adc1::SMPR_239_5_CYCLES);

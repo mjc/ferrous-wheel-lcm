@@ -737,6 +737,22 @@ mod target {
         }
     }
 
+    /// Wait up to `limit` ms while active-low `PC3` button reads `want_high_bit`
+    /// (`0` = pressed, `1 << 3` = released).
+    #[inline(never)]
+    fn wait_button(tick: &MillisecondTick, want_high_bit: u32, limit: u32) -> u32 {
+        const BUTTON_BIT: u32 = Pin::<GPIOC_BASE, 3>::new().bit();
+        let mut elapsed = 0u32;
+        // SAFETY: `GPIOC_IDR` is a readable GPIO input register initialized before entry.
+        while (unsafe { mmio::read(GPIOC_BASE + hk32f030m::regs::GPIO_IDR) } & BUTTON_BIT)
+            == want_high_bit
+            && elapsed < limit
+        {
+            elapsed += u32::from(tick.tick());
+        }
+        elapsed
+    }
+
     #[inline(always)]
     fn maintenance(
         ramcode: &RamcodeReady,
@@ -749,16 +765,9 @@ mod target {
         } else {
             0
         };
-        let mut held = 0u32;
-        while button_pressed() && held < HOLD_MS {
-            held += u32::from(tick.tick());
-        }
-        if held == HOLD_MS {
+        if wait_button(tick, 0, HOLD_MS) == HOLD_MS {
             led(true);
-            let mut release_wait = 0u32;
-            while button_pressed() && release_wait < RELEASE_WAIT_MS {
-                release_wait += u32::from(tick.tick());
-            }
+            let _ = wait_button(tick, 0, RELEASE_WAIT_MS);
             remaining = MAINTENANCE_POLLS;
         }
         let initial = verify_flash_app();
@@ -932,10 +941,11 @@ mod target {
         if reset_flags.is_cold_boot() {
             // Wake immediately on button press (preserving the 4 s recovery hold check),
             // or latch PA2 unconditionally after a 500 ms settle window for BMS/charger wakes.
-            let mut wait = 0u32;
-            while !button_pressed() && wait < COLD_BOOT_WAIT_MS {
-                wait += u32::from(periph.tick.tick());
-            }
+            let _ = wait_button(
+                &periph.tick,
+                Pin::<GPIOC_BASE, 3>::new().bit(),
+                COLD_BOOT_WAIT_MS,
+            );
         }
 
         gpio::reset_pins::<GPIOA_BASE, 0x0008>();

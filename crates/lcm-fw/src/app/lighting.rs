@@ -40,6 +40,17 @@ const HIGH_DUTY_DISPLAY_PCT: u8 = 70;
 /// Minimum red intensity for `CriticalBattery` pulse so 0% never goes black.
 const CRITICAL_MIN_INTENSITY: u8 = 64;
 
+/// Bitmask flags carried inside [`LightingInput::flags`].
+///
+/// Bits `0..=2` intentionally match [`lcm_core::imu::ImuFlags`] so `App::tick_1ms`
+/// forwards all three IMU flags in a single `ldrb` + `ands #7`.
+pub(super) const LIGHT_IMU_LIFTED: u8 = lcm_core::imu::ImuFlags::LIFTED;
+pub(super) const LIGHT_IMU_ROLLED: u8 = lcm_core::imu::ImuFlags::SIDE_ROLL;
+pub(super) const LIGHT_ROLL_NEG: u8 = lcm_core::imu::ImuFlags::ROLL_NEGATIVE;
+pub(super) const LIGHT_SAFE: u8 = 1 << 3;
+pub(super) const LIGHT_EXT_SHUTDOWN: u8 = 1 << 4;
+pub(super) const LIGHT_COMM_FAULT: u8 = 1 << 5;
+
 /// Per-frame inputs needed to update headlights and status-bar pixels.
 pub(super) struct LightingInput<'a> {
     pub(super) telemetry: Option<&'a Telemetry>,
@@ -47,14 +58,16 @@ pub(super) struct LightingInput<'a> {
     pub(super) mode: IdleMode,
     pub(super) menu_status: MenuStatus,
     pub(super) charge_state: ChargeState,
-    pub(super) external_shutdown: bool,
-    pub(super) comm_timeout_fault: bool,
-    pub(super) safe: bool,
-    pub(super) imu_lifted: bool,
-    pub(super) imu_rolled_on_side: bool,
-    pub(super) roll_negative: bool,
+    pub(super) flags: u8,
     pub(super) phase: u8,
     pub(super) dt_ms: u16,
+}
+
+impl LightingInput<'_> {
+    #[inline(always)]
+    const fn flag(&self, bit: u8) -> bool {
+        self.flags & bit != 0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +81,10 @@ enum OverlayKind {
     Fault,
 }
 
+const TIMER_PREVIEW: usize = 0;
+const TIMER_FLASHLIGHT_PEEK: usize = 1;
+const TIMER_TOGGLE_FLASH: usize = 2;
+
 /// Owns display history, pixel animator, 4-factor headlight fader, per-channel
 /// brightness arbitration, board-agnostic VESC SoC, timers, and pixel buffer.
 pub(super) struct Lighting {
@@ -78,9 +95,7 @@ pub(super) struct Lighting {
     battery: BatterySoc,
     display_dir: Option<HeadlightDir>,
     boot_ms_left: u16,
-    preview_ms_left: u16,
-    flashlight_peek_ms: u16,
-    toggle_flash_ms: u16,
+    timers_ms: [u16; 3],
     low_batt_timer_ms: u16,
     toggle_flash_enabled: bool,
     pixels: [[u8; 3]; BAR_PIXELS],
@@ -96,9 +111,7 @@ impl Lighting {
             battery: BatterySoc::UNKNOWN,
             display_dir: None,
             boot_ms_left: BOOT_ANIM_MS,
-            preview_ms_left: 0,
-            flashlight_peek_ms: 0,
-            toggle_flash_ms: 0,
+            timers_ms: [0; 3],
             low_batt_timer_ms: 0,
             toggle_flash_enabled: false,
             pixels: [[0; 3]; BAR_PIXELS],
@@ -123,21 +136,21 @@ impl Lighting {
 
     pub(super) fn preview_preset(&mut self, percent: Percent) {
         self.brightness.set_local_headlight(percent);
-        self.preview_ms_left = PRESET_PREVIEW_MS;
-        self.flashlight_peek_ms = FLASHLIGHT_PEEK_MS;
+        self.timers_ms[TIMER_PREVIEW] = PRESET_PREVIEW_MS;
+        self.timers_ms[TIMER_FLASHLIGHT_PEEK] = FLASHLIGHT_PEEK_MS;
     }
 
     pub(super) fn trigger_toggle_flash(&mut self, enabled: bool) {
         self.toggle_flash_enabled = enabled;
-        self.toggle_flash_ms = TOGGLE_FLASH_MS;
+        self.timers_ms[TIMER_TOGGLE_FLASH] = TOGGLE_FLASH_MS;
     }
 
     /// Update remote per-channel brightness baselines, light direction history,
     /// and any VESC `battery_level` carried by fallback telemetry.
     #[inline(never)]
-    pub(super) fn observe_sample(&mut self, t: Telemetry, vesc_battery_pct: Option<Percent>) {
+    pub(super) fn observe_sample(&mut self, t: &Telemetry, vesc_battery_pct: Option<Percent>) {
         self.brightness.observe_remote(t.brightness());
-        self.display_dir = Some(self.display.headlight_dir(&t));
+        self.display_dir = Some(self.display.headlight_dir(t));
         if let Some(pct) = vesc_battery_pct {
             self.battery.observe(pct);
         }
@@ -152,8 +165,8 @@ impl Lighting {
     ) {
         let output = if let (Some(t), Some(display_dir)) = (input.telemetry, self.display_dir) {
             let menu_open = !matches_closed(input.menu_status);
-            let enabled = input.prefs.enable_headlights;
-            let safe = input.safe;
+            let enabled = input.prefs.enable_headlights();
+            let safe = input.flag(LIGHT_SAFE);
             let mode = input.mode;
             let percent = self
                 .brightness
@@ -163,7 +176,7 @@ impl Lighting {
                 // ALCM: config mode forces headlights ON at current level.
                 Headlight::forward(percent)
             } else if !enabled
-                || (safe && input.imu_lifted)
+                || (safe && input.flag(LIGHT_IMU_LIFTED))
                 || (t.is_flywheel() && t.pads.is_clear())
             {
                 // Surfdado: flywheel mode suppresses headlights unless pads are pressed.
@@ -177,13 +190,13 @@ impl Lighting {
             };
 
             self.fader.set_target(headlight);
-            let hl_mode = if input.external_shutdown || mode == IdleMode::ShuttingDown {
+            let hl_mode = if input.flag(LIGHT_EXT_SHUTDOWN) || mode == IdleMode::ShuttingDown {
                 HeadlightMode::ShuttingDown
-            } else if menu_open || self.flashlight_peek_ms > 0 {
+            } else if menu_open || self.timers_ms[TIMER_FLASHLIGHT_PEEK] > 0 {
                 HeadlightMode::Active
             } else if !enabled {
                 HeadlightMode::Off
-            } else if mode == IdleMode::Dozing || (safe && input.imu_rolled_on_side) {
+            } else if mode == IdleMode::Dozing || (safe && input.flag(LIGHT_IMU_ROLLED)) {
                 HeadlightMode::Dozing
             } else if safe && mode == IdleMode::Parked {
                 HeadlightMode::IdleDim
@@ -206,10 +219,10 @@ impl Lighting {
         platform: &mut P,
         input: &LightingInput<'_>,
     ) {
-        // Advance lighting millisecond timers.
-        self.preview_ms_left = self.preview_ms_left.saturating_sub(input.dt_ms);
-        self.flashlight_peek_ms = self.flashlight_peek_ms.saturating_sub(input.dt_ms);
-        self.toggle_flash_ms = self.toggle_flash_ms.saturating_sub(input.dt_ms);
+        // Advance lighting millisecond timers in one shared loop.
+        for timer in &mut self.timers_ms {
+            *timer = timer.saturating_sub(input.dt_ms);
+        }
 
         if let (Some(t), Some(_)) = (input.telemetry, self.display_dir) {
             let status_pct = self
@@ -219,7 +232,7 @@ impl Lighting {
 
             // Track 10 s low-battery (< 10%) flash timer while parked once SoC is known.
             let is_low_batt = self.battery.percent().is_some_and(|p| p.get() < 10);
-            if input.safe && is_low_batt {
+            if input.flag(LIGHT_SAFE) && is_low_batt {
                 let next = self.low_batt_timer_ms.saturating_add(input.dt_ms);
                 self.low_batt_timer_ms =
                     if next >= LOW_BATT_FLASH_INTERVAL_MS + LOW_BATT_FLASH_WIDTH_MS {
@@ -236,10 +249,10 @@ impl Lighting {
             if let Some(kind) = overlay {
                 self.render_overlay(kind, t, input, status_intensity);
             }
-        } else if input.external_shutdown {
+        } else if input.flag(LIGHT_EXT_SHUTDOWN) {
             render_external_shutdown(input.phase, &mut self.pixels);
         } else {
-            render_comm_or_off(input.comm_timeout_fault, input.phase, &mut self.pixels);
+            render_comm_or_off(input.flag(LIGHT_COMM_FAULT), input.phase, &mut self.pixels);
         }
         platform.show_pixels(&self.pixels);
     }
@@ -261,7 +274,7 @@ impl Lighting {
         status_intensity: u8,
         overlay_active: bool,
     ) {
-        if !input.safe
+        if !input.flag(LIGHT_SAFE)
             || !matches_closed(input.menu_status)
             || input.charge_state != ChargeState::None
         {
@@ -269,7 +282,7 @@ impl Lighting {
         }
         // Snapshot boot state before clearing so an overlay during boot still
         // advances the Boot animation slot.
-        let boot_active = self.boot_ms_left != 0 && input.safe;
+        let boot_active = self.boot_ms_left != 0 && input.flag(LIGHT_SAFE);
         if overlay_active {
             self.boot_ms_left = 0;
         }
@@ -300,7 +313,7 @@ impl Lighting {
         }
 
         // High riding duty (>= 70%) beats CriticalBattery so rider never loses duty warning.
-        let high_duty = input.prefs.enable_duty_alerts
+        let high_duty = input.prefs.enable_duty_alerts()
             && match t.motion {
                 Motion::Riding { duty, .. } => duty >= HIGH_DUTY_DISPLAY_PCT,
                 Motion::Parked { .. } => false,
@@ -325,10 +338,10 @@ impl Lighting {
                 }
                 return;
             }
-            if self.preview_ms_left != 0 {
+            if self.timers_ms[TIMER_PREVIEW] != 0 {
                 if !overlay_active {
                     let scaled = vesc_math::scale_ratio_floor::<255, 900, 900>(u32::from(
-                        self.preview_ms_left.min(PRESET_PREVIEW_MS),
+                        self.timers_ms[TIMER_PREVIEW].min(PRESET_PREVIEW_MS),
                     ))
                     .to_le_bytes()[0];
                     self.animator.render_preset_preview(
@@ -339,13 +352,13 @@ impl Lighting {
                 }
                 return;
             }
-            let effect_params = if is_disabled_refloat(*t) {
+            let effect_params = if is_disabled_refloat(t) {
                 self.boot_ms_left = 0;
                 Some((Effect::Breathe, 0, LOCK_BREATHE_INTENSITY, false))
             } else if t.pads != FootpadState::None {
                 self.boot_ms_left = 0;
                 None
-            } else if !input.prefs.enable_status_leds {
+            } else if !input.prefs.enable_status_leds() {
                 self.boot_ms_left = 0;
                 draw_off = true;
                 None
@@ -353,12 +366,16 @@ impl Lighting {
                 if boot_active {
                     self.boot_ms_left = self.boot_ms_left.saturating_sub(input.dt_ms);
                 }
-                let slot = match input.mode {
-                    IdleMode::Dozing => AnimSlot::Doze,
-                    IdleMode::ShuttingDown | IdleMode::Off => AnimSlot::Shutdown,
-                    IdleMode::Active | IdleMode::Parked if boot_active => AnimSlot::Boot,
-                    IdleMode::Active | IdleMode::Parked if input.safe => AnimSlot::Idle,
-                    IdleMode::Active | IdleMode::Parked => AnimSlot::Ride,
+                let slot = if input.mode == IdleMode::Dozing {
+                    AnimSlot::Doze
+                } else if input.mode >= IdleMode::ShuttingDown {
+                    AnimSlot::Shutdown
+                } else if boot_active {
+                    AnimSlot::Boot
+                } else if input.flag(LIGHT_SAFE) {
+                    AnimSlot::Idle
+                } else {
+                    AnimSlot::Ride
                 };
                 match input.prefs.animation(slot) {
                     Effect::Battery => None,
@@ -370,7 +387,7 @@ impl Lighting {
                         effect,
                         input.prefs.personal_color_hue,
                         status_intensity,
-                        input.roll_negative,
+                        input.flag(LIGHT_ROLL_NEG),
                     )),
                 }
             };
@@ -396,49 +413,41 @@ impl Lighting {
         if draw_off {
             // In-place ~750 ms perceptual fade-to-black without a second pixel buffer.
             decay_pixels(&mut self.pixels);
-        } else if let Some(battery_percent) = self.battery.percent() {
-            let pad_rgb = (input.prefs.personal_color_hue != 0)
-                .then(|| hsv_to_rgb(input.prefs.personal_color_hue, status_intensity));
-            Display::status_bar_with_options(
-                battery_percent,
-                t,
-                status_intensity,
-                input.prefs.enable_duty_alerts,
-                pad_rgb,
-                true,
-                &mut self.pixels,
-            );
-        } else if high_duty || !t.pads.is_clear() {
-            // Footpads and high-duty warnings render immediately on tick 1 before cmd 51 arrives.
-            let pad_rgb = (input.prefs.personal_color_hue != 0)
-                .then(|| hsv_to_rgb(input.prefs.personal_color_hue, status_intensity));
-            Display::status_bar_with_options(
-                Percent::MAX,
-                t,
-                status_intensity,
-                input.prefs.enable_duty_alerts,
-                pad_rgb,
-                false,
-                &mut self.pixels,
-            );
         } else {
-            solid_bar(&mut self.pixels, [0; 3]);
+            let soc = self.battery.percent();
+            if soc.is_some() || high_duty || !t.pads.is_clear() {
+                // Single status_bar_with_options + hsv_to_rgb call site: footpads and
+                // high-duty warnings render immediately on tick 1 before cmd 51 arrives.
+                let pad_rgb = (input.prefs.personal_color_hue != 0)
+                    .then(|| hsv_to_rgb(input.prefs.personal_color_hue, status_intensity));
+                Display::status_bar_with_options(
+                    soc.unwrap_or(Percent::MAX),
+                    t,
+                    status_intensity,
+                    input.prefs.enable_duty_alerts(),
+                    pad_rgb,
+                    soc.is_some(),
+                    &mut self.pixels,
+                );
+            } else {
+                solid_bar(&mut self.pixels, [0; 3]);
+            }
         }
     }
 
     fn select_overlay(&self, t: &Telemetry, input: &LightingInput<'_>) -> Option<OverlayKind> {
-        if input.external_shutdown {
+        if input.flag(LIGHT_EXT_SHUTDOWN) {
             Some(OverlayKind::ExternalShutdown)
         } else if input.mode == IdleMode::ShuttingDown && input.phase & 4 == 0 {
             Some(OverlayKind::ShutdownFlash)
         } else if !matches_closed(input.menu_status) {
             Some(OverlayKind::Menu)
-        } else if self.toggle_flash_ms != 0 {
+        } else if self.timers_ms[TIMER_TOGGLE_FLASH] != 0 {
             Some(OverlayKind::ToggleFlash)
         } else if let Source::Refloat { handtest: true, .. } = t.source {
             // Surfdado handtest: always show pulsing amber idle indicator whenever handtest is active.
             Some(OverlayKind::Handtest)
-        } else if input.comm_timeout_fault {
+        } else if input.flag(LIGHT_COMM_FAULT) {
             Some(OverlayKind::CommFault)
         } else if t.fault.is_some() {
             Some(OverlayKind::Fault)
@@ -472,7 +481,7 @@ impl Lighting {
             }
             OverlayKind::ToggleFlash => {
                 let intensity = vesc_math::scale_ratio_floor::<255, 500, 500>(u32::from(
-                    self.toggle_flash_ms.min(TOGGLE_FLASH_MS),
+                    self.timers_ms[TIMER_TOGGLE_FLASH].min(TOGGLE_FLASH_MS),
                 ))
                 .to_le_bytes()[0];
                 render_toggle_flash(self.toggle_flash_enabled, intensity, &mut self.pixels);
@@ -519,12 +528,12 @@ impl Lighting {
 
     #[cfg(test)]
     pub(super) const fn preview_ms(&self) -> u16 {
-        self.preview_ms_left
+        self.timers_ms[TIMER_PREVIEW]
     }
 
     #[cfg(test)]
     pub(super) fn set_preview_ms(&mut self, ms: u16) {
-        self.preview_ms_left = ms;
+        self.timers_ms[TIMER_PREVIEW] = ms;
     }
 }
 
@@ -609,13 +618,11 @@ fn render_menu_preview(
 }
 
 #[inline(always)]
-pub(super) const fn scale_pct_to_u8(percent: u8) -> u8 {
-    let clamped = if percent > 100 { 100 } else { percent };
-    vesc_math::scale_ratio_floor::<255, 100, 100>(u32::from_le_bytes([clamped, 0, 0, 0]))
-        .to_le_bytes()[0]
+pub(super) fn scale_pct_to_u8(percent: u8) -> u8 {
+    lcm_core::anim::scale_pct_to_u8(percent)
 }
 
 #[cfg(test)]
 pub(super) const fn scale_percent(percent: u8) -> u8 {
-    scale_pct_to_u8(percent)
+    lcm_core::anim::scale_pct_to_u8(percent)
 }

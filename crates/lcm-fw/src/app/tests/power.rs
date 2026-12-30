@@ -102,7 +102,10 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
     );
 
     let mut no_timeout = App::new(&mut p);
-    no_timeout.store.prefs.idle_timeout_enabled = false;
+    no_timeout
+        .store
+        .prefs
+        .set_flag(Preferences::FLAG_IDLE_TIMEOUT, false);
     for _ in 0..max_ticks {
         assert_eq!(
             no_timeout.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),

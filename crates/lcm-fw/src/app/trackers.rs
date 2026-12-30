@@ -3,8 +3,9 @@
 use core::num::NonZeroU8;
 
 use lcm_core::{
-    Error, FootpadState, Link, Percent, RefloatState, Source, Telemetry, decode_values_selective,
-    imu::{ImuOrientation, ImuSample},
+    FootpadState, Link, Percent, ReceiveStatus, RefloatState, Source, Telemetry,
+    decode_values_selective,
+    imu::{ImuFlags, decode_imu_flags},
 };
 
 use crate::power::{CommHealth, ShutdownEvidence};
@@ -66,7 +67,7 @@ impl ChargeTracker {
 
     pub(super) fn update(
         &mut self,
-        telemetry: Option<Telemetry>,
+        telemetry: Option<&Telemetry>,
         charger_present: bool,
         is_full_soc: bool,
         dt_ms: u16,
@@ -197,6 +198,7 @@ impl TelemetryTracker {
         self.link.in_vesc_fallback()
     }
 
+    #[cfg(test)]
     pub(super) const fn current(&self) -> Option<Telemetry> {
         self.current
     }
@@ -205,9 +207,9 @@ impl TelemetryTracker {
         self.current.as_ref()
     }
 
-    pub(super) const fn fresh_current(&self) -> Option<Telemetry> {
+    pub(super) const fn fresh_current(&self) -> Option<&Telemetry> {
         match self.freshness {
-            SampleFreshness::Fresh(_) => self.current,
+            SampleFreshness::Fresh(_) => self.current.as_ref(),
             SampleFreshness::Cached(_) | SampleFreshness::Unavailable => None,
         }
     }
@@ -232,7 +234,7 @@ impl TelemetryTracker {
     }
 
     pub(super) fn fresh_input(&self) -> FreshInput {
-        match (self.freshness, self.current) {
+        match (self.freshness, self.current.as_ref()) {
             (SampleFreshness::Fresh(access), Some(t)) => FreshInput {
                 access,
                 locked: is_disabled_refloat(t),
@@ -283,41 +285,41 @@ impl TelemetryTracker {
         payload: Option<&[u8]>,
         adc_pads: FootpadState,
     ) -> ShutdownEvidence {
-        let reply = match payload {
-            Some(p) => self.link.receive_body(p),
-            None => Err(Error::Payload),
+        let status = match payload {
+            Some(p) => self.link.receive_body_into(p, &mut self.current),
+            None => ReceiveStatus::Error,
         };
-        match reply {
-            Ok(Some(mut telemetry)) => {
+        match status {
+            ReceiveStatus::Sample => {
                 self.comm.record_reply();
                 let mut access = TelemetryAccess::Unsafe;
                 let mut allow_missing = false;
                 let mut evidence = ShutdownEvidence::Unsafe;
-                if let Source::Vesc = telemetry.source {
-                    telemetry.pads = adc_pads;
-                    if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
-                        allow_missing = true;
-                        evidence = ShutdownEvidence::Missing;
-                    }
-                } else if telemetry.is_stationary_for_menu() {
-                    access = TelemetryAccess::Stationary(telemetry.pads);
-                    if telemetry.pads.is_clear() {
-                        allow_missing = true;
-                        evidence = ShutdownEvidence::Parked;
+                if let Some(telemetry) = self.current.as_mut() {
+                    if let Source::Vesc = telemetry.source {
+                        telemetry.pads = adc_pads;
+                        if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
+                            allow_missing = true;
+                            evidence = ShutdownEvidence::Missing;
+                        }
+                    } else if telemetry.is_stationary_for_menu() {
+                        access = TelemetryAccess::Stationary(telemetry.pads);
+                        if telemetry.pads.is_clear() {
+                            allow_missing = true;
+                            evidence = ShutdownEvidence::Parked;
+                        }
                     }
                 }
-                self.current = Some(telemetry);
                 self.freshness = SampleFreshness::Fresh(access);
                 self.missing_shutdown_allowed = allow_missing;
                 evidence
             }
-            Ok(None) => {
+            ReceiveStatus::Disabled => {
                 self.comm.record_reply();
-                self.current = None;
                 self.freshness = SampleFreshness::Unavailable;
                 self.missing_evidence()
             }
-            Err(_) => {
+            ReceiveStatus::Error => {
                 self.comm.record_miss();
                 match self.freshness {
                     SampleFreshness::Fresh(_) => {
@@ -348,57 +350,70 @@ impl TelemetryTracker {
 /// Uses a 2-sample side-roll dwell (`~2.4 s` at the 1.2 s interleaved IMU cadence).
 /// `misses == IMU_STALE_MISSES` represents the initial/expired state with
 /// `orientation` and all output flags cleared.
+/// Previous-sample side-roll bit in `ImuTracker::flags` (2 consecutive ticks = 1 bit).
+const IMU_PREV_SIDE_ROLL: u8 = 1 << 3;
+
+/// 2-byte packed orientation tracker backed by IEEE-754 integer bit-range decoding.
 pub(super) struct ImuTracker {
-    orientation: ImuOrientation<65, 2>,
+    /// Bit 0: lifted, bit 1: rolled_on_side, bit 2: roll_negative, bit 3: prev_side_roll.
+    flags: u8,
     misses: u8,
-    lifted: bool,
-    rolled_on_side: bool,
-    roll_negative: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<ImuTracker>() == 2);
 
 impl ImuTracker {
     pub(super) const fn new() -> Self {
         Self {
-            orientation: ImuOrientation::new(),
+            flags: 0,
             misses: IMU_STALE_MISSES,
-            lifted: false,
-            rolled_on_side: false,
-            roll_negative: false,
         }
     }
 
+    #[cfg(test)]
     pub(super) const fn lifted(&self) -> bool {
-        self.lifted
+        self.flags & ImuFlags::LIFTED != 0
     }
 
+    #[cfg(test)]
     pub(super) const fn rolled_on_side(&self) -> bool {
-        self.rolled_on_side
+        self.flags & ImuFlags::SIDE_ROLL != 0
     }
 
+    #[cfg(test)]
     pub(super) const fn roll_negative(&self) -> bool {
-        self.roll_negative
+        self.flags & ImuFlags::ROLL_NEGATIVE != 0
+    }
+
+    /// Return the three orientation bits (`LIFTED | SIDE_ROLL | ROLL_NEGATIVE`)
+    /// already aligned to bits `0..=2` of [`super::lighting::LightingInput::flags`].
+    #[inline(always)]
+    pub(super) const fn light_flags(&self) -> u8 {
+        self.flags & (ImuFlags::LIFTED | ImuFlags::SIDE_ROLL | ImuFlags::ROLL_NEGATIVE)
     }
 
     #[inline(never)]
     pub(super) fn observe(&mut self, payload: Option<&[u8]>) {
-        if let Some(sample) = payload.and_then(ImuSample::decode_payload) {
+        if let Some(decoded) = payload.and_then(decode_imu_flags) {
             self.misses = 0;
-            self.lifted = ImuOrientation::is_lifted(sample);
-            self.rolled_on_side = self.orientation.is_rolled_on_side(sample);
-            self.roll_negative = ImuOrientation::is_roll_negative(sample);
+            let mut next = decoded.bits() & (ImuFlags::LIFTED | ImuFlags::ROLL_NEGATIVE);
+            if decoded.is_side_roll() {
+                next |= IMU_PREV_SIDE_ROLL;
+                if self.flags & IMU_PREV_SIDE_ROLL != 0 {
+                    next |= ImuFlags::SIDE_ROLL;
+                }
+            }
+            self.flags = next;
         } else if self.misses < IMU_STALE_MISSES {
             self.misses += 1;
             if self.misses == IMU_STALE_MISSES {
-                self.orientation = ImuOrientation::new();
-                self.lifted = false;
-                self.rolled_on_side = false;
-                self.roll_negative = false;
+                self.flags = 0;
             }
         }
     }
 }
 
-pub(super) fn is_disabled_refloat(telemetry: Telemetry) -> bool {
+pub(super) fn is_disabled_refloat(telemetry: &Telemetry) -> bool {
     match telemetry.source {
         Source::Refloat {
             state: lcm_core::RefloatState::Disabled,

@@ -14,7 +14,9 @@ fn preview_and_output_paths_drive_buzzer_led_and_refloat_charging_display() {
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
-    app.store.prefs.enable_status_leds = true;
+    app.store
+        .prefs
+        .set_flag(Preferences::FLAG_STATUS_LEDS, true);
     app.buzzer.step(
         0,
         app.store.prefs.duty_alert_pct,
@@ -172,7 +174,7 @@ fn status_bar_uses_vesc_battery_soc_independent_of_pack_voltage() {
     let mut parked = safe_telemetry();
     parked.decivolts = lcm_core::Decivolts::try_new(756).unwrap();
     let mut lighting = super::super::lighting::Lighting::new();
-    lighting.observe_sample(parked, Some(Percent::try_new(58).unwrap()));
+    lighting.observe_sample(&parked, Some(Percent::try_new(58).unwrap()));
     lighting.render(
         &mut p,
         super::super::lighting::LightingInput {
@@ -181,12 +183,7 @@ fn status_bar_uses_vesc_battery_soc_independent_of_pack_voltage() {
             mode: IdleMode::Active,
             menu_status: MenuStatus::Closed,
             charge_state: super::super::trackers::ChargeState::None,
-            external_shutdown: false,
-            comm_timeout_fault: false,
-            safe: true,
-            imu_lifted: false,
-            imu_rolled_on_side: false,
-            roll_negative: false,
+            flags: super::super::lighting::LIGHT_SAFE,
             phase: 2,
             dt_ms: 76,
         },

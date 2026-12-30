@@ -93,7 +93,15 @@ impl BootPeripherals {
     #[must_use]
     pub fn start_adc1(&self) -> Adc1 {
         enable_clocks(AhbClocks::empty(), Apb2Clocks::ADC1);
-        Adc1::init()
+        Adc1::init_clocked()
+    }
+
+    /// Enable both `TIM1` and `ADC1` in one `RCC_APB2ENR` write and initialize
+    /// 976.6 Hz inverted PWM and synchronous `PCLK / 4` `ADC1`.
+    #[must_use]
+    pub fn start_pwm_977hz_and_adc1(&self) -> (Pwm977Hz, Adc1) {
+        enable_clocks(AhbClocks::empty(), Apb2Clocks::TIM1.union(Apb2Clocks::ADC1));
+        (Pwm977Hz::init_977hz(), Adc1::init_clocked())
     }
 }
 

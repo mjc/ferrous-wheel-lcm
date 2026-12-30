@@ -262,7 +262,7 @@ fn button_only_adjust_sweeps_brightness_and_hue_and_toggles_new_flags() {
             ..parked(20)
         },
     );
-    assert!(!p.enable_beep);
+    assert!(!p.enable_beep());
     assert_eq!(
         beep.status,
         MenuStatus::Open {
@@ -280,7 +280,7 @@ fn button_only_adjust_sweeps_brightness_and_hue_and_toggles_new_flags() {
             ..parked(20)
         },
     );
-    assert!(!p.enable_status_leds);
+    assert!(!p.enable_status_leds());
     assert_eq!(
         leds.status,
         MenuStatus::Open {
@@ -510,10 +510,10 @@ fn all_12_categories_preview_and_adjust_target_expected_fields() {
         Effect::Police,
     ];
     p.personal_color_hue = 40;
-    p.enable_duty_alerts = true;
-    p.idle_timeout_enabled = false;
-    p.enable_beep = true;
-    p.enable_status_leds = false;
+    p.set_flag(Preferences::FLAG_DUTY_ALERTS, true);
+    p.set_flag(Preferences::FLAG_IDLE_TIMEOUT, false);
+    p.set_flag(Preferences::FLAG_BEEP, true);
+    p.set_flag(Preferences::FLAG_STATUS_LEDS, false);
 
     let expected_previews = [
         (
@@ -563,8 +563,8 @@ fn all_12_categories_preview_and_adjust_target_expected_fields() {
         ]
     );
     assert_eq!(p.personal_color_hue, 48);
-    assert!(!p.enable_duty_alerts);
-    assert!(p.idle_timeout_enabled);
-    assert!(!p.enable_beep);
-    assert!(p.enable_status_leds);
+    assert!(!p.enable_duty_alerts());
+    assert!(p.idle_timeout_enabled());
+    assert!(!p.enable_beep());
+    assert!(p.enable_status_leds());
 }

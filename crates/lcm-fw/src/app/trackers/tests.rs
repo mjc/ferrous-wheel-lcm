@@ -193,7 +193,7 @@ fn fresh_input_maps_parked_pads_riding_and_fault_while_ignoring_opaque_relay() {
     let evidence = poll_refloat(&mut tracker, &buf[..len]);
     assert_eq!(evidence, ShutdownEvidence::Parked);
     assert!(tracker.fresh_current().is_some());
-    assert_eq!(tracker.current(), tracker.fresh_current());
+    assert_eq!(tracker.current(), tracker.fresh_current().copied());
     assert!(tracker.allows_enter_ota());
 
     let input = tracker.fresh_input();
@@ -283,7 +283,7 @@ fn is_disabled_refloat_matches_only_refloat_disabled_source() {
         input_current: lcm_core::CentiampCurrent::ZERO,
         decivolts: Decivolts::try_new(600).unwrap(),
     };
-    assert!(!is_disabled_refloat(base));
+    assert!(!is_disabled_refloat(&base));
 
     for state in [
         RefloatState::FaultStartup,
@@ -296,7 +296,7 @@ fn is_disabled_refloat_matches_only_refloat_disabled_source() {
             handtest: false,
             brightness: None,
         };
-        assert!(!is_disabled_refloat(t));
+        assert!(!is_disabled_refloat(&t));
     }
 
     let mut disabled = base;
@@ -305,7 +305,7 @@ fn is_disabled_refloat_matches_only_refloat_disabled_source() {
         handtest: false,
         brightness: None,
     };
-    assert!(is_disabled_refloat(disabled));
+    assert!(is_disabled_refloat(&disabled));
 }
 
 #[test]
@@ -354,7 +354,7 @@ fn stale_expiry_retains_cached_until_timeout_and_never_wraps() {
         poll_refloat(&mut tracker, &parked),
         ShutdownEvidence::Parked
     );
-    let expected = tracker.fresh_current();
+    let expected = tracker.fresh_current().copied();
     assert!(expected.is_some());
 
     // Miss #1 makes fresh_current None immediately, but keeps current cached.
@@ -399,7 +399,7 @@ fn rejected_payloads_count_as_misses_without_clearing_cached_early_or_guard() {
         poll_refloat(&mut tracker, &riding),
         ShutdownEvidence::Unsafe
     );
-    let cached = tracker.fresh_current();
+    let cached = tracker.fresh_current().copied();
     assert!(cached.is_some());
 
     // Malformed payload while guard is blocked reports Unsafe (cached kept, fresh dropped).
@@ -637,7 +637,7 @@ fn charge_tracker_tracks_refloat_and_hw_charge_full_dwell_and_resets() {
     );
     // Refloat Charging without full SoC stays Charging.
     assert_eq!(
-        tracker.update(Some(refloat_charging), false, false, FULL_CHARGE_DWELL_MS),
+        tracker.update(Some(&refloat_charging), false, false, FULL_CHARGE_DWELL_MS),
         ChargeState::Charging
     );
     // Unplugged + non-charging returns None.

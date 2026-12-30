@@ -31,11 +31,20 @@ impl<const N: usize> EepromRegion<N> {
         self.range().map(Cell::at_offset)
     }
 
+    /// Read the bytes in this region directly into `dst` without an intermediate stack copy.
+    pub fn read_into(self, dst: &mut [u8; N]) {
+        let start = self.range().start;
+        for (i, slot) in dst.iter_mut().enumerate() {
+            *slot = Cell::at_offset(start + i).read();
+        }
+    }
+
     /// Read exactly the bytes in this region.
     #[must_use]
     pub fn read(self) -> [u8; N] {
-        let start = self.range().start;
-        core::array::from_fn(|i| Cell::at_offset(start + i).read())
+        let mut out = [0u8; N];
+        self.read_into(&mut out);
+        out
     }
 
     /// Program changed bytes only. An empty region never unlocks the controller.
@@ -138,7 +147,8 @@ impl Unlocked {
     }
 
     fn program(&mut self, cell: Cell, value: u8) -> Result<(), EepromError> {
-        wait_ready()?;
+        // `acquire()` and `finish()` both end with `wait_ready()`, so the
+        // controller is guaranteed idle entering both EEPROM phases.
         // SAFETY: the session owns the controller. Only the EEPROM erase mode
         // and start bit are written, and Cell bounds the erase to data EEPROM.
         unsafe {
@@ -148,7 +158,6 @@ impl Unlocked {
         }
         self.finish()?;
 
-        wait_ready()?;
         // SAFETY: the controller is idle and this is a byte in data EEPROM.
         unsafe {
             write(ECR_ADDR, flash::ECR_EEPROM_BPG);

@@ -1,6 +1,6 @@
 //! Compact persistent lighting preferences encoded with `vesc-protocol` cursors.
 
-use vesc_protocol::{buffer::flag_if, crc16, wire_enum};
+use vesc_protocol::{crc16, wire_enum};
 
 use crate::Percent;
 use crate::anim::Effect;
@@ -9,18 +9,12 @@ use crate::anim::Effect;
 pub const PREFS_BYTES: usize = 16;
 const MAGIC: [u8; 2] = *b"LP";
 const VERSION: u8 = 1;
-const FLAG_BEEP: u8 = 1 << 0;
-const FLAG_HEADLIGHTS: u8 = 1 << 1;
-const FLAG_STATUS_LEDS: u8 = 1 << 2;
-const FLAG_DUTY_ALERTS: u8 = 1 << 3;
-const FLAG_IDLE_TIMEOUT: u8 = 1 << 4;
-const FLAG_ACTIVE_LOW_CHG_SENSE: u8 = 1 << 5;
-const RESERVED_FLAGS_MASK: u8 = !(FLAG_BEEP
-    | FLAG_HEADLIGHTS
-    | FLAG_STATUS_LEDS
-    | FLAG_DUTY_ALERTS
-    | FLAG_IDLE_TIMEOUT
-    | FLAG_ACTIVE_LOW_CHG_SENSE);
+const DEFAULT_FLAGS: u8 = Preferences::FLAG_BEEP
+    | Preferences::FLAG_HEADLIGHTS
+    | Preferences::FLAG_STATUS_LEDS
+    | Preferences::FLAG_DUTY_ALERTS
+    | Preferences::FLAG_IDLE_TIMEOUT;
+const RESERVED_FLAGS_MASK: u8 = !(DEFAULT_FLAGS | Preferences::FLAG_ACTIVE_LOW_CHG_SENSE);
 /// Step size used for continuous config-mode brightness adjustment.
 const BRIGHTNESS_STEP_PCT: u8 = 5;
 
@@ -132,20 +126,15 @@ wire_enum! {
 }
 
 /// Persistent lighting, alert, and animation preferences.
+///
+/// Stored wire-natively (`#[repr(C)]`, 11 bytes matching EEPROM bytes `3..14`)
+/// with all six boolean toggles packed into [`Self::flags`] so EEPROM encode/decode
+/// avoids bit-packing/unpacking shifts and stack spills on Cortex-M0.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preferences {
-    /// Enable audible feedback.
-    pub enable_beep: bool,
-    /// Enable headlight output.
-    pub enable_headlights: bool,
-    /// Enable status LEDs.
-    pub enable_status_leds: bool,
-    /// Enable high duty alerts.
-    pub enable_duty_alerts: bool,
-    /// Enable idle timeout behavior.
-    pub idle_timeout_enabled: bool,
-    /// Latched hardware capability: `PD2` (`CHG_IN`) has an active-low pull-up (ADV2 BMS).
-    pub active_low_charge_sense: bool,
+    /// Packed option flags matching wire byte 3 (`FLAG_*`).
+    pub flags: u8,
     /// Headlight preset, from 0 through 3.
     pub headlight_preset: HeadlightPreset,
     /// Manual headlight brightness, from 0 through 100.
@@ -160,17 +149,27 @@ pub struct Preferences {
     pub animations: [Effect; 5],
 }
 
+const _: () = assert!(core::mem::size_of::<Preferences>() == 11);
+
 impl Preferences {
+    /// Enable audible feedback (bit 0).
+    pub const FLAG_BEEP: u8 = 1 << 0;
+    /// Enable headlight output (bit 1).
+    pub const FLAG_HEADLIGHTS: u8 = 1 << 1;
+    /// Enable status LEDs (bit 2).
+    pub const FLAG_STATUS_LEDS: u8 = 1 << 2;
+    /// Enable high duty alerts (bit 3).
+    pub const FLAG_DUTY_ALERTS: u8 = 1 << 3;
+    /// Enable idle timeout behavior (bit 4).
+    pub const FLAG_IDLE_TIMEOUT: u8 = 1 << 4;
+    /// Latched hardware capability: `PD2` (`CHG_IN`) has an active-low pull-up (bit 5).
+    pub const FLAG_ACTIVE_LOW_CHG_SENSE: u8 = 1 << 5;
+
     /// Sensible enabled defaults for a community light module.
     #[must_use]
     pub const fn defaults() -> Self {
         Self {
-            enable_beep: true,
-            enable_headlights: true,
-            enable_status_leds: true,
-            enable_duty_alerts: true,
-            idle_timeout_enabled: true,
-            active_low_charge_sense: false,
+            flags: DEFAULT_FLAGS,
             headlight_preset: HeadlightPreset::Full,
             headlight_brightness: Percent::MAX,
             status_brightness: Percent::try_new(20).unwrap(),
@@ -184,6 +183,72 @@ impl Preferences {
                 Effect::Off,
             ],
         }
+    }
+
+    /// Return whether a `FLAG_*` bit is enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn flag(&self, bit: u8) -> bool {
+        self.flags & bit != 0
+    }
+
+    /// Set or clear a `FLAG_*` bit.
+    #[inline(always)]
+    pub fn set_flag(&mut self, bit: u8, on: bool) {
+        if on {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
+
+    /// Toggle a `FLAG_*` bit and return its new state.
+    #[inline(always)]
+    pub fn toggle_flag(&mut self, bit: u8) -> bool {
+        self.flags ^= bit;
+        self.flags & bit != 0
+    }
+
+    /// Return whether audible buzzer feedback is enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn enable_beep(&self) -> bool {
+        self.flag(Self::FLAG_BEEP)
+    }
+
+    /// Return whether headlight output is enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn enable_headlights(&self) -> bool {
+        self.flag(Self::FLAG_HEADLIGHTS)
+    }
+
+    /// Return whether status LEDs are enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn enable_status_leds(&self) -> bool {
+        self.flag(Self::FLAG_STATUS_LEDS)
+    }
+
+    /// Return whether high-duty alerts are enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn enable_duty_alerts(&self) -> bool {
+        self.flag(Self::FLAG_DUTY_ALERTS)
+    }
+
+    /// Return whether idle auto-shutdown timeout is enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn idle_timeout_enabled(&self) -> bool {
+        self.flag(Self::FLAG_IDLE_TIMEOUT)
+    }
+
+    /// Return whether active-low `PD2` (`CHG_IN`) charge sense is latched.
+    #[inline(always)]
+    #[must_use]
+    pub const fn active_low_charge_sense(&self) -> bool {
+        self.flag(Self::FLAG_ACTIVE_LOW_CHG_SENSE)
     }
 
     /// Return the animation assigned to a slot.
@@ -210,25 +275,24 @@ impl Preferences {
     /// Encode this record into the fixed-size EEPROM wire representation.
     #[must_use]
     pub fn encode(&self) -> [u8; PREFS_BYTES] {
-        let flags = flag_if(self.enable_beep, FLAG_BEEP)
-            | flag_if(self.enable_headlights, FLAG_HEADLIGHTS)
-            | flag_if(self.enable_status_leds, FLAG_STATUS_LEDS)
-            | flag_if(self.enable_duty_alerts, FLAG_DUTY_ALERTS)
-            | flag_if(self.idle_timeout_enabled, FLAG_IDLE_TIMEOUT)
-            | flag_if(self.active_low_charge_sense, FLAG_ACTIVE_LOW_CHG_SENSE);
-        let mut record = [0u8; PREFS_BYTES];
-        record[0] = MAGIC[0];
-        record[1] = MAGIC[1];
-        record[2] = VERSION;
-        record[3] = flags;
-        record[4] = self.headlight_preset.id();
-        record[5] = self.headlight_brightness.get();
-        record[6] = self.status_brightness.get();
-        record[7] = self.personal_color_hue;
-        record[8] = self.duty_alert_pct.get();
-        for (slot, &effect) in record[9..14].iter_mut().zip(&self.animations) {
-            *slot = effect.id();
-        }
+        let mut record = [
+            MAGIC[0],
+            MAGIC[1],
+            VERSION,
+            self.flags,
+            self.headlight_preset.id(),
+            self.headlight_brightness.get(),
+            self.status_brightness.get(),
+            self.personal_color_hue,
+            self.duty_alert_pct.get(),
+            self.animations[0].id(),
+            self.animations[1].id(),
+            self.animations[2].id(),
+            self.animations[3].id(),
+            self.animations[4].id(),
+            0,
+            0,
+        ];
         let [crc_hi, crc_lo] = crc16(&record[..PREFS_BYTES - 2]).to_be_bytes();
         record[14] = crc_hi;
         record[15] = crc_lo;
@@ -245,7 +309,6 @@ impl Preferences {
         {
             return None;
         }
-        let flags = raw[3];
         let headlight_preset = HeadlightPreset::from_wire_id(raw[4])?;
         let headlight_brightness = Percent::try_new(raw[5])?;
         let status_brightness = Percent::try_new(raw[6])?;
@@ -255,12 +318,7 @@ impl Preferences {
             *slot = Effect::from_wire_id(wire_id)?;
         }
         Some(Self {
-            enable_beep: flags & FLAG_BEEP != 0,
-            enable_headlights: flags & FLAG_HEADLIGHTS != 0,
-            enable_status_leds: flags & FLAG_STATUS_LEDS != 0,
-            enable_duty_alerts: flags & FLAG_DUTY_ALERTS != 0,
-            idle_timeout_enabled: flags & FLAG_IDLE_TIMEOUT != 0,
-            active_low_charge_sense: flags & FLAG_ACTIVE_LOW_CHG_SENSE != 0,
+            flags: raw[3],
             headlight_preset,
             headlight_brightness,
             status_brightness,
@@ -297,10 +355,11 @@ mod tests {
     #[test]
     fn defaults_and_roundtrip() {
         let mut p = Preferences::defaults();
-        assert!(!p.active_low_charge_sense);
+        assert!(!p.active_low_charge_sense());
         let b = p.encode();
         assert_eq!(Preferences::decode(&b), Some(p));
-        p.active_low_charge_sense = true;
+        p.set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+        assert!(p.active_low_charge_sense());
         assert_eq!(Preferences::decode(&p.encode()), Some(p));
         assert_eq!(Effect::Off.next(), Effect::Solid);
         assert_eq!(Effect::PersonalScan.next(), Effect::Off);

@@ -234,10 +234,13 @@ pub struct MenuOutcome {
 
 /// Map single-pad stationary contact to an adjustment direction (`Both` behaves like `None`).
 const fn pad_to_dir(pads: FootpadState) -> AdjustDir {
-    match pads {
-        FootpadState::Right => AdjustDir::Up,
-        FootpadState::Left => AdjustDir::Down,
-        FootpadState::None | FootpadState::Both => AdjustDir::None,
+    let id = pads.id();
+    if id == FootpadState::Right.id() {
+        AdjustDir::Up
+    } else if id == FootpadState::Left.id() {
+        AdjustDir::Down
+    } else {
+        AdjustDir::None
     }
 }
 
@@ -312,6 +315,12 @@ impl SettingsMenu {
         self.open
     }
 
+    /// Return the currently selected category cursor.
+    #[must_use]
+    pub const fn category(&self) -> MenuCategory {
+        self.category
+    }
+
     /// Return the current visible menu status and live preview derived from `prefs`.
     ///
     /// Single source of truth so callers never need to cache a separate `MenuStatus`.
@@ -348,26 +357,24 @@ impl SettingsMenu {
         self.open = false;
     }
 
-    fn exit_outcome(&mut self) -> MenuOutcome {
-        self.open = false;
-        MenuOutcome {
-            status: MenuStatus::Closed,
-            dirty: false,
-            feedback: Some(MenuFeedback::Exit),
-        }
-    }
-
-    /// Update menu state and mutate validated persistent preferences directly.
+    /// Compact 2-byte update returning `(dirty, feedback)` in one Thumb-1 register
+    /// without constructing a redundant [`MenuStatus`] preview on every 1 kHz tick.
     #[inline(never)]
-    pub fn update(&mut self, prefs: &mut Preferences, input: MenuInput) -> MenuOutcome {
+    pub(crate) fn update_compact(
+        &mut self,
+        prefs: &mut Preferences,
+        input: MenuInput,
+    ) -> (bool, Option<MenuFeedback>) {
         if !self.open {
-            return MenuOutcome::default();
+            return (false, None);
         }
         let Some(pads) = input.stationary_pads else {
-            return self.exit_outcome();
+            self.open = false;
+            return (false, Some(MenuFeedback::Exit));
         };
         if input.exit_requested {
-            return self.exit_outcome();
+            self.open = false;
+            return (false, Some(MenuFeedback::Exit));
         }
 
         let enter_pending = self.enter_pending;
@@ -397,7 +404,8 @@ impl SettingsMenu {
             if !switched && !enter_pending {
                 self.idle_ms = self.idle_ms.saturating_add(input.dt_ms);
                 if self.idle_ms >= MENU_TIMEOUT_MS {
-                    return self.exit_outcome();
+                    self.open = false;
+                    return (false, Some(MenuFeedback::Exit));
                 }
             }
         } else {
@@ -423,6 +431,12 @@ impl SettingsMenu {
             }
         }
 
+        (dirty, feedback)
+    }
+
+    /// Update menu state and mutate validated persistent preferences directly.
+    pub fn update(&mut self, prefs: &mut Preferences, input: MenuInput) -> MenuOutcome {
+        let (dirty, feedback) = self.update_compact(prefs, input);
         MenuOutcome {
             status: self.status(prefs),
             dirty,
@@ -431,97 +445,79 @@ impl SettingsMenu {
     }
 }
 
-enum FieldMut<'a> {
-    Brightness(&'a mut Percent),
-    Anim(&'a mut Effect),
-    Hue(&'a mut u8),
-    Bool(&'a mut bool),
-}
+/// Bitmask table for boolean toggle categories (`8..=11`), matching [`Preferences::flags`].
+const BOOL_FLAGS: [u8; 4] = [
+    Preferences::FLAG_DUTY_ALERTS,
+    Preferences::FLAG_IDLE_TIMEOUT,
+    Preferences::FLAG_BEEP,
+    Preferences::FLAG_STATUS_LEDS,
+];
 
-/// Resolve a menu category to the backing mutable field in `Preferences`.
-///
-/// Single source of truth shared by both [`adjust`] and [`preview`] so neither
-/// function carries its own 12-way `MenuCategory` switch.
-#[inline(never)]
-fn resolve_mut(p: &mut Preferences, c: MenuCategory) -> FieldMut<'_> {
-    let anim_off = usize::from(c.index().wrapping_sub(2));
-    if anim_off < p.animations.len() {
-        // Disjoint field borrow: only `p.animations` is borrowed in `Some`.
-        if let Some(slot) = p.animations.get_mut(anim_off) {
-            FieldMut::Anim(slot)
-        } else {
-            FieldMut::Hue(&mut p.personal_color_hue)
-        }
-    } else {
-        match c {
-            MenuCategory::HeadlightBrightness => FieldMut::Brightness(&mut p.headlight_brightness),
-            MenuCategory::StatusBrightness => FieldMut::Brightness(&mut p.status_brightness),
-            MenuCategory::DutyAlerts => FieldMut::Bool(&mut p.enable_duty_alerts),
-            MenuCategory::IdleTimeout => FieldMut::Bool(&mut p.idle_timeout_enabled),
-            MenuCategory::EnableBeep => FieldMut::Bool(&mut p.enable_beep),
-            MenuCategory::EnableStatusLeds => FieldMut::Bool(&mut p.enable_status_leds),
-            // `BootAnim..=ShutdownAnim` (`idx` 2..=6) are handled by the `if` branch above.
-            MenuCategory::PersonalColor
-            | MenuCategory::BootAnim
-            | MenuCategory::IdleAnim
-            | MenuCategory::RideAnim
-            | MenuCategory::DozeAnim
-            | MenuCategory::ShutdownAnim => FieldMut::Hue(&mut p.personal_color_hue),
-        }
-    }
+#[inline(always)]
+fn bool_flag_mask(c: MenuCategory) -> Option<u8> {
+    BOOL_FLAGS
+        .get(usize::from(c.index().wrapping_sub(8)))
+        .copied()
 }
 
 fn preview(p: &Preferences, c: MenuCategory, flash_ms: u16) -> MenuPreview {
     if flash_ms > 0 {
         return MenuPreview::CategoryFlash { category: c };
     }
-    let mut copy = *p;
-    match resolve_mut(&mut copy, c) {
-        FieldMut::Brightness(v) => {
-            if c == MenuCategory::HeadlightBrightness {
-                MenuPreview::HeadlightLevel(*v)
-            } else {
-                MenuPreview::StatusBrightness(*v)
-            }
-        }
-        FieldMut::Anim(v) => MenuPreview::Animation(*v),
-        FieldMut::Hue(v) => MenuPreview::PersonalColor(*v),
-        FieldMut::Bool(v) => MenuPreview::Toggle(*v),
+    let idx = c.index();
+    if let Some(&effect) = p.animations.get(usize::from(idx.wrapping_sub(2))) {
+        MenuPreview::Animation(effect)
+    } else if let Some(mask) = bool_flag_mask(c) {
+        MenuPreview::Toggle(p.flag(mask))
+    } else if idx == 0 {
+        MenuPreview::HeadlightLevel(p.headlight_brightness)
+    } else if idx == 1 {
+        MenuPreview::StatusBrightness(p.status_brightness)
+    } else {
+        MenuPreview::PersonalColor(p.personal_color_hue)
     }
 }
 
 #[cfg(test)]
 #[allow(dead_code)]
 fn value(p: &Preferences, c: MenuCategory) -> Percent {
-    let mut copy = *p;
-    match resolve_mut(&mut copy, c) {
-        FieldMut::Brightness(v) => *v,
-        FieldMut::Anim(v) => clamp_percent(v.id()),
-        FieldMut::Hue(v) => hue_to_percent(*v),
-        FieldMut::Bool(v) => bool_percent(*v),
+    let idx = c.index();
+    if let Some(&effect) = p.animations.get(usize::from(idx.wrapping_sub(2))) {
+        clamp_percent(effect.id())
+    } else if let Some(mask) = bool_flag_mask(c) {
+        bool_percent(p.flag(mask))
+    } else if idx == 0 {
+        p.headlight_brightness
+    } else if idx == 1 {
+        p.status_brightness
+    } else {
+        hue_to_percent(p.personal_color_hue)
     }
 }
 
 /// Apply one adjustment step and return whether persistent state actually changed.
 fn adjust(p: &mut Preferences, c: MenuCategory, increment: bool) -> bool {
-    match resolve_mut(p, c) {
-        FieldMut::Brightness(slot) => {
-            let prev = *slot;
-            *slot = step_percent(prev, increment, BRIGHTNESS_STEP);
-            *slot != prev
-        }
-        FieldMut::Anim(slot) => {
-            let prev = *slot;
-            *slot = if increment { prev.next() } else { prev.prev() };
-            *slot != prev
-        }
-        FieldMut::Hue(slot) => {
-            *slot = slot.wrapping_add(if increment { HUE_STEP } else { HUE_NEG_STEP });
-            true
-        }
-        FieldMut::Bool(slot) => {
-            *slot = !*slot;
-            true
-        }
+    let idx = c.index();
+    if let Some(slot) = p.animations.get_mut(usize::from(idx.wrapping_sub(2))) {
+        let prev = *slot;
+        *slot = if increment { prev.next() } else { prev.prev() };
+        *slot != prev
+    } else if let Some(mask) = bool_flag_mask(c) {
+        let _ = p.toggle_flag(mask);
+        true
+    } else if idx <= 1 {
+        let slot = if idx == 0 {
+            &mut p.headlight_brightness
+        } else {
+            &mut p.status_brightness
+        };
+        let prev = *slot;
+        *slot = step_percent(prev, increment, BRIGHTNESS_STEP);
+        *slot != prev
+    } else {
+        p.personal_color_hue =
+            p.personal_color_hue
+                .wrapping_add(if increment { HUE_STEP } else { HUE_NEG_STEP });
+        true
     }
 }

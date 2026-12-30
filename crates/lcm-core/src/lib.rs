@@ -210,8 +210,8 @@ pub mod prefs;
 mod wire;
 pub use wire::{
     CentiampCurrent, Decivolts, Error, FootpadState, LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS,
-    LCM_COMMAND_ID, LcmBrightness, Link, Motion, Percent, RefloatFlags, RefloatState, Reply,
-    Source, Telemetry, UNIVERSAL_LCM_POLL_FRAME, VALUES_SETUP_SELECTIVE_MASK,
+    LCM_COMMAND_ID, LcmBrightness, Link, Motion, Percent, ReceiveStatus, RefloatFlags,
+    RefloatState, Reply, Source, Telemetry, UNIVERSAL_LCM_POLL_FRAME, VALUES_SETUP_SELECTIVE_MASK,
     VALUES_SETUP_SELECTIVE_REQUEST_FRAME, crc, decode, decode_values_selective, encode_charge,
     is_external_shutdown_payload,
 };

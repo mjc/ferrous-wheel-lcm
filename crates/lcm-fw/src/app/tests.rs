@@ -4,6 +4,7 @@ use super::eeprom_prefs::MAX_WRITE_ATTEMPTS;
 use super::lighting::scale_percent;
 use super::trackers::IMU_STALE_MISSES;
 use super::*;
+use crate::menu::MenuStatus;
 use core::num::NonZeroU8;
 use lcm_core::anim::{Animator, Effect};
 use lcm_core::prefs::{AnimSlot, PREFS_BYTES};

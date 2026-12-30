@@ -164,13 +164,17 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
         };
         let mut happ = App::new(&mut hp);
         happ.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
-        happ.store.prefs.enable_status_leds = status_leds_enabled;
+        happ.store
+            .prefs
+            .set_flag(Preferences::FLAG_STATUS_LEDS, status_leds_enabled);
         if low_soc {
             happ.lighting.observe_battery(Percent::try_new(3).unwrap());
         }
         let _ = happ.step(&mut hp, &mut [0; lcm_core::MAX_FRAME]);
 
-        happ.store.prefs.enable_status_leds = true;
+        happ.store
+            .prefs
+            .set_flag(Preferences::FLAG_STATUS_LEDS, true);
         if low_soc {
             happ.lighting.observe_battery(Percent::try_new(80).unwrap());
         }
@@ -205,7 +209,9 @@ fn display_scene_precedence_and_override_state_advancement() {
     let mut ref_anim = Animator::new();
 
     // Verify Lock beats StatusBar (footpads) and Off (!enable_status_leds).
-    app.store.prefs.enable_status_leds = false;
+    app.store
+        .prefs
+        .set_flag(Preferences::FLAG_STATUS_LEDS, false);
     p.reply = Some(refloat_frame(
         lcm_core::RefloatState::Disabled,
         FootpadState::Left,
@@ -219,7 +225,9 @@ fn display_scene_precedence_and_override_state_advancement() {
     assert_eq!(p.pixels, expected, "Lock must beat footpads and status-off");
 
     // Verify PresetPreview beats Lock.
-    app.store.prefs.enable_status_leds = true;
+    app.store
+        .prefs
+        .set_flag(Preferences::FLAG_STATUS_LEDS, true);
     app.lighting.set_preview_ms(900);
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     ref_anim = Animator::new();
@@ -332,7 +340,7 @@ fn display_scene_precedence_and_override_state_advancement() {
         preview: crate::menu::MenuPreview::StatusBrightness(Percent::try_new(60).unwrap()),
     };
     let direct_prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
-    direct_lighting.observe_sample(ht_fault_sample, None);
+    direct_lighting.observe_sample(&ht_fault_sample, None);
     direct_lighting.render(
         &mut p,
         LightingInput {
@@ -341,12 +349,7 @@ fn display_scene_precedence_and_override_state_advancement() {
             mode: IdleMode::Active,
             menu_status: menu_open,
             charge_state: super::super::trackers::ChargeState::None,
-            external_shutdown: false,
-            comm_timeout_fault: false,
-            safe: true,
-            imu_lifted: false,
-            imu_rolled_on_side: false,
-            roll_negative: false,
+            flags: super::super::lighting::LIGHT_SAFE,
             phase: 2,
             dt_ms: 76,
         },
@@ -365,12 +368,7 @@ fn display_scene_precedence_and_override_state_advancement() {
             mode: IdleMode::ShuttingDown,
             menu_status: menu_open,
             charge_state: super::super::trackers::ChargeState::None,
-            external_shutdown: false,
-            comm_timeout_fault: false,
-            safe: true,
-            imu_lifted: false,
-            imu_rolled_on_side: false,
-            roll_negative: false,
+            flags: super::super::lighting::LIGHT_SAFE,
             phase: 8,
             dt_ms: 76,
         },
@@ -414,7 +412,10 @@ fn display_scene_precedence_and_override_state_advancement() {
     // StatusBar (!enable_status_leds overridden by footpads / high duty).
     let mut sb_app = App::new(&mut p);
     sb_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
-    sb_app.store.prefs.enable_status_leds = false;
+    sb_app
+        .store
+        .prefs
+        .set_flag(Preferences::FLAG_STATUS_LEDS, false);
     p.reply = Some(parked_frame());
     let _ = sb_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);

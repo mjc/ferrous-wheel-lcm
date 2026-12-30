@@ -4,7 +4,7 @@
 pub const BAR_PIXELS: usize = 10;
 
 /// Scale an 8-bit value by an 8-bit factor, preserving exact full scale.
-#[inline(always)]
+#[inline(never)]
 #[must_use]
 pub fn scale_u8(val: u8, scale: u8) -> u8 {
     let factor = u16::from(scale) + u16::from(scale >> 7);
@@ -12,7 +12,7 @@ pub fn scale_u8(val: u8, scale: u8) -> u8 {
 }
 
 /// Triangle wave spanning `0..=255` over one 256-tick period.
-#[inline(always)]
+#[inline(never)]
 #[must_use]
 pub const fn tri_wave(phase: u8) -> u8 {
     if phase & 0x80 == 0 {
@@ -20,6 +20,15 @@ pub const fn tri_wave(phase: u8) -> u8 {
     } else {
         (u8::MAX - phase) << 1
     }
+}
+
+/// Scale a `0..=100` percentage onto `0..=255` without linking division.
+#[inline(never)]
+#[must_use]
+pub const fn scale_pct_to_u8(percent: u8) -> u8 {
+    let clamped = if percent > 100 { 100 } else { percent };
+    vesc_math::scale_ratio_floor::<255, 100, 100>(u32::from_le_bytes([clamped, 0, 0, 0]))
+        .to_le_bytes()[0]
 }
 
 /// Convert an 8-bit hue and value into a full-saturation RGB color.
@@ -40,19 +49,19 @@ pub fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(crate) fn div_by_10(value: u8) -> u8 {
     vesc_math::div_const_u8::<10>(value)
 }
 
 /// Compute `value % 10` without linking software division on Thumb-1.
-#[inline(always)]
+#[inline(never)]
 #[must_use]
 pub fn rem_by_10(value: u8) -> u8 {
     vesc_math::rem_const_u8::<10>(value)
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(super) fn ceil_div_by_10(value: u8) -> u8 {
     vesc_math::div_ceil_const_u8::<10>(value)
 }
@@ -69,7 +78,7 @@ pub(super) fn rem_by_18(value: u8) -> u8 {
     value - q * 18
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(super) fn rem_by_6(value: u8) -> u8 {
     let q = ((u32::from(value) * 171) >> 10).to_le_bytes()[0];
     value - q * 6

@@ -17,26 +17,44 @@ pub const INTER_CLICK_TICKS: u8 = Frames::nearest(Duration::from_millis(380)).sh
 pub const LONG_HOLD_TICKS: u8 = Frames::nearest(Duration::from_millis(608)).short();
 
 /// Local action recognized from a sequence of power-button samples.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GestureEvent {
     /// One short click: toggle headlights.
-    SingleClick,
+    SingleClick = 0,
     /// Two short clicks: cycle the brightness preset and preview it.
-    DoubleClick,
+    DoubleClick = 1,
     /// Three short clicks: toggle buzzer mute.
-    TripleClick,
+    TripleClick = 2,
     /// Four short clicks: enter or exit the parked settings menu.
-    QuadClick,
+    QuadClick = 3,
     /// Five short clicks: request a parked factory reset.
-    PentaClick,
+    PentaClick = 4,
     /// Six or more short clicks: unrecognized click sequence (ALCM Nack tone).
-    UnknownClick,
+    UnknownClick = 5,
     /// Button held for at least [`HOLD_MS`] with no prior clicks.
-    Hold,
+    Hold = 6,
     /// One short click followed by a hold (ALCM config increase).
-    ClickHold,
+    ClickHold = 7,
     /// Two short clicks followed by a hold (ALCM config decrease).
-    DoubleClickHold,
+    DoubleClickHold = 8,
+}
+
+impl GestureEvent {
+    /// Return whether this gesture is a discrete click sequence (vs a continuous hold).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_click(self) -> bool {
+        match self {
+            Self::SingleClick
+            | Self::DoubleClick
+            | Self::TripleClick
+            | Self::QuadClick
+            | Self::PentaClick
+            | Self::UnknownClick => true,
+            Self::Hold | Self::ClickHold | Self::DoubleClickHold => false,
+        }
+    }
 }
 
 /// Result of sampling the active-low button (already normalized to pressed=true).

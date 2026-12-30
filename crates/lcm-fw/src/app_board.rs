@@ -83,6 +83,15 @@ impl Platform for BoardPlatform {
         Some(region.read())
     }
 
+    fn read_eeprom_into<const N: usize>(
+        &mut self,
+        region: EepromRegion<N>,
+        dst: &mut [u8; N],
+    ) -> bool {
+        region.read_into(dst);
+        true
+    }
+
     fn write_eeprom<const N: usize>(
         &mut self,
         region: EepromRegion<N>,
@@ -101,8 +110,7 @@ impl Platform for BoardPlatform {
 pub fn run_app() -> ! {
     #[expect(unsafe_code, reason = "claim bootloader initialized tick and UART")]
     let inherited = unsafe { BootPeripherals::from_bootloader() };
-    let pwm = inherited.start_pwm_977hz();
-    let adc = inherited.start_adc1();
+    let (pwm, adc) = inherited.start_pwm_977hz_and_adc1();
     let mut port = Uart1Port(inherited.uart1);
     let mut platform = BoardPlatform {
         tick: inherited.tick,

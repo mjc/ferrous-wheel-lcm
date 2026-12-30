@@ -91,8 +91,8 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
     let mut app = App::new(&mut p);
 
     click_sequence(&mut app, &mut p, 1);
-    assert!(!app.store.prefs.enable_headlights);
-    assert!(!app.store.prefs.enable_status_leds);
+    assert!(!app.store.prefs.enable_headlights());
+    assert!(!app.store.prefs.enable_status_leds());
     assert_eq!(p.writes.len(), 2);
 
     let initial_preset = app.store.prefs.headlight_preset;
@@ -104,7 +104,7 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
     );
 
     click_sequence(&mut app, &mut p, 3);
-    assert!(!app.store.prefs.enable_beep);
+    assert!(!app.store.prefs.enable_beep());
 
     click_sequence(&mut app, &mut p, 4);
     assert!(app.menu.is_active());
@@ -125,7 +125,7 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
     click_sequence(&mut app, &mut p, 4);
     assert!(!app.menu.is_active());
 
-    app.store.prefs.enable_beep = false;
+    app.store.prefs.set_flag(Preferences::FLAG_BEEP, false);
     app.store.prefs.personal_color_hue = 73;
     click_sequence(&mut app, &mut p, 5);
     assert_eq!(app.store.prefs, Preferences::defaults());
@@ -173,9 +173,9 @@ fn disabled_refloat_shows_lock_indicator_and_inhibits_button_shortcut() {
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
-    let was_enabled = app.store.prefs.enable_headlights;
+    let was_enabled = app.store.prefs.enable_headlights();
     click_sequence(&mut app, &mut p, 1);
-    assert_eq!(app.store.prefs.enable_headlights, was_enabled);
+    assert_eq!(app.store.prefs.enable_headlights(), was_enabled);
     assert!(p.pixels.iter().any(|pixel| *pixel != [0; 3]));
     assert!(
         p.buzz_seen,
@@ -241,7 +241,7 @@ fn local_gesture_toggles_headlights_and_opens_menu() {
     for _ in 0..crate::input::INTER_CLICK_TICKS {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
-    assert!(!app.store.prefs.enable_headlights);
+    assert!(!app.store.prefs.enable_headlights());
     for _ in 0..4 {
         p.button = true;
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
@@ -409,7 +409,7 @@ fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_re
         pd2_high: false,
     });
     assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
-    assert!(!app.store.prefs.active_low_charge_sense);
+    assert!(!app.store.prefs.active_low_charge_sense());
     assert_eq!(
         app.charge.state(),
         super::super::trackers::ChargeState::None
@@ -420,7 +420,7 @@ fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_re
         footpads: FootpadState::None,
         pd2_high: true,
     });
-    assert!(app.store.prefs.active_low_charge_sense);
+    assert!(app.store.prefs.active_low_charge_sense());
     // Advance to poll 8 (`tick & 8 != 0`), which fetches VESC cmd 51 battery_level (99.5% -> 99% full).
     for _ in 0..7 {
         assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
@@ -429,7 +429,7 @@ fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_re
 
     // Factory reset preserves the latched hardware capability flag.
     app.reset_preferences();
-    assert!(app.store.prefs.active_low_charge_sense);
+    assert!(app.store.prefs.active_low_charge_sense());
 
     // Dropping PD2 < 3.0 V now enters Charging and reaches Full after 2,000 ms dwell.
     app.observe_adc(AdcState {

@@ -338,7 +338,7 @@ fn unicorn_universal_cold_boot_wakes_without_button_press_and_latches_adv2_pd2()
     assert_eq!(res.ignored_recovery_polls, 0);
     let saved = lcm_core::prefs::Preferences::decode(res.eeprom[..16].try_into().unwrap())
         .expect("ADV2 PD2 >= 3.0 V must self-latch active_low_charge_sense to EEPROM");
-    assert!(saved.active_low_charge_sense);
+    assert!(saved.active_low_charge_sense());
 
     // Holding the button for 4,000 ms from cold boot still enters bootloader OTA recovery.
     let mut cfg_hold = EmuConfig::adv2_cold_boot();

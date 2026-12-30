@@ -146,22 +146,26 @@ fn telemetry_from_refloat(sample: &refloat_protocol::LcmSample<'_>) -> Telemetry
 }
 
 /// One complete sample. No pointers into the receive buffer survive decoding.
+///
+/// 4-byte fields come first with `#[repr(C, align(4))]` so Cortex-M0 accesses
+/// `erpm` and `input_current` with native `ldr`/`str` instead of `__aeabi_uread4`/`uwrite4`.
+#[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Telemetry {
-    /// Wire format and protocol-specific fields.
+    /// Electrical RPM.
+    pub erpm: i32,
+    /// Signed battery current in hundredths of an amp.
+    pub input_current: CentiampCurrent,
+    /// Wire format and protocol-specific fields (4-byte aligned at offset 8).
     pub source: Source,
+    /// Validated positive pack voltage in tenths of a volt (`1..=32767`).
+    pub decivolts: Decivolts,
     /// State used for display only.
     pub motion: Motion,
     /// Left and right footpad contact state.
     pub pads: FootpadState,
     /// Non-zero motor fault code, or `None` when healthy.
     pub fault: Option<NonZeroU8>,
-    /// Electrical RPM.
-    pub erpm: i32,
-    /// Signed battery current in hundredths of an amp.
-    pub input_current: CentiampCurrent,
-    /// Validated positive pack voltage in tenths of a volt (`1..=32767`).
-    pub decivolts: Decivolts,
 }
 
 impl Telemetry {
@@ -526,6 +530,38 @@ impl Link {
             };
         }
         Ok(())
+    }
+}
+
+/// Compact 1-byte outcome of [`Link::receive_body_into`], avoiding a 28-byte
+/// `Result<Option<Telemetry>, Error>` sret copy on Cortex-M0.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveStatus {
+    /// A valid telemetry sample was written into `out`.
+    Sample = 0,
+    /// Refloat reported `Disabled`; `out` was cleared to `None`.
+    Disabled = 1,
+    /// Payload was invalid or unexpected; `out` was left untouched.
+    Error = 2,
+}
+
+impl Link {
+    /// Decode one verified short-frame payload directly into `out`, returning a
+    /// 1-byte [`ReceiveStatus`] without copying [`Telemetry`] across the ABI boundary.
+    #[inline(always)]
+    pub fn receive_body_into(&mut self, body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
+        match self.receive_body(body) {
+            Ok(Some(sample)) => {
+                *out = Some(sample);
+                ReceiveStatus::Sample
+            }
+            Ok(None) => {
+                *out = None;
+                ReceiveStatus::Disabled
+            }
+            Err(_) => ReceiveStatus::Error,
+        }
     }
 
     /// Accept one matching short-frame payload whose framing and CRC-16 were

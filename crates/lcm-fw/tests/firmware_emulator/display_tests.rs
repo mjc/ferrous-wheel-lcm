@@ -58,13 +58,13 @@ fn menu_walk_drives_the_bar_and_fits_the_stack() {
     let (bootloader, app) = build_firmware();
     let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
     let flash = build_flash_image(&bootloader, &image);
-    let prefs = Preferences {
+    let mut prefs = Preferences {
         headlight_preset: HeadlightPreset::Medium,
         personal_color_hue: 73,
         animations: [Effect::Solid; 5],
-        active_low_charge_sense: true,
         ..Preferences::defaults()
     };
+    prefs.set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
     let mut cfg = EmuConfig {
         decivolts: 800,
         // 4 clicks enter menu, then 13 single clicks walk all 13 ALCM categories.

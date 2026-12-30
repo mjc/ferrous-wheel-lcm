@@ -19,14 +19,14 @@ use vesc_protocol::parse_short_frame;
 
 use self::bms::BmsState;
 use self::eeprom_prefs::PrefsStore;
-use self::lighting::{Lighting, LightingInput};
+use self::lighting::{LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_SAFE, Lighting, LightingInput};
 pub use self::trackers::AdcState;
 use self::trackers::{ChargeTracker, FreshInput, ImuTracker, TelemetryTracker};
 use crate::{
     buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
     divider::Divider,
     input::{GestureEvent, GestureRecognizer, GestureSample},
-    menu::{AdjustDir, MenuCategory, MenuFeedback, MenuInput, MenuStatus, SettingsMenu},
+    menu::{AdjustDir, MenuCategory, MenuFeedback, MenuInput, SettingsMenu},
     power::{IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
     uart::UartIdle,
 };
@@ -93,6 +93,19 @@ pub trait Platform {
     type WriteError;
     /// Read one fixed-size image, or return None when storage is unavailable.
     fn read_eeprom<const N: usize>(&mut self, region: EepromRegion<N>) -> Option<[u8; N]>;
+    /// Read one fixed-size image directly into `dst`, returning `false` when storage is unavailable.
+    fn read_eeprom_into<const N: usize>(
+        &mut self,
+        region: EepromRegion<N>,
+        dst: &mut [u8; N],
+    ) -> bool {
+        if let Some(bytes) = self.read_eeprom(region) {
+            *dst = bytes;
+            true
+        } else {
+            false
+        }
+    }
     /// Store a complete image at its validated location.
     ///
     /// # Errors
@@ -107,25 +120,31 @@ pub trait Platform {
 }
 
 /// Universal hardware-independent LCM application state machine.
+///
+/// Ordered hot-first (`#[repr(C)]`) so small frequently accessed fields sit
+/// within Cortex-M0 Thumb-1 immediate load/store offsets (`#0..#31` bytes),
+/// pushing larger sub-structs (`Lighting` with its 30-byte pixel buffer and
+/// `TelemetryTracker`) to the tail.
+#[repr(C, align(4))]
 pub struct App {
-    telemetry: TelemetryTracker,
-    imu: ImuTracker,
-    lighting: Lighting,
-    store: PrefsStore,
-    gestures: GestureRecognizer,
-    menu: SettingsMenu,
-    idle: IdleTimer,
-    shutdown: Shutdown,
-    bms: BmsState,
-    charge: ChargeTracker,
-    buzzer: BuzzerEngine,
-    adc: AdcState,
-    pending_tone: Option<ToneId>,
-    tick: u8,
-    phase: u8,
     buzz_div: Divider<BUZZER_TICK_MS>,
     headlight_div: Divider<HEADLIGHT_PERIOD_MS>,
     ws_div: Divider<WS2812_PERIOD_MS>,
+    tick: u8,
+    phase: u8,
+    pending_tone: Option<ToneId>,
+    adc: AdcState,
+    imu: ImuTracker,
+    shutdown: Shutdown,
+    idle: IdleTimer,
+    bms: BmsState,
+    charge: ChargeTracker,
+    buzzer: BuzzerEngine,
+    gestures: GestureRecognizer,
+    menu: SettingsMenu,
+    store: PrefsStore,
+    telemetry: TelemetryTracker,
+    lighting: Lighting,
 }
 
 impl App {
@@ -161,8 +180,10 @@ impl App {
     /// pull-up and latches `active_low_charge_sense` into persistent prefs.
     pub fn observe_adc(&mut self, adc: AdcState) {
         self.adc = adc;
-        if adc.pd2_high && !self.store.prefs.active_low_charge_sense {
-            self.store.prefs.active_low_charge_sense = true;
+        if adc.pd2_high && !self.store.prefs.active_low_charge_sense() {
+            self.store
+                .prefs
+                .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
             self.store.mark_dirty();
         }
     }
@@ -314,9 +335,9 @@ impl App {
 
         let do_headlights = self.headlight_div.tick();
         if do_headlights {
-            let charger_present = self.store.prefs.active_low_charge_sense && !self.adc.pd2_high;
+            let charger_present = self.store.prefs.active_low_charge_sense() && !self.adc.pd2_high;
             self.charge.update(
-                self.telemetry.current(),
+                self.telemetry.current_ref(),
                 charger_present,
                 self.lighting.battery_soc().is_full(),
                 u16::from(HEADLIGHT_PERIOD_MS),
@@ -330,18 +351,14 @@ impl App {
         }
 
         if do_headlights || do_pixels {
+            let flags = self.lighting_flags(ext_active, input);
             let light_in = LightingInput {
                 telemetry: self.telemetry.current_ref(),
                 prefs: &self.store.prefs,
                 mode,
                 menu_status: self.menu.status(&self.store.prefs),
                 charge_state: self.charge.state(),
-                external_shutdown: ext_active,
-                comm_timeout_fault: self.telemetry.comm_timeout_fault(),
-                safe: input.access.allows_parked_actions(),
-                imu_lifted: self.imu.lifted(),
-                imu_rolled_on_side: self.imu.rolled_on_side(),
-                roll_negative: self.imu.roll_negative(),
+                flags,
                 phase: self.phase,
                 dt_ms: u16::from(WS2812_PERIOD_MS),
             };
@@ -391,28 +408,23 @@ impl App {
         self.handle_gestures_and_menu(sample, input, dt_ms);
 
         let mode = self.current_idle_mode();
-        let current = self.telemetry.current();
-        let charger_present = self.store.prefs.active_low_charge_sense && !self.adc.pd2_high;
+        let charger_present = self.store.prefs.active_low_charge_sense() && !self.adc.pd2_high;
         self.charge.update(
-            current,
+            self.telemetry.current_ref(),
             charger_present,
             self.lighting.battery_soc().is_full(),
             dt_ms,
         );
         self.phase = self.tick;
 
+        let flags = self.lighting_flags(ext_active, input);
         let light_in = LightingInput {
             telemetry: self.telemetry.current_ref(),
             prefs: &self.store.prefs,
             mode,
             menu_status: self.menu.status(&self.store.prefs),
             charge_state: self.charge.state(),
-            external_shutdown: ext_active,
-            comm_timeout_fault: self.telemetry.comm_timeout_fault(),
-            safe: input.access.allows_parked_actions(),
-            imu_lifted: self.imu.lifted(),
-            imu_rolled_on_side: self.imu.rolled_on_side(),
-            roll_negative: self.imu.roll_negative(),
+            flags,
             phase: self.phase,
             dt_ms,
         };
@@ -421,7 +433,11 @@ impl App {
         if mode != IdleMode::Off {
             self.step_buzzer(platform, input, mode, ext_active, pressed);
             self.bms.tick_heartbeat_ms(dt_ms);
-            platform.set_status_led(self.status_led_on(mode, ext_active, current.is_some()));
+            platform.set_status_led(self.status_led_on(
+                mode,
+                ext_active,
+                self.telemetry.current_ref().is_some(),
+            ));
         }
 
         self.store.flush(platform);
@@ -430,8 +446,23 @@ impl App {
     }
 
     #[inline(always)]
+    fn lighting_flags(&self, ext_active: bool, input: FreshInput) -> u8 {
+        let mut flags = self.imu.light_flags();
+        if input.access.allows_parked_actions() {
+            flags |= LIGHT_SAFE;
+        }
+        if ext_active {
+            flags |= LIGHT_EXT_SHUTDOWN;
+        }
+        if self.telemetry.comm_timeout_fault() {
+            flags |= LIGHT_COMM_FAULT;
+        }
+        flags
+    }
+
+    #[inline(always)]
     fn idle_inhibited(&self) -> bool {
-        !self.store.prefs.idle_timeout_enabled || self.menu.is_active()
+        !self.store.prefs.idle_timeout_enabled() || self.menu.is_active()
     }
 
     fn current_idle_mode(&self) -> IdleMode {
@@ -446,7 +477,7 @@ impl App {
         if self.menu.is_active() {
             return true;
         }
-        if !self.store.prefs.enable_status_leds {
+        if !self.store.prefs.enable_status_leds() {
             return false;
         }
         if ext_active || mode == IdleMode::ShuttingDown {
@@ -456,7 +487,7 @@ impl App {
             return false;
         }
         self.bms
-            .status_led_steady(self.store.prefs.active_low_charge_sense, has_telemetry)
+            .status_led_steady(self.store.prefs.active_low_charge_sense(), has_telemetry)
     }
 
     #[inline(never)]
@@ -479,7 +510,7 @@ impl App {
         {
             tone = Some(ToneId::Shutdown);
         }
-        let duty = if self.store.prefs.enable_duty_alerts {
+        let duty = if self.store.prefs.enable_duty_alerts() {
             current.map_or(0, |t| match t.motion {
                 Motion::Riding { duty, .. } => duty,
                 Motion::Parked { .. } => 0,
@@ -494,7 +525,7 @@ impl App {
             fault_active: input.fault,
             lock_alarm_active: input.locked && (pressed || !input.pads.is_clear()),
             force_unmuted: self.menu.is_active(),
-            muted: !self.store.prefs.enable_beep,
+            muted: !self.store.prefs.enable_beep(),
             trigger: tone,
         });
         platform.set_buzzer(buzz);
@@ -516,20 +547,10 @@ impl App {
         let gesture = sample.event;
 
         if input.locked {
-            if let Some(event) = gesture {
-                match event {
-                    GestureEvent::SingleClick
-                    | GestureEvent::DoubleClick
-                    | GestureEvent::TripleClick
-                    | GestureEvent::QuadClick
-                    | GestureEvent::PentaClick
-                    | GestureEvent::UnknownClick => {
-                        self.pending_tone = Some(ToneId::LockInhibited);
-                    }
-                    GestureEvent::Hold
-                    | GestureEvent::ClickHold
-                    | GestureEvent::DoubleClickHold => {}
-                }
+            if let Some(event) = gesture
+                && event.is_click()
+            {
+                self.pending_tone = Some(ToneId::LockInhibited);
             }
             if self.menu.is_active() {
                 self.menu.close();
@@ -547,7 +568,7 @@ impl App {
             } else {
                 AdjustDir::None
             };
-            let out = self.menu.update(
+            let (dirty, feedback) = self.menu.update_compact(
                 &mut self.store.prefs,
                 MenuInput {
                     next_category: gesture == Some(GestureEvent::SingleClick),
@@ -558,32 +579,30 @@ impl App {
                     dt_ms,
                 },
             );
-            if out.dirty {
+            if dirty {
                 self.store.mark_dirty();
-                if let MenuStatus::Open { category, .. } = out.status {
-                    match category {
-                        MenuCategory::HeadlightBrightness => {
-                            self.lighting
-                                .set_local_headlight(self.store.prefs.headlight_brightness);
-                        }
-                        MenuCategory::StatusBrightness => {
-                            self.lighting
-                                .set_local_status(self.store.prefs.status_brightness);
-                        }
-                        MenuCategory::BootAnim
-                        | MenuCategory::IdleAnim
-                        | MenuCategory::RideAnim
-                        | MenuCategory::DozeAnim
-                        | MenuCategory::ShutdownAnim
-                        | MenuCategory::PersonalColor
-                        | MenuCategory::DutyAlerts
-                        | MenuCategory::IdleTimeout
-                        | MenuCategory::EnableBeep
-                        | MenuCategory::EnableStatusLeds => {}
+                match self.menu.category() {
+                    MenuCategory::HeadlightBrightness => {
+                        self.lighting
+                            .set_local_headlight(self.store.prefs.headlight_brightness);
                     }
+                    MenuCategory::StatusBrightness => {
+                        self.lighting
+                            .set_local_status(self.store.prefs.status_brightness);
+                    }
+                    MenuCategory::BootAnim
+                    | MenuCategory::IdleAnim
+                    | MenuCategory::RideAnim
+                    | MenuCategory::DozeAnim
+                    | MenuCategory::ShutdownAnim
+                    | MenuCategory::PersonalColor
+                    | MenuCategory::DutyAlerts
+                    | MenuCategory::IdleTimeout
+                    | MenuCategory::EnableBeep
+                    | MenuCategory::EnableStatusLeds => {}
                 }
             }
-            if let Some(fb) = out.feedback {
+            if let Some(fb) = feedback {
                 self.pending_tone = Some(match fb {
                     MenuFeedback::Enter | MenuFeedback::Tick => ToneId::MenuTick,
                     MenuFeedback::Confirm => ToneId::MenuConfirm,
@@ -596,6 +615,9 @@ impl App {
         let Some(event) = gesture else {
             return;
         };
+        if !event.is_click() {
+            return;
+        }
         let safe = input.access.allows_parked_actions();
         let tone = match event {
             GestureEvent::SingleClick if safe => {
@@ -607,8 +629,7 @@ impl App {
                 None
             }
             GestureEvent::TripleClick => {
-                let next = !self.store.prefs.enable_beep;
-                self.store.prefs.enable_beep = next;
+                let next = self.store.prefs.toggle_flag(Preferences::FLAG_BEEP);
                 self.store.mark_dirty();
                 Some(if next {
                     ToneId::MuteOff
@@ -653,18 +674,19 @@ impl App {
     }
 
     fn toggle_lights(&mut self) {
-        let next = !self.store.prefs.enable_headlights;
-        self.store.prefs.enable_headlights = next;
-        self.store.prefs.enable_status_leds = next;
+        let next = self.store.prefs.toggle_flag(Preferences::FLAG_HEADLIGHTS);
+        self.store
+            .prefs
+            .set_flag(Preferences::FLAG_STATUS_LEDS, next);
         self.lighting.trigger_toggle_flash(next);
         self.store.mark_dirty();
     }
 
     #[inline(never)]
     fn reset_preferences(&mut self) {
-        let active_low_charge_sense = self.store.prefs.active_low_charge_sense;
+        let chg_flag = self.store.prefs.flags & Preferences::FLAG_ACTIVE_LOW_CHG_SENSE;
         self.store.prefs = Preferences::defaults();
-        self.store.prefs.active_low_charge_sense = active_low_charge_sense;
+        self.store.prefs.flags |= chg_flag;
         self.store.mark_dirty();
     }
 }

@@ -143,36 +143,51 @@ impl Brightness {
         Self {
             ride: b.riding(),
             idle: b.idle(),
-            bar_intensity: vesc_math::scale_ratio_floor::<255, 100, 100>(u32::from(
-                b.status().get(),
-            ))
-            .to_le_bytes()[0],
+            bar_intensity: crate::anim::scale_pct_to_u8(b.status().get()),
         }
     }
 }
 
-/// Semantic status-bar colors resolved against a single `intensity` byte (`0..=255`).
+/// Semantic status-bar colors encoded as RGB channel masks (`bit 0 = R`,
+/// `bit 1 = G`, `bit 2 = B`, `bit 3 = G/3` for Amber) to avoid a Thumb-1
+/// jump table in [`paint_gauge`].
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BarColor {
-    Red,
-    Green,
-    Blue,
-    Teal,
-    Amber,
-    White,
+    Red = 0b0001,
+    Green = 0b0010,
+    Blue = 0b0100,
+    Teal = 0b0110,
+    Amber = 0b1001,
+    White = 0b0111,
 }
 
 impl BarColor {
     #[inline(always)]
-    fn to_rgb(self, intensity: u8) -> [u8; 3] {
+    const fn mask(self) -> u8 {
         match self {
-            Self::Red => [intensity, 0, 0],
-            Self::Green => [0, intensity, 0],
-            Self::Blue => [0, 0, intensity],
-            Self::Teal => [0, intensity, intensity],
-            Self::Amber => [intensity, div_by_3(intensity), 0],
-            Self::White => [intensity; 3],
+            Self::Red => 0b0001,
+            Self::Green => 0b0010,
+            Self::Blue => 0b0100,
+            Self::Teal => 0b0110,
+            Self::Amber => 0b1001,
+            Self::White => 0b0111,
         }
+    }
+
+    #[inline(always)]
+    fn to_rgb(self, intensity: u8) -> [u8; 3] {
+        let m = self.mask();
+        let r = if m & 1 != 0 { intensity } else { 0 };
+        let g = if m & 2 != 0 {
+            intensity
+        } else if m & 8 != 0 {
+            div_by_3(intensity)
+        } else {
+            0
+        };
+        let b = if m & 4 != 0 { intensity } else { 0 };
+        [r, g, b]
     }
 }
 
