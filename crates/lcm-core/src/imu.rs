@@ -9,9 +9,8 @@ use vesc_protocol::telemetry::decode_imu_roll_pitch;
 // and ~0.002 deg resolution at 0.5 deg, separating every integer degree boundary
 // while avoiding 32-bit float conversion (`radians_bits_to_degrees`, 80 B) and
 // `__aeabi_uread4` on Cortex-M0.
-const BF16_SIGN_BIT: u16 = 0x8000;
 const BF16_ABS_MASK: u16 = 0x7fff;
-const BF16_0_5_DEG: u16 = 0x3c0f; // >= 0.5 deg (strictly non-zero after rounding)
+const BF16_NEGATIVE_0_5_DEG: u16 = 0xbc0f; // negative roll >= 0.5 deg
 const BF16_64_5_DEG: u16 = 0x3f90; // separates 64 deg (0x3f8e) and 65 deg (0x3f91)
 const BF16_76_DEG: u16 = 0x3fa9; // separates 75 deg (0x3fa7) and 76 deg (0x3fa9)
 const BF16_LIFT_SPAN: u16 = 0x40; // 0x3fa9..=0x3fe9 separates 76..=104 from 105 (0x3fea)
@@ -84,7 +83,9 @@ pub fn decode_imu_flags(payload: &[u8]) -> Option<ImuFlags> {
     if roll_abs >= BF16_64_5_DEG {
         bits |= ImuFlags::SIDE_ROLL;
     }
-    if (roll_bf16 & BF16_SIGN_BIT) != 0 && roll_abs >= BF16_0_5_DEG {
+    // The earlier magnitude check caps valid values at 180 deg, so this one
+    // unsigned comparison covers negative roll from 0.5 through 180 deg.
+    if roll_bf16 >= BF16_NEGATIVE_0_5_DEG {
         bits |= ImuFlags::ROLL_NEGATIVE;
     }
     Some(ImuFlags(bits))

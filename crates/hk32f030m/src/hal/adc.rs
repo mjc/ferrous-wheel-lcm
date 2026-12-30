@@ -54,7 +54,6 @@ const _: () = {
     assert!(core::mem::size_of::<Adc1>() == 0);
 };
 
-#[inline(never)]
 unsafe fn poll_until(addr: u32, mask: u32, target: u32) -> bool {
     let mut remaining = POLL_LIMIT;
     loop {

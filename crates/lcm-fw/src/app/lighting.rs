@@ -155,7 +155,6 @@ impl Lighting {
 
     /// Update remote per-channel brightness baselines, light direction history,
     /// and any VESC `battery_level` carried by fallback telemetry.
-    #[inline(never)]
     pub(super) fn observe_sample(&mut self, t: &Telemetry, vesc_battery_pct: Option<Percent>) {
         self.brightness.observe_remote(t.brightness());
         self.display_dir = Some(self.display.headlight_dir(t));
@@ -453,7 +452,6 @@ impl Lighting {
         }
     }
 
-    #[inline(never)]
     fn render_overlay(
         &mut self,
         t: &Telemetry,

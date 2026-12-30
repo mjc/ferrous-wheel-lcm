@@ -116,24 +116,13 @@ const _: () = {
 
 /// Set headlight/taillight direction (`PC6`/`PC7`) and 976.6 Hz `TIM1_CH2N` brightness (`PB4`).
 pub fn set_headlights(pwm: &Pwm977Hz, level: Headlight) {
-    // Keep each `GPIOC_BSRR` write in a separate non-inlined function so the
-    // static Thumb-1 auditor always sees constant masks without bit 5 (`PC5`).
-    #[inline(never)]
-    fn enable_forward() {
-        HeadlightFwd::default().activate();
-    }
-    #[inline(never)]
-    fn enable_reverse() {
-        HeadlightRev::default().activate();
-    }
-
     gpio::reset_pins::<GPIOC_BASE, { PC6.bit() | PC7.bit() }>();
     let pct = level.signed_percent();
     let duty = if pct > 0 {
-        enable_forward();
+        HeadlightFwd::default().activate();
         pct.unsigned_abs()
     } else if pct < 0 {
-        enable_reverse();
+        HeadlightRev::default().activate();
         pct.unsigned_abs()
     } else {
         0
@@ -183,19 +172,32 @@ pub(crate) struct AdcReading {
 }
 
 /// Sample all three analog board channels and decode thresholded states.
+#[inline(never)]
 pub(crate) fn read_adc(adc: &Adc1) -> AdcReading {
-    #[inline(never)]
-    fn read_above(adc: &Adc1, ch: AdcChannel, threshold: u16) -> bool {
-        adc.read_raw(ch).is_some_and(|counts| counts >= threshold)
+    const CHANNELS: [AdcChannel; 3] = [
+        AdcChannel::Footpad1,
+        AdcChannel::Footpad2,
+        AdcChannel::ChargeSense,
+    ];
+    let mut bits: u8 = 0;
+    for (i, &ch) in CHANNELS.iter().enumerate() {
+        let threshold = if i == 2 {
+            PD2_HIGH_COUNTS
+        } else {
+            FOOTPAD_THRESHOLD_COUNTS
+        };
+        if adc.read_raw(ch).is_some_and(|counts| counts >= threshold) {
+            bits |= 1 << i;
+        }
     }
-    let left = read_above(adc, AdcChannel::Footpad1, FOOTPAD_THRESHOLD_COUNTS);
-    let right = read_above(adc, AdcChannel::Footpad2, FOOTPAD_THRESHOLD_COUNTS);
-    let pd2_high = read_above(adc, AdcChannel::ChargeSense, PD2_HIGH_COUNTS);
-    let footpads = match (left, right) {
-        (false, false) => FootpadState::None,
-        (true, false) => FootpadState::Left,
-        (false, true) => FootpadState::Right,
-        (true, true) => FootpadState::Both,
+    let footpads = match bits & 3 {
+        1 => FootpadState::Left,
+        2 => FootpadState::Right,
+        3 => FootpadState::Both,
+        _ => FootpadState::None,
     };
-    AdcReading { footpads, pd2_high }
+    AdcReading {
+        footpads,
+        pd2_high: bits & 4 != 0,
+    }
 }

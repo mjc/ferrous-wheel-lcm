@@ -126,11 +126,17 @@ impl Effect {
 }
 
 /// Animation state. Keep this small enough for the Cortex-M0 display task.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Animator {
     phase: u8,
     random: u16,
     subphase: u16,
+}
+
+impl Default for Animator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 const BAR_LEN: u8 = BAR_PIXELS.to_le_bytes()[0];
@@ -297,8 +303,8 @@ fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) 
                     let raw = if step >= 18 { step - 18 } else { step };
                     (if raw >= 10 { 18 - raw } else { raw }, 44, position)
                 };
-                let drop = i32::from(intensity) - i32::from(pos.abs_diff(head)) * fade;
-                (hue, if drop > 0 { drop.to_le_bytes()[0] } else { 0 })
+                let fade = pos.abs_diff(head).saturating_mul(fade);
+                (hue, intensity.saturating_sub(fade))
             }
         }
         4 => (
@@ -340,12 +346,12 @@ fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) 
 impl Animator {
     const RNG_SEED: u16 = 0xace1;
 
-    /// Create a new animation state (all-zero representation, XOR-seeded with `0xace1`).
+    /// Create a new animation state with the `0xace1` random seed.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             phase: 0,
-            random: 0,
+            random: Self::RNG_SEED,
             subphase: 0,
         }
     }
@@ -358,11 +364,11 @@ impl Animator {
 
     #[inline(always)]
     fn next_random(&mut self) {
-        let mut x = self.random ^ Self::RNG_SEED;
+        let mut x = self.random;
         x ^= x << 7;
         x ^= x >> 9;
         x ^= x << 8;
-        self.random = x ^ Self::RNG_SEED;
+        self.random = x;
     }
 
     /// Advance the animation without drawing a bar hidden by a higher priority scene.
@@ -425,7 +431,7 @@ impl Animator {
         };
         let packed = u32::from_le_bytes([
             effect_phase,
-            (self.random ^ Self::RNG_SEED).to_le_bytes()[0],
+            self.random.to_le_bytes()[0],
             intensity,
             u8::from(flip_bar),
         ]);

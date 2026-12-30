@@ -237,9 +237,9 @@ pub(super) struct TelemetryTracker {
     link: Link,
     current: Option<Telemetry>,
     freshness: u8,
-    /// Sticky riding guard: `true` initially or after fresh parked/stationary telemetry;
-    /// `false` after active riding, charging, footpads, handtest, or moving/loaded VESC.
-    missing_shutdown_allowed: bool,
+    /// Sticky riding guard: `false` initially or after fresh parked/stationary telemetry;
+    /// `true` after active riding, charging, footpads, handtest, or moving/loaded VESC.
+    missing_shutdown_blocked: bool,
     comm: CommHealth,
 }
 
@@ -249,7 +249,7 @@ impl TelemetryTracker {
             link: Link::default(),
             current: None,
             freshness: FRESH_UNAVAILABLE,
-            missing_shutdown_allowed: true,
+            missing_shutdown_blocked: false,
             comm: CommHealth::new(),
         }
     }
@@ -322,10 +322,10 @@ impl TelemetryTracker {
     }
 
     const fn missing_evidence(&self) -> ShutdownEvidence {
-        if self.missing_shutdown_allowed {
-            ShutdownEvidence::Missing
-        } else {
+        if self.missing_shutdown_blocked {
             ShutdownEvidence::Unsafe
+        } else {
+            ShutdownEvidence::Missing
         }
     }
 
@@ -383,7 +383,7 @@ impl TelemetryTracker {
                     }
                 }
                 self.freshness = freshness;
-                self.missing_shutdown_allowed = allow_missing;
+                self.missing_shutdown_blocked = !allow_missing;
                 evidence
             }
             ReceiveStatus::Disabled => {
@@ -427,7 +427,8 @@ const IMU_PREV_SIDE_ROLL: u8 = 1 << 3;
 pub(super) struct ImuTracker {
     /// Bit 0: lifted, bit 1: rolled_on_side, bit 2: roll_negative, bit 3: prev_side_roll.
     flags: u8,
-    misses: u8,
+    /// Remaining missed IMU slots before flags expire (`0` = stale/initial, all-zero).
+    fresh_left: u8,
 }
 
 const _: () = assert!(core::mem::size_of::<ImuTracker>() == 2);
@@ -436,7 +437,7 @@ impl ImuTracker {
     pub(super) const fn new() -> Self {
         Self {
             flags: 0,
-            misses: IMU_STALE_MISSES,
+            fresh_left: 0,
         }
     }
 
@@ -465,7 +466,7 @@ impl ImuTracker {
     #[inline(never)]
     pub(super) fn observe(&mut self, payload: Option<&[u8]>) {
         if let Some(decoded) = payload.and_then(decode_imu_flags) {
-            self.misses = 0;
+            self.fresh_left = IMU_STALE_MISSES;
             let mut next = decoded.bits() & (ImuFlags::LIFTED | ImuFlags::ROLL_NEGATIVE);
             if decoded.is_side_roll() {
                 next |= IMU_PREV_SIDE_ROLL;
@@ -474,9 +475,9 @@ impl ImuTracker {
                 }
             }
             self.flags = next;
-        } else if self.misses < IMU_STALE_MISSES {
-            self.misses += 1;
-            if self.misses == IMU_STALE_MISSES {
+        } else if let Some(next) = self.fresh_left.checked_sub(1) {
+            self.fresh_left = next;
+            if next == 0 {
                 self.flags = 0;
             }
         }

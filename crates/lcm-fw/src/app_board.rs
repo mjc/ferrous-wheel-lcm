@@ -17,7 +17,7 @@ use crate::board::{
 };
 use crate::divider::Divider;
 use crate::signal::{ActiveInput, ActiveOutput};
-use crate::uart::{ExchangeOutcome, UartSession};
+use crate::uart::UartSession;
 
 const POLL_PERIOD_MS: u8 = 76;
 const ADC_PERIOD_MS: u8 = 100;
@@ -125,12 +125,15 @@ pub fn run_app() -> ! {
 
     loop {
         // Service UART bytes on every tight-loop iteration so 115200 baud never overruns.
-        let mut action = match uart.poll(&mut port, &mut frame, now_ms) {
-            ExchangeOutcome::Pending => AppAction::Continue,
-            ExchangeOutcome::Frame { kind, len } => {
-                app.observe_frame(kind, frame.get(..usize::from(len)), &mut platform)
-            }
-            ExchangeOutcome::Timeout { kind } => app.observe_frame(kind, None, &mut platform),
+        let mut action = if let Some((kind, len)) = uart.poll_frame(&mut port, &mut frame, now_ms) {
+            let payload = if len == 0 {
+                None
+            } else {
+                frame.get(..usize::from(len))
+            };
+            app.observe_frame(kind, payload, &mut platform)
+        } else {
+            AppAction::Continue
         };
 
         if action == AppAction::Continue && platform.tick.tick() {

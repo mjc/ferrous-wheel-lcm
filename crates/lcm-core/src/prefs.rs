@@ -133,15 +133,9 @@ impl DutyAlertThreshold {
     /// Map this threshold onto the nearest `0..=3` stop index (`70/80/90/95%`).
     #[must_use]
     pub const fn stop_index(self) -> u8 {
-        if self.0 < 80 {
-            0
-        } else if self.0 < 90 {
-            1
-        } else if self.0 < 95 {
-            2
-        } else {
-            3
-        }
+        (if self.0 >= 80 { 1 } else { 0 })
+            + (if self.0 >= 90 { 1 } else { 0 })
+            + (if self.0 >= 95 { 1 } else { 0 })
     }
 
     /// Step to the next clamped stop (`70 <-> 80 <-> 90 <-> 95%`), returning the
@@ -259,7 +253,6 @@ impl Preferences {
 
     /// Reset all preference fields to [`Self::defaults`] in place, preserving
     /// any latched hardware capability bits (`FLAG_ACTIVE_LOW_CHG_SENSE`).
-    #[inline(never)]
     pub fn reset_to_defaults(&mut self, preserve_mask: u8) {
         let kept = self.flags & preserve_mask;
         self.flags = DEFAULT_FLAGS | kept;

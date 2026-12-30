@@ -129,7 +129,12 @@ fn build_binary(root: &Path, target_dir: &Path, bin: &str) -> Result<()> {
             "--target-dir",
         ])
         .arg(target_dir)
-        .args(["--", "-Cllvm-args=-inline-threshold=40"]))
+        .args([
+            "--",
+            "-Cllvm-args=-inline-threshold=40",
+            "-Cllvm-args=-enable-ipra",
+            "-Cllvm-args=-min-jump-table-entries=8",
+        ]))
 }
 
 fn print_budget_table(rows: &[(String, usize, usize, usize)]) {

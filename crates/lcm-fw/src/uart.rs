@@ -82,7 +82,7 @@ impl<K: Copy> UartIdle<'static, K> {
 /// Single-owner nonblocking request/response session using wrapping 8-bit millisecond ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UartSession<K: Copy = u8> {
-    tx: &'static [u8],
+    tx: Option<&'static [u8]>,
     state: u8,
     pos: u8,
     started_ms: u8,
@@ -100,7 +100,7 @@ impl<K: Copy> UartSession<K> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            tx: &[],
+            tx: None,
             state: STATE_IDLE,
             pos: 0,
             started_ms: 0,
@@ -114,7 +114,7 @@ impl<K: Copy> UartSession<K> {
     /// this check to avoid UART RX overrun.
     #[must_use]
     pub const fn is_idle(&self) -> bool {
-        self.state == STATE_IDLE
+        self.kind.is_none()
     }
 
     /// Return a zero-sized borrow witness when no UART exchange is active.
@@ -132,7 +132,6 @@ impl<K: Copy> UartSession<K> {
     }
 
     /// Drain up to [`MAX_DRAIN_POLLS`] stale RX bytes or errors and begin transmitting `tx`.
-    #[inline(never)]
     pub fn start(&mut self, port: &mut impl UartPort, tx: &'static [u8], kind: K, now_ms: u8) {
         let mut remaining = MAX_DRAIN_POLLS;
         while remaining != 0 {
@@ -141,7 +140,7 @@ impl<K: Copy> UartSession<K> {
                 RxByte::Byte(_) | RxByte::Error => remaining -= 1,
             }
         }
-        self.tx = tx;
+        self.tx = Some(tx);
         self.state = STATE_TX;
         self.pos = 0;
         self.started_ms = now_ms;
@@ -150,34 +149,29 @@ impl<K: Copy> UartSession<K> {
 
     /// Advance the active TX or RX exchange without blocking.
     ///
-    /// Short-frame framing uses deferred CRC verification (`verify_crc = false`),
-    /// matching `board::receive_short_frame` and `Module::push` so callers validate
-    /// the completed frame once with `parse_short_frame`.
+    /// Returns `None` while pending/idle, `Some((kind, 0))` on timeout, or
+    /// `Some((kind, len))` when a complete short frame (`len >= 6`) is buffered.
     #[inline(never)]
-    pub fn poll(
+    pub fn poll_frame(
         &mut self,
         port: &mut impl UartPort,
         rx_buf: &mut [u8],
         now_ms: u8,
-    ) -> ExchangeOutcome<K> {
-        let Some(kind) = self.kind else {
-            return ExchangeOutcome::Pending;
-        };
-        if self.state == STATE_IDLE {
-            return ExchangeOutcome::Pending;
-        }
+    ) -> Option<(K, u8)> {
+        let kind = self.kind?;
         let is_tx = self.state == STATE_TX;
         let limit = if is_tx { TX_TIMEOUT_MS } else { RX_TIMEOUT_MS };
         if now_ms.wrapping_sub(self.started_ms) >= limit {
-            self.state = STATE_IDLE;
-            return ExchangeOutcome::Timeout { kind };
+            self.kind = None;
+            return Some((kind, 0));
         }
         if is_tx {
             let mut pos = self.pos;
-            while let Some(&byte) = self.tx.get(usize::from(pos)) {
+            let tx = self.tx.unwrap_or(&[]);
+            while let Some(&byte) = tx.get(usize::from(pos)) {
                 if !port.try_write_byte(byte) {
                     self.pos = pos;
-                    return ExchangeOutcome::Pending;
+                    return None;
                 }
                 match pos.checked_add(1) {
                     Some(next) => pos = next,
@@ -187,7 +181,7 @@ impl<K: Copy> UartSession<K> {
             self.state = STATE_RX;
             self.pos = 0;
             self.started_ms = now_ms;
-            return ExchangeOutcome::Pending;
+            return None;
         }
         let mut used_usize = usize::from(self.pos);
         let mut budget = MAX_DRAIN_POLLS;
@@ -204,11 +198,8 @@ impl<K: Copy> UartSession<K> {
             match push_short_frame_byte(rx_buf, &mut used_usize, byte, false) {
                 Ok(Some(len)) => match u8::try_from(len) {
                     Ok(frame_len) => {
-                        self.state = STATE_IDLE;
-                        return ExchangeOutcome::Frame {
-                            kind,
-                            len: frame_len,
-                        };
+                        self.kind = None;
+                        return Some((kind, frame_len));
                     }
                     Err(_) => used_usize = 0,
                 },
@@ -217,7 +208,25 @@ impl<K: Copy> UartSession<K> {
             }
         }
         self.pos = u8::try_from(used_usize).unwrap_or_default();
-        ExchangeOutcome::Pending
+        None
+    }
+
+    /// Advance the active TX or RX exchange without blocking.
+    ///
+    /// Short-frame framing uses deferred CRC verification (`verify_crc = false`),
+    /// matching `board::receive_short_frame` and `Module::push` so callers validate
+    /// the completed frame once with `parse_short_frame`.
+    pub fn poll(
+        &mut self,
+        port: &mut impl UartPort,
+        rx_buf: &mut [u8],
+        now_ms: u8,
+    ) -> ExchangeOutcome<K> {
+        match self.poll_frame(port, rx_buf, now_ms) {
+            None => ExchangeOutcome::Pending,
+            Some((kind, 0)) => ExchangeOutcome::Timeout { kind },
+            Some((kind, len)) => ExchangeOutcome::Frame { kind, len },
+        }
     }
 }
 

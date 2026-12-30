@@ -148,7 +148,12 @@ fn compile_firmware(cache_name: &str) -> FirmwareBinaries {
                 "--target-dir",
             ])
             .arg(&cache)
-            .args(["--", "-Cllvm-args=-inline-threshold=40"])
+            .args([
+                "--",
+                "-Cllvm-args=-inline-threshold=40",
+                "-Cllvm-args=-enable-ipra",
+                "-Cllvm-args=-min-jump-table-entries=8",
+            ])
             .status()
             .expect("run cargo rustc for bootloader firmware");
         assert!(status.success(), "failed to build {name}");

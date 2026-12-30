@@ -14,16 +14,17 @@ const ECR_ADDR: u32 = FLASH_CTRL_BASE + flash::ECR;
 const FLASH_TIMEOUT: u32 = 1_000_000;
 
 /// Failure during a data EEPROM write.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EepromError {
     /// The controller stayed busy past the poll limit.
-    Timeout,
+    Timeout = 1,
     /// The controller reported a write protection error.
-    WriteProtected,
+    WriteProtected = 2,
     /// The controller was in an unsafe state.
-    ForbiddenControlBits,
+    ForbiddenControlBits = 3,
     /// The programmed byte did not match on readback.
-    Verify,
+    Verify = 4,
 }
 
 impl<const N: usize> EepromRegion<N> {
@@ -85,21 +86,28 @@ impl Cell {
     }
 }
 
-fn wait_ready() -> Result<(), EepromError> {
+fn wait_ready(clear_ecr: bool) -> Result<(), EepromError> {
+    let mut res = Err(EepromError::Timeout);
     for _ in 0..=FLASH_TIMEOUT {
         // SAFETY: FLASH_SR is a readable status register.
         let status = unsafe { read(SR_ADDR) };
         if status & flash::SR_BSY == 0 {
             if status & flash::SR_ERR_MASK == 0 {
-                return Ok(());
+                res = Ok(());
+            } else {
+                // SAFETY: writing ones clears the reported error flags.
+                unsafe { write(SR_ADDR, flash::SR_ERR_MASK) };
+                res = Err(EepromError::WriteProtected);
             }
-            // SAFETY: writing ones clears the reported error flags.
-            unsafe { write(SR_ADDR, flash::SR_ERR_MASK) };
-            return Err(EepromError::WriteProtected);
+            break;
         }
         cortex_m::asm::nop();
     }
-    Err(EepromError::Timeout)
+    if clear_ecr {
+        // SAFETY: caller holds the unlock guard and exclusively owns EEPROM mode.
+        unsafe { write(ECR_ADDR, 0) };
+    }
+    res
 }
 
 /// Relocks the controller on both success and early error returns.
@@ -107,7 +115,7 @@ struct Unlocked;
 
 impl Unlocked {
     fn acquire() -> Result<Self, EepromError> {
-        wait_ready()?;
+        wait_ready(false)?;
         // SAFETY: FLASH_CR is a readable controller register.
         let cr = unsafe { read(FLASH_CR) };
         if cr & FLASH_CR_FORBIDDEN_MASK != 0 {
@@ -130,7 +138,7 @@ impl Unlocked {
             return Err(EepromError::ForbiddenControlBits);
         }
         let session = Self;
-        wait_ready()?;
+        wait_ready(false)?;
         Ok(session)
     }
 
@@ -140,10 +148,7 @@ impl Unlocked {
         reason = "only the unlock guard may end an EEPROM operation"
     )]
     fn finish(&mut self) -> Result<(), EepromError> {
-        let result = wait_ready();
-        // SAFETY: the session exclusively controls EEPROM mode.
-        unsafe { write(ECR_ADDR, 0) };
-        result
+        wait_ready(true)
     }
 
     fn program(&mut self, cell: Cell, value: u8) -> Result<(), EepromError> {

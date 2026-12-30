@@ -30,27 +30,29 @@ const DUTY_MAX_SPAN: u8 = 28;
 const DUTY_MIN_PERIOD_TICKS: u8 = 8;
 
 /// Tone patterns use MSB-first 16-bit masks at 20 ms per bit (two 10 ms ticks).
+///
+/// Discriminants start at `1` so `Option<ToneId>::None` is all-zero.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToneId {
     /// Short acknowledgement (`0xC000`).
-    Ack = 0,
+    Ack = 1,
     /// Double-blip rejection / unrecognized click (`0xCC00`).
-    Nack = 1,
+    Nack = 2,
     /// Mute enabled confirmation (`0xF000`).
-    MuteOn = 2,
+    MuteOn = 3,
     /// Mute disabled confirmation (`0x8F00`).
-    MuteOff = 3,
+    MuteOff = 4,
     /// Lock action inhibited (`0xAA00`).
-    LockInhibited = 4,
+    LockInhibited = 5,
     /// Menu navigation tick (`0x8000`, 4 bits).
-    MenuTick = 5,
+    MenuTick = 6,
     /// Menu selection confirmation (`0xCC00`, 8 bits).
-    MenuConfirm = 6,
+    MenuConfirm = 7,
     /// Critical repeating fault warning (`0xAAAF`).
-    Fault = 7,
+    Fault = 8,
     /// Critical shutdown warning melody (`0xF0F0`).
-    Shutdown = 8,
+    Shutdown = 9,
 }
 
 // Stored bit-reversed (LSB-first) so playback shifts right without an `0x8000`
@@ -159,7 +161,6 @@ impl BuzzerEngine {
     /// (`Fault`, `Shutdown`, `FactoryReset`) override mute and duty alerts. Setting
     /// `force_unmuted` overrides `muted` for all feedback. Flywheel mode suppresses
     /// the duty warning completely.
-    #[inline(never)]
     pub fn step_10ms(&mut self, input: BuzzerInput) -> bool {
         if input.fault_active {
             if self.mode != MODE_FAULT_LOOP {
@@ -243,16 +244,10 @@ impl BuzzerEngine {
             false
         };
 
-        if input.lock_alarm_active {
-            return true;
-        }
-        if active_critical {
-            return active_on;
-        }
-        if duty_on {
-            return true;
-        }
-        !(input.muted && !input.force_unmuted) && active_on
+        input.lock_alarm_active
+            | (active_critical & active_on)
+            | (!active_critical & duty_on)
+            | (active_on & (input.force_unmuted | !input.muted))
     }
 
     /// Legacy wrapper forwarding to [`Self::step_10ms`] until callers migrate.

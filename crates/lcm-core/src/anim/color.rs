@@ -12,7 +12,6 @@ pub fn scale_u8(val: u8, scale: u8) -> u8 {
 }
 
 /// Triangle wave spanning `0..=255` over one 256-tick period.
-#[inline(never)]
 #[must_use]
 pub const fn tri_wave(phase: u8) -> u8 {
     if phase & 0x80 == 0 {
@@ -23,7 +22,6 @@ pub const fn tri_wave(phase: u8) -> u8 {
 }
 
 /// Scale a `0..=100` percentage onto `0..=255` without linking division.
-#[inline(never)]
 #[must_use]
 pub const fn scale_pct_to_u8(percent: u8) -> u8 {
     let clamped = if percent > 100 { 100 } else { percent };
@@ -36,7 +34,7 @@ pub const fn scale_pct_to_u8(percent: u8) -> u8 {
 pub fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
     let region = div_by_43(hue);
     let remainder = hue - region * 43;
-    let ramp = remainder.saturating_mul(6);
+    let ramp = remainder.wrapping_mul(6);
     let rising = scale_u8(val, ramp);
     let falling = scale_u8(val, u8::MAX - ramp);
     match region {
@@ -49,7 +47,6 @@ pub fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
     }
 }
 
-#[inline(never)]
 pub(crate) fn div_by_10(value: u8) -> u8 {
     vesc_math::div_const_u8::<10>(value)
 }
@@ -62,7 +59,6 @@ pub fn rem_by_10(value: u8) -> u8 {
 }
 
 /// Compute `ceil(value / 10)` without linking software division on Thumb-1.
-#[inline(never)]
 #[must_use]
 pub fn ceil_div_by_10(value: u8) -> u8 {
     div_by_10(value.saturating_add(9))

@@ -61,8 +61,17 @@ pub const fn is_external_shutdown_payload(payload: &[u8]) -> bool {
 }
 
 /// Sentinel stored in [`Link::last_vesc_battery_pct`] when no VESC
-/// `battery_level` percentage is active (`Percent` is bounded to `0..=100`).
-const NO_VESC_BATTERY_PCT: u8 = u8::MAX;
+/// `battery_level` percentage is active (`1..=101` encode `0..=100%`, so
+/// `NO_VESC_BATTERY_PCT` is all-zero).
+const NO_VESC_BATTERY_PCT: u8 = 0;
+
+#[inline(always)]
+const fn decode_raw_pct(raw: u8) -> Option<Percent> {
+    match raw.checked_sub(1) {
+        Some(pct) => Percent::try_new(pct),
+        None => None,
+    }
+}
 
 /// Maximum absolute electrical RPM allowed for guarded shutdown.
 const SHUTDOWN_MAX_ERPM: u32 = 10;
@@ -342,7 +351,7 @@ fn decode_values_selective_into(body: &[u8], out: Option<&mut Option<Telemetry>>
     let voltage = Decivolts::try_new(be_u16(&prefix[15..17]))?;
     let battery_raw = be_u16(&prefix[17..19]);
     let raw_pct = if battery_raw <= 1000 {
-        permille_to_percent(battery_raw)
+        permille_to_percent(battery_raw) + 1
     } else {
         NO_VESC_BATTERY_PCT
     };
@@ -368,7 +377,7 @@ fn decode_values_selective_into(body: &[u8], out: Option<&mut Option<Telemetry>>
 /// Returns `None` when the payload is invalid, or `Some(pct)` when valid.
 #[must_use]
 pub fn decode_values_selective_battery(body: &[u8]) -> Option<Option<Percent>> {
-    decode_values_selective_into(body, None).map(Percent::try_new)
+    decode_values_selective_into(body, None).map(decode_raw_pct)
 }
 
 /// Decode a `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) payload matching
@@ -385,10 +394,9 @@ pub fn decode_values_selective(body: &[u8]) -> Result<(Telemetry, Option<Percent
     let mut slot = None;
     let raw_pct = decode_values_selective_into(body, Some(&mut slot)).ok_or(Error::Payload)?;
     let telemetry = slot.ok_or(Error::Payload)?;
-    Ok((telemetry, Percent::try_new(raw_pct)))
+    Ok((telemetry, decode_raw_pct(raw_pct)))
 }
 
-#[inline(never)]
 fn decode_refloat_into(body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
     let [COMM_CUSTOM_APP_DATA, 101, 24, rest @ ..] = body else {
         return ReceiveStatus::Error;
@@ -471,26 +479,29 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
 }
 
 /// Compact 1-byte protocol discovery and fallback state for [`Link`]:
-/// - `0..=2`: Refloat identified with `misses = 0..=2`
-/// - `3..=5`: Refloat unidentified with `misses = 0..=2`
+/// - `0..=2`: Refloat unidentified with `misses = 0..=2` (all-zero initial state)
+/// - `3..=5`: Refloat identified with `misses = 0..=2`
 /// - `6..=54`: Generic VESC fallback with `remaining = state - 5` (`1..=49`)
-const PHASE_REFLOAT_IDENTIFIED: u8 = 0;
-const PHASE_REFLOAT_UNIDENTIFIED: u8 = 3;
+const PHASE_REFLOAT_UNIDENTIFIED: u8 = 0;
 const PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS: u8 = PHASE_REFLOAT_UNIDENTIFIED + REFLOAT_MAX_MISSES;
-const PHASE_VESC_FALLBACK_MIN: u8 = PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS + 1;
+const PHASE_REFLOAT_IDENTIFIED: u8 = PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS + 1;
+const PHASE_REFLOAT_IDENTIFIED_MAX_MISS: u8 = PHASE_REFLOAT_IDENTIFIED + REFLOAT_MAX_MISSES;
+const PHASE_VESC_FALLBACK_MIN: u8 = PHASE_REFLOAT_IDENTIFIED_MAX_MISS + 1;
 const PHASE_VESC_FALLBACK_FULL: u8 = PHASE_VESC_FALLBACK_MIN - 1 + VESC_FALLBACK_SLOTS;
 
 const _: () = {
-    assert!(PHASE_REFLOAT_IDENTIFIED + REFLOAT_MAX_MISSES < PHASE_REFLOAT_UNIDENTIFIED);
+    assert!(PHASE_REFLOAT_UNIDENTIFIED == 0);
+    assert!(PHASE_REFLOAT_IDENTIFIED == 3);
     assert!(PHASE_VESC_FALLBACK_MIN == 6);
     assert!(PHASE_VESC_FALLBACK_FULL == 54);
 };
 
-/// Wire protocol of the single outstanding request in [`Link`].
+/// Wire protocol of the single outstanding request in [`Link`] (`None` = `0`).
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingSource {
-    Refloat,
-    Vesc,
+    Refloat = 1,
+    Vesc = 2,
 }
 
 /// Single outstanding request. Start a new slot only after a reply or timeout.
@@ -518,7 +529,7 @@ impl Link {
     #[inline(always)]
     #[must_use]
     pub const fn last_vesc_battery_pct(&self) -> Option<Percent> {
-        Percent::try_new(self.last_vesc_battery_pct)
+        decode_raw_pct(self.last_vesc_battery_pct)
     }
 
     /// Return `true` while the link is in generic VESC fallback mode (already
@@ -554,8 +565,8 @@ impl Link {
     #[inline(always)]
     fn request_with(&mut self, identify_frame: &'static [u8]) -> &'static [u8] {
         if self.pending == Some(PendingSource::Refloat) {
-            self.phase = if self.phase == REFLOAT_MAX_MISSES
-                || self.phase >= PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
+            self.phase = if self.phase == PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
+                || self.phase >= PHASE_REFLOAT_IDENTIFIED_MAX_MISS
             {
                 PHASE_VESC_FALLBACK_FULL
             } else {
@@ -572,7 +583,7 @@ impl Link {
             &VALUES_SETUP_SELECTIVE_REQUEST_FRAME
         } else {
             self.pending = Some(PendingSource::Refloat);
-            if self.phase < PHASE_REFLOAT_UNIDENTIFIED {
+            if self.phase >= PHASE_REFLOAT_IDENTIFIED {
                 &const { encode_lcm_poll_frame::<8>(b"") }
             } else {
                 identify_frame
@@ -676,7 +687,7 @@ impl Link {
             ),
             Some(&COMM_GET_VALUES_SETUP_SELECTIVE) => {
                 let (sample, battery_pct) = decode_values_selective(body)?;
-                let raw_pct = battery_pct.map_or(NO_VESC_BATTERY_PCT, Percent::get);
+                let raw_pct = battery_pct.map_or(NO_VESC_BATTERY_PCT, |p| p.get() + 1);
                 (PendingSource::Vesc, false, raw_pct, Some(sample))
             }
             _ => match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {

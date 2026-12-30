@@ -103,20 +103,8 @@ pub struct SlotEditor {
 
 const _: () = assert!(core::mem::size_of::<SlotEditor>() <= 8);
 
-const PAD_NONE: u8 = 0;
-const PAD_LEFT: u8 = 1;
-const PAD_RIGHT: u8 = 2;
-
-const fn pad_dir(pads: FootpadState) -> u8 {
-    let id = pads.id();
-    if id == FootpadState::Left.id() {
-        PAD_LEFT
-    } else if id == FootpadState::Right.id() {
-        PAD_RIGHT
-    } else {
-        PAD_NONE
-    }
-}
+const PAD_NONE: u8 = FootpadState::None.id();
+const PAD_RIGHT: u8 = FootpadState::Right.id();
 
 impl SlotEditor {
     /// Create a closed slot editor.
@@ -147,7 +135,11 @@ impl SlotEditor {
     /// Open `slot` with the current stationary pad snapshot and return its beep count (`2..=5`).
     pub fn open(&mut self, slot: SettingSlot, pads: FootpadState) -> u8 {
         self.slot = Some(slot);
-        self.last_pad = pad_dir(pads);
+        self.last_pad = if pads == FootpadState::Both {
+            PAD_NONE
+        } else {
+            pads.id()
+        };
         self.idle_ms = 0;
         self.repeat_ms = 0;
         slot.beep_count()
@@ -177,7 +169,6 @@ impl SlotEditor {
     ///
     /// Returns `(dirty, cue)`. Moving/unsafe telemetry (`None`) or pressing
     /// both pads closes the slot immediately.
-    #[inline(never)]
     pub fn update(
         &mut self,
         prefs: &mut Preferences,
@@ -187,16 +178,15 @@ impl SlotEditor {
         let Some(slot) = self.slot else {
             return (false, SlotCue::NONE);
         };
-        let Some(pads) = stationary_pads else {
-            self.slot = None;
-            return (false, SlotCue::EXIT);
+        let pads = match stationary_pads {
+            None | Some(FootpadState::Both) => {
+                self.slot = None;
+                return (false, SlotCue::EXIT);
+            }
+            Some(pads) => pads,
         };
-        if pads == FootpadState::Both {
-            self.slot = None;
-            return (false, SlotCue::EXIT);
-        }
 
-        let dir = pad_dir(pads);
+        let dir = pads.id();
         let prev = self.last_pad;
         self.last_pad = dir;
         if dir == PAD_NONE {

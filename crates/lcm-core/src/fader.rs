@@ -6,8 +6,8 @@ use crate::{Headlight, LcmBrightness, Percent, anim::tri_wave};
 
 /// Per-tick fade step for `500 ms` transitions at a `20 ms` tick cadence (`255 / 26 ≈ 10`).
 const ENABLE_FADE_STEP: u8 = 10;
-/// Idle dim target gain (`51 / 255 == 20%`, matching ALCM `IDLE_DEFAULT`).
-const IDLE_DIM_GAIN: u8 = 51;
+/// Idle dim attenuation (`255 - 51 == 204`, leaving `51 / 255 == 20%`, matching ALCM `IDLE_DEFAULT`).
+const IDLE_DIM_ATT: u8 = u8::MAX - 51;
 /// Per-tick idle dim step for `~500 ms` transitions (`(255 - 51) / 26 ≈ 8`).
 const IDLE_FADE_STEP: u8 = 8;
 /// Dozing breathe cycle length at a `20 ms` tick cadence (`300 * 20 ms == 6.0 s`).
@@ -55,8 +55,8 @@ pub struct HeadlightFader<const STEP_RATE: u8 = 8> {
     phase: u16,
     current: Headlight,
     target: Headlight,
-    enable_gain: u8,
-    idle_gain: u8,
+    enable_att: u8,
+    idle_att: u8,
     last_mode: HeadlightMode,
 }
 
@@ -70,8 +70,8 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
         Self {
             current: initial,
             target: initial,
-            enable_gain: u8::MAX,
-            idle_gain: u8::MAX,
+            enable_att: 0,
+            idle_att: 0,
             phase: 0,
             last_mode: HeadlightMode::Active,
         }
@@ -111,17 +111,17 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
             self.phase = 0;
         }
         if mode == HeadlightMode::Off {
-            self.enable_gain = slew_toward_u8(self.enable_gain, 0, ENABLE_FADE_STEP);
-            if self.enable_gain == 0 {
+            self.enable_att = self.enable_att.saturating_add(ENABLE_FADE_STEP);
+            if self.enable_att == u8::MAX {
                 self.current = Headlight::OFF;
                 return Headlight::OFF;
             }
-            return self.scaled_output(self.idle_gain);
+            return self.scaled_output(u8::MAX - self.idle_att);
         }
 
         self.slew_current();
         if mode == HeadlightMode::ShuttingDown {
-            self.enable_gain = u8::MAX;
+            self.enable_att = 0;
             let flash = tri_wave(self.phase.to_le_bytes()[1]);
             self.phase = self.phase.wrapping_add(SHUTDOWN_PHASE_STEP);
             let sign = if self.current.signed_percent() < 0 {
@@ -132,21 +132,23 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
             return directed(sign, scale_gain(Percent::MAX.get(), flash));
         }
 
-        self.enable_gain = slew_toward_u8(self.enable_gain, u8::MAX, ENABLE_FADE_STEP);
-        let idle_target = if mode == HeadlightMode::Active {
-            u8::MAX
+        self.enable_att = self.enable_att.saturating_sub(ENABLE_FADE_STEP);
+        self.idle_att = if mode == HeadlightMode::Active {
+            self.idle_att.saturating_sub(IDLE_FADE_STEP)
         } else {
-            IDLE_DIM_GAIN
+            self.idle_att
+                .saturating_add(IDLE_FADE_STEP)
+                .min(IDLE_DIM_ATT)
         };
-        self.idle_gain = slew_toward_u8(self.idle_gain, idle_target, IDLE_FADE_STEP);
 
+        let idle_gain = u8::MAX - self.idle_att;
         let effective_idle = if mode == HeadlightMode::Dozing {
             let wave = u8::MAX - tri_wave(self.phase.to_le_bytes()[1]);
             self.phase = self.phase.wrapping_add(DOZE_PHASE_STEP);
             let doze_factor = DOZE_MIN_FACTOR + scale_gain(u8::MAX - DOZE_MIN_FACTOR, wave);
-            scale_gain(self.idle_gain, doze_factor)
+            scale_gain(idle_gain, doze_factor)
         } else {
-            self.idle_gain
+            idle_gain
         };
         self.scaled_output(effective_idle)
     }
@@ -165,29 +167,16 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
     fn scaled_output(&self, idle_gain: u8) -> Headlight {
         let level = self.current.signed_percent();
         let magnitude = scale_gain(
-            scale_gain(level.unsigned_abs(), self.enable_gain),
+            scale_gain(level.unsigned_abs(), u8::MAX - self.enable_att),
             idle_gain,
         );
         directed(level, magnitude)
     }
 }
 
-const fn slew_toward_u8(current: u8, target: u8, step: u8) -> u8 {
-    if current < target {
-        let next = current.saturating_add(step);
-        if next > target { target } else { next }
-    } else {
-        let next = current.saturating_sub(step);
-        if next < target { target } else { next }
-    }
-}
-
 /// Rounded fixed-point scaling by `gain / 255` without division (`gain = 255` is exact identity).
 #[inline(never)]
 const fn scale_gain(val: u8, gain: u8) -> u8 {
-    if val == 0 || gain == 0 {
-        return 0;
-    }
     let factor = u16::from_le_bytes([gain, 0]) + u16::from_le_bytes([gain >> 7, 0]);
     let product = u16::from_le_bytes([val, 0]) * factor + 128;
     product.to_le_bytes()[1]

@@ -62,7 +62,6 @@ impl Button {
     }
 
     /// Sample the normalized active-low button (`true` = pressed) at 1 kHz (1 ms cadence).
-    #[inline(never)]
     pub fn sample_ms(&mut self, raw_pressed: bool) -> ButtonSample {
         self.step(raw_pressed, 1, DEBOUNCE_MS)
     }

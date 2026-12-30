@@ -37,7 +37,6 @@ impl PrefsStore {
         }
     }
 
-    #[inline(never)]
     pub(super) fn load_into(&mut self, platform: &mut impl Platform) {
         let mut raw = [0u8; PREFS_BYTES];
         self.primary_first = false;

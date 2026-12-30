@@ -149,7 +149,6 @@ pub(crate) fn tick() -> bool {
 /// Note that a stale `COUNTFLAG` or imminent rollover can cause elapsed time
 /// to be shorter than `ms` milliseconds. Use [`wait_ms_at_least`] for the
 /// strict `embedded-hal` minimum-delay contract.
-#[inline(never)]
 pub(crate) fn wait_ms_ticks(mut ms: u32) {
     while ms != 0 {
         if tick() {

@@ -239,7 +239,9 @@ fn paint_gauge(
     if let Some((lead_q16, lead)) =
         lead_q16.and_then(|q| pixels.get_mut(usize::from(count)).map(|p| (q, p)))
     {
-        *lead = rgb.map(|c| scale_q16_nonzero(c, lead_q16.get()));
+        for (dst, ch) in lead.iter_mut().zip(rgb) {
+            *dst = scale_q16_nonzero(ch, lead_q16.get());
+        }
     }
 }
 
@@ -296,11 +298,12 @@ fn footpad_fade_scale(motion: Motion, erpm: i32) -> Option<u8> {
     if abs_erpm <= FOOTPAD_FADE_START_ERPM {
         return Some(255);
     }
-    // Exact `(abs_erpm - 250) / 25` (`0..=8`) without `__aeabi_uidiv` on Cortex-M0.
+    // Exact `(abs_erpm - 250) / 25` (`0..=8`) without `__aeabi_uidiv` or 32-bit literal on Cortex-M0.
     if abs_erpm >= FOOTPAD_FADE_END_ERPM {
         return None;
     }
-    let step = (((abs_erpm - FOOTPAD_FADE_START_ERPM) * 5_243) >> 17).to_le_bytes()[0];
+    let diff = (abs_erpm - FOOTPAD_FADE_START_ERPM).to_le_bytes()[0];
+    let step = ((u16::from(diff) * 41) >> 10).to_le_bytes()[0];
     FOOTPAD_FADE_RECIP.get(usize::from(step)).copied()
 }
 
@@ -486,7 +489,6 @@ impl Display {
     /// Paint the status bar with explicit brightness, configurable red duty-alarm
     /// threshold (`0` disables duty gauge, otherwise red at `>= duty_alarm_pct`),
     /// optional personal-color footpads, and optional ALCM slow-riding battery display.
-    #[inline(never)]
     pub fn status_bar_with_options(
         percent: Percent,
         t: &Telemetry,
@@ -513,16 +515,19 @@ impl Display {
         if !t.pads.is_clear()
             && let Some(scale) = footpad_fade_scale(t.motion, t.erpm)
         {
-            let rgb = match pad_color_rgb {
-                Some(base) => base.map(|c| scale_u8(c, scale)),
+            let mut rgb = match pad_color_rgb {
+                Some(base) => base,
                 None => {
                     let color = match t.source {
                         Source::Refloat { .. } => BarColor::Teal,
                         Source::Vesc => BarColor::Blue,
                     };
-                    color.to_rgb(scale_u8(bar_intensity, scale))
+                    color.to_rgb(bar_intensity)
                 }
             };
+            for ch in &mut rgb {
+                *ch = scale_u8(*ch, scale);
+            }
             if rgb != [0; 3] {
                 paint_footpads(pixels, t.pads, rgb);
                 return;

@@ -39,6 +39,11 @@ const _: () = assert!(SLOW_SLOT_PERIOD.is_power_of_two());
 const HEADLIGHT_PERIOD_MS: u8 = 20;
 const WS2812_PERIOD_MS: u8 = 25;
 
+const BUZZER_MODE_SHUTTING_DOWN: u8 = 1 << 0;
+const BUZZER_MODE_OFF: u8 = 1 << 1;
+const BUZZER_EXT_ACTIVE: u8 = 1 << 2;
+const BUZZER_PRESSED: u8 = 1 << 3;
+
 /// Compile-time accelerating countdown tick mask indexed by [`Shutdown::hold_step`] (`4..=30`).
 ///
 /// Spacing tightens from 5 frames down to every frame near the 2.3 s power-off threshold,
@@ -67,15 +72,7 @@ const SHUTDOWN_TICK_MASK: u32 = {
 /// Map battery state of charge to `1..=4` audible pips (`0..=25`, `26..=50`, `51..=75`, `76..=100`).
 const fn battery_pips(pct: Percent) -> u8 {
     let p = pct.get();
-    if p > 75 {
-        4
-    } else if p > 50 {
-        3
-    } else if p > 25 {
-        2
-    } else {
-        1
-    }
+    1 + (if p > 25 { 1 } else { 0 }) + (if p > 50 { 1 } else { 0 }) + (if p > 75 { 1 } else { 0 })
 }
 
 const _: () = {
@@ -92,15 +89,17 @@ const _: () = {
 };
 
 /// Typed UART poll request kind carried through [`crate::uart::UartSession`].
+///
+/// Discriminants start at `1` so `Option<PollKind>::None` is all-zero.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PollKind {
     /// Primary Refloat `LCM_POLL` or fallback `COMM_GET_VALUES_SETUP_SELECTIVE`.
-    Telemetry = 0,
+    Telemetry = 1,
     /// `COMM_GET_IMU_DATA` roll/pitch orientation query.
-    Imu = 1,
+    Imu = 2,
     /// Dedicated `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`) battery SoC query.
-    Battery = 2,
+    Battery = 3,
 }
 
 // Rust niche-packs ExchangeOutcome<PollKind> into 2 bytes (smaller than ExchangeOutcome<u8>'s 3 bytes!).
@@ -276,7 +275,6 @@ impl App {
 
     /// Ingest a completed UART reply (or `None` on timeout) for `kind` and
     /// evaluate guarded shutdown, OTA entry, ADV2 external shutdown, and idle timers.
-    #[inline(never)]
     pub fn observe_frame<P: Platform>(
         &mut self,
         kind: PollKind,
@@ -306,7 +304,6 @@ impl App {
         self.apply_poll_result(kind, payload, platform)
     }
 
-    #[inline(never)]
     fn apply_poll_result<P: Platform>(
         &mut self,
         kind: PollKind,
@@ -341,8 +338,9 @@ impl App {
                 Some(ev)
             }
         };
+        let input = self.telemetry.fresh_input();
         if !self.boot_batt_announced {
-            self.maybe_announce_boot_battery();
+            self.maybe_announce_boot_battery(input);
         }
 
         if self.idle_inhibited() {
@@ -351,7 +349,7 @@ impl App {
         }
         match evidence {
             None => {
-                let safe = self.telemetry.fresh_input().allows_parked_actions();
+                let safe = input.allows_parked_actions();
                 let _ = self.idle.observe_imu_slot(pressed, safe);
             }
             Some(ev) => {
@@ -400,15 +398,21 @@ impl App {
         let mode = self.current_idle_mode();
 
         if self.buzz_div.tick() {
-            self.step_buzzer(platform, input, mode, ext_active, sample.pressed);
+            self.step_buzzer(
+                platform,
+                input,
+                Self::buzzer_mode_flags(mode, ext_active, sample.pressed),
+            );
         }
+
+        let current = self.telemetry.current_ref();
 
         let do_headlights = self.headlight_div.tick();
         if do_headlights {
             self.store.tick_debounce_20ms(1);
             let charger_present = self.store.prefs.active_low_charge_sense() && !self.adc.pd2_high;
             self.charge.update(
-                self.telemetry.current_ref(),
+                current,
                 charger_present,
                 self.lighting.battery_soc().is_full(),
                 u16::from(HEADLIGHT_PERIOD_MS),
@@ -424,7 +428,7 @@ impl App {
         if do_headlights || do_pixels {
             let flags = self.lighting_flags(ext_active, input);
             let light_in = LightingInput {
-                telemetry: self.telemetry.current_ref(),
+                telemetry: current,
                 prefs: &self.store.prefs,
                 mode,
                 active_slot: self.menu.active_slot(),
@@ -445,11 +449,7 @@ impl App {
         }
 
         self.bms.tick_heartbeat_ms(1);
-        platform.set_status_led(self.status_led_on(
-            mode,
-            ext_active,
-            self.telemetry.current_ref().is_some(),
-        ));
+        platform.set_status_led(self.status_led_on(mode, ext_active, current.is_some()));
         AppAction::Continue
     }
 
@@ -503,7 +503,11 @@ impl App {
         self.lighting.render(platform, light_in);
 
         if mode != IdleMode::Off {
-            self.step_buzzer(platform, input, mode, ext_active, pressed);
+            self.step_buzzer(
+                platform,
+                input,
+                Self::buzzer_mode_flags(mode, ext_active, pressed),
+            );
             self.bms.tick_heartbeat_ms(dt_ms);
             platform.set_status_led(self.status_led_on(
                 mode,
@@ -518,11 +522,7 @@ impl App {
     }
 
     /// Announce initial battery quartile (`1..=4` pips) once after boot for bar-less boards.
-    fn maybe_announce_boot_battery(&mut self) {
-        if self.boot_batt_announced {
-            return;
-        }
-        let input = self.telemetry.fresh_input();
+    fn maybe_announce_boot_battery(&mut self, input: FreshInput) {
         if input.control_pads().is_none() {
             if self.telemetry.current_ref().is_some() {
                 self.boot_batt_announced = true;
@@ -535,6 +535,22 @@ impl App {
                 self.buzzer.trigger_preset_beeps(battery_pips(pct));
             }
         }
+    }
+
+    #[inline(always)]
+    fn buzzer_mode_flags(mode: IdleMode, ext_active: bool, pressed: bool) -> u8 {
+        let mut flags = match mode {
+            IdleMode::ShuttingDown => BUZZER_MODE_SHUTTING_DOWN,
+            IdleMode::Off => BUZZER_MODE_OFF,
+            IdleMode::Active | IdleMode::Parked | IdleMode::Dozing => 0,
+        };
+        if ext_active {
+            flags |= BUZZER_EXT_ACTIVE;
+        }
+        if pressed {
+            flags |= BUZZER_PRESSED;
+        }
+        flags
     }
 
     #[inline(always)]
@@ -582,17 +598,9 @@ impl App {
             .status_led_steady(self.store.prefs.active_low_charge_sense(), has_telemetry)
     }
 
-    #[inline(never)]
-    fn step_buzzer<P: Platform>(
-        &mut self,
-        platform: &mut P,
-        input: FreshInput,
-        mode: IdleMode,
-        ext_active: bool,
-        pressed: bool,
-    ) {
+    fn step_buzzer<P: Platform>(&mut self, platform: &mut P, input: FreshInput, mode_flags: u8) {
         let mut tone = self.pending_tone.take();
-        if mode == IdleMode::Off {
+        if mode_flags & BUZZER_MODE_OFF != 0 {
             platform.set_buzzer(false);
             return;
         }
@@ -604,9 +612,9 @@ impl App {
             }
         }
         let current = self.telemetry.current_ref();
-        if (ext_active || (mode == IdleMode::ShuttingDown && current.is_some()))
-            && self.phase.is_multiple_of(8)
-        {
+        let ext_active = mode_flags & BUZZER_EXT_ACTIVE != 0;
+        let shutting_down = mode_flags & BUZZER_MODE_SHUTTING_DOWN != 0;
+        if (ext_active || (shutting_down && current.is_some())) && self.phase.is_multiple_of(8) {
             tone = Some(ToneId::Shutdown);
         }
         let duty = if self.store.prefs.enable_duty_alerts() {
@@ -626,7 +634,8 @@ impl App {
             duty_alert_pct: self.store.prefs.duty_alert_pct,
             flywheel_active: self.telemetry.is_flywheel(),
             fault_active: input.fault(),
-            lock_alarm_active: input.locked() && (pressed || !input.pads().is_clear()),
+            lock_alarm_active: input.locked()
+                && (mode_flags & BUZZER_PRESSED != 0 || !input.pads().is_clear()),
             force_unmuted,
             muted: !self.store.prefs.enable_beep(),
             trigger: tone,
@@ -723,16 +732,16 @@ impl App {
             }
             let raw_cue = cue.raw();
             if raw_cue != 0 {
-                const CUE_TONES: [ToneId; 4] = [
-                    ToneId::MenuTick,
-                    ToneId::MenuConfirm,
-                    ToneId::Nack,
-                    ToneId::Ack,
-                ];
                 if raw_cue <= 4 {
                     pips = raw_cue;
                 } else {
-                    self.pending_tone = CUE_TONES.get(usize::from(raw_cue - 5)).copied();
+                    self.pending_tone = match raw_cue {
+                        5 => Some(ToneId::MenuTick),
+                        6 => Some(ToneId::MenuConfirm),
+                        7 => Some(ToneId::Nack),
+                        8 => Some(ToneId::Ack),
+                        _ => None,
+                    };
                 }
             }
         }
