@@ -569,7 +569,7 @@ fn cooperative_1khz_gates_ws2812_on_uart_idle_and_supports_button_menu() {
 }
 
 #[test]
-fn generic_vesc_stationary_supports_local_controls_without_loosening_ota() {
+fn generic_vesc_stationary_supports_local_controls_and_guarded_ota() {
     let mut p = Mock {
         reply: None,
         battery_permille: Some(720),
@@ -591,9 +591,27 @@ fn generic_vesc_stationary_supports_local_controls_without_loosening_ota() {
     );
     assert!(app.telemetry.fresh_input().control_pads().is_some());
     assert!(
-        !app.telemetry.allows_enter_ota(),
-        "generic VESC must still block OTA entry"
+        app.telemetry.allows_enter_ota(),
+        "0-ERPM / <=1 A generic VESC with clear ADC pads allows OTA entry"
     );
+
+    // Pressing a local ADC footpad keeps controls open but blocks OTA entry.
+    app.observe_adc(AdcState {
+        footpads: FootpadState::Left,
+        pd2_high: false,
+    });
+    let (_, kind) = app.next_poll_request();
+    assert_eq!(kind, PollKind::Telemetry);
+    assert_eq!(
+        app.observe_frame(kind, Some(&vesc_still), &mut p),
+        AppAction::Continue
+    );
+    assert!(app.telemetry.fresh_input().control_pads().is_some());
+    assert!(
+        !app.telemetry.allows_enter_ota(),
+        "active local ADC footpad must block VESC OTA entry"
+    );
+    app.observe_adc(AdcState::default());
 
     // Clicking power button toggles lights in standalone VESC mode.
     for _ in 0..5 {

@@ -54,7 +54,98 @@ pub use protocol::{
     MAX_TX_CHUNK, OtaState, UartStatus, handle_command,
 };
 pub use state::BridgeState;
-use state::TxAction;
+use state::{SELECTIVE_VALUES_MASK, TxAction};
+
+const SELECTIVE_VALUES_REPLY_FRAME_LEN: usize = 25;
+
+#[derive(Clone, Copy)]
+struct SelectiveValuesSample {
+    input_current_amps: f32,
+    duty_ratio: f32,
+    erpm: f32,
+    input_volts: f32,
+    battery_fraction: f32,
+    fault_active: bool,
+    fault_wire_code: u8,
+}
+
+fn encode_selective_values_reply_from(
+    sample: SelectiveValuesSample,
+    out: &mut [u8; MAX_TX_CHUNK],
+) -> Option<usize> {
+    if !sample.input_current_amps.is_finite()
+        || !sample.duty_ratio.is_finite()
+        || !sample.erpm.is_finite()
+        || !sample.input_volts.is_finite()
+    {
+        return None;
+    }
+    let frame = out.get_mut(..SELECTIVE_VALUES_REPLY_FRAME_LEN)?;
+    let body = frame.get_mut(2..22)?;
+    let mut writer = vesc_protocol::buffer::BeWriter::new(body);
+    writer
+        .write_u8(vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE)
+        .ok()?;
+    writer.write_u32(SELECTIVE_VALUES_MASK).ok()?;
+    writer
+        .write_i32(vesc_protocol::buffer::saturating_round_f32_to_i32(
+            sample.input_current_amps * 100.0_f32,
+        ))
+        .ok()?;
+    writer
+        .write_i16(vesc_protocol::buffer::saturating_round_f32_to_i16(
+            sample.duty_ratio * 1000.0_f32,
+        ))
+        .ok()?;
+    writer
+        .write_i32(vesc_protocol::buffer::saturating_round_f32_to_i32(
+            sample.erpm,
+        ))
+        .ok()?;
+    writer
+        .write_u16(vesc_protocol::buffer::saturating_round_f32_to_u16(
+            sample.input_volts * 10.0_f32,
+        ))
+        .ok()?;
+    let batt_permille = if sample.battery_fraction.is_finite()
+        && (0.0_f32..=1.0_f32).contains(&sample.battery_fraction)
+    {
+        vesc_protocol::buffer::saturating_round_f32_to_u16(sample.battery_fraction * 1000.0_f32)
+    } else {
+        u16::MAX
+    };
+    writer.write_u16(batt_permille).ok()?;
+    let wire_fault = if sample.fault_active && sample.fault_wire_code == 0 {
+        1
+    } else {
+        sample.fault_wire_code
+    };
+    writer.write_u8(wire_fault).ok()?;
+    if vesc_protocol::seal_short_frame(frame) {
+        Some(SELECTIVE_VALUES_REPLY_FRAME_LEN)
+    } else {
+        None
+    }
+}
+
+fn encode_selective_values_reply(
+    telemetry: vescpkg_rs::FirmwareMotorTelemetry,
+    out: &mut [u8; MAX_TX_CHUNK],
+) -> Option<usize> {
+    let (fault_active, fault_code) = telemetry.firmware_fault().active_and_wire_code();
+    encode_selective_values_reply_from(
+        SelectiveValuesSample {
+            input_current_amps: telemetry.battery_current().as_amps(),
+            duty_ratio: telemetry.duty_cycle().as_ratio(),
+            erpm: telemetry.electrical_speed().as_revolutions_per_minute(),
+            input_volts: telemetry.input_voltage().as_volts(),
+            battery_fraction: telemetry.battery_level().as_fraction(),
+            fault_active,
+            fault_wire_code: fault_code.wire_code(),
+        },
+        out,
+    )
+}
 
 const UART_BAUD_RATE: u32 = 115_200;
 const UART_RX_CHUNK_LEN: usize = 64;
@@ -155,6 +246,17 @@ impl Worker for LcmBridgeWorker {
                 }
                 TxAction::Raw { len } => {
                     if let Some(bytes) = tx_buf.get(..usize::from(len.get()))
+                        && let Ok(written) = uart.write(bytes)
+                    {
+                        let _ = ctx.with_state_mut(|state| {
+                            state.record_tx_bytes(written);
+                        });
+                    }
+                }
+                TxAction::ReplySelectiveValues => {
+                    if let Some(len) =
+                        encode_selective_values_reply(ctx.firmware().telemetry(), &mut tx_buf)
+                        && let Some(bytes) = tx_buf.get(..len)
                         && let Ok(written) = uart.write(bytes)
                     {
                         let _ = ctx.with_state_mut(|state| {
@@ -562,5 +664,72 @@ mod tests {
         let ota = pkg.dispatch_app_data(&[CMD_UPDATE_STATUS]).unwrap();
         assert_eq!(ota.as_bytes().map(<[u8]>::len), Some(12));
         assert!(pkg.stop());
+    }
+
+    #[test]
+    fn selective_values_poll_replies_with_telemetry_and_defers_to_enter_ota() {
+        let mut state = BridgeState::new();
+        let poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+        let mut tx = [0_u8; MAX_TX_CHUNK];
+        let mut offset = 0;
+        assert_eq!(
+            state.process_rx_until_action(&poll, &mut offset, &mut tx),
+            TxAction::ReplySelectiveValues
+        );
+
+        let len = encode_selective_values_reply_from(
+            SelectiveValuesSample {
+                input_current_amps: 0.25,
+                duty_ratio: 0.0,
+                erpm: 0.0,
+                input_volts: 54.6,
+                battery_fraction: 0.72,
+                fault_active: false,
+                fault_wire_code: 0,
+            },
+            &mut tx,
+        )
+        .expect("finite telemetry encodes");
+        assert_eq!(len, SELECTIVE_VALUES_REPLY_FRAME_LEN);
+        let body = vesc_protocol::parse_short_frame(&tx[..len]).expect("valid short frame");
+        assert_eq!(body.len(), 20);
+        assert_eq!(body[0], vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE);
+        assert_eq!(&body[1..5], &SELECTIVE_VALUES_MASK.to_be_bytes());
+        assert_eq!(i32::from_be_bytes(body[5..9].try_into().unwrap()), 25);
+        assert_eq!(i16::from_be_bytes(body[9..11].try_into().unwrap()), 0);
+        assert_eq!(i32::from_be_bytes(body[11..15].try_into().unwrap()), 0);
+        assert_eq!(u16::from_be_bytes(body[15..17].try_into().unwrap()), 546);
+        assert_eq!(u16::from_be_bytes(body[17..19].try_into().unwrap()), 720);
+        assert_eq!(body[19], 0);
+
+        // Non-finite motor telemetry fails closed.
+        assert_eq!(
+            encode_selective_values_reply_from(
+                SelectiveValuesSample {
+                    input_current_amps: f32::NAN,
+                    duty_ratio: 0.0,
+                    erpm: 0.0,
+                    input_volts: 54.6,
+                    battery_fraction: 0.72,
+                    fault_active: false,
+                    fault_wire_code: 0,
+                },
+                &mut tx,
+            ),
+            None
+        );
+
+        // Queued ENTER_OTA takes priority over replying with telemetry.
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+        arm_update_via_commands(&mut state, &update_test_image(9));
+        assert_eq!(
+            handle_command(&mut state, &[CMD_UPDATE_ENTER_OTA], &mut reply),
+            Some(2)
+        );
+        offset = 0;
+        assert!(matches!(
+            state.process_rx_until_action(&poll, &mut offset, &mut tx),
+            TxAction::Raw { len } if usize::from(len.get()) == update::ENTER_OTA_FRAME.len()
+        ));
     }
 }

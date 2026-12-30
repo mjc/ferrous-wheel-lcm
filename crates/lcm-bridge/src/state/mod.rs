@@ -65,7 +65,19 @@ pub(crate) enum TxAction {
     Raw {
         len: NonZeroU8,
     },
+    ReplySelectiveValues,
 }
+
+/// Exact `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`) payload polled by the
+/// universal LCM app (`mask = 0x0001_01B8`).
+pub(crate) const SELECTIVE_VALUES_MASK: u32 = 0x0001_01B8;
+const SELECTIVE_VALUES_REQUEST_PAYLOAD: [u8; 5] = [
+    vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE,
+    0x00,
+    0x01,
+    0x01,
+    0xb8,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UpdateSnapshot {
@@ -154,6 +166,9 @@ impl BridgeState {
             if let TxAction::Raw { .. } = enter {
                 return enter;
             }
+            if payload == SELECTIVE_VALUES_REQUEST_PAYLOAD {
+                return TxAction::ReplySelectiveValues;
+            }
         }
         if let Some(update_event) = lcm_protocol::update::decode_request_payload(payload) {
             return self
@@ -172,7 +187,7 @@ impl BridgeState {
                 self.record_update_sent(generation, page, lcm_protocol::update::RESPONSE_LEN);
                 true
             }
-            TxAction::None | TxAction::Raw { .. } => false,
+            TxAction::None | TxAction::Raw { .. } | TxAction::ReplySelectiveValues => false,
         }
     }
 
@@ -192,7 +207,9 @@ impl BridgeState {
             let action = self.push_rx_byte_deferred(byte, tx_buf);
             match action {
                 TxAction::None => {}
-                TxAction::SendPage { .. } | TxAction::Raw { .. } => return action,
+                TxAction::SendPage { .. }
+                | TxAction::Raw { .. }
+                | TxAction::ReplySelectiveValues => return action,
             }
         }
         TxAction::None

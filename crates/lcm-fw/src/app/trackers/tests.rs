@@ -341,9 +341,9 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     assert_eq!(input.access(), TelemetryAccess::Unsafe);
     assert!(!input.locked());
     assert!(input.fault());
-    // Stationary VESC fallback allows manual shutdown (Missing) while blocking OTA.
+    // Stationary VESC fallback with clear ADC pads allows manual shutdown (Missing) and OTA.
     assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
-    assert!(!tracker.allows_enter_ota());
+    assert!(tracker.allows_enter_ota());
 }
 
 #[test]
@@ -447,7 +447,7 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
     assert_eq!(tracker.current(), None);
     assert!(!tracker.allows_enter_ota());
 
-    // Stationary VESC fallback allows manual shutdown while keeping OTA blocked.
+    // Stationary VESC fallback with clear ADC pads allows manual shutdown and OTA.
     let tx = tracker.request();
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
@@ -455,6 +455,15 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
         ShutdownEvidence::Missing
     );
     assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
+    assert!(tracker.allows_enter_ota());
+
+    // Active local ADC footpad blocks OTA even with 0 ERPM / 0 A VESC telemetry.
+    let tx = tracker.request();
+    assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
+    assert_eq!(
+        tracker.observe_poll_with_adc(Some(&vesc_ok), FootpadState::Left),
+        ShutdownEvidence::Unsafe
+    );
     assert!(!tracker.allows_enter_ota());
 
     // Moving VESC sample (above Motion::Parked threshold) blocks manual shutdown and OTA.
@@ -510,7 +519,8 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
     assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
     assert!(!tracker.allows_enter_ota());
 
-    // Entering VESC fallback and receiving a parked VESC sample allows manual shutdown only.
+    // Entering VESC fallback and receiving a 0-ERPM / <=1 A VESC sample with clear ADC pads
+    // allows manual shutdown and OTA entry, while a subsequent miss blocks OTA again.
     enter_vesc_fallback(&mut tracker);
     let tx = tracker.request();
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
@@ -519,6 +529,9 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
         ShutdownEvidence::Missing
     );
     assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
+    assert!(tracker.allows_enter_ota());
+    let _ = tracker.request();
+    assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
     assert!(!tracker.allows_enter_ota());
 }
 

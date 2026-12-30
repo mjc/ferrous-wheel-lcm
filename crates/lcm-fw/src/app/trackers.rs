@@ -134,16 +134,19 @@ impl TelemetryAccess {
 /// - `0`: Unavailable
 /// - `1..TELEMETRY_STALE_MISSES` (`1..=19`): Cached with miss count
 /// - `20` (`FRESH_UNSAFE`): Fresh, non-stationary / loaded VESC
-/// - `21` (`FRESH_VESC_STILL`): Fresh, strict 0-ERPM / <=1 A generic VESC (local controls only)
-/// - `22..=25` (`FRESH_STATIONARY_BASE + pads.id()`): Fresh, stationary Refloat
+/// - `21` (`FRESH_VESC_STILL`): Fresh, strict 0-ERPM / <=1 A generic VESC with pads pressed
+/// - `22` (`FRESH_VESC_OTA`): Fresh, strict 0-ERPM / <=1 A generic VESC with clear ADC pads
+/// - `23..=26` (`FRESH_STATIONARY_BASE + pads.id()`): Fresh, stationary Refloat
 const FRESH_UNAVAILABLE: u8 = 0;
 const FRESH_UNSAFE: u8 = TELEMETRY_STALE_MISSES;
 const FRESH_VESC_STILL: u8 = FRESH_UNSAFE + 1;
-const FRESH_STATIONARY_BASE: u8 = FRESH_VESC_STILL + 1;
+const FRESH_VESC_OTA: u8 = FRESH_VESC_STILL + 1;
+const FRESH_STATIONARY_BASE: u8 = FRESH_VESC_OTA + 1;
 
 const _: () = {
     assert!(FRESH_VESC_STILL == 21);
-    assert!(FRESH_STATIONARY_BASE == 22);
+    assert!(FRESH_VESC_OTA == 22);
+    assert!(FRESH_STATIONARY_BASE == 23);
     assert!(FootpadState::None.id() == 0);
 };
 
@@ -330,8 +333,12 @@ impl TelemetryTracker {
     }
 
     /// Return whether an OTA control frame may be accepted right now.
+    ///
+    /// Accepts fresh parked Refloat telemetry with clear pads or fresh
+    /// stationary generic VESC telemetry (`0` ERPM, `<= 1 A`) with clear local
+    /// ADC footpads.
     pub(super) fn allows_enter_ota(&self) -> bool {
-        self.freshness == FRESH_STATIONARY_BASE
+        self.freshness.wrapping_sub(FRESH_VESC_OTA) <= 1
     }
 
     /// Decode a dedicated slow-slot `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`)
@@ -368,7 +375,11 @@ impl TelemetryTracker {
                         if telemetry.erpm == 0
                             && telemetry.input_current.as_centiamps().unsigned_abs() <= 100
                         {
-                            freshness = FRESH_VESC_STILL;
+                            freshness = if adc_pads.is_clear() {
+                                FRESH_VESC_OTA
+                            } else {
+                                FRESH_VESC_STILL
+                            };
                         }
                         if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
                             allow_missing = true;
