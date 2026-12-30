@@ -1,8 +1,7 @@
 use super::*;
 
 #[test]
-fn refloat_embedded_relay_is_park_guarded_and_raw_outer_relay_is_ignored() {
-    // Standalone raw `[9]` outer VESC payload must never trigger shutdown.
+fn opaque_refloat_relay_and_raw_outer_payloads_have_no_command_side_effects() {
     let mut p = Mock {
         reply: Some(parked_frame()),
         ..Mock::default()
@@ -18,34 +17,21 @@ fn refloat_embedded_relay_is_park_guarded_and_raw_outer_relay_is_ignored() {
         AppAction::Continue
     );
 
-    // Embedded Refloat relay `[9]` in a parked poll reply triggers Shutdown.
-    p.reply = Some(refloat_frame(
-        lcm_core::RefloatState::FaultStartup,
-        FootpadState::None,
-        0,
-        600,
-        None,
-        &[9],
-    ));
-    assert_eq!(
-        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        AppAction::Shutdown
-    );
-
-    // Embedded Refloat relay `[10]` in a parked poll reply triggers EnterOta.
-    let mut app2 = App::<lcm_core::PintV, false>::new(&mut p);
-    p.reply = Some(refloat_frame(
-        lcm_core::RefloatState::FaultStartup,
-        FootpadState::None,
-        0,
-        600,
-        None,
-        &[10],
-    ));
-    assert_eq!(
-        app2.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        AppAction::EnterOta
-    );
+    // Opaque relay bytes appended to Refloat poll replies are accepted and ignored.
+    for relay in [&[9][..], &[10][..], &[1, 50][..]] {
+        p.reply = Some(refloat_frame(
+            lcm_core::RefloatState::FaultStartup,
+            FootpadState::None,
+            0,
+            600,
+            None,
+            relay,
+        ));
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            AppAction::Continue
+        );
+    }
 }
 #[test]
 fn ota_frame_is_blocked_without_parked_telemetry_except_bench() {
@@ -102,7 +88,7 @@ fn parked_enter_ota_frame_is_accepted_and_riding_frame_is_rejected() {
 }
 
 #[test]
-fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
+fn multi_click_shortcuts_toggle_cycle_mute_and_factory_reset() {
     let mut p = Mock {
         reply: Some(parked_frame()),
         ..Mock::default()
@@ -127,25 +113,6 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
 
     click_sequence(&mut app, &mut p, 3);
     assert!(app.muted);
-
-    click_sequence(&mut app, &mut p, 4);
-    assert!(app.menu.is_active());
-    // Pressing one footpad while stationary must keep the menu open and edit the value.
-    let preset_before = app.store.prefs.headlight_preset;
-    p.reply = Some(refloat_frame(
-        lcm_core::RefloatState::FaultStartup,
-        FootpadState::Right,
-        0,
-        600,
-        None,
-        &[],
-    ));
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    assert!(app.menu.is_active());
-    assert_eq!(app.store.prefs.headlight_preset, preset_before.next());
-    p.reply = Some(parked_frame());
-    click_sequence(&mut app, &mut p, 4);
-    assert!(!app.menu.is_active());
 
     app.store.prefs.enable_beep = false;
     app.store.prefs.personal_color_hue = 73;
@@ -227,7 +194,7 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
 }
 
 #[test]
-fn local_gesture_toggles_headlights_and_opens_menu() {
+fn local_gesture_toggles_headlights() {
     let mut p = Mock {
         reply: Some(parked_frame()),
         ..Mock::default()
@@ -242,16 +209,6 @@ fn local_gesture_toggles_headlights_and_opens_menu() {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
     assert!(!app.store.prefs.enable_headlights);
-    for _ in 0..4 {
-        p.button = true;
-        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-        p.button = false;
-        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    }
-    for _ in 0..crate::input::INTER_CLICK_TICKS {
-        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    }
-    assert!(app.menu.is_active());
 }
 
 #[test]

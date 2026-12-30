@@ -10,8 +10,8 @@ mod trackers;
 use hk32f030m::EepromRegion;
 
 use lcm_core::{
-    BoardProfile, Headlight, LcmBrightness, Motion, anim::BAR_PIXELS, imu::COMM_GET_IMU_DATA_FRAME,
-    prefs::Preferences, relay::RelayCommand,
+    BoardProfile, Headlight, Motion, anim::BAR_PIXELS, imu::COMM_GET_IMU_DATA_FRAME,
+    prefs::Preferences,
 };
 use lcm_protocol::{BENCH_REBOOT_FRAME, update::ENTER_OTA_FRAME};
 use vesc_protocol::parse_short_frame;
@@ -22,7 +22,6 @@ use self::trackers::{FreshInput, ImuTracker, TelemetryTracker};
 use crate::{
     buzzer::{BuzzerEngine, ToneId},
     input::{GestureEvent, GestureRecognizer},
-    menu::{MenuCategory, MenuFeedback, MenuInput, MenuStatus, SettingsMenu},
     power::{IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
 };
 
@@ -89,7 +88,6 @@ pub trait Platform {
 enum Poll {
     Telemetry(ShutdownEvidence),
     Imu,
-    Shutdown,
     EnterOta,
 }
 
@@ -101,7 +99,6 @@ pub struct App<B: BoardProfile, const BENCH_OTA: bool> {
     lighting: Lighting,
     store: PrefsStore,
     gestures: GestureRecognizer,
-    menu: SettingsMenu,
     idle: IdleTimer,
     shutdown: Shutdown,
     buzzer: BuzzerEngine,
@@ -115,15 +112,14 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     #[must_use]
     #[inline(never)]
     pub fn new<P: Platform>(platform: &mut P) -> Self {
-        let (store, curve) = PrefsStore::load(platform);
+        let store = PrefsStore::load(platform);
         Self {
             _board: core::marker::PhantomData,
             telemetry: TelemetryTracker::new(),
             imu: ImuTracker::new(),
-            lighting: Lighting::new(curve),
+            lighting: Lighting::new(),
             store,
             gestures: GestureRecognizer::new(),
-            menu: SettingsMenu::new(),
             idle: IdleTimer::new(),
             shutdown: Shutdown::default(),
             buzzer: BuzzerEngine::new(),
@@ -145,7 +141,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 self.store.flush(platform);
                 return AppAction::EnterOta;
             }
-            Poll::Shutdown => return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS),
             Poll::Imu => {
                 self.shutdown.observe_button_without_poll(pressed);
                 None
@@ -164,8 +159,8 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             Some(sample) => self.idle.update(pressed, sample),
         };
         let gesture = self.gestures.sample(pressed).event;
-        let (tone, menu_status) = self.handle_gestures_and_menu(gesture, input);
-        self.render(platform, input, mode, menu_status, tone);
+        let tone = self.handle_gestures(gesture, input);
+        self.render(platform, input, mode, tone);
         if mode == IdleMode::Off && evidence == Some(ShutdownEvidence::Parked) {
             return self.shutdown_outputs(platform, 80);
         }
@@ -204,14 +199,11 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             self.imu.observe(payload);
             return Poll::Imu;
         }
-        let (evidence, command) = self.telemetry.observe_poll(payload);
+        let evidence = self.telemetry.observe_poll(payload);
         if let Some(sample) = self.telemetry.fresh_current() {
             self.lighting.observe_sample(B::BOARD, sample);
         }
-        match command {
-            Some(command) => self.apply_relay(command, evidence),
-            None => Poll::Telemetry(evidence),
-        }
+        Poll::Telemetry(evidence)
     }
 
     #[inline(never)]
@@ -220,7 +212,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         platform: &mut impl Platform,
         input: FreshInput,
         mode: IdleMode,
-        menu_status: MenuStatus,
         mut tone: Option<ToneId>,
     ) {
         let safe = input.access.allows_parked_actions();
@@ -231,7 +222,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 telemetry: current,
                 prefs: &self.store.prefs,
                 mode,
-                menu_status,
                 safe,
                 imu_lifted: self.imu.lifted(),
                 imu_rolled_on_side: self.imu.rolled_on_side(),
@@ -272,7 +262,8 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     }
 
     fn shutdown_outputs<P: Platform>(&mut self, platform: &mut P, chirp_ms: u32) -> AppAction {
-        platform.show_pixels(&[[0; 3]; BAR_PIXELS]);
+        let blank = [[0; 3]; BAR_PIXELS];
+        platform.show_pixels(&blank);
         platform.set_headlights(Headlight::OFF);
         platform.set_buzzer(true);
         platform.delay_ms(chirp_ms);
@@ -281,100 +272,44 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         AppAction::Shutdown
     }
 
-    fn handle_gestures_and_menu(
+    fn handle_gestures(
         &mut self,
         gesture: Option<GestureEvent>,
         input: FreshInput,
-    ) -> (Option<ToneId>, MenuStatus) {
+    ) -> Option<ToneId> {
         let safe = input.access.allows_parked_actions();
-        let stationary_pads = input.access.stationary_pads();
-        let mut tone = None;
-        let mut menu_status = MenuStatus::Closed;
         match gesture {
             Some(
                 GestureEvent::SingleClick
                 | GestureEvent::DoubleClick
                 | GestureEvent::TripleClick
-                | GestureEvent::QuadClick
                 | GestureEvent::PentaClick,
-            ) if input.locked => {
-                tone = Some(ToneId::LockInhibited);
-            }
-            Some(GestureEvent::SingleClick) if safe && !self.menu.is_active() => {
+            ) if input.locked => Some(ToneId::LockInhibited),
+            Some(GestureEvent::SingleClick) if safe => {
                 self.toggle_headlights();
-                tone = Some(ToneId::Ack);
+                Some(ToneId::Ack)
             }
             Some(GestureEvent::DoubleClick) if safe => {
                 self.cycle_preset();
+                None
             }
             Some(GestureEvent::TripleClick) => {
                 self.muted = !self.muted;
-                tone = Some(if self.muted {
+                Some(if self.muted {
                     ToneId::MuteOn
                 } else {
                     ToneId::MuteOff
-                });
-            }
-            Some(GestureEvent::QuadClick) if stationary_pads.is_some() => {
-                if self.menu.is_active() {
-                    self.menu.close();
-                } else {
-                    let _ = self.menu.update(
-                        &mut self.store.prefs,
-                        MenuInput {
-                            click: true,
-                            stationary_pads,
-                        },
-                    );
-                }
+                })
             }
             Some(GestureEvent::PentaClick) if safe => {
                 self.reset_preferences();
-                tone = Some(ToneId::FactoryReset);
+                Some(ToneId::FactoryReset)
             }
             Some(
-                GestureEvent::SingleClick
-                | GestureEvent::DoubleClick
-                | GestureEvent::QuadClick
-                | GestureEvent::PentaClick
-                | GestureEvent::LongHoldTick,
+                GestureEvent::SingleClick | GestureEvent::DoubleClick | GestureEvent::PentaClick,
             )
-            | None => {}
+            | None => None,
         }
-        if self.menu.is_active() {
-            let out = self.menu.update(
-                &mut self.store.prefs,
-                MenuInput {
-                    click: gesture == Some(GestureEvent::SingleClick),
-                    stationary_pads,
-                },
-            );
-            menu_status = out.status;
-            if out.dirty {
-                self.store.mark_dirty();
-                let brightness_changed = match out.status {
-                    MenuStatus::Open {
-                        category: MenuCategory::HeadlightPreset | MenuCategory::StatusBrightness,
-                        ..
-                    } => true,
-                    MenuStatus::Closed | MenuStatus::Open { .. } => false,
-                };
-                if brightness_changed {
-                    let pct = self.store.prefs.headlight_preset.percent();
-                    self.lighting.set_local_brightness(LcmBrightness::new(
-                        pct,
-                        pct,
-                        self.store.prefs.status_brightness,
-                    ));
-                }
-            }
-            tone = match out.feedback {
-                Some(MenuFeedback::Enter | MenuFeedback::Tick) => Some(ToneId::MenuTick),
-                Some(MenuFeedback::Confirm) => Some(ToneId::MenuConfirm),
-                Some(MenuFeedback::Exit) | None => tone,
-            };
-        }
-        (tone, menu_status)
     }
 
     fn cycle_preset(&mut self) {
@@ -393,52 +328,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     fn reset_preferences(&mut self) {
         self.store.prefs = Preferences::defaults();
         self.store.mark_dirty();
-    }
-
-    #[inline(never)]
-    fn apply_relay(&mut self, command: RelayCommand, evidence: ShutdownEvidence) -> Poll {
-        let safe = evidence == ShutdownEvidence::Parked;
-        match command {
-            RelayCommand::SetHeadlightBrightness(v) => {
-                self.store.prefs.headlight_brightness = v;
-                self.lighting.set_local_brightness(LcmBrightness::new(
-                    v,
-                    v,
-                    self.store.prefs.status_brightness,
-                ));
-                self.store.mark_dirty();
-            }
-            RelayCommand::SetStatusBrightness(v) => {
-                self.store.prefs.status_brightness = v;
-                let pct = self.store.prefs.headlight_preset.percent();
-                self.lighting
-                    .set_local_brightness(LcmBrightness::new(pct, pct, v));
-                self.store.mark_dirty();
-            }
-            RelayCommand::ToggleHeadlights => {
-                self.toggle_headlights();
-            }
-            RelayCommand::CyclePreset => {
-                self.cycle_preset();
-            }
-            RelayCommand::SetMute(v) => self.muted = v,
-            RelayCommand::ToggleMute => self.muted = !self.muted,
-            RelayCommand::SetAnimation { slot, effect } => {
-                self.store.prefs.set_animation(slot, effect);
-                self.store.mark_dirty();
-            }
-            RelayCommand::SetPersonalColor(v) => {
-                self.store.prefs.personal_color_hue = v;
-                self.store.mark_dirty();
-            }
-            RelayCommand::RemoteShutdown if safe => return Poll::Shutdown,
-            RelayCommand::EnterOta if safe => return Poll::EnterOta,
-            RelayCommand::FactoryReset if safe => {
-                self.reset_preferences();
-            }
-            RelayCommand::RemoteShutdown | RelayCommand::EnterOta | RelayCommand::FactoryReset => {}
-        }
-        Poll::Telemetry(evidence)
     }
 }
 

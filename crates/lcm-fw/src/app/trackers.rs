@@ -3,9 +3,8 @@
 use core::num::NonZeroU8;
 
 use lcm_core::{
-    Board, FootpadState, Link, Source, Telemetry,
+    Board, Link, Source, Telemetry,
     imu::{ImuOrientation, ImuSample},
-    relay::RelayCommand,
 };
 
 // Count failed requests of each kind, independently of the frame cadence.
@@ -19,43 +18,35 @@ const _: () = {
     assert!(IMU_STALE_MISSES >= 2);
 };
 
-/// Fresh telemetry legality for parked shortcuts, idle display, and menu navigation.
+/// Fresh telemetry legality for parked shortcuts and idle display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TelemetryAccess {
-    /// Missing, stale, VESC fallback, or non-stationary Refloat reading.
+    /// Missing, stale, VESC fallback, or non-parked Refloat reading.
     Unsafe,
-    /// A fresh, stationary sample carries the original contact state.
-    Stationary(FootpadState),
+    /// Fresh, stationary Refloat reading with clear footpads.
+    Parked,
 }
 
 impl TelemetryAccess {
     const fn classify(telemetry: Telemetry) -> Self {
-        if telemetry.is_stationary_for_menu() {
-            Self::Stationary(telemetry.pads)
+        if telemetry.is_safe_parked_for_shutdown() {
+            Self::Parked
         } else {
             Self::Unsafe
         }
     }
 
-    pub(super) const fn stationary_pads(self) -> Option<FootpadState> {
-        match self {
-            Self::Stationary(pads) => Some(pads),
-            Self::Unsafe => None,
-        }
-    }
-
     pub(super) const fn allows_parked_actions(self) -> bool {
         match self {
-            Self::Stationary(pads) => pads.is_clear(),
+            Self::Parked => true,
             Self::Unsafe => false,
         }
     }
 
     const fn shutdown_evidence(self) -> ShutdownEvidence {
-        if self.allows_parked_actions() {
-            ShutdownEvidence::Parked
-        } else {
-            ShutdownEvidence::Unsafe
+        match self {
+            Self::Parked => ShutdownEvidence::Parked,
+            Self::Unsafe => ShutdownEvidence::Unsafe,
         }
     }
 }
@@ -218,13 +209,10 @@ impl TelemetryTracker {
         }
     }
 
-    /// Ingest one non-IMU poll payload, returning shutdown evidence and any relay command.
-    pub(super) fn observe_poll(
-        &mut self,
-        payload: Option<&[u8]>,
-    ) -> (ShutdownEvidence, Option<RelayCommand>) {
-        match payload.map(|p| self.link.receive_body_with_relay(p)) {
-            Some(Ok(Some((telemetry, relay)))) => {
+    /// Ingest one non-IMU poll payload, returning shutdown evidence.
+    pub(super) fn observe_poll(&mut self, payload: Option<&[u8]>) -> ShutdownEvidence {
+        match payload.map(|p| self.link.receive_body(p)) {
+            Some(Ok(Some(telemetry))) => {
                 let access = TelemetryAccess::classify(telemetry);
                 let vesc_parked = telemetry.is_stationary_vesc_for_shutdown();
                 let evidence = if vesc_parked {
@@ -235,12 +223,12 @@ impl TelemetryTracker {
                 self.current = Some(telemetry);
                 self.freshness = SampleFreshness::Fresh(access);
                 self.guard = SafetyGuard::from_fresh(access, vesc_parked);
-                (evidence, relay)
+                evidence
             }
             Some(Ok(None)) => {
                 self.current = None;
                 self.freshness = SampleFreshness::Unavailable;
-                (self.missing_evidence(), None)
+                self.missing_evidence()
             }
             Some(Err(_)) | None => {
                 match self.freshness {
@@ -256,7 +244,7 @@ impl TelemetryTracker {
                     },
                     SampleFreshness::Unavailable => {}
                 }
-                (self.missing_evidence(), None)
+                self.missing_evidence()
             }
         }
     }

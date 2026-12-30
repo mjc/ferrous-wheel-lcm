@@ -20,12 +20,8 @@ pub enum GestureEvent {
     DoubleClick,
     /// Three short clicks: toggle buzzer mute.
     TripleClick,
-    /// Four short clicks: enter or exit the parked settings menu.
-    QuadClick,
     /// Five short clicks: request a parked factory reset.
     PentaClick,
-    /// The button crossed the long-hold threshold while still pressed.
-    LongHoldTick,
 }
 
 /// Result of sampling the active-low button (already normalized to pressed=true).
@@ -109,7 +105,6 @@ impl GestureRecognizer {
                 if pressed {
                     let next = ticks.saturating_add(1);
                     if next >= LONG_HOLD_TICKS {
-                        event = Some(GestureEvent::LongHoldTick);
                         self.state = State::Held;
                     } else {
                         self.state = State::Pressed {
@@ -135,11 +130,6 @@ impl GestureRecognizer {
         }
         GestureSample { pressed, event }
     }
-
-    /// Forget a pending click sequence and wait for a fresh release.
-    pub fn reset(&mut self) {
-        self.state = State::WaitRelease;
-    }
 }
 
 const fn click_event(clicks: u8) -> Option<GestureEvent> {
@@ -147,7 +137,6 @@ const fn click_event(clicks: u8) -> Option<GestureEvent> {
         1 => Some(GestureEvent::SingleClick),
         2 => Some(GestureEvent::DoubleClick),
         3 => Some(GestureEvent::TripleClick),
-        4 => Some(GestureEvent::QuadClick),
         5 => Some(GestureEvent::PentaClick),
         _ => None,
     }
@@ -179,13 +168,13 @@ mod tests {
         assert_eq!(finish(&mut g), Some(GestureEvent::SingleClick));
     }
     #[test]
-    fn recognizes_one_through_five_clicks() {
+    fn recognizes_configured_click_counts() {
         let expected = [
-            GestureEvent::SingleClick,
-            GestureEvent::DoubleClick,
-            GestureEvent::TripleClick,
-            GestureEvent::QuadClick,
-            GestureEvent::PentaClick,
+            Some(GestureEvent::SingleClick),
+            Some(GestureEvent::DoubleClick),
+            Some(GestureEvent::TripleClick),
+            None,
+            Some(GestureEvent::PentaClick),
         ];
         for (count, event) in (1_u8..=5).zip(expected) {
             let mut g = GestureRecognizer::new();
@@ -193,7 +182,7 @@ mod tests {
             for _ in 0..count {
                 click(&mut g);
             }
-            assert_eq!(finish(&mut g), Some(event));
+            assert_eq!(finish(&mut g), event);
         }
     }
     #[test]
@@ -208,25 +197,14 @@ mod tests {
         assert_eq!(finish(&mut g), Some(GestureEvent::DoubleClick));
     }
     #[test]
-    fn hold_emits_once_and_never_becomes_click() {
+    fn hold_never_becomes_click() {
         let mut g = GestureRecognizer::new();
         let _ = g.sample(false);
-        let mut events = 0;
         for _ in 0..LONG_HOLD_TICKS + 3 {
-            if g.sample(true).event == Some(GestureEvent::LongHoldTick) {
-                events += 1;
-            }
+            assert_eq!(g.sample(true).event, None);
         }
-        assert_eq!(events, 1);
         let _ = g.sample(false);
         assert_eq!(finish(&mut g), None);
-    }
-    #[test]
-    fn reset_requires_release_again() {
-        let mut g = GestureRecognizer::new();
-        g.reset();
-        assert_eq!(g.sample(true).event, None);
-        assert_eq!(g.sample(false).event, None);
     }
 
     #[test]

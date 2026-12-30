@@ -53,42 +53,28 @@ impl Effect {
     /// Return the next effect, wrapping from the last to the first.
     #[must_use]
     pub const fn next(self) -> Self {
-        match self {
-            Self::Off => Self::Solid,
-            Self::Solid => Self::Battery,
-            Self::Battery => Self::KnightRider,
-            Self::KnightRider => Self::Fire,
-            Self::Fire => Self::Rainbow,
-            Self::Rainbow => Self::Breathe,
-            Self::Breathe => Self::Expand,
-            Self::Expand => Self::Implode,
-            Self::Implode => Self::Sparkle,
-            Self::Sparkle => Self::Comet,
-            Self::Comet => Self::Police,
-            Self::Police => Self::Wave,
-            Self::Wave => Self::Classic,
-            Self::Classic => Self::Off,
+        let next_id = if self.id() + 1 >= Self::COUNT {
+            0
+        } else {
+            self.id() + 1
+        };
+        match Self::from_wire_id(next_id) {
+            Some(effect) => effect,
+            None => Self::Off,
         }
     }
 
     /// Return the previous effect, wrapping from the first to the last.
     #[must_use]
     pub const fn prev(self) -> Self {
-        match self {
-            Self::Off => Self::Classic,
-            Self::Solid => Self::Off,
-            Self::Battery => Self::Solid,
-            Self::KnightRider => Self::Battery,
-            Self::Fire => Self::KnightRider,
-            Self::Rainbow => Self::Fire,
-            Self::Breathe => Self::Rainbow,
-            Self::Expand => Self::Breathe,
-            Self::Implode => Self::Expand,
-            Self::Sparkle => Self::Implode,
-            Self::Comet => Self::Sparkle,
-            Self::Police => Self::Comet,
-            Self::Wave => Self::Police,
-            Self::Classic => Self::Wave,
+        let prev_id = if self.id() == 0 {
+            Self::COUNT - 1
+        } else {
+            self.id() - 1
+        };
+        match Self::from_wire_id(prev_id) {
+            Some(effect) => effect,
+            None => Self::Off,
         }
     }
 }
@@ -269,17 +255,6 @@ impl Animator {
         }
     }
 
-    /// Render the classic flywheel spinner.
-    pub fn render_flywheel(
-        &mut self,
-        phase: u8,
-        intensity: u8,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        self.phase = phase;
-        self.render_effect(Effect::Comet, phase, intensity, pixels);
-    }
-
     /// Render a pulsing charging progress bar, selecting green, amber, or red by charge.
     pub fn render_charging(
         &mut self,
@@ -339,20 +314,6 @@ impl Animator {
         fill_bar(pixels, count, [intensity; 3]);
     }
 
-    /// Render a compact category/value marker for the local configuration menu.
-    pub fn render_menu_bar(
-        &mut self,
-        category: u8,
-        value: crate::Percent,
-        hue: u8,
-        intensity: u8,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        let count = ceil_div_by_10(value.get());
-        let color = hsv_to_rgb(hue.wrapping_add(category.wrapping_mul(32)), intensity);
-        fill_bar(pixels, count, color);
-    }
-
     /// Render a red critical-battery pulse.
     pub fn render_critical_battery_pulse(
         &mut self,
@@ -362,28 +323,5 @@ impl Animator {
     ) {
         let pulse = scale_u8(intensity, tri_wave(phase));
         solid_bar(pixels, [pulse, 0, 0]);
-    }
-
-    /// Render a startup or shutdown sweep with progress clamped to `0..=100`.
-    pub fn render_boot_or_shutdown(
-        &mut self,
-        effect: Effect,
-        progress: crate::Percent,
-        hue: u8,
-        intensity: u8,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        let count = ceil_div_by_10(progress.get());
-        let color = hsv_to_rgb(hue, intensity);
-        match effect {
-            Effect::Off => solid_bar(pixels, [0; 3]),
-            Effect::Implode => {
-                let start = BAR_PIXELS.saturating_sub(usize::from(count));
-                for (i, pixel) in pixels.iter_mut().enumerate() {
-                    *pixel = if i >= start { color } else { [0; 3] };
-                }
-            }
-            _ => fill_bar(pixels, count, color),
-        }
     }
 }

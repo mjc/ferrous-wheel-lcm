@@ -1,7 +1,6 @@
-//! Mirrored preference records and the optional battery curve.
+//! Mirrored preference records.
 
 use hk32f030m::EepromRegion;
-use lcm_core::battery::CustomCurve;
 use lcm_core::prefs::{PREFS_BYTES, Preferences};
 
 use super::Platform;
@@ -10,11 +9,9 @@ pub(super) const MAX_WRITE_ATTEMPTS: u8 = 3;
 type Record = EepromRegion<PREFS_BYTES>;
 const PRIMARY: Record = Record::try_new(0).unwrap();
 const BACKUP: Record = Record::try_new(64).unwrap();
-const CURVE: EepromRegion<{ CustomCurve::SERIALIZED_LEN }> = EepromRegion::try_new(128).unwrap();
 
 const _: () = {
     assert!(PRIMARY.range().end <= BACKUP.range().start);
-    assert!(BACKUP.range().end <= CURVE.range().start);
 };
 
 pub(super) struct PrefsStore {
@@ -25,7 +22,7 @@ pub(super) struct PrefsStore {
 }
 
 impl PrefsStore {
-    pub(super) fn load(platform: &mut impl Platform) -> (Self, Option<CustomCurve>) {
+    pub(super) fn load(platform: &mut impl Platform) -> Self {
         let mut store = Self {
             prefs: Preferences::defaults(),
             order: [BACKUP, PRIMARY],
@@ -41,10 +38,7 @@ impl PrefsStore {
                 break;
             }
         }
-        let curve = platform
-            .read_eeprom(CURVE)
-            .and_then(|raw| CustomCurve::decode(&raw));
-        (store, curve)
+        store
     }
 
     pub(super) fn mark_dirty(&mut self) {

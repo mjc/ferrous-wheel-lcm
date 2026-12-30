@@ -20,7 +20,7 @@ fn preview_and_output_paths_drive_buzzer_led_and_refloat_charging_display() {
         app.store.prefs.duty_alert_pct,
         false,
         false,
-        Some(ToneId::Startup),
+        Some(ToneId::MuteOn),
     );
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert!(p.pixels.iter().any(|pixel| *pixel != [0; 3]));
@@ -150,51 +150,10 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
 }
 
 #[test]
-fn status_bar_uses_battery_estimator_and_custom_curve_instead_of_raw_voltage() {
-    // Custom 15S curve shifted far below built-in VTC6 so raw voltage and
-    // CustomCurve disagree visibly on the ordinary status bar.
-    let curve = lcm_core::battery::CustomCurve::try_new(
-        15,
-        [3200, 3300, 3400, 3500, 3600, 3700, 3800, 3900, 4000, 4200],
-    )
-    .unwrap();
+fn status_bar_uses_battery_estimator_instead_of_raw_voltage() {
     let prefs = Preferences::defaults();
-    let mut telemetry = safe_telemetry();
-    telemetry.decivolts = lcm_core::Decivolts::try_new(560).unwrap();
-
-    // First verify CustomCurve drives the ordinary parked status bar.
     let mut p = Mock::default();
-    let mut lighting = super::super::lighting::Lighting::new(Some(curve));
-    lighting.observe_sample(Board::PintV, telemetry);
-    lighting.render(
-        &mut p,
-        super::super::lighting::LightingInput {
-            telemetry: Some(telemetry),
-            prefs: &prefs,
-            mode: IdleMode::Active,
-            menu_status: MenuStatus::Closed,
-            safe: true,
-            imu_lifted: false,
-            imu_rolled_on_side: false,
-            tick: 1,
-        },
-    );
-    let mut expected_custom = [[0; 3]; lcm_core::anim::BAR_PIXELS];
-    let custom_pct = lcm_core::battery::BatteryEstimator::default()
-        .update(
-            Board::PintV,
-            telemetry.decivolts,
-            lcm_core::CentiampCurrent::ZERO,
-            Some(&curve),
-        )
-        .percent;
-    Display::status_bar_for_percent(custom_pct, &telemetry, &mut expected_custom);
-    let mut raw_builtin = [[0; 3]; lcm_core::anim::BAR_PIXELS];
-    Display::status_bar(Board::PintV, &telemetry, &mut raw_builtin);
-    assert_ne!(expected_custom, raw_builtin);
-    assert_eq!(p.pixels, expected_custom);
-
-    // Next verify IR-compensated riding voltage drives the status bar when raw
+    // Verify IR-compensated riding voltage drives the status bar when raw
     // terminal voltage would sit in a different zone.
     let mut sagged = safe_telemetry();
     sagged.source = Source::Refloat {
@@ -210,7 +169,7 @@ fn status_bar_uses_battery_estimator_and_custom_curve_instead_of_raw_voltage() {
     sagged.input_current = lcm_core::CentiampCurrent::from_centiamps(1500);
     let mut ride_prefs = prefs;
     ride_prefs.set_animation(AnimSlot::Ride, Effect::Battery);
-    let mut sag_lighting = super::super::lighting::Lighting::new(None);
+    let mut sag_lighting = super::super::lighting::Lighting::new();
     sag_lighting.observe_sample(Board::PintV, sagged);
     sag_lighting.render(
         &mut p,
@@ -218,7 +177,6 @@ fn status_bar_uses_battery_estimator_and_custom_curve_instead_of_raw_voltage() {
             telemetry: Some(sagged),
             prefs: &ride_prefs,
             mode: IdleMode::Active,
-            menu_status: MenuStatus::Closed,
             safe: false,
             imu_lifted: false,
             imu_rolled_on_side: false,
@@ -226,7 +184,7 @@ fn status_bar_uses_battery_estimator_and_custom_curve_instead_of_raw_voltage() {
         },
     );
     let compensated = lcm_core::battery::BatteryEstimator::default()
-        .update(Board::PintV, sagged.decivolts, sagged.input_current, None)
+        .update(Board::PintV, sagged.decivolts, sagged.input_current)
         .percent;
     let mut expected_compensated = [[0; 3]; lcm_core::anim::BAR_PIXELS];
     Display::status_bar_for_percent(compensated, &sagged, &mut expected_compensated);
@@ -278,44 +236,6 @@ fn only_new_samples_advance_the_battery_bar_across_tick_wrap() {
         p.pixels, bar,
         "an identical new voltage must still advance the filter"
     );
-}
-
-#[test]
-fn same_frame_embedded_relay_overrides_fresh_remote_brightness() {
-    let remote = LcmBrightness::new(
-        Percent::try_new(80).unwrap(),
-        Percent::try_new(70).unwrap(),
-        Percent::try_new(40).unwrap(),
-    );
-    let mut p = Mock {
-        reply: Some(refloat_frame(
-            lcm_core::RefloatState::FaultStartup,
-            FootpadState::None,
-            0,
-            600,
-            Some(remote),
-            &[1, 50], // SetHeadlightBrightness(50)
-        )),
-        ..Mock::default()
-    };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
-    let default_status = app.store.prefs.status_brightness;
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    assert_eq!(app.lighting.baseline(), Some(remote));
-    let expected_override = LcmBrightness::new(
-        Percent::try_new(50).unwrap(),
-        Percent::try_new(50).unwrap(),
-        default_status,
-    );
-    assert_eq!(app.lighting.brightness(), Some(expected_override));
-
-    // Misses preserve the local override.
-    p.reply = None;
-    for _ in 0..5 {
-        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-        assert_eq!(app.lighting.baseline(), Some(remote));
-        assert_eq!(app.lighting.brightness(), Some(expected_override));
-    }
 }
 
 #[test]

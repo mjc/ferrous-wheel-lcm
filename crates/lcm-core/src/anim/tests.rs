@@ -81,21 +81,6 @@ fn remaining_overrides_render_the_requested_ranges() {
     let mut p = [[0; 3]; BAR_PIXELS];
     a.render_lock_breathe(255, &mut p);
     assert_eq!(a.phase(), 1);
-    a.render_flywheel(64, 200, &mut p);
-    assert_eq!(a.phase(), 65);
-    a.render_menu_bar(2, crate::Percent::MAX, 0, 100, &mut p);
-    assert!(p.iter().all(|pixel| *pixel != [0; 3]));
-    a.render_boot_or_shutdown(
-        Effect::Implode,
-        crate::Percent::try_new(30).unwrap(),
-        0,
-        80,
-        &mut p,
-    );
-    assert_eq!(p.iter().filter(|pixel| **pixel != [0; 3]).count(), 3);
-    assert!(p[..7].iter().all(|pixel| *pixel == [0; 3]));
-    a.render_boot_or_shutdown(Effect::Off, crate::Percent::MAX, 0, 80, &mut p);
-    assert_eq!(p, [[0; 3]; BAR_PIXELS]);
 }
 
 #[test]

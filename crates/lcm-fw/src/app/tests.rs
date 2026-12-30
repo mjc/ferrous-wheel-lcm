@@ -8,7 +8,7 @@ use core::num::NonZeroU8;
 use lcm_core::anim::{Animator, Effect};
 use lcm_core::battery::BatteryEstimator;
 use lcm_core::prefs::{AnimSlot, PREFS_BYTES};
-use lcm_core::{Board, Display, FootpadState, Percent, Source, Telemetry};
+use lcm_core::{Board, Display, FootpadState, LcmBrightness, Percent, Source, Telemetry};
 use refloat_protocol::{
     LcmExtension, LcmFlags, LcmPollReply, LcmSample, Relay, encode_lcm_poll_reply_frame_into,
 };

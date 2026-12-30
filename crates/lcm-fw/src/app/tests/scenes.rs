@@ -30,19 +30,6 @@ fn fault_frame(fault: u8) -> [u8; 24] {
     frame(&payload)
 }
 
-fn handtest_frame(pads: FootpadState) -> [u8; 24] {
-    let mut payload = [0u8; 12];
-    payload[0] = 36;
-    payload[1] = 101;
-    payload[2] = 24;
-    payload[3] =
-        (lcm_core::RefloatState::FaultStartup.as_u8() & 0x0f) | ((pads.id() & 0x03) << 4) | 0x80;
-    let v = 600i16.to_be_bytes();
-    payload[10] = v[0];
-    payload[11] = v[1];
-    frame(&payload)
-}
-
 fn charging_frame(decivolts: u16) -> [u8; 24] {
     refloat_frame(
         lcm_core::RefloatState::Charging,
@@ -243,7 +230,6 @@ fn display_scene_precedence_and_override_state_advancement() {
             Board::PintV,
             lcm_core::Decivolts::try_new(460).unwrap(),
             lcm_core::CentiampCurrent::ZERO,
-            None,
         )
     };
     ref_anim.render_critical_battery_pulse(
@@ -302,20 +288,8 @@ fn display_scene_precedence_and_override_state_advancement() {
     ref_anim.render_handtest(FootpadState::Left, 255, &mut expected);
     assert_eq!(p.pixels, expected, "Handtest must beat Fault");
 
-    // Handtest closes the menu via App::step's parked guard, then shows handtest.
-    let mut m_app = App::<lcm_core::PintV, false>::new(&mut p);
-    m_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
-    p.reply = Some(parked_frame());
-    click_sequence(&mut m_app, &mut p, 4);
-    assert!(m_app.menu.is_active());
-    p.reply = Some(handtest_frame(FootpadState::Right));
-    let _ = m_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    assert!(!m_app.menu.is_active());
-    ref_anim.render_handtest(FootpadState::Right, 255, &mut expected);
-    assert_eq!(p.pixels, expected, "Handtest must close menu and render");
-
-    // Verify Lighting's direct overlay precedence: ShutdownFlash > Menu > Handtest > Fault.
-    let mut direct_lighting = Lighting::new(None);
+    // Verify Lighting's direct overlay precedence: ShutdownFlash > Handtest > Fault.
+    let mut direct_lighting = Lighting::new();
     let mut ht_fault_sample = safe_telemetry();
     ht_fault_sample.source = Source::Refloat {
         state: lcm_core::RefloatState::FaultStartup,
@@ -324,10 +298,6 @@ fn display_scene_precedence_and_override_state_advancement() {
     };
     ht_fault_sample.pads = FootpadState::Right;
     ht_fault_sample.fault = NonZeroU8::new(3);
-    let menu_open = MenuStatus::Open {
-        category: MenuCategory::StatusBrightness,
-        value: Percent::try_new(60).unwrap(),
-    };
     let direct_prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     direct_lighting.observe_sample(Board::PintV, ht_fault_sample);
     direct_lighting.render(
@@ -336,21 +306,14 @@ fn display_scene_precedence_and_override_state_advancement() {
             telemetry: Some(ht_fault_sample),
             prefs: &direct_prefs,
             mode: IdleMode::Active,
-            menu_status: menu_open,
             safe: true,
             imu_lifted: false,
             imu_rolled_on_side: false,
             tick: 2,
         },
     );
-    ref_anim.render_menu_bar(
-        MenuCategory::StatusBrightness.index(),
-        Percent::try_new(60).unwrap(),
-        direct_prefs.personal_color_hue,
-        255,
-        &mut expected,
-    );
-    assert_eq!(p.pixels, expected, "Menu must beat Handtest and Fault");
+    ref_anim.render_handtest(FootpadState::Right, 255, &mut expected);
+    assert_eq!(p.pixels, expected, "Handtest must beat Fault");
 
     direct_lighting.render(
         &mut p,
@@ -358,7 +321,6 @@ fn display_scene_precedence_and_override_state_advancement() {
             telemetry: Some(ht_fault_sample),
             prefs: &direct_prefs,
             mode: IdleMode::ShuttingDown,
-            menu_status: menu_open,
             safe: true,
             imu_lifted: false,
             imu_rolled_on_side: false,
@@ -368,7 +330,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     assert_eq!(
         p.pixels,
         [[255, 0, 0]; BAR_PIXELS],
-        "ShutdownFlash must beat Menu, Handtest, and Fault when tick & 4 == 0"
+        "ShutdownFlash must beat Handtest and Fault when tick & 4 == 0"
     );
 
     // Verify Fault overlay over Rainbow still advances animator phase.

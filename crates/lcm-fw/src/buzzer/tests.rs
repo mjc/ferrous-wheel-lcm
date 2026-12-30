@@ -57,7 +57,6 @@ fn noncritical_tones_obey_mute_but_fault_overrides_it() {
         true,
         Some(ToneId::Ack)
     ));
-    b.stop();
     assert!(b.step(
         0,
         DutyAlertThreshold::try_new(85).unwrap(),

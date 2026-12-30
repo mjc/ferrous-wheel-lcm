@@ -1,6 +1,6 @@
 //! Compact persistent lighting preferences encoded with `vesc-protocol` cursors.
 
-use vesc_protocol::{BeReader, buffer::flag_if, crc16, wire_enum};
+use vesc_protocol::{buffer::flag_if, crc16, wire_enum};
 
 use crate::Percent;
 use crate::anim::Effect;
@@ -207,28 +207,41 @@ impl Preferences {
     /// Decode a record, rejecting unknown versions, invalid animation values, or bad CRC.
     #[must_use]
     pub fn decode(raw: &[u8; PREFS_BYTES]) -> Option<Self> {
-        let (body, crc_tail) = raw.split_at(PREFS_BYTES - 2);
-        let mut crc_reader = BeReader::new(crc_tail);
-        if crc_reader.read_u16().ok()? != crc16(body) {
+        let [
+            m0,
+            m1,
+            version,
+            flags,
+            preset_id,
+            headlight_pct,
+            status_pct,
+            personal_color_hue,
+            duty_pct,
+            a0,
+            a1,
+            a2,
+            a3,
+            a4,
+            crc_hi,
+            crc_lo,
+        ] = *raw;
+        if u16::from_be_bytes([crc_hi, crc_lo]) != crc16(&raw[..PREFS_BYTES - 2]) {
             return None;
         }
-        let mut reader = BeReader::new(body);
-        if reader.read_array::<2>().ok()? != MAGIC || reader.read_u8().ok()? != VERSION {
+        if [m0, m1] != MAGIC || version != VERSION || flags & RESERVED_FLAGS_MASK != 0 {
             return None;
         }
-        let flags = reader.read_u8().ok()?;
-        if flags & RESERVED_FLAGS_MASK != 0 {
-            return None;
-        }
-        let headlight_preset = HeadlightPreset::from_wire_id(reader.read_u8().ok()?)?;
-        let headlight_brightness = Percent::try_new(reader.read_u8().ok()?)?;
-        let status_brightness = Percent::try_new(reader.read_u8().ok()?)?;
-        let personal_color_hue = reader.read_u8().ok()?;
-        let duty_alert_pct = DutyAlertThreshold::try_new(reader.read_u8().ok()?)?;
-        let mut animations = [Effect::Off; 5];
-        for slot in &mut animations {
-            *slot = Effect::from_wire_id(reader.read_u8().ok()?)?;
-        }
+        let headlight_preset = HeadlightPreset::from_wire_id(preset_id)?;
+        let headlight_brightness = Percent::try_new(headlight_pct)?;
+        let status_brightness = Percent::try_new(status_pct)?;
+        let duty_alert_pct = DutyAlertThreshold::try_new(duty_pct)?;
+        let animations = [
+            Effect::from_wire_id(a0)?,
+            Effect::from_wire_id(a1)?,
+            Effect::from_wire_id(a2)?,
+            Effect::from_wire_id(a3)?,
+            Effect::from_wire_id(a4)?,
+        ];
         Some(Self {
             enable_beep: flags & FLAG_BEEP != 0,
             enable_headlights: flags & FLAG_HEADLIGHTS != 0,

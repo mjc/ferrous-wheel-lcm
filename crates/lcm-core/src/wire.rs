@@ -149,14 +149,6 @@ impl Telemetry {
         self.is_stationary_refloat() && self.pads.is_clear()
     }
 
-    /// Return `true` when this sample is a fresh, stationary Refloat reading
-    /// suitable for footpad-driven settings menu navigation (allows footpad contact).
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_stationary_for_menu(&self) -> bool {
-        self.is_stationary_refloat()
-    }
-
     /// Return `true` when this sample is a fresh, stationary generic VESC
     /// `GET_VALUES` fallback reading (no Refloat/FOB telemetry present).
     ///
@@ -339,31 +331,6 @@ impl Link {
             };
         }
         Ok(())
-    }
-
-    /// Accept one matching short-frame payload whose framing and CRC-16 were
-    /// already verified by the caller, returning any decoded Refloat relay command.
-    #[inline(always)]
-    pub fn receive_body_with_relay(
-        &mut self,
-        body: &[u8],
-    ) -> Result<Option<(Telemetry, Option<crate::relay::RelayCommand>)>, Error> {
-        if body.first() == Some(&COMM_GET_VALUES) {
-            let sample = decode_values(body)?;
-            self.accept_source(PendingSource::Vesc, false)?;
-            return Ok(Some((sample, None)));
-        }
-        match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
-            LcmPollReply::Disabled => {
-                self.accept_source(PendingSource::Refloat, true)?;
-                Ok(None)
-            }
-            LcmPollReply::Active(sample) => {
-                self.accept_source(PendingSource::Refloat, false)?;
-                let relay = crate::relay::decode_relay_payload(sample.relay().as_bytes());
-                Ok(Some((telemetry_from_refloat(&sample), relay)))
-            }
-        }
     }
 
     /// Accept one matching short-frame payload whose framing and CRC-16 were

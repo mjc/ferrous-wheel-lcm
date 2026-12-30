@@ -311,8 +311,8 @@ impl BridgeState {
     /// `BENCH_REBOOT_FRAME` and `update::ENTER_OTA_FRAME` are held until the
     /// next CRC-checked app poll so they land inside the app's receive window.
     pub fn queue_tx(&mut self, bytes: &[u8]) -> Option<u8> {
-        let wait_poll = bytes == lcm_protocol::BENCH_REBOOT_FRAME
-            || bytes == lcm_protocol::update::ENTER_OTA_FRAME;
+        let wait_poll = bytes_eq(bytes, &lcm_protocol::BENCH_REBOOT_FRAME)
+            || bytes_eq(bytes, &lcm_protocol::update::ENTER_OTA_FRAME);
         self.pending_tx.queue(bytes, wait_poll).map(NonZeroU8::get)
     }
 
@@ -408,10 +408,18 @@ impl BridgeState {
     }
 }
 
+fn bytes_eq(actual: &[u8], expected: &[u8]) -> bool {
+    actual.len() == expected.len() && actual.iter().zip(expected).all(|(a, b)| a == b)
+}
+
 fn is_app_poll_frame(frame: &[u8]) -> bool {
     let Some(payload) = vesc_protocol::parse_short_frame(frame) else {
         return false;
     };
-    payload == [vesc_protocol::comm::COMM_GET_VALUES]
-        || payload.starts_with(&refloat_protocol::LCM_POLL_HEADER)
+    let [h0, h1, h2] = refloat_protocol::LCM_POLL_HEADER;
+    match payload {
+        [vesc_protocol::comm::COMM_GET_VALUES] => true,
+        [b0, b1, b2, ..] => *b0 == h0 && *b1 == h1 && *b2 == h2,
+        _ => false,
+    }
 }

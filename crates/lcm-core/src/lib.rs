@@ -180,8 +180,6 @@ pub mod fader;
 pub mod imu;
 /// CRC-16-protected persistent user preferences and animation slot assignments.
 pub mod prefs;
-/// Safe Refloat light-control and remote power relay command decoder.
-pub mod relay;
 mod wire;
 pub use wire::{
     CentiampCurrent, Decivolts, Error, FootpadState, LcmBrightness, Link, Motion, Percent,

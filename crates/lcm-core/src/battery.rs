@@ -1,6 +1,5 @@
 //! Fixed point battery percentage and load sag estimate.
 
-use vesc_protocol::{BeReader, BeWriter};
 use vesc_units::{CentiampCurrent, DecivoltVoltage, MilliohmResistance};
 
 use crate::{Board, Decivolts, Percent};
@@ -14,58 +13,6 @@ pub enum BatteryAlert {
     Low,
     /// At or below 5 percent; callers may pulse this alert regardless of animation.
     Critical,
-}
-
-/// Optional ten interval battery curve. `upper_mv` contains cell millivolts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CustomCurve {
-    /// Number of series cells.
-    series: u8,
-    /// Upper cell millivolts for the 10, 20, ... 100 percent points.
-    upper_mv: [u16; 10],
-}
-
-impl CustomCurve {
-    /// Wire size: series byte followed by ten big-endian 16-bit values.
-    pub const SERIALIZED_LEN: usize = 21;
-
-    /// Construct a custom battery curve for a supported pack series count.
-    #[must_use]
-    pub fn try_new(series: u8, upper_mv: [u16; 10]) -> Option<Self> {
-        match series {
-            15 | 18 | 20 => {}
-            _ => return None,
-        }
-        let mut previous = 3000;
-        for &value in &upper_mv {
-            if !(3000..=5000).contains(&value) || value <= previous {
-                return None;
-            }
-            previous = value;
-        }
-        Some(Self { series, upper_mv })
-    }
-
-    /// Serialize into a compact representation (21 bytes, within the 24 byte budget).
-    pub fn encode_into(&self, out: &mut [u8; Self::SERIALIZED_LEN]) {
-        let mut writer = BeWriter::new(out);
-        let _ = writer.write_u8(self.series);
-        for mv in self.upper_mv {
-            let _ = writer.write_u16(mv);
-        }
-    }
-
-    /// Decode and validate a custom curve.
-    #[must_use]
-    pub fn decode(raw: &[u8; Self::SERIALIZED_LEN]) -> Option<Self> {
-        let mut reader = BeReader::new(raw);
-        let series = reader.read_u8().ok()?;
-        let mut upper_mv = [0; 10];
-        for point in &mut upper_mv {
-            *point = reader.read_u16().ok()?;
-        }
-        Self::try_new(series, upper_mv)
-    }
 }
 
 /// One battery reading after filtering and optional IR compensation.
@@ -148,7 +95,6 @@ impl BatteryEstimator {
         board: Board,
         decivolts: Decivolts,
         input_current: CentiampCurrent,
-        custom_curve: Option<&CustomCurve>,
     ) -> BatteryEstimate {
         let drop = sag_drop_dv(board, input_current);
         let compensated = decivolts
@@ -162,10 +108,7 @@ impl BatteryEstimator {
             Some(prev) => ema_step(prev, compensated),
         };
         self.filtered_dv = Some(filtered_dv);
-        let pct = match custom_curve {
-            Some(c) => crate::percent_from_curve(c.series, &c.upper_mv, filtered_dv),
-            None => board.battery(filtered_dv),
-        };
+        let pct = board.battery(filtered_dv);
         let alert = if pct <= 5 {
             BatteryAlert::Critical
         } else if pct <= 20 {
@@ -191,38 +134,10 @@ mod tests {
         CentiampCurrent::from_centiamps(v)
     }
     #[test]
-    fn custom_curve_roundtrips_and_rejects_bad_order() {
-        let curve = CustomCurve::try_new(
-            15,
-            [3292, 3459, 3559, 3655, 3745, 3821, 3895, 4015, 4064, 4200],
-        )
-        .unwrap();
-        let mut raw = [0; CustomCurve::SERIALIZED_LEN];
-        curve.encode_into(&mut raw);
-        assert_eq!(CustomCurve::decode(&raw), Some(curve));
-        raw[4] = 0;
-        raw[5] = 1;
-        assert_eq!(CustomCurve::decode(&raw), None);
-        assert!(
-            CustomCurve::try_new(
-                16,
-                [3200, 3300, 3400, 3500, 3600, 3700, 3800, 3900, 4000, 4200]
-            )
-            .is_none()
-        );
-        assert!(
-            CustomCurve::try_new(
-                20,
-                [3200, 3300, 3400, 3500, 3600, 3700, 3800, 3900, 4000, 5001]
-            )
-            .is_none()
-        );
-    }
-    #[test]
     fn filter_smooths_and_compensates_discharge_sag() {
         let mut e = BatteryEstimator::default();
-        let first = e.update(Board::PintV, dv(600), CentiampCurrent::ZERO, None);
-        let under_load = e.update(Board::PintV, dv(580), ca(1000), None);
+        let first = e.update(Board::PintV, dv(600), CentiampCurrent::ZERO);
+        let under_load = e.update(Board::PintV, dv(580), ca(1000));
         assert!(under_load.filtered_dv > 580);
         assert!(under_load.filtered_dv < first.filtered_dv);
     }
@@ -236,35 +151,30 @@ mod tests {
         assert_eq!(pack_resistance(Board::Adv2).as_milliohms(), 180);
 
         let discharge_50a = BatteryEstimator::default()
-            .update(Board::AdvDg40, dv(600), ca(5_000), None)
+            .update(Board::AdvDg40, dv(600), ca(5_000))
             .filtered_dv;
         let discharge_clamped = BatteryEstimator::default()
-            .update(Board::AdvDg40, dv(600), ca(i32::MAX), None)
+            .update(Board::AdvDg40, dv(600), ca(i32::MAX))
             .filtered_dv;
         assert_eq!(discharge_50a, 730);
         assert_eq!(discharge_clamped, 730);
 
         let regen_clamped = BatteryEstimator::default()
-            .update(Board::AdvDg40, dv(600), ca(i32::MIN), None)
+            .update(Board::AdvDg40, dv(600), ca(i32::MIN))
             .filtered_dv;
         assert_eq!(regen_clamped, 470);
         assert_eq!(
             BatteryEstimator::default()
-                .update(Board::AdvDg40, dv(10), ca(i32::MIN), None)
+                .update(Board::AdvDg40, dv(10), ca(i32::MIN))
                 .filtered_dv,
             0
         );
     }
     #[test]
-    fn custom_curve_and_alert_thresholds_are_used() {
-        let curve = CustomCurve::try_new(
-            15,
-            [3200, 3300, 3400, 3500, 3600, 3700, 3800, 3900, 4000, 4200],
-        )
-        .unwrap();
+    fn alert_thresholds_follow_filtered_state_of_charge() {
         let mut e = BatteryEstimator::default();
-        let result = e.update(Board::PintV, dv(460), CentiampCurrent::ZERO, Some(&curve));
-        assert_eq!(result.percent.get(), 3);
+        let result = e.update(Board::PintV, dv(460), CentiampCurrent::ZERO);
+        assert!(result.percent.get() <= 5);
         assert_eq!(result.alert, BatteryAlert::Critical);
     }
 
@@ -275,7 +185,7 @@ mod tests {
             let mut down = BatteryEstimator::default();
             let sample = |filter: &mut BatteryEstimator, value| {
                 filter
-                    .update(Board::PintV, dv(value), CentiampCurrent::ZERO, None)
+                    .update(Board::PintV, dv(value), CentiampCurrent::ZERO)
                     .filtered_dv
             };
             sample(&mut up, 600);

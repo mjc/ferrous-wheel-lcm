@@ -9,8 +9,6 @@ use lcm_core::prefs::DutyAlertThreshold;
 /// Tone patterns use MSB-first 16-tick bitmasks; a one bit drives the pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToneId {
-    /// Power-up acknowledgement.
-    Startup,
     /// Short acknowledgement.
     Ack,
     /// Mute enabled confirmation.
@@ -19,18 +17,12 @@ pub enum ToneId {
     MuteOff,
     /// Lock action inhibited.
     LockInhibited,
-    /// Menu navigation tick.
-    MenuTick,
-    /// Menu selection confirmation.
-    MenuConfirm,
     /// Factory reset warning melody.
     FactoryReset,
     /// Repeating fault warning.
     Fault,
     /// Shutdown warning melody.
     Shutdown,
-    /// Duty-dependent alert.
-    DutyWarn,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,11 +34,6 @@ struct Pattern {
 
 const fn pattern(id: ToneId) -> Pattern {
     match id {
-        ToneId::Startup => Pattern {
-            bits: 0b1110_1000_1110_0000,
-            ticks: 16,
-            critical: false,
-        },
         ToneId::Ack => Pattern {
             bits: 0b1000_0000_0000_0000,
             ticks: 5,
@@ -67,16 +54,6 @@ const fn pattern(id: ToneId) -> Pattern {
             ticks: 8,
             critical: false,
         },
-        ToneId::MenuTick => Pattern {
-            bits: 0b1000_0000_0000_0000,
-            ticks: 3,
-            critical: false,
-        },
-        ToneId::MenuConfirm => Pattern {
-            bits: 0b1100_1111_0000_0000,
-            ticks: 8,
-            critical: false,
-        },
         ToneId::FactoryReset => Pattern {
             bits: 0b1111_0011_1100_1111,
             ticks: 16,
@@ -92,11 +69,6 @@ const fn pattern(id: ToneId) -> Pattern {
             ticks: 16,
             critical: true,
         },
-        ToneId::DutyWarn => Pattern {
-            bits: 0b1000_0000_0000_0000,
-            ticks: 16,
-            critical: false,
-        },
     }
 }
 
@@ -104,9 +76,6 @@ const fn pattern(id: ToneId) -> Pattern {
 enum PlaybackState {
     #[default]
     Idle,
-    Fault {
-        tick: u8,
-    },
     Tone {
         id: ToneId,
         tick: u8,
@@ -144,20 +113,25 @@ impl BuzzerEngine {
     ) -> bool {
         if fault_active {
             match self.playback {
-                PlaybackState::Fault { .. } => {}
+                PlaybackState::Tone {
+                    id: ToneId::Fault, ..
+                } => {}
                 PlaybackState::Idle | PlaybackState::Tone { .. } => {
-                    self.playback = PlaybackState::Fault { tick: 0 };
+                    self.playback = PlaybackState::Tone {
+                        id: ToneId::Fault,
+                        tick: 0,
+                    };
                 }
             }
         } else {
-            if let PlaybackState::Fault { .. } = self.playback {
+            if let PlaybackState::Tone {
+                id: ToneId::Fault, ..
+            } = self.playback
+            {
                 self.playback = PlaybackState::Idle;
             }
             if let Some(id) = trigger {
-                self.playback = match id {
-                    ToneId::Fault => PlaybackState::Fault { tick: 0 },
-                    other => PlaybackState::Tone { id: other, tick: 0 },
-                };
+                self.playback = PlaybackState::Tone { id, tick: 0 };
             }
         }
 
@@ -165,17 +139,6 @@ impl BuzzerEngine {
         // muteable duty alerts so a muted high duty never silences a critical warning.
         let (active_on, active_critical) = match self.playback {
             PlaybackState::Idle => (false, false),
-            PlaybackState::Fault { tick } => {
-                let p = pattern(ToneId::Fault);
-                let on = p.bits & (1_u16 << (15 - tick)) != 0;
-                let next = tick.saturating_add(1);
-                self.playback = if next >= p.ticks {
-                    PlaybackState::Idle
-                } else {
-                    PlaybackState::Fault { tick: next }
-                };
-                (on, true)
-            }
             PlaybackState::Tone { id, tick } => {
                 let p = pattern(id);
                 let on = (p.critical || !muted) && (p.bits & (1_u16 << (15 - tick)) != 0);
@@ -213,10 +176,5 @@ impl BuzzerEngine {
             }
         }
         active_on
-    }
-
-    /// Cancel the current melody immediately.
-    pub fn stop(&mut self) {
-        self.playback = PlaybackState::Idle;
     }
 }

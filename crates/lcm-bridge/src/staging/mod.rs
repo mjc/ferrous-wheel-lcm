@@ -20,27 +20,37 @@ impl SessionGen {
 
 /// Bitmap for received application pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageBitmap([u64; 2]);
+pub struct PageBitmap {
+    bits: [u64; 2],
+    count: u8,
+}
 
 impl PageBitmap {
     /// Empty page bitmap.
-    pub const EMPTY: Self = Self([0; 2]);
+    pub const EMPTY: Self = Self {
+        bits: [0; 2],
+        count: 0,
+    };
 
     /// Mark a validated application page as received.
     pub fn mark(&mut self, page: update::PageIndex) {
-        let [lower, upper] = &mut self.0;
+        let [lower, upper] = &mut self.bits;
         let index = page.as_u8();
-        if index < 64 {
-            *lower |= 1_u64 << index;
+        let (slot, mask) = if index < 64 {
+            (lower, 1_u64 << index)
         } else {
-            *upper |= 1_u64 << index.saturating_sub(64);
+            (upper, 1_u64 << index.saturating_sub(64))
+        };
+        if *slot & mask == 0 {
+            *slot |= mask;
+            self.count = self.count.saturating_add(1);
         }
     }
 
     /// Return whether a validated application page has been received.
     #[must_use]
     pub fn contains(self, page: update::PageIndex) -> bool {
-        let [lower, upper] = self.0;
+        let [lower, upper] = self.bits;
         let index = page.as_u8();
         if index < 64 {
             lower & (1_u64 << index) != 0
@@ -52,19 +62,13 @@ impl PageBitmap {
     /// Return the count of unique pages marked in this bitmap (`0..=108`).
     #[must_use]
     pub const fn count(self) -> u8 {
-        let [lower, upper] = self.0;
-        let total = lower.count_ones().saturating_add(upper.count_ones());
-        let [lsb, _, _, _] = total.to_le_bytes();
-        lsb
+        self.count
     }
 
     /// Return true only when every image page is present.
     #[must_use]
     pub const fn is_complete(self) -> bool {
-        const UPPER_BITS: u32 = u32::from_le_bytes([update::APP_PAGES_U8 - 64, 0, 0, 0]);
-        const UPPER_COMPLETE: u64 = (1_u64 << UPPER_BITS) - 1;
-        let [lower, upper] = self.0;
-        lower == u64::MAX && upper == UPPER_COMPLETE
+        self.count == update::APP_PAGES_U8
     }
 }
 

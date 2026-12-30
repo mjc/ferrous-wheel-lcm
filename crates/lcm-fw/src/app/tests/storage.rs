@@ -41,7 +41,7 @@ fn eeprom_mirror_updates_inactive_slot_first_preserving_valid_record() {
         fail_write: Some(1),
         ..Mock::default()
     };
-    let (mut store, _) = PrefsStore::load(&mut mock);
+    let mut store = PrefsStore::load(&mut mock);
     store.mark_dirty();
     store.flush(&mut mock);
     assert_eq!(mock.writes, [0]);
@@ -56,12 +56,12 @@ fn failed_second_write_preserves_new_copy_on_retry() {
         fail_write: Some(2),
         ..Mock::default()
     };
-    let (mut store, _) = PrefsStore::load(&mut mock);
+    let mut store = PrefsStore::load(&mut mock);
     store.prefs.personal_color_hue = 41;
     store.mark_dirty();
     store.flush(&mut mock);
     assert_eq!(mock.writes, [64, 0]);
-    assert_eq!(PrefsStore::load(&mut mock).0.prefs, store.prefs);
+    assert_eq!(PrefsStore::load(&mut mock).prefs, store.prefs);
     store.flush(&mut mock);
     store.flush(&mut mock);
     assert_eq!(mock.writes, [64, 0, 0, 64]);
@@ -74,7 +74,7 @@ fn check_cuts(store: &mut PrefsStore, board: &mut Mock, next: Preferences) -> us
         storage: board.storage,
         ..Mock::default()
     };
-    let old = PrefsStore::load(&mut reboot).0.prefs;
+    let old = PrefsStore::load(&mut reboot).prefs;
     let primary = reboot
         .storage
         .as_ref()
@@ -95,7 +95,7 @@ fn check_cuts(store: &mut PrefsStore, board: &mut Mock, next: Preferences) -> us
             changed += 1;
             for byte in [0xff, value] {
                 reboot.storage.as_mut().unwrap()[address] = byte;
-                let saved = PrefsStore::load(&mut reboot).0.prefs;
+                let saved = PrefsStore::load(&mut reboot).prefs;
                 assert!([old, next].contains(&saved), "torn record at {address}");
             }
         }
@@ -105,10 +105,10 @@ fn check_cuts(store: &mut PrefsStore, board: &mut Mock, next: Preferences) -> us
         } else {
             next
         };
-        assert_eq!(PrefsStore::load(&mut reboot).0.prefs, expected);
+        assert_eq!(PrefsStore::load(&mut reboot).prefs, expected);
     }
     assert_eq!(reboot.storage, board.storage);
-    assert_eq!(PrefsStore::load(board).0.prefs, next);
+    assert_eq!(PrefsStore::load(board).prefs, next);
     changed
 }
 
@@ -123,7 +123,7 @@ fn every_interrupted_mirror_write_recovers_a_complete_record() {
     c.idle_timeout_enabled = !b.idle_timeout_enabled;
 
     let mut board = Mock::default();
-    let (mut store, _) = PrefsStore::load(&mut board);
+    let mut store = PrefsStore::load(&mut board);
     check_cuts(&mut store, &mut board, a);
     // A flag and both checksum bytes change on each copy.
     assert_eq!(check_cuts(&mut store, &mut board, b), 6);
@@ -133,13 +133,13 @@ fn every_interrupted_mirror_write_recovers_a_complete_record() {
     // A divergent backup must never supersede the valid primary.
     let bytes = board.storage.as_mut().unwrap();
     bytes[64..64 + PREFS_BYTES].copy_from_slice(&a.encode());
-    let (mut store, _) = PrefsStore::load(&mut board);
+    let mut store = PrefsStore::load(&mut board);
     assert_eq!(store.prefs, b);
     check_cuts(&mut store, &mut board, c);
     assert_eq!(board.writes, [64, 0]);
 
     board.storage.as_mut().unwrap()[0] ^= 1;
-    let (mut store, _) = PrefsStore::load(&mut board);
+    let mut store = PrefsStore::load(&mut board);
     assert_eq!(store.prefs, c);
     check_cuts(&mut store, &mut board, a);
     assert_eq!(board.writes, [0, 64]);

@@ -6,14 +6,14 @@ use lcm_core::{
     Board, Display, FootpadState, Headlight, LcmBrightness, Motion, Percent, RefloatState, Source,
     Telemetry,
     anim::{Animator, BAR_PIXELS, Effect, solid_bar},
-    battery::{BatteryAlert, BatteryEstimator, CustomCurve},
+    battery::{BatteryAlert, BatteryEstimator},
     fader::{BrightnessTracker, HeadlightFader},
     prefs::{AnimSlot, Preferences},
 };
 
 use super::Platform;
 use super::trackers::is_disabled_refloat;
-use crate::{menu::MenuStatus, power::IdleMode};
+use crate::power::IdleMode;
 
 const HEADLIGHT_RAMP_STEP: NonZeroU8 = NonZeroU8::new(8).unwrap();
 const PRESET_PREVIEW_TICKS: u8 = 12;
@@ -26,7 +26,6 @@ pub(super) struct LightingInput<'a> {
     pub(super) telemetry: Option<Telemetry>,
     pub(super) prefs: &'a Preferences,
     pub(super) mode: IdleMode,
-    pub(super) menu_status: MenuStatus,
     pub(super) safe: bool,
     pub(super) imu_lifted: bool,
     pub(super) imu_rolled_on_side: bool,
@@ -61,7 +60,6 @@ impl BaseScene {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverlayScene {
     ShutdownFlash,
-    Menu { category: u8, value: Percent },
     Handtest { pads: FootpadState },
     Fault { code: NonZeroU8 },
 }
@@ -74,37 +72,30 @@ struct ObservedSample {
 }
 
 /// Owns display history, pixel animator, headlight fader, brightness arbitration,
-/// battery estimation, optional custom curve, preset preview timer, and one-shot
-/// startup animation state.
+/// battery estimation, preset preview timer, and one-shot startup animation state.
 pub(super) struct Lighting {
     display: Display,
     animator: Animator,
     fader: HeadlightFader,
     brightness: BrightnessTracker,
     battery: BatteryEstimator,
-    curve: Option<CustomCurve>,
     observed: Option<ObservedSample>,
     preview: u8,
     boot_pending: bool,
 }
 
 impl Lighting {
-    pub(super) fn new(curve: Option<CustomCurve>) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             display: Display::default(),
             animator: Animator::new(),
             fader: HeadlightFader::new(Headlight::OFF, HEADLIGHT_RAMP_STEP),
             brightness: BrightnessTracker::new(),
             battery: BatteryEstimator::default(),
-            curve,
             observed: None,
             preview: 0,
             boot_pending: true,
         }
-    }
-
-    pub(super) fn set_local_brightness(&mut self, brightness: LcmBrightness) {
-        self.brightness.set_local(brightness);
     }
 
     pub(super) fn preview_preset(&mut self, percent: Percent) {
@@ -118,9 +109,7 @@ impl Lighting {
     pub(super) fn observe_sample(&mut self, board: Board, t: Telemetry) {
         self.brightness.observe_remote(t.brightness());
         let display_headlight = self.display.headlight(&t);
-        let estimate =
-            self.battery
-                .update(board, t.decivolts, t.input_current, self.curve.as_ref());
+        let estimate = self.battery.update(board, t.decivolts, t.input_current);
         self.observed = Some(ObservedSample {
             display_headlight,
             battery_percent: estimate.percent,
@@ -129,11 +118,12 @@ impl Lighting {
     }
 
     pub(super) fn render<P: Platform>(&mut self, platform: &mut P, input: LightingInput<'_>) {
+        let pixels = &mut [[0; 3]; BAR_PIXELS];
         let (Some(t), Some(observed)) = (input.telemetry, self.observed) else {
             self.fader = HeadlightFader::new(Headlight::OFF, HEADLIGHT_RAMP_STEP);
             self.observed = None;
             platform.set_headlights(Headlight::OFF);
-            platform.show_pixels(&[[0; 3]; BAR_PIXELS]);
+            platform.show_pixels(pixels);
             return;
         };
 
@@ -150,11 +140,10 @@ impl Lighting {
         platform.set_headlights(self.fader.tick(dozing));
 
         let base = self.select_base_scene(t, &input, observed, effective);
-        let pixels = &mut [[0; 3]; BAR_PIXELS];
-        match select_overlay_scene(t, input.mode, input.menu_status, input.tick) {
+        match select_overlay_scene(t, input.mode, input.tick) {
             Some(scene) => {
                 base.advance(&mut self.animator);
-                self.render_overlay(scene, input.prefs.personal_color_hue, input.tick, pixels);
+                self.render_overlay(scene, input.tick, pixels);
             }
             None => self.render_base(base, &input, t, observed.battery_percent, pixels),
         }
@@ -270,20 +259,14 @@ impl Lighting {
         }
     }
 
-    #[inline(always)]
     fn render_overlay(
         &mut self,
         scene: OverlayScene,
-        hue: u8,
         tick: u8,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         match scene {
             OverlayScene::ShutdownFlash => solid_bar(pixels, [255, 0, 0]),
-            OverlayScene::Menu { category, value } => {
-                self.animator
-                    .render_menu_bar(category, value, hue, 255, pixels);
-            }
             OverlayScene::Handtest { pads } => {
                 self.animator.render_handtest(pads, 255, pixels);
             }
@@ -341,20 +324,9 @@ fn target_headlight(
 }
 
 #[inline(always)]
-fn select_overlay_scene(
-    t: Telemetry,
-    mode: IdleMode,
-    menu_status: MenuStatus,
-    tick: u8,
-) -> Option<OverlayScene> {
+fn select_overlay_scene(t: Telemetry, mode: IdleMode, tick: u8) -> Option<OverlayScene> {
     if mode == IdleMode::ShuttingDown && tick & 4 == 0 {
         return Some(OverlayScene::ShutdownFlash);
-    }
-    if let MenuStatus::Open { category, value } = menu_status {
-        return Some(OverlayScene::Menu {
-            category: category.index(),
-            value,
-        });
     }
     if t.pads != FootpadState::None
         && let Source::Refloat { handtest: true, .. } = t.source
