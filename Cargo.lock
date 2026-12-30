@@ -1141,6 +1141,9 @@ dependencies = [
 name = "lcm-bridge"
 version = "0.2.0"
 dependencies = [
+ "hk32f030m",
+ "lcm-core",
+ "lcm-fw",
  "lcm-protocol",
  "refloat-protocol",
  "vesc-protocol",

@@ -133,6 +133,21 @@ impl<K: Copy> UartSession<K> {
 
     /// Drain up to [`MAX_DRAIN_POLLS`] stale RX bytes or errors and begin transmitting `tx`.
     pub fn start(&mut self, port: &mut impl UartPort, tx: &'static [u8], kind: K, now_ms: u8) {
+        self.drain_and_arm(port, Some(tx), kind, now_ms);
+    }
+
+    /// Begin transmitting a caller-buffered frame supplied on each [`Self::poll_frame_with_tx`].
+    pub fn start_buffered(&mut self, port: &mut impl UartPort, kind: K, now_ms: u8) {
+        self.drain_and_arm(port, None, kind, now_ms);
+    }
+
+    fn drain_and_arm(
+        &mut self,
+        port: &mut impl UartPort,
+        tx: Option<&'static [u8]>,
+        kind: K,
+        now_ms: u8,
+    ) {
         let mut remaining = MAX_DRAIN_POLLS;
         while remaining != 0 {
             match port.poll_rx() {
@@ -140,7 +155,7 @@ impl<K: Copy> UartSession<K> {
                 RxByte::Byte(_) | RxByte::Error => remaining -= 1,
             }
         }
-        self.tx = Some(tx);
+        self.tx = tx;
         self.state = STATE_TX;
         self.pos = 0;
         self.started_ms = now_ms;
@@ -158,6 +173,19 @@ impl<K: Copy> UartSession<K> {
         rx_buf: &mut [u8],
         now_ms: u8,
     ) -> Option<(K, u8)> {
+        self.poll_frame_with_tx(port, self.tx.unwrap_or(&[]), rx_buf, now_ms)
+    }
+
+    /// Advance the active TX or RX exchange using `tx_buf` when transmitting a
+    /// session started via [`Self::start_buffered`].
+    #[inline(never)]
+    pub fn poll_frame_with_tx(
+        &mut self,
+        port: &mut impl UartPort,
+        tx_buf: &[u8],
+        rx_buf: &mut [u8],
+        now_ms: u8,
+    ) -> Option<(K, u8)> {
         let kind = self.kind?;
         let is_tx = self.state == STATE_TX;
         let limit = if is_tx { TX_TIMEOUT_MS } else { RX_TIMEOUT_MS };
@@ -167,7 +195,7 @@ impl<K: Copy> UartSession<K> {
         }
         if is_tx {
             let mut pos = self.pos;
-            let tx = self.tx.unwrap_or(&[]);
+            let tx = self.tx.unwrap_or(tx_buf);
             while let Some(&byte) = tx.get(usize::from(pos)) {
                 if !port.try_write_byte(byte) {
                     self.pos = pos;
@@ -280,6 +308,35 @@ mod tests {
         frame[2..2 + payload.len()].copy_from_slice(payload);
         assert!(seal_short_frame(&mut frame));
         frame
+    }
+
+    #[test]
+    fn buffered_reply_resumes_after_backpressure_then_returns_to_static_polls() {
+        let mut port = MockPort::new(3);
+        let mut uart = UartSession::new();
+        let mut rx = [0; 32];
+        let reply = make_reply(&[
+            36, 245, b'P', b'V', 252, 17, 9, 0, 135, 31, 0, 100, 2, 5, 70,
+        ]);
+        uart.start_buffered(&mut port, 1, 253);
+        assert_eq!(
+            uart.poll_frame_with_tx(&mut port, &reply, &mut rx, 254),
+            None
+        );
+        assert_eq!(port.tx_written, reply[..3]);
+        port.tx_accept = 32;
+        assert_eq!(uart.poll_frame_with_tx(&mut port, &reply, &mut rx, 0), None);
+        assert_eq!(port.tx_written, reply);
+        port.rx_queue
+            .extend(REQ_FRAME.into_iter().map(RxByte::Byte));
+        assert_eq!(
+            uart.poll_frame_with_tx(&mut port, &reply, &mut rx, 1),
+            Some((1, 6))
+        );
+        port.tx_written.clear();
+        uart.start(&mut port, &REQ_FRAME, 2, 2);
+        assert_eq!(uart.poll_frame_with_tx(&mut port, &reply, &mut rx, 3), None);
+        assert_eq!(port.tx_written, REQ_FRAME);
     }
 
     #[test]

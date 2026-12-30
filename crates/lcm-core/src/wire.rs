@@ -550,6 +550,15 @@ impl Link {
         }
     }
 
+    /// Expect a `COMM_GET_VALUES_SETUP_SELECTIVE` reply when an out-of-band
+    /// settings response is sent while in VESC fallback mode.
+    #[inline(always)]
+    pub fn expect_vesc_reply_if_fallback(&mut self) {
+        if self.in_vesc_fallback() {
+            self.pending = Some(PendingSource::Vesc);
+        }
+    }
+
     /// Return the next short packet for universal board-agnostic firmware.
     pub fn request_universal(&mut self) -> &'static [u8] {
         self.request_with(&UNIVERSAL_LCM_POLL_FRAME)

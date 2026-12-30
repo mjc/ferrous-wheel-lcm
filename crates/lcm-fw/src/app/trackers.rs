@@ -351,6 +351,21 @@ impl TelemetryTracker {
         self.freshness.wrapping_sub(FRESH_VESC_OTA) <= 1
     }
 
+    #[inline(always)]
+    pub(super) const fn is_fresh(&self) -> bool {
+        self.freshness >= FRESH_UNSAFE
+    }
+
+    #[inline(always)]
+    pub(super) const fn is_stationary_for_settings(&self) -> bool {
+        self.freshness >= FRESH_VESC_STILL
+    }
+
+    #[inline(always)]
+    pub(super) fn prepare_settings_reply_poll(&mut self) {
+        self.link.expect_vesc_reply_if_fallback();
+    }
+
     /// Decode a dedicated slow-slot `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`)
     /// reply solely for its VESC-computed `battery_level` percentage without
     /// altering Refloat telemetry freshness or safety guards.

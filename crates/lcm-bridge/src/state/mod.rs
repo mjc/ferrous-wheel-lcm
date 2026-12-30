@@ -1,13 +1,17 @@
 //! Shared bridge state between the UART polling worker and BLE app-data handler.
 
+mod settings_session;
 #[cfg(test)]
 mod tests;
 mod update_session;
 
 use core::num::NonZeroU8;
 
+use lcm_protocol::settings::{self, SettingsAction};
 use vesc_protocol::ShortFrameDecoder;
 
+pub(crate) use self::settings_session::SettingsPollSnapshot;
+use self::settings_session::SettingsSession;
 use self::update_session::UpdateSession;
 use crate::protocol::{MAX_CAPTURED_FRAME, MAX_TX_CHUNK, OtaState, PageStatus, UartStatus};
 use crate::staging::{ArmError, SessionGen};
@@ -65,6 +69,10 @@ pub(crate) enum TxAction {
     Raw {
         len: NonZeroU8,
     },
+    SettingsRequest {
+        seq: u8,
+        len: NonZeroU8,
+    },
     ReplySelectiveValues,
 }
 
@@ -107,6 +115,7 @@ pub struct BridgeState {
     last_frame: CapturedFrame,
     parser: ShortFrameDecoder<MAX_CAPTURED_FRAME>,
     update: UpdateSession,
+    settings: SettingsSession,
 }
 
 #[cfg(test)]
@@ -129,6 +138,7 @@ impl BridgeState {
             last_frame: CapturedFrame::init_in_place(),
             parser: ShortFrameDecoder::new(),
             update: UpdateSession::init_in_place(),
+            settings: SettingsSession::init_in_place(),
         })
     }
 
@@ -144,6 +154,7 @@ impl BridgeState {
             last_frame: CapturedFrame::new(),
             parser: ShortFrameDecoder::new(),
             update: UpdateSession::new(),
+            settings: SettingsSession::new(),
         }
     }
 
@@ -166,9 +177,19 @@ impl BridgeState {
             if let TxAction::Raw { .. } = enter {
                 return enter;
             }
+            if !self.is_update_busy() {
+                if let Some((seq, len)) = self.settings.take_tx_into(ota_reply) {
+                    return TxAction::SettingsRequest { seq, len };
+                }
+                self.settings.note_app_poll();
+            }
             if payload == SELECTIVE_VALUES_REQUEST_PAYLOAD {
                 return TxAction::ReplySelectiveValues;
             }
+        }
+        if let Some(response) = settings::decode_response_payload(payload) {
+            let _ = self.settings.handle_response(response);
+            return TxAction::ReplySelectiveValues;
         }
         if let Some(update_event) = lcm_protocol::update::decode_request_payload(payload) {
             return self
@@ -187,7 +208,10 @@ impl BridgeState {
                 self.record_update_sent(generation, page, lcm_protocol::update::RESPONSE_LEN);
                 true
             }
-            TxAction::None | TxAction::Raw { .. } | TxAction::ReplySelectiveValues => false,
+            TxAction::None
+            | TxAction::Raw { .. }
+            | TxAction::SettingsRequest { .. }
+            | TxAction::ReplySelectiveValues => false,
         }
     }
 
@@ -209,6 +233,7 @@ impl BridgeState {
                 TxAction::None => {}
                 TxAction::SendPage { .. }
                 | TxAction::Raw { .. }
+                | TxAction::SettingsRequest { .. }
                 | TxAction::ReplySelectiveValues => return action,
             }
         }
@@ -273,6 +298,46 @@ impl BridgeState {
 
     pub(crate) const fn is_ota_active(&self) -> bool {
         self.update.is_armed()
+    }
+
+    pub(crate) const fn is_update_busy(&self) -> bool {
+        match self.update.snapshot().state {
+            OtaState::Loading | OtaState::Armed | OtaState::Sending => true,
+            OtaState::Idle | OtaState::Done | OtaState::Error => false,
+        }
+    }
+
+    pub(crate) const fn is_settings_in_flight(&self) -> bool {
+        self.settings.is_in_flight()
+    }
+
+    pub(crate) const fn has_settings_snapshot(&self) -> bool {
+        self.settings.has_snapshot()
+    }
+
+    pub(crate) fn queue_settings(&mut self, action: SettingsAction) -> u8 {
+        self.settings.queue(action)
+    }
+
+    pub(crate) fn cancel_settings(&mut self) {
+        self.settings.cancel();
+    }
+
+    pub(crate) fn record_settings_sent(&mut self, seq: u8, written: usize) {
+        self.record_tx_bytes(written);
+        self.settings.record_tx_sent(seq, written);
+    }
+
+    pub(crate) fn tick_settings(&mut self) {
+        self.settings.tick();
+    }
+
+    pub(crate) const fn settings_snapshot(&self) -> SettingsPollSnapshot {
+        self.settings.poll_snapshot()
+    }
+
+    pub(crate) const fn uart_status(&self) -> UartStatus {
+        self.uart_status
     }
 
     pub(crate) fn status_snapshot(&self) -> StatusSnapshot<'_> {

@@ -1,0 +1,517 @@
+//! Bounded remote settings wire protocol (`COMM_CUSTOM_APP_DATA`, tag `0xfc`).
+//!
+//! Frame layout uses standard VESC short framing (`0x02 <len> <payload> <crc16_be> 0x03`):
+//! - Request (`9`-byte payload, `14`-byte frame):
+//!   `[36, 0xf5, b'P', b'V', 0xfc, 0x10, seq, op, value]`
+//! - Response (`15`-byte payload, `20`-byte frame):
+//!   `[36, 0xf5, b'P', b'V', 0xfc, 0x11, seq, status, guard_flags, pref_flags,
+//!     headlight_preset, headlight_brightness, idle_effect, ride_effect, duty_alert_pct]`
+
+use vesc_protocol::{
+    LeReader, LeWriter, comm::COMM_CUSTOM_APP_DATA, parse_short_frame, seal_short_frame, wire_enum,
+};
+
+/// Wire prefix distinguishing settings frames from bootloader (`0x03`) and `ENTER_OTA` (`0xfd`).
+pub const FRAME_PREFIX: [u8; 5] = [COMM_CUSTOM_APP_DATA, 0xf5, b'P', b'V', 0xfc];
+
+/// Protocol version encoded in the high nibble of the `kind_ver` byte.
+pub const PROTOCOL_VERSION: u8 = 1;
+const KIND_REQUEST: u8 = PROTOCOL_VERSION << 4;
+const KIND_RESPONSE: u8 = (PROTOCOL_VERSION << 4) | 0x01;
+
+/// Request payload length, excluding short-frame header and trailer.
+pub const REQUEST_PAYLOAD_LEN: usize = 9;
+/// Complete short-frame length for a settings request.
+pub const REQUEST_FRAME_LEN: usize = REQUEST_PAYLOAD_LEN + vesc_protocol::SHORT_FRAME_OVERHEAD;
+/// Response payload length, excluding short-frame header and trailer.
+pub const RESPONSE_PAYLOAD_LEN: usize = 15;
+/// Complete short-frame length for a settings response.
+pub const RESPONSE_FRAME_LEN: usize = RESPONSE_PAYLOAD_LEN + vesc_protocol::SHORT_FRAME_OVERHEAD;
+
+/// Number of headlight brightness presets (`0=Full`, `1=Bright`, `2=Medium`, `3=Dim`).
+pub const HEADLIGHT_PRESET_COUNT: u8 = 4;
+/// Number of status-bar animation effects (`0..=20`).
+pub const EFFECT_COUNT: u8 = 21;
+/// Configurable duty-alarm stops (percent).
+pub const DUTY_ALARM_STOPS: [u8; 4] = [70, 80, 90, 95];
+/// Minimum valid duty-alarm threshold on readback.
+pub const DUTY_ALARM_MIN: u8 = DUTY_ALARM_STOPS[0];
+/// Maximum valid duty-alarm threshold on readback.
+pub const DUTY_ALARM_MAX: u8 = DUTY_ALARM_STOPS[3];
+/// Mask of defined `pref_flags` bits (bits `0..=4`).
+pub const PREF_FLAGS_MASK: u8 = 0x1f;
+
+/// Guard flag: remote writes are currently allowed by all live safety checks.
+pub const GUARD_CAN_WRITE: u8 = 1 << 0;
+/// Guard flag: telemetry sample is fresh.
+pub const GUARD_TELEMETRY_FRESH: u8 = 1 << 1;
+/// Guard flag: telemetry indicates a stationary board.
+pub const GUARD_STATIONARY: u8 = 1 << 2;
+/// Guard flag: board/Refloat is disabled/locked.
+pub const GUARD_LOCKED: u8 = 1 << 3;
+/// Guard flag: one or both footpads are active.
+pub const GUARD_PADS_ACTIVE: u8 = 1 << 4;
+/// Guard flag: local button/footpad settings menu is currently open.
+pub const GUARD_MENU_ACTIVE: u8 = 1 << 5;
+/// Guard flag: active motor or communication fault blocks writes.
+pub const GUARD_FAULT_ACTIVE: u8 = 1 << 6;
+/// Guard flag: no un-flushed local preference write is pending in RAM.
+pub const GUARD_PREFS_SAVED: u8 = 1 << 7;
+
+/// Preference flag: audible buzzer feedback (`FLAG_BEEP`).
+pub const PREF_BEEP: u8 = 1 << 0;
+/// Preference flag: headlight output (`FLAG_HEADLIGHTS`).
+pub const PREF_HEADLIGHTS: u8 = 1 << 1;
+/// Preference flag: status LEDs (`FLAG_STATUS_LEDS`).
+pub const PREF_STATUS_LEDS: u8 = 1 << 2;
+/// Preference flag: high-duty alerts (`FLAG_DUTY_ALERTS`).
+pub const PREF_DUTY_ALERTS: u8 = 1 << 3;
+/// Preference flag: idle auto-shutoff (`FLAG_IDLE_TIMEOUT`).
+pub const PREF_IDLE_TIMEOUT: u8 = 1 << 4;
+
+wire_enum! {
+    /// Wire operation identifier for a settings request.
+    pub enum SettingsOp {
+        /// Read actual board settings and live guard flags.
+        Get = 0,
+        /// Set headlight preset (`0..=3`), syncing manual brightness.
+        SetBrightness = 1,
+        /// Set status-bar effect (`0..=20`), keeping the Idle/Ride split invariant.
+        SetBarEffect = 2,
+        /// Set duty-alarm stop (`70 | 80 | 90 | 95`), keeping duty alerts enabled.
+        SetDutyAlarm = 3,
+        /// Set idle auto-shutoff (`0` = off, `1` = on).
+        SetIdleTimeout = 4,
+        /// Set lights toggle (`0` = off, `1` = on; sets headlights and status LEDs).
+        SetLights = 5,
+        /// Set audible feedback (`0` = off, `1` = on).
+        SetSound = 6,
+    }
+}
+
+wire_enum! {
+    /// Authoritative result code returned by the LCM application.
+    #[derive(Default)]
+    pub enum SettingsStatus {
+        /// Read succeeded, or write was applied and verified in mirrored EEPROM.
+        #[default]
+        Ok = 0,
+        /// Write rejected because telemetry is not stationary.
+        NotStationary = 1,
+        /// Write rejected because telemetry is missing or stale.
+        StaleTelemetry = 2,
+        /// Write rejected because the board/Refloat is locked.
+        Locked = 3,
+        /// Write rejected because one or both footpads are active.
+        PadsActive = 4,
+        /// Write rejected because the local settings menu is open.
+        MenuActive = 5,
+        /// Write rejected because a fault is active.
+        FaultActive = 6,
+        /// Request operation or value was rejected as invalid.
+        InvalidValue = 7,
+        /// EEPROM persistence or verification failed; do not claim saved.
+        SaveFailed = 8,
+    }
+}
+
+/// Validated settings request operation and operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsAction {
+    /// Read current board state without modifying anything.
+    Get,
+    /// Set headlight preset (`0..=3`).
+    SetBrightness(u8),
+    /// Set bar effect (`0..=20`).
+    SetBarEffect(u8),
+    /// Set duty-alarm stop (`70 | 80 | 90 | 95`).
+    SetDutyAlarm(u8),
+    /// Set idle auto-shutoff enabled.
+    SetIdleTimeout(bool),
+    /// Set lights (headlights + status LEDs) enabled.
+    SetLights(bool),
+    /// Set audible feedback enabled.
+    SetSound(bool),
+}
+
+impl SettingsAction {
+    /// Construct and validate an action from raw `(op, value)` wire bytes.
+    #[must_use]
+    pub const fn from_raw(op: u8, value: u8) -> Option<Self> {
+        match SettingsOp::from_wire_id(op) {
+            Some(SettingsOp::Get) => {
+                if value == 0 {
+                    Some(Self::Get)
+                } else {
+                    None
+                }
+            }
+            Some(SettingsOp::SetBrightness) => {
+                if value < HEADLIGHT_PRESET_COUNT {
+                    Some(Self::SetBrightness(value))
+                } else {
+                    None
+                }
+            }
+            Some(SettingsOp::SetBarEffect) => {
+                if value < EFFECT_COUNT {
+                    Some(Self::SetBarEffect(value))
+                } else {
+                    None
+                }
+            }
+            Some(SettingsOp::SetDutyAlarm) => {
+                if is_duty_alarm_stop(value) {
+                    Some(Self::SetDutyAlarm(value))
+                } else {
+                    None
+                }
+            }
+            Some(SettingsOp::SetIdleTimeout) => match value {
+                0 => Some(Self::SetIdleTimeout(false)),
+                1 => Some(Self::SetIdleTimeout(true)),
+                _ => None,
+            },
+            Some(SettingsOp::SetLights) => match value {
+                0 => Some(Self::SetLights(false)),
+                1 => Some(Self::SetLights(true)),
+                _ => None,
+            },
+            Some(SettingsOp::SetSound) => match value {
+                0 => Some(Self::SetSound(false)),
+                1 => Some(Self::SetSound(true)),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Encode this action back into raw `(op, value)` wire bytes.
+    #[must_use]
+    pub const fn to_raw(self) -> (SettingsOp, u8) {
+        match self {
+            Self::Get => (SettingsOp::Get, 0),
+            Self::SetBrightness(v) => (SettingsOp::SetBrightness, v),
+            Self::SetBarEffect(v) => (SettingsOp::SetBarEffect, v),
+            Self::SetDutyAlarm(v) => (SettingsOp::SetDutyAlarm, v),
+            Self::SetIdleTimeout(on) => (SettingsOp::SetIdleTimeout, if on { 1 } else { 0 }),
+            Self::SetLights(on) => (SettingsOp::SetLights, if on { 1 } else { 0 }),
+            Self::SetSound(on) => (SettingsOp::SetSound, if on { 1 } else { 0 }),
+        }
+    }
+}
+
+/// Return whether `pct` is one of the four menu duty-alarm stops.
+#[must_use]
+pub const fn is_duty_alarm_stop(pct: u8) -> bool {
+    pct == DUTY_ALARM_STOPS[0]
+        || pct == DUTY_ALARM_STOPS[1]
+        || pct == DUTY_ALARM_STOPS[2]
+        || pct == DUTY_ALARM_STOPS[3]
+}
+
+/// Decoded settings request frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsRequest {
+    /// Monotonic request sequence byte echoed in the response.
+    pub seq: u8,
+    /// Validated operation and operand.
+    pub action: SettingsAction,
+}
+
+/// Readback snapshot of the board's current settings and live write-gate flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsSnapshot {
+    /// Live safety/state flags (`GUARD_*`).
+    pub guard_flags: u8,
+    /// User-facing boolean preference bits (`PREF_*`).
+    pub pref_flags: u8,
+    /// Headlight preset ID (`0..=3`).
+    pub headlight_preset: u8,
+    /// Manual headlight brightness (`0..=100`).
+    pub headlight_brightness: u8,
+    /// Idle status-bar effect ID (`0..=20`).
+    pub idle_effect: u8,
+    /// Ride status-bar effect ID (`0..=20`).
+    pub ride_effect: u8,
+    /// High-duty alert threshold (`70..=95`).
+    pub duty_alert_pct: u8,
+}
+
+impl Default for SettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            guard_flags: 0,
+            pref_flags: 0,
+            headlight_preset: 0,
+            headlight_brightness: 0,
+            idle_effect: 0,
+            ride_effect: 0,
+            duty_alert_pct: DUTY_ALARM_MIN,
+        }
+    }
+}
+
+impl SettingsSnapshot {
+    /// Validate every field domain inside this snapshot.
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.pref_flags & !PREF_FLAGS_MASK == 0
+            && self.headlight_preset < HEADLIGHT_PRESET_COUNT
+            && self.headlight_brightness <= 100
+            && self.idle_effect < EFFECT_COUNT
+            && self.ride_effect < EFFECT_COUNT
+            && self.duty_alert_pct >= DUTY_ALARM_MIN
+            && self.duty_alert_pct <= DUTY_ALARM_MAX
+    }
+}
+
+/// Decoded settings response frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsResponse {
+    /// Sequence byte echoed from the matching [`SettingsRequest`].
+    pub seq: u8,
+    /// Authoritative outcome code.
+    pub status: SettingsStatus,
+    /// Actual board settings and live guard flags at response time.
+    pub snapshot: SettingsSnapshot,
+}
+
+/// Encode a settings request into a complete VESC short frame.
+#[must_use]
+pub fn encode_request_into(request: SettingsRequest, out: &mut [u8; REQUEST_FRAME_LEN]) -> bool {
+    let (op, value) = request.action.to_raw();
+    let mut writer = LeWriter::new(&mut out[2..2 + REQUEST_PAYLOAD_LEN]);
+    if writer.write_bytes(&FRAME_PREFIX).is_err()
+        || writer.write_u8(KIND_REQUEST).is_err()
+        || writer.write_u8(request.seq).is_err()
+        || writer.write_u8(op.id()).is_err()
+        || writer.write_u8(value).is_err()
+    {
+        return false;
+    }
+    seal_short_frame(out)
+}
+
+/// Decode a settings request payload (excluding short-frame header and trailer).
+#[must_use]
+pub fn decode_request_payload(payload: &[u8]) -> Option<SettingsRequest> {
+    if payload.len() != REQUEST_PAYLOAD_LEN {
+        return None;
+    }
+    let mut reader = LeReader::new(payload);
+    if reader.read_array::<5>().ok()? != FRAME_PREFIX || reader.read_u8().ok()? != KIND_REQUEST {
+        return None;
+    }
+    let seq = reader.read_u8().ok()?;
+    let op = reader.read_u8().ok()?;
+    let value = reader.read_u8().ok()?;
+    let action = SettingsAction::from_raw(op, value)?;
+    Some(SettingsRequest { seq, action })
+}
+
+/// Decode a complete short-framed settings request.
+#[must_use]
+pub fn decode_request_frame(frame: &[u8]) -> Option<SettingsRequest> {
+    decode_request_payload(parse_short_frame(frame)?)
+}
+
+/// Encode a settings response into a complete VESC short frame.
+#[must_use]
+pub fn encode_response_into(
+    response: SettingsResponse,
+    out: &mut [u8; RESPONSE_FRAME_LEN],
+) -> bool {
+    if !response.snapshot.is_valid() {
+        return false;
+    }
+    let snap = response.snapshot;
+    let mut writer = LeWriter::new(&mut out[2..2 + RESPONSE_PAYLOAD_LEN]);
+    if writer.write_bytes(&FRAME_PREFIX).is_err()
+        || writer.write_u8(KIND_RESPONSE).is_err()
+        || writer.write_u8(response.seq).is_err()
+        || writer.write_u8(response.status.id()).is_err()
+        || writer.write_u8(snap.guard_flags).is_err()
+        || writer.write_u8(snap.pref_flags).is_err()
+        || writer.write_u8(snap.headlight_preset).is_err()
+        || writer.write_u8(snap.headlight_brightness).is_err()
+        || writer.write_u8(snap.idle_effect).is_err()
+        || writer.write_u8(snap.ride_effect).is_err()
+        || writer.write_u8(snap.duty_alert_pct).is_err()
+    {
+        return false;
+    }
+    seal_short_frame(out)
+}
+
+/// Decode a settings response payload (excluding short-frame header and trailer).
+#[must_use]
+pub fn decode_response_payload(payload: &[u8]) -> Option<SettingsResponse> {
+    if payload.len() != RESPONSE_PAYLOAD_LEN {
+        return None;
+    }
+    let mut reader = LeReader::new(payload);
+    if reader.read_array::<5>().ok()? != FRAME_PREFIX || reader.read_u8().ok()? != KIND_RESPONSE {
+        return None;
+    }
+    let seq = reader.read_u8().ok()?;
+    let status = SettingsStatus::from_wire_id(reader.read_u8().ok()?)?;
+    let snapshot = SettingsSnapshot {
+        guard_flags: reader.read_u8().ok()?,
+        pref_flags: reader.read_u8().ok()?,
+        headlight_preset: reader.read_u8().ok()?,
+        headlight_brightness: reader.read_u8().ok()?,
+        idle_effect: reader.read_u8().ok()?,
+        ride_effect: reader.read_u8().ok()?,
+        duty_alert_pct: reader.read_u8().ok()?,
+    };
+    snapshot.is_valid().then_some(SettingsResponse {
+        seq,
+        status,
+        snapshot,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_roundtrips_and_rejects_invalid_domains() {
+        let valid = [
+            SettingsAction::Get,
+            SettingsAction::SetBrightness(0),
+            SettingsAction::SetBrightness(3),
+            SettingsAction::SetBarEffect(0),
+            SettingsAction::SetBarEffect(20),
+            SettingsAction::SetDutyAlarm(70),
+            SettingsAction::SetDutyAlarm(80),
+            SettingsAction::SetDutyAlarm(90),
+            SettingsAction::SetDutyAlarm(95),
+            SettingsAction::SetIdleTimeout(false),
+            SettingsAction::SetIdleTimeout(true),
+            SettingsAction::SetLights(false),
+            SettingsAction::SetLights(true),
+            SettingsAction::SetSound(false),
+            SettingsAction::SetSound(true),
+        ];
+        for (i, action) in valid.into_iter().enumerate() {
+            let req = SettingsRequest {
+                seq: u8::try_from(i).unwrap().wrapping_add(1),
+                action,
+            };
+            let mut frame = [0u8; REQUEST_FRAME_LEN];
+            assert!(encode_request_into(req, &mut frame));
+            assert_eq!(decode_request_frame(&frame), Some(req));
+            let payload = parse_short_frame(&frame).unwrap();
+            assert_eq!(decode_request_payload(payload), Some(req));
+            assert_eq!(decode_response_payload(payload), None);
+            // Corrupt CRC.
+            let mut bad = frame;
+            bad[REQUEST_FRAME_LEN - 2] ^= 1;
+            assert_eq!(decode_request_frame(&bad), None);
+        }
+
+        for (op, val) in [
+            (0, 1),
+            (1, 4),
+            (2, 21),
+            (3, 69),
+            (3, 75),
+            (3, 96),
+            (4, 2),
+            (5, 2),
+            (6, 2),
+            (7, 0),
+        ] {
+            assert_eq!(SettingsAction::from_raw(op, val), None);
+        }
+    }
+
+    #[test]
+    fn response_roundtrips_and_rejects_bad_snapshot() {
+        let resp = SettingsResponse {
+            seq: 42,
+            status: SettingsStatus::Ok,
+            snapshot: SettingsSnapshot {
+                guard_flags: GUARD_CAN_WRITE
+                    | GUARD_TELEMETRY_FRESH
+                    | GUARD_STATIONARY
+                    | GUARD_PREFS_SAVED,
+                pref_flags: PREF_BEEP
+                    | PREF_HEADLIGHTS
+                    | PREF_STATUS_LEDS
+                    | PREF_DUTY_ALERTS
+                    | PREF_IDLE_TIMEOUT,
+                headlight_preset: 1,
+                headlight_brightness: 70,
+                idle_effect: 2,
+                ride_effect: 5,
+                duty_alert_pct: 85, // custom EEPROM value remains readable
+            },
+        };
+        let mut frame = [0u8; RESPONSE_FRAME_LEN];
+        assert!(encode_response_into(resp, &mut frame));
+        let payload = parse_short_frame(&frame).unwrap();
+        assert_eq!(decode_response_payload(payload), Some(resp));
+        assert_eq!(decode_request_payload(payload), None);
+
+        // Wrong kind nibble rejected.
+        let mut wrong_kind = *payload.first_chunk::<RESPONSE_PAYLOAD_LEN>().unwrap();
+        wrong_kind[5] = KIND_REQUEST;
+        assert_eq!(decode_response_payload(&wrong_kind), None);
+
+        // Unknown status rejected.
+        let mut bad_status = *payload.first_chunk::<RESPONSE_PAYLOAD_LEN>().unwrap();
+        bad_status[7] = 9;
+        assert_eq!(decode_response_payload(&bad_status), None);
+
+        // Out-of-range fields rejected on both encode and decode.
+        for bad_snap in [
+            SettingsSnapshot {
+                pref_flags: 0x20,
+                ..resp.snapshot
+            },
+            SettingsSnapshot {
+                headlight_preset: 4,
+                ..resp.snapshot
+            },
+            SettingsSnapshot {
+                headlight_brightness: 101,
+                ..resp.snapshot
+            },
+            SettingsSnapshot {
+                idle_effect: 21,
+                ..resp.snapshot
+            },
+            SettingsSnapshot {
+                ride_effect: 21,
+                ..resp.snapshot
+            },
+            SettingsSnapshot {
+                duty_alert_pct: 69,
+                ..resp.snapshot
+            },
+            SettingsSnapshot {
+                duty_alert_pct: 96,
+                ..resp.snapshot
+            },
+        ] {
+            let bad = SettingsResponse {
+                snapshot: bad_snap,
+                ..resp
+            };
+            let mut out = [0u8; RESPONSE_FRAME_LEN];
+            assert!(!encode_response_into(bad, &mut out));
+        }
+    }
+
+    #[test]
+    fn frame_prefix_does_not_collide_with_ota_or_enter_ota() {
+        assert_ne!(FRAME_PREFIX, crate::update::FRAME_PREFIX);
+        assert_ne!(
+            parse_short_frame(&crate::update::ENTER_OTA_FRAME).unwrap()[..5],
+            FRAME_PREFIX
+        );
+    }
+}

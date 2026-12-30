@@ -1,9 +1,10 @@
 //! Wire protocol types, BLE command parser, reply encoder, and UART recovery codec.
 
+use lcm_protocol::settings::SettingsAction;
 use vesc_protocol::{LeReader, LeWriter, wire_enum};
 use vescpkg_rs::UartError;
 
-use crate::state::{BridgeState, StatusSnapshot, UpdateSnapshot};
+use crate::state::{BridgeState, SettingsPollSnapshot, StatusSnapshot, UpdateSnapshot};
 
 /// Command ID: read bridge status and the latest valid VESC frame seen from the LCM.
 pub const CMD_STATUS: u8 = 0x01;
@@ -21,6 +22,14 @@ pub const CMD_UPDATE_ENTER_OTA: u8 = 0x34;
 pub const CMD_UPDATE_RESET: u8 = 0x35;
 /// Query (`[0x36]`) or arm (`[0x36, 0x01]`) the compile-time bundled `.lcm` image.
 pub const CMD_UPDATE_EMBEDDED: u8 = 0x36;
+/// Queue a remote settings read from the LCM app (`[0x40]`).
+pub const CMD_SETTINGS_GET: u8 = 0x40;
+/// Queue a remote settings write to the LCM app (`[0x41, op, value]`).
+pub const CMD_SETTINGS_SET: u8 = 0x41;
+/// Poll remote settings request state and last verified snapshot (`[0x42]`).
+pub const CMD_SETTINGS_POLL: u8 = 0x42;
+/// Cancel any in-flight remote settings request (`[0x43]`).
+pub const CMD_SETTINGS_CANCEL: u8 = 0x43;
 
 /// Maximum UART TX frame built by the worker (Rev 3 page response).
 pub const MAX_TX_CHUNK: usize = lcm_protocol::update::RESPONSE_LEN;
@@ -30,10 +39,19 @@ pub const MAX_CAPTURED_FRAME: usize = 64;
 pub const MAX_REPLY_LEN: usize = STATUS_HEADER_LEN + MAX_CAPTURED_FRAME;
 
 const ACK_LEN: usize = 2;
+const SETTINGS_ACK_LEN: usize = 3;
+const SETTINGS_POLL_LEN: usize = 13;
 const STATUS_HEADER_LEN: usize = 15;
 const UPDATE_STATUS_LEN: usize = 12;
 const EMBEDDED_INFO_LEN: usize = 6;
 const EMBEDDED_ACTION_ARM: u8 = 0x01;
+
+const SETTINGS_ACK_QUEUED: u8 = 0;
+const SETTINGS_ACK_BUSY_OTA: u8 = 1;
+const SETTINGS_ACK_BUSY_REQUEST: u8 = 2;
+const SETTINGS_ACK_UART_UNAVAILABLE: u8 = 3;
+const SETTINGS_ACK_NOT_READ: u8 = 4;
+const SETTINGS_ACK_INVALID_VALUE: u8 = 5;
 
 const _: () = assert!(MAX_TX_CHUNK >= lcm_protocol::update::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
 
@@ -143,11 +161,21 @@ pub(crate) enum UpdateCommand<'a> {
     ArmEmbedded,
 }
 
+/// Decoded remote settings BLE command (`0x40..=0x43`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsCommand {
+    Get,
+    Set { op: u8, value: u8 },
+    Poll,
+    Cancel,
+}
+
 /// Decoded `COMM_CUSTOM_APP_DATA` bridge command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command<'a> {
     Status,
     Update(UpdateCommand<'a>),
+    Settings(SettingsCommand),
 }
 
 impl<'a> Command<'a> {
@@ -190,6 +218,22 @@ impl<'a> Command<'a> {
                         .then_some(Self::Update(UpdateCommand::ArmEmbedded))
                 }
             }
+            CMD_SETTINGS_GET => reader
+                .is_empty()
+                .then_some(Self::Settings(SettingsCommand::Get)),
+            CMD_SETTINGS_SET => {
+                let op = reader.read_u8().ok()?;
+                let value = reader.read_u8().ok()?;
+                reader
+                    .is_empty()
+                    .then_some(Self::Settings(SettingsCommand::Set { op, value }))
+            }
+            CMD_SETTINGS_POLL => reader
+                .is_empty()
+                .then_some(Self::Settings(SettingsCommand::Poll)),
+            CMD_SETTINGS_CANCEL => reader
+                .is_empty()
+                .then_some(Self::Settings(SettingsCommand::Cancel)),
             _ => None,
         }
     }
@@ -238,6 +282,31 @@ fn encode_embedded_info(reply: &mut [u8], version: Option<u32>) -> Option<usize>
     Some(writer.written())
 }
 
+fn encode_settings_ack(dst: &mut [u8; SETTINGS_ACK_LEN], cmd: u8, status: u8, seq: u8) -> usize {
+    *dst = [cmd, status, seq];
+    SETTINGS_ACK_LEN
+}
+
+fn encode_settings_poll(reply: &mut [u8], poll: SettingsPollSnapshot) -> Option<usize> {
+    let (dst, _) = reply.split_first_chunk_mut::<SETTINGS_POLL_LEN>()?;
+    let snap = poll.snapshot;
+    let mut writer = LeWriter::new(dst);
+    writer.write_u8(CMD_SETTINGS_POLL).ok()?;
+    writer.write_u8(poll.phase.id()).ok()?;
+    writer.write_u8(poll.seq).ok()?;
+    writer.write_u8(poll.op).ok()?;
+    writer.write_u8(u8::from(poll.has_snapshot)).ok()?;
+    writer.write_u8(poll.status.id()).ok()?;
+    writer.write_u8(snap.guard_flags).ok()?;
+    writer.write_u8(snap.pref_flags).ok()?;
+    writer.write_u8(snap.headlight_preset).ok()?;
+    writer.write_u8(snap.headlight_brightness).ok()?;
+    writer.write_u8(snap.idle_effect).ok()?;
+    writer.write_u8(snap.ride_effect).ok()?;
+    writer.write_u8(snap.duty_alert_pct).ok()?;
+    Some(writer.written())
+}
+
 /// Handle one BLE `COMM_CUSTOM_APP_DATA` command against [`BridgeState`].
 pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) -> Option<usize> {
     let command = Command::parse(packet)?;
@@ -247,6 +316,114 @@ pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) 
             encode_status(reply, &status)
         }
         Command::Update(command) => handle_update_command(state, command, reply),
+        Command::Settings(command) => handle_settings_command(state, command, reply),
+    }
+}
+
+fn handle_settings_command(
+    state: &mut BridgeState,
+    command: SettingsCommand,
+    reply: &mut [u8],
+) -> Option<usize> {
+    match command {
+        SettingsCommand::Get => {
+            let (ack, _) = reply.split_first_chunk_mut::<SETTINGS_ACK_LEN>()?;
+            if state.is_update_busy() {
+                return Some(encode_settings_ack(
+                    ack,
+                    CMD_SETTINGS_GET,
+                    SETTINGS_ACK_BUSY_OTA,
+                    0,
+                ));
+            }
+            if state.is_settings_in_flight() {
+                return Some(encode_settings_ack(
+                    ack,
+                    CMD_SETTINGS_GET,
+                    SETTINGS_ACK_BUSY_REQUEST,
+                    state.settings_snapshot().seq,
+                ));
+            }
+            if state.uart_status() != UartStatus::Ready {
+                return Some(encode_settings_ack(
+                    ack,
+                    CMD_SETTINGS_GET,
+                    SETTINGS_ACK_UART_UNAVAILABLE,
+                    0,
+                ));
+            }
+            let seq = state.queue_settings(SettingsAction::Get);
+            Some(encode_settings_ack(
+                ack,
+                CMD_SETTINGS_GET,
+                SETTINGS_ACK_QUEUED,
+                seq,
+            ))
+        }
+        SettingsCommand::Set { op, value } => {
+            let (ack, _) = reply.split_first_chunk_mut::<SETTINGS_ACK_LEN>()?;
+            if state.is_update_busy() {
+                return Some(encode_settings_ack(
+                    ack,
+                    CMD_SETTINGS_SET,
+                    SETTINGS_ACK_BUSY_OTA,
+                    0,
+                ));
+            }
+            if state.is_settings_in_flight() {
+                return Some(encode_settings_ack(
+                    ack,
+                    CMD_SETTINGS_SET,
+                    SETTINGS_ACK_BUSY_REQUEST,
+                    state.settings_snapshot().seq,
+                ));
+            }
+            if state.uart_status() != UartStatus::Ready {
+                return Some(encode_settings_ack(
+                    ack,
+                    CMD_SETTINGS_SET,
+                    SETTINGS_ACK_UART_UNAVAILABLE,
+                    0,
+                ));
+            }
+            if !state.has_settings_snapshot() {
+                return Some(encode_settings_ack(
+                    ack,
+                    CMD_SETTINGS_SET,
+                    SETTINGS_ACK_NOT_READ,
+                    0,
+                ));
+            }
+            let Some(action) = SettingsAction::from_raw(op, value) else {
+                return Some(encode_settings_ack(
+                    ack,
+                    CMD_SETTINGS_SET,
+                    SETTINGS_ACK_INVALID_VALUE,
+                    0,
+                ));
+            };
+            if action == SettingsAction::Get {
+                return Some(encode_settings_ack(
+                    ack,
+                    CMD_SETTINGS_SET,
+                    SETTINGS_ACK_INVALID_VALUE,
+                    0,
+                ));
+            }
+            let seq = state.queue_settings(action);
+            Some(encode_settings_ack(
+                ack,
+                CMD_SETTINGS_SET,
+                SETTINGS_ACK_QUEUED,
+                seq,
+            ))
+        }
+        SettingsCommand::Poll => encode_settings_poll(reply, state.settings_snapshot()),
+        SettingsCommand::Cancel => {
+            let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            state.cancel_settings();
+            Some(encode_ack(ack, CMD_SETTINGS_CANCEL, 0))
+        }
     }
 }
 
@@ -258,7 +435,7 @@ fn handle_update_command(
     match command {
         UpdateCommand::Begin => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            if state.update_snapshot().state.is_active() {
+            if state.update_snapshot().state.is_active() || state.is_settings_in_flight() {
                 return Some(encode_ack(ack, CMD_UPDATE_BEGIN, 1));
             }
             state.update_begin();
@@ -287,6 +464,9 @@ fn handle_update_command(
         UpdateCommand::Status => encode_update_status(reply, state.update_snapshot()),
         UpdateCommand::EnterOta => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
+            if state.is_settings_in_flight() {
+                return Some(encode_ack(ack, CMD_UPDATE_ENTER_OTA, 1));
+            }
             let queued = state.queue_update_enter_ota();
             Some(encode_ack(ack, CMD_UPDATE_ENTER_OTA, u8::from(!queued)))
         }
@@ -301,7 +481,7 @@ fn handle_update_command(
         }
         UpdateCommand::ArmEmbedded => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            if state.update_snapshot().state.is_active() {
+            if state.update_snapshot().state.is_active() || state.is_settings_in_flight() {
                 return Some(encode_ack(ack, CMD_UPDATE_EMBEDDED, 1));
             }
             let Some(app) = crate::embedded::EMBEDDED_APP else {

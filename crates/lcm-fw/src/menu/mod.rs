@@ -233,24 +233,14 @@ fn apply_edit(prefs: &mut Preferences, slot: SettingSlot, right: bool) -> (bool,
     match slot {
         SettingSlot::Brightness => match prefs.headlight_preset.step_clamped(right) {
             Some(preset) => {
-                prefs.headlight_preset = preset;
-                prefs.headlight_brightness = preset.percent();
+                prefs.apply_headlight_preset(preset);
                 (true, SlotCue::pips(4 - preset.id()))
             }
             None => (false, SlotCue::LIMIT),
         },
         SettingSlot::BarLook => {
             let next = prefs.animation(AnimSlot::Idle).step(right);
-            prefs.set_animation(AnimSlot::Idle, next);
-            prefs.set_animation(
-                AnimSlot::Ride,
-                if next == Effect::Battery {
-                    Effect::Rainbow
-                } else {
-                    next
-                },
-            );
-            prefs.set_flag(Preferences::FLAG_STATUS_LEDS, next != Effect::Off);
+            prefs.apply_bar_effect(next);
             let cue = if next == Effect::Battery {
                 SlotCue::CONFIRM
             } else {
@@ -260,8 +250,7 @@ fn apply_edit(prefs: &mut Preferences, slot: SettingSlot, right: bool) -> (bool,
         }
         SettingSlot::DutyAlarm => match prefs.duty_alert_pct.step_clamped(right) {
             Some((threshold, pips)) => {
-                prefs.duty_alert_pct = threshold;
-                prefs.set_flag(Preferences::FLAG_DUTY_ALERTS, true);
+                prefs.apply_duty_alarm(threshold);
                 (true, SlotCue::pips(pips))
             }
             None => (false, SlotCue::LIMIT),
@@ -270,7 +259,7 @@ fn apply_edit(prefs: &mut Preferences, slot: SettingSlot, right: bool) -> (bool,
             if prefs.idle_timeout_enabled() == right {
                 (false, SlotCue::LIMIT)
             } else {
-                prefs.set_flag(Preferences::FLAG_IDLE_TIMEOUT, right);
+                prefs.apply_idle_timeout(right);
                 let cue = if right {
                     SlotCue::CONFIRM
                 } else {

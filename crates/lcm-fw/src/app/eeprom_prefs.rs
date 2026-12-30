@@ -1,5 +1,6 @@
 //! Mirrored preference records with 2-second debounced persistence.
 
+use core::num::NonZeroU8;
 use hk32f030m::EepromRegion;
 use lcm_core::prefs::{PREFS_BYTES, Preferences};
 
@@ -13,11 +14,19 @@ type Record = EepromRegion<PREFS_BYTES>;
 const PRIMARY: Record = Record::try_new(0).unwrap();
 const BACKUP: Record = Record::try_new(64).unwrap();
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveState {
+    Clean,
+    Pending(NonZeroU8),
+    // Stop automatic retries without advertising the RAM value as saved.
+    Failed,
+}
+
 pub(super) struct PrefsStore {
     pub(super) prefs: Preferences,
     // Write the less trusted copy first. Only flip after a verified write.
     primary_first: bool,
-    attempts_left: u8,
+    save: SaveState,
     debounce_20ms: u8,
 }
 
@@ -32,7 +41,7 @@ impl PrefsStore {
         Self {
             prefs: Preferences::blank(),
             primary_first: false,
-            attempts_left: 0,
+            save: SaveState::Clean,
             debounce_20ms: 0,
         }
     }
@@ -61,8 +70,13 @@ impl PrefsStore {
         store
     }
 
+    #[inline(always)]
+    pub(super) fn is_dirty(&self) -> bool {
+        self.save != SaveState::Clean
+    }
+
     pub(super) fn mark_dirty(&mut self) {
-        self.attempts_left = MAX_WRITE_ATTEMPTS;
+        self.save = SaveState::Pending(const { NonZeroU8::new(MAX_WRITE_ATTEMPTS).unwrap() });
         self.debounce_20ms = EEPROM_DEBOUNCE_20MS;
     }
 
@@ -83,25 +97,35 @@ impl PrefsStore {
         }
     }
 
-    /// Flush immediately, bypassing the debounce window (shutdown, OTA, and tests).
+    /// Flush immediately and report whether mirrored EEPROM persistence succeeded.
     ///
-    /// Returns `true` when the final retry just failed.
+    /// Returns `true` when clean or verified written, and `false` on write error.
     #[inline(never)]
-    pub(super) fn flush(&mut self, platform: &mut impl Platform) -> bool {
+    pub(super) fn flush_now(&mut self, platform: &mut impl Platform) -> bool {
         self.debounce_20ms = 0;
-        let Some(remaining) = self.attempts_left.checked_sub(1) else {
-            return false;
+        let attempts = match self.save {
+            SaveState::Clean => return true,
+            SaveState::Failed => return false,
+            SaveState::Pending(n) => n,
         };
-        match self.write_copies(platform) {
-            Ok(()) => {
-                self.attempts_left = 0;
-                false
-            }
-            Err(_) => {
-                self.attempts_left = remaining;
-                remaining == 0
-            }
+        self.save = match self.write_copies(platform) {
+            Ok(()) => SaveState::Clean,
+            Err(_) => match NonZeroU8::new(attempts.get() - 1) {
+                Some(n) => SaveState::Pending(n),
+                None => SaveState::Failed,
+            },
+        };
+        !self.is_dirty()
+    }
+
+    /// Signal the final failed attempt exactly once, even if the loop keeps running.
+    #[inline(always)]
+    pub(super) fn flush(&mut self, platform: &mut impl Platform) -> bool {
+        if let SaveState::Pending(_) = self.save {
+            self.flush_now(platform);
+            return self.save == SaveState::Failed;
         }
+        false
     }
 
     fn write_copies<P: Platform>(&mut self, platform: &mut P) -> Result<(), P::WriteError> {

@@ -1,5 +1,6 @@
 //! Compact persistent lighting preferences encoded with `vesc-protocol` cursors.
 
+use lcm_protocol::settings;
 use vesc_protocol::{crc16, wire_enum};
 
 use crate::Percent;
@@ -110,14 +111,14 @@ pub struct DutyAlertThreshold(u8);
 
 impl DutyAlertThreshold {
     /// Configurable on-board duty alarm stops (`70%`, `80%`, `90%`, `95%`).
-    pub const STOPS: [u8; 4] = [70, 80, 90, 95];
+    pub const STOPS: [u8; 4] = settings::DUTY_ALARM_STOPS;
     /// Default threshold (70 percent).
     pub const DEFAULT: Self = Self(70);
 
     /// Construct a threshold from 70 through 95 percent.
     #[must_use]
     pub const fn try_new(value: u8) -> Option<Self> {
-        if value >= 70 && value <= 95 {
+        if value >= settings::DUTY_ALARM_MIN && value <= settings::DUTY_ALARM_MAX {
             Some(Self(value))
         } else {
             None
@@ -200,19 +201,23 @@ pub struct Preferences {
     pub animations: [Effect; 5],
 }
 
-const _: () = assert!(core::mem::size_of::<Preferences>() == 11);
+const _: () = {
+    assert!(core::mem::size_of::<Preferences>() == 11);
+    assert!(settings::EFFECT_COUNT == Effect::COUNT);
+    assert!(settings::HEADLIGHT_PRESET_COUNT == HeadlightPreset::Dim.id() + 1);
+};
 
 impl Preferences {
     /// Enable audible feedback (bit 0).
-    pub const FLAG_BEEP: u8 = 1 << 0;
+    pub const FLAG_BEEP: u8 = settings::PREF_BEEP;
     /// Enable headlight output (bit 1).
-    pub const FLAG_HEADLIGHTS: u8 = 1 << 1;
+    pub const FLAG_HEADLIGHTS: u8 = settings::PREF_HEADLIGHTS;
     /// Enable status LEDs (bit 2).
-    pub const FLAG_STATUS_LEDS: u8 = 1 << 2;
+    pub const FLAG_STATUS_LEDS: u8 = settings::PREF_STATUS_LEDS;
     /// Enable high duty alerts (bit 3).
-    pub const FLAG_DUTY_ALERTS: u8 = 1 << 3;
+    pub const FLAG_DUTY_ALERTS: u8 = settings::PREF_DUTY_ALERTS;
     /// Enable idle timeout behavior (bit 4).
-    pub const FLAG_IDLE_TIMEOUT: u8 = 1 << 4;
+    pub const FLAG_IDLE_TIMEOUT: u8 = settings::PREF_IDLE_TIMEOUT;
     /// Latched hardware capability: `PD2` (`CHG_IN`) has an active-low pull-up (bit 5).
     pub const FLAG_ACTIVE_LOW_CHG_SENSE: u8 = 1 << 5;
 
@@ -353,6 +358,56 @@ impl Preferences {
     /// Step status-bar brightness by 5% within `0..=100%`.
     pub fn step_status_brightness(&mut self, increment: bool) {
         self.status_brightness = step_percent(self.status_brightness, increment);
+    }
+
+    /// Select a headlight preset and synchronize manual headlight brightness.
+    #[inline(always)]
+    pub fn apply_headlight_preset(&mut self, preset: HeadlightPreset) {
+        self.headlight_preset = preset;
+        self.headlight_brightness = preset.percent();
+    }
+
+    /// Set the status-bar effect while preserving the `Battery -> Ride: Rainbow`
+    /// split and enabling status LEDs unless `Effect::Off` is selected.
+    #[inline(always)]
+    pub fn apply_bar_effect(&mut self, effect: Effect) {
+        self.set_animation(AnimSlot::Idle, effect);
+        self.set_animation(
+            AnimSlot::Ride,
+            if effect == Effect::Battery {
+                Effect::Rainbow
+            } else {
+                effect
+            },
+        );
+        self.set_flag(Self::FLAG_STATUS_LEDS, effect != Effect::Off);
+    }
+
+    /// Set the high-duty alert threshold while keeping duty alerts enabled.
+    #[inline(always)]
+    pub fn apply_duty_alarm(&mut self, threshold: DutyAlertThreshold) {
+        self.duty_alert_pct = threshold;
+        self.set_flag(Self::FLAG_DUTY_ALERTS, true);
+    }
+
+    /// Enable or disable idle auto-shutoff.
+    #[inline(always)]
+    pub fn apply_idle_timeout(&mut self, enabled: bool) {
+        self.set_flag(Self::FLAG_IDLE_TIMEOUT, enabled);
+    }
+
+    /// Enable or disable lights (headlights and status LEDs together, matching
+    /// the single-click board shortcut).
+    #[inline(always)]
+    pub fn apply_lights_enabled(&mut self, enabled: bool) {
+        self.set_flag(Self::FLAG_HEADLIGHTS, enabled);
+        self.set_flag(Self::FLAG_STATUS_LEDS, enabled);
+    }
+
+    /// Enable or disable audible buzzer feedback.
+    #[inline(always)]
+    pub fn apply_sound_enabled(&mut self, enabled: bool) {
+        self.set_flag(Self::FLAG_BEEP, enabled);
     }
 
     /// Encode this record into the fixed-size EEPROM wire representation.

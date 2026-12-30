@@ -6,7 +6,8 @@
 //!
 //! Host commands over `COMM_CUSTOM_APP_DATA`:
 //! - `0x01`: Bridge status + latest valid VESC frame from LCM
-//! - `0x30` through `0x35` upload, verify, monitor, start and clear firmware updates.
+//! - `0x30` through `0x36` upload, verify, monitor, start, clear and arm firmware updates
+//! - `0x40` through `0x43` read, edit, poll and cancel remote LCM settings.
 
 #![no_std]
 #![deny(warnings, clippy::pedantic)]
@@ -49,9 +50,10 @@ use vescpkg_rs::prelude::*;
 use vescpkg_rs::{BaudRate, UartDuplexMode, UartSession};
 
 pub use protocol::{
-    CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED, CMD_UPDATE_ENTER_OTA,
-    CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, MAX_CAPTURED_FRAME, MAX_REPLY_LEN,
-    MAX_TX_CHUNK, OtaState, UartStatus, handle_command,
+    CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET, CMD_STATUS,
+    CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE,
+    CMD_UPDATE_RESET, CMD_UPDATE_STATUS, MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState,
+    UartStatus, handle_command,
 };
 pub use state::BridgeState;
 use state::{SELECTIVE_VALUES_MASK, TxAction};
@@ -253,6 +255,15 @@ impl Worker for LcmBridgeWorker {
                         });
                     }
                 }
+                TxAction::SettingsRequest { seq, len } => {
+                    if let Some(bytes) = tx_buf.get(..usize::from(len.get()))
+                        && let Ok(written) = uart.write(bytes)
+                    {
+                        let _ = ctx.with_state_mut(|state| {
+                            state.record_settings_sent(seq, written);
+                        });
+                    }
+                }
                 TxAction::ReplySelectiveValues => {
                     if let Some(len) =
                         encode_selective_values_reply(ctx.firmware().telemetry(), &mut tx_buf)
@@ -268,7 +279,10 @@ impl Worker for LcmBridgeWorker {
             }
         }
 
-        let ota_active = ctx.with_state_mut(|state| state.is_ota_active())?;
+        let ota_active = ctx.with_state_mut(|state| {
+            state.tick_settings();
+            state.is_ota_active()
+        })?;
 
         Some(if ota_active {
             OTA_POLL_INTERVAL
@@ -318,6 +332,9 @@ vescpkg_rs::vesc_package!(
     app_data = LcmBridgeAppData,
     library
 );
+
+#[cfg(test)]
+mod settings_roundtrip;
 
 #[cfg(test)]
 mod tests {
@@ -734,5 +751,272 @@ mod tests {
             state.process_rx_until_action(&poll, &mut offset, &mut tx),
             TxAction::Raw { len } if usize::from(len.get()) == update::ENTER_OTA_FRAME.len()
         ));
+    }
+
+    fn default_settings_snapshot() -> lcm_protocol::settings::SettingsSnapshot {
+        use lcm_protocol::settings;
+        settings::SettingsSnapshot {
+            guard_flags: settings::GUARD_CAN_WRITE
+                | settings::GUARD_TELEMETRY_FRESH
+                | settings::GUARD_STATIONARY
+                | settings::GUARD_PREFS_SAVED,
+            pref_flags: settings::PREF_BEEP
+                | settings::PREF_HEADLIGHTS
+                | settings::PREF_STATUS_LEDS
+                | settings::PREF_DUTY_ALERTS
+                | settings::PREF_IDLE_TIMEOUT,
+            headlight_preset: 0,
+            headlight_brightness: 100,
+            idle_effect: 2,
+            ride_effect: 5,
+            duty_alert_pct: 70,
+        }
+    }
+
+    #[test]
+    fn settings_roundtrip_stale_drop_cancel_and_mutual_exclusion() {
+        use lcm_protocol::settings;
+
+        let poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+        let mut state = BridgeState::new();
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+        let mut tx = [0_u8; MAX_TX_CHUNK];
+        let snap = default_settings_snapshot();
+
+        // UART not ready rejects settings requests; SET before GET returns NotRead (4).
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_GET], &mut reply),
+            Some(3)
+        );
+        assert_eq!(&reply[..3], &[CMD_SETTINGS_GET, 3, 0]);
+        state.set_uart_status(UartStatus::Ready);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_SET, 5, 0], &mut reply),
+            Some(3)
+        );
+        assert_eq!(&reply[..3], &[CMD_SETTINGS_SET, 4, 0]);
+
+        // Queue GET and confirm mutual exclusion with firmware updates.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_GET], &mut reply),
+            Some(3)
+        );
+        let seq = reply[2];
+        assert_eq!(reply[1], 0);
+        assert_ne!(seq, 0);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_GET], &mut reply),
+            Some(3)
+        );
+        assert_eq!(reply[1], 2);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_UPDATE_BEGIN], &mut reply),
+            Some(2)
+        );
+        assert_eq!(&reply[..2], &[CMD_UPDATE_BEGIN, 1]);
+
+        let mut offset = 0;
+        let TxAction::SettingsRequest { seq: tx_seq, len } =
+            state.process_rx_until_action(&poll, &mut offset, &mut tx)
+        else {
+            panic!("expected SettingsRequest");
+        };
+        assert_eq!(tx_seq, seq);
+        assert_eq!(usize::from(len.get()), settings::REQUEST_FRAME_LEN);
+        state.record_settings_sent(tx_seq, settings::REQUEST_FRAME_LEN);
+
+        // Stale sequence reply is dropped while still answering cmd 51 telemetry.
+        let mut resp = [0_u8; settings::RESPONSE_FRAME_LEN];
+        assert!(settings::encode_response_into(
+            settings::SettingsResponse {
+                seq: seq.wrapping_add(1),
+                status: settings::SettingsStatus::Ok,
+                snapshot: snap,
+            },
+            &mut resp
+        ));
+        offset = 0;
+        assert_eq!(
+            state.process_rx_until_action(&resp, &mut offset, &mut tx),
+            TxAction::ReplySelectiveValues
+        );
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
+            Some(13)
+        );
+        assert_eq!((reply[1], reply[4]), (2, 0));
+
+        // Matching reply completes GET.
+        assert!(settings::encode_response_into(
+            settings::SettingsResponse {
+                seq,
+                status: settings::SettingsStatus::Ok,
+                snapshot: snap,
+            },
+            &mut resp
+        ));
+        offset = 0;
+        assert_eq!(
+            state.process_rx_until_action(&resp, &mut offset, &mut tx),
+            TxAction::ReplySelectiveValues
+        );
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
+            Some(13)
+        );
+        assert_eq!((reply[1], reply[2], reply[4], reply[5]), (3, seq, 1, 0));
+        assert_eq!((reply[10], reply[11]), (2, 5));
+    }
+
+    #[test]
+    fn settings_cancel_invalid_and_ota_exclusion() {
+        use lcm_protocol::settings;
+
+        let poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+        let mut state = BridgeState::new();
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+        let mut tx = [0_u8; MAX_TX_CHUNK];
+        let snap = default_settings_snapshot();
+        state.set_uart_status(UartStatus::Ready);
+
+        // Prime a real snapshot first.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_GET], &mut reply),
+            Some(3)
+        );
+        let seq = reply[2];
+        let mut offset = 0;
+        let _ = state.process_rx_until_action(&poll, &mut offset, &mut tx);
+        state.record_settings_sent(seq, settings::REQUEST_FRAME_LEN);
+        let mut resp = [0_u8; settings::RESPONSE_FRAME_LEN];
+        assert!(settings::encode_response_into(
+            settings::SettingsResponse {
+                seq,
+                status: settings::SettingsStatus::Ok,
+                snapshot: snap,
+            },
+            &mut resp
+        ));
+        offset = 0;
+        let _ = state.process_rx_until_action(&resp, &mut offset, &mut tx);
+
+        // Invalid SET rejected (5), and cancel invalidates in-flight seq.
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_SET, 3, 75], &mut reply),
+            Some(3)
+        );
+        assert_eq!(reply[1], 5);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_SET, 1, 3], &mut reply),
+            Some(3)
+        );
+        let cancelled_seq = reply[2];
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_CANCEL], &mut reply),
+            Some(2)
+        );
+        assert!(settings::encode_response_into(
+            settings::SettingsResponse {
+                seq: cancelled_seq,
+                status: settings::SettingsStatus::Ok,
+                snapshot: settings::SettingsSnapshot {
+                    headlight_preset: 3,
+                    headlight_brightness: 15,
+                    ..snap
+                },
+            },
+            &mut resp
+        ));
+        offset = 0;
+        assert_eq!(
+            state.process_rx_until_action(&resp, &mut offset, &mut tx),
+            TxAction::ReplySelectiveValues
+        );
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
+            Some(13)
+        );
+        assert_eq!((reply[1], reply[8]), (0, 0));
+
+        // Armed OTA rejects settings requests.
+        arm_update_via_commands(&mut state, &update_test_image(9));
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_GET], &mut reply),
+            Some(3)
+        );
+        assert_eq!(reply[1], 1);
+    }
+
+    #[test]
+    fn settings_detects_timeout_and_unsupported_firmware() {
+        use lcm_protocol::settings;
+
+        let poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+        let mut reply = [0_u8; MAX_REPLY_LEN];
+        let mut tx = [0_u8; MAX_TX_CHUNK];
+
+        // Fresh bridge with app polls flowing but no 0xfc reply -> Unsupported (5).
+        let mut old_fw = BridgeState::new();
+        old_fw.set_uart_status(UartStatus::Ready);
+        assert_eq!(
+            handle_command(&mut old_fw, &[CMD_SETTINGS_GET], &mut reply),
+            Some(3)
+        );
+        let old_seq = reply[2];
+        let mut offset = 0;
+        let _ = old_fw.process_rx_until_action(&poll, &mut offset, &mut tx);
+        old_fw.record_settings_sent(old_seq, settings::REQUEST_FRAME_LEN);
+        for _ in 0..6 {
+            offset = 0;
+            assert_eq!(
+                old_fw.process_rx_until_action(&poll, &mut offset, &mut tx),
+                TxAction::ReplySelectiveValues
+            );
+        }
+        assert_eq!(
+            handle_command(&mut old_fw, &[CMD_SETTINGS_POLL], &mut reply),
+            Some(13)
+        );
+        assert_eq!(reply[1], 5);
+
+        // Supported firmware that stops replying -> Timeout (4).
+        let mut state = BridgeState::new();
+        state.set_uart_status(UartStatus::Ready);
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_GET], &mut reply),
+            Some(3)
+        );
+        let seq = reply[2];
+        offset = 0;
+        let _ = state.process_rx_until_action(&poll, &mut offset, &mut tx);
+        state.record_settings_sent(seq, settings::REQUEST_FRAME_LEN);
+        let mut resp = [0_u8; settings::RESPONSE_FRAME_LEN];
+        assert!(settings::encode_response_into(
+            settings::SettingsResponse {
+                seq,
+                status: settings::SettingsStatus::Ok,
+                snapshot: default_settings_snapshot(),
+            },
+            &mut resp
+        ));
+        offset = 0;
+        let _ = state.process_rx_until_action(&resp, &mut offset, &mut tx);
+
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_GET], &mut reply),
+            Some(3)
+        );
+        let timeout_seq = reply[2];
+        offset = 0;
+        let _ = state.process_rx_until_action(&poll, &mut offset, &mut tx);
+        state.record_settings_sent(timeout_seq, settings::REQUEST_FRAME_LEN);
+        for _ in 0..600 {
+            state.tick_settings();
+        }
+        assert_eq!(
+            handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
+            Some(13)
+        );
+        assert_eq!(reply[1], 4);
     }
 }

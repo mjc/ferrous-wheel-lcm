@@ -1,0 +1,170 @@
+//! Exercise both ends of the actual LCM poll loop. Only the peripherals and
+//! motor sensor readings are simulated. No direct access to App preferences.
+
+use super::*;
+use hk32f030m::{EEPROM_SIZE, EepromRegion};
+use lcm_core::{Headlight, MAX_FRAME};
+use lcm_fw::app::{App, AppAction, Platform};
+
+struct Board {
+    bridge: BridgeState,
+    eeprom: [u8; EEPROM_SIZE],
+    writes: usize,
+    erpm: f32,
+    fail_writes: bool,
+}
+
+impl Board {
+    fn parked() -> Self {
+        let mut bridge = BridgeState::new();
+        bridge.set_uart_status(UartStatus::Ready);
+        Self {
+            bridge,
+            eeprom: [0xff; EEPROM_SIZE],
+            writes: 0,
+            erpm: 0.0,
+            fail_writes: false,
+        }
+    }
+
+    fn advance(&mut self, app: &mut App, polls: usize) {
+        for _ in 0..polls {
+            assert_eq!(app.step(self, &mut [0; MAX_FRAME]), AppAction::Continue);
+        }
+    }
+
+    // Use the same request and result bytes as VESC Tool. A successful
+    // enqueue alone must never stand in for a reply from the running app.
+    fn transact(&mut self, app: &mut App, request: &[u8]) -> [u8; 13] {
+        let ack = self.command(request);
+        assert_eq!(ack[..2], [request[0], 0]);
+        let op = request.get(1).copied().unwrap_or(0);
+        for _ in 0..8 {
+            self.advance(app, 1);
+            let poll: [u8; 13] = self.command(&[0x42]).try_into().unwrap();
+            if poll[1] == 3 {
+                assert_eq!(poll[..5], [0x42, 3, ack[2], op, 1]);
+                return poll;
+            }
+        }
+        panic!("no board response to {request:?}");
+    }
+
+    fn command(&mut self, packet: &[u8]) -> std::vec::Vec<u8> {
+        let mut reply = [0; MAX_REPLY_LEN];
+        let len = handle_command(&mut self.bridge, packet, &mut reply).expect("bridge command");
+        reply[..len].to_vec()
+    }
+}
+
+impl Platform for Board {
+    type WriteError = ();
+
+    fn exchange_uart_frame(&mut self, tx: &[u8], rx: &mut [u8]) -> Option<usize> {
+        let mut reply = [0; MAX_TX_CHUNK];
+        let mut offset = 0;
+        let action = self
+            .bridge
+            .process_rx_until_action(tx, &mut offset, &mut reply);
+        assert_eq!(offset, tx.len());
+        let len = match action {
+            TxAction::None => return None,
+            TxAction::SendPage { .. } => panic!("settings must not start an update"),
+            TxAction::SettingsRequest { seq, len } => {
+                let len = usize::from(len.get());
+                self.bridge.record_settings_sent(seq, len);
+                len
+            }
+            TxAction::Raw { len } => usize::from(len.get()),
+            TxAction::ReplySelectiveValues => encode_selective_values_reply_from(
+                SelectiveValuesSample {
+                    input_current_amps: 0.0,
+                    duty_ratio: 0.0,
+                    erpm: self.erpm,
+                    input_volts: 60.0,
+                    battery_fraction: 0.75,
+                    fault_active: false,
+                    fault_wire_code: 0,
+                },
+                &mut reply,
+            )
+            .unwrap(),
+        };
+        rx[..len].copy_from_slice(&reply[..len]);
+        Some(len)
+    }
+
+    fn read_eeprom<const N: usize>(&mut self, region: EepromRegion<N>) -> Option<[u8; N]> {
+        self.eeprom[region.range()].try_into().ok()
+    }
+
+    fn write_eeprom<const N: usize>(
+        &mut self,
+        region: EepromRegion<N>,
+        data: &[u8; N],
+    ) -> Result<(), Self::WriteError> {
+        self.writes += 1;
+        if self.fail_writes {
+            return Err(());
+        }
+        self.eeprom[region.range()].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn button_pressed(&self) -> bool {
+        false
+    }
+    fn pet_watchdog(&mut self) {}
+    fn set_headlights(&mut self, _: Headlight) {}
+    fn set_buzzer(&mut self, _: bool) {}
+    fn set_status_led(&mut self, _: bool) {}
+    fn delay_ms(&mut self, _: u32) {}
+    fn show_pixels(&mut self, _: &[[u8; 3]; 10]) {}
+}
+
+#[test]
+fn edits_cross_uart_and_survive_a_board_restart() {
+    let mut board = Board::parked();
+    let mut app = App::new(&mut board);
+    board.advance(&mut app, 12);
+    let initial = board.transact(&mut app, &[0x40]);
+    assert_eq!(initial[5..], [0, 0x87, 0x1f, 0, 100, 2, 5, 70]);
+    assert_eq!(board.writes, 0);
+    for (op, value) in [(1, 2), (2, 13), (3, 90), (4, 0), (5, 0), (6, 0)] {
+        let result = board.transact(&mut app, &[0x41, op, value]);
+        assert_eq!(result[5], 0, "operation {op} failed: {result:?}");
+        assert_ne!(result[6] & 0x80, 0);
+    }
+    assert_eq!(board.writes, 12, "each edit updates both EEPROM copies");
+    let mut rebooted = App::new(&mut board);
+    board.advance(&mut rebooted, 12);
+    let readback = board.transact(&mut rebooted, &[0x40]);
+    assert_eq!(readback[5..], [0, 0x87, 0x08, 2, 40, 13, 13, 90]);
+
+    board.erpm = 800.0;
+    board.advance(&mut rebooted, 3);
+    let rejected = board.transact(&mut rebooted, &[0x41, 3, 70]);
+    assert_eq!(rejected[5], 1);
+    assert_eq!(rejected[12], 90);
+    assert_eq!(board.writes, 12);
+}
+
+#[test]
+fn exhausted_retries_do_not_turn_an_unsaved_value_into_a_success() {
+    let mut board = Board::parked();
+    let mut app = App::new(&mut board);
+    board.advance(&mut app, 12);
+    board.transact(&mut app, &[0x40]);
+    board.fail_writes = true;
+    let failed = board.transact(&mut app, &[0x41, 3, 80]);
+    assert_eq!(failed[5], 8);
+    board.advance(&mut app, 30);
+    let after = board.transact(&mut app, &[0x40]);
+    assert_eq!(after[6] & 0x80, 0, "RAM still differs from EEPROM");
+    board.fail_writes = false;
+    let retried = board.transact(&mut app, &[0x41, 3, 80]);
+    assert_eq!(retried[5], 0);
+    let mut rebooted = App::new(&mut board);
+    board.advance(&mut rebooted, 12);
+    assert_eq!(board.transact(&mut rebooted, &[0x40])[12], 80);
+}

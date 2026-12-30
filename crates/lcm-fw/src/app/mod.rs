@@ -4,6 +4,7 @@
 mod bms;
 mod eeprom_prefs;
 mod lighting;
+mod remote;
 #[cfg(test)]
 mod tests;
 mod trackers;
@@ -14,7 +15,10 @@ use lcm_core::{
     Headlight, Motion, Percent, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, imu::COMM_GET_IMU_DATA_FRAME,
     is_external_shutdown_payload, prefs::Preferences,
 };
-use lcm_protocol::update::ENTER_OTA_FRAME;
+use lcm_protocol::{
+    settings::{self, SettingsStatus},
+    update::ENTER_OTA_FRAME,
+};
 use vesc_protocol::parse_short_frame;
 
 use self::bms::BmsState;
@@ -100,6 +104,8 @@ pub enum PollKind {
     Imu = 2,
     /// Dedicated `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`) battery SoC query.
     Battery = 3,
+    /// Out-of-band remote settings reply expecting a `cmd 51` telemetry response.
+    SettingsReply = 4,
 }
 
 // Rust niche-packs ExchangeOutcome<PollKind> into 2 bytes (smaller than ExchangeOutcome<u8>'s 3 bytes!).
@@ -187,6 +193,7 @@ pub struct App {
     pending_tone: Option<ToneId>,
     boot_batt_announced: bool,
     last_hold_step: u8,
+    pending_settings: Option<(u8, SettingsStatus)>,
     adc: AdcState,
     imu: ImuTracker,
     idle: IdleTimer,
@@ -229,6 +236,7 @@ impl App {
             pending_tone: None,
             boot_batt_announced: false,
             last_hold_step: 0,
+            pending_settings: None,
             tick: 0,
             phase: 0,
             buzz_div: Divider::fire_first(),
@@ -298,11 +306,26 @@ impl App {
         } else {
             None
         };
-        if let Some(body) = payload
-            && is_external_shutdown_payload(body)
-        {
-            self.bms.trigger_external_shutdown();
-            return AppAction::Continue;
+        if let Some(body) = payload {
+            if is_external_shutdown_payload(body) {
+                self.bms.trigger_external_shutdown();
+                return AppAction::Continue;
+            }
+            if let Some(req) = settings::decode_request_payload(body) {
+                self.handle_settings_request(req, platform);
+                self.shutdown
+                    .observe_button_without_poll(platform.button_pressed());
+                return AppAction::Continue;
+            }
+            if body.len() == settings::REQUEST_PAYLOAD_LEN
+                && body[..5] == settings::FRAME_PREFIX
+                && body[5] == (settings::PROTOCOL_VERSION << 4)
+            {
+                self.queue_settings_reply(body[6], SettingsStatus::InvalidValue);
+                self.shutdown
+                    .observe_button_without_poll(platform.button_pressed());
+                return AppAction::Continue;
+            }
         }
         self.apply_poll_result(kind, payload, platform)
     }
@@ -327,7 +350,7 @@ impl App {
                 self.shutdown.observe_button_without_poll(pressed);
                 None
             }
-            PollKind::Telemetry => {
+            PollKind::Telemetry | PollKind::SettingsReply => {
                 let ev = self
                     .telemetry
                     .observe_poll_with_adc(payload, self.adc.footpads);
@@ -461,7 +484,12 @@ impl App {
     #[inline(never)]
     pub fn step<P: Platform>(&mut self, platform: &mut P, rx: &mut [u8]) -> AppAction {
         platform.pet_watchdog();
-        let (tx, kind) = self.next_poll_request();
+        let mut settings_tx = [0u8; settings::RESPONSE_FRAME_LEN];
+        let (tx, kind) = if let Some(len) = self.take_settings_reply_into(&mut settings_tx) {
+            (&settings_tx[..len], PollKind::SettingsReply)
+        } else {
+            self.next_poll_request()
+        };
         let frame_len = platform.exchange_uart_frame(tx, rx);
         let frame = frame_len.and_then(|n| rx.get(..n));
         let action = self.observe_frame(kind, frame, platform);
@@ -683,8 +711,8 @@ impl App {
         if let (Some(pads), Some(action)) = (pads, self.button.take_action(self.menu.is_active())) {
             match action {
                 ButtonAction::ToggleLights => {
-                    let on = self.store.prefs.toggle_flag(Preferences::FLAG_HEADLIGHTS);
-                    self.store.prefs.set_flag(Preferences::FLAG_STATUS_LEDS, on);
+                    let on = !self.store.prefs.enable_headlights();
+                    self.store.prefs.apply_lights_enabled(on);
                     self.store.mark_dirty();
                     self.lighting.trigger_toggle_flash(on);
                     if !on && let Some(pct) = self.lighting.battery_soc().percent() {
@@ -694,7 +722,8 @@ impl App {
                     }
                 }
                 ButtonAction::ToggleSound => {
-                    let on = self.store.prefs.toggle_flag(Preferences::FLAG_BEEP);
+                    let on = !self.store.prefs.enable_beep();
+                    self.store.prefs.apply_sound_enabled(on);
                     self.store.mark_dirty();
                     self.pending_tone = Some(if on { ToneId::MuteOff } else { ToneId::MuteOn });
                 }

@@ -221,5 +221,6 @@ fn starts_and_pets_watchdog_and_delays_loop() {
 mod controls;
 mod lighting;
 mod power;
+mod remote;
 mod scenes;
 mod storage;
