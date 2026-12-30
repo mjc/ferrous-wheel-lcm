@@ -27,6 +27,7 @@ pub mod app_board;
 pub mod board;
 pub mod buzzer;
 pub mod input;
+pub mod menu;
 /// Single-owner UART and lighting state machine.
 pub mod module;
 /// Conservative power-off policy for the LCM application.

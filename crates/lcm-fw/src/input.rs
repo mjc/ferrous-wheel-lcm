@@ -20,6 +20,8 @@ pub enum GestureEvent {
     DoubleClick,
     /// Three short clicks: toggle buzzer mute.
     TripleClick,
+    /// Four short clicks: enter or exit the parked settings menu.
+    QuadClick,
     /// Five short clicks: request a parked factory reset.
     PentaClick,
 }
@@ -137,6 +139,7 @@ const fn click_event(clicks: u8) -> Option<GestureEvent> {
         1 => Some(GestureEvent::SingleClick),
         2 => Some(GestureEvent::DoubleClick),
         3 => Some(GestureEvent::TripleClick),
+        4 => Some(GestureEvent::QuadClick),
         5 => Some(GestureEvent::PentaClick),
         _ => None,
     }
@@ -173,7 +176,7 @@ mod tests {
             Some(GestureEvent::SingleClick),
             Some(GestureEvent::DoubleClick),
             Some(GestureEvent::TripleClick),
-            None,
+            Some(GestureEvent::QuadClick),
             Some(GestureEvent::PentaClick),
         ];
         for (count, event) in (1_u8..=5).zip(expected) {

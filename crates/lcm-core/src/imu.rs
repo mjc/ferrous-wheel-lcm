@@ -1,7 +1,5 @@
 //! Integer-only decoding and orientation tracking for VESC IMU samples.
 
-use core::num::NonZeroU8;
-
 pub use vesc_protocol::telemetry::IMU_ROLL_PITCH_REQUEST_FRAME as COMM_GET_IMU_DATA_FRAME;
 use vesc_protocol::telemetry::decode_imu_roll_pitch;
 
@@ -49,44 +47,38 @@ impl ImuSample {
 }
 
 /// Stateful lift and side-roll detector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImuOrientation {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImuOrientation<const SIDE_THRESHOLD_DEG: u16 = 65, const SIDE_REQUIRED_TICKS: u8 = 4> {
     side_ticks: u8,
-    side_threshold_deg: u8,
-    side_required_ticks: NonZeroU8,
 }
-impl Default for ImuOrientation {
-    fn default() -> Self {
-        Self {
-            side_ticks: 0,
-            side_threshold_deg: 65,
-            side_required_ticks: NonZeroU8::new(4).unwrap(),
-        }
-    }
-}
+
 impl ImuOrientation {
-    /// Construct a tracker with roll threshold and required consecutive samples.
-    #[must_use]
-    pub const fn new(side_threshold_deg: u8, side_required_ticks: NonZeroU8) -> Self {
-        Self {
-            side_ticks: 0,
-            side_threshold_deg,
-            side_required_ticks,
-        }
-    }
     /// Return true for the ALCM lift pitch band (76 through 105 degrees).
     #[must_use]
     pub const fn is_lifted(sample: ImuSample) -> bool {
         sample.pitch_deg >= 76 && sample.pitch_deg <= 105
     }
+}
+
+impl<const SIDE_THRESHOLD_DEG: u16, const SIDE_REQUIRED_TICKS: u8>
+    ImuOrientation<SIDE_THRESHOLD_DEG, SIDE_REQUIRED_TICKS>
+{
+    /// Construct a tracker with compile-time roll threshold and dwell count.
+    #[must_use]
+    pub const fn new() -> Self {
+        const {
+            assert!(SIDE_REQUIRED_TICKS >= 1);
+        }
+        Self { side_ticks: 0 }
+    }
     /// Update roll dwell and report a sustained side orientation.
     pub fn is_rolled_on_side(&mut self, sample: ImuSample) -> bool {
-        if sample.roll_deg.unsigned_abs() >= u16::from(self.side_threshold_deg) {
+        if sample.roll_deg.unsigned_abs() >= SIDE_THRESHOLD_DEG {
             self.side_ticks = self.side_ticks.saturating_add(1);
         } else {
             self.side_ticks = 0;
         }
-        self.side_ticks >= self.side_required_ticks.get()
+        self.side_ticks >= SIDE_REQUIRED_TICKS
     }
 }
 
@@ -134,7 +126,7 @@ mod tests {
     }
     #[test]
     fn lift_and_sustained_roll() {
-        let mut t = ImuOrientation::new(60, NonZeroU8::new(3).unwrap());
+        let mut t = ImuOrientation::<60, 3>::new();
         let s = ImuSample::try_new(90, 70).unwrap();
         assert!(ImuOrientation::is_lifted(s));
         assert!(!t.is_rolled_on_side(s));

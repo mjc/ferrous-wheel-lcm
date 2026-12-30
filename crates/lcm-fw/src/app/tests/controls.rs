@@ -88,7 +88,7 @@ fn parked_enter_ota_frame_is_accepted_and_riding_frame_is_rejected() {
 }
 
 #[test]
-fn multi_click_shortcuts_toggle_cycle_mute_and_factory_reset() {
+fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
     let mut p = Mock {
         reply: Some(parked_frame()),
         ..Mock::default()
@@ -114,6 +114,25 @@ fn multi_click_shortcuts_toggle_cycle_mute_and_factory_reset() {
     click_sequence(&mut app, &mut p, 3);
     assert!(app.muted);
 
+    click_sequence(&mut app, &mut p, 4);
+    assert!(app.menu.is_active());
+    // Pressing one footpad while stationary must keep the menu open and edit the value.
+    let preset_before = app.store.prefs.headlight_preset;
+    p.reply = Some(refloat_frame(
+        lcm_core::RefloatState::FaultStartup,
+        FootpadState::Right,
+        0,
+        600,
+        None,
+        &[],
+    ));
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    assert!(app.menu.is_active());
+    assert_eq!(app.store.prefs.headlight_preset, preset_before.next());
+    p.reply = Some(parked_frame());
+    click_sequence(&mut app, &mut p, 4);
+    assert!(!app.menu.is_active());
+
     app.store.prefs.enable_beep = false;
     app.store.prefs.personal_color_hue = 73;
     click_sequence(&mut app, &mut p, 5);
@@ -124,6 +143,28 @@ fn multi_click_shortcuts_toggle_cycle_mute_and_factory_reset() {
         let record = stored[offset..offset + PREFS_BYTES].try_into().unwrap();
         assert_eq!(Preferences::decode(record), Some(Preferences::defaults()));
     }
+}
+
+#[test]
+fn saved_headlight_preset_survives_reboot_without_remote_brightness() {
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    click_sequence(&mut app, &mut p, 2); // Full (100%) -> Bright (70%)
+    assert_eq!(
+        app.store.prefs.headlight_preset,
+        lcm_core::prefs::HeadlightPreset::Bright
+    );
+
+    // Reboot into a fresh App using persisted EEPROM and Refloat frames with no brightness.
+    let mut rebooted = App::<lcm_core::PintV, false>::new(&mut p);
+    let _ = rebooted.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    assert_eq!(
+        rebooted.lighting.fader_target(),
+        Headlight::forward(lcm_core::prefs::HeadlightPreset::Bright.percent())
+    );
 }
 
 #[test]
@@ -194,7 +235,7 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
 }
 
 #[test]
-fn local_gesture_toggles_headlights() {
+fn local_gesture_toggles_headlights_and_opens_menu() {
     let mut p = Mock {
         reply: Some(parked_frame()),
         ..Mock::default()
@@ -209,6 +250,16 @@ fn local_gesture_toggles_headlights() {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
     assert!(!app.store.prefs.enable_headlights);
+    for _ in 0..4 {
+        p.button = true;
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        p.button = false;
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    }
+    for _ in 0..crate::input::INTER_CLICK_TICKS {
+        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    }
+    assert!(app.menu.is_active());
 }
 
 #[test]

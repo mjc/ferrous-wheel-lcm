@@ -314,6 +314,20 @@ impl Animator {
         fill_bar(pixels, count, [intensity; 3]);
     }
 
+    /// Render a compact category/value marker for the local configuration menu.
+    pub fn render_menu_bar(
+        &mut self,
+        category: u8,
+        value: crate::Percent,
+        hue: u8,
+        intensity: u8,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
+        let count = ceil_div_by_10(value.get());
+        let color = hsv_to_rgb(hue.wrapping_add(category.wrapping_mul(32)), intensity);
+        fill_bar(pixels, count, color);
+    }
+
     /// Render a red critical-battery pulse.
     pub fn render_critical_battery_pulse(
         &mut self,

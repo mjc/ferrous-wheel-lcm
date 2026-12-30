@@ -148,7 +148,17 @@ fn enter_vesc_fallback(tracker: &mut TelemetryTracker) {
 #[test]
 fn telemetry_access_predicates_match_contract() {
     assert!(!TelemetryAccess::Unsafe.allows_parked_actions());
-    assert!(TelemetryAccess::Parked.allows_parked_actions());
+    assert_eq!(TelemetryAccess::Unsafe.stationary_pads(), None);
+    for pads in [
+        FootpadState::None,
+        FootpadState::Left,
+        FootpadState::Right,
+        FootpadState::Both,
+    ] {
+        let access = TelemetryAccess::Stationary(pads);
+        assert_eq!(access.stationary_pads(), Some(pads));
+        assert_eq!(access.allows_parked_actions(), pads == FootpadState::None);
+    }
 }
 
 #[test]
@@ -188,7 +198,10 @@ fn fresh_input_maps_parked_pads_riding_and_fault_while_ignoring_opaque_relay() {
     assert!(tracker.allows_enter_ota::<true>());
 
     let input = tracker.fresh_input();
-    assert_eq!(input.access, TelemetryAccess::Parked);
+    assert_eq!(
+        input.access,
+        TelemetryAccess::Stationary(FootpadState::None)
+    );
     assert!(!input.locked);
     assert!(!input.fault);
 
@@ -199,7 +212,7 @@ fn fresh_input_maps_parked_pads_riding_and_fault_while_ignoring_opaque_relay() {
             ShutdownEvidence::Unsafe
         );
         let input = tracker.fresh_input();
-        assert_eq!(input.access, TelemetryAccess::Unsafe);
+        assert_eq!(input.access, TelemetryAccess::Stationary(pad_state));
         assert!(!input.locked);
         assert!(!input.fault);
         assert!(!tracker.allows_enter_ota::<false>());
@@ -254,7 +267,7 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
     assert_eq!(
         input.access,
         if expected_parked {
-            TelemetryAccess::Parked
+            TelemetryAccess::Stationary(FootpadState::None)
         } else {
             TelemetryAccess::Unsafe
         }

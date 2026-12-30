@@ -149,6 +149,14 @@ impl Telemetry {
         self.is_stationary_refloat() && self.pads.is_clear()
     }
 
+    /// Return `true` when this sample is a fresh, stationary Refloat reading
+    /// suitable for footpad-driven settings menu navigation (allows footpad contact).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_stationary_for_menu(&self) -> bool {
+        self.is_stationary_refloat()
+    }
+
     /// Return `true` when this sample is a fresh, stationary generic VESC
     /// `GET_VALUES` fallback reading (no Refloat/FOB telemetry present).
     ///

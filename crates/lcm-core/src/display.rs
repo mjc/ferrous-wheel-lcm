@@ -39,6 +39,18 @@ const FOOTPAD_FADE_RECIP: [u8; 9] = [255, 128, 85, 64, 51, 43, 36, 32, 28];
 /// Fixed-point Q0.16 representation of `1/10` (`round(65536 / 10)`).
 const TENTH_Q16: u16 = 6_554;
 
+/// Decoded headlight direction without brightness scaling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeadlightDir {
+    /// Headlights hidden (e.g. parked lift range).
+    #[default]
+    Off,
+    /// Forward headlight direction.
+    Forward,
+    /// Reverse headlight direction.
+    Reverse,
+}
+
 /// Decoded headlight direction and non-zero brightness (`1..=100`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadlightDrive {
@@ -307,16 +319,9 @@ fn active_footpad_scale(t: &Telemetry, bar_intensity: u8) -> Option<u8> {
 }
 
 /// Select the highest-priority status-bar pattern for one telemetry sample
-/// using an already-computed battery percentage.
+/// using an already-computed battery percentage (excluding fault overlays).
 #[inline(always)]
-fn classify_bar(percent: Percent, t: &Telemetry, bar_intensity: u8) -> BarPattern {
-    if t.fault.is_some() {
-        return BarPattern::Gauge {
-            count: BAR_PIXELS,
-            lead_q16: None,
-            color: BarColor::Red,
-        };
-    }
+fn classify_bar_no_fault(percent: Percent, t: &Telemetry, bar_intensity: u8) -> BarPattern {
     if let Motion::Riding {
         duty: duty @ DUTY_BAR_MIN..,
         ..
@@ -346,6 +351,20 @@ fn classify_bar(percent: Percent, t: &Telemetry, bar_intensity: u8) -> BarPatter
     classify_battery_bar(percent, is_parked(t.motion))
 }
 
+/// Select the highest-priority status-bar pattern for one telemetry sample
+/// using an already-computed battery percentage.
+#[inline(always)]
+fn classify_bar(percent: Percent, t: &Telemetry, bar_intensity: u8) -> BarPattern {
+    if t.fault.is_some() {
+        return BarPattern::Gauge {
+            count: BAR_PIXELS,
+            lead_q16: None,
+            color: BarColor::Red,
+        };
+    }
+    classify_bar_no_fault(percent, t, bar_intensity)
+}
+
 /// Logical ten-pixel status bar. Each pixel is RGB, prior to GRB serialization.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Lights {
@@ -365,10 +384,45 @@ pub struct Display {
 }
 
 impl Display {
+    /// Track headlight direction only, without decoding or scaling brightness.
+    pub fn headlight_dir(&mut self, t: &Telemetry) -> HeadlightDir {
+        match t.motion {
+            Motion::Riding { inverted, .. } => {
+                if t.erpm.unsigned_abs() > DIRECTION_ERPM_DEADBAND {
+                    self.reverse = (t.erpm < 0) ^ inverted;
+                }
+                if self.reverse {
+                    HeadlightDir::Reverse
+                } else {
+                    HeadlightDir::Forward
+                }
+            }
+            Motion::Parked { pitch } => {
+                self.reverse = false;
+                if LIFT_HIDE_PITCH_RANGE.contains(&pitch) {
+                    HeadlightDir::Off
+                } else {
+                    HeadlightDir::Forward
+                }
+            }
+        }
+    }
+
     /// Track direction for a client that renders its own status bar and alarms.
     pub fn headlight(&mut self, t: &Telemetry) -> Headlight {
         self.update_headlight(t, Brightness::from_raw(t.brightness()))
             .0
+    }
+
+    /// Paint the standard status bar onto an already-zeroed pixel buffer when
+    /// fault overlays have already been handled by the caller.
+    pub fn status_bar_into_blank(
+        percent: Percent,
+        t: &Telemetry,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
+        let intensity = Brightness::from_raw(t.brightness()).bar_intensity;
+        classify_bar_no_fault(percent, t, intensity).paint(pixels, intensity);
     }
 
     /// Paint the standard status bar using an already-computed battery percentage

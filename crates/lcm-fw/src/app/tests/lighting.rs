@@ -177,6 +177,7 @@ fn status_bar_uses_battery_estimator_instead_of_raw_voltage() {
             telemetry: Some(sagged),
             prefs: &ride_prefs,
             mode: IdleMode::Active,
+            menu_status: MenuStatus::Closed,
             safe: false,
             imu_lifted: false,
             imu_rolled_on_side: false,

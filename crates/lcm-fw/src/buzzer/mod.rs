@@ -17,6 +17,10 @@ pub enum ToneId {
     MuteOff,
     /// Lock action inhibited.
     LockInhibited,
+    /// Menu navigation tick.
+    MenuTick,
+    /// Menu selection confirmation.
+    MenuConfirm,
     /// Factory reset warning melody.
     FactoryReset,
     /// Repeating fault warning.
@@ -51,6 +55,16 @@ const fn pattern(id: ToneId) -> Pattern {
         },
         ToneId::LockInhibited => Pattern {
             bits: 0b1010_1010_0000_0000,
+            ticks: 8,
+            critical: false,
+        },
+        ToneId::MenuTick => Pattern {
+            bits: 0b1000_0000_0000_0000,
+            ticks: 3,
+            critical: false,
+        },
+        ToneId::MenuConfirm => Pattern {
+            bits: 0b1100_1111_0000_0000,
             ticks: 8,
             critical: false,
         },

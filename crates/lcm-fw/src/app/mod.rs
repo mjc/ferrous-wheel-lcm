@@ -10,7 +10,7 @@ mod trackers;
 use hk32f030m::EepromRegion;
 
 use lcm_core::{
-    BoardProfile, Headlight, Motion, anim::BAR_PIXELS, imu::COMM_GET_IMU_DATA_FRAME,
+    BoardProfile, Headlight, LcmBrightness, Motion, anim::BAR_PIXELS, imu::COMM_GET_IMU_DATA_FRAME,
     prefs::Preferences,
 };
 use lcm_protocol::{BENCH_REBOOT_FRAME, update::ENTER_OTA_FRAME};
@@ -22,6 +22,7 @@ use self::trackers::{FreshInput, ImuTracker, TelemetryTracker};
 use crate::{
     buzzer::{BuzzerEngine, ToneId},
     input::{GestureEvent, GestureRecognizer},
+    menu::{MenuCategory, MenuFeedback, MenuInput, MenuStatus, SettingsMenu},
     power::{IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
 };
 
@@ -99,6 +100,7 @@ pub struct App<B: BoardProfile, const BENCH_OTA: bool> {
     lighting: Lighting,
     store: PrefsStore,
     gestures: GestureRecognizer,
+    menu: SettingsMenu,
     idle: IdleTimer,
     shutdown: Shutdown,
     buzzer: BuzzerEngine,
@@ -120,6 +122,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             lighting: Lighting::new(),
             store,
             gestures: GestureRecognizer::new(),
+            menu: SettingsMenu::new(),
             idle: IdleTimer::new(),
             shutdown: Shutdown::default(),
             buzzer: BuzzerEngine::new(),
@@ -159,8 +162,8 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             Some(sample) => self.idle.update(pressed, sample),
         };
         let gesture = self.gestures.sample(pressed).event;
-        let tone = self.handle_gestures(gesture, input);
-        self.render(platform, input, mode, tone);
+        let (tone, menu_status) = self.handle_gestures_and_menu(gesture, input);
+        self.render(platform, input, mode, menu_status, tone);
         if mode == IdleMode::Off && evidence == Some(ShutdownEvidence::Parked) {
             return self.shutdown_outputs(platform, 80);
         }
@@ -212,6 +215,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         platform: &mut impl Platform,
         input: FreshInput,
         mode: IdleMode,
+        menu_status: MenuStatus,
         mut tone: Option<ToneId>,
     ) {
         let safe = input.access.allows_parked_actions();
@@ -222,6 +226,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 telemetry: current,
                 prefs: &self.store.prefs,
                 mode,
+                menu_status,
                 safe,
                 imu_lifted: self.imu.lifted(),
                 imu_rolled_on_side: self.imu.rolled_on_side(),
@@ -272,44 +277,99 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         AppAction::Shutdown
     }
 
-    fn handle_gestures(
+    fn handle_gestures_and_menu(
         &mut self,
         gesture: Option<GestureEvent>,
         input: FreshInput,
-    ) -> Option<ToneId> {
+    ) -> (Option<ToneId>, MenuStatus) {
         let safe = input.access.allows_parked_actions();
+        let stationary_pads = input.access.stationary_pads();
+        let mut tone = None;
+        let mut menu_status = MenuStatus::Closed;
         match gesture {
             Some(
                 GestureEvent::SingleClick
                 | GestureEvent::DoubleClick
                 | GestureEvent::TripleClick
+                | GestureEvent::QuadClick
                 | GestureEvent::PentaClick,
-            ) if input.locked => Some(ToneId::LockInhibited),
-            Some(GestureEvent::SingleClick) if safe => {
+            ) if input.locked => {
+                tone = Some(ToneId::LockInhibited);
+            }
+            Some(GestureEvent::SingleClick) if safe && !self.menu.is_active() => {
                 self.toggle_headlights();
-                Some(ToneId::Ack)
+                tone = Some(ToneId::Ack);
             }
             Some(GestureEvent::DoubleClick) if safe => {
                 self.cycle_preset();
-                None
             }
             Some(GestureEvent::TripleClick) => {
                 self.muted = !self.muted;
-                Some(if self.muted {
+                tone = Some(if self.muted {
                     ToneId::MuteOn
                 } else {
                     ToneId::MuteOff
-                })
+                });
+            }
+            Some(GestureEvent::QuadClick) if stationary_pads.is_some() => {
+                if self.menu.is_active() {
+                    self.menu.close();
+                } else {
+                    let _ = self.menu.update(
+                        &mut self.store.prefs,
+                        MenuInput {
+                            click: true,
+                            stationary_pads,
+                        },
+                    );
+                }
             }
             Some(GestureEvent::PentaClick) if safe => {
                 self.reset_preferences();
-                Some(ToneId::FactoryReset)
+                tone = Some(ToneId::FactoryReset);
             }
             Some(
-                GestureEvent::SingleClick | GestureEvent::DoubleClick | GestureEvent::PentaClick,
+                GestureEvent::SingleClick
+                | GestureEvent::DoubleClick
+                | GestureEvent::QuadClick
+                | GestureEvent::PentaClick,
             )
-            | None => None,
+            | None => {}
         }
+        if self.menu.is_active() {
+            let out = self.menu.update(
+                &mut self.store.prefs,
+                MenuInput {
+                    click: gesture == Some(GestureEvent::SingleClick),
+                    stationary_pads,
+                },
+            );
+            menu_status = out.status;
+            if out.dirty {
+                self.store.mark_dirty();
+                let brightness_changed = match out.status {
+                    MenuStatus::Open {
+                        category: MenuCategory::HeadlightPreset | MenuCategory::StatusBrightness,
+                        ..
+                    } => true,
+                    MenuStatus::Closed | MenuStatus::Open { .. } => false,
+                };
+                if brightness_changed {
+                    let pct = self.store.prefs.headlight_preset.percent();
+                    self.lighting.set_local_brightness(LcmBrightness::new(
+                        pct,
+                        pct,
+                        self.store.prefs.status_brightness,
+                    ));
+                }
+            }
+            tone = match out.feedback {
+                Some(MenuFeedback::Enter | MenuFeedback::Tick) => Some(ToneId::MenuTick),
+                Some(MenuFeedback::Confirm) => Some(ToneId::MenuConfirm),
+                Some(MenuFeedback::Exit) | None => tone,
+            };
+        }
+        (tone, menu_status)
     }
 
     fn cycle_preset(&mut self) {

@@ -3,7 +3,7 @@
 use core::num::NonZeroU8;
 
 use lcm_core::{
-    Board, Link, Source, Telemetry,
+    Board, FootpadState, Link, Source, Telemetry,
     imu::{ImuOrientation, ImuSample},
 };
 
@@ -18,35 +18,43 @@ const _: () = {
     assert!(IMU_STALE_MISSES >= 2);
 };
 
-/// Fresh telemetry legality for parked shortcuts and idle display.
+/// Fresh telemetry legality for parked shortcuts, idle display, and menu navigation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TelemetryAccess {
-    /// Missing, stale, VESC fallback, or non-parked Refloat reading.
+    /// Missing, stale, VESC fallback, or non-stationary Refloat reading.
     Unsafe,
-    /// Fresh, stationary Refloat reading with clear footpads.
-    Parked,
+    /// A fresh, stationary sample carries the original contact state.
+    Stationary(FootpadState),
 }
 
 impl TelemetryAccess {
     const fn classify(telemetry: Telemetry) -> Self {
-        if telemetry.is_safe_parked_for_shutdown() {
-            Self::Parked
+        if telemetry.is_stationary_for_menu() {
+            Self::Stationary(telemetry.pads)
         } else {
             Self::Unsafe
         }
     }
 
+    pub(super) const fn stationary_pads(self) -> Option<FootpadState> {
+        match self {
+            Self::Stationary(pads) => Some(pads),
+            Self::Unsafe => None,
+        }
+    }
+
     pub(super) const fn allows_parked_actions(self) -> bool {
         match self {
-            Self::Parked => true,
+            Self::Stationary(pads) => pads.is_clear(),
             Self::Unsafe => false,
         }
     }
 
     const fn shutdown_evidence(self) -> ShutdownEvidence {
-        match self {
-            Self::Parked => ShutdownEvidence::Parked,
-            Self::Unsafe => ShutdownEvidence::Unsafe,
+        if self.allows_parked_actions() {
+            ShutdownEvidence::Parked
+        } else {
+            ShutdownEvidence::Unsafe
         }
     }
 }

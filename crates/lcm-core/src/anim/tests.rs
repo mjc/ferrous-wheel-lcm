@@ -81,6 +81,8 @@ fn remaining_overrides_render_the_requested_ranges() {
     let mut p = [[0; 3]; BAR_PIXELS];
     a.render_lock_breathe(255, &mut p);
     assert_eq!(a.phase(), 1);
+    a.render_menu_bar(2, crate::Percent::MAX, 0, 100, &mut p);
+    assert!(p.iter().all(|pixel| *pixel != [0; 3]));
 }
 
 #[test]

@@ -1,5 +1,4 @@
 //! Compact headlight ramping and remote/local brightness arbitration.
-use core::num::NonZeroU8;
 
 use vesc_math::slew_toward_i8;
 
@@ -8,21 +7,22 @@ use crate::{Headlight, LcmBrightness, Percent};
 
 /// Smoothly tracks a signed headlight target without changing direction under load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HeadlightFader {
+pub struct HeadlightFader<const STEP_RATE: u8 = 8> {
     current: Headlight,
     target: Headlight,
-    step_rate: NonZeroU8,
     phase: u8,
 }
 
-impl HeadlightFader {
-    /// Create a fader with an initial level and a per-tick ramp step (`1..=100`).
+impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
+    /// Create a fader with an initial level and compile-time per-tick ramp step (`1..=100`).
     #[must_use]
-    pub const fn new(initial: Headlight, step_rate: NonZeroU8) -> Self {
+    pub const fn new(initial: Headlight) -> Self {
+        const {
+            assert!(STEP_RATE >= 1 && STEP_RATE <= 100);
+        }
         Self {
             current: initial,
             target: initial,
-            step_rate,
             phase: 0,
         }
     }
@@ -48,13 +48,12 @@ impl HeadlightFader {
     pub fn tick(&mut self, dozing: bool) -> Headlight {
         let current = self.current.signed_percent();
         let target = self.target.signed_percent();
-        let step = self.step_rate.get().min(100);
         let target = if current != 0 && target != 0 && (current < 0) != (target < 0) {
             0
         } else {
             target
         };
-        self.current = signed_level(slew_toward_i8(current, target, step));
+        self.current = signed_level(slew_toward_i8(current, target, STEP_RATE));
         self.phase = self.phase.wrapping_add(1);
         if dozing {
             let level = self.current.signed_percent();
@@ -135,11 +134,6 @@ impl BrightnessTracker {
         self.local_override = AlignedBrightness(Some(brightness));
     }
 
-    /// Clear the local override and return to the current remote baseline.
-    pub fn clear_local(&mut self) {
-        self.local_override = AlignedBrightness(None);
-    }
-
     /// Observe a phone brightness sample; a changed sample takes precedence locally.
     pub fn observe_remote(&mut self, remote: Option<LcmBrightness>) -> Option<LcmBrightness> {
         if let Some(value) = remote
@@ -165,7 +159,7 @@ mod tests {
 
     #[test]
     fn ramps_smoothly_to_target() {
-        let mut fader = HeadlightFader::new(Headlight::OFF, NonZeroU8::new(15).unwrap());
+        let mut fader = HeadlightFader::<15>::new(Headlight::OFF);
         fader.set_target(Headlight::forward(pct(40)));
         assert_eq!(fader.tick(false).signed_percent(), 15);
         assert_eq!(fader.tick(false).signed_percent(), 30);
@@ -174,8 +168,7 @@ mod tests {
 
     #[test]
     fn direction_crossfade_visits_off_before_reverse() {
-        let mut fader =
-            HeadlightFader::new(Headlight::forward(pct(20)), NonZeroU8::new(10).unwrap());
+        let mut fader = HeadlightFader::<10>::new(Headlight::forward(pct(20)));
         fader.set_target(Headlight::reverse(pct(20)));
         assert_eq!(fader.tick(false).signed_percent(), 10);
         assert_eq!(fader.tick(false), Headlight::OFF);
@@ -184,8 +177,7 @@ mod tests {
 
     #[test]
     fn dozing_breathe_modulates_output_without_changing_direction() {
-        let mut fader =
-            HeadlightFader::new(Headlight::forward(pct(80)), NonZeroU8::new(1).unwrap());
+        let mut fader = HeadlightFader::<1>::new(Headlight::forward(pct(80)));
         let mut low = u8::MAX;
         let mut high = 0;
         for _ in 0..128 {

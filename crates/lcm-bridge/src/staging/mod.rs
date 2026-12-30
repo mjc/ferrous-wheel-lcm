@@ -21,27 +21,24 @@ impl SessionGen {
 /// Bitmap for received application pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageBitmap {
-    bits: [u64; 2],
+    bits: [u32; 4],
     count: u8,
 }
 
 impl PageBitmap {
     /// Empty page bitmap.
     pub const EMPTY: Self = Self {
-        bits: [0; 2],
+        bits: [0; 4],
         count: 0,
     };
 
     /// Mark a validated application page as received.
     pub fn mark(&mut self, page: update::PageIndex) {
-        let [lower, upper] = &mut self.bits;
-        let index = page.as_u8();
-        let (slot, mask) = if index < 64 {
-            (lower, 1_u64 << index)
-        } else {
-            (upper, 1_u64 << index.saturating_sub(64))
-        };
-        if *slot & mask == 0 {
+        let index = usize::from(page.as_u8());
+        let mask = 1_u32 << (index & 31);
+        if let Some(slot) = self.bits.get_mut(index >> 5)
+            && *slot & mask == 0
+        {
             *slot |= mask;
             self.count = self.count.saturating_add(1);
         }
@@ -50,13 +47,11 @@ impl PageBitmap {
     /// Return whether a validated application page has been received.
     #[must_use]
     pub fn contains(self, page: update::PageIndex) -> bool {
-        let [lower, upper] = self.bits;
-        let index = page.as_u8();
-        if index < 64 {
-            lower & (1_u64 << index) != 0
-        } else {
-            upper & (1_u64 << index.saturating_sub(64)) != 0
-        }
+        let index = usize::from(page.as_u8());
+        let mask = 1_u32 << (index & 31);
+        self.bits
+            .get(index >> 5)
+            .is_some_and(|slot| *slot & mask != 0)
     }
 
     /// Return the count of unique pages marked in this bitmap (`0..=108`).

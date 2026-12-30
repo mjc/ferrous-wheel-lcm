@@ -173,7 +173,7 @@ pub mod anim;
 /// Voltage filtering, load-sag compensation, and custom battery curve estimation.
 pub mod battery;
 mod display;
-pub use display::{Display, Headlight, HeadlightDrive, Lights};
+pub use display::{Display, Headlight, HeadlightDir, HeadlightDrive, Lights};
 /// Smooth headlight PWM fader, direction crossfade, and remote brightness tracking.
 pub mod fader;
 /// Fixed-point VESC `COMM_GET_IMU_DATA` decoder and lift/roll orientation tracking.
