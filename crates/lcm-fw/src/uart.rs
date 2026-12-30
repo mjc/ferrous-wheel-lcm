@@ -176,6 +176,50 @@ impl<K: Copy> UartSession<K> {
         self.poll_frame_with_tx(port, self.tx.unwrap_or(&[]), rx_buf, now_ms)
     }
 
+    /// Advance the active TX or RX exchange using a single shared buffer for both
+    /// caller-buffered transmits (up to `buf_tx_len` bytes) and framed receives.
+    ///
+    /// Safe against aliasing because TX completes and transitions to `STATE_RX`
+    /// before any byte is written into `buf`.
+    #[inline(never)]
+    pub fn poll_frame_shared(
+        &mut self,
+        port: &mut impl UartPort,
+        buf: &mut [u8],
+        buf_tx_len: usize,
+        now_ms: u8,
+    ) -> Option<(K, u8)> {
+        let kind = self.kind?;
+        let is_tx = self.state == STATE_TX;
+        let limit = if is_tx { TX_TIMEOUT_MS } else { RX_TIMEOUT_MS };
+        if now_ms.wrapping_sub(self.started_ms) >= limit {
+            self.kind = None;
+            return Some((kind, 0));
+        }
+        if is_tx {
+            let mut pos = self.pos;
+            let tx = self.tx.unwrap_or_else(|| {
+                let end = buf_tx_len.min(buf.len());
+                &buf[..end]
+            });
+            while let Some(&byte) = tx.get(usize::from(pos)) {
+                if !port.try_write_byte(byte) {
+                    self.pos = pos;
+                    return None;
+                }
+                match pos.checked_add(1) {
+                    Some(next) => pos = next,
+                    None => break,
+                }
+            }
+            self.state = STATE_RX;
+            self.pos = 0;
+            self.started_ms = now_ms;
+            return None;
+        }
+        self.poll_rx_into(port, buf, kind)
+    }
+
     /// Advance the active TX or RX exchange using `tx_buf` when transmitting a
     /// session started via [`Self::start_buffered`].
     #[inline(never)]
@@ -211,6 +255,15 @@ impl<K: Copy> UartSession<K> {
             self.started_ms = now_ms;
             return None;
         }
+        self.poll_rx_into(port, rx_buf, kind)
+    }
+
+    fn poll_rx_into(
+        &mut self,
+        port: &mut impl UartPort,
+        rx_buf: &mut [u8],
+        kind: K,
+    ) -> Option<(K, u8)> {
         let mut used_usize = usize::from(self.pos);
         let mut budget = MAX_DRAIN_POLLS;
         while budget != 0 {
@@ -370,6 +423,24 @@ mod tests {
         uart.start(&mut port, &REQ_FRAME, 2, 2);
         assert_eq!(uart.poll_frame_with_tx(&mut port, &reply, &mut rx, 3), None);
         assert_eq!(port.tx_written, REQ_FRAME);
+
+        // Shared TX/RX buffer path reuses `rx` without aliasing across TX -> RX.
+        port.tx_written.clear();
+        port.tx_accept = 32;
+        let reply_len = reply.len();
+        rx[..reply_len].copy_from_slice(&reply);
+        uart.start_buffered(&mut port, 3, 4);
+        assert_eq!(
+            uart.poll_frame_shared(&mut port, &mut rx, reply_len, 5),
+            None
+        );
+        assert_eq!(port.tx_written, reply);
+        port.rx_queue
+            .extend(REQ_FRAME.into_iter().map(RxByte::Byte));
+        assert_eq!(
+            uart.poll_frame_shared(&mut port, &mut rx, reply_len, 6),
+            Some((3, 6))
+        );
     }
 
     #[test]

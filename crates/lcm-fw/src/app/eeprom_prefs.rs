@@ -46,12 +46,15 @@ impl PrefsStore {
         }
     }
 
-    pub(super) fn load_into(&mut self, platform: &mut impl Platform) {
-        let mut raw = [0u8; PREFS_BYTES];
+    pub(super) fn load_into_with_buf(
+        &mut self,
+        platform: &mut impl Platform,
+        raw: &mut [u8; PREFS_BYTES],
+    ) {
         self.primary_first = false;
         loop {
             let record = if self.primary_first { BACKUP } else { PRIMARY };
-            if platform.read_eeprom_into(record, &mut raw) && self.prefs.decode_into(&raw) {
+            if platform.read_eeprom_into(record, raw) && self.prefs.decode_into(raw) {
                 return;
             }
             if self.primary_first {
@@ -61,6 +64,12 @@ impl PrefsStore {
             }
             self.primary_first = true;
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_into(&mut self, platform: &mut impl Platform) {
+        let mut raw = [0u8; PREFS_BYTES];
+        self.load_into_with_buf(platform, &mut raw);
     }
 
     #[cfg(test)]

@@ -116,21 +116,23 @@ pub fn run_app() -> ! {
         pwm,
     };
     let mut app = App::new_blank();
-    app.load_prefs(&mut platform);
-    let mut uart = UartSession::<PollKind>::new();
     let mut frame = [0u8; lcm_core::MAX_FRAME];
-    let mut settings_tx = [0u8; lcm_protocol::settings::RESPONSE_FRAME_LEN];
-    let mut settings_tx_len: usize = 0;
+    if let Some(prefs_buf) = frame.first_chunk_mut::<{ lcm_core::prefs::PREFS_BYTES }>() {
+        app.load_prefs_with_buf(&mut platform, prefs_buf);
+    }
+    let mut uart = UartSession::<PollKind>::new();
     let mut now_ms: u8 = 0;
     let mut poll_div = Divider::<POLL_PERIOD_MS>::fire_first();
     let mut adc_div = Divider::<ADC_PERIOD_MS>::fire_first();
 
     loop {
         // Service UART bytes on every tight-loop iteration so 115200 baud never overruns.
-        let tx_slice = settings_tx.get(..settings_tx_len).unwrap_or(&[]);
-        let mut action = if let Some((kind, len)) =
-            uart.poll_frame_with_tx(&mut port, tx_slice, &mut frame, now_ms)
-        {
+        let mut action = if let Some((kind, len)) = uart.poll_frame_shared(
+            &mut port,
+            &mut frame,
+            lcm_protocol::settings::RESPONSE_FRAME_LEN,
+            now_ms,
+        ) {
             let payload = if len == 0 {
                 None
             } else {
@@ -153,11 +155,12 @@ pub fn run_app() -> ! {
             }
 
             if poll_div.tick_when(uart.is_idle()) {
-                if let Some(len) = app.take_settings_reply_into(&mut settings_tx) {
-                    settings_tx_len = len;
+                if let Some(reply_buf) =
+                    frame.first_chunk_mut::<{ lcm_protocol::settings::RESPONSE_FRAME_LEN }>()
+                    && app.take_settings_reply_into(reply_buf).is_some()
+                {
                     uart.start_buffered(&mut port, PollKind::SettingsReply, now_ms);
                 } else {
-                    settings_tx_len = 0;
                     let (tx, kind) = app.next_poll_request();
                     uart.start(&mut port, tx, kind, now_ms);
                 }

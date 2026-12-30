@@ -195,7 +195,6 @@ pub struct App {
     pending_tone: Option<ToneId>,
     boot_batt_announced: bool,
     last_hold_step: u8,
-    pending_settings: Option<remote::PendingSettings>,
     adc: AdcState,
     imu: ImuTracker,
     idle: IdleTimer,
@@ -205,6 +204,7 @@ pub struct App {
     shutdown: Shutdown,
     button: Button,
     menu: SlotEditor,
+    pending_settings: Option<remote::PendingSettings>,
     store: PrefsStore,
     telemetry: TelemetryTracker,
     lighting: Lighting,
@@ -249,8 +249,18 @@ impl App {
         }
     }
 
+    #[cfg(not(target_os = "none"))]
     pub(crate) fn load_prefs<P: Platform>(&mut self, platform: &mut P) {
-        self.store.load_into(platform);
+        let mut raw = [0u8; lcm_core::prefs::PREFS_BYTES];
+        self.load_prefs_with_buf(platform, &mut raw);
+    }
+
+    pub(crate) fn load_prefs_with_buf<P: Platform>(
+        &mut self,
+        platform: &mut P,
+        buf: &mut [u8; lcm_core::prefs::PREFS_BYTES],
+    ) {
+        self.store.load_into_with_buf(platform, buf);
     }
 
     /// Record the latest decoded `ADC1` footpad and `PD2` charge-sense state.
