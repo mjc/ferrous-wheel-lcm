@@ -1308,4 +1308,242 @@ TestCase {
         reply(settingsPollReply(3, 2, 3, 0, 0, 0x87, 0x1f, 0, 100, 2, 5, 70))
         verify(ui.settingsFailed && !ui.settingsLoaded && !ui.settingsEditable)
     }
+
+    function test_firmwareButtonWaitingAndEmptyBundle() {
+        visible = true
+        ui.visible = true
+        var more = findChild(ui, "changeFirmware")
+        var chooseBtn = findChild(ui, "chooseOrConfirm")
+        var installBtn = findChild(ui, "installOrCancel")
+        verify(more.visible && more.enabled)
+        verify(chooseBtn.visible && !chooseBtn.enabled)
+        compare(chooseBtn.text, "Install")
+        compare(chooseBtn.symbol, "upload")
+        chooseBtn.clicked()
+        compare(VescIf.sent.length, 0)
+
+        request(1); reply(status(1, poll))
+        request(0x36); reply([0x36, 0, 0, 0, 0, 0])
+        verify(ui.embeddedChecked && ui.embeddedVersion === 0 && !ui.hasSelection)
+        verify(more.visible && chooseBtn.visible && chooseBtn.enabled)
+        compare(chooseBtn.text, "Choose firmware")
+        compare(chooseBtn.symbol, "folder")
+
+        // Confirmed bundled firmware replaces Choose firmware with Install v0.2.
+        reply([0x36, 1, 2, 0, 0, 0]) // Ignored without pending; reset to test fresh bundle reply.
+        VescIf.connected = false; VescIf.portConnectedChanged()
+        VescIf.connected = true; VescIf.portConnectedChanged()
+        request(1); reply(status(1, poll))
+        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
+        verify(more.visible && installBtn.visible)
+        compare(installBtn.text, "Install v0.2")
+        verify(!chooseBtn.visible)
+        visible = false
+    }
+
+    function test_settingsCancelAndAckInvalidValue() {
+        visible = true
+        ui.visible = true
+        request(1); reply(status(1, poll))
+        var refreshBtn = findChild(ui, "settingsRefresh")
+
+        // Tapping Cancel while reading sends settingsCancel and clears pending.
+        ui.settingsRead()
+        request(0x40)
+        verify(ui.settingsBusy)
+        compare(refreshBtn.text, "Cancel")
+        refreshBtn.clicked()
+        var cancelPkt = VescIf.sent.shift()
+        verify(cancelPkt !== undefined)
+        compare(Array.from(cancelPkt), [0x43])
+        verify(!ui.settingsBusy && ui.settingsFailed && !ui.settingsLoaded)
+        compare(ui.pending, 0x43)
+        reply([0x43])
+
+        // settingsCancel() while polling also cancels cleanly.
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 2])
+        request(0x42)
+        ui.settingsCancel()
+        cancelPkt = VescIf.sent.shift()
+        verify(cancelPkt !== undefined)
+        compare(Array.from(cancelPkt), [0x43])
+        verify(!ui.settingsBusy && ui.settingsFailed)
+        reply([0x43])
+
+        // ACK error 5 during preview marks settingsPreviewUnsupported without failing settings.
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 3])
+        request(0x42); reply(settingsPollReply(3, 3, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70, 0))
+        verify(!ui.settingsPreviewUnsupported)
+        ui.queueSettingsOp("previewEffect", 4)
+        request(0x41); reply([0x41, 5, 0])
+        verify(ui.settingsPreviewUnsupported && !ui.settingsFailed && ui.settingsLoaded)
+        visible = false
+    }
+
+    function test_queuedApplyFailsWhenPreviewPollTurnsReadOnly() {
+        visible = true
+        ui.visible = true
+        request(1); reply(status(1, poll))
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 1])
+        request(0x42); reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70, 0))
+
+        // Queued applyEffect while preview is in flight must report failure if guard turns read-only.
+        ui.queueSettingsOp("previewEffect", 4)
+        request(0x41); reply([0x41, 0, 2])
+        request(0x42)
+        ui.queueSettingsOp("applyEffect", 4)
+        compare(ui.settingsPendingKind, "applyEffect")
+        reply(settingsPollReply(3, 2, 2, 1, 0, 0x02, 0x1f, 0, 100, 2, 5, 70, 0))
+        verify(!ui.settingsBusy && ui.settingsFailed)
+        verify(ui.settingsMessage.indexOf("moving") >= 0)
+        compare(ui.settingsPendingKind, "")
+        verify(!ui.settingsPreviewActive)
+
+        // Same for queued applyHue.
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 3])
+        request(0x42); reply(settingsPollReply(3, 3, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70, 0))
+        ui.queueSettingsOp("previewHue", 128)
+        request(0x41); reply([0x41, 0, 4])
+        request(0x42)
+        ui.queueSettingsOp("applyHue", 128)
+        reply(settingsPollReply(3, 4, 8, 1, 0, 0x02, 0x1f, 0, 100, 2, 5, 70, 0))
+        verify(!ui.settingsBusy && ui.settingsFailed)
+        verify(ui.settingsMessage.indexOf("moving") >= 0)
+        compare(ui.settingsPendingKind, "")
+        visible = false
+    }
+
+    function test_settingsDeadlineCancelsWhenPendingIsSettingsCmd() {
+        request(1); reply(status(1, poll))
+        ui.settingsRead()
+        request(0x40)
+        compare(ui.pending, 0x40)
+        ui.tick(ui.settingsDeadline)
+        var cancelPkt = VescIf.sent.shift()
+        verify(cancelPkt !== undefined)
+        compare(Array.from(cancelPkt), [0x43])
+        verify(ui.settingsTimedOut && ui.settingsFailed && !ui.settingsLoaded)
+        reply([0x43])
+
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 2])
+        request(0x42)
+        compare(ui.pending, 0x42)
+        ui.tick(ui.settingsDeadline)
+        cancelPkt = VescIf.sent.shift()
+        verify(cancelPkt !== undefined)
+        compare(Array.from(cancelPkt), [0x43])
+        verify(ui.settingsTimedOut && ui.settingsFailed)
+    }
+
+    function test_postInstallIdleTimeoutKeepsCompletedHero() {
+        visible = true
+        ui.visible = true
+        var hero = findChild(ui, "trailHero")
+        stageBundledUpdate()
+        request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        request(0x34); reply([0x34, 0])
+        request(0x33); reply([0x33, 3, 54, 53, 1, 0, 0, 0, 0, 0, 0, 0])
+        tryVerify(function() { return hero.rideLoaded })
+        request(0x33); reply([0x33, 4, 108, 107, 1, 0, 0, 0, 2, 0, 0, 0])
+        verify(ui.writeConfirmed && !ui.failed && !ui.busy && hero.rideLoaded && hero.finishMode)
+
+        // Post-install idle status poll timeout must not set failed or tear down the hero.
+        ui.nextPoll = 0
+        request(0x01)
+        ui.tick(ui.sentAt + 3000)
+        compare(ui.pending, 0)
+        verify(ui.writeConfirmed && !ui.failed && !ui.busy)
+        verify(hero.rideLoaded && !hero.aborted)
+        visible = false
+    }
+
+    function test_hueBarPointerAndKeyboard() {
+        visible = true
+        ui.visible = true
+        request(1); reply(status(1, poll))
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 1])
+        request(0x42); reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70, 0))
+        ui.nextPoll = Date.now() + 60000
+
+        var colorPopup = findChild(ui, "personalColorPopup")
+        findChild(ui, "personalColor").clicked()
+        tryVerify(function() { return colorPopup.opened })
+        var hueBar = findChild(colorPopup.contentItem, "hueBar")
+        verify(hueBar && hueBar.width > 40)
+
+        // Click near center selects mid-range hue and sends previewHue.
+        mousePress(hueBar, Math.round(hueBar.width / 2), Math.round(hueBar.height / 2))
+        verify(ui.settingsDraftHue > 100 && ui.settingsDraftHue < 155)
+        var first = VescIf.sent.shift()
+        verify(first !== undefined)
+        compare(Array.from(first), [0x41, 8, ui.settingsDraftHue])
+        reply([0x41, 0, 2])
+        request(0x42); reply(settingsPollReply(3, 2, 8, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70, 0))
+
+        // Drag to right edge sets hue 255.
+        mouseMove(hueBar, hueBar.width - 1, Math.round(hueBar.height / 2))
+        mouseRelease(hueBar, hueBar.width - 1, Math.round(hueBar.height / 2))
+        compare(ui.settingsDraftHue, 255)
+        var dragPkt = VescIf.sent.shift()
+        verify(dragPkt !== undefined)
+        compare(Array.from(dragPkt), [0x41, 8, 255])
+        reply([0x41, 0, 3])
+        request(0x42); reply(settingsPollReply(3, 3, 8, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70, 0))
+
+        // Left/Right arrow keys step hue by 4.
+        hueBar.forceActiveFocus()
+        keyClick(Qt.Key_Left)
+        compare(ui.settingsDraftHue, 251)
+        var leftPkt = VescIf.sent.shift()
+        verify(leftPkt !== undefined)
+        compare(Array.from(leftPkt), [0x41, 8, 251])
+        reply([0x41, 0, 4])
+        request(0x42); reply(settingsPollReply(3, 4, 8, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70, 0))
+
+        keyClick(Qt.Key_Right)
+        compare(ui.settingsDraftHue, 255)
+        var rightPkt = VescIf.sent.shift()
+        verify(rightPkt !== undefined)
+        compare(Array.from(rightPkt), [0x41, 8, 255])
+        colorPopup.close()
+        visible = false
+    }
+
+    function test_readyDiscardAndCancelDiscard() {
+        visible = true
+        ui.visible = true
+        ui.bridgeReady = true
+        ui.phase = "ready"
+        ui.message = "Firmware ready. Restart the LCM to install it."
+        ui.deadline = Date.now() + 60000
+
+        var enterBtn = findChild(ui, "enterRecovery")
+        var discardBtn = findChild(ui, "discardUpdate")
+        var cancelBtn = findChild(ui, "cancelDiscard")
+        verify(enterBtn && discardBtn && cancelBtn)
+        verify(enterBtn.visible && discardBtn.visible && !cancelBtn.visible)
+
+        // First tap enters confirmation, Cancel restores ready message.
+        discardBtn.clicked()
+        verify(ui.confirmClear && cancelBtn.visible && !enterBtn.visible)
+        compare(discardBtn.text, "Confirm discard")
+        cancelBtn.clicked()
+        verify(!ui.confirmClear && !ui.failed && enterBtn.visible)
+        compare(ui.message, "Firmware ready. Restart the LCM to install it.")
+
+        // Two taps confirm discard and send CMD_UPDATE_RESET (0x35).
+        discardBtn.clicked()
+        discardBtn.clicked()
+        compare(Array.from(request(0x35)), [0x35])
+        reply([0x35, 0])
+        compare(ui.phase, "idle")
+        verify(!ui.failed)
+        visible = false
+    }
 }

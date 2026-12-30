@@ -196,34 +196,27 @@ Rectangle {
             settingsPendingVal = val
         }
     }
+    function sendSettings(op, value, kind, previewActive, msg) {
+        settingsOp = op
+        settingsSeq = 0
+        settingsTimedOut = false
+        settingsInFlightKind = kind
+        settingsPreviewActive = previewActive
+        settingsPhase = "sending"
+        if (msg !== undefined) {
+            settingsFailed = false
+            settingsMessage = msg
+        }
+        settingsDeadline = Date.now() + 4000
+        send([cmd.settingsSet, op, value])
+    }
     function dispatchSettingsOp(kind, val) {
         if (kind === "previewEffect") {
-            settingsOp = 2
-            settingsSeq = 0
-            settingsTimedOut = false
-            settingsInFlightKind = "preview"
-            settingsPreviewActive = true
-            settingsPhase = "sending"
-            settingsDeadline = Date.now() + 4000
-            send([cmd.settingsSet, 2, 0x80 | val])
+            sendSettings(2, 0x80 | val, "preview", true)
         } else if (kind === "previewHue") {
-            settingsOp = 8
-            settingsSeq = 0
-            settingsTimedOut = false
-            settingsInFlightKind = "preview"
-            settingsPreviewActive = true
-            settingsPhase = "sending"
-            settingsDeadline = Date.now() + 4000
-            send([cmd.settingsSet, 8, val])
+            sendSettings(8, val, "preview", true)
         } else if (kind === "clearPreview") {
-            settingsOp = 2
-            settingsSeq = 0
-            settingsTimedOut = false
-            settingsInFlightKind = "clear"
-            settingsPreviewActive = false
-            settingsPhase = "sending"
-            settingsDeadline = Date.now() + 4000
-            send([cmd.settingsSet, 2, 0xff])
+            sendSettings(2, 0xff, "clear", false)
         } else if (kind === "applyEffect") {
             settingsPreviewActive = false
             settingsWrite(2, val)
@@ -237,7 +230,13 @@ Rectangle {
         var kind = settingsPendingKind
         var val = settingsPendingVal
         clearPendingSettings()
-        if (!settingsEditable) return
+        if (!settingsEditable) {
+            if (kind === "applyEffect" || kind === "applyHue") {
+                resetPreviewState()
+                finishSettings(settingsGuardReason() || "Not saved. Read the board again.", true)
+            }
+            return
+        }
         if ((kind === "previewEffect" || kind === "previewHue" || kind === "clearPreview")
                 && settingsPreviewUnsupported)
             return
@@ -332,15 +331,7 @@ Rectangle {
             return
         }
         if (!settingsEditable) return
-        settingsInFlightKind = "commit"
-        settingsOp = op
-        settingsSeq = 0
-        settingsTimedOut = false
-        settingsPhase = "sending"
-        settingsFailed = false
-        settingsMessage = "Saving…"
-        settingsDeadline = Date.now() + 4000
-        send([cmd.settingsSet, op, value])
+        sendSettings(op, value, "commit", false, "Saving…")
     }
     function settingsCancel() {
         if (!connected || !settingsBusy) return
@@ -660,7 +651,8 @@ Rectangle {
             return
         }
         if (settingsBusy && now >= settingsDeadline) {
-            var canCancel = !pending
+            var canCancel = pending === 0 || pending === cmd.settingsGet
+                || pending === cmd.settingsSet || pending === cmd.settingsPoll
             settingsTimedOut = true
             settingsLoaded = false
             settingsSeq = 0
@@ -679,7 +671,8 @@ Rectangle {
                     settingsSeq = 0
                     finishSettings("No bridge reply. Check the connection and retry.", true)
                 }
-                finish(busy ? "No bridge reply. Keep power on." : "", true)
+                if (busy) finish("No bridge reply. Keep power on.", true)
+                else pending = 0
             }
             return
         }
@@ -847,10 +840,14 @@ Rectangle {
             return
         }
         if (b[0] === cmd.settingsPoll) {
-            if (b.length !== 14 || b[1] > 5 || b[5] > 8 || b[8] > 3 || b[9] > 100 || b[10] > 24 || b[11] > 24 || b[12] < 70 || b[12] > 95) {
+            function failPoll(msg, clearLoaded) {
+                if (clearLoaded) settingsLoaded = false
                 settingsSeq = 0
                 resetPreviewState()
-                finishSettings("Unexpected settings status.", true)
+                finishSettings(msg, true)
+            }
+            if (b.length !== 14 || b[1] > 5 || b[5] > 8 || b[8] > 3 || b[9] > 100 || b[10] > 24 || b[11] > 24 || b[12] < 70 || b[12] > 95) {
+                failPoll("Unexpected settings status.", true)
                 return
             }
             if (settingsPhase !== "polling") return
@@ -861,28 +858,19 @@ Rectangle {
                 return
             }
             if (sPhase === 5) {
-                settingsLoaded = false
                 settingsUnsupported = true
                 settingsTimedOut = false
-                settingsSeq = 0
-                resetPreviewState()
-                finishSettings("This LCM app can’t change settings remotely. Update to LCM v0.2 or later.", true)
+                failPoll("This LCM app can’t change settings remotely. Update to LCM v0.2 or later.", true)
                 return
             }
             if (sPhase === 4) {
                 settingsTimedOut = true
-                settingsSeq = 0
-                settingsLoaded = false
-                resetPreviewState()
-                finishSettings("No settings reply from the LCM. Check the connection and retry.", true)
+                failPoll("No settings reply from the LCM. Check the connection and retry.", true)
                 return
             }
             if (sPhase === 3) {
                 if (b[4] !== 1) {
-                    settingsLoaded = false
-                    settingsSeq = 0
-                    resetPreviewState()
-                    finishSettings("No settings returned. Read the board again.", true)
+                    failPoll("No settings returned. Read the board again.", true)
                     return
                 }
                 lastApp = now
@@ -918,9 +906,7 @@ Rectangle {
                 }
                 return
             }
-            settingsSeq = 0
-            resetPreviewState()
-            finishSettings("Request interrupted. Read the board again.", true)
+            failPoll("Request interrupted. Read the board again.", true)
             return
         }
         if (b[0] === cmd.updateEmbedded) {
@@ -1098,6 +1084,116 @@ Rectangle {
             }
             return ys
         }
+        function paintSunset(c) {
+            var r = rng(727)
+            wash(c, [[0, "#151322"], [0.28, "#49335d"], [0.52, "#b75d76"], [0.68, "#ffae75"]], 148)
+            for (var i = 0; i < 112; ++i)
+                disc(c, "#99fff1da", r() * 400, r() * 79, 0.22 + r() * 0.48)
+        }
+        function paintSun(c) {
+            c.save()
+            c.scale(1.32, 1)
+            var g = c.createRadialGradient(205, 87, 0, 205, 87, 93)
+            g.addColorStop(0, "#ffda92")
+            g.addColorStop(0.65, "#50ff9d6c")
+            g.addColorStop(1, "#00ff8d60")
+            disc(c, g, 205, 87, 93)
+            c.restore()
+            disc(c, "#fff1be", 267, 85, 24)
+        }
+        function paintRoad(c) {
+            function swPath() {
+                c.beginPath()
+                c.moveTo(269, 108)
+                c.bezierCurveTo(239, 112, 296, 114, 262, 119)
+                c.bezierCurveTo(208, 126, 216, 129, 254, 133)
+                c.bezierCurveTo(296, 139, 269, 147, 220, 156)
+            }
+            c.lineCap = "round"
+            for (var i = 0; i < 5; ++i) {
+                swPath()
+                c.lineWidth = 15 - i * 3
+                c.strokeStyle = "#12ff895d"
+                c.stroke()
+            }
+            var g = c.createLinearGradient(0, 108, 0, 156)
+            g.addColorStop(0, "#ffefc1")
+            g.addColorStop(0.65, "#ffae75")
+            g.addColorStop(1, "#fa755e")
+            swPath()
+            c.lineTo(236, 156)
+            c.bezierCurveTo(290, 146, 301, 137, 254, 131)
+            c.bezierCurveTo(223, 128, 217, 127, 262, 120)
+            c.bezierCurveTo(299, 114, 241, 112, 269, 108)
+            c.fillStyle = g
+            c.fill()
+        }
+        function paintShade(c) {
+            var s = c.createLinearGradient(0, 136, 0, 156)
+            s.addColorStop(0, "#00151322")
+            s.addColorStop(1, "#151322")
+            c.fillStyle = s
+            c.fillRect(0, 136, 400, 20)
+        }
+        function paintShadow(c) {
+            c.save()
+            c.translate(112, 142)
+            c.scale(1, 0.07)
+            beam(c, 0, 0, 91, "#bb080715")
+            c.restore()
+        }
+        function paintBoardBack(c) {
+            shape(c, "#0b0c18", [-115,-10, -107,-15, -38,-12, -25,-6, 25,-6, 38,-12,
+                107,-15, 115,-10, 110,1, 70,11, -70,11, -110,1])
+            shape(c, "#e79c87", [-112,-11, -107,-15, -38,-12, -45,-10])
+            shape(c, "#ffeece", [41,-10, 107,-15, 111,-12])
+        }
+        function paintWheel(c) {
+            disc(c, "#b88691", 0, 0, 33)
+            disc(c, "#090b16", 0, 0, 31.8)
+            c.save()
+            for (var i = 0; i < 32; ++i) {
+                c.rotate(Math.PI / 16)
+                shape(c, "#343654", [-2,-30, 2,-30, 3,-26, -1,-26])
+            }
+            c.restore()
+            disc(c, "#47405d", 0, 0, 21)
+            disc(c, "#17182a", 0, 0, 19.4)
+            c.save()
+            for (i = 0; i < 12; ++i) {
+                c.rotate(Math.PI / 6)
+                disc(c, "#848096", 0, 17, 0.9)
+            }
+            c.restore()
+            disc(c, "#c37368", 0, 0, 14)
+            disc(c, "#25233a", 0, 0, 12.5)
+            c.save()
+            for (i = 0; i < 5; ++i) {
+                c.rotate(Math.PI * 0.4)
+                shape(c, "#5b5673", [-1.4,-12, 1.4,-12, 0.9,-7, -0.9,-7])
+            }
+            c.restore()
+        }
+        function paintBoardFront(c, ledColor) {
+            shape(c, "#814458", [-104,-6, -40,-5, 45,-5, 104,-7, 96,0, 60,6, -60,6, -96,0])
+            shape(c, "#fa8958", [-104,-7, -23,-5, 40,-5, 104,-8, 96,-2, 60,2, -60,2, -96,-2])
+            shape(c, "#ffcf98", [-100,-7, -43,-7, 46,-6, 103,-8, 94,-6, -45,-5])
+            disc(c, "#101222", 0, -1, 8)
+            disc(c, "#a6a2ad", 0, -1, 4.5)
+            disc(c, "#343247", 0, -1, 2.6)
+            for (var s = -1; s <= 1; s += 2) {
+                disc(c, "#452339", s * 36, -2, 1.8)
+                disc(c, "#452339", s * 65, -3, 1.8)
+            }
+            for (var i = 0; i < 10; ++i) {
+                c.fillStyle = ledColor
+                c.fillRect(50 + i * 4, -11.2 - i * 0.16, 3, 2.4)
+            }
+            beam(c, -111, -6, 19, "#ff3753")
+            disc(c, "#ff7572", -111, -6, 3.4)
+            beam(c, 112, -6, 22, "#93eeff")
+            disc(c, "#f4ffff", 112, -6, 3.8)
+        }
         function syncMode() {
             if (aborted) {
                 rideRunning = false
@@ -1144,20 +1240,8 @@ Rectangle {
                 var c = getContext("2d")
                 c.save()
                 c.scale(trail.kx, trail.ky)
-                var random = trail.rng(727)
-                trail.wash(c, [[0, "#151322"], [0.28, "#49335d"], [0.52, "#b75d76"], [0.68, "#ffae75"]], 148)
-                for (var i = 0; i < 112; ++i)
-                    trail.disc(c, "#99fff1da", random() * 400, random() * 79, 0.22 + random() * 0.48)
-
-                c.save()
-                c.scale(1.32, 1)
-                var glow = c.createRadialGradient(205, 87, 0, 205, 87, 93)
-                glow.addColorStop(0, "#ffda92")
-                glow.addColorStop(0.65, "#50ff9d6c")
-                glow.addColorStop(1, "#00ff8d60")
-                trail.disc(c, glow, 205, 87, 93)
-                c.restore()
-                trail.disc(c, "#fff1be", 267, 85, 24)
+                trail.paintSunset(c)
+                trail.paintSun(c)
                 c.fillStyle = "#55ffecce"
                 c.fillRect(192, 61, 45, 0.8)
                 c.fillRect(218, 65, 32, 0.8)
@@ -1165,26 +1249,17 @@ Rectangle {
                 c.fillRect(307, 57, 45, 0.8)
                 c.fillRect(338, 61, 38, 0.8)
 
-                function ridge(color, heights) {
+                for (var ri = 0; ri < trail.ridgeSpecs.length; ++ri) {
+                    var spec = trail.ridgeSpecs[ri]
+                    var ys = trail.ridgeYs(spec.h, ri * 31)
                     c.beginPath()
                     c.moveTo(0, 156)
-                    var step = 400 / (heights.length - 1)
-                    for (var x = 0; x < 400; ++x) {
-                        var k = Math.floor(x / step)
-                        var y = heights[k] + (heights[k + 1] - heights[k]) * (x / step - k)
-                        y += Math.sin(x * 0.32 + heights[0]) + 0.6 * Math.sin(x * 0.83) + 1.8 * random()
-                        c.lineTo(x, y)
-                    }
-                    c.lineTo(400, heights[heights.length - 1])
+                    for (var x = 0; x < 400; ++x) c.lineTo(x, ys[x])
+                    c.lineTo(400, ys[0])
                     c.lineTo(400, 156)
-                    c.fillStyle = color
+                    c.fillStyle = spec.warm
                     c.fill()
                 }
-                ridge("#d57268", [72,66,71,59,67,81,71,80,78,62,76,85,91,94,92,86,78,65,74,70,57])
-                ridge("#9a4d64", [75,74,71,79,81,74,85,83,91,85,78,91,97,103,97,94,85,83,79,72,63])
-                ridge("#663952", [67,72,75,83,87,81,89,94,98,90,94,101,108,106,103,99,92,89,85,77,74])
-                ridge("#39253f", [72,80,83,89,86,90,98,101,96,104,108,109,113,112,108,105,101,94,96,86,81])
-                ridge("#191422", [86,89,95,97,100,98,102,107,110,112,117,119,120,118,116,114,109,105,102,97,92])
 
                 var dusk = c.createLinearGradient(0, 0, 236, 0)
                 dusk.addColorStop(0, "#ba151322")
@@ -1193,97 +1268,27 @@ Rectangle {
                 c.fillStyle = dusk
                 c.fillRect(0, 0, 236, 156)
 
-                function swPath() {
-                    c.beginPath()
-                    c.moveTo(269, 108)
-                    c.bezierCurveTo(239, 112, 296, 114, 262, 119)
-                    c.bezierCurveTo(208, 126, 216, 129, 254, 133)
-                    c.bezierCurveTo(296, 139, 269, 147, 220, 156)
-                }
-                c.lineCap = "round"
-                for (i = 0; i < 5; ++i) {
-                    swPath()
-                    c.lineWidth = 15 - i * 3
-                    c.strokeStyle = "#12ff895d"
-                    c.stroke()
-                }
-                var road = c.createLinearGradient(0, 108, 0, 156)
-                road.addColorStop(0, "#ffefc1")
-                road.addColorStop(0.65, "#ffae75")
-                road.addColorStop(1, "#fa755e")
-                swPath()
-                c.lineTo(236, 156)
-                c.bezierCurveTo(290, 146, 301, 137, 254, 131)
-                c.bezierCurveTo(223, 128, 217, 127, 262, 120)
-                c.bezierCurveTo(299, 114, 241, 112, 269, 108)
-                c.fillStyle = road
-                c.fill()
-
-                for (i = 0; i < 29; ++i) {
+                trail.paintRoad(c)
+                var random = trail.rng(1727)
+                for (var i = 0; i < 29; ++i) {
                     var fx = 192 + random() * 208
                     var fy = 116 + random() * 29 - Math.abs(fx - 260) * 0.08
                     trail.beam(c, fx, fy, 2.1, "#9fffbb59")
                     trail.disc(c, "#ffdf9c", fx, fy, 0.34 + random() * 0.38)
                 }
-                var shade = c.createLinearGradient(0, 136, 0, 156)
-                shade.addColorStop(0, "#00151322")
-                shade.addColorStop(1, "#151322")
-                c.fillStyle = shade
-                c.fillRect(0, 136, 400, 20)
-
-                c.save()
-                c.translate(112, 142)
-                c.scale(1, 0.07)
-                trail.beam(c, 0, 0, 91, "#bb080715")
-                c.restore()
+                trail.paintShade(c)
+                trail.paintShadow(c)
 
                 c.translate(112, 117)
                 c.scale(0.76, 0.76)
                 c.rotate(-0.105)
-                trail.shape(c, "#0b0c18", [-115,-10, -107,-15, -38,-12, -25,-6, 25,-6, 38,-12,
-                    107,-15, 115,-10, 110,1, 70,11, -70,11, -110,1])
-                trail.shape(c, "#e79c87", [-112,-11, -107,-15, -38,-12, -45,-10])
-                trail.shape(c, "#ffeece", [41,-10, 107,-15, 111,-12])
-                trail.disc(c, "#b88691", 0, 0, 33)
-                trail.disc(c, "#090b16", 0, 0, 31.8)
-                c.save()
-                for (i = 0; i < 32; ++i) {
-                    c.rotate(Math.PI / 16)
-                    trail.shape(c, "#282943", [-2,-30, 2,-30, 3,-26, -1,-26])
-                }
-                c.restore()
-                trail.disc(c, "#47405d", 0, 0, 21)
-                trail.disc(c, "#17182a", 0, 0, 19.4)
-                c.save()
-                for (i = 0; i < 12; ++i) {
-                    c.rotate(Math.PI / 6)
-                    trail.disc(c, "#848096", 0, 17, 0.9)
-                }
-                c.restore()
-                trail.disc(c, "#c37368", 0, 0, 14)
-                trail.disc(c, "#25233a", 0, 0, 12.5)
-                trail.shape(c, "#814458", [-104,-6, -40,-5, 45,-5, 104,-7, 96,0, 60,6, -60,6, -96,0])
-                trail.shape(c, "#fa8958", [-104,-7, -23,-5, 40,-5, 104,-8, 96,-2, 60,2, -60,2, -96,-2])
-                trail.shape(c, "#ffcf98", [-100,-7, -43,-7, 46,-6, 103,-8, 94,-6, -45,-5])
-                trail.disc(c, "#101222", 0, -1, 8)
-                trail.disc(c, "#a6a2ad", 0, -1, 4.5)
-                trail.disc(c, "#343247", 0, -1, 2.6)
-                for (i = -1; i <= 1; i += 2) {
-                    trail.disc(c, "#452339", i * 36, -2, 1.8)
-                    trail.disc(c, "#452339", i * 65, -3, 1.8)
-                }
-                for (i = 0; i < 10; ++i) {
-                    c.fillStyle = "#b8faff"
-                    c.fillRect(52 + i * 3, -10 - i * 0.16, 2, 1.6)
-                }
-                trail.beam(c, -111, -6, 19, "#ff3753")
-                trail.disc(c, "#ff7572", -111, -6, 3.4)
+                trail.paintBoardBack(c)
+                trail.paintWheel(c)
                 var light = c.createLinearGradient(110, 0, 196, 0)
                 light.addColorStop(0, "#a1baf5ff")
                 light.addColorStop(1, "#00baf5ff")
                 trail.shape(c, light, [110,-8, 205,-20, 205,7, 110,-4])
-                trail.beam(c, 112, -6, 22, "#93eeff")
-                trail.disc(c, "#f4ffff", 112, -6, 3.8)
+                trail.paintBoardFront(c, "#b8faff")
                 c.restore()
             }
         }
@@ -1328,11 +1333,6 @@ Rectangle {
                         p = Math.max(0, Math.min(1, initialP))
                     }
                     lastMs = Date.now()
-                    applyFrame()
-                }
-                function setProgress(nextP) {
-                    p = Math.max(0, Math.min(1, nextP))
-                    if (done >= 0) done = -1
                     applyFrame()
                 }
                 function beginFinish() {
@@ -1393,8 +1393,8 @@ Rectangle {
                     starCanvas.x = (150 + q * 120) * kx
                     starCanvas.y = (14 + q * 26) * ky
 
-                    sunCanvas.x = (60 + (late ? 22 : 0)) * kx
-                    sunCanvas.y = (-60 + (late ? 52 - 62 * day : 58 * smooth(0, 0.28, p))) * ky
+                    sunCanvas.x = (146 + (late ? 22 : 0)) * kx
+                    sunCanvas.y = (-8 + (late ? 52 - 62 * day : 58 * smooth(0, 0.28, p))) * ky
                     sunCanvas.opacity = late ? day : 1 - smooth(0.2, 0.32, p)
                     cloudsBox.opacity = late ? day : 1 - smooth(0.05, 0.25, p)
 
@@ -1479,10 +1479,7 @@ Rectangle {
                         var c = getContext("2d")
                         c.clearRect(0, 0, width, height)
                         c.save(); c.scale(trail.kx, trail.ky)
-                        var r = trail.rng(727)
-                        trail.wash(c, [[0, "#151322"], [0.28, "#49335d"], [0.52, "#b75d76"], [0.68, "#ffae75"]], 148)
-                        for (var i = 0; i < 112; ++i)
-                            trail.disc(c, "#99fff1da", r() * 400, r() * 79, 0.22 + r() * 0.48)
+                        trail.paintSunset(c)
                         c.restore()
                     }
                 }
@@ -1536,32 +1533,49 @@ Rectangle {
                 Repeater {
                     id: twinklesRep
                     model: 3
-                    Canvas {
+                    Item {
+                        id: twinkleLayer
                         x: 0; y: 0; width: 400 * trail.kx; height: 90 * trail.ky
                         opacity: 0
-                        onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
-                        onPaint: {
-                            if (!width || !height) return
-                            var c = getContext("2d")
-                            c.clearRect(0, 0, width, height)
-                            c.save(); c.scale(trail.kx, trail.ky)
+                        readonly property var stars: {
                             var r = trail.rng(2301 + index * 97)
-                            for (var i = 0; i < 9; ++i) {
-                                var sx = r() * 400, sy = 4 + r() * 68
-                                trail.beam(c, sx, sy, 3.2, "#66cfe2ff")
-                                trail.disc(c, "#ffffff", sx, sy, 0.62)
+                            var list = []
+                            for (var i = 0; i < 9; ++i)
+                                list.push({ x: r() * 400, y: 4 + r() * 68 })
+                            return list
+                        }
+                        Repeater {
+                            model: twinkleLayer.stars
+                            Item {
+                                x: modelData.x * trail.kx
+                                y: modelData.y * trail.ky
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 6.4 * trail.kx; height: 6.4 * trail.ky
+                                    radius: width * 0.5; color: "#22cfe2ff"
+                                }
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 3.4 * trail.kx; height: 3.4 * trail.ky
+                                    radius: width * 0.5; color: "#44cfe2ff"
+                                }
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: Math.max(1.2, 1.24 * trail.kx); height: Math.max(1.2, 1.24 * trail.ky)
+                                    radius: width * 0.5; color: "#ffffff"
+                                }
                             }
-                            c.restore()
                         }
                     }
                 }
 
-                // Aurora curtains painted in native pixel columns to avoid vertical seams.
+                // Aurora curtains painted in downsampled pixel columns with zero gaps.
                 function paintAurora(c, w, h, a, b, base, amp) {
                     c.clearRect(0, 0, w, h)
                     var ky = trail.ky
                     var cols = Math.ceil(w)
-                    for (var px = 0; px < cols; ++px) {
+                    var step = 3
+                    for (var px = 0; px < cols; px += step) {
                         var x = -60 + (px / cols) * 520
                         var y = base + amp * Math.sin(x * 0.021 + a) + amp * 0.45 * Math.sin(x * 0.053 + a * 2)
                         var hgt = 40 + 15 * Math.sin(x * 0.037 + b) + 6 * Math.sin(x * 0.19 + a) + 4 * Math.sin(x * 0.43)
@@ -1578,7 +1592,7 @@ Rectangle {
                         g.addColorStop(0.92, "rgba(184,255,224," + (0.62 * s).toFixed(3) + ")")
                         g.addColorStop(1, "rgba(117,229,193,0)")
                         c.fillStyle = g
-                        c.fillRect(px, y0, 1, y1 - y0)
+                        c.fillRect(px, y0, Math.min(step, cols - px), y1 - y0)
                     }
                 }
                 Canvas {
@@ -1636,21 +1650,14 @@ Rectangle {
                 }
                 Canvas {
                     id: sunCanvas
-                    x: 60 * trail.kx; y: -60 * trail.ky; width: 414 * trail.kx; height: 300 * trail.ky
+                    x: 146 * trail.kx; y: -8 * trail.ky; width: 250 * trail.kx; height: 190 * trail.ky
                     onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
                     onPaint: {
                         if (!width || !height) return
                         var c = getContext("2d")
                         c.clearRect(0, 0, width, height)
-                        c.save(); c.scale(trail.kx, trail.ky); c.translate(-60, 60)
-                        c.save(); c.scale(1.32, 1)
-                        var g = c.createRadialGradient(205, 87, 0, 205, 87, 93)
-                        g.addColorStop(0, "#ffda92")
-                        g.addColorStop(0.65, "#50ff9d6c")
-                        g.addColorStop(1, "#00ff8d60")
-                        trail.disc(c, g, 205, 87, 93)
-                        c.restore()
-                        trail.disc(c, "#fff1be", 267, 85, 24)
+                        c.save(); c.scale(trail.kx, trail.ky); c.translate(-146, 8)
+                        trail.paintSun(c)
                         c.restore()
                     }
                 }
@@ -1731,28 +1738,8 @@ Rectangle {
                         var c = getContext("2d")
                         c.clearRect(0, 0, width, height)
                         c.save(); c.scale(trail.kx, trail.ky); c.translate(0, -100)
-                        function swPath() {
-                            c.beginPath()
-                            c.moveTo(269, 108)
-                            c.bezierCurveTo(239, 112, 296, 114, 262, 119)
-                            c.bezierCurveTo(208, 126, 216, 129, 254, 133)
-                            c.bezierCurveTo(296, 139, 269, 147, 220, 156)
-                        }
-                        c.lineCap = "round"
-                        for (var i = 0; i < 5; ++i) {
-                            swPath(); c.lineWidth = 15 - i * 3; c.strokeStyle = "#12ff895d"; c.stroke()
-                        }
-                        var g = c.createLinearGradient(0, 108, 0, 156)
-                        g.addColorStop(0, "#ffefc1"); g.addColorStop(0.65, "#ffae75"); g.addColorStop(1, "#fa755e")
-                        swPath()
-                        c.lineTo(236, 156)
-                        c.bezierCurveTo(290, 146, 301, 137, 254, 131)
-                        c.bezierCurveTo(223, 128, 217, 127, 262, 120)
-                        c.bezierCurveTo(299, 114, 241, 112, 269, 108)
-                        c.fillStyle = g; c.fill()
-                        var s = c.createLinearGradient(0, 136, 0, 156)
-                        s.addColorStop(0, "#00151322"); s.addColorStop(1, "#151322")
-                        c.fillStyle = s; c.fillRect(0, 136, 400, 20)
+                        trail.paintRoad(c)
+                        trail.paintShade(c)
                         c.restore()
                     }
                 }
@@ -1839,8 +1826,7 @@ Rectangle {
                         var c = getContext("2d")
                         c.clearRect(0, 0, width, height)
                         c.save(); c.scale(trail.kx, trail.ky); c.translate(-10, -130)
-                        c.translate(112, 142); c.scale(1, 0.07)
-                        trail.beam(c, 0, 0, 91, "#bb080715")
+                        trail.paintShadow(c)
                         c.restore()
                     }
                 }
@@ -1877,10 +1863,7 @@ Rectangle {
                             var c = getContext("2d")
                             c.clearRect(0, 0, width, height)
                             c.save(); c.scale(trail.kx, trail.ky); c.translate(102, 32); c.scale(0.76, 0.76)
-                            trail.shape(c, "#0b0c18", [-115,-10,-107,-15,-38,-12,-25,-6,25,-6,38,-12,
-                                107,-15,115,-10,110,1,70,11,-70,11,-110,1])
-                            trail.shape(c, "#e79c87", [-112,-11,-107,-15,-38,-12,-45,-10])
-                            trail.shape(c, "#ffeece", [41,-10,107,-15,111,-12])
+                            trail.paintBoardBack(c)
                             c.restore()
                         }
                     }
@@ -1894,30 +1877,7 @@ Rectangle {
                             var c = getContext("2d")
                             c.clearRect(0, 0, width, height)
                             c.save(); c.scale(trail.kx, trail.ky); c.translate(26, 26); c.scale(0.76, 0.76)
-                            trail.disc(c, "#b88691", 0, 0, 33)
-                            trail.disc(c, "#090b16", 0, 0, 31.8)
-                            c.save()
-                            for (var i = 0; i < 32; ++i) {
-                                c.rotate(Math.PI / 16)
-                                trail.shape(c, "#343654", [-2,-30, 2,-30, 3,-26, -1,-26])
-                            }
-                            c.restore()
-                            trail.disc(c, "#47405d", 0, 0, 21)
-                            trail.disc(c, "#17182a", 0, 0, 19.4)
-                            c.save()
-                            for (i = 0; i < 12; ++i) {
-                                c.rotate(Math.PI / 6)
-                                trail.disc(c, "#848096", 0, 17, 0.9)
-                            }
-                            c.restore()
-                            trail.disc(c, "#c37368", 0, 0, 14)
-                            trail.disc(c, "#25233a", 0, 0, 12.5)
-                            c.save()
-                            for (i = 0; i < 5; ++i) {
-                                c.rotate(Math.PI * 0.4)
-                                trail.shape(c, "#5b5673", [-1.4,-12, 1.4,-12, 0.9,-7, -0.9,-7])
-                            }
-                            c.restore()
+                            trail.paintWheel(c)
                             c.restore()
                         }
                     }
@@ -1952,24 +1912,7 @@ Rectangle {
                             var c = getContext("2d")
                             c.clearRect(0, 0, width, height)
                             c.save(); c.scale(trail.kx, trail.ky); c.translate(102, 32); c.scale(0.76, 0.76)
-                            trail.shape(c, "#814458", [-104,-6,-40,-5,45,-5,104,-7,96,0,60,6,-60,6,-96,0])
-                            trail.shape(c, "#fa8958", [-104,-7,-23,-5,40,-5,104,-8,96,-2,60,2,-60,2,-96,-2])
-                            trail.shape(c, "#ffcf98", [-100,-7,-43,-7,46,-6,103,-8,94,-6,-45,-5])
-                            trail.disc(c, "#101222", 0, -1, 8)
-                            trail.disc(c, "#a6a2ad", 0, -1, 4.5)
-                            trail.disc(c, "#343247", 0, -1, 2.6)
-                            for (var s = -1; s <= 1; s += 2) {
-                                trail.disc(c, "#452339", s * 36, -2, 1.8)
-                                trail.disc(c, "#452339", s * 65, -3, 1.8)
-                            }
-                            for (var i = 0; i < 10; ++i) {
-                                c.fillStyle = "#33222f"
-                                c.fillRect(50 + i * 4, -11.2 - i * 0.16, 3, 2.4)
-                            }
-                            trail.beam(c, -111, -6, 19, "#ff3753")
-                            trail.disc(c, "#ff7572", -111, -6, 3.4)
-                            trail.beam(c, 112, -6, 22, "#93eeff")
-                            trail.disc(c, "#f4ffff", 112, -6, 3.8)
+                            trail.paintBoardFront(c, "#33222f")
                             c.restore()
                         }
                     }
@@ -2124,17 +2067,12 @@ Rectangle {
                 c.stroke()
             }
             switch (kind) {
-            case "check": stroke([4,12, 10,18, 20,6]); break
             case "pulse": stroke([1,12, 6,12, 10,4, 14,20, 18,12, 23,12]); break
             case "upload":
                 stroke([12,15, 12,3]); stroke([7,8, 12,3, 17,8])
                 stroke([3,15, 3,20, 21,20, 21,15]); break
             case "folder":
                 stroke([2,18, 2,5, 9,5, 12,8, 21,8, 21,18, 2,18]); break
-            case "file":
-                stroke([5,21, 5,3, 14,3, 19,8, 19,21, 5,21])
-                stroke([14,3, 14,8, 19,8]); stroke([9,13, 15,13]); stroke([9,17, 13,17]); break
-            case "prev": stroke([15,6, 9,12, 15,18]); break
             case "next": stroke([9,6, 15,12, 9,18]); break
             case "refresh":
                 c.beginPath(); c.arc(12, 12, 7, 0.5, Math.PI * 1.9); c.stroke()
@@ -2224,6 +2162,107 @@ Rectangle {
             color: control.down ? root.line : "transparent"
             border.width: control.visualFocus ? 2 : 0
             border.color: root.peach
+        }
+    }
+
+    component NavRow: AbstractButton {
+        id: nav
+        property string title
+        property string valueText: text
+        property bool showSwatch: false
+        property color swatchColor: "transparent"
+        Layout.fillWidth: true
+        implicitHeight: root.rowHeight
+        enabled: root.displaySettingsEditable
+        Accessible.name: title + " " + text
+        contentItem: RowLayout {
+            spacing: 8
+            Copy {
+                text: nav.title
+                font.pixelSize: root.width < 360 ? 13 : 15
+                font.weight: Font.Medium
+            }
+            Item { visible: nav.showSwatch; Layout.fillWidth: true }
+            Rectangle {
+                visible: nav.showSwatch
+                width: 14
+                height: 14
+                radius: 7
+                color: nav.swatchColor
+                border.width: 1
+                border.color: root.dark ? "#55ffffff" : "#44000000"
+            }
+            Copy {
+                Layout.fillWidth: !nav.showSwatch
+                horizontalAlignment: Text.AlignRight
+                text: nav.valueText
+                color: root.dark ? root.peach : root.warning
+            }
+            Icon { kind: "next"; tint: root.dark ? root.peach : root.warning; implicitWidth: 16; implicitHeight: 16 }
+        }
+        background: Rectangle {
+            color: nav.down ? root.line : "transparent"
+            border.color: nav.visualFocus ? root.peach : "transparent"
+            radius: 8
+        }
+    }
+
+    component SettingsPopup: Popup {
+        id: sp
+        property string title
+        property string previewKind
+        property string applyObjectName
+        property string applyText
+        property string applyOp
+        property int applyValue
+        property int bodySpacing: 8
+        default property alias body: bodyCol.data
+        parent: root
+        x: (root.width - width) / 2
+        y: (root.height - height) / 2
+        width: Math.min(440, root.width - 16)
+        padding: root.inset
+        modal: true
+        focus: true
+        Overlay.modal: Rectangle { color: root.dark ? "#99090812" : "#55151322" }
+        onClosed: {
+            if (!root.demoMode && !root.settingsPreviewCommitted
+                    && (root.settingsPreviewActive || root.settingsPendingKind === sp.previewKind)) {
+                root.queueSettingsOp("clearPreview", 0)
+            }
+        }
+        background: Rectangle { radius: 18; color: root.surface; border.color: root.line }
+        contentItem: ColumnLayout {
+            spacing: sp.bodySpacing
+            Copy { text: sp.title; font.pixelSize: 18; font.weight: Font.DemiBold }
+            ColumnLayout {
+                id: bodyCol
+                Layout.fillWidth: true
+                spacing: sp.bodySpacing
+            }
+            Copy {
+                Layout.fillWidth: true
+                visible: !root.displaySettingsCanEditPopup && !root.settingsPreviewCommitted
+                color: root.warning
+                font.pixelSize: 12
+                text: root.settingsGuardReason() || "Waiting for the LCM…"
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Action { text: "Cancel"; flat: true; onClicked: sp.close() }
+                Action {
+                    objectName: sp.applyObjectName
+                    Layout.fillWidth: true
+                    primary: true
+                    enabled: root.displaySettingsCanEditPopup || root.settingsPreviewCommitted
+                    text: sp.applyText
+                    onClicked: {
+                        root.settingsPreviewCommitted = true
+                        sp.close()
+                        root.queueSettingsOp(sp.applyOp, sp.applyValue)
+                    }
+                }
+            }
         }
     }
 
@@ -2337,315 +2376,221 @@ Rectangle {
         }
     }
 
-    Popup {
+    SettingsPopup {
         id: effects
         objectName: "effects"
-        parent: root
-        x: (root.width - width) / 2
-        y: (root.height - height) / 2
-        width: Math.min(440, root.width - 16)
-        padding: root.inset
-        modal: true
-        focus: true
-        Overlay.modal: Rectangle { color: root.dark ? "#99090812" : "#55151322" }
-        onClosed: {
-            if (!root.demoMode && !root.settingsPreviewCommitted
-                    && (root.settingsPreviewActive || root.settingsPendingKind === "previewEffect")) {
-                root.queueSettingsOp("clearPreview", 0)
+        title: "Bar effect"
+        previewKind: "previewEffect"
+        applyObjectName: "applyEffect"
+        applyText: "Apply effect"
+        applyOp: "applyEffect"
+        applyValue: root.settingsDraftEffect
+        GridLayout {
+            columns: 3
+            columnSpacing: 4
+            rowSpacing: 4
+            Layout.fillWidth: true
+            Repeater {
+                model: root.visibleEffects
+                AbstractButton {
+                    id: effect
+                    objectName: "effectChoice" + modelData
+                    readonly property bool selected: root.settingsDraftEffect === modelData
+                    text: root.effectName(modelData)
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    implicitHeight: Math.max(32, Math.min(44, Math.floor((root.height - 196) / 7)))
+                    enabled: root.displaySettingsCanEditPopup
+                    onClicked: {
+                        root.settingsDraftEffect = modelData
+                        root.queueSettingsOp("previewEffect", modelData)
+                    }
+                    Accessible.role: Accessible.RadioButton
+                    Accessible.checked: selected
+                    contentItem: Copy {
+                        text: effect.text
+                        font.pixelSize: root.width < 360 ? 11 : 13
+                        font.weight: Font.Medium
+                        color: effect.selected ? "#27192a" : root.ink
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                    }
+                    background: Rectangle {
+                        color: effect.selected ? root.peach : effect.down ? root.line : root.color
+                        radius: 8
+                        border.color: effect.visualFocus ? root.ink : "transparent"
+                    }
+                }
             }
         }
-        background: Rectangle { radius: 18; color: root.surface; border.color: root.line }
-        contentItem: ColumnLayout {
-            spacing: 8
-            Copy { text: "Bar effect"; font.pixelSize: 18; font.weight: Font.DemiBold }
-            GridLayout {
-                columns: 3
-                columnSpacing: 4
-                rowSpacing: 4
-                Layout.fillWidth: true
-                Repeater {
-                    model: root.visibleEffects
-                    AbstractButton {
-                        id: effect
-                        objectName: "effectChoice" + modelData
-                        readonly property bool selected: root.settingsDraftEffect === modelData
-                        text: root.effectName(modelData)
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 1
-                        implicitHeight: Math.max(32, Math.min(44, Math.floor((root.height - 196) / 7)))
-                        enabled: root.displaySettingsCanEditPopup
-                        onClicked: {
-                            root.settingsDraftEffect = modelData
-                            root.queueSettingsOp("previewEffect", modelData)
-                        }
-                        Accessible.role: Accessible.RadioButton
-                        Accessible.checked: selected
-                        contentItem: Copy {
-                            text: effect.text
-                            font.pixelSize: root.width < 360 ? 11 : 13
-                            font.weight: Font.Medium
-                            color: effect.selected ? "#27192a" : root.ink
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                            elide: Text.ElideRight
-                        }
-                        background: Rectangle {
-                            color: effect.selected ? root.peach : effect.down ? root.line : root.color
-                            radius: 8
-                            border.color: effect.visualFocus ? root.ink : "transparent"
-                        }
-                    }
-                }
-            }
-            Copy {
-                Layout.fillWidth: true
-                color: root.secondary
-                text: root.settingsDraftEffect === 2
-                      ? (root.displayIdleEffect === 2 && root.displayRideEffect !== 5
-                         ? "Shows " + root.effectName(root.displayRideEffect) + " while riding."
-                         : "Shows Rainbow while riding.")
-                      : root.settingsDraftEffect === 0 ? "Turns off the status bar."
-                      : root.settingsDraftEffect === root.displayIdleEffect && root.displayIdleEffect !== root.displayRideEffect
-                        ? "Shows " + root.effectName(root.displayRideEffect) + " while riding."
-                        : "Uses the same effect at rest and while riding."
-            }
-            Copy {
-                Layout.fillWidth: true
-                visible: !root.displaySettingsCanEditPopup && !root.settingsPreviewCommitted
-                color: root.warning
-                font.pixelSize: 12
-                text: root.settingsGuardReason() || "Waiting for the LCM…"
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                Action { text: "Cancel"; flat: true; onClicked: effects.close() }
-                Action {
-                    objectName: "applyEffect"
-                    Layout.fillWidth: true
-                    primary: true
-                    enabled: root.displaySettingsCanEditPopup || root.settingsPreviewCommitted
-                    text: "Apply effect"
-                    onClicked: {
-                        root.settingsPreviewCommitted = true
-                        effects.close()
-                        root.queueSettingsOp("applyEffect", root.settingsDraftEffect)
-                    }
-                }
-            }
+        Copy {
+            Layout.fillWidth: true
+            color: root.secondary
+            text: root.settingsDraftEffect === 2
+                  ? (root.displayIdleEffect === 2 && root.displayRideEffect !== 5
+                     ? "Shows " + root.effectName(root.displayRideEffect) + " while riding."
+                     : "Shows Rainbow while riding.")
+                  : root.settingsDraftEffect === 0 ? "Turns off the status bar."
+                  : root.settingsDraftEffect === root.displayIdleEffect && root.displayIdleEffect !== root.displayRideEffect
+                    ? "Shows " + root.effectName(root.displayRideEffect) + " while riding."
+                    : "Uses the same effect at rest and while riding."
         }
     }
 
-    Popup {
+    SettingsPopup {
         id: personalColor
         objectName: "personalColorPopup"
-        parent: root
-        x: (root.width - width) / 2
-        y: (root.height - height) / 2
-        width: Math.min(440, root.width - 16)
-        padding: root.inset
-        modal: true
-        focus: true
-        Overlay.modal: Rectangle { color: root.dark ? "#99090812" : "#55151322" }
-        onClosed: {
-            if (!root.demoMode && !root.settingsPreviewCommitted
-                    && (root.settingsPreviewActive || root.settingsPendingKind === "previewHue")) {
-                root.queueSettingsOp("clearPreview", 0)
+        title: "Personal color"
+        previewKind: "previewHue"
+        applyObjectName: "applyColor"
+        applyText: "Apply color"
+        applyOp: "applyHue"
+        applyValue: root.settingsDraftHue
+        bodySpacing: 10
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 12
+            Rectangle {
+                width: 44
+                height: 44
+                radius: 12
+                color: root.hueColor(root.settingsDraftHue)
+                border.width: 1
+                border.color: root.dark ? "#55ffffff" : "#33000000"
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+                Copy {
+                    objectName: "colorHexReadout"
+                    text: root.hueHex(root.settingsDraftHue)
+                    font.pixelSize: 16
+                    font.weight: Font.DemiBold
+                }
+                Copy {
+                    color: root.secondary
+                    font.pixelSize: 12
+                    text: root.settingsDraftHue === 0
+                          ? "Default red · Hue 0"
+                          : "Hue " + root.settingsDraftHue
+                }
             }
         }
-        background: Rectangle { radius: 18; color: root.surface; border.color: root.line }
-        contentItem: ColumnLayout {
-            spacing: 10
-            Copy { text: "Personal color"; font.pixelSize: 18; font.weight: Font.DemiBold }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 12
+        Item {
+            id: hueBar
+            objectName: "hueBar"
+            Layout.fillWidth: true
+            implicitHeight: 44
+            focus: root.displaySettingsCanEditPopup
+            Accessible.role: Accessible.Slider
+            Accessible.name: "Personal color hue"
+            Keys.onLeftPressed: if (root.displaySettingsCanEditPopup) {
+                var h = Math.max(0, root.settingsDraftHue - 4)
+                root.settingsDraftHue = h
+                root.queueSettingsOp("previewHue", h)
+            }
+            Keys.onRightPressed: if (root.displaySettingsCanEditPopup) {
+                var h = Math.min(255, root.settingsDraftHue + 4)
+                root.settingsDraftHue = h
+                root.queueSettingsOp("previewHue", h)
+            }
+            Rectangle {
+                anchors.fill: parent
+                radius: 10
+                border.width: hueBar.activeFocus ? 2 : 1
+                border.color: hueBar.activeFocus ? root.ink : root.line
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0.0; color: root.hueColor(0) }
+                    GradientStop { position: 43 / 255; color: root.hueColor(43) }
+                    GradientStop { position: 86 / 255; color: root.hueColor(86) }
+                    GradientStop { position: 129 / 255; color: root.hueColor(129) }
+                    GradientStop { position: 172 / 255; color: root.hueColor(172) }
+                    GradientStop { position: 215 / 255; color: root.hueColor(215) }
+                    GradientStop { position: 1.0; color: root.hueColor(255) }
+                }
+            }
+            Rectangle {
+                x: Math.round((root.settingsDraftHue / 255) * Math.max(0, hueBar.width - width))
+                anchors.verticalCenter: parent.verticalCenter
+                width: 22
+                height: 22
+                radius: 11
+                color: root.hueColor(root.settingsDraftHue)
+                border.width: 3
+                border.color: "#ffffff"
                 Rectangle {
-                    width: 44
-                    height: 44
+                    anchors.fill: parent
+                    anchors.margins: -1
                     radius: 12
-                    color: root.hueColor(root.settingsDraftHue)
-                    border.width: 1
-                    border.color: root.dark ? "#55ffffff" : "#33000000"
-                }
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 2
-                    Copy {
-                        objectName: "colorHexReadout"
-                        text: root.hueHex(root.settingsDraftHue)
-                        font.pixelSize: 16
-                        font.weight: Font.DemiBold
-                    }
-                    Copy {
-                        color: root.secondary
-                        font.pixelSize: 12
-                        text: root.settingsDraftHue === 0
-                              ? "Default red · Hue 0"
-                              : "Hue " + root.settingsDraftHue
-                    }
-                }
-            }
-            Item {
-                id: hueBar
-                objectName: "hueBar"
-                Layout.fillWidth: true
-                implicitHeight: 44
-                focus: root.displaySettingsCanEditPopup
-                Accessible.role: Accessible.Slider
-                Accessible.name: "Personal color hue"
-                Keys.onLeftPressed: if (root.displaySettingsCanEditPopup) {
-                    var h = Math.max(0, root.settingsDraftHue - 4)
-                    root.settingsDraftHue = h
-                    root.queueSettingsOp("previewHue", h)
-                }
-                Keys.onRightPressed: if (root.displaySettingsCanEditPopup) {
-                    var h = Math.min(255, root.settingsDraftHue + 4)
-                    root.settingsDraftHue = h
-                    root.queueSettingsOp("previewHue", h)
-                }
-                Canvas {
-                    anchors.fill: parent
-                    onWidthChanged: requestPaint()
-                    onHeightChanged: requestPaint()
-                    onPaint: {
-                        if (!width || !height) return
-                        var c = getContext("2d")
-                        c.clearRect(0, 0, width, height)
-                        c.save()
-                        var r = 10
-                        c.beginPath()
-                        c.moveTo(r, 0)
-                        c.lineTo(width - r, 0)
-                        c.arcTo(width, 0, width, r, r)
-                        c.lineTo(width, height - r)
-                        c.arcTo(width, height, width - r, height, r)
-                        c.lineTo(r, height)
-                        c.arcTo(0, height, 0, height - r, r)
-                        c.lineTo(0, r)
-                        c.arcTo(0, 0, r, 0, r)
-                        c.closePath()
-                        c.clip()
-                        for (var h = 0; h < 256; ++h) {
-                            var rgb = root.hueRgb(h)
-                            c.fillStyle = "rgb(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + ")"
-                            var x0 = (h / 256) * width
-                            var x1 = ((h + 1) / 256) * width
-                            c.fillRect(x0, 0, (x1 - x0) + 0.5, height)
-                        }
-                        c.restore()
-                    }
-                }
-                Rectangle {
-                    anchors.fill: parent
-                    radius: 10
                     color: "transparent"
-                    border.width: hueBar.activeFocus ? 2 : 1
-                    border.color: hueBar.activeFocus ? root.ink : root.line
+                    border.width: 1
+                    border.color: "#66000000"
                 }
-                Rectangle {
-                    x: Math.round((root.settingsDraftHue / 255) * Math.max(0, hueBar.width - width))
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: 22
-                    height: 22
-                    radius: 11
-                    color: root.hueColor(root.settingsDraftHue)
-                    border.width: 3
-                    border.color: "#ffffff"
-                    Rectangle {
-                        anchors.fill: parent
-                        anchors.margins: -1
-                        radius: 12
-                        color: "transparent"
-                        border.width: 1
-                        border.color: "#66000000"
+            }
+            MouseArea {
+                anchors.fill: parent
+                enabled: root.displaySettingsCanEditPopup
+                function pickHue(mx) {
+                    var w = Math.max(1, hueBar.width - 22)
+                    var u = Math.max(0, Math.min(1, (mx - 11) / w))
+                    var h = Math.round(u * 255)
+                    if (h !== root.settingsDraftHue) {
+                        root.settingsDraftHue = h
+                        root.queueSettingsOp("previewHue", h)
                     }
                 }
-                MouseArea {
-                    anchors.fill: parent
-                    enabled: root.displaySettingsCanEditPopup
-                    function pickHue(mx) {
-                        var w = Math.max(1, hueBar.width - 22)
-                        var u = Math.max(0, Math.min(1, (mx - 11) / w))
-                        var h = Math.round(u * 255)
-                        if (h !== root.settingsDraftHue) {
-                            root.settingsDraftHue = h
-                            root.queueSettingsOp("previewHue", h)
-                        }
-                    }
-                    onPressed: pickHue(mouse.x)
-                    onPositionChanged: if (pressed) pickHue(mouse.x)
-                }
+                onPressed: function(mouse) { pickHue(mouse.x) }
+                onPositionChanged: function(mouse) { if (pressed) pickHue(mouse.x) }
             }
-            GridLayout {
-                columns: 4
-                columnSpacing: 6
-                rowSpacing: 6
-                Layout.fillWidth: true
-                Repeater {
-                    model: root.colorSwatches
-                    AbstractButton {
-                        id: swatchBtn
-                        objectName: "hueSwatch" + modelData
-                        readonly property bool selected: root.settingsDraftHue === modelData
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 1
-                        implicitHeight: 44
-                        enabled: root.displaySettingsCanEditPopup
-                        Accessible.role: Accessible.RadioButton
-                        Accessible.checked: selected
-                        Accessible.name: modelData === 0 ? "Default red" : "Hue " + modelData
-                        onClicked: {
-                            root.settingsDraftHue = modelData
-                            root.queueSettingsOp("previewHue", modelData)
-                        }
-                        background: Rectangle {
-                            radius: 10
-                            color: root.hueColor(modelData)
-                            border.width: swatchBtn.selected || swatchBtn.visualFocus ? 3 : 1
-                            border.color: swatchBtn.selected || swatchBtn.visualFocus
-                                          ? root.ink : (root.dark ? "#44ffffff" : "#33000000")
-                        }
-                        contentItem: Copy {
-                            visible: modelData === 0
-                            text: "Default"
-                            font.pixelSize: 11
-                            font.weight: Font.Bold
-                            color: "#ffffff"
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                    }
-                }
-            }
-            Copy {
-                Layout.fillWidth: true
-                color: root.secondary
-                font.pixelSize: 12
-                text: "Tints Solid, Breathe, Expand, Sparkle, Comet, Wave, Classic, Personal Scan, and footpads."
-            }
-            Copy {
-                Layout.fillWidth: true
-                visible: !root.displaySettingsCanEditPopup && !root.settingsPreviewCommitted
-                color: root.warning
-                font.pixelSize: 12
-                text: root.settingsGuardReason() || "Waiting for the LCM…"
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                Action { text: "Cancel"; flat: true; onClicked: personalColor.close() }
-                Action {
-                    objectName: "applyColor"
+        }
+        GridLayout {
+            columns: 4
+            columnSpacing: 6
+            rowSpacing: 6
+            Layout.fillWidth: true
+            Repeater {
+                model: root.colorSwatches
+                AbstractButton {
+                    id: swatchBtn
+                    objectName: "hueSwatch" + modelData
+                    readonly property bool selected: root.settingsDraftHue === modelData
                     Layout.fillWidth: true
-                    primary: true
-                    enabled: root.displaySettingsCanEditPopup || root.settingsPreviewCommitted
-                    text: "Apply color"
+                    Layout.preferredWidth: 1
+                    implicitHeight: 44
+                    enabled: root.displaySettingsCanEditPopup
+                    Accessible.role: Accessible.RadioButton
+                    Accessible.checked: selected
+                    Accessible.name: modelData === 0 ? "Default red" : "Hue " + modelData
                     onClicked: {
-                        root.settingsPreviewCommitted = true
-                        personalColor.close()
-                        root.queueSettingsOp("applyHue", root.settingsDraftHue)
+                        root.settingsDraftHue = modelData
+                        root.queueSettingsOp("previewHue", modelData)
+                    }
+                    background: Rectangle {
+                        radius: 10
+                        color: root.hueColor(modelData)
+                        border.width: swatchBtn.selected || swatchBtn.visualFocus ? 3 : 1
+                        border.color: swatchBtn.selected || swatchBtn.visualFocus
+                                      ? root.ink : (root.dark ? "#44ffffff" : "#33000000")
+                    }
+                    contentItem: Copy {
+                        visible: modelData === 0
+                        text: "Default"
+                        font.pixelSize: 11
+                        font.weight: Font.Bold
+                        color: "#ffffff"
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
                     }
                 }
             }
+        }
+        Copy {
+            Layout.fillWidth: true
+            color: root.secondary
+            font.pixelSize: 12
+            text: "Tints Solid, Breathe, Expand, Sparkle, Comet, Wave, Classic, Personal Scan, and footpads."
         }
     }
 
@@ -2823,64 +2768,35 @@ Rectangle {
                     elide: Text.ElideMiddle
                 }
                 RowLayout {
-                    visible: !root.demoMode && !root.busy && root.bridgeTxState >= 2
+                    id: recoveryRow
+                    readonly property bool isReady: root.phase === "ready"
+                    visible: !root.demoMode && (isReady || (!root.busy && root.bridgeTxState >= 2))
                     Layout.fillWidth: true
                     spacing: 8
                     Action {
-                        objectName: "watchBridge"
+                        objectName: recoveryRow.isReady ? "enterRecovery" : "watchBridge"
                         Layout.fillWidth: true
                         visible: !root.confirmClear
-                        text: "Watch update"
-                        symbol: "pulse"
                         primary: true
-                        enabled: root.connected && root.bridgeReady && !root.settingsBusy
-                        onClicked: root.watchBridge()
+                        text: recoveryRow.isReady ? "Restart LCM" : "Watch update"
+                        symbol: recoveryRow.isReady ? "" : "pulse"
+                        enabled: root.connected && (recoveryRow.isReady || root.bridgeReady) && !root.settingsBusy
+                        onClicked: recoveryRow.isReady ? root.enterRecovery() : root.watchBridge()
                     }
                     Action {
-                        objectName: "clearBridge"
+                        objectName: recoveryRow.isReady ? "discardUpdate" : "clearBridge"
                         Layout.fillWidth: root.confirmClear
                         text: root.confirmClear ? "Confirm discard" : "Discard update"
                         enabled: root.connected && root.bridgeReady && !root.settingsBusy
                         onClicked: root.clearBridge()
                     }
                     Action {
-                        objectName: "cancelClear"
+                        objectName: recoveryRow.isReady ? "cancelDiscard" : "cancelClear"
                         visible: root.confirmClear
                         text: "Cancel"
                         onClicked: {
                             root.confirmClear = false
-                            root.message = ""
-                            root.failed = false
-                        }
-                    }
-                }
-                RowLayout {
-                    visible: !root.demoMode && root.phase === "ready"
-                    Layout.fillWidth: true
-                    spacing: 8
-                    Action {
-                        objectName: "enterRecovery"
-                        Layout.fillWidth: true
-                        visible: !root.confirmClear
-                        primary: true
-                        text: "Restart LCM"
-                        enabled: root.connected && !root.settingsBusy
-                        onClicked: root.enterRecovery()
-                    }
-                    Action {
-                        objectName: "discardUpdate"
-                        Layout.fillWidth: root.confirmClear
-                        text: root.confirmClear ? "Confirm discard" : "Discard update"
-                        enabled: root.connected && root.bridgeReady && !root.settingsBusy
-                        onClicked: root.clearBridge()
-                    }
-                    Action {
-                        objectName: "cancelDiscard"
-                        visible: root.confirmClear
-                        text: "Cancel"
-                        onClicked: {
-                            root.confirmClear = false
-                            root.message = "Firmware ready. Restart the LCM to install it."
+                            root.message = recoveryRow.isReady ? "Firmware ready. Restart the LCM to install it." : ""
                             root.failed = false
                         }
                     }
@@ -2891,13 +2807,17 @@ Rectangle {
                     spacing: 8
                     Action {
                         objectName: "chooseOrConfirm"
+                        readonly property bool pickMode: !root.confirming && root.embeddedChecked && root.embeddedVersion === 0
                         Layout.fillWidth: true
                         visible: !root.hasSelection || root.confirming
-                        text: root.confirming ? "Install " + root.formatVersion(root.version) : "Choose firmware"
-                        symbol: root.confirming ? "upload" : "folder"
+                        text: root.confirming ? "Install " + root.formatVersion(root.version) : pickMode ? "Choose firmware" : "Install"
+                        symbol: pickMode ? "folder" : "upload"
                         primary: true
-                        enabled: !root.settingsBusy
-                        onClicked: root.confirming ? root.startUpload() : picker.open()
+                        enabled: !root.settingsBusy && (root.confirming || pickMode)
+                        onClicked: {
+                            if (root.confirming) root.startUpload()
+                            else if (pickMode) picker.open()
+                        }
                     }
                     Action {
                         objectName: "installOrCancel"
@@ -2922,7 +2842,7 @@ Rectangle {
                         id: more
                         objectName: "changeFirmware"
                         Layout.preferredWidth: 48
-                        visible: !root.confirming && (root.hasSelection || root.embeddedVersion > 0)
+                        visible: !root.confirming
                         enabled: !root.settingsBusy
                         Accessible.name: "Firmware options"
                         text: "•••"
@@ -3020,82 +2940,31 @@ Rectangle {
                                 operation: 1
                             }
                             Rule {}
-                            AbstractButton {
-                                id: bar
+                            NavRow {
                                 objectName: "barEffect"
-                                Layout.fillWidth: true
-                                implicitHeight: root.rowHeight
-                                enabled: root.displaySettingsEditable
+                                title: "Bar effect"
                                 text: root.effectName(root.displayIdleEffect)
-                                Accessible.name: "Bar effect " + text
+                                valueText: !root.settingsStatusLedsOn ? "Off" : text + (root.displayIdleEffect === root.displayRideEffect
+                                    ? "" : " / " + root.effectName(root.displayRideEffect))
                                 onClicked: {
                                     root.settingsDraftEffect = root.displayIdleEffect
                                     root.settingsPreviewCommitted = false
                                     root.settingsPreviewActive = false
                                     effects.open()
                                 }
-                                contentItem: RowLayout {
-                                    Copy {
-                                        text: "Bar effect"
-                                        font.pixelSize: root.width < 360 ? 13 : 15
-                                        font.weight: Font.Medium
-                                    }
-                                    Copy {
-                                        Layout.fillWidth: true
-                                        text: !root.settingsStatusLedsOn ? "Off" : bar.text + (root.displayIdleEffect === root.displayRideEffect
-                                            ? "" : " / " + root.effectName(root.displayRideEffect))
-                                        horizontalAlignment: Text.AlignRight
-                                        color: root.dark ? root.peach : root.warning
-                                    }
-                                    Icon { kind: "next"; tint: root.dark ? root.peach : root.warning; implicitWidth: 16; implicitHeight: 16 }
-                                }
-                                background: Rectangle {
-                                    color: bar.down ? root.line : "transparent"
-                                    border.color: bar.visualFocus ? root.peach : "transparent"
-                                    radius: 8
-                                }
                             }
                             Rule {}
-                            AbstractButton {
-                                id: colorRow
+                            NavRow {
                                 objectName: "personalColor"
-                                Layout.fillWidth: true
-                                implicitHeight: root.rowHeight
-                                enabled: root.displaySettingsEditable
+                                title: "Color"
                                 text: root.hueLabel(root.displayPersonalHue)
-                                Accessible.name: "Color " + text
+                                showSwatch: true
+                                swatchColor: root.hueColor(root.displayPersonalHue)
                                 onClicked: {
                                     root.settingsDraftHue = root.displayPersonalHue
                                     root.settingsPreviewCommitted = false
                                     root.settingsPreviewActive = false
                                     personalColor.open()
-                                }
-                                contentItem: RowLayout {
-                                    spacing: 8
-                                    Copy {
-                                        text: "Color"
-                                        font.pixelSize: root.width < 360 ? 13 : 15
-                                        font.weight: Font.Medium
-                                    }
-                                    Item { Layout.fillWidth: true }
-                                    Rectangle {
-                                        width: 14
-                                        height: 14
-                                        radius: 7
-                                        color: root.hueColor(root.displayPersonalHue)
-                                        border.width: 1
-                                        border.color: root.dark ? "#55ffffff" : "#44000000"
-                                    }
-                                    Copy {
-                                        text: colorRow.text
-                                        color: root.dark ? root.peach : root.warning
-                                    }
-                                    Icon { kind: "next"; tint: root.dark ? root.peach : root.warning; implicitWidth: 16; implicitHeight: 16 }
-                                }
-                                background: Rectangle {
-                                    color: colorRow.down ? root.line : "transparent"
-                                    border.color: colorRow.visualFocus ? root.peach : "transparent"
-                                    radius: 8
                                 }
                             }
                             Rule {}
