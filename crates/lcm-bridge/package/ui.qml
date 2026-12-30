@@ -23,12 +23,8 @@ Rectangle {
         settingsCancel: 0x43
     })
 
-    readonly property var brightnessChoices: [
-        { id: 0, label: "Full", pct: "100%" },
-        { id: 1, label: "Bright", pct: "70%" },
-        { id: 2, label: "Medium", pct: "40%" },
-        { id: 3, label: "Dim", pct: "15%" }
-    ]
+    // Brightness presets use descending wire IDs. Show levels from low to high.
+    readonly property var brightnessLevels: [15, 40, 70, 100]
     readonly property var effectNames: [
         "Off", "Solid", "Battery", "Knight Rider", "Fire", "Rainbow",
         "Breathe", "Expand", "Implode", "Sparkle", "Comet", "Police",
@@ -36,10 +32,8 @@ Rectangle {
         "The Fuzz", "Scroll 120", "Comp. Wave", "Personal Scan"
     ]
     readonly property var dutyStops: [70, 80, 90, 95]
-    readonly property var stepTitles: ["Brightness", "Bar effect", "Duty alarm", "Idle shutoff"]
 
-    // Remote settings walkthrough state (single-flight with firmware commands).
-    property int settingsStep: 0
+    property bool settingsAttempted: false
     property string settingsPhase: "idle" // "idle" | "sending" | "polling"
     readonly property bool settingsBusy: settingsPhase !== "idle"
     property int settingsSeq: 0
@@ -68,6 +62,7 @@ Rectangle {
     readonly property bool settingsDutyAlertsOn: (settingsPrefFlags & 0x08) !== 0
     readonly property bool settingsIdleOn: (settingsPrefFlags & 0x10) !== 0
     readonly property bool settingsEditable: settingsAvailable && settingsCanWrite && !settingsUnsupported
+        && (!lastApp || live)
 
     function settingsGuardReason() {
         if (!settingsLoaded) return ""
@@ -89,24 +84,26 @@ Rectangle {
         case 5: return "Not saved: local menu is open."
         case 6: return "Not saved: fault active."
         case 7: return "Not saved: invalid value."
-        case 8: return "Not saved to EEPROM. Current board values shown below."
+        case 8: return "Changes won’t survive a restart. Try again."
         default: return "Not saved."
         }
     }
     function effectName(id) {
         return id >= 0 && id < effectNames.length ? effectNames[id] : ("#" + id)
     }
-    function presetLabel(id) {
-        for (var i = 0; i < brightnessChoices.length; ++i)
-            if (brightnessChoices[i].id === id) return brightnessChoices[i].label + " " + brightnessChoices[i].pct
-        return "#" + id
-    }
-    function isDutyStop(pct) {
-        for (var i = 0; i < dutyStops.length; ++i)
-            if (dutyStops[i] === pct) return true
-        return false
+    function selectBundle() {
+        if (!embeddedVersion || busy || settingsBusy || demoMode) return
+        image = null
+        version = embeddedVersion
+        useEmbedded = true
+        filename = "Universal LCM " + formatVersion(version) + " (bundled)"
+        confirming = writeConfirmed = false
+        fileError = ""
     }
     function resetSettings() {
+        effects.close()
+        firmwareMenu.close()
+        settingsAttempted = false
         settingsPhase = "idle"
         settingsSeq = 0
         settingsOp = 0
@@ -132,7 +129,7 @@ Rectangle {
         settingsFailed = error
         nextPoll = 0
     }
-    function applySettingsSnapshot(b, syncDraft) {
+    function applySettingsSnapshot(b) {
         settingsGuardFlags = b[6]
         settingsPrefFlags = b[7]
         settingsPreset = b[8]
@@ -141,22 +138,22 @@ Rectangle {
         settingsRideEffect = b[11]
         settingsDutyPct = b[12]
         settingsLoaded = true
-        if (syncDraft) settingsDraftEffect = settingsIdleEffect
     }
     // A tap supersedes an idle status or bundle query. receive() ignores
     // the displaced reply because it has a different command byte.
-    readonly property bool settingsAvailable: !demoMode && connected && bridgeReady
+    readonly property bool settingsAvailable: !confirming && !demoMode && connected && bridgeReady
         && !busy && bridgeTxState < 2 && !settingsBusy
         && (!pending || pending === cmd.status || pending === cmd.updateEmbedded)
     function settingsRead() {
         if (!settingsAvailable) return
+        settingsAttempted = true
         settingsOp = 0
         settingsSeq = 0
         settingsUnsupported = false
         settingsTimedOut = false
         settingsPhase = "sending"
         settingsFailed = false
-        settingsMessage = "Reading board…"
+        settingsMessage = "Reading…"
         settingsDeadline = Date.now() + 4000
         send([cmd.settingsGet])
     }
@@ -167,7 +164,7 @@ Rectangle {
         settingsTimedOut = false
         settingsPhase = "sending"
         settingsFailed = false
-        settingsMessage = "Saving to board…"
+        settingsMessage = "Saving…"
         settingsDeadline = Date.now() + 4000
         send([cmd.settingsSet, op, value])
     }
@@ -179,7 +176,7 @@ Rectangle {
         settingsSeq = 0
         settingsLoaded = false
         settingsMessage = settingsOp ? "Save unconfirmed. Read the board again." : "Read cancelled."
-        settingsFailed = false
+        settingsFailed = true
         if (!pending) send([cmd.settingsCancel])
     }
 
@@ -236,6 +233,7 @@ Rectangle {
 
     function openImage(url) {
         if (busy || demoMode || settingsBusy) return
+        failed = false
         confirming = false
         message = ""
         writeConfirmed = false
@@ -447,8 +445,10 @@ Rectangle {
         } else if (settingsPhase === "polling") {
             nextPoll = now + 200
             send([cmd.settingsPoll])
-        } else if (!busy && bridgeReady && !embeddedChecked && !image) {
+        } else if (!busy && bridgeReady && !embeddedChecked && !image && !confirming) {
             send([cmd.updateEmbedded])
+        } else if (live && !settingsAttempted && settingsAvailable && !firmwareMenu.visible) {
+            settingsRead()
         } else if (!busy) {
             send([cmd.status])
         }
@@ -478,6 +478,7 @@ Rectangle {
         // dropouts as link errors for the rest of this connection.
         if (fresh && (app || loader)) lcmSeen = true
         showInstallHint = !lcmSeen && now - listeningSince >= 3000
+        if (fresh && loader && settingsLoaded && !settingsBusy) resetSettings()
         if (fresh && app) {
             lastApp = now
             ++seenFrames
@@ -592,10 +593,11 @@ Rectangle {
                 return
             }
             if (sPhase === 5) {
+                settingsLoaded = false
                 settingsUnsupported = true
                 settingsTimedOut = false
                 settingsSeq = 0
-                finishSettings("This LCM firmware does not support remote settings. Update firmware to configure from here.", true)
+                finishSettings("This LCM app can’t change settings remotely. Update to LCM v0.2 or later.", true)
                 return
             }
             if (sPhase === 4) {
@@ -615,14 +617,13 @@ Rectangle {
                 settingsUnsupported = false
                 settingsTimedOut = false
                 settingsSeq = 0
-                applySettingsSnapshot(b, true)
+                applySettingsSnapshot(b)
                 if (settingsStatus !== 0) {
                     finishSettings(settingsStatusError(settingsStatus), true)
                 } else if (b[3] === 0) {
-                    var reason = settingsGuardReason()
-                    finishSettings(reason ? reason : "Board state loaded.", false)
+                    finishSettings(settingsGuardReason(), false)
                 } else if (settingsPrefsSaved) {
-                    finishSettings("Saved to board.", false)
+                    finishSettings("Saved", false)
                 } else {
                     finishSettings("Save unconfirmed. Read the board again.", true)
                 }
@@ -637,10 +638,7 @@ Rectangle {
                 embeddedChecked = true
                 embeddedVersion = b[1] === 1 ? u32(b, 2) : 0
                 if (embeddedVersion > 0 && !image && !busy) {
-                    useEmbedded = true
-                    version = embeddedVersion
-                    filename = "Universal LCM " + formatVersion(embeddedVersion) + " (bundled)"
-                    fileError = ""
+                    selectBundle()
                 }
                 return
             }
@@ -1909,14 +1907,232 @@ Rectangle {
         }
     }
 
-    Flickable {
+    readonly property int gap: height < 560 ? 6 : height < 660 ? 10 : 14
+    readonly property int rowHeight: Math.max(44, Math.min(66, Math.floor((height - 315) / 6)))
+    readonly property int labelWidth: width < 360 ? 82 : 104
+    readonly property int inset: width < 360 ? 9 : 14
+
+    component SwitchRow: AbstractButton {
+        id: control
+        property bool on
+        Layout.fillWidth: true
+        Layout.preferredWidth: 1
+        implicitHeight: root.rowHeight
+        enabled: root.settingsEditable
+        Accessible.role: Accessible.CheckBox
+        Accessible.checked: on
+        Accessible.name: text
+        contentItem: RowLayout {
+            spacing: 4
+            Copy {
+                Layout.fillWidth: true
+                text: control.text
+                font.pixelSize: root.width < 360 ? 13 : 15
+                font.weight: Font.Medium
+            }
+            Rectangle {
+                implicitWidth: 40
+                implicitHeight: 24
+                radius: 12
+                color: control.on ? root.peach : root.line
+                Rectangle {
+                    x: control.on ? 19 : 3
+                    y: 3
+                    width: 18; height: 18; radius: 9
+                    color: control.on ? "#281c2a" : root.ink
+                }
+            }
+        }
+        background: Rectangle {
+            radius: 8
+            color: control.down ? root.line : "transparent"
+            border.width: control.visualFocus ? 2 : 0
+            border.color: root.peach
+        }
+    }
+
+    component Rule: Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: 1
+        color: root.line
+    }
+
+    component Levels: RowLayout {
+        id: levels
+        property string title
+        property var options
+        property int current
+        property int operation
+        property bool active: true
+        Layout.fillWidth: true
+        Layout.preferredHeight: root.rowHeight
+        spacing: 0
+        Column {
+            Layout.preferredWidth: root.labelWidth
+            Copy {
+                text: levels.title
+                font.pixelSize: root.width < 360 ? 13 : 15
+                font.weight: Font.Medium
+            }
+            Copy {
+                visible: !levels.active || levels.options.indexOf(levels.current) < 0
+                text: levels.active ? levels.current + "%" : "Off"
+                color: root.secondary
+            }
+        }
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 38
+            color: root.color
+            radius: 10
+            RowLayout {
+                anchors.centerIn: parent
+                width: parent.width - 4
+                height: 44
+                spacing: 0
+                Repeater {
+                    model: levels.options
+                    AbstractButton {
+                        id: choice
+                        readonly property int value: levels.operation === 1 ? 3 - index : modelData
+                        readonly property bool selected: levels.active && levels.current === modelData
+                        objectName: (levels.operation === 1 ? "brightnessChoice" : "dutyChoice") + value
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        Layout.fillHeight: true
+                        enabled: root.settingsEditable
+                        text: modelData + "%"
+                        Accessible.name: levels.title + " " + text
+                        Accessible.role: Accessible.RadioButton
+                        Accessible.checked: selected
+                        onClicked: root.settingsWrite(levels.operation, value)
+                        contentItem: Copy {
+                            text: choice.text
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            font.pixelSize: root.width < 360 ? 12 : 13
+                            font.weight: choice.selected ? Font.Bold : Font.Medium
+                            color: choice.selected ? "#27192a" : root.secondary
+                        }
+                        background: Rectangle {
+                            radius: 8
+                            color: choice.selected ? root.peach : choice.down ? root.line : "transparent"
+                            border.width: choice.visualFocus ? 2 : 0
+                            border.color: root.ink
+                        }
+                        topInset: 5
+                        bottomInset: 5
+                    }
+                }
+            }
+        }
+    }
+
+    Popup {
+        id: firmwareMenu
+        objectName: "firmwareMenu"
+        parent: root
+        x: more.mapToItem(root, more.width, 0).x - width
+        y: Math.min(root.height - height - 8, more.mapToItem(root, 0, more.height).y + 5)
+        width: Math.min(260, root.width - 24)
+        modal: true
+        focus: true
+        padding: 6
+        background: Rectangle { radius: 14; color: root.surface; border.color: root.line }
+        contentItem: ColumnLayout {
+            spacing: 2
+            Action {
+                objectName: "chooseFile"
+                Layout.fillWidth: true
+                flat: true
+                symbol: "folder"
+                text: "Choose firmware file…"
+                onClicked: { firmwareMenu.close(); picker.open() }
+            }
+            Action {
+                objectName: "restoreBundle"
+                Layout.fillWidth: true
+                visible: root.embeddedVersion > 0 && !root.useEmbedded
+                flat: true
+                text: "Use bundled " + root.formatVersion(root.embeddedVersion)
+                onClicked: { firmwareMenu.close(); root.selectBundle() }
+            }
+        }
+    }
+
+    Popup {
+        id: effects
+        objectName: "effects"
+        parent: root
+        x: (root.width - width) / 2
+        y: (root.height - height) / 2
+        width: Math.min(440, root.width - 16)
+        padding: root.inset
+        modal: true
+        focus: true
+        background: Rectangle { radius: 18; color: root.surface; border.color: root.line }
+        contentItem: ColumnLayout {
+            spacing: 8
+            Copy { text: "Bar effect"; font.pixelSize: 18; font.weight: Font.DemiBold }
+            GridLayout {
+                columns: 3
+                columnSpacing: 4
+                rowSpacing: 4
+                Layout.fillWidth: true
+                Repeater {
+                    model: root.effectNames
+                    AbstractButton {
+                        id: effect
+                        objectName: "effectChoice" + index
+                        readonly property bool selected: root.settingsDraftEffect === index
+                        text: modelData
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        implicitHeight: Math.max(34, Math.min(48, (root.height - 182) / 7))
+                        onClicked: root.settingsDraftEffect = index
+                        Accessible.role: Accessible.RadioButton
+                        Accessible.checked: selected
+                        contentItem: Copy {
+                            text: effect.text
+                            font.pixelSize: root.width < 360 ? 12 : 13
+                            font.weight: Font.Medium
+                            color: effect.selected ? "#27192a" : root.ink
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            color: effect.selected ? root.peach : effect.down ? root.line : root.color
+                            radius: 8
+                            border.color: effect.visualFocus ? root.ink : "transparent"
+                        }
+                    }
+                }
+            }
+            Copy {
+                Layout.fillWidth: true
+                color: root.secondary
+                text: root.settingsDraftEffect === 2 ? "Shows Rainbow while riding."
+                      : root.settingsDraftEffect === 0 ? "Turns off the status bar."
+                      : "Uses the same effect at rest and while riding."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Action { text: "Cancel"; flat: true; onClicked: effects.close() }
+                Action {
+                    objectName: "applyEffect"
+                    Layout.fillWidth: true
+                    primary: true
+                    enabled: root.settingsEditable
+                    text: "Apply effect"
+                    onClicked: { effects.close(); root.settingsWrite(2, root.settingsDraftEffect) }
+                }
+            }
+        }
+    }
+
+    Item {
         id: view
         anchors.fill: parent
-        clip: true
-        contentWidth: width
-        boundsBehavior: Flickable.StopAtBounds
-        contentHeight: body.implicitHeight + 16
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
         ColumnLayout {
             id: body
             width: Math.min(490, view.width)
@@ -1926,7 +2142,9 @@ Rectangle {
                 id: hero
                 objectName: "trailHero"
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.round(body.width * 0.39)
+                Layout.preferredHeight: Math.max(0, Math.min(Math.round(body.width * 0.39),
+                    root.height - controls.implicitHeight - root.gap))
+                visible: root.height - controls.implicitHeight >= 72
                 active: root.demoMode || root.transferring
                 scrubbing: root.demoMode
                 progress: (root.demoMode ? root.demoPage : root.progressPages) / 108
@@ -1969,12 +2187,14 @@ Rectangle {
                 }
             }
             ColumnLayout {
+                id: controls
+                objectName: "mainControls"
                 Layout.fillWidth: true
                 Layout.leftMargin: root.margin
                 Layout.rightMargin: root.margin
-                spacing: 10
+                spacing: root.gap
                 RowLayout {
-                    Layout.topMargin: 12
+                    Layout.topMargin: root.gap
                     Layout.fillWidth: true
                     spacing: 8
                     ColumnLayout {
@@ -2098,7 +2318,7 @@ Rectangle {
                 }
                 Copy {
                     Layout.fillWidth: true
-                    visible: !root.demoMode && !!root.message && (root.busy || root.failed || root.live)
+                    visible: !root.demoMode && !!root.message && !root.writeConfirmed && !root.confirming && (root.busy || root.failed || root.live)
                     text: root.message
                     color: root.failed ? root.warning : root.busy ? root.secondary : root.good
                 }
@@ -2120,20 +2340,6 @@ Rectangle {
                     Copy {
                         font.weight: Font.DemiBold
                         text: root.progressPages + " / 108"
-                    }
-                }
-                Rectangle { Layout.fillWidth: true; height: 1; color: root.line; Layout.topMargin: 3 }
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.topMargin: 3
-                    Copy { text: "Firmware"; font.pixelSize: 17; font.weight: Font.DemiBold }
-                    Copy {
-                        Layout.fillWidth: true
-                        visible: !!root.lastCommit && !root.writeConfirmed
-                        horizontalAlignment: Text.AlignRight
-                        text: "Last write   " + root.lastCommit
-                        font.pixelSize: 12
-                        color: root.secondary
                     }
                 }
                 RowLayout {
@@ -2163,59 +2369,17 @@ Rectangle {
                         }
                     }
                 }
-                Rectangle {
-                    visible: root.hasSelection
-                    Layout.fillWidth: true
-                    implicitHeight: fileInfo.implicitHeight + 14
-                    color: root.surface
-                    radius: 12
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: 12
-                        anchors.rightMargin: 10
-                        spacing: 10
-                        Icon { kind: "file"; tint: root.secondary; width: 22; height: 22 }
-                        ColumnLayout {
-                            id: fileInfo
-                            spacing: 3
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            Copy {
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                wrapMode: Text.NoWrap
-                                elide: Text.ElideMiddle
-                                text: root.filename
-                                font.weight: Font.DemiBold
-                            }
-                            RowLayout {
-                                spacing: 4
-                                Icon { kind: "check"; tint: root.good; width: 13; height: 13 }
-                                Copy {
-                                    objectName: "selectionStatus"
-                                    Layout.fillWidth: true
-                                    text: root.writeConfirmed ? "Written to " + root.lastCommit
-                                          : root.useEmbedded ? "Bundled in package" : "Checksums passed"
-                                    font.pixelSize: 12
-                                    color: root.good
-                                }
-                            }
-                        }
-                        Action {
-                            objectName: "changeFirmware"
-                            visible: !root.demoMode && !root.busy && !root.confirming
-                            text: "Change"
-                            flat: true
-                            onClicked: picker.open()
-                        }
-                    }
-                }
                 Copy {
+                    objectName: "selectionStatus"
                     Layout.fillWidth: true
-                    visible: !root.demoMode && (root.confirming || !!root.fileError)
-                    color: root.fileError ? root.warning : root.secondary
-                    text: root.confirming ? "Only install trusted firmware for this board. Keep power on until it restarts."
-                          : root.fileError
+                    visible: !root.demoMode && !root.busy && root.bridgeTxState < 2
+                             && (root.confirming || !!root.fileError || !!root.image || root.writeConfirmed)
+                    color: root.fileError ? root.warning : root.writeConfirmed ? root.good : root.secondary
+                    text: root.fileError || (root.writeConfirmed ? "Installed " + root.lastCommit
+                          : root.confirming ? "Install " + root.filename + "? Keep power on until the LCM restarts."
+                          : root.filename)
+                    maximumLineCount: root.confirming ? 4 : 2
+                    elide: Text.ElideMiddle
                 }
                 RowLayout {
                     visible: !root.demoMode && !root.busy && root.bridgeTxState >= 2
@@ -2281,7 +2445,7 @@ Rectangle {
                     }
                 }
                 RowLayout {
-                    visible: !root.demoMode && !root.busy && !root.writeConfirmed && root.bridgeTxState < 2
+                    visible: !root.demoMode && !root.busy && root.bridgeTxState < 2
                     Layout.fillWidth: true
                     spacing: 8
                     Action {
@@ -2297,37 +2461,52 @@ Rectangle {
                     Action {
                         objectName: "installOrCancel"
                         Layout.fillWidth: !root.confirming
-                        visible: root.hasSelection
-                        text: root.confirming ? "Cancel" : "Install " + root.formatVersion(root.version) + "…"
+                        visible: root.hasSelection && !root.writeConfirmed
+                        text: root.confirming ? "Cancel" : "Install " + root.formatVersion(root.version)
                         symbol: root.confirming ? "" : "upload"
                         primary: !root.confirming
-                        enabled: root.connected && root.bridgeReady && root.hasSelection && !root.busy && !root.settingsBusy && !root.writeConfirmed && root.bridgeTxState < 2
+                        enabled: root.connected && root.bridgeReady && !root.settingsBusy
                         onClicked: root.confirming = !root.confirming
                     }
+                    Item { visible: root.writeConfirmed; Layout.fillWidth: true }
+                    Action {
+                        id: more
+                        objectName: "changeFirmware"
+                        Layout.preferredWidth: 48
+                        visible: !root.confirming && (root.hasSelection || root.embeddedVersion > 0)
+                        enabled: !root.settingsBusy
+                        Accessible.name: "Firmware options"
+                        text: "•••"
+                        onClicked: firmwareMenu.open()
+                    }
                 }
-
                 ColumnLayout {
-                    objectName: "settingsWalkthrough"
-                    visible: !root.demoMode
+                    objectName: "settingsPanel"
+                    visible: !root.demoMode && !root.busy && !root.confirming && root.bridgeTxState < 2
+                             && !root.showInstallHint
                     Layout.fillWidth: true
-                    spacing: 8
-                    Rectangle { Layout.fillWidth: true; height: 1; color: root.line; Layout.topMargin: 8 }
+                    spacing: 0
                     RowLayout {
                         Layout.fillWidth: true
-                        Layout.topMargin: 3
                         Copy {
                             text: "Settings"
-                            font.pixelSize: 17
+                            font.pixelSize: 18
                             font.weight: Font.DemiBold
+                        }
+                        Copy {
                             Layout.fillWidth: true
+                            horizontalAlignment: Text.AlignRight
+                            color: root.good
+                            text: root.settingsBusy || (root.settingsOp && root.settingsLoaded && !root.settingsFailed)
+                                  ? root.settingsMessage : ""
                         }
                         Action {
-                            objectName: "settingsReadOrCancel"
-                            visible: root.settingsLoaded || root.settingsBusy || root.settingsUnsupported
+                            objectName: "settingsRefresh"
                             flat: true
-                            implicitHeight: 36
-                            text: root.settingsBusy ? "Cancel" : root.settingsLoaded ? "Refresh" : "Read"
+                            Layout.minimumWidth: 44
+                            text: root.settingsBusy ? "Cancel" : root.settingsFailed && !root.settingsUnsupported ? "Retry" : ""
                             symbol: root.settingsBusy ? "" : "refresh"
+                            Accessible.name: root.settingsBusy ? "Cancel" : "Refresh settings"
                             enabled: root.settingsBusy || root.settingsAvailable
                             onClicked: root.settingsBusy ? root.settingsCancel() : root.settingsRead()
                         }
@@ -2335,370 +2514,104 @@ Rectangle {
                     Copy {
                         objectName: "settingsBanner"
                         Layout.fillWidth: true
-                        color: root.settingsFailed || root.settingsUnsupported || root.settingsTimedOut ? root.warning
-                               : root.settingsLoaded && !root.settingsCanWrite ? root.warning
-                               : root.settingsMessage === "Saved to board." ? root.good
-                               : root.secondary
-                        text: !root.connected ? "Connect to the Update Bridge to read settings."
-                              : !root.bridgeReady ? "Waiting for the Update Bridge."
-                              : root.busy || root.bridgeTxState >= 2 ? "Settings pause during firmware updates."
-                              : root.settingsMessage ? root.settingsMessage
-                              : !root.settingsLoaded ? "Read the board before changing settings."
-                              : root.settingsGuardReason() || "Ready to edit while parked."
+                        visible: !!text
+                        Layout.bottomMargin: root.gap
+                        color: root.settingsFailed || (root.settingsLoaded && !root.settingsCanWrite)
+                               ? root.warning : root.secondary
+                        text: !root.connected ? "Connect to the board to see settings."
+                              : !root.bridgeReady ? "Waiting for the Update Bridge…"
+                              : root.settingsBusy ? ""
+                              : root.settingsFailed ? root.settingsMessage
+                              : root.lastApp && !root.live ? "Waiting for the LCM…"
+                              : !root.settingsLoaded ? "Waiting for the LCM…"
+                              : root.settingsGuardReason() || (!root.settingsPrefsSaved ? "Changes may be lost on restart." : "")
                     }
-                    Action {
-                        objectName: "settingsReadPrimary"
-                        visible: !root.settingsLoaded && !root.settingsBusy && !root.settingsUnsupported
+                    Rectangle {
+                        objectName: "settingsControls"
+                        visible: root.settingsLoaded
                         Layout.fillWidth: true
-                        text: root.settingsTimedOut ? "Retry read" : "Read board settings"
-                        symbol: "refresh"
-                        enabled: root.settingsAvailable
-                        onClicked: root.settingsRead()
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 8
-                        Action {
-                            objectName: "toggleLights"
-                            Layout.fillWidth: true
-                            enabled: root.settingsEditable
-                            text: "Lights: " + (!root.settingsLoaded ? "—" : root.settingsHeadlightsOn ? "On" : "Off")
-                            primary: root.settingsLoaded && root.settingsHeadlightsOn
-                            onClicked: root.settingsWrite(5, root.settingsHeadlightsOn ? 0 : 1)
-                        }
-                        Action {
-                            objectName: "toggleSound"
-                            Layout.fillWidth: true
-                            enabled: root.settingsEditable
-                            text: "Sound: " + (!root.settingsLoaded ? "—" : root.settingsSoundOn ? "On" : "Off")
-                            primary: root.settingsLoaded && root.settingsSoundOn
-                            onClicked: root.settingsWrite(6, root.settingsSoundOn ? 0 : 1)
-                        }
-                    }
-                    Copy {
-                        visible: root.settingsLoaded && !root.settingsPrefsSaved
-                        Layout.fillWidth: true
-                        font.pixelSize: 12
-                        color: root.warning
-                        text: "These settings may be lost on restart."
-                    }
-
-                    // 4-step selector matching the LCM menu order.
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-                        Repeater {
-                            model: root.stepTitles.length
-                            AbstractButton {
-                                objectName: "settingsStepTab" + index
+                        implicitHeight: rows.implicitHeight + 8
+                        color: root.surface
+                        radius: 16
+                        ColumnLayout {
+                            id: rows
+                            anchors.fill: parent
+                            anchors.margins: 4
+                            anchors.leftMargin: root.inset
+                            anchors.rightMargin: root.inset
+                            spacing: 0
+                            RowLayout {
                                 Layout.fillWidth: true
-                                implicitHeight: 36
-                                focusPolicy: Qt.StrongFocus
-                                onClicked: root.settingsStep = index
-                                contentItem: Copy {
-                                    horizontalAlignment: Text.AlignHCenter
-                                    verticalAlignment: Text.AlignVCenter
-                                    text: (index + 1)
-                                    font.weight: root.settingsStep === index ? Font.Bold : Font.DemiBold
-                                    color: root.settingsStep === index ? "#27192a" : root.ink
+                                spacing: root.inset
+                                SwitchRow {
+                                    objectName: "toggleLights"
+                                    text: "Lights"
+                                    on: root.settingsHeadlightsOn
+                                    onClicked: root.settingsWrite(5, on ? 0 : 1)
+                                }
+                                Rectangle { implicitWidth: 1; implicitHeight: 24; color: root.line }
+                                SwitchRow {
+                                    objectName: "toggleSound"
+                                    text: "Sound"
+                                    on: root.settingsSoundOn
+                                    onClicked: root.settingsWrite(6, on ? 0 : 1)
+                                }
+                            }
+                            Rule {}
+                            Levels {
+                                title: "Brightness"
+                                options: root.brightnessLevels
+                                current: root.settingsHeadlightPct
+                                operation: 1
+                            }
+                            Rule {}
+                            AbstractButton {
+                                id: bar
+                                objectName: "barEffect"
+                                Layout.fillWidth: true
+                                implicitHeight: root.rowHeight
+                                enabled: root.settingsEditable
+                                text: root.effectName(root.settingsIdleEffect)
+                                Accessible.name: "Bar effect " + text
+                                onClicked: {
+                                    root.settingsDraftEffect = root.settingsIdleEffect
+                                    effects.open()
+                                }
+                                contentItem: RowLayout {
+                                    Copy {
+                                        text: "Bar effect"
+                                        font.pixelSize: root.width < 360 ? 13 : 15
+                                        font.weight: Font.Medium
+                                    }
+                                    Copy {
+                                        Layout.fillWidth: true
+                                        text: !root.settingsStatusLedsOn ? "Off" : bar.text + (root.settingsIdleEffect === root.settingsRideEffect
+                                            ? "" : " / " + root.effectName(root.settingsRideEffect))
+                                        horizontalAlignment: Text.AlignRight
+                                        color: root.dark ? root.peach : root.warning
+                                    }
+                                    Icon { kind: "next"; tint: root.dark ? root.peach : root.warning; implicitWidth: 16; implicitHeight: 16 }
                                 }
                                 background: Rectangle {
-                                    radius: 10
-                                    color: root.settingsStep === index ? root.peach : root.surface
-                                    border.width: parent.visualFocus ? 2 : root.settingsStep === index ? 0 : 1
-                                    border.color: parent.visualFocus ? root.ink : root.line
+                                    color: bar.down ? root.line : "transparent"
+                                    border.color: bar.visualFocus ? root.peach : "transparent"
+                                    radius: 8
                                 }
                             }
-                        }
-                    }
-
-                    Rectangle {
-                        objectName: "settingsCard"
-                        Layout.fillWidth: true
-                        implicitHeight: stepContent.implicitHeight + 24
-                        radius: 12
-                        color: root.surface
-                        border.width: 1
-                        border.color: root.line
-                        ColumnLayout {
-                            id: stepContent
-                            anchors.fill: parent
-                            anchors.margins: 12
-                            spacing: 10
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                Copy {
-                                    Layout.fillWidth: true
-                                    text: (root.settingsStep + 1) + ". " + root.stepTitles[root.settingsStep]
-                                    font.pixelSize: 15
-                                    font.weight: Font.DemiBold
-                                }
-                                Copy {
-                                    font.pixelSize: 12
-                                    color: root.secondary
-                                    text: root.settingsStep === 0 ? "Default: Full"
-                                          : root.settingsStep === 1 ? "Default: Battery"
-                                          : root.settingsStep === 2 ? "Default: 70%"
-                                          : "Default: On"
-                                }
+                            Rule {}
+                            Levels {
+                                title: "Duty alarm"
+                                options: root.dutyStops
+                                current: root.settingsDutyPct
+                                active: root.settingsDutyAlertsOn
+                                operation: 3
                             }
-
-                            // Step 0: Brightness (Full 100%, Bright 70%, Medium 40%, Dim 15%).
-                            ColumnLayout {
-                                visible: root.settingsStep === 0
-                                Layout.fillWidth: true
-                                spacing: 8
-                                Copy {
-                                    Layout.fillWidth: true
-                                    font.pixelSize: 12
-                                    color: root.secondary
-                                    text: !root.settingsLoaded ? "On board: Not read"
-                                          : "On board: " + root.presetLabel(root.settingsPreset)
-                                            + (root.settingsHeadlightPct !== [100, 70, 40, 15][root.settingsPreset]
-                                               ? " (manual " + root.settingsHeadlightPct + "%)" : "")
-                                }
-                                GridLayout {
-                                    Layout.fillWidth: true
-                                    columns: 2
-                                    columnSpacing: 8
-                                    rowSpacing: 8
-                                    Repeater {
-                                        model: root.brightnessChoices
-                                        Action {
-                                            objectName: "brightnessChoice" + modelData.id
-                                            Layout.fillWidth: true
-                                            enabled: root.settingsEditable
-                                            primary: root.settingsLoaded && root.settingsPreset === modelData.id
-                                            text: modelData.label + " " + modelData.pct
-                                            onClicked: root.settingsWrite(1, modelData.id)
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Step 1: Bar effect (21 effects, preserves Battery -> Ride: Rainbow split).
-                            ColumnLayout {
-                                visible: root.settingsStep === 1
-                                Layout.fillWidth: true
-                                spacing: 8
-                                Copy {
-                                    Layout.fillWidth: true
-                                    font.pixelSize: 12
-                                    color: root.secondary
-                                    text: !root.settingsLoaded ? "On board: Not read"
-                                          : "On board: Idle " + root.effectName(root.settingsIdleEffect)
-                                            + " · Ride " + root.effectName(root.settingsRideEffect)
-                                }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 6
-                                    Action {
-                                        objectName: "effectPrev"
-                                        implicitWidth: 44
-                                        enabled: root.settingsLoaded && !root.settingsBusy && !root.settingsUnsupported
-                                        symbol: "prev"
-                                        Accessible.name: "Previous effect"
-                                        onClicked: root.settingsDraftEffect = (root.settingsDraftEffect + 20) % 21
-                                    }
-                                    AbstractButton {
-                                        id: effectPicker
-                                        objectName: "effectPicker"
-                                        Layout.fillWidth: true
-                                        implicitHeight: 44
-                                        focusPolicy: Qt.StrongFocus
-                                        enabled: root.settingsLoaded && !root.settingsBusy && !root.settingsUnsupported
-                                        opacity: enabled ? 1 : 0.55
-                                        Accessible.name: "Choose bar effect"
-                                        onClicked: effectPopup.open()
-                                        contentItem: RowLayout {
-                                            spacing: 4
-                                            Copy {
-                                                Layout.fillWidth: true
-                                                Layout.leftMargin: 10
-                                                verticalAlignment: Text.AlignVCenter
-                                                wrapMode: Text.NoWrap
-                                                elide: Text.ElideRight
-                                                text: root.effectName(root.settingsDraftEffect)
-                                                font.weight: Font.DemiBold
-                                            }
-                                            Copy {
-                                                Layout.rightMargin: 10
-                                                text: "▾"
-                                                color: root.secondary
-                                            }
-                                        }
-                                        background: Rectangle {
-                                            radius: 12
-                                            color: effectPicker.down ? root.line : root.surface
-                                            border.width: effectPicker.visualFocus ? 2 : 1
-                                            border.color: effectPicker.visualFocus ? root.ink : root.line
-                                        }
-                                        Popup {
-                                            id: effectPopup
-                                            y: effectPicker.height + 4
-                                            width: effectPicker.width
-                                            implicitHeight: Math.min(240, effectList.contentHeight + 2)
-                                            padding: 1
-                                            focus: true
-                                            closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-                                            contentItem: ListView {
-                                                id: effectList
-                                                clip: true
-                                                model: root.effectNames
-                                                currentIndex: root.settingsDraftEffect
-                                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-                                                delegate: AbstractButton {
-                                                    width: effectList.width
-                                                    implicitHeight: 38
-                                                    focusPolicy: Qt.StrongFocus
-                                                    onClicked: {
-                                                        root.settingsDraftEffect = index
-                                                        effectPopup.close()
-                                                    }
-                                                    contentItem: Copy {
-                                                        leftPadding: 10
-                                                        rightPadding: 10
-                                                        verticalAlignment: Text.AlignVCenter
-                                                        text: modelData
-                                                        font.weight: index === root.settingsDraftEffect ? Font.Bold : Font.Normal
-                                                        color: index === root.settingsDraftEffect ? "#27192a" : root.ink
-                                                    }
-                                                    background: Rectangle {
-                                                        color: index === root.settingsDraftEffect ? root.peach
-                                                               : down ? root.line : root.surface
-                                                    }
-                                                }
-                                            }
-                                            background: Rectangle {
-                                                radius: 10
-                                                color: root.surface
-                                                border.width: 1
-                                                border.color: root.line
-                                            }
-                                        }
-                                    }
-                                    Action {
-                                        objectName: "effectNext"
-                                        implicitWidth: 44
-                                        enabled: root.settingsLoaded && !root.settingsBusy && !root.settingsUnsupported
-                                        symbol: "next"
-                                        Accessible.name: "Next effect"
-                                        onClicked: root.settingsDraftEffect = (root.settingsDraftEffect + 1) % 21
-                                    }
-                                }
-                                Copy {
-                                    Layout.fillWidth: true
-                                    font.pixelSize: 12
-                                    color: root.secondary
-                                    text: root.settingsDraftEffect === 2 ? "Ride effect uses Rainbow automatically."
-                                          : root.settingsDraftEffect === 0 ? "Turns the status bar off."
-                                          : "Ride effect matches " + root.effectName(root.settingsDraftEffect) + "."
-                                }
-                                Action {
-                                    objectName: "applyEffect"
-                                    Layout.fillWidth: true
-                                    primary: root.settingsEditable && root.settingsDraftEffect !== root.settingsIdleEffect
-                                    enabled: root.settingsEditable
-                                    text: root.settingsLoaded && root.settingsDraftEffect === root.settingsIdleEffect
-                                          ? "Current: " + root.effectName(root.settingsDraftEffect)
-                                          : "Apply " + root.effectName(root.settingsDraftEffect)
-                                    onClicked: root.settingsWrite(2, root.settingsDraftEffect)
-                                }
-                            }
-
-                            // Step 2: Duty alarm (70%, 80%, 90%, 95%, always enabled).
-                            ColumnLayout {
-                                visible: root.settingsStep === 2
-                                Layout.fillWidth: true
-                                spacing: 8
-                                Copy {
-                                    Layout.fillWidth: true
-                                    font.pixelSize: 12
-                                    color: root.secondary
-                                    text: !root.settingsLoaded ? "On board: Not read · Always enabled"
-                                          : "On board: " + root.settingsDutyPct + "%"
-                                            + (root.isDutyStop(root.settingsDutyPct) ? "" : " (custom)")
-                                            + " · Always enabled"
-                                }
-                                GridLayout {
-                                    Layout.fillWidth: true
-                                    columns: 2
-                                    columnSpacing: 8
-                                    rowSpacing: 8
-                                    Repeater {
-                                        model: root.dutyStops
-                                        Action {
-                                            objectName: "dutyChoice" + modelData
-                                            Layout.fillWidth: true
-                                            enabled: root.settingsEditable
-                                            primary: root.settingsLoaded && root.settingsDutyPct === modelData
-                                            text: modelData + "%"
-                                            onClicked: root.settingsWrite(3, modelData)
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Step 3: Idle shutoff (explicit On / Off).
-                            ColumnLayout {
-                                visible: root.settingsStep === 3
-                                Layout.fillWidth: true
-                                spacing: 8
-                                Copy {
-                                    Layout.fillWidth: true
-                                    font.pixelSize: 12
-                                    color: root.secondary
-                                    text: !root.settingsLoaded ? "On board: Not read"
-                                          : "On board: " + (root.settingsIdleOn ? "On" : "Off")
-                                            + " · Turns off automatically when parked"
-                                }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 8
-                                    Action {
-                                        objectName: "idleOn"
-                                        Layout.fillWidth: true
-                                        enabled: root.settingsEditable
-                                        primary: root.settingsLoaded && root.settingsIdleOn
-                                        text: "On"
-                                        onClicked: root.settingsWrite(4, 1)
-                                    }
-                                    Action {
-                                        objectName: "idleOff"
-                                        Layout.fillWidth: true
-                                        enabled: root.settingsEditable
-                                        primary: root.settingsLoaded && !root.settingsIdleOn
-                                        text: "Off"
-                                        onClicked: root.settingsWrite(4, 0)
-                                    }
-                                }
-                            }
-
-                            Rectangle { Layout.fillWidth: true; height: 1; color: root.line }
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 8
-                                Action {
-                                    objectName: "settingsBack"
-                                    text: "Back"
-                                    symbol: "prev"
-                                    enabled: root.settingsStep > 0
-                                    onClicked: root.settingsStep = Math.max(0, root.settingsStep - 1)
-                                }
-                                Copy {
-                                    Layout.fillWidth: true
-                                    horizontalAlignment: Text.AlignHCenter
-                                    font.pixelSize: 12
-                                    color: root.secondary
-                                    text: (root.settingsStep + 1) + " / " + root.stepTitles.length
-                                }
-                                Action {
-                                    objectName: "settingsNext"
-                                    text: root.settingsStep < root.stepTitles.length - 1 ? "Next" : "Start"
-                                    symbol: "next"
-                                    onClicked: root.settingsStep = (root.settingsStep + 1) % root.stepTitles.length
-                                }
+                            Rule {}
+                            SwitchRow {
+                                objectName: "toggleIdle"
+                                text: "Idle shutoff"
+                                on: root.settingsIdleOn
+                                onClicked: root.settingsWrite(4, on ? 0 : 1)
                             }
                         }
                     }

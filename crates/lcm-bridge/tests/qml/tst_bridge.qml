@@ -402,7 +402,7 @@ TestCase {
         return [0x42, phase, seq, op, hasSnap, st, guard, pref, preset, hlPct, idleFx, rideFx, duty]
     }
 
-    function test_settingsWalkthroughReadEditAndSafety() {
+    function test_directSettingsReadEditAndSafety() {
         visible = true
         ui.visible = true
         request(1)
@@ -411,13 +411,11 @@ TestCase {
         var lights = findChild(ui, "toggleLights")
         var sound = findChild(ui, "toggleSound")
         var banner = findChild(ui, "settingsBanner")
-        var next = findChild(ui, "settingsNext")
-        var back = findChild(ui, "settingsBack")
 
         // Before reading board state, edits are disabled.
         verify(!ui.settingsLoaded)
         verify(!lights.enabled && !sound.enabled)
-        verify(banner.text.indexOf("Read the board") >= 0)
+        verify(!findChild(ui, "settingsControls").visible)
 
         // Read actual state from board.
         ui.settingsRead()
@@ -443,7 +441,7 @@ TestCase {
         compare(ui.settingsDutyPct, 70)
         verify(ui.settingsIdleOn)
 
-        // Step 0 -> Brightness edit to Medium (2 = 40%).
+        // The 40% button sends wire preset 2.
         var medium = findChild(ui, "brightnessChoice2")
         verify(medium.enabled)
         medium.clicked()
@@ -453,15 +451,15 @@ TestCase {
         reply(settingsPollReply(3, 2, 1, 1, 0, 0x87, 0x1f, 2, 40, 2, 5, 70))
         compare(ui.settingsPreset, 2)
         compare(ui.settingsHeadlightPct, 40)
-        compare(banner.text, "Saved to board.")
+        compare(ui.settingsMessage, "Saved")
 
-        // Step 1 -> Bar effect browse (draft only, no write) then explicit Apply.
-        next.clicked()
-        compare(ui.settingsStep, 1)
-        findChild(ui, "effectNext").clicked()
+        // Choosing an effect only changes the draft until Apply.
+        findChild(ui, "barEffect").clicked()
+        var grid = findChild(ui, "effects").contentItem
+        findChild(grid, "effectChoice3").clicked()
         compare(ui.settingsDraftEffect, 3)
         compare(VescIf.sent.length, 0)
-        findChild(ui, "applyEffect").clicked()
+        findChild(grid, "applyEffect").clicked()
         compare(Array.from(request(0x41)), [0x41, 2, 3])
         reply([0x41, 0, 3])
         compare(Array.from(request(0x42)), [0x42])
@@ -469,9 +467,6 @@ TestCase {
         compare(ui.settingsIdleEffect, 3)
         compare(ui.settingsRideEffect, 3)
 
-        // Step 2 -> Duty alarm shows custom 85% readback honestly, then saves 90%.
-        next.clicked()
-        compare(ui.settingsStep, 2)
         findChild(ui, "dutyChoice90").clicked()
         compare(Array.from(request(0x41)), [0x41, 3, 90])
         reply([0x41, 0, 4])
@@ -479,17 +474,12 @@ TestCase {
         reply(settingsPollReply(3, 4, 3, 1, 0, 0x87, 0x1f, 2, 40, 3, 3, 90))
         compare(ui.settingsDutyPct, 90)
 
-        // Step 3 -> Idle shutoff explicit Off.
-        next.clicked()
-        compare(ui.settingsStep, 3)
-        findChild(ui, "idleOff").clicked()
+        findChild(ui, "toggleIdle").clicked()
         compare(Array.from(request(0x41)), [0x41, 4, 0])
         reply([0x41, 0, 5])
         compare(Array.from(request(0x42)), [0x42])
         reply(settingsPollReply(3, 5, 4, 1, 0, 0x87, 0x0f, 2, 40, 3, 3, 90))
         verify(!ui.settingsIdleOn)
-        back.clicked()
-        compare(ui.settingsStep, 2)
 
         // SaveFailed must NOT claim saved and must display actual board values.
         lights.clicked()
@@ -498,7 +488,7 @@ TestCase {
         compare(Array.from(request(0x42)), [0x42])
         reply(settingsPollReply(3, 6, 5, 1, 8, 0x07, 0x0f, 2, 40, 3, 3, 90))
         verify(ui.settingsFailed)
-        verify(banner.text.indexOf("Not saved to EEPROM") >= 0)
+        verify(banner.text.indexOf("survive a restart") >= 0)
         verify(ui.settingsHeadlightsOn)
 
         // Read-only state (moving) disables toggles and choices.
@@ -513,7 +503,8 @@ TestCase {
         request(0x40); reply([0x40, 0, 8])
         request(0x42); reply(settingsPollReply(5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
         verify(ui.settingsUnsupported && !ui.settingsEditable)
-        verify(banner.text.indexOf("does not support") >= 0)
+        verify(banner.text.indexOf("LCM v0.2") >= 0)
+        verify(!findChild(ui, "settingsControls").visible)
 
         // Timeout reports error cleanly.
         ui.settingsRead()
@@ -548,6 +539,82 @@ TestCase {
         visible = false
     }
 
+    function test_automaticSettingsReadAndFirmwareOptions() {
+        visible = true
+        ui.visible = true
+        request(1); reply(status(1, poll))
+        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
+        request(1); reply(status(2, poll))
+        ui.nextPoll = 0 // Keep synthetic ticks within the fresh frame window.
+        request(0x40); reply([0x40, 0, 1])
+        request(0x42); reply(settingsPollReply(5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
+        verify(ui.settingsUnsupported)
+        request(1); reply(status(3, poll))
+        request(1); reply(status(4, poll))
+        ui.nextPoll = Date.now() + 60000
+        verify(!findChild(ui, "selectionStatus").visible)
+        choose(firmware(19))
+        var more = findChild(ui, "changeFirmware")
+        tryVerify(function() { return more.visible && more.width >= 44 })
+        mouseClick(more)
+        var menu = findChild(ui, "firmwareMenu")
+        tryVerify(function() { return menu.opened })
+        verify(findChild(menu.contentItem, "chooseFile").visible)
+        mouseClick(findChild(menu.contentItem, "restoreBundle"))
+        verify(ui.useEmbedded && !ui.image && !ui.confirming)
+        compare(ui.version, 2)
+        compare(VescIf.sent.length, 0)
+        visible = false
+    }
+
+    function test_singleScreen_data() {
+        return [{tag: "compact", w: 320, h: 480},
+                {tag: "phone", w: 390, h: 680},
+                {tag: "large", w: 428, h: 762}]
+    }
+    function test_singleScreen(data) {
+        width = data.w
+        height = data.h
+        visible = true
+        ui.visible = true
+        request(1); reply(status(1, poll))
+        request(0x36); reply([0x36, 1, 2, 0, 0, 0])
+        request(1); reply(status(2, poll))
+        ui.nextPoll = 0 // Keep synthetic ticks within the fresh frame window.
+        request(0x40); reply([0x40, 0, 1])
+        request(0x42); reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70))
+        ui.nextPoll = Date.now() + 60000
+        tryVerify(function() { return findChild(ui, "toggleIdle").height >= 44 })
+        tryVerify(function() { return findChild(ui, "settingsControls").width > 0 })
+        for (var name of ["installOrCancel", "changeFirmware", "toggleLights", "toggleSound",
+                          "brightnessChoice0", "barEffect", "dutyChoice95", "toggleIdle"]) {
+            var button = findChild(ui, name)
+            var pos = button.mapToItem(ui, button.width, button.height)
+            verify(button.visible && button.enabled && button.height >= 44, name)
+            verify(pos.y <= ui.height && pos.x <= ui.width, name + " " + pos)
+        }
+        var effects = findChild(ui, "effects")
+        findChild(ui, "barEffect").clicked()
+        tryVerify(function() { return effects.opened })
+        verify(effects.y >= 0 && effects.y + effects.height <= ui.height)
+        verify(findChild(effects.contentItem, "effectChoice20").visible)
+        effects.close()
+        var sound = findChild(ui, "toggleSound")
+        var top = sound.mapToItem(ui, 0, 0).y
+        ui.nextPoll = 0
+        sound.clicked()
+        compare(Array.from(request(0x41)), [0x41, 6, 0])
+        verify(!sound.enabled && sound.on)
+        waitForPolish(findChild(ui, "mainControls"))
+        compare(sound.mapToItem(ui, 0, 0).y, top)
+        reply([0x41, 0, 2])
+        request(0x42); reply(settingsPollReply(3, 2, 6, 1, 0, 0x87, 0x1e, 0, 100, 2, 5, 70))
+        verify(!sound.on && sound.enabled)
+        width = 320
+        height = 480
+        visible = false
+    }
+
     function test_versionLabelFormatting() {
         compare(ui.formatVersion(1), "v1")
         compare(ui.formatVersion(2), "v0.2")
@@ -565,7 +632,7 @@ TestCase {
         verify(ui.useEmbedded)
         compare(ui.version, 2)
         compare(ui.filename, "Universal LCM v0.2 (bundled)")
-        compare(installBtn.text, "Install v0.2…")
+        compare(installBtn.text, "Install v0.2")
         ui.confirming = true
         compare(confirmBtn.text, "Install v0.2")
         ui.startUpload()
@@ -580,14 +647,14 @@ TestCase {
         request(0x33); reply([0x33, 4, 108, 107, 1, 0, 0, 0, 2, 0, 0, 0])
         verify(ui.writeConfirmed)
         compare(ui.lastCommit, "v0.2")
-        compare(statusLabel.text, "Written to v0.2")
+        compare(statusLabel.text, "Installed v0.2")
 
         // File-selected firmware ID 2 uses v0.2 and still enforces raw integer version checks.
         VescIf.connected = false; VescIf.portConnectedChanged()
         VescIf.connected = true; VescIf.portConnectedChanged()
         choose(firmware(2))
         compare(ui.version, 2)
-        compare(installBtn.text, "Install v0.2…")
+        compare(installBtn.text, "Install v0.2")
         ui.bridgeReady = true
         ui.confirming = true
         compare(confirmBtn.text, "Install v0.2")
@@ -601,7 +668,7 @@ TestCase {
         // Other IDs keep their existing formatting.
         choose(firmware(19))
         compare(ui.version, 19)
-        compare(installBtn.text, "Install v19…")
+        compare(installBtn.text, "Install v19")
         ui.confirming = true
         compare(confirmBtn.text, "Install v19")
     }
@@ -822,7 +889,7 @@ TestCase {
         compare(ui.filename, "test.lcm")
         compare(ui.version, 2)
         tryVerify(function() { return changeBtn.visible && installBtn.visible })
-        compare(installBtn.text, "Install v0.2…")
+        compare(installBtn.text, "Install v0.2")
 
         // Entering and exiting demo after a completed real install preserves status without replaying finish.
         ui.writeConfirmed = true
@@ -854,14 +921,14 @@ TestCase {
         verify(ui.settingsEditable)
         ui.enterDemo()
         verify(ui.demoMode && !ui.settingsEditable)
-        verify(!findChild(ui, "settingsWalkthrough").visible)
+        verify(!findChild(ui, "settingsPanel").visible)
         ui.settingsRead()
         ui.settingsWrite(5, 0)
         ui.tick(Date.now() + 10000)
         verify(!ui.settingsBusy)
         compare(VescIf.sent.length, 0)
         ui.exitDemo()
-        verify(findChild(ui, "settingsWalkthrough").visible)
+        verify(findChild(ui, "settingsPanel").visible)
         visible = false
     }
 
