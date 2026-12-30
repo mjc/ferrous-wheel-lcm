@@ -798,6 +798,10 @@ TestCase {
         mouseClick(more)
         var menu = findChild(ui, "firmwareMenu")
         tryVerify(function() { return menu.opened })
+        verify(menu.x >= 8 && menu.x + menu.width <= ui.width - 8,
+               "firmwareMenu x out of bounds: " + menu.x + " w=" + menu.width + " ui.w=" + ui.width)
+        verify(menu.y >= 8 && menu.y + menu.height <= ui.height - 8,
+               "firmwareMenu y out of bounds: " + menu.y + " h=" + menu.height + " ui.h=" + ui.height)
         verify(findChild(menu.contentItem, "chooseFile").visible)
         mouseClick(findChild(menu.contentItem, "restoreBundle"))
         verify(ui.useEmbedded && !ui.image && !ui.confirming)

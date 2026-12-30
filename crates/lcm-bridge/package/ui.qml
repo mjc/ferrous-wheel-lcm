@@ -2347,12 +2347,15 @@ Rectangle {
         id: firmwareMenu
         objectName: "firmwareMenu"
         parent: root
-        x: more.mapToItem(root, more.width, 0).x - width
-        y: Math.min(root.height - height - 8, more.mapToItem(root, 0, more.height).y + 5)
         width: Math.min(260, root.width - 24)
         modal: true
         focus: true
         padding: 6
+        onAboutToShow: {
+            var pos = more.mapToItem(root, more.width, more.height)
+            x = Math.max(8, Math.min(root.width - width - 8, pos.x - width))
+            y = Math.max(8, Math.min(root.height - height - 8, pos.y + 5))
+        }
         Overlay.modal: Rectangle { color: root.dark ? "#99090812" : "#55151322" }
         background: Rectangle { radius: 14; color: root.surface; border.color: root.line }
         contentItem: ColumnLayout {
