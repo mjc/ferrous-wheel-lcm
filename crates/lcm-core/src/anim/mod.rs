@@ -63,22 +63,18 @@ vesc_protocol::wire_enum! {
         PersonalScan = 20,
         /// Ferrous Wheel signature: hot center pulses cooling outward.
         Temper = 21,
-        /// Ferrous Wheel: slow drifting aurora waves.
-        Aurora = 22,
-        /// Ferrous Wheel: turquoise and violet beads merging at center.
-        Flux = 23,
         /// Ferrous Wheel: two-wave constructive/destructive interference.
-        Interference = 24,
+        Interference = 22,
         /// Ferrous Wheel: opposing magnetic trails with white-hot overlap.
-        EddyCurrent = 25,
+        EddyCurrent = 23,
         /// Ferrous Wheel: moving white-hot arc throwing cooling sparks.
-        Weld = 26,
+        Weld = 24,
     }
 }
 
 impl Effect {
-    /// Number of stable effect identifiers (21 legacy IDs + 6 originals).
-    pub const COUNT: u8 = 27;
+    /// Number of stable effect identifiers (21 legacy IDs + 4 originals).
+    pub const COUNT: u8 = 25;
 
     /// Legacy wire IDs retired from pad/menu cycling while remaining valid in
     /// saved preferences (`KnightRider`, `Rainbow`, `Implode`, `Police`,
@@ -410,8 +406,8 @@ impl Animator {
     ) {
         // Per-effect 16-bit phase increments for nominal 40 Hz ticks
         // (`round(65536 / (40 * period_s))`):
-        // Temper 3.6s, Aurora 16s, Flux 4.8s, Interference 7.2s, EddyCurrent 4.8s, Weld 4.6s.
-        const ORIGINAL_SPEED: [u16; 6] = [455, 102, 341, 228, 341, 356];
+        // Temper 3.6s, Interference 7.2s, EddyCurrent 4.8s, Weld 4.6s.
+        const ORIGINAL_SPEED: [u16; 4] = [455, 228, 341, 356];
 
         let phase = self.phase;
         self.phase = phase.wrapping_add(1);

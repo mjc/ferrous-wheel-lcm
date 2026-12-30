@@ -309,7 +309,7 @@ fn arb_invalid_settings_op_val() -> impl Strategy<Value = (u8, u8)> {
     prop_oneof![
         (1u8..=u8::MAX).prop_map(|v| (SettingsOp::Get.id(), v)),
         (HEADLIGHT_PRESET_COUNT..=u8::MAX).prop_map(|v| (SettingsOp::SetBrightness.id(), v)),
-        prop_oneof![EFFECT_COUNT..=0x7fu8, 0x9bu8..=0xfeu8]
+        prop_oneof![EFFECT_COUNT..=0x7fu8, 0x99u8..=0xfeu8]
             .prop_map(|v| (SettingsOp::SetBarEffect.id(), v)),
         (0u8..=u8::MAX)
             .prop_filter("must not be valid stop", |&v| !is_duty_alarm_stop(v))
@@ -791,8 +791,8 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
     }
 
     // PreviewPersonalColor falls back to Solid when the active effect ignores personal_color_hue
-    // (such as Flux) and overrides ChargeState::Full so bench color/effect previews stay visible.
-    app.store.prefs.set_animation(AnimSlot::Idle, Effect::Flux);
+    // (such as Weld) and overrides ChargeState::Full so bench color/effect previews stay visible.
+    app.store.prefs.set_animation(AnimSlot::Idle, Effect::Weld);
     let r = send_settings_req(
         &mut app,
         &mut p,

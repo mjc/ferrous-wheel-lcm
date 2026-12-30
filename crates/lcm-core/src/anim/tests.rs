@@ -5,7 +5,7 @@ use core::num::NonZeroU8;
 
 #[test]
 fn every_effect_renders_and_advances_phase() {
-    assert_eq!(Effect::COUNT, 27);
+    assert_eq!(Effect::COUNT, 25);
     let mut animator = Animator::new();
     let mut pixels = [[255; 3]; BAR_PIXELS];
     for id in 0..Effect::COUNT {
@@ -212,8 +212,6 @@ fn effect_step_cycles_19_visible_looks_and_skips_retired_ids() {
         Effect::TheFuzz,
         Effect::PersonalScan,
         Effect::Temper,
-        Effect::Aurora,
-        Effect::Flux,
         Effect::Interference,
         Effect::EddyCurrent,
         Effect::Weld,
@@ -246,11 +244,9 @@ fn effect_step_cycles_19_visible_looks_and_skips_retired_ids() {
 }
 
 #[test]
-fn six_originals_animate_within_intensity_bounds() {
+fn four_originals_animate_within_intensity_bounds() {
     let originals = [
         Effect::Temper,
-        Effect::Aurora,
-        Effect::Flux,
         Effect::Interference,
         Effect::EddyCurrent,
         Effect::Weld,

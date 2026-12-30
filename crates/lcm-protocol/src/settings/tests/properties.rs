@@ -122,8 +122,8 @@ fn model_is_valid_snapshot(snap: &SettingsSnapshot) -> bool {
     (snap.pref_flags & !0x1f) == 0
         && snap.headlight_preset <= 3
         && snap.headlight_brightness <= 100
-        && snap.idle_effect <= 26
-        && snap.ride_effect <= 26
+        && snap.idle_effect <= 24
+        && snap.ride_effect <= 24
         && (70..=95).contains(&snap.duty_alert_pct)
 }
 
@@ -131,8 +131,8 @@ fn model_action_from_raw(op: u8, value: u8) -> Option<SettingsAction> {
     match (op, value) {
         (0, 0) => Some(SettingsAction::Get),
         (1, 0..=3) => Some(SettingsAction::SetBrightness(value)),
-        (2, 0..=26) => Some(SettingsAction::SetBarEffect(value)),
-        (2, 0x80..=0x9a) => Some(SettingsAction::PreviewBarEffect(Some(value & 0x7f))),
+        (2, 0..=24) => Some(SettingsAction::SetBarEffect(value)),
+        (2, 0x80..=0x98) => Some(SettingsAction::PreviewBarEffect(Some(value & 0x7f))),
         (2, 0xff) => Some(SettingsAction::PreviewBarEffect(None)),
         (3, 70 | 80 | 90 | 95) => Some(SettingsAction::SetDutyAlarm(value)),
         (4, 0) => Some(SettingsAction::SetIdleTimeout(false)),

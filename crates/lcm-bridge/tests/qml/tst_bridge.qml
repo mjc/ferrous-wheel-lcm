@@ -836,7 +836,7 @@ TestCase {
         findChild(ui, "barEffect").clicked()
         tryVerify(function() { return effects.opened })
         verify(effects.y >= 0 && effects.y + effects.height <= ui.height)
-        verify(findChild(effects.contentItem, "effectChoice26").visible)
+        verify(findChild(effects.contentItem, "effectChoice24").visible)
         for (var retired of [3, 5, 8, 11, 14, 15, 18, 19]) {
             verify(!findChild(effects.contentItem, "effectChoice" + retired), "retired id " + retired)
         }

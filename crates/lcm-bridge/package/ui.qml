@@ -30,7 +30,7 @@ Rectangle {
         "Breathe", "Expand", "Implode", "Sparkle", "Comet", "Police",
         "Wave", "Classic", "Rainbow Scan", "Rainbow Mirror", "Rainbow Bar",
         "The Fuzz", "Scroll 120", "Comp. Wave", "Personal Scan",
-        "Temper", "Aurora", "Flux", "Interference", "Eddy Current", "Weld"
+        "Temper", "Interference", "Eddy Current", "Weld"
     ]
     readonly property var hiddenEffects: [3, 5, 8, 11, 14, 15, 18, 19]
     readonly property var colorSwatches: [0, 20, 36, 85, 128, 170, 200, 228]
@@ -788,7 +788,7 @@ Rectangle {
             return
         }
         if (b[0] === cmd.settingsPoll) {
-            if (b.length !== 14 || b[1] > 5 || b[5] > 8 || b[8] > 3 || b[9] > 100 || b[10] > 26 || b[11] > 26 || b[12] < 70 || b[12] > 95) {
+            if (b.length !== 14 || b[1] > 5 || b[5] > 8 || b[8] > 3 || b[9] > 100 || b[10] > 24 || b[11] > 24 || b[12] < 70 || b[12] > 95) {
                 settingsSeq = 0
                 resetPreviewState()
                 finishSettings("Unexpected settings status.", true)

@@ -447,7 +447,7 @@ proptest! {
 fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
     let mut prefs = Preferences::defaults();
     prefs.status_brightness = Percent::MAX;
-    prefs.set_animation(AnimSlot::Ride, Effect::Flux);
+    prefs.set_animation(AnimSlot::Ride, Effect::Weld);
 
     let mut lighting = super::super::lighting::Lighting::new();
     let mut p = Mock::default();
@@ -466,7 +466,7 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
     riding.erpm = 1000;
 
     let mut expected_flux = [[0; 3]; BAR_PIXELS];
-    Animator::new().render_effect(Effect::Flux, 0, 255, &mut expected_flux);
+    Animator::new().render_effect(Effect::Weld, 0, 255, &mut expected_flux);
 
     lighting.observe_battery(Percent::try_new(80).unwrap());
     lighting.observe_sample(&riding, None);
