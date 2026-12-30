@@ -29,7 +29,8 @@ Rectangle {
         "Off", "Solid", "Battery", "Knight Rider", "Fire", "Rainbow",
         "Breathe", "Expand", "Implode", "Sparkle", "Comet", "Police",
         "Wave", "Classic", "Rainbow Scan", "Rainbow Mirror", "Rainbow Bar",
-        "The Fuzz", "Scroll 120", "Comp. Wave", "Personal Scan"
+        "The Fuzz", "Scroll 120", "Comp. Wave", "Personal Scan",
+        "Temper", "Aurora", "Flux", "Interference", "Eddy Current", "Weld"
     ]
     readonly property var dutyStops: [70, 80, 90, 95]
 
@@ -618,7 +619,7 @@ Rectangle {
             return
         }
         if (b[0] === cmd.settingsPoll) {
-            if (b.length !== 13 || b[1] > 5 || b[5] > 8 || b[8] > 3 || b[9] > 100 || b[10] > 20 || b[11] > 20 || b[12] < 70 || b[12] > 95) {
+            if (b.length !== 13 || b[1] > 5 || b[5] > 8 || b[8] > 3 || b[9] > 100 || b[10] > 26 || b[11] > 26 || b[12] < 70 || b[12] > 95) {
                 finishSettings("Unexpected settings status.", true)
                 return
             }
@@ -2123,7 +2124,7 @@ Rectangle {
                         text: modelData
                         Layout.fillWidth: true
                         Layout.preferredWidth: 1
-                        implicitHeight: Math.max(34, Math.min(48, (root.height - 182) / 7))
+                        implicitHeight: Math.max(28, Math.min(44, (root.height - 182) / 9))
                         onClicked: root.settingsDraftEffect = index
                         Accessible.role: Accessible.RadioButton
                         Accessible.checked: selected

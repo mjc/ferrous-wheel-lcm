@@ -199,9 +199,23 @@ impl EditorModel {
                 (true, SlotCue::pips(next + 1))
             }
             SettingSlot::BarLook => {
-                let current = prefs.animation(AnimSlot::Idle).id();
+                const HIDDEN: u32 = (1 << 3)
+                    | (1 << 5)
+                    | (1 << 8)
+                    | (1 << 11)
+                    | (1 << 14)
+                    | (1 << 15)
+                    | (1 << 18)
+                    | (1 << 19);
+                let mut next_id = prefs.animation(AnimSlot::Idle).id();
                 let offset = if right { 1 } else { Effect::COUNT - 1 };
-                let next = Effect::from_wire_id((current + offset) % Effect::COUNT).unwrap();
+                loop {
+                    next_id = (next_id + offset) % Effect::COUNT;
+                    if HIDDEN & (1u32 << next_id) == 0 {
+                        break;
+                    }
+                }
+                let next = Effect::from_wire_id(next_id).unwrap();
                 let (ride, cue) = if next == Effect::Battery {
                     (Effect::Rainbow, SlotCue::CONFIRM)
                 } else {

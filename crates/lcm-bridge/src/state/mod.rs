@@ -365,7 +365,11 @@ enum AppPoll {
 }
 
 fn classify_app_poll(payload: &[u8]) -> Option<AppPoll> {
-    let [h0, h1, h2] = refloat_protocol::LCM_POLL_HEADER;
+    if refloat_protocol::decode_vesc_payload_header(payload, refloat_protocol::Command::LcmPoll)
+        .is_ok()
+    {
+        return Some(AppPoll::Refloat);
+    }
     match payload {
         [vesc_protocol::comm::COMM_GET_VALUES] => Some(AppPoll::LegacyValues),
         [
@@ -375,7 +379,6 @@ fn classify_app_poll(payload: &[u8]) -> Option<AppPoll> {
             _,
             _,
         ] => Some(AppPoll::SelectiveValues),
-        [b0, b1, b2, ..] if *b0 == h0 && *b1 == h1 && *b2 == h2 => Some(AppPoll::Refloat),
         _ => None,
     }
 }

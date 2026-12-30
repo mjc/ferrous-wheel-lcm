@@ -286,7 +286,7 @@ fn edit() -> impl proptest::strategy::Strategy<Value = [u8; 3]> {
     use proptest::prelude::*;
     prop_oneof![
         (0..4u8).prop_map(|v| [0x41, 1, v]),
-        (0..=20u8).prop_map(|v| [0x41, 2, v]),
+        (0..=26u8).prop_map(|v| [0x41, 2, v]),
         proptest::sample::select(&[70u8, 80, 90, 95][..]).prop_map(|v| [0x41, 3, v]),
         (4..=6u8, 0..=1u8).prop_map(|(op, v)| [0x41, op, v]),
     ]

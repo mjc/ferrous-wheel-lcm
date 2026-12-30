@@ -30,8 +30,8 @@ pub const RESPONSE_FRAME_LEN: usize = RESPONSE_PAYLOAD_LEN + vesc_protocol::SHOR
 
 /// Number of headlight brightness presets (`0=Full`, `1=Bright`, `2=Medium`, `3=Dim`).
 pub const HEADLIGHT_PRESET_COUNT: u8 = 4;
-/// Number of status-bar animation effects (`0..=20`).
-pub const EFFECT_COUNT: u8 = 21;
+/// Number of status-bar animation effects (`0..=26`).
+pub const EFFECT_COUNT: u8 = 27;
 /// Configurable duty-alarm stops (percent).
 pub const DUTY_ALARM_STOPS: [u8; 4] = [70, 80, 90, 95];
 /// Minimum valid duty-alarm threshold on readback.
@@ -76,7 +76,7 @@ wire_enum! {
         Get = 0,
         /// Set headlight preset (`0..=3`), syncing manual brightness.
         SetBrightness = 1,
-        /// Set status-bar effect (`0..=20`), keeping the Idle/Ride split invariant.
+        /// Set status-bar effect (`0..=26`), keeping the Idle/Ride split invariant.
         SetBarEffect = 2,
         /// Set duty-alarm stop (`70 | 80 | 90 | 95`), keeping duty alerts enabled.
         SetDutyAlarm = 3,
@@ -122,7 +122,7 @@ pub enum SettingsAction {
     Get,
     /// Set headlight preset (`0..=3`).
     SetBrightness(u8),
-    /// Set bar effect (`0..=20`).
+    /// Set bar effect (`0..=26`).
     SetBarEffect(u8),
     /// Set duty-alarm stop (`70 | 80 | 90 | 95`).
     SetDutyAlarm(u8),
@@ -230,9 +230,9 @@ pub struct SettingsSnapshot {
     pub headlight_preset: u8,
     /// Manual headlight brightness (`0..=100`).
     pub headlight_brightness: u8,
-    /// Idle status-bar effect ID (`0..=20`).
+    /// Idle status-bar effect ID (`0..=26`).
     pub idle_effect: u8,
-    /// Ride status-bar effect ID (`0..=20`).
+    /// Ride status-bar effect ID (`0..=26`).
     pub ride_effect: u8,
     /// High-duty alert threshold (`70..=95`).
     pub duty_alert_pct: u8,

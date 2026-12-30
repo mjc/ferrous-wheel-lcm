@@ -706,7 +706,7 @@ TestCase {
         findChild(ui, "barEffect").clicked()
         tryVerify(function() { return effects.opened })
         verify(effects.y >= 0 && effects.y + effects.height <= ui.height)
-        verify(findChild(effects.contentItem, "effectChoice20").visible)
+        verify(findChild(effects.contentItem, "effectChoice26").visible)
         effects.close()
         var sound = findChild(ui, "toggleSound")
         var top = sound.mapToItem(ui, 0, 0).y

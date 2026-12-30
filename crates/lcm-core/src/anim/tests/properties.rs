@@ -136,16 +136,26 @@ proptest! {
 
     #[test]
     fn effect_step_is_cyclic_bijection(effect in arb_effect()) {
+        const HIDDEN: u32 =
+            (1 << 3) | (1 << 5) | (1 << 8) | (1 << 11) | (1 << 14) | (1 << 15) | (1 << 18) | (1 << 19);
+        let visible_count = (0..Effect::COUNT)
+            .filter(|&id| HIDDEN & (1u32 << id) == 0)
+            .count();
         prop_assert_eq!(effect.step(true), effect.next());
         prop_assert_eq!(effect.step(false), effect.prev());
-        prop_assert_eq!(effect.next().prev(), effect);
-        prop_assert_eq!(effect.prev().next(), effect);
+        prop_assert_eq!(HIDDEN & (1u32 << effect.next().id()), 0);
+        prop_assert_eq!(HIDDEN & (1u32 << effect.prev().id()), 0);
 
-        let mut cur = effect;
-        for _ in 0..Effect::COUNT {
-            cur = cur.next();
+        if HIDDEN & (1u32 << effect.id()) == 0 {
+            prop_assert_eq!(effect.next().prev(), effect);
+            prop_assert_eq!(effect.prev().next(), effect);
+
+            let mut cur = effect;
+            for _ in 0..visible_count {
+                cur = cur.next();
+            }
+            prop_assert_eq!(cur, effect);
         }
-        prop_assert_eq!(cur, effect);
     }
 
     #[test]
@@ -168,7 +178,9 @@ proptest! {
                 let max_ch = px[0].max(px[1]).max(px[2]);
                 let min_ch = px[0].min(px[1]).min(px[2]);
                 prop_assert!(max_ch <= intensity);
-                prop_assert_eq!(min_ch, 0);
+                if effect.id() < Effect::Temper.id() {
+                    prop_assert_eq!(min_ch, 0);
+                }
                 if intensity == 0 {
                     prop_assert_eq!(px, [0; 3]);
                 }
@@ -199,37 +211,34 @@ proptest! {
     }
 
     #[test]
-    fn rainbow_mirror_and_expand_implode_symmetry(
+    fn retired_aliases_and_expand_symmetry(
         steps in 0u8..64,
         hue in any::<u8>(),
         intensity in any::<u8>(),
     ) {
         let mut mirror = Animator::new();
+        let mut bar = Animator::new();
         let mut expand = Animator::new();
         let mut implode = Animator::new();
         for _ in 0..steps {
             mirror.advance(Effect::RainbowMirror);
+            bar.advance(Effect::RainbowBar);
             expand.advance(Effect::Expand);
             implode.advance(Effect::Implode);
         }
         let mut pm = [[0; 3]; BAR_PIXELS];
+        let mut pb = [[0; 3]; BAR_PIXELS];
         let mut pe = [[0; 3]; BAR_PIXELS];
         let mut pi = [[0; 3]; BAR_PIXELS];
         mirror.render_effect(Effect::RainbowMirror, hue, intensity, &mut pm);
+        bar.render_effect(Effect::RainbowBar, hue, intensity, &mut pb);
         expand.render_effect(Effect::Expand, hue, intensity, &mut pe);
         implode.render_effect(Effect::Implode, hue, intensity, &mut pi);
+        prop_assert_eq!(pm, pb);
+        prop_assert_eq!(pi, pe);
         // center_dist(pos) maps 0..=4 -> 4..=0 and 5..=9 -> 0..=4, symmetric between 4 and 5.
         for i in 0..5 {
-            prop_assert_eq!(pm[i], pm[BAR_PIXELS - 1 - i]);
             prop_assert_eq!(pe[i], pe[BAR_PIXELS - 1 - i]);
-            prop_assert_eq!(pi[i], pi[BAR_PIXELS - 1 - i]);
-        }
-        // Complementarity: whenever Expand is dark, Implode is lit (and only radius==dist overlaps).
-        if intensity > 0 {
-            let lit_rgb = hsv_to_rgb(hue, intensity);
-            for i in 0..BAR_PIXELS {
-                prop_assert!(pe[i] == lit_rgb || pi[i] == lit_rgb);
-            }
         }
     }
 
