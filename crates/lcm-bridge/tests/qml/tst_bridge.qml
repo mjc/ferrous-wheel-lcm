@@ -931,135 +931,176 @@ TestCase {
         compare(confirmBtn.text, "Install v19")
     }
 
-    function test_demoModeOfflineScrubAndExit() {
+    function test_demoModeOfflineSettingsAndExit() {
         visible = true
         ui.visible = true
         VescIf.connected = false
         VescIf.portConnectedChanged()
 
         var hero = findChild(ui, "trailHero")
+        var header = findChild(ui, "headerStatus")
         var toggle = findChild(ui, "demoToggle")
         var badge = findChild(ui, "demoBadge")
-        var panel = findChild(ui, "demoPanel")
-        var slider = findChild(ui, "demoSlider")
-        var label = findChild(ui, "demoProgressLabel")
+        var settingsPanel = findChild(ui, "settingsPanel")
+        var settingsControls = findChild(ui, "settingsControls")
+        var settingsRefresh = findChild(ui, "settingsRefresh")
+        var settingsBanner = findChild(ui, "settingsBanner")
+        var settingsHeaderStatus = findChild(ui, "settingsHeaderStatus")
 
-        verify(hero && toggle && badge && panel && slider && label)
+        verify(hero && header && toggle && badge && settingsPanel && settingsControls
+               && settingsRefresh && settingsBanner && settingsHeaderStatus)
+        verify(!findChild(ui, "demoPanel"))
+        verify(!findChild(ui, "demoSlider"))
         tryVerify(function() { return toggle.visible && toggle.enabled && toggle.width > 0 })
         compare(toggle.text, "Demo")
         verify(toggle.mapToItem(ui, toggle.width, 0).x <= ui.width)
-        verify(!panel.visible && !badge.visible && !hero.rideLoaded && !hero.scrubbing)
+        verify(!badge.visible && !hero.rideLoaded && !hero.rideRunning)
+        verify(!settingsControls.visible)
 
         // Enter demo mode while offline on a compact 320x480 screen.
         mouseClick(toggle)
         tryVerify(function() {
-            return ui.demoMode && panel.visible && panel.height > 0 && slider.width > 0
-                && hero.rideLoaded && hero.rideRunning
-                && panel.mapToItem(ui, 0, 0).y >= hero.mapToItem(ui, 0, hero.height).y
+            return ui.demoMode && settingsPanel.visible && settingsControls.visible
+                && settingsControls.width > 0 && settingsControls.height > 0
+                && findChild(ui, "toggleIdle").height >= 44
+                && findChild(ui, "brightnessChoice0").height >= 44
+                && findChild(ui, "dutyChoice95").height >= 44
         })
+        waitForPolish(findChild(ui, "mainControls"))
         compare(toggle.text, "Exit demo")
-        verify(badge.visible && hero.scrubbing)
-        verify(panel.mapToItem(ui, 0, panel.height).y <= ui.height)
+        compare(header.text, "Demo mode")
+        verify(badge.visible && !hero.rideLoaded && !hero.rideRunning)
+        verify(!settingsRefresh.visible)
+        compare(settingsBanner.text, "")
+        compare(settingsHeaderStatus.text, "")
         verify(toggle.mapToItem(ui, 0, toggle.height).y <= ui.height)
-        compare(slider.from, 0)
-        compare(slider.to, 108)
-        compare(label.text, "0 / 108")
-
-        var sunsetSky = findChild(hero, "sunsetSky")
-        var nightSky = findChild(hero, "nightSky")
-        var dawnSky = findChild(hero, "dawnSky")
-        verify(sunsetSky && nightSky && dawnSky)
-        var leds = []
-        for (var i = 0; i < 10; ++i) {
-            var led = findChild(hero, "progressLed" + i)
-            verify(led, "missing progressLed" + i)
-            leds.push(led)
+        for (var name of ["toggleLights", "toggleSound", "brightnessChoice0",
+                          "barEffect", "personalColor", "dutyChoice95", "toggleIdle"]) {
+            var btn = findChild(ui, name)
+            var pos = btn.mapToItem(ui, btn.width, btn.height)
+            verify(btn.visible && btn.enabled && btn.height >= 44, name)
+            verify(pos.y <= ui.height && pos.x <= ui.width, name + " " + pos)
         }
 
-        // Endpoint 0: sunset, all LEDs off.
-        compare(sunsetSky.opacity, 1)
-        compare(nightSky.opacity, 0)
-        compare(dawnSky.opacity, 0)
-        for (i = 0; i < 10; ++i) {
-            compare(leds[i].cyanOpacity, 0)
-            compare(leds[i].greenOpacity, 0)
-        }
+        // Defaults in demo mode are isolated from real settings state.
+        compare(ui.demoPrefFlags, 0x1f)
+        compare(ui.demoPreset, 0)
+        compare(ui.demoHeadlightPct, 100)
+        compare(ui.demoIdleEffect, 2)
+        compare(ui.demoRideEffect, 5)
+        compare(ui.demoDutyPct, 80)
+        compare(ui.demoPersonalHue, 0)
+        verify(!ui.settingsLoaded)
 
-        // Scrub forward to 54: night sky, first 5 LEDs lit cyan, none green.
-        slider.value = 54
-        compare(ui.demoPage, 54)
-        compare(label.text, "54 / 108")
-        compare(nightSky.opacity, 1)
-        for (i = 0; i < 5; ++i) {
-            compare(leds[i].cyanOpacity, 1)
-            compare(leds[i].greenOpacity, 0)
-        }
-        for (i = 5; i < 10; ++i) {
-            compare(leds[i].cyanOpacity, 0)
-            compare(leds[i].greenOpacity, 0)
-        }
+        // Toggle Lights, Sound, and Idle shutoff locally.
+        var lights = findChild(ui, "toggleLights")
+        var sound = findChild(ui, "toggleSound")
+        var idle = findChild(ui, "toggleIdle")
+        verify(lights.on && sound.on && idle.on)
+        lights.clicked()
+        verify(!lights.on && !ui.settingsHeadlightsOn && !ui.settingsStatusLedsOn)
+        sound.clicked()
+        verify(!sound.on && !ui.settingsSoundOn)
+        idle.clicked()
+        verify(!idle.on && !ui.settingsIdleOn)
+        lights.clicked()
+        verify(lights.on && ui.settingsHeadlightsOn && ui.settingsStatusLedsOn)
 
-        // Endpoint 108: dawn sky, all 10 LEDs lit cyan, no green fake-completion sweep.
-        slider.value = 108
-        compare(ui.demoPage, 108)
-        compare(label.text, "108 / 108")
-        compare(dawnSky.opacity, 1)
-        compare(nightSky.opacity, 0)
-        for (i = 0; i < 10; ++i) {
-            compare(leds[i].cyanOpacity, 1)
-            compare(leds[i].greenOpacity, 0)
-        }
-        verify(!ui.writeConfirmed)
-        compare(ui.lastCommit, "")
-        compare(ui.phase, "idle")
-        compare(ui.updateState, 0)
-        compare(ui.pagesSent, 0)
+        // Change Brightness and Duty alarm locally.
+        findChild(ui, "brightnessChoice2").clicked()
+        compare(ui.demoPreset, 2)
+        compare(ui.demoHeadlightPct, 40)
+        findChild(ui, "dutyChoice90").clicked()
+        compare(ui.demoDutyPct, 90)
+        verify(ui.settingsDutyAlertsOn)
 
-        // Scrub backward to 27, then back to 0.
-        slider.value = 27
-        compare(ui.demoPage, 27)
-        compare(label.text, "27 / 108")
-        compare(leds[0].cyanOpacity, 1)
-        compare(leds[1].cyanOpacity, 1)
-        verify(leds[2].cyanOpacity > 0)
-        for (i = 3; i < 10; ++i) compare(leds[i].cyanOpacity, 0)
-        for (i = 0; i < 10; ++i) compare(leds[i].greenOpacity, 0)
+        // Preview/clear op flags on op 2 are ignored in demo mode.
+        ui.applyDemoSetting(2, 0x84)
+        compare(ui.demoIdleEffect, 2)
+        ui.applyDemoSetting(2, 0xff)
+        compare(ui.demoIdleEffect, 2)
 
-        slider.value = 0
-        compare(ui.demoPage, 0)
-        compare(label.text, "0 / 108")
-        compare(sunsetSky.opacity, 1)
-        compare(dawnSky.opacity, 0)
-        for (i = 0; i < 10; ++i) {
-            compare(leds[i].cyanOpacity, 0)
-            compare(leds[i].greenOpacity, 0)
-        }
+        // Open Bar effect popup: cancel leaves value unchanged; apply updates demo state.
+        var effectsPopup = findChild(ui, "effects")
+        var barBtn = findChild(ui, "barEffect")
+        barBtn.clicked()
+        tryVerify(function() { return effectsPopup.opened })
+        verify(effectsPopup.y >= 0 && effectsPopup.y + effectsPopup.height <= ui.height)
+        findChild(effectsPopup.contentItem, "effectChoice4").clicked()
+        compare(ui.demoIdleEffect, 2)
+        effectsPopup.close()
+        tryVerify(function() { return !effectsPopup.opened })
+        compare(ui.demoIdleEffect, 2)
 
-        // Pointer click and keyboard arrows scrub slider cleanly.
-        mouseClick(slider, slider.width - 10, slider.height / 2)
-        compare(ui.demoPage, 108)
-        compare(label.text, "108 / 108")
-        mouseClick(slider, slider.width / 2, slider.height / 2)
-        compare(ui.demoPage, 54)
-        compare(label.text, "54 / 108")
-        mouseClick(slider, 10, slider.height / 2)
-        compare(ui.demoPage, 0)
-        slider.forceActiveFocus()
-        keyClick(Qt.Key_Right)
-        compare(ui.demoPage, 1)
-        keyClick(Qt.Key_Left)
-        compare(ui.demoPage, 0)
+        barBtn.clicked()
+        tryVerify(function() { return effectsPopup.opened })
+        findChild(effectsPopup.contentItem, "effectChoice4").clicked()
+        findChild(effectsPopup.contentItem, "applyEffect").clicked()
+        tryVerify(function() { return !effectsPopup.opened })
+        compare(ui.demoIdleEffect, 4)
+        compare(ui.demoRideEffect, 4)
+        verify(ui.settingsStatusLedsOn)
 
-        // Manual tick while in demo sends zero commands.
+        barBtn.clicked()
+        tryVerify(function() { return effectsPopup.opened })
+        findChild(effectsPopup.contentItem, "effectChoice0").clicked()
+        findChild(effectsPopup.contentItem, "applyEffect").clicked()
+        tryVerify(function() { return !effectsPopup.opened })
+        compare(ui.demoIdleEffect, 0)
+        compare(ui.demoRideEffect, 0)
+        verify(!ui.settingsStatusLedsOn)
+
+        // Open Personal color popup: cancel leaves hue unchanged; apply updates demo hue.
+        var colorPopup = findChild(ui, "personalColorPopup")
+        var colorBtn = findChild(ui, "personalColor")
+        colorBtn.clicked()
+        tryVerify(function() { return colorPopup.opened })
+        verify(colorPopup.y >= 0 && colorPopup.y + colorPopup.height <= ui.height)
+        findChild(colorPopup.contentItem, "hueSwatch128").clicked()
+        compare(ui.demoPersonalHue, 0)
+        colorPopup.close()
+        tryVerify(function() { return !colorPopup.opened })
+        compare(ui.demoPersonalHue, 0)
+
+        colorBtn.clicked()
+        tryVerify(function() { return colorPopup.opened })
+        findChild(colorPopup.contentItem, "hueSwatch128").clicked()
+        findChild(colorPopup.contentItem, "applyColor").clicked()
+        tryVerify(function() { return !colorPopup.opened })
+        compare(ui.demoPersonalHue, 128)
+        compare(colorBtn.text, ui.hueLabel(128))
+
+        // Manual tick while in demo sends zero commands and leaves real state untouched.
         ui.tick(Date.now())
         compare(VescIf.sent.length, 0)
+        verify(!ui.settingsLoaded)
+        compare(ui.settingsPrefFlags, 0)
+        compare(ui.settingsPreset, 0)
+        compare(ui.settingsHeadlightPct, 0)
+        compare(ui.settingsIdleEffect, 0)
+        compare(ui.settingsRideEffect, 0)
+        compare(ui.settingsDutyPct, 70)
+        compare(ui.settingsPersonalHue, 0)
 
-        // Leave demo cleanly back to idle sunset.
+        // Exit demo cleanly back to offline waiting state.
         mouseClick(toggle)
-        tryVerify(function() { return !ui.demoMode && !panel.visible && !hero.rideLoaded })
+        tryVerify(function() { return !ui.demoMode && !settingsControls.visible })
         compare(toggle.text, "Demo")
-        compare(ui.demoPage, 0)
-        verify(!badge.visible && !hero.rideRunning && !hero.finishMode)
+        verify(!badge.visible && settingsRefresh.visible)
+        verify(!hero.rideLoaded && !hero.rideRunning && !hero.finishMode)
+        compare(VescIf.sent.length, 0)
+
+        // Re-entering demo resets fake settings back to defaults.
+        mouseClick(toggle)
+        verify(ui.demoMode)
+        compare(ui.demoPrefFlags, 0x1f)
+        compare(ui.demoPreset, 0)
+        compare(ui.demoHeadlightPct, 100)
+        compare(ui.demoIdleEffect, 2)
+        compare(ui.demoRideEffect, 5)
+        compare(ui.demoDutyPct, 80)
+        compare(ui.demoPersonalHue, 0)
+        ui.exitDemo()
         compare(VescIf.sent.length, 0)
         visible = false
     }
@@ -1098,14 +1139,7 @@ TestCase {
         ui.enterDemo()
         verify(ui.demoMode)
         verify(!changeBtn.visible && !installBtn.visible && !confirmBtn.visible)
-        tryVerify(function() { return hero.rideLoaded })
-
-        ui.setDemoPage(999)
-        compare(ui.demoPage, 108)
-        ui.setDemoPage(-5)
-        compare(ui.demoPage, 0)
-        ui.setDemoPage(72)
-        compare(ui.demoPage, 72)
+        verify(!hero.rideLoaded && !hero.rideRunning)
 
         // Attempt to override selection or trigger hardware/update commands in demo.
         ui.openImage("file:///tmp/other.lcm")
@@ -1149,16 +1183,14 @@ TestCase {
         tryVerify(function() { return changeBtn.visible && installBtn.visible })
         compare(installBtn.text, "Install v0.2")
 
-        // Entering and exiting demo after a completed real install preserves status without replaying finish.
+        // Entering and exiting demo after a completed real install preserves status.
         ui.writeConfirmed = true
         ui.lastCommit = "v0.2"
         ui.updateState = 4
         ui.pagesSent = 108
         ui.enterDemo()
-        verify(ui.demoMode && !hero.completed)
-        tryVerify(function() { return hero.rideLoaded && hero.rideRunning })
+        verify(ui.demoMode)
         ui.exitDemo()
-        verify(!hero.rideLoaded && !hero.rideRunning && !hero.finishMode)
         verify(ui.writeConfirmed)
         compare(ui.lastCommit, "v0.2")
         compare(VescIf.sent.length, 0)
@@ -1175,18 +1207,60 @@ TestCase {
         verify(!ui.demoMode)
         reply([0x40, 0, 1])
         request(0x42)
-        reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70))
+        reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x0e, 2, 40, 4, 4, 90, 85))
         verify(ui.settingsEditable)
+
+        var settingsPanel = findChild(ui, "settingsPanel")
+        var settingsControls = findChild(ui, "settingsControls")
+        var settingsRefresh = findChild(ui, "settingsRefresh")
+        var barBtn = findChild(ui, "barEffect")
+        var colorBtn = findChild(ui, "personalColor")
+
         ui.enterDemo()
-        verify(ui.demoMode && !ui.settingsEditable)
-        verify(!findChild(ui, "settingsPanel").visible)
+        verify(ui.demoMode && !ui.settingsEditable && ui.displaySettingsEditable)
+        verify(settingsPanel.visible && settingsControls.visible && !settingsRefresh.visible)
+        // Demo displays its own defaults instead of real settings.
+        compare(ui.displayIdleEffect, 2)
+        compare(ui.displayPersonalHue, 0)
+        compare(ui.displayHeadlightPct, 100)
+        compare(ui.displayDutyPct, 80)
+        compare(barBtn.text, ui.effectName(2))
+        compare(colorBtn.text, ui.hueLabel(0))
+
+        // Mutating fake settings and blocking real reads/writes sends zero commands.
         ui.settingsRead()
         ui.settingsWrite(5, 0)
+        ui.settingsWrite(6, 0)
+        ui.settingsWrite(1, 3)
+        ui.settingsWrite(3, 95)
+        ui.settingsWrite(4, 0)
+        ui.queueSettingsOp("applyEffect", 21)
+        ui.queueSettingsOp("applyHue", 200)
         ui.tick(Date.now() + 10000)
         verify(!ui.settingsBusy)
         compare(VescIf.sent.length, 0)
+
+        // Real settings values are untouched.
+        compare(ui.settingsPrefFlags, 0x0e)
+        compare(ui.settingsPreset, 2)
+        compare(ui.settingsHeadlightPct, 40)
+        compare(ui.settingsIdleEffect, 4)
+        compare(ui.settingsRideEffect, 4)
+        compare(ui.settingsDutyPct, 90)
+        compare(ui.settingsPersonalHue, 85)
+
+        // Exiting demo restores real settings display and draft state.
         ui.exitDemo()
-        verify(findChild(ui, "settingsPanel").visible)
+        verify(settingsPanel.visible && settingsControls.visible && settingsRefresh.visible)
+        compare(ui.displayIdleEffect, 4)
+        compare(ui.displayPersonalHue, 85)
+        compare(ui.displayHeadlightPct, 40)
+        compare(ui.displayDutyPct, 90)
+        compare(ui.settingsDraftEffect, 4)
+        compare(ui.settingsDraftHue, 85)
+        compare(barBtn.text, ui.effectName(4))
+        compare(colorBtn.text, ui.hueLabel(85))
+        compare(VescIf.sent.length, 0)
         visible = false
     }
 
