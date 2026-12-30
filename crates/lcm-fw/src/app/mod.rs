@@ -16,7 +16,7 @@ use lcm_core::{
     is_external_shutdown_payload, prefs::Preferences,
 };
 use lcm_protocol::{
-    settings::{self, SettingsStatus},
+    settings::{self, DecodedSettingsRequest},
     update::ENTER_OTA_FRAME,
 };
 use vesc_protocol::parse_short_frame;
@@ -195,7 +195,7 @@ pub struct App {
     pending_tone: Option<ToneId>,
     boot_batt_announced: bool,
     last_hold_step: u8,
-    pending_settings: Option<(u8, SettingsStatus)>,
+    pending_settings: Option<remote::PendingSettings>,
     adc: AdcState,
     imu: ImuTracker,
     idle: IdleTimer,
@@ -315,23 +315,22 @@ impl App {
                 self.bms.trigger_external_shutdown();
                 return AppAction::Continue;
             }
-            if let Some(req) = settings::decode_request_payload(body) {
-                let action = self.observe_settings_slot(kind, platform);
-                if action == AppAction::Continue {
-                    self.handle_settings_request(req, platform);
+            match settings::classify_request_payload(body) {
+                DecodedSettingsRequest::Valid(req) => {
+                    let action = self.observe_settings_slot(kind, platform);
+                    if action == AppAction::Continue {
+                        self.handle_settings_request(req, platform);
+                    }
+                    return action;
                 }
-                return action;
-            }
-            const _: () = assert!(settings::REQUEST_PAYLOAD_LEN == 9);
-            if let &[p0, p1, p2, p3, p4, ver, seq, _, _] = body
-                && [p0, p1, p2, p3, p4] == settings::FRAME_PREFIX
-                && ver == (settings::PROTOCOL_VERSION << 4)
-            {
-                let action = self.observe_settings_slot(kind, platform);
-                if action == AppAction::Continue {
-                    self.queue_settings_reply(seq, SettingsStatus::InvalidValue);
+                DecodedSettingsRequest::InvalidValue { seq } => {
+                    let action = self.observe_settings_slot(kind, platform);
+                    if action == AppAction::Continue {
+                        self.queue_invalid_settings_reply(seq);
+                    }
+                    return action;
                 }
-                return action;
+                DecodedSettingsRequest::NotSettings => {}
             }
         }
         self.apply_poll_result(kind, payload, platform)
