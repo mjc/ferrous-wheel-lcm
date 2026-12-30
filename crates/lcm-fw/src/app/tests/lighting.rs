@@ -174,7 +174,7 @@ fn status_bar_uses_battery_estimator_instead_of_raw_voltage() {
     sag_lighting.render(
         &mut p,
         super::super::lighting::LightingInput {
-            telemetry: Some(sagged),
+            telemetry: Some(&sagged),
             prefs: &ride_prefs,
             mode: IdleMode::Active,
             menu_status: MenuStatus::Closed,

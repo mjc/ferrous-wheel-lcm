@@ -214,15 +214,19 @@ pub(crate) struct AdcReading {
     pub(crate) charge_mv: u16,
 }
 
-/// Sample all three analog board channels once (`None` falls back to neutral high/low).
+/// Sample the analog board channels (`PD2` charge sense is only sampled on ADV2).
 pub(crate) fn read_adc(adc: &Adc1) -> AdcReading {
     #[inline(never)]
     fn read_mv(adc: &Adc1, ch: AdcChannel, fallback: u16) -> u16 {
         adc.read_raw(ch).map_or(fallback, counts_to_mv)
     }
+    #[cfg(feature = "adv2")]
+    let charge_mv = read_mv(adc, AdcChannel::ChargeSense, 3_300);
+    #[cfg(not(feature = "adv2"))]
+    let charge_mv = 3_300;
     AdcReading {
         footpad1_mv: read_mv(adc, AdcChannel::Footpad1, 0),
         footpad2_mv: read_mv(adc, AdcChannel::Footpad2, 0),
-        charge_mv: read_mv(adc, AdcChannel::ChargeSense, 3_300),
+        charge_mv,
     }
 }

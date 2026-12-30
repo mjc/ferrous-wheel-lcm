@@ -306,6 +306,7 @@ fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
 ///
 /// Returns [`Error::Payload`] when the command, echoed mask, length, duty,
 /// or pack voltage is invalid.
+#[inline(never)]
 pub fn decode_values_selective(body: &[u8]) -> Result<(Telemetry, Option<Percent>), Error> {
     let Some(prefix) = body.first_chunk::<20>() else {
         return Err(Error::Payload);

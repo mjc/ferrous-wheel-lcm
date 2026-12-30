@@ -2,7 +2,7 @@
 
 use vesc_math::slew_toward_i8;
 
-use crate::{Headlight, LcmBrightness, Percent};
+use crate::{Headlight, LcmBrightness, Percent, anim::tri_wave};
 
 /// Per-tick fade step for `500 ms` transitions at a `20 ms` tick cadence (`255 / 26 ≈ 10`).
 const ENABLE_FADE_STEP: u8 = 10;
@@ -11,15 +11,17 @@ const IDLE_DIM_GAIN: u8 = 51;
 /// Per-tick idle dim step for `~500 ms` transitions (`(255 - 51) / 26 ≈ 8`).
 const IDLE_FADE_STEP: u8 = 8;
 /// Dozing breathe cycle length at a `20 ms` tick cadence (`300 * 20 ms == 6.0 s`).
+#[cfg(test)]
 const DOZE_PERIOD_TICKS: u16 = 300;
-/// Half-period of the dozing breathe triangle wave (`3.0 s`).
-const DOZE_HALF_PERIOD: u16 = DOZE_PERIOD_TICKS / 2;
+/// Phase-accumulator increment per 20 ms tick for `6.0 s` doze breathe (`65536 / 300 ≈ 219`).
+const DOZE_PHASE_STEP: u16 = 219;
 /// Minimum doze factor (`64 / 255 ≈ 25%` of `IDLE_DIM_GAIN`, yielding `~5%` of target).
 const DOZE_MIN_FACTOR: u8 = 64;
-/// Shutdown warning flash cycle length at a `20 ms` tick cadence (`25 * 20 ms == 500 ms`).
+/// Shutdown warning flash cycle length at a `20 ms` tick cadence (`~500 ms`).
+#[cfg(test)]
 const SHUTDOWN_PERIOD_TICKS: u16 = 25;
-/// Half-period of the shutdown warning flash triangle wave.
-const SHUTDOWN_HALF_TICKS: u16 = SHUTDOWN_PERIOD_TICKS / 2;
+/// Phase-accumulator increment per 20 ms tick for `~500 ms` shutdown flash (`65536 / 24 = 2731`).
+const SHUTDOWN_PHASE_STEP: u16 = 2_731;
 /// Sentinel indicating an unset per-channel brightness slot (`0..=100` are valid).
 const UNSET: u8 = u8::MAX;
 /// Riding brightness channel index.
@@ -47,13 +49,14 @@ pub enum HeadlightMode {
 
 /// Smoothly tracks a signed headlight target with 4-factor ALCM modulation:
 /// direction-safe target slew, enable fade, idle dim, and doze/shutdown modulation.
+#[repr(C, align(4))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeadlightFader<const STEP_RATE: u8 = 8> {
+    phase: u16,
     current: Headlight,
     target: Headlight,
     enable_gain: u8,
     idle_gain: u8,
-    phase: u16,
     last_mode: HeadlightMode,
 }
 
@@ -119,8 +122,8 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
         self.slew_current();
         if mode == HeadlightMode::ShuttingDown {
             self.enable_gain = u8::MAX;
-            let flash = shutdown_flash_gain(self.phase);
-            self.phase = next_wrapped(self.phase, SHUTDOWN_PERIOD_TICKS);
+            let flash = tri_wave(self.phase.to_le_bytes()[1]);
+            self.phase = self.phase.wrapping_add(SHUTDOWN_PHASE_STEP);
             let sign = if self.current.signed_percent() < 0 {
                 -1
             } else {
@@ -138,8 +141,9 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
         self.idle_gain = slew_toward_u8(self.idle_gain, idle_target, IDLE_FADE_STEP);
 
         let effective_idle = if mode == HeadlightMode::Dozing {
-            let doze_factor = doze_breathe_factor(self.phase);
-            self.phase = next_wrapped(self.phase, DOZE_PERIOD_TICKS);
+            let wave = u8::MAX - tri_wave(self.phase.to_le_bytes()[1]);
+            self.phase = self.phase.wrapping_add(DOZE_PHASE_STEP);
+            let doze_factor = DOZE_MIN_FACTOR + scale_gain(u8::MAX - DOZE_MIN_FACTOR, wave);
             scale_gain(self.idle_gain, doze_factor)
         } else {
             self.idle_gain
@@ -178,11 +182,6 @@ const fn slew_toward_u8(current: u8, target: u8, step: u8) -> u8 {
     }
 }
 
-const fn next_wrapped(phase: u16, period: u16) -> u16 {
-    let next = phase + 1;
-    if next >= period { 0 } else { next }
-}
-
 /// Rounded fixed-point scaling by `gain / 255` without division (`gain = 255` is exact identity).
 const fn scale_gain(val: u8, gain: u8) -> u8 {
     if val == 0 || gain == 0 {
@@ -191,36 +190,6 @@ const fn scale_gain(val: u8, gain: u8) -> u8 {
     let factor = u16::from_le_bytes([gain, 0]) + u16::from_le_bytes([gain >> 7, 0]);
     let product = u16::from_le_bytes([val, 0]) * factor + 128;
     product.to_le_bytes()[1]
-}
-
-/// 6.0 s triangle wave spanning `255 -> 64 -> 255` (starts at peak for seamless IdleDim entry).
-#[inline(always)]
-const fn doze_breathe_factor(phase: u16) -> u8 {
-    let dist = if phase <= DOZE_HALF_PERIOD {
-        phase
-    } else {
-        DOZE_PERIOD_TICKS - phase
-    };
-    // Exact `(dist * 191) / 150` over `0..=150` via `163 / 128` without division.
-    let delta = ((dist * 163) >> 7).to_le_bytes()[0];
-    let raw = u8::MAX.saturating_sub(delta);
-    if raw < DOZE_MIN_FACTOR {
-        DOZE_MIN_FACTOR
-    } else {
-        raw
-    }
-}
-
-/// 500 ms triangle warning flash spanning `0..=255` over `25` ticks.
-#[inline(always)]
-const fn shutdown_flash_gain(phase: u16) -> u8 {
-    let dist = if phase <= SHUTDOWN_HALF_TICKS {
-        phase
-    } else {
-        SHUTDOWN_PERIOD_TICKS - phase
-    };
-    // Exact `(dist * 255) / 12` over `0..=12` via `85 / 4` without division.
-    ((dist * 85) >> 2).to_le_bytes()[0]
 }
 
 #[inline(always)]

@@ -69,14 +69,14 @@ fn boot_animation_is_one_shot_and_does_not_repeat_at_tick_257() {
     assert_eq!(app.tick, 1);
     assert_eq!(p.pixels, boot_pixels);
 
-    // Advance past 4,000 ms boot duration + 750 ms fade-to-black (~85 ticks total).
-    for _ in 2..=90 {
+    // Advance past 4,000 ms boot duration + ~750 ms fade-to-black.
+    for _ in 2..=95 {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
     assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);
 
     // Advance through tick 256 -> tick 257 (wrapped u8 tick == 1).
-    for _ in 91..=257 {
+    for _ in 96..=257 {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
     assert_eq!(app.tick, 1);
@@ -105,7 +105,7 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
         "Boot should play on the first eligible parked telemetry frame after a missed tick 1"
     );
 
-    for _ in 0..90 {
+    for _ in 0..95 {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
     assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);
@@ -183,8 +183,8 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
             hp.pixels, boot_pixels,
             "Boot must not show late after {name}"
         );
-        // After the 750 ms fade-to-black completes, Off renders completely dark.
-        for _ in 0..30 {
+        // After the ~750 ms fade-to-black completes, Off renders completely dark.
+        for _ in 0..40 {
             let _ = happ.step(&mut hp, &mut [0; lcm_core::MAX_FRAME]);
         }
         assert_eq!(
@@ -353,7 +353,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     direct_lighting.render(
         &mut p,
         LightingInput {
-            telemetry: Some(ht_fault_sample),
+            telemetry: Some(&ht_fault_sample),
             prefs: &direct_prefs,
             mode: IdleMode::Active,
             menu_status: menu_open,
@@ -377,7 +377,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     direct_lighting.render(
         &mut p,
         LightingInput {
-            telemetry: Some(ht_fault_sample),
+            telemetry: Some(&ht_fault_sample),
             prefs: &direct_prefs,
             mode: IdleMode::ShuttingDown,
             menu_status: menu_open,

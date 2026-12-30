@@ -306,7 +306,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
         if do_headlights || do_pixels {
             let light_in = LightingInput {
-                telemetry: current,
+                telemetry: self.telemetry.current_ref(),
                 prefs: &self.store.prefs,
                 mode,
                 menu_status: self.menu_status,
@@ -372,7 +372,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         self.phase = self.tick;
 
         let light_in = LightingInput {
-            telemetry: current,
+            telemetry: self.telemetry.current_ref(),
             prefs: &self.store.prefs,
             mode,
             menu_status: self.menu_status,
@@ -530,10 +530,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 self.store.mark_dirty();
                 if let MenuStatus::Open { category, .. } = out.status {
                     match category {
-                        MenuCategory::HeadlightPreset => {
-                            self.lighting
-                                .set_local_headlight(self.store.prefs.headlight_preset.percent());
-                        }
                         MenuCategory::HeadlightBrightness => {
                             self.lighting
                                 .set_local_headlight(self.store.prefs.headlight_brightness);
@@ -588,9 +584,9 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                     let _ = self.menu.open(pads);
                     self.idle.pause_for_config();
                     self.menu_status = MenuStatus::Open {
-                        category: MenuCategory::HeadlightPreset,
+                        category: MenuCategory::HeadlightBrightness,
                         preview: crate::menu::MenuPreview::CategoryFlash {
-                            category: MenuCategory::HeadlightPreset,
+                            category: MenuCategory::HeadlightBrightness,
                         },
                     };
                     self.pending_tone = Some(ToneId::MenuTick);
@@ -618,6 +614,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     fn cycle_preset(&mut self) {
         self.store.prefs.headlight_preset = self.store.prefs.headlight_preset.next();
         let pct = self.store.prefs.headlight_preset.percent();
+        self.store.prefs.headlight_brightness = pct;
         self.lighting.preview_preset(pct);
         self.buzzer
             .trigger_preset_beeps(4 - self.store.prefs.headlight_preset.id());

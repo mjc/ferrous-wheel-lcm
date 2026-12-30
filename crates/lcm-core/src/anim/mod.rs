@@ -156,6 +156,18 @@ pub fn render_color_split(intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
     });
 }
 
+/// Decay every channel in place toward zero by ~1/8 per frame (~750 ms at 40 Hz).
+pub fn decay_pixels(pixels: &mut [[u8; 3]; BAR_PIXELS]) {
+    for pixel in pixels.iter_mut() {
+        for channel in pixel.iter_mut() {
+            let v = *channel;
+            if v != 0 {
+                *channel = v - (v >> 3).max(1);
+            }
+        }
+    }
+}
+
 /// Scale every channel of every pixel in place for fade transitions.
 pub fn fade_pixels(pixels: &mut [[u8; 3]; BAR_PIXELS], scale: u8) {
     for pixel in pixels.iter_mut() {
@@ -229,6 +241,7 @@ impl Animator {
     }
 
     /// Render one animation frame with optional bar-direction reversal and advance one tick.
+    #[inline(never)]
     pub fn render_effect_oriented(
         &mut self,
         effect: Effect,
@@ -237,148 +250,144 @@ impl Animator {
         flip_bar: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
+        const HUE_RED: u8 = 0;
+        const HUE_GREEN: u8 = 86;
+        const HUE_BLUE: u8 = 172;
+
         let phase = self.phase;
-        self.phase = self.phase.wrapping_add(1);
-        match effect {
-            Effect::Off => solid_bar(pixels, [0; 3]),
-            Effect::Solid => solid_bar(pixels, hsv_to_rgb(hue, intensity)),
-            Effect::Battery => fill_bar(pixels, ceil_div_by_10(intensity), [0, intensity, 0]),
-            Effect::Breathe => fill_bar(
-                pixels,
-                BAR_LEN,
-                hsv_to_rgb(hue, scale_u8(tri_wave(phase), intensity)),
-            ),
-            Effect::Classic => {
-                let step = phase >> 4;
-                let sub = phase & 0x0f;
-                let lead = (sub << 4) | sub;
-                let full = hsv_to_rgb(hue, intensity);
-                let head = hsv_to_rgb(hue, scale_u8(intensity, lead));
-                paint(pixels, |position| {
-                    if position < step {
-                        full
+        self.phase = phase.wrapping_add(1);
+        if effect == Effect::Fire || effect == Effect::Sparkle {
+            self.next_random();
+        }
+        let random = self.random.to_le_bytes()[0];
+
+        if effect == Effect::Fire {
+            let flicker = random & 31;
+            paint(pixels, |position| {
+                let heat = intensity
+                    .saturating_sub(position.saturating_mul(12))
+                    .saturating_add(flicker)
+                    .min(intensity);
+                [heat, scale_u8(heat, 72), 0]
+            });
+            return;
+        }
+
+        // All 20 remaining effects share ONE 10-pixel loop and ONE `hsv_to_rgb` call site.
+        for (position, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
+            let (pixel_hue, pixel_val) = match effect {
+                Effect::Off | Effect::Fire => (HUE_RED, 0),
+                Effect::Solid => (hue, intensity),
+                Effect::Battery => (
+                    HUE_GREEN,
+                    if position < ceil_div_by_10(intensity) {
+                        intensity
+                    } else {
+                        0
+                    },
+                ),
+                Effect::Breathe => (hue, scale_u8(tri_wave(phase), intensity)),
+                Effect::Classic => {
+                    let step = phase >> 4;
+                    let sub = phase & 0x0f;
+                    let val = if position < step {
+                        intensity
                     } else if position == step {
-                        head
+                        scale_u8(intensity, (sub << 4) | sub)
                     } else {
-                        [0; 3]
-                    }
-                });
-            }
-            Effect::KnightRider | Effect::Comet | Effect::RainbowScan | Effect::PersonalScan => {
-                let (head, fade) = if effect == Effect::Comet {
-                    (rem_by_10(phase >> 3), 48)
-                } else {
-                    let raw = rem_by_18(phase >> 3);
-                    (if raw >= 10 { 18 - raw } else { raw }, 44)
-                };
-                let scan_hue = if effect == Effect::RainbowScan {
-                    phase
-                } else {
-                    hue
-                };
-                let red_only = effect == Effect::KnightRider;
-                let flip = flip_bar && effect == Effect::Comet;
-                paint(pixels, |position| {
-                    let pos = bar_pos(position, flip);
-                    let distance = pos.abs_diff(head);
-                    let val = intensity.saturating_sub(distance.saturating_mul(fade));
-                    if red_only {
-                        [val, 0, 0]
+                        0
+                    };
+                    (hue, val)
+                }
+                Effect::KnightRider
+                | Effect::Comet
+                | Effect::RainbowScan
+                | Effect::PersonalScan => {
+                    let is_comet = effect == Effect::Comet;
+                    let head = if is_comet {
+                        rem_by_10(phase >> 3)
                     } else {
-                        hsv_to_rgb(scan_hue, val)
-                    }
-                });
-            }
-            Effect::Fire => {
-                self.next_random();
-                let flicker = self.random.to_le_bytes()[0] & 31;
-                paint(pixels, |position| {
-                    let heat = intensity
-                        .saturating_sub(position.saturating_mul(12))
-                        .saturating_add(flicker)
-                        .min(intensity);
-                    [heat, scale_u8(heat, 72), 0]
-                });
-            }
-            Effect::Rainbow | Effect::RainbowMirror | Effect::RainbowBar | Effect::Scroll120 => {
-                let mirror = effect == Effect::RainbowMirror;
-                let flip =
-                    flip_bar && (effect == Effect::RainbowBar || effect == Effect::Scroll120);
-                let step = if mirror { 51 } else { 25 };
-                let is_scroll = effect == Effect::Scroll120;
-                paint(pixels, |position| {
+                        let raw = rem_by_18(phase >> 3);
+                        if raw >= 10 { 18 - raw } else { raw }
+                    };
+                    let fade = if is_comet { 48 } else { 44 };
+                    let scan_hue = match effect {
+                        Effect::KnightRider => HUE_RED,
+                        Effect::RainbowScan => phase,
+                        _ => hue,
+                    };
+                    let pos = bar_pos(position, flip_bar && is_comet);
+                    let val = intensity.saturating_sub(pos.abs_diff(head).saturating_mul(fade));
+                    (scan_hue, val)
+                }
+                Effect::Rainbow
+                | Effect::RainbowMirror
+                | Effect::RainbowBar
+                | Effect::Scroll120 => {
+                    let mirror = effect == Effect::RainbowMirror;
+                    let flip =
+                        flip_bar && (effect == Effect::RainbowBar || effect == Effect::Scroll120);
                     let pos = if mirror {
                         center_dist(position)
                     } else {
                         bar_pos(position, flip)
                     };
+                    let step = if mirror { 51 } else { 25 };
                     let local = phase.wrapping_add(pos.wrapping_mul(step));
-                    let pixel_hue = if is_scroll {
+                    let pixel_hue = if effect == Effect::Scroll120 {
                         hue.wrapping_add(scale_u8(85, tri_wave(local)))
                     } else {
                         local
                     };
-                    hsv_to_rgb(pixel_hue, intensity)
-                });
-            }
-            Effect::Expand | Effect::Implode => {
-                let radius = rem_by_6(phase >> 4);
-                let solid = hsv_to_rgb(hue, intensity);
-                paint(pixels, |position| {
-                    let distance = center_dist(position);
-                    let lit = if effect == Effect::Expand {
-                        distance <= radius
-                    } else {
-                        distance >= radius
-                    };
-                    if lit { solid } else { [0; 3] }
-                });
-            }
-            Effect::Sparkle => {
-                self.next_random();
-                let random = self.random.to_le_bytes()[0];
-                let solid = hsv_to_rgb(hue, intensity);
-                paint(pixels, |position| {
-                    if random.wrapping_add(position.wrapping_mul(29)) & 7 == 0 {
-                        solid
-                    } else {
-                        [0; 3]
-                    }
-                });
-            }
-            Effect::Police => paint(pixels, |position| {
-                if (position + (phase >> 4)) & 1 == 0 {
-                    [intensity, 0, 0]
-                } else {
-                    [0, 0, intensity]
+                    (pixel_hue, intensity)
                 }
-            }),
-            Effect::TheFuzz => {
-                let slot = (phase >> 2) & 0x0f;
-                let on = (slot & 1) == 0;
-                let right = slot >= 8;
-                paint(pixels, |position| {
-                    if on && (position >= 5) == right {
-                        if right {
-                            [0, 0, intensity]
-                        } else {
-                            [intensity, 0, 0]
-                        }
+                Effect::Expand | Effect::Implode => {
+                    let radius = rem_by_6(phase >> 4);
+                    let dist = center_dist(position);
+                    let lit = if effect == Effect::Expand {
+                        dist <= radius
                     } else {
-                        [0; 3]
-                    }
-                });
-            }
-            Effect::Wave | Effect::ComplementaryWave => {
-                let comp = effect == Effect::ComplementaryWave;
-                let step = if comp { 32 } else { 21 };
-                paint(pixels, |position| {
+                        dist >= radius
+                    };
+                    (hue, if lit { intensity } else { 0 })
+                }
+                Effect::Sparkle => (
+                    hue,
+                    if random.wrapping_add(position.wrapping_mul(29)) & 7 == 0 {
+                        intensity
+                    } else {
+                        0
+                    },
+                ),
+                Effect::Police => (
+                    if (position + (phase >> 4)) & 1 == 0 {
+                        HUE_RED
+                    } else {
+                        HUE_BLUE
+                    },
+                    intensity,
+                ),
+                Effect::TheFuzz => {
+                    let slot = (phase >> 2) & 0x0f;
+                    let right = slot >= 8;
+                    (
+                        if right { HUE_BLUE } else { HUE_RED },
+                        if (slot & 1) == 0 && (position >= 5) == right {
+                            intensity
+                        } else {
+                            0
+                        },
+                    )
+                }
+                Effect::Wave | Effect::ComplementaryWave => {
+                    let comp = effect == Effect::ComplementaryWave;
                     let second = comp && position >= 5;
                     let dist = if comp {
                         center_dist(position)
                     } else {
                         position
                     };
+                    let step = if comp { 32 } else { 21 };
                     let local = phase.wrapping_add(dist.wrapping_mul(step));
                     let wave_phase = if second {
                         local.wrapping_add(128)
@@ -386,9 +395,10 @@ impl Animator {
                         local
                     };
                     let pixel_hue = if second { hue.wrapping_add(128) } else { hue };
-                    hsv_to_rgb(pixel_hue, scale_u8(tri_wave(wave_phase), intensity))
-                });
-            }
+                    (pixel_hue, scale_u8(tri_wave(wave_phase), intensity))
+                }
+            };
+            *pixel = hsv_to_rgb(pixel_hue, pixel_val);
         }
     }
 

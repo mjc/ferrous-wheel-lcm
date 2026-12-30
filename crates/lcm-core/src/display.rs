@@ -447,6 +447,7 @@ impl Display {
     /// Paint the status bar with explicit brightness, optional duty-gauge
     /// suppression, optional personal-color footpads, and optional ALCM
     /// slow-riding battery display (`20 < |erpm| < 2000` while riding).
+    #[inline(never)]
     pub fn status_bar_with_options(
         percent: Percent,
         t: &Telemetry,

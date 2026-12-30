@@ -47,7 +47,6 @@ fn all_tone_patterns_match_alcm_at_20ms_per_bit() {
     let cases = [
         (ToneId::Ack, 0xC000, 16, false),
         (ToneId::Nack, 0xCC00, 16, false),
-        (ToneId::Boot, 0xF300, 16, false),
         (ToneId::MuteOn, 0xF000, 16, false),
         (ToneId::MuteOff, 0x8F00, 16, false),
         (ToneId::LockInhibited, 0xAA00, 16, false),
@@ -75,18 +74,12 @@ fn all_tone_patterns_match_alcm_at_20ms_per_bit() {
 }
 
 #[test]
-fn nack_and_boot_have_expected_pulses() {
+fn nack_has_expected_pulses() {
     let nack = capture_tone(ToneId::Nack, 16, false, false);
     assert_eq!(&nack[0..4], [true; 4].as_slice());
     assert_eq!(&nack[4..8], [false; 4].as_slice());
     assert_eq!(&nack[8..12], [true; 4].as_slice());
     assert_eq!(&nack[12..32], [false; 20].as_slice());
-
-    let boot = capture_tone(ToneId::Boot, 16, false, false);
-    assert_eq!(&boot[0..8], [true; 8].as_slice());
-    assert_eq!(&boot[8..12], [false; 4].as_slice());
-    assert_eq!(&boot[12..16], [true; 4].as_slice());
-    assert_eq!(&boot[16..32], [false; 16].as_slice());
 }
 
 #[test]

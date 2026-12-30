@@ -113,11 +113,11 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
 
     click_sequence(&mut app, &mut p, 4);
     assert!(app.menu.is_active());
-    // Pressing one footpad while stationary must keep the menu open and edit the value.
-    let preset_before = app.store.prefs.headlight_preset;
+    // Pressing left footpad while stationary must keep the menu open and edit headlight brightness.
+    let hl_before = app.store.prefs.headlight_brightness.get();
     p.reply = Some(refloat_frame(
         lcm_core::RefloatState::FaultStartup,
-        FootpadState::Right,
+        FootpadState::Left,
         0,
         600,
         None,
@@ -125,7 +125,7 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
     ));
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert!(app.menu.is_active());
-    assert_eq!(app.store.prefs.headlight_preset, preset_before.next());
+    assert_eq!(app.store.prefs.headlight_brightness.get(), hl_before - 5);
     p.reply = Some(parked_frame());
     click_sequence(&mut app, &mut p, 4);
     assert!(!app.menu.is_active());

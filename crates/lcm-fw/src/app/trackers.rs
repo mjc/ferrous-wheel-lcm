@@ -296,6 +296,10 @@ impl TelemetryTracker {
         self.current
     }
 
+    pub(super) const fn current_ref(&self) -> Option<&Telemetry> {
+        self.current.as_ref()
+    }
+
     pub(super) const fn fresh_current(&self) -> Option<Telemetry> {
         match self.freshness {
             SampleFreshness::Fresh(_) => self.current,
@@ -361,6 +365,7 @@ impl TelemetryTracker {
 
     /// Ingest one non-IMU poll payload (with local ADC footpad fallback for
     /// generic VESC replies), returning shutdown evidence.
+    #[inline(never)]
     pub(super) fn observe_poll_with_adc(
         &mut self,
         payload: Option<&[u8]>,

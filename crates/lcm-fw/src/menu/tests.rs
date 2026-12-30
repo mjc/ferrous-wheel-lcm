@@ -1,5 +1,5 @@
 use super::*;
-use lcm_core::{anim::Effect, prefs::HeadlightPreset};
+use lcm_core::anim::Effect;
 
 fn parked(dt_ms: u16) -> MenuInput {
     MenuInput {
@@ -10,13 +10,8 @@ fn parked(dt_ms: u16) -> MenuInput {
 }
 
 fn open_menu(m: &mut SettingsMenu, p: &mut Preferences) -> MenuOutcome {
-    m.update(
-        p,
-        MenuInput {
-            next_category: true,
-            ..parked(20)
-        },
-    )
+    let _ = m.open(FootpadState::None);
+    m.update(p, parked(20))
 }
 
 fn step_to(m: &mut SettingsMenu, p: &mut Preferences, target: MenuCategory) -> MenuOutcome {
@@ -59,9 +54,9 @@ fn requires_parked_and_opens_with_enter_feedback_and_flash() {
     assert_eq!(
         out.status,
         MenuStatus::Open {
-            category: MenuCategory::HeadlightPreset,
+            category: MenuCategory::HeadlightBrightness,
             preview: MenuPreview::CategoryFlash {
-                category: MenuCategory::HeadlightPreset,
+                category: MenuCategory::HeadlightBrightness,
             },
         }
     );
@@ -74,9 +69,9 @@ fn requires_parked_and_opens_with_enter_feedback_and_flash() {
     assert_eq!(
         first.status,
         MenuStatus::Open {
-            category: MenuCategory::HeadlightPreset,
+            category: MenuCategory::HeadlightBrightness,
             preview: MenuPreview::CategoryFlash {
-                category: MenuCategory::HeadlightPreset,
+                category: MenuCategory::HeadlightBrightness,
             },
         }
     );
@@ -85,10 +80,9 @@ fn requires_parked_and_opens_with_enter_feedback_and_flash() {
 }
 
 #[test]
-fn all_13_categories_wrap_forward_and_backward() {
-    let mut cat = MenuCategory::HeadlightPreset;
+fn all_12_categories_wrap_forward_and_backward() {
+    let mut cat = MenuCategory::HeadlightBrightness;
     let expected = [
-        MenuCategory::HeadlightPreset,
         MenuCategory::HeadlightBrightness,
         MenuCategory::StatusBrightness,
         MenuCategory::BootAnim,
@@ -111,7 +105,7 @@ fn all_13_categories_wrap_forward_and_backward() {
         assert_eq!(cat.prev().next(), cat);
         cat = cat.next();
     }
-    assert_eq!(cat, MenuCategory::HeadlightPreset);
+    assert_eq!(cat, MenuCategory::HeadlightBrightness);
 
     // Verify backwards button-only navigation through the menu.
     let mut m = SettingsMenu::new();
@@ -469,14 +463,8 @@ fn exit_request_unsafe_motion_and_15s_timeout_close_menu() {
 }
 
 #[test]
-fn preset_and_effect_cycles_wrap_cleanly() {
+fn effect_cycles_wrap_cleanly() {
     let mut p = Preferences::defaults();
-    p.headlight_preset = HeadlightPreset::Dim;
-    assert!(adjust(&mut p, MenuCategory::HeadlightPreset, true));
-    assert_eq!(p.headlight_preset, HeadlightPreset::Full);
-    assert!(adjust(&mut p, MenuCategory::HeadlightPreset, false));
-    assert_eq!(p.headlight_preset, HeadlightPreset::Dim);
-
     p.set_animation(AnimSlot::Shutdown, Effect::PersonalScan);
     assert!(adjust(&mut p, MenuCategory::ShutdownAnim, true));
     assert_eq!(p.animation(AnimSlot::Shutdown), Effect::Off);

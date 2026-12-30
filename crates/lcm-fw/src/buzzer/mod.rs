@@ -28,30 +28,27 @@ pub enum ToneId {
     Ack = 0,
     /// Double-blip rejection / unrecognized click (`0xCC00`).
     Nack = 1,
-    /// Startup chirp (`0xF300`).
-    Boot = 2,
     /// Mute enabled confirmation (`0xF000`).
-    MuteOn = 3,
+    MuteOn = 2,
     /// Mute disabled confirmation (`0x8F00`).
-    MuteOff = 4,
+    MuteOff = 3,
     /// Lock action inhibited (`0xAA00`).
-    LockInhibited = 5,
+    LockInhibited = 4,
     /// Menu navigation tick (`0x8000`, 4 bits).
-    MenuTick = 6,
+    MenuTick = 5,
     /// Menu selection confirmation (`0xCC00`, 8 bits).
-    MenuConfirm = 7,
+    MenuConfirm = 6,
     /// Critical factory reset warning melody (`0xF3CF`).
-    FactoryReset = 8,
+    FactoryReset = 7,
     /// Critical repeating fault warning (`0xAAAF`).
-    Fault = 9,
+    Fault = 8,
     /// Critical shutdown warning melody (`0xF0F0`).
-    Shutdown = 10,
+    Shutdown = 9,
 }
 
-const PATTERN_BITS: [u16; 11] = [
+const PATTERN_BITS: [u16; 10] = [
     0xC000, // Ack
     0xCC00, // Nack
-    0xF300, // Boot
     0xF000, // MuteOn
     0x8F00, // MuteOff
     0xAA00, // LockInhibited
@@ -62,10 +59,9 @@ const PATTERN_BITS: [u16; 11] = [
     0xF0F0, // Shutdown
 ];
 
-const PATTERN_META: [u8; 11] = [
+const PATTERN_META: [u8; 10] = [
     16,                 // Ack
     16,                 // Nack
-    16,                 // Boot
     16,                 // MuteOn
     16,                 // MuteOff
     16,                 // LockInhibited
@@ -80,15 +76,14 @@ const fn tone_index(id: ToneId) -> usize {
     match id {
         ToneId::Ack => 0,
         ToneId::Nack => 1,
-        ToneId::Boot => 2,
-        ToneId::MuteOn => 3,
-        ToneId::MuteOff => 4,
-        ToneId::LockInhibited => 5,
-        ToneId::MenuTick => 6,
-        ToneId::MenuConfirm => 7,
-        ToneId::FactoryReset => 8,
-        ToneId::Fault => 9,
-        ToneId::Shutdown => 10,
+        ToneId::MuteOn => 2,
+        ToneId::MuteOff => 3,
+        ToneId::LockInhibited => 4,
+        ToneId::MenuTick => 5,
+        ToneId::MenuConfirm => 6,
+        ToneId::FactoryReset => 7,
+        ToneId::Fault => 8,
+        ToneId::Shutdown => 9,
     }
 }
 

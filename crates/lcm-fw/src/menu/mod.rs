@@ -45,63 +45,60 @@ pub enum AdjustDir {
 }
 
 /// Settings entry selected by the current menu cursor.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MenuCategory {
-    /// Cycle the headlight preset.
+    /// Adjust headlight brightness in 5% steps (unified with headlight presets).
     #[default]
-    HeadlightPreset,
-    /// Adjust manual headlight brightness in 5% steps.
-    HeadlightBrightness,
+    HeadlightBrightness = 0,
     /// Adjust status LED brightness in 5% steps.
-    StatusBrightness,
+    StatusBrightness = 1,
     /// Cycle the boot animation.
-    BootAnim,
+    BootAnim = 2,
     /// Cycle the idle animation.
-    IdleAnim,
+    IdleAnim = 3,
     /// Cycle the riding animation.
-    RideAnim,
+    RideAnim = 4,
     /// Cycle the doze animation.
-    DozeAnim,
+    DozeAnim = 5,
     /// Cycle the shutdown animation.
-    ShutdownAnim,
+    ShutdownAnim = 6,
     /// Sweep the personal color hue by +8/-8.
-    PersonalColor,
+    PersonalColor = 7,
     /// Enable or disable duty alerts.
-    DutyAlerts,
+    DutyAlerts = 8,
     /// Enable or disable idle shutdown timeout.
-    IdleTimeout,
+    IdleTimeout = 9,
     /// Enable or disable audible buzzer feedback.
-    EnableBeep,
+    EnableBeep = 10,
     /// Enable or disable the status LED strip.
-    EnableStatusLeds,
+    EnableStatusLeds = 11,
 }
 
 impl MenuCategory {
     /// Total number of menu categories.
-    pub const COUNT: u8 = 13;
+    pub const COUNT: u8 = 12;
 
     /// Stable 0-based category index used by the status-bar menu renderer.
     #[must_use]
     pub const fn index(self) -> u8 {
         match self {
-            Self::HeadlightPreset => 0,
-            Self::HeadlightBrightness => 1,
-            Self::StatusBrightness => 2,
-            Self::BootAnim => 3,
-            Self::IdleAnim => 4,
-            Self::RideAnim => 5,
-            Self::DozeAnim => 6,
-            Self::ShutdownAnim => 7,
-            Self::PersonalColor => 8,
-            Self::DutyAlerts => 9,
-            Self::IdleTimeout => 10,
-            Self::EnableBeep => 11,
-            Self::EnableStatusLeds => 12,
+            Self::HeadlightBrightness => 0,
+            Self::StatusBrightness => 1,
+            Self::BootAnim => 2,
+            Self::IdleAnim => 3,
+            Self::RideAnim => 4,
+            Self::DozeAnim => 5,
+            Self::ShutdownAnim => 6,
+            Self::PersonalColor => 7,
+            Self::DutyAlerts => 8,
+            Self::IdleTimeout => 9,
+            Self::EnableBeep => 10,
+            Self::EnableStatusLeds => 11,
         }
     }
 
-    const ALL: [Self; 13] = [
-        Self::HeadlightPreset,
+    const ALL: [Self; 12] = [
         Self::HeadlightBrightness,
         Self::StatusBrightness,
         Self::BootAnim,
@@ -123,7 +120,7 @@ impl MenuCategory {
         if pos < Self::ALL.len() {
             Self::ALL[pos]
         } else {
-            Self::HeadlightPreset
+            Self::HeadlightBrightness
         }
     }
 
@@ -134,7 +131,7 @@ impl MenuCategory {
         Self::from_index(if idx + 1 >= Self::COUNT { 0 } else { idx + 1 })
     }
 
-    /// Step back to the previous category, wrapping before [`Self::HeadlightPreset`].
+    /// Step back to the previous category, wrapping before [`Self::HeadlightBrightness`].
     #[must_use]
     pub const fn prev(self) -> Self {
         let idx = self.index();
@@ -148,8 +145,7 @@ impl MenuCategory {
             Self::RideAnim => Some(AnimSlot::Ride),
             Self::DozeAnim => Some(AnimSlot::Doze),
             Self::ShutdownAnim => Some(AnimSlot::Shutdown),
-            Self::HeadlightPreset
-            | Self::HeadlightBrightness
+            Self::HeadlightBrightness
             | Self::StatusBrightness
             | Self::PersonalColor
             | Self::DutyAlerts
@@ -160,20 +156,13 @@ impl MenuCategory {
     }
 
     const fn repeat_interval_ms(self) -> Option<u16> {
-        match self {
-            Self::HeadlightBrightness | Self::StatusBrightness | Self::PersonalColor => {
-                Some(CONTINUOUS_REPEAT_MS)
-            }
-            Self::BootAnim
-            | Self::IdleAnim
-            | Self::RideAnim
-            | Self::DozeAnim
-            | Self::ShutdownAnim => Some(ANIM_REPEAT_MS),
-            Self::HeadlightPreset
-            | Self::DutyAlerts
-            | Self::IdleTimeout
-            | Self::EnableBeep
-            | Self::EnableStatusLeds => None,
+        let idx = self.index();
+        if idx <= 1 || idx == 7 {
+            Some(CONTINUOUS_REPEAT_MS)
+        } else if idx <= 6 {
+            Some(ANIM_REPEAT_MS)
+        } else {
+            None
         }
     }
 }
@@ -319,7 +308,7 @@ impl SettingsMenu {
     pub const fn new() -> Self {
         Self {
             open: false,
-            category: MenuCategory::HeadlightPreset,
+            category: MenuCategory::HeadlightBrightness,
             idle_ms: 0,
             flash_ms: 0,
             hold_ms: 0,
@@ -340,7 +329,7 @@ impl SettingsMenu {
     /// call so callers invoking `open()` followed by `update()` never drop the enter cue.
     pub fn open(&mut self, pads: FootpadState) -> MenuFeedback {
         self.open = true;
-        self.category = MenuCategory::HeadlightPreset;
+        self.category = MenuCategory::HeadlightBrightness;
         self.idle_ms = 0;
         self.flash_ms = CATEGORY_FLASH_MS;
         self.hold_ms = 0;
@@ -355,29 +344,19 @@ impl SettingsMenu {
     }
 
     /// Update menu state and mutate validated persistent preferences directly.
+    #[inline(never)]
     pub fn update(&mut self, prefs: &mut Preferences, input: MenuInput) -> MenuOutcome {
+        if !self.open {
+            return MenuOutcome::default();
+        }
         let Some(pads) = input.stationary_pads else {
-            let was_open = self.open;
             self.open = false;
             return MenuOutcome {
                 status: MenuStatus::Closed,
                 dirty: false,
-                feedback: if was_open {
-                    Some(MenuFeedback::Exit)
-                } else {
-                    None
-                },
+                feedback: Some(MenuFeedback::Exit),
             };
         };
-
-        if !self.open {
-            if input.next_category {
-                let _ = self.open(pads);
-                self.enter_pending = false;
-                return self.outcome(false, Some(MenuFeedback::Enter), prefs);
-            }
-            return MenuOutcome::default();
-        }
 
         if input.exit_requested {
             self.open = false;
@@ -497,7 +476,6 @@ fn preview(p: &Preferences, c: MenuCategory, flash_ms: u16) -> MenuPreview {
         return MenuPreview::Animation(p.animation(slot));
     }
     match c {
-        MenuCategory::HeadlightPreset => MenuPreview::HeadlightLevel(p.headlight_preset.percent()),
         MenuCategory::HeadlightBrightness => MenuPreview::HeadlightLevel(p.headlight_brightness),
         MenuCategory::StatusBrightness => MenuPreview::StatusBrightness(p.status_brightness),
         MenuCategory::PersonalColor => MenuPreview::PersonalColor(p.personal_color_hue),
@@ -520,7 +498,6 @@ fn value(p: &Preferences, c: MenuCategory) -> Percent {
         return clamp_percent(p.animation(slot).id());
     }
     match c {
-        MenuCategory::HeadlightPreset => p.headlight_preset.percent(),
         MenuCategory::HeadlightBrightness => p.headlight_brightness,
         MenuCategory::StatusBrightness => p.status_brightness,
         MenuCategory::PersonalColor => hue_to_percent(p.personal_color_hue),
@@ -549,23 +526,15 @@ fn adjust(p: &mut Preferences, c: MenuCategory, increment: bool) -> bool {
         return next != current;
     }
     match c {
-        MenuCategory::HeadlightPreset => {
-            let prev = p.headlight_preset;
-            let next = if increment { prev.next() } else { prev.prev() };
-            p.headlight_preset = next;
-            next != prev
-        }
-        MenuCategory::HeadlightBrightness => {
-            let prev = p.headlight_brightness;
-            let next = step_percent(prev, increment, BRIGHTNESS_STEP);
-            p.headlight_brightness = next;
-            next != prev
-        }
-        MenuCategory::StatusBrightness => {
-            let prev = p.status_brightness;
-            let next = step_percent(prev, increment, BRIGHTNESS_STEP);
-            p.status_brightness = next;
-            next != prev
+        MenuCategory::HeadlightBrightness | MenuCategory::StatusBrightness => {
+            let slot = if c == MenuCategory::HeadlightBrightness {
+                &mut p.headlight_brightness
+            } else {
+                &mut p.status_brightness
+            };
+            let prev = *slot;
+            *slot = step_percent(prev, increment, BRIGHTNESS_STEP);
+            *slot != prev
         }
         MenuCategory::PersonalColor => {
             p.personal_color_hue =

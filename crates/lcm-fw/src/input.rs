@@ -89,6 +89,7 @@ impl GestureRecognizer {
 
     /// Sample the normalized raw button level at 1 kHz (1 ms cadence) with
     /// [`DEBOUNCE_MS`] debounce, [`INTER_CLICK_MS`] click gap, and [`HOLD_MS`] hold detection.
+    #[inline(never)]
     pub fn sample_ms(&mut self, raw_pressed: bool) -> GestureSample {
         let prev_pressed = self.debounced_pressed;
         if raw_pressed == self.debounced_pressed {
