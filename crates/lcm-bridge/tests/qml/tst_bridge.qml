@@ -31,7 +31,8 @@ TestCase {
     function status(n, frame) {
         return [1, 1, 0,0,0,0, 0,0,0,0, n,0,0,0, frame.length].concat(frame)
     }
-    function firmware() {
+    function firmware(appVersion) {
+        if (appVersion === undefined) appVersion = 19
         var file = new Uint8Array(13824)
         var view = new DataView(file.buffer)
         var base = 0x08000a00
@@ -41,7 +42,7 @@ TestCase {
         var manifest = 13696
         file.set([80,86,65,80,80,48,48,51], manifest)
         view.setUint32(manifest + 8, base, true)
-        view.setUint32(manifest + 12, 19, true)
+        view.setUint32(manifest + 12, appVersion, true)
         view.setUint32(manifest + 16, 256, true)
         var sum = ui.crc(file, manifest, manifest + 20, 0)
         sum = ui.crc(file, 0, manifest, sum)
@@ -394,6 +395,298 @@ TestCase {
         VescIf.connected = false
         VescIf.portConnectedChanged()
         verify(!hero.rideLoaded && !hero.rideRunning && !hero.finishMode)
+        visible = false
+    }
+
+    function test_versionLabelFormatting() {
+        compare(ui.formatVersion(1), "v1")
+        compare(ui.formatVersion(2), "v0.2")
+        compare(ui.formatVersion(19), "v19")
+
+        var installBtn = findChild(ui, "installOrCancel")
+        var confirmBtn = findChild(ui, "chooseOrConfirm")
+        var statusLabel = findChild(ui, "selectionStatus")
+
+        // Bundled firmware ID 2 renders as v0.2 across filename, buttons, and completion.
+        request(1)
+        reply(status(1, poll))
+        compare(Array.from(request(0x36)), [0x36])
+        reply([0x36, 1, 2, 0, 0, 0])
+        verify(ui.useEmbedded)
+        compare(ui.version, 2)
+        compare(ui.filename, "Universal LCM v0.2 (bundled)")
+        compare(installBtn.text, "Install v0.2…")
+        ui.confirming = true
+        compare(confirmBtn.text, "Install v0.2")
+        ui.startUpload()
+        compare(Array.from(request(0x33)), [0x33])
+        reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        compare(Array.from(request(0x36)), [0x36, 1])
+        reply([0x36, 0])
+        compare(Array.from(request(0x33)), [0x33])
+        reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+        ui.enterRecovery()
+        request(0x34); reply([0x34, 0])
+        request(0x33); reply([0x33, 4, 108, 107, 1, 0, 0, 0, 2, 0, 0, 0])
+        verify(ui.writeConfirmed)
+        compare(ui.lastCommit, "v0.2")
+        compare(statusLabel.text, "Written to v0.2")
+
+        // File-selected firmware ID 2 uses v0.2 and still enforces raw integer version checks.
+        VescIf.connected = false; VescIf.portConnectedChanged()
+        VescIf.connected = true; VescIf.portConnectedChanged()
+        choose(firmware(2))
+        compare(ui.version, 2)
+        compare(installBtn.text, "Install v0.2…")
+        ui.bridgeReady = true
+        ui.confirming = true
+        compare(confirmBtn.text, "Install v0.2")
+        ui.confirming = false
+        ui.phase = "waiting"
+        ui.deadline = Date.now() + 5000
+        request(0x33)
+        reply([0x33, 4, 108, 107, 1, 0, 0, 0, 1, 0, 0, 0])
+        verify(ui.failed && !ui.writeConfirmed)
+
+        // Other IDs keep their existing formatting.
+        choose(firmware(19))
+        compare(ui.version, 19)
+        compare(installBtn.text, "Install v19…")
+        ui.confirming = true
+        compare(confirmBtn.text, "Install v19")
+    }
+
+    function test_demoModeOfflineScrubAndExit() {
+        visible = true
+        ui.visible = true
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+
+        var hero = findChild(ui, "trailHero")
+        var toggle = findChild(ui, "demoToggle")
+        var badge = findChild(ui, "demoBadge")
+        var panel = findChild(ui, "demoPanel")
+        var slider = findChild(ui, "demoSlider")
+        var label = findChild(ui, "demoProgressLabel")
+
+        verify(hero && toggle && badge && panel && slider && label)
+        tryVerify(function() { return toggle.visible && toggle.enabled && toggle.width > 0 })
+        compare(toggle.text, "Demo")
+        verify(toggle.mapToItem(ui, toggle.width, 0).x <= ui.width)
+        verify(!panel.visible && !badge.visible && !hero.rideLoaded && !hero.scrubbing)
+
+        // Enter demo mode while offline on a compact 320x480 screen.
+        mouseClick(toggle)
+        tryVerify(function() {
+            return ui.demoMode && panel.visible && panel.height > 0 && slider.width > 0
+                && hero.rideLoaded && hero.rideRunning
+                && panel.mapToItem(ui, 0, 0).y >= hero.mapToItem(ui, 0, hero.height).y
+        })
+        compare(toggle.text, "Exit demo")
+        verify(badge.visible && hero.scrubbing)
+        verify(panel.mapToItem(ui, 0, panel.height).y <= ui.height)
+        verify(toggle.mapToItem(ui, 0, toggle.height).y <= ui.height)
+        compare(slider.from, 0)
+        compare(slider.to, 108)
+        compare(label.text, "0 / 108")
+
+        var sunsetSky = findChild(hero, "sunsetSky")
+        var nightSky = findChild(hero, "nightSky")
+        var dawnSky = findChild(hero, "dawnSky")
+        verify(sunsetSky && nightSky && dawnSky)
+        var leds = []
+        for (var i = 0; i < 10; ++i) {
+            var led = findChild(hero, "progressLed" + i)
+            verify(led, "missing progressLed" + i)
+            leds.push(led)
+        }
+
+        // Endpoint 0: sunset, all LEDs off.
+        compare(sunsetSky.opacity, 1)
+        compare(nightSky.opacity, 0)
+        compare(dawnSky.opacity, 0)
+        for (i = 0; i < 10; ++i) {
+            compare(leds[i].cyanOpacity, 0)
+            compare(leds[i].greenOpacity, 0)
+        }
+
+        // Scrub forward to 54: night sky, first 5 LEDs lit cyan, none green.
+        slider.value = 54
+        compare(ui.demoPage, 54)
+        compare(label.text, "54 / 108")
+        compare(nightSky.opacity, 1)
+        for (i = 0; i < 5; ++i) {
+            compare(leds[i].cyanOpacity, 1)
+            compare(leds[i].greenOpacity, 0)
+        }
+        for (i = 5; i < 10; ++i) {
+            compare(leds[i].cyanOpacity, 0)
+            compare(leds[i].greenOpacity, 0)
+        }
+
+        // Endpoint 108: dawn sky, all 10 LEDs lit cyan, no green fake-completion sweep.
+        slider.value = 108
+        compare(ui.demoPage, 108)
+        compare(label.text, "108 / 108")
+        compare(dawnSky.opacity, 1)
+        compare(nightSky.opacity, 0)
+        for (i = 0; i < 10; ++i) {
+            compare(leds[i].cyanOpacity, 1)
+            compare(leds[i].greenOpacity, 0)
+        }
+        verify(!ui.writeConfirmed)
+        compare(ui.lastCommit, "")
+        compare(ui.phase, "idle")
+        compare(ui.updateState, 0)
+        compare(ui.pagesSent, 0)
+
+        // Scrub backward to 27, then back to 0.
+        slider.value = 27
+        compare(ui.demoPage, 27)
+        compare(label.text, "27 / 108")
+        compare(leds[0].cyanOpacity, 1)
+        compare(leds[1].cyanOpacity, 1)
+        verify(leds[2].cyanOpacity > 0)
+        for (i = 3; i < 10; ++i) compare(leds[i].cyanOpacity, 0)
+        for (i = 0; i < 10; ++i) compare(leds[i].greenOpacity, 0)
+
+        slider.value = 0
+        compare(ui.demoPage, 0)
+        compare(label.text, "0 / 108")
+        compare(sunsetSky.opacity, 1)
+        compare(dawnSky.opacity, 0)
+        for (i = 0; i < 10; ++i) {
+            compare(leds[i].cyanOpacity, 0)
+            compare(leds[i].greenOpacity, 0)
+        }
+
+        // Pointer click and keyboard arrows scrub slider cleanly.
+        mouseClick(slider, slider.width - 10, slider.height / 2)
+        compare(ui.demoPage, 108)
+        compare(label.text, "108 / 108")
+        mouseClick(slider, slider.width / 2, slider.height / 2)
+        compare(ui.demoPage, 54)
+        compare(label.text, "54 / 108")
+        mouseClick(slider, 10, slider.height / 2)
+        compare(ui.demoPage, 0)
+        slider.forceActiveFocus()
+        keyClick(Qt.Key_Right)
+        compare(ui.demoPage, 1)
+        keyClick(Qt.Key_Left)
+        compare(ui.demoPage, 0)
+
+        // Manual tick while in demo sends zero commands.
+        ui.tick(Date.now())
+        compare(VescIf.sent.length, 0)
+
+        // Leave demo cleanly back to idle sunset.
+        mouseClick(toggle)
+        tryVerify(function() { return !ui.demoMode && !panel.visible && !hero.rideLoaded })
+        compare(toggle.text, "Demo")
+        compare(ui.demoPage, 0)
+        verify(!badge.visible && !hero.rideRunning && !hero.finishMode)
+        compare(VescIf.sent.length, 0)
+        visible = false
+    }
+
+    function test_demoModeIsolationAndGuards() {
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        ui.bridgeReady = true
+        choose(firmware(2))
+        var hero = findChild(ui, "trailHero")
+        var toggle = findChild(ui, "demoToggle")
+        var changeBtn = findChild(ui, "changeFirmware")
+        var installBtn = findChild(ui, "installOrCancel")
+        var confirmBtn = findChild(ui, "chooseOrConfirm")
+        var originalImage = ui.image
+
+        // Cannot enter demo while confirming, busy, or with an active bridge transfer.
+        ui.confirming = true
+        ui.enterDemo()
+        verify(!ui.demoMode && !toggle.visible)
+        ui.confirming = false
+
+        ui.bridgeTxState = 2
+        ui.enterDemo()
+        verify(!ui.demoMode && !toggle.visible)
+        ui.bridgeTxState = 0
+
+        ui.phase = "waiting"
+        ui.deadline = Date.now() + 5000
+        ui.enterDemo()
+        verify(!ui.demoMode && !toggle.visible)
+        ui.phase = "idle"
+
+        // Enter demo with a real firmware selected: selection stays untouched and real actions are blocked.
+        ui.enterDemo()
+        verify(ui.demoMode)
+        verify(!changeBtn.visible && !installBtn.visible && !confirmBtn.visible)
+        tryVerify(function() { return hero.rideLoaded })
+
+        ui.setDemoPage(999)
+        compare(ui.demoPage, 108)
+        ui.setDemoPage(-5)
+        compare(ui.demoPage, 0)
+        ui.setDemoPage(72)
+        compare(ui.demoPage, 72)
+
+        // Attempt to override selection or trigger hardware/update commands in demo.
+        ui.openImage("file:///tmp/other.lcm")
+        verify(ui.image === originalImage)
+        compare(ui.filename, "test.lcm")
+        compare(ui.version, 2)
+
+        // In-flight idle poll reply received during demo clears pending without mutating selection.
+        ui.pending = 0x36
+        ui.sentAt = Date.now()
+        reply([0x36, 1, 1, 0, 0, 0])
+        compare(ui.pending, 0)
+        verify(!ui.useEmbedded && ui.image === originalImage && ui.version === 2)
+
+        ui.confirming = true
+        ui.startUpload()
+        compare(ui.phase, "idle")
+        ui.confirming = false
+
+        ui.bridgeTxState = 2
+        ui.watchBridge()
+        compare(ui.phase, "idle")
+        ui.clearBridge()
+        compare(ui.phase, "idle")
+        ui.bridgeTxState = 0
+
+        ui.enterRecovery()
+        compare(ui.phase, "idle")
+        ui.tick(Date.now())
+        compare(VescIf.sent.length, 0)
+        verify(!ui.writeConfirmed)
+        compare(ui.pagesSent, 0)
+        compare(ui.updateState, 0)
+
+        // Exit demo: normal update UI and selection are preserved.
+        ui.exitDemo()
+        verify(!ui.demoMode && !hero.rideLoaded && !hero.finishMode)
+        verify(ui.image === originalImage)
+        compare(ui.filename, "test.lcm")
+        compare(ui.version, 2)
+        tryVerify(function() { return changeBtn.visible && installBtn.visible })
+        compare(installBtn.text, "Install v0.2…")
+
+        // Entering and exiting demo after a completed real install preserves status without replaying finish.
+        ui.writeConfirmed = true
+        ui.lastCommit = "v0.2"
+        ui.updateState = 4
+        ui.pagesSent = 108
+        ui.enterDemo()
+        verify(ui.demoMode && !hero.completed)
+        tryVerify(function() { return hero.rideLoaded && hero.rideRunning })
+        ui.exitDemo()
+        verify(!hero.rideLoaded && !hero.rideRunning && !hero.finishMode)
+        verify(ui.writeConfirmed)
+        compare(ui.lastCommit, "v0.2")
+        compare(VescIf.sent.length, 0)
         visible = false
     }
 }
