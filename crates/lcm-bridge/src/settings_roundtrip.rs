@@ -129,14 +129,15 @@ impl Platform for Board {
 
 #[test]
 fn settings_readback_keeps_telemetry_fresh_across_refloat_probes() {
+    use lcm_protocol::settings::{GUARD_CAN_WRITE, GUARD_STATIONARY, GUARD_TELEMETRY_FRESH};
+    const PARKED: u8 = GUARD_CAN_WRITE | GUARD_STATIONARY | GUARD_TELEMETRY_FRESH;
+
     let mut board = Board::parked();
     let mut app = App::new(&mut board);
     board.advance(&mut app, 12);
     // One settings exchange per app poll spans two 49-slot fallback windows.
     // The bridge always returns cmd 51 after a settings response, even when
     // the preceding request took the place of a Refloat discovery reply.
-    use lcm_protocol::settings::{GUARD_CAN_WRITE, GUARD_STATIONARY, GUARD_TELEMETRY_FRESH};
-    const PARKED: u8 = GUARD_CAN_WRITE | GUARD_STATIONARY | GUARD_TELEMETRY_FRESH;
     for i in 0..102 {
         let read = board.transact(&mut app, &[0x40]);
         assert_eq!(
