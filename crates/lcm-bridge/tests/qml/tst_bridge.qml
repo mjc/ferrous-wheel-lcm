@@ -742,7 +742,7 @@ TestCase {
         request(0x40); reply([0x40, 0, 22])
         request(0x42); reply(settingsPollReply(5, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
         verify(ui.settingsUnsupported && !ui.settingsEditable)
-        verify(banner.text.indexOf("LCM v0.2") >= 0)
+        verify(banner.text.indexOf("LCM v0.0.2") >= 0)
         verify(!findChild(ui, "settingsControls").visible)
 
         // Timeout reports error cleanly.
@@ -872,24 +872,24 @@ TestCase {
 
     function test_versionLabelFormatting() {
         compare(ui.formatVersion(1), "v1")
-        compare(ui.formatVersion(2), "v0.2")
+        compare(ui.formatVersion(2), "v0.0.2")
         compare(ui.formatVersion(19), "v19")
 
         var installBtn = findChild(ui, "installOrCancel")
         var confirmBtn = findChild(ui, "chooseOrConfirm")
         var statusLabel = findChild(ui, "selectionStatus")
 
-        // Bundled firmware ID 2 renders as v0.2 across filename, buttons, and completion.
+        // Bundled firmware ID 2 renders as v0.0.2 across filename, buttons, and completion.
         request(1)
         reply(status(1, poll))
         compare(Array.from(request(0x36)), [0x36])
         reply([0x36, 1, 2, 0, 0, 0])
         verify(ui.useEmbedded)
         compare(ui.version, 2)
-        compare(ui.filename, "Universal LCM v0.2 (bundled)")
-        compare(installBtn.text, "Install v0.2")
+        compare(ui.filename, "Universal LCM v0.0.2 (bundled)")
+        compare(installBtn.text, "Install v0.0.2")
         ui.confirming = true
-        compare(confirmBtn.text, "Install v0.2")
+        compare(confirmBtn.text, "Install v0.0.2")
         compare(statusLabel.text, "Press install one more time to continue. Do not power the board off during install.")
         ui.startUpload()
         compare(Array.from(request(0x33)), [0x33])
@@ -901,26 +901,26 @@ TestCase {
         request(0x34); reply([0x34, 0])
         request(0x33); reply([0x33, 4, 108, 107, 1, 0, 0, 0, 2, 0, 0, 0])
         verify(ui.writeConfirmed)
-        compare(ui.lastCommit, "v0.2")
-        compare(statusLabel.text, "Installed v0.2")
+        compare(ui.lastCommit, "v0.0.2")
+        compare(statusLabel.text, "Installed v0.0.2")
         var installedStatus = findChild(ui, "installedStatus")
         var moreBtn = findChild(ui, "changeFirmware")
         visible = true
         ui.visible = true
         verify(!statusLabel.visible && installedStatus.visible)
-        compare(installedStatus.text, "Installed v0.2")
+        compare(installedStatus.text, "Installed v0.0.2")
         verify(installedStatus.parent === moreBtn.parent)
         visible = false
 
-        // File-selected firmware ID 2 uses v0.2 and still enforces raw integer version checks.
+        // File-selected firmware ID 2 uses v0.0.2 and still enforces raw integer version checks.
         VescIf.connected = false; VescIf.portConnectedChanged()
         VescIf.connected = true; VescIf.portConnectedChanged()
         choose(firmware(2))
         compare(ui.version, 2)
-        compare(installBtn.text, "Install v0.2")
+        compare(installBtn.text, "Install v0.0.2")
         ui.bridgeReady = true
         ui.confirming = true
-        compare(confirmBtn.text, "Install v0.2")
+        compare(confirmBtn.text, "Install v0.0.2")
         compare(statusLabel.text, "Press install one more time to continue. Do not power the board off during install.")
         ui.confirming = false
         ui.phase = "waiting"
@@ -1187,18 +1187,18 @@ TestCase {
         compare(ui.filename, "test.lcm")
         compare(ui.version, 2)
         tryVerify(function() { return changeBtn.visible && installBtn.visible })
-        compare(installBtn.text, "Install v0.2")
+        compare(installBtn.text, "Install v0.0.2")
 
         // Entering and exiting demo after a completed real install preserves status.
         ui.writeConfirmed = true
-        ui.lastCommit = "v0.2"
+        ui.lastCommit = "v0.0.2"
         ui.updateState = 4
         ui.pagesSent = 108
         ui.enterDemo()
         verify(ui.demoMode)
         ui.exitDemo()
         verify(ui.writeConfirmed)
-        compare(ui.lastCommit, "v0.2")
+        compare(ui.lastCommit, "v0.0.2")
         compare(VescIf.sent.length, 0)
         visible = false
     }
@@ -1333,14 +1333,14 @@ TestCase {
         compare(chooseBtn.text, "Choose firmware")
         compare(chooseBtn.symbol, "folder")
 
-        // Confirmed bundled firmware replaces Choose firmware with Install v0.2.
+        // Confirmed bundled firmware replaces Choose firmware with Install v0.0.2.
         reply([0x36, 1, 2, 0, 0, 0]) // Ignored without pending; reset to test fresh bundle reply.
         VescIf.connected = false; VescIf.portConnectedChanged()
         VescIf.connected = true; VescIf.portConnectedChanged()
         request(1); reply(status(1, poll))
         request(0x36); reply([0x36, 1, 2, 0, 0, 0])
         verify(more.visible && installBtn.visible)
-        compare(installBtn.text, "Install v0.2")
+        compare(installBtn.text, "Install v0.0.2")
         verify(!chooseBtn.visible)
         visible = false
     }

@@ -60,18 +60,18 @@ cargo vesc lcm build
 cargo vescpkg build -p lcm-bridge --features embed-app
 ```
 
-The package includes the app you just built. Omit `--features embed-app` to build the bridge alone. The package build prints the path to `LCM-Update-Bridge-0.2.0.vescpkg`. `cargo vesc lcm build` builds and audits the universal bootloader and app under `$CARGO_TARGET_DIR/thumbv6m-none-eabi/release`.
+The package includes the app you just built. Omit `--features embed-app` to build the bridge alone. The package build prints the path to `LCM-Update-Bridge-0.0.2.vescpkg`. `cargo vesc lcm build` builds and audits the universal bootloader and app under `$CARGO_TARGET_DIR/thumbv6m-none-eabi/release`.
 
 | File | Use |
 | --- | --- |
-| `lcm-app-v0.2.lcm` | Universal app update for the Update Bridge in VESC Tool |
+| `lcm-app-v0.0.2.lcm` | Universal app update for the Update Bridge in VESC Tool |
 | `lcm-app.bin` | Raw app for `cargo vesc lcm update` |
-| `lcm-factory-v0.2.bin` | Full 16 KiB universal image for first installation over SWD |
+| `lcm-factory-v0.0.2.bin` | Full 16 KiB universal image for first installation over SWD |
 | `lcm-bootloader.bin` | Universal bootloader input for a factory image |
 
 ## Settings in VESC Tool
 
-Open **Ferrous Wheel** in VESC Tool. The Update Bridge reads settings automatically when the LCM connects. Remote settings require LCM v0.2 or later.
+Open **Ferrous Wheel** in VESC Tool. The Update Bridge reads settings automatically when the LCM connects. Remote settings require LCM v0.0.2 or later.
 
 Park the board, release both footpad zones and exit the power-button menu. You can switch **Lights**, **Sound** and **Idle shutoff** on or off, or tap a percentage for **Brightness** or **Duty alarm**. Each tap saves the change. For **Bar effect**, choose an effect and tap **Apply effect**.
 
@@ -84,7 +84,7 @@ Select **Demo** and drag the slider through the 108 pages in either direction. T
 ## Install an update with VESC Tool
 
 1. With the board parked, install the Update Bridge package on the ESC. Open **Ferrous Wheel** in VESC Tool.
-2. Tap **Install v0.2** for the bundled app or **•••** to choose a different `.lcm` file. If the package has no bundled app, tap **Choose firmware**. Check the file and version, then confirm the installation.
+2. Tap **Install v0.0.2** for the bundled app or **•••** to choose a different `.lcm` file. If the package has no bundled app, tap **Choose firmware**. Check the file and version, then confirm the installation.
 3. Keep the board parked and powered with both footpads clear. The bridge requests an LCM restart once the image is ready. If automatic recovery fails, tap **Restart LCM** or hold the power button for four seconds at startup and release it when the status LED lights.
 4. Wait for the LCM to confirm the version. Restore Refloat before riding.
 

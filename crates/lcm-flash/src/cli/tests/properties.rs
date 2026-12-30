@@ -12,10 +12,10 @@ fn probe_selector_strategy() -> impl Strategy<Value = String> {
 
 proptest! {
     #[test]
-    fn image_tag_maps_v0_2_and_numeric_versions(id in 1u32..=u32::MAX) {
+    fn image_tag_maps_v0_0_2_and_numeric_versions(id in 1u32..=u32::MAX) {
         let version = ImageVersion::try_new(id).unwrap();
         let expected = if id == 2 {
-            "v0.2".to_owned()
+            "v0.0.2".to_owned()
         } else {
             format!("v{id}")
         };

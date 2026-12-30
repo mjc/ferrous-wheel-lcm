@@ -909,7 +909,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hk32f030m"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "bitflags 2.13.3",
  "cortex-m",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "lcm-bridge"
-version = "0.2.0"
+version = "0.0.2"
 dependencies = [
  "hk32f030m",
  "lcm-core",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "lcm-core"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "lcm-protocol",
  "proptest",
@@ -1161,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "lcm-flash"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "lcm-fw"
-version = "0.2.0"
+version = "0.0.2"
 dependencies = [
  "embedded-hal 1.0.0",
  "hk32f030m",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "lcm-protocol"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "hk32f030m",
  "proptest",

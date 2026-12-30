@@ -586,7 +586,7 @@ Rectangle {
     property int demoPersonalHue: 0
 
     function formatVersion(id) {
-        return id === 2 ? "v0.2" : "v" + id
+        return id === 2 ? "v0.0.2" : "v" + id
     }
     function applyDemoSetting(op, value) {
         if (op === 1) {
@@ -860,7 +860,7 @@ Rectangle {
             if (sPhase === 5) {
                 settingsUnsupported = true
                 settingsTimedOut = false
-                failPoll("This LCM app can’t change settings remotely. Update to LCM v0.2 or later.", true)
+                failPoll("This LCM app can’t change settings remotely. Update to LCM v0.0.2 or later.", true)
                 return
             }
             if (sPhase === 4) {

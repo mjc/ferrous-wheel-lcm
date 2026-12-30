@@ -26,7 +26,7 @@ pub const REQUEST_PAYLOAD_LEN: usize = 9;
 pub const REQUEST_FRAME_LEN: usize = REQUEST_PAYLOAD_LEN + vesc_protocol::SHORT_FRAME_OVERHEAD;
 /// Response payload length, excluding short-frame header and trailer.
 pub const RESPONSE_PAYLOAD_LEN: usize = 16;
-/// Legacy v0.2 response payload length without `personal_color_hue`.
+/// Legacy v0.0.2 response payload length without `personal_color_hue`.
 pub const LEGACY_RESPONSE_PAYLOAD_LEN: usize = 15;
 /// Complete short-frame length for a settings response.
 pub const RESPONSE_FRAME_LEN: usize = RESPONSE_PAYLOAD_LEN + vesc_protocol::SHORT_FRAME_OVERHEAD;
