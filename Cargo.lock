@@ -1696,7 +1696,7 @@ dependencies = [
 [[package]]
 name = "refloat-protocol"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=0f0ba9dd313f7a03c343467dbd92ec1acf36f7db#0f0ba9dd313f7a03c343467dbd92ec1acf36f7db"
+source = "git+https://github.com/mjc/vesc-rust?rev=3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c#3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c"
 dependencies = [
  "bitflags 2.13.3",
  "vesc-math",
@@ -2274,12 +2274,12 @@ checksum = "77439c1b53d2303b20d9459b1ade71a83c716e3f9c34f3228c00e6f185d6c002"
 [[package]]
 name = "vesc-math"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=0f0ba9dd313f7a03c343467dbd92ec1acf36f7db#0f0ba9dd313f7a03c343467dbd92ec1acf36f7db"
+source = "git+https://github.com/mjc/vesc-rust?rev=3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c#3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c"
 
 [[package]]
 name = "vesc-protocol"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=0f0ba9dd313f7a03c343467dbd92ec1acf36f7db#0f0ba9dd313f7a03c343467dbd92ec1acf36f7db"
+source = "git+https://github.com/mjc/vesc-rust?rev=3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c#3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c"
 dependencies = [
  "vesc-math",
  "vesc-units",
@@ -2288,7 +2288,7 @@ dependencies = [
 [[package]]
 name = "vesc-units"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=0f0ba9dd313f7a03c343467dbd92ec1acf36f7db#0f0ba9dd313f7a03c343467dbd92ec1acf36f7db"
+source = "git+https://github.com/mjc/vesc-rust?rev=3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c#3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c"
 dependencies = [
  "vesc-math",
 ]
@@ -2296,12 +2296,12 @@ dependencies = [
 [[package]]
 name = "vescpkg-build-support"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=0f0ba9dd313f7a03c343467dbd92ec1acf36f7db#0f0ba9dd313f7a03c343467dbd92ec1acf36f7db"
+source = "git+https://github.com/mjc/vesc-rust?rev=3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c#3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c"
 
 [[package]]
 name = "vescpkg-client"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=0f0ba9dd313f7a03c343467dbd92ec1acf36f7db#0f0ba9dd313f7a03c343467dbd92ec1acf36f7db"
+source = "git+https://github.com/mjc/vesc-rust?rev=3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c#3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c"
 dependencies = [
  "btleplug",
  "clap",
@@ -2317,7 +2317,7 @@ dependencies = [
 [[package]]
 name = "vescpkg-derive"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=0f0ba9dd313f7a03c343467dbd92ec1acf36f7db#0f0ba9dd313f7a03c343467dbd92ec1acf36f7db"
+source = "git+https://github.com/mjc/vesc-rust?rev=3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c#3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2327,7 +2327,7 @@ dependencies = [
 [[package]]
 name = "vescpkg-rs"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=0f0ba9dd313f7a03c343467dbd92ec1acf36f7db#0f0ba9dd313f7a03c343467dbd92ec1acf36f7db"
+source = "git+https://github.com/mjc/vesc-rust?rev=3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c#3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c"
 dependencies = [
  "bitflags 2.13.3",
  "pin-init",
@@ -2341,7 +2341,7 @@ dependencies = [
 [[package]]
 name = "vescpkg-rs-sys"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=0f0ba9dd313f7a03c343467dbd92ec1acf36f7db#0f0ba9dd313f7a03c343467dbd92ec1acf36f7db"
+source = "git+https://github.com/mjc/vesc-rust?rev=3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c#3a03fbd7cd01017c7d064d0edcbc5f1a6f8a814c"
 dependencies = [
  "bindgen 0.73.2",
  "quote",

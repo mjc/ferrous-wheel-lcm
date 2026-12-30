@@ -1,7 +1,7 @@
 //! Fixed point battery percentage and load sag estimate.
 
 use vesc_protocol::{BeReader, BeWriter};
-use vesc_units::{CentiampCurrent, MilliohmResistance};
+use vesc_units::{CentiampCurrent, DecivoltVoltage, MilliohmResistance};
 
 use crate::{Board, Decivolts, Percent};
 
@@ -108,24 +108,19 @@ pub const fn pack_resistance(board: Board) -> MilliohmResistance {
 }
 
 #[inline]
-const fn sag_drop_mag_dv(board: Board, current: CentiampCurrent) -> u16 {
+const fn sag_drop_dv(board: Board, current: CentiampCurrent) -> DecivoltVoltage {
     // Compile-time reduced ratios (`9/500`, `11/500`, `3/125`, `13/500`) stay
     // well below 150 dV at 50 A while avoiding the general `u32 / 10_000` path.
-    let mag = current.abs_clamped::<MAX_SAG_CURRENT_CA>();
-    let dv = match board {
-        Board::PintV | Board::Xrv | Board::Adv2 => {
-            mag.scale_ratio_floor::<{ u16_to_u32(R_180_MOHM.as_milliohms()) }, 10_000>()
-        }
-        Board::Gtv => mag.scale_ratio_floor::<{ u16_to_u32(R_220_MOHM.as_milliohms()) }, 10_000>(),
-        Board::AdvP42a => {
-            mag.scale_ratio_floor::<{ u16_to_u32(R_240_MOHM.as_milliohms()) }, 10_000>()
-        }
-        Board::AdvDg40 => {
-            mag.scale_ratio_floor::<{ u16_to_u32(R_260_MOHM.as_milliohms()) }, 10_000>()
-        }
-    };
-    let [lo, hi, _, _] = dv.to_le_bytes();
-    u16::from_le_bytes([lo, hi])
+    match board {
+        Board::PintV | Board::Xrv | Board::Adv2 => current
+            .voltage_drop_floor::<{ u16_to_u32(R_180_MOHM.as_milliohms()) }, MAX_SAG_CURRENT_CA>(),
+        Board::Gtv => current
+            .voltage_drop_floor::<{ u16_to_u32(R_220_MOHM.as_milliohms()) }, MAX_SAG_CURRENT_CA>(),
+        Board::AdvP42a => current
+            .voltage_drop_floor::<{ u16_to_u32(R_240_MOHM.as_milliohms()) }, MAX_SAG_CURRENT_CA>(),
+        Board::AdvDg40 => current
+            .voltage_drop_floor::<{ u16_to_u32(R_260_MOHM.as_milliohms()) }, MAX_SAG_CURRENT_CA>(),
+    }
 }
 
 const fn ema_step(current: u16, target: u16) -> u16 {
@@ -155,16 +150,13 @@ impl BatteryEstimator {
         input_current: CentiampCurrent,
         custom_curve: Option<&CustomCurve>,
     ) -> BatteryEstimate {
-        let drop = sag_drop_mag_dv(board, input_current);
-        let terminal = decivolts
+        let drop = sag_drop_dv(board, input_current);
+        let compensated = decivolts
             .as_decivolt_voltage()
             .as_decivolts()
+            .saturating_add(drop.as_decivolts())
+            .max(0)
             .cast_unsigned();
-        let compensated = if input_current.is_negative() {
-            terminal.saturating_sub(drop)
-        } else {
-            terminal.saturating_add(drop)
-        };
         let filtered_dv = match self.filtered_dv {
             None => compensated,
             Some(prev) => ema_step(prev, compensated),

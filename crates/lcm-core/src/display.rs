@@ -129,7 +129,10 @@ impl Brightness {
         Self {
             ride: b.riding(),
             idle: b.idle(),
-            bar_intensity: vesc_math::percent_to_u8(b.status().get()),
+            bar_intensity: vesc_math::scale_ratio_floor::<255, 100, 100>(u32::from(
+                b.status().get(),
+            ))
+            .to_le_bytes()[0],
         }
     }
 }

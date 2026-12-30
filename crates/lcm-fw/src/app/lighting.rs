@@ -222,7 +222,10 @@ impl Lighting {
                     effective.map_or(prefs.status_brightness, LcmBrightness::status);
                 BaseScene::Effect {
                     effect,
-                    intensity: vesc_math::percent_to_u8(status_brightness.get()),
+                    intensity: vesc_math::scale_ratio_floor::<255, 100, 100>(u32::from(
+                        status_brightness.get(),
+                    ))
+                    .to_le_bytes()[0],
                 }
             }
         }
@@ -245,7 +248,8 @@ impl Lighting {
             BaseScene::CriticalBattery { percent } => {
                 self.animator.render_critical_battery_pulse(
                     tick,
-                    vesc_math::percent_to_u8(percent.get()),
+                    vesc_math::scale_ratio_floor::<255, 100, 100>(u32::from(percent.get()))
+                        .to_le_bytes()[0],
                     pixels,
                 );
             }
@@ -361,4 +365,8 @@ fn select_overlay_scene(
 }
 
 #[cfg(test)]
-pub(super) use vesc_math::percent_to_u8 as scale_percent;
+pub(super) const fn scale_percent(percent: u8) -> u8 {
+    let clamped = if percent > 100 { 100 } else { percent };
+    vesc_math::scale_ratio_floor::<255, 100, 100>(u32::from_le_bytes([clamped, 0, 0, 0]))
+        .to_le_bytes()[0]
+}
