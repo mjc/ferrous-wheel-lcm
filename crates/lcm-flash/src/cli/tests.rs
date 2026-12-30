@@ -5,6 +5,18 @@ use crate::firmware::update::test_image;
 use lcm_protocol::update::ImageVersion;
 
 #[test]
+fn default_build_uses_the_v0_2_manifest_id() {
+    let cli = Cli::try_parse_from(["lcm-flash", "build"]).unwrap();
+    let Command::Build(args) = cli.command else {
+        panic!("expected build")
+    };
+    assert_eq!(args.version, 2);
+    for (id, label) in [(1, "v1"), (2, "v0.2"), (19, "v19")] {
+        assert_eq!(build::image_tag(ImageVersion::try_new(id).unwrap()), label);
+    }
+}
+
+#[test]
 fn writes_require_explicit_consent_probe_and_backup() {
     for (command, extras) in [
         (&["flash"][..], &[][..]),

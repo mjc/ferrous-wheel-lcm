@@ -87,8 +87,8 @@ pub(crate) fn run(args: UpdateArgs) -> Result<()> {
             swd::plan(&image)?;
             programmer::save_new_file(&output, &image)?;
             println!(
-                "Created 16 KiB bootloader bundle for v{} at {}. SHA-256 {}",
-                version.get(),
+                "Created 16 KiB bootloader bundle for {} at {}. SHA-256 {}",
+                super::build::image_tag(version),
                 output.display(),
                 programmer::digest(&image)
             );

@@ -55,16 +55,16 @@ To create installable files, run
 
 ```sh
 cargo vesc lcm build
-cargo vescpkg build -p lcm-bridge
+cargo vescpkg build -p lcm-bridge --features embed-app
 ```
 
-The package build prints the path to `LCM-Update-Bridge-0.1.0.vescpkg`. `cargo vesc lcm build` builds and audits the universal bootloader and app under `$CARGO_TARGET_DIR/thumbv6m-none-eabi/release`.
+The package includes the app you just built. Omit `--features embed-app` to build the bridge alone. The package build prints the path to `LCM-Update-Bridge-0.2.0.vescpkg`. `cargo vesc lcm build` builds and audits the universal bootloader and app under `$CARGO_TARGET_DIR/thumbv6m-none-eabi/release`.
 
 | File | Use |
 | --- | --- |
-| `lcm-app-v1.lcm` | Universal app update for the Update Bridge in VESC Tool |
+| `lcm-app-v0.2.lcm` | Universal app update for the Update Bridge in VESC Tool |
 | `lcm-app.bin` | Raw app for `cargo vesc lcm update` |
-| `lcm-factory-v1.bin` | Full 16 KiB universal image for first installation over SWD |
+| `lcm-factory-v0.2.bin` | Full 16 KiB universal image for first installation over SWD |
 | `lcm-bootloader.bin` | Universal bootloader input for a factory image |
 
 ## Install an update with VESC Tool

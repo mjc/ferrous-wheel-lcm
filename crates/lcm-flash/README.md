@@ -12,7 +12,7 @@ cargo vesc lcm audit --app "$images/lcm-app.bin"
 cargo vesc lcm update bundle "$images/lcm-bootloader.bin" 3 "$images/lcm-app.bin" lcm-factory-v3.bin
 ```
 
-The default build audits and creates the universal bootloader and app images. `size` checks the universal size probe. Pass `--version 3` to set the version in generated `.lcm` and factory files. To package a custom app binary linked at `0x0800_0A00`, use `cargo vesc lcm build --version 3 --app app.bin --output custom-v3.lcm`. The 13,824-byte `.lcm` file is for VESC Tool. The 16,384-byte factory bundle includes the bootloader and is only for first installation or physical recovery.
+The default build audits and creates the universal bootloader and app images. Release **v0.2** uses numeric image ID `2` in the manifest and installation confirmation. `size` checks the universal size probe. Pass `--version 3` to set the version in generated `.lcm` and factory files. To package a custom app binary linked at `0x0800_0A00`, use `cargo vesc lcm build --version 3 --app app.bin --output custom-v3.lcm`. The 13,824-byte `.lcm` file is for VESC Tool. The 16,384-byte factory bundle includes the bootloader and is only for first installation or physical recovery.
 
 For a quick ARM release ELF build, use `cargo build -p lcm-fw`.
 

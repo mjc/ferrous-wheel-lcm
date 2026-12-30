@@ -31,7 +31,7 @@ fn resolve_embedded_app_path() -> Option<PathBuf> {
                 }
             },
         );
-        return Some(target_dir.join("thumbv6m-none-eabi/release/lcm-app-v1.lcm"));
+        return Some(target_dir.join("thumbv6m-none-eabi/release/lcm-app-v0.2.lcm"));
     }
     None
 }

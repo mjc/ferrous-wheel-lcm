@@ -16,11 +16,22 @@ mod elf;
 
 const TARGET: &str = "thumbv6m-none-eabi";
 
+// Image IDs are non-zero integers on the wire. Only named releases have a
+// separate display label, so existing custom image numbers stay unambiguous.
+const V0_2_IMAGE_ID: u32 = 2;
+
+pub(super) fn image_tag(version: ImageVersion) -> String {
+    match version.get() {
+        V0_2_IMAGE_ID => "v0.2".to_owned(),
+        id => format!("v{id}"),
+    }
+}
+
 /// Build all board images, or package a custom app binary as an update image.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct BuildArgs {
-    /// Firmware version embedded in generated `.lcm` files.
-    #[arg(long, default_value_t = 1)]
+    /// Numeric firmware ID embedded in the image (2 for v0.2).
+    #[arg(long, default_value_t = V0_2_IMAGE_ID)]
     pub version: u32,
     /// Package this already-built raw app instead of building the standard matrix.
     #[arg(long, requires = "output")]
@@ -38,9 +49,9 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         let output = args.output.context("--output is required with --app")?;
         crate::programmer::save_new_file(&output, &image)?;
         println!(
-            "Built {} bytes for v{} at {}",
+            "Built {} bytes for {} at {}",
             image.len(),
-            version.get(),
+            image_tag(version),
             output.display()
         );
         return Ok(());
@@ -76,7 +87,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         packages.push((path, bytes.len(), crate::programmer::digest(bytes)));
         Ok(())
     };
-    let tag = format!("v{}", version.get());
+    let tag = image_tag(version);
     save(format!("lcm-app-{tag}.lcm"), &factory[BOOTLOADER_SIZE..])?;
     save(format!("lcm-factory-{tag}.bin"), &factory)?;
     print_budget_table(&rows);
