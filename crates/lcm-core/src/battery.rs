@@ -352,4 +352,7 @@ mod tests {
         assert_eq!(ema_step(0, u16::MAX), 16_384);
         assert_eq!(ema_step(u16::MAX, 0), u16::MAX - 16_384);
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

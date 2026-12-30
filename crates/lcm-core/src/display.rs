@@ -1051,4 +1051,7 @@ mod tests {
             assert_eq!(pixels, [[0; 3]; BAR_PIXELS], "erpm={erpm}");
         }
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

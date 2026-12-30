@@ -377,4 +377,7 @@ mod tests {
         assert_eq!(MainFlashPage::try_new(u32::MAX - page_size + 1), None);
         assert_eq!(MainFlashPage::try_new(0xffff_ff80), None);
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

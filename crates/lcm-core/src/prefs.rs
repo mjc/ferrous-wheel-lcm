@@ -592,4 +592,7 @@ mod tests {
         assert_eq!(PREFS_BYTES, 16);
         assert_eq!(Preferences::decode(&p.encode()), Some(p));
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

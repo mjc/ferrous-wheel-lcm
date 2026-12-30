@@ -534,4 +534,7 @@ mod tests {
         );
         assert_eq!(tracker.baseline(), Some(brightness(55)));
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

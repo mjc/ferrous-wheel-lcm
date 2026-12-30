@@ -452,3 +452,6 @@ fn port_config_rejects_conflicting_afr_assignment() {
         .alternate::<4>(AlternateFunction::Af1)
         .alternate::<4>(AlternateFunction::Af7);
 }
+
+#[cfg(not(target_arch = "arm"))]
+mod properties;

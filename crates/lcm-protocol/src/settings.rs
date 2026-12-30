@@ -377,59 +377,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_roundtrips_and_rejects_invalid_domains() {
-        let valid = [
-            SettingsAction::Get,
-            SettingsAction::SetBrightness(0),
-            SettingsAction::SetBrightness(3),
-            SettingsAction::SetBarEffect(0),
-            SettingsAction::SetBarEffect(20),
-            SettingsAction::SetDutyAlarm(70),
-            SettingsAction::SetDutyAlarm(80),
-            SettingsAction::SetDutyAlarm(90),
-            SettingsAction::SetDutyAlarm(95),
-            SettingsAction::SetIdleTimeout(false),
-            SettingsAction::SetIdleTimeout(true),
-            SettingsAction::SetLights(false),
-            SettingsAction::SetLights(true),
-            SettingsAction::SetSound(false),
-            SettingsAction::SetSound(true),
-        ];
-        for (i, action) in valid.into_iter().enumerate() {
-            let req = SettingsRequest {
-                seq: u8::try_from(i).unwrap().wrapping_add(1),
-                action,
-            };
-            let mut frame = [0u8; REQUEST_FRAME_LEN];
-            assert!(encode_request_into(req, &mut frame));
-            assert_eq!(decode_request_frame(&frame), Some(req));
-            let payload = parse_short_frame(&frame).unwrap();
-            assert_eq!(decode_request_payload(payload), Some(req));
-            assert_eq!(decode_response_payload(payload), None);
-            // Corrupt CRC.
-            let mut bad = frame;
-            bad[REQUEST_FRAME_LEN - 2] ^= 1;
-            assert_eq!(decode_request_frame(&bad), None);
-        }
-
-        for (op, val) in [
-            (0, 1),
-            (1, 4),
-            (2, 21),
-            (3, 69),
-            (3, 75),
-            (3, 96),
-            (4, 2),
-            (5, 2),
-            (6, 2),
-            (7, 0),
-        ] {
-            assert_eq!(SettingsAction::from_raw(op, val), None);
-        }
-    }
-
-    #[test]
-    fn response_roundtrips_and_rejects_bad_snapshot() {
+    fn golden_response_with_custom_duty_alarm_roundtrips() {
         let resp = SettingsResponse {
             seq: 42,
             status: SettingsStatus::Ok,
@@ -455,54 +403,12 @@ mod tests {
         let payload = parse_short_frame(&frame).unwrap();
         assert_eq!(decode_response_payload(payload), Some(resp));
         assert_eq!(decode_request_payload(payload), None);
+    }
 
-        // Wrong kind nibble rejected.
-        let mut wrong_kind = *payload.first_chunk::<RESPONSE_PAYLOAD_LEN>().unwrap();
-        wrong_kind[5] = KIND_REQUEST;
-        assert_eq!(decode_response_payload(&wrong_kind), None);
-
-        // Unknown status rejected.
-        let mut bad_status = *payload.first_chunk::<RESPONSE_PAYLOAD_LEN>().unwrap();
-        bad_status[7] = 9;
-        assert_eq!(decode_response_payload(&bad_status), None);
-
-        // Out-of-range fields rejected on both encode and decode.
-        for bad_snap in [
-            SettingsSnapshot {
-                pref_flags: 0x20,
-                ..resp.snapshot
-            },
-            SettingsSnapshot {
-                headlight_preset: 4,
-                ..resp.snapshot
-            },
-            SettingsSnapshot {
-                headlight_brightness: 101,
-                ..resp.snapshot
-            },
-            SettingsSnapshot {
-                idle_effect: 21,
-                ..resp.snapshot
-            },
-            SettingsSnapshot {
-                ride_effect: 21,
-                ..resp.snapshot
-            },
-            SettingsSnapshot {
-                duty_alert_pct: 69,
-                ..resp.snapshot
-            },
-            SettingsSnapshot {
-                duty_alert_pct: 96,
-                ..resp.snapshot
-            },
-        ] {
-            let bad = SettingsResponse {
-                snapshot: bad_snap,
-                ..resp
-            };
-            let mut out = [0u8; RESPONSE_FRAME_LEN];
-            assert!(!encode_response_into(bad, &mut out));
+    #[test]
+    fn duty_alarm_stop_matches_stops_table() {
+        for pct in 0..=u8::MAX {
+            assert_eq!(is_duty_alarm_stop(pct), DUTY_ALARM_STOPS.contains(&pct));
         }
     }
 
@@ -514,4 +420,7 @@ mod tests {
             FRAME_PREFIX
         );
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

@@ -291,6 +291,135 @@ proptest::proptest! {
         let _ = decode(&data);
         let _ = decode(&frame(&data));
     }
+
+    #[test]
+    fn sealed_refloat_polls_roundtrip_and_reject_oversized_relay(
+        raw_state in 0u8..16,
+        pad_bits in 0u8..4,
+        handtest in proptest::prelude::any::<bool>(),
+        fault in proptest::prelude::any::<u8>(),
+        raw_level in 0u8..=180,
+        erpm in proptest::prelude::any::<i16>(),
+        amps in proptest::prelude::any::<i16>(),
+        dv in 1i16..=i16::MAX,
+        brightness in proptest::option::of(proptest::array::uniform3(0u8..=100)),
+        relay in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=64),
+    ) {
+        let state = RefloatState::from_nibble(raw_state).expect("state");
+        let pads = FootpadState::from_wire_id(pad_bits).expect("pads");
+        let is_riding = Motion::decode(state, 0).is_ok_and(|m| matches!(m, Motion::Riding { .. }));
+        let level = if is_riding { raw_level.min(100) } else { raw_level };
+        let expected_motion = Motion::decode(state, level).expect("valid motion");
+
+        let flags = raw_state | (pad_bits << 4) | (u8::from(handtest) << 7);
+        let mut payload = LCM_POLL_HEADER.to_vec();
+        payload.extend([flags, fault, level]);
+        payload.extend(erpm.to_be_bytes());
+        payload.extend(amps.to_be_bytes());
+        payload.extend(dv.to_be_bytes());
+        let expected_brightness = brightness.map(|b| {
+            payload.extend(b);
+            payload.extend(&relay);
+            LcmBrightness::parse(b).expect("valid brightness")
+        });
+
+        let sealed = frame(&payload);
+        let Reply::Sample(t) = decode(&sealed).expect("valid poll") else {
+            proptest::prop_assert!(false, "expected sample");
+            unreachable!();
+        };
+        proptest::prop_assert_eq!(t.source, Source::Refloat { state, handtest, brightness: expected_brightness });
+        proptest::prop_assert_eq!(t.motion, expected_motion);
+        proptest::prop_assert_eq!(t.pads, pads);
+        proptest::prop_assert_eq!(t.fault, NonZeroU8::new(fault));
+        proptest::prop_assert_eq!(t.erpm, i32::from(erpm));
+        proptest::prop_assert_eq!(t.input_current.as_centiamps(), i32::from(amps) * 100);
+        proptest::prop_assert_eq!(t.decivolts.get(), dv.cast_unsigned());
+        proptest::prop_assert_eq!(t.brightness(), expected_brightness);
+
+        if brightness.is_some() && relay.len() == 64 {
+            proptest::prop_assert_eq!(sealed.len(), MAX_FRAME);
+            payload.push(0xaa);
+            proptest::prop_assert!(decode(&frame(&payload)).is_err());
+        }
+    }
+
+    #[test]
+    fn encode_charge_always_produces_valid_short_frame(
+        active in proptest::prelude::any::<bool>(),
+        decivolts in proptest::prelude::any::<i16>(),
+        deciamps in proptest::prelude::any::<i16>(),
+    ) {
+        let encoded = encode_charge(active, decivolts, deciamps);
+        let body = vesc_protocol::parse_short_frame(&encoded).expect("valid short frame");
+        proptest::prop_assert_eq!(body.len(), 9);
+        proptest::prop_assert_eq!(&body[..4], &[COMM_CUSTOM_APP_DATA, 101, 28, 151]);
+        proptest::prop_assert_eq!(body[4], u8::from(active));
+        proptest::prop_assert_eq!(&body[5..7], &decivolts.to_be_bytes());
+        proptest::prop_assert_eq!(&body[7..9], &deciamps.to_be_bytes());
+    }
+
+    #[test]
+    fn receive_parked_matches_full_receive_for_arbitrary_payloads(
+        enter_fallback in proptest::prelude::any::<bool>(),
+        body in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=80),
+    ) {
+        fn is_parked(t: Option<&lcm_core::Telemetry>) -> bool {
+            t.is_some_and(lcm_core::Telemetry::is_safe_parked_for_shutdown)
+        }
+
+        let wire = frame(&body);
+        let mut full = Link::default();
+        let mut fast = Link::default();
+        let slots = if enter_fallback { 4 } else { 1 };
+        for _ in 0..slots {
+            proptest::prop_assert_eq!(full.request(Board::PintV), fast.request(Board::PintV));
+        }
+
+        let r_full = full.receive(&wire).map(|t| is_parked(t.as_ref()));
+        let r_fast = fast.receive_parked(&wire);
+        proptest::prop_assert_eq!(r_full, r_fast);
+        for _ in 0..55 {
+            proptest::prop_assert_eq!(full.request(Board::PintV), fast.request(Board::PintV));
+        }
+    }
+
+    #[test]
+    fn display_render_and_render_into_agree_on_decoded_streams(
+        board_idx in 0usize..7,
+        erpm_seq in proptest::collection::vec(proptest::prelude::any::<i16>(), 1..30),
+        duty_seq in proptest::collection::vec(0u8..=100, 1..30),
+        fault_seq in proptest::collection::vec(0u8..=3, 1..30),
+    ) {
+        let boards = [
+            Board::PintV,
+            Board::Xrv,
+            Board::Gtv,
+            Board::AdvP42a,
+            Board::AdvDg40,
+            Board::Adv2,
+            Board::Atom,
+        ];
+        let board = boards[board_idx];
+        let mut d_ret = lcm_core::Display::default();
+        let mut d_into = lcm_core::Display::default();
+        let mut lights = lcm_core::Lights::default();
+        let len = erpm_seq.len().min(duty_seq.len()).min(fault_seq.len());
+
+        for i in 0..len {
+            let mut body = RUN[2..17].to_vec();
+            body[4] = fault_seq[i];
+            body[5] = duty_seq[i];
+            body[6..8].copy_from_slice(&erpm_seq[i].to_be_bytes());
+            let Reply::Sample(t) = decode(&frame(&body)).expect("valid sample") else {
+                proptest::prop_assert!(false, "expected sample");
+                unreachable!();
+            };
+            let ret = d_ret.render(board, &t);
+            d_into.render_into(board, &t, &mut lights);
+            proptest::prop_assert_eq!(lights, ret);
+        }
+    }
 }
 
 #[test]

@@ -344,3 +344,6 @@ fn special_surfdado_and_alcm_renderers_match_spec() {
     a.render_critical_battery_pulse(0, 100, &mut p);
     assert!(p.iter().all(|px| px[0] > 0 && px[1] == 0 && px[2] == 0));
 }
+
+#[cfg(not(target_arch = "arm"))]
+mod properties;

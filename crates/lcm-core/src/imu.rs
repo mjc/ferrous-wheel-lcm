@@ -290,4 +290,7 @@ mod tests {
         assert_eq!(decode_imu_flags(&sample(0x40c9_0fdb, 0)), None);
         assert_eq!(decode_imu_flags(&[65, 0, 3, 0, 0]), None);
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

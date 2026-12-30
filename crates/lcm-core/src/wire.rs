@@ -964,4 +964,7 @@ mod tests {
             check(&buf);
         }
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

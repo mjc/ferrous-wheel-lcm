@@ -207,6 +207,8 @@ pub mod fader;
 pub mod imu;
 /// CRC-16-protected persistent user preferences and animation slot assignments.
 pub mod prefs;
+#[cfg(all(test, not(target_arch = "arm")))]
+mod strategies;
 mod wire;
 pub use wire::{
     CentiampCurrent, Decivolts, Error, FootpadState, LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS,
@@ -321,4 +323,7 @@ mod tests {
             assert!(!Atom::HAS_ADV2_BMS);
         }
     }
+
+    #[cfg(not(target_arch = "arm"))]
+    mod properties;
 }

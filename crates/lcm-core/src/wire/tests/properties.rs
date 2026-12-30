@@ -1,0 +1,401 @@
+use super::*;
+use crate::strategies::arb_board;
+extern crate alloc;
+use alloc::vec;
+use alloc::vec::Vec;
+use proptest::prelude::*;
+
+struct SelectiveFields {
+    mask: u32,
+    curr_in: i32,
+    duty: i16,
+    erpm: i32,
+    dv: i16,
+    batt: u16,
+    fault: u8,
+}
+
+fn build_selective(fields: SelectiveFields, tail: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(20 + tail.len());
+    body.push(COMM_GET_VALUES_SETUP_SELECTIVE);
+    body.extend_from_slice(&fields.mask.to_be_bytes());
+    body.extend_from_slice(&fields.curr_in.to_be_bytes());
+    body.extend_from_slice(&fields.duty.to_be_bytes());
+    body.extend_from_slice(&fields.erpm.to_be_bytes());
+    body.extend_from_slice(&fields.dv.to_be_bytes());
+    body.extend_from_slice(&fields.batt.to_be_bytes());
+    body.push(fields.fault);
+    body.extend_from_slice(tail);
+    body
+}
+
+fn seal(body: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(body.len() + 5);
+    frame.push(2);
+    frame.push(body.len() as u8);
+    frame.extend_from_slice(body);
+    frame.extend_from_slice(&vesc_protocol::crc16(body).to_be_bytes());
+    frame.push(3);
+    frame
+}
+
+fn valid_refloat_body() -> [u8; 12] {
+    [
+        COMM_CUSTOM_APP_DATA,
+        101,
+        24,
+        0x0b, // Running/idle safe state, clear pads, no handtest
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x02,
+        0x58,
+    ]
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LinkOp {
+    Request,
+    RequestUniversal,
+    ExpectSettings,
+    DeferReprobe,
+    ReceiveRefloatSample,
+    ReceiveDisabled,
+    ReceiveSelective(u16),
+    ReceiveCorrupt,
+}
+
+fn arb_link_op() -> impl Strategy<Value = LinkOp> {
+    prop_oneof![
+        Just(LinkOp::Request),
+        Just(LinkOp::RequestUniversal),
+        Just(LinkOp::ExpectSettings),
+        Just(LinkOp::DeferReprobe),
+        Just(LinkOp::ReceiveRefloatSample),
+        Just(LinkOp::ReceiveDisabled),
+        any::<u16>().prop_map(LinkOp::ReceiveSelective),
+        Just(LinkOp::ReceiveCorrupt),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn permille_to_percent_matches_division(permille in 0u16..=1000) {
+        prop_assert_eq!(permille_to_percent(permille), (permille / 10) as u8);
+    }
+
+    #[test]
+    fn decode_raw_pct_matches_offset_encoding(raw in any::<u8>()) {
+        let expected = raw.checked_sub(1).and_then(Percent::try_new);
+        prop_assert_eq!(decode_raw_pct(raw), expected);
+    }
+
+    #[test]
+    fn is_external_shutdown_payload_matches_exact_magic(
+        payload in prop::collection::vec(any::<u8>(), 0..10),
+    ) {
+        prop_assert_eq!(
+            is_external_shutdown_payload(&payload),
+            payload.as_slice() == [COMM_CUSTOM_APP_DATA, LCM_COMMAND_ID, LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS, 1]
+        );
+    }
+
+    #[test]
+    fn decode_values_selective_roundtrip_and_battery_parity(
+        curr_in in any::<i32>(),
+        duty in -1000i16..=1000,
+        erpm in any::<i32>(),
+        dv in 1i16..=i16::MAX,
+        batt in any::<u16>(),
+        fault in any::<u8>(),
+        tail in prop::collection::vec(any::<u8>(), 0..8),
+    ) {
+        let body = build_selective(
+            SelectiveFields {
+                mask: VALUES_SETUP_SELECTIVE_MASK,
+                curr_in,
+                duty,
+                erpm,
+                dv,
+                batt,
+                fault,
+            },
+            &tail,
+        );
+        let (sample, pct) = decode_values_selective(&body).expect("valid selective");
+        let expected_pct = (batt <= 1000)
+            .then(|| Percent::try_new((batt / 10) as u8).expect("valid pct"));
+        let expected_duty = (duty.unsigned_abs() / 10) as u8;
+        let expected_motion = if erpm.unsigned_abs() > 100 || curr_in.unsigned_abs() > 100 {
+            Motion::Riding { duty: expected_duty, inverted: false }
+        } else {
+            Motion::Parked { pitch: 0 }
+        };
+
+        prop_assert_eq!(pct, expected_pct);
+        prop_assert_eq!(decode_values_selective_battery(&body), Some(expected_pct));
+        prop_assert_eq!(sample.source, Source::Vesc);
+        prop_assert_eq!(sample.motion, expected_motion);
+        prop_assert_eq!(sample.erpm, erpm);
+        prop_assert_eq!(sample.input_current.as_centiamps(), curr_in);
+        prop_assert_eq!(sample.decivolts.get(), dv.cast_unsigned());
+        prop_assert_eq!(sample.fault, NonZeroU8::new(fault));
+        prop_assert_eq!(decode(&seal(&body)), Ok(Reply::Sample(sample)));
+    }
+
+    #[test]
+    fn decode_values_selective_rejects_invalid_fields(
+        mask in any::<u32>(),
+        duty in any::<i16>(),
+        dv in any::<i16>(),
+        batt in any::<u16>(),
+        fault in any::<u8>(),
+        bad_kind in 0u8..3,
+    ) {
+        let body = match bad_kind {
+            0 => {
+                prop_assume!(mask != VALUES_SETUP_SELECTIVE_MASK);
+                build_selective(
+                    SelectiveFields {
+                        mask,
+                        curr_in: 0,
+                        duty: 0,
+                        erpm: 0,
+                        dv: 600,
+                        batt,
+                        fault,
+                    },
+                    &[],
+                )
+            }
+            1 => {
+                prop_assume!(duty.unsigned_abs() > 1000);
+                build_selective(
+                    SelectiveFields {
+                        mask: VALUES_SETUP_SELECTIVE_MASK,
+                        curr_in: 0,
+                        duty,
+                        erpm: 0,
+                        dv: 600,
+                        batt,
+                        fault,
+                    },
+                    &[],
+                )
+            }
+            _ => {
+                prop_assume!(dv <= 0);
+                build_selective(
+                    SelectiveFields {
+                        mask: VALUES_SETUP_SELECTIVE_MASK,
+                        curr_in: 0,
+                        duty: 0,
+                        erpm: 0,
+                        dv,
+                        batt,
+                        fault,
+                    },
+                    &[],
+                )
+            }
+        };
+        prop_assert_eq!(decode_values_selective(&body), Err(Error::Payload));
+        prop_assert_eq!(decode_values_selective_battery(&body), None);
+    }
+
+    #[test]
+    fn decode_refloat_into_matches_refloat_protocol(
+        flags in any::<u8>(),
+        fault in any::<u8>(),
+        motion_byte in any::<u8>(),
+        erpm in any::<i16>(),
+        amps in any::<i16>(),
+        dv in any::<u16>(),
+        tail in prop::collection::vec(any::<u8>(), 0..69),
+    ) {
+        let mut body = vec![COMM_CUSTOM_APP_DATA, 101, 24, flags, fault, motion_byte];
+        body.extend_from_slice(&erpm.to_be_bytes());
+        body.extend_from_slice(&amps.to_be_bytes());
+        body.extend_from_slice(&dv.to_be_bytes());
+        body.extend_from_slice(&tail);
+
+        let sentinel = Telemetry {
+            source: Source::Vesc,
+            motion: Motion::Parked { pitch: 0 },
+            pads: FootpadState::None,
+            fault: None,
+            erpm: 123,
+            input_current: CentiampCurrent::from_centiamps(456),
+            decivolts: Decivolts::try_new(500).expect("valid dv"),
+        };
+        let mut got = Some(sentinel);
+        let status = decode_refloat_into(&body, &mut got);
+
+        match decode_lcm_poll_payload(&body) {
+            Err(_) => {
+                prop_assert_eq!(status, ReceiveStatus::Error);
+                prop_assert_eq!(got, Some(sentinel));
+            }
+            Ok(LcmPollReply::Disabled) => {
+                prop_assert_eq!(status, ReceiveStatus::Disabled);
+                prop_assert_eq!(got, None);
+            }
+            Ok(LcmPollReply::Active(sample)) => {
+                prop_assert_eq!(status, ReceiveStatus::Sample);
+                prop_assert_eq!(got, Some(telemetry_from_refloat(&sample)));
+            }
+        }
+    }
+
+    #[test]
+    fn link_state_machine_matches_reference_model(
+        board in arb_board(),
+        ops in prop::collection::vec(arb_link_op(), 0..80),
+    ) {
+        let mut link = Link::default();
+        let mut link_into = Link::default();
+        let mut pending: Option<PendingSource> = None;
+        let mut phase = PHASE_REFLOAT_UNIDENTIFIED;
+        let mut last_pct: Option<Percent> = None;
+        let mut slot_out: Option<Telemetry> = None;
+
+        let account_miss = |pending: Option<PendingSource>, phase: &mut u8| {
+            if pending == Some(PendingSource::Refloat) {
+                *phase = if *phase == PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
+                    || *phase >= PHASE_REFLOAT_IDENTIFIED_MAX_MISS
+                {
+                    PHASE_VESC_FALLBACK_FULL
+                } else {
+                    *phase + 1
+                };
+            }
+        };
+
+        for op in ops {
+            match op {
+                LinkOp::Request | LinkOp::RequestUniversal => {
+                    account_miss(pending, &mut phase);
+                    let expect_selective = phase >= PHASE_VESC_FALLBACK_MIN;
+                    if phase >= PHASE_VESC_FALLBACK_MIN {
+                        phase = if phase > PHASE_VESC_FALLBACK_MIN {
+                            phase - 1
+                        } else {
+                            PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
+                        };
+                        pending = Some(PendingSource::Vesc);
+                    } else {
+                        pending = Some(PendingSource::Refloat);
+                    }
+
+                    let req = if matches!(op, LinkOp::RequestUniversal) {
+                        let r = link.request_universal();
+                        prop_assert_eq!(r, link_into.request_universal());
+                        r
+                    } else {
+                        let r = link.request(board);
+                        prop_assert_eq!(r, link_into.request(board));
+                        r
+                    };
+                    if expect_selective {
+                        prop_assert_eq!(req, &VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
+                    } else {
+                        prop_assert_ne!(req, &VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
+                    }
+                }
+                LinkOp::ExpectSettings => {
+                    account_miss(pending, &mut phase);
+                    pending = Some(PendingSource::Vesc);
+                    link.expect_settings_telemetry();
+                    link_into.expect_settings_telemetry();
+                }
+                LinkOp::DeferReprobe => {
+                    if phase == PHASE_VESC_FALLBACK_MIN {
+                        phase = PHASE_VESC_FALLBACK_MIN + 1;
+                    }
+                    link.defer_refloat_reprobe();
+                    link_into.defer_refloat_reprobe();
+                }
+                LinkOp::ReceiveRefloatSample => {
+                    let body = valid_refloat_body();
+                    let prev_out = slot_out;
+                    let r = link.receive_body(&body);
+                    let st = link_into.receive_body_into(&body, &mut slot_out);
+                    if pending == Some(PendingSource::Refloat) {
+                        pending = None;
+                        phase = PHASE_REFLOAT_IDENTIFIED;
+                        last_pct = None;
+                        prop_assert!(r.is_ok());
+                        prop_assert_eq!(st, ReceiveStatus::Sample);
+                        prop_assert_eq!(slot_out, r.expect("ok"));
+                    } else {
+                        prop_assert_eq!(r, Err(Error::Unexpected));
+                        prop_assert_eq!(st, ReceiveStatus::Error);
+                        prop_assert_eq!(slot_out, prev_out);
+                    }
+                }
+                LinkOp::ReceiveDisabled => {
+                    let body = [COMM_CUSTOM_APP_DATA, 101, 24];
+                    let prev_out = slot_out;
+                    let r = link.receive_body(&body);
+                    let st = link_into.receive_body_into(&body, &mut slot_out);
+                    if pending == Some(PendingSource::Refloat) {
+                        pending = None;
+                        phase = PHASE_VESC_FALLBACK_FULL;
+                        last_pct = None;
+                        prop_assert_eq!(r, Ok(None));
+                        prop_assert_eq!(st, ReceiveStatus::Disabled);
+                        prop_assert_eq!(slot_out, None);
+                    } else {
+                        prop_assert_eq!(r, Err(Error::Unexpected));
+                        prop_assert_eq!(st, ReceiveStatus::Error);
+                        prop_assert_eq!(slot_out, prev_out);
+                    }
+                }
+                LinkOp::ReceiveSelective(batt) => {
+                    let body = build_selective(
+                        SelectiveFields {
+                            mask: VALUES_SETUP_SELECTIVE_MASK,
+                            curr_in: 0,
+                            duty: 0,
+                            erpm: 0,
+                            dv: 600,
+                            batt,
+                            fault: 0,
+                        },
+                        &[],
+                    );
+                    let prev_out = slot_out;
+                    let r = link.receive_body(&body);
+                    let st = link_into.receive_body_into(&body, &mut slot_out);
+                    if pending == Some(PendingSource::Vesc) {
+                        pending = None;
+                        last_pct = (batt <= 1000)
+                            .then(|| Percent::try_new((batt / 10) as u8).expect("valid pct"));
+                        prop_assert!(r.is_ok());
+                        prop_assert_eq!(st, ReceiveStatus::Sample);
+                        prop_assert_eq!(slot_out, r.expect("ok"));
+                    } else {
+                        prop_assert_eq!(r, Err(Error::Unexpected));
+                        prop_assert_eq!(st, ReceiveStatus::Error);
+                        prop_assert_eq!(slot_out, prev_out);
+                    }
+                }
+                LinkOp::ReceiveCorrupt => {
+                    let body = [COMM_CUSTOM_APP_DATA, 99, 0];
+                    let prev_out = slot_out;
+                    prop_assert!(link.receive_body(&body).is_err());
+                    prop_assert_eq!(link_into.receive_body_into(&body, &mut slot_out), ReceiveStatus::Error);
+                    prop_assert_eq!(slot_out, prev_out);
+                }
+            }
+
+            prop_assert_eq!(link.in_vesc_fallback(), phase >= PHASE_VESC_FALLBACK_MIN);
+            prop_assert_eq!(link_into.in_vesc_fallback(), phase >= PHASE_VESC_FALLBACK_MIN);
+            prop_assert_eq!(link.last_vesc_battery_pct(), last_pct);
+            prop_assert_eq!(link_into.last_vesc_battery_pct(), last_pct);
+        }
+    }
+}

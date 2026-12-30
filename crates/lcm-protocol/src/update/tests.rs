@@ -268,3 +268,6 @@ fn sender_responds_to_valid_request() {
     assert_eq!(payload.len(), REQUEST_PAYLOAD_LEN + PAGE_SIZE);
     assert_eq!(&payload[..5], &FRAME_PREFIX);
 }
+
+#[cfg(not(target_arch = "arm"))]
+mod properties;
