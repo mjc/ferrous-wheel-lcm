@@ -79,14 +79,16 @@ pub(crate) enum TxAction {
 
 /// Exact `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`) payload polled by the
 /// universal LCM app (`mask = 0x0001_01B8`).
-pub(crate) const SELECTIVE_VALUES_MASK: u32 = 0x0001_01B8;
-const SELECTIVE_VALUES_REQUEST_PAYLOAD: [u8; 5] = [
-    vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE,
-    0x00,
-    0x01,
-    0x01,
-    0xb8,
-];
+const SELECTIVE_VALUES_REQUEST_PAYLOAD: [u8; 5] = {
+    let [m0, m1, m2, m3] = vesc_protocol::telemetry::VALUES_SETUP_LCM_MASK.to_be_bytes();
+    [
+        vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE,
+        m0,
+        m1,
+        m2,
+        m3,
+    ]
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UpdateSnapshot {

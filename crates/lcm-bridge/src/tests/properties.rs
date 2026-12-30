@@ -64,27 +64,29 @@ proptest! {
         fault_active in any::<bool>(),
         fault_wire_code in any::<u8>(),
     ) {
-        let mut tx = [0xa5_u8; MAX_TX_CHUNK];
-        let len = encode_selective_values_reply_from(
-            SelectiveValuesSample {
-                input_current_amps,
-                duty_ratio,
-                erpm,
-                input_volts,
-                battery_fraction,
-                fault_active,
-                fault_wire_code,
-            },
-            &mut tx,
+        use vesc_protocol::telemetry::{
+            SelectiveValuesLcm, VALUES_SETUP_LCM_FRAME_LEN, VALUES_SETUP_LCM_MASK,
+            VALUES_SETUP_LCM_PAYLOAD_LEN, normalize_fault_code,
+        };
+
+        let reply = SelectiveValuesLcm::try_from_telemetry_f32(
+            input_current_amps,
+            duty_ratio,
+            erpm,
+            input_volts,
+            battery_fraction,
+            fault_active,
+            fault_wire_code,
         )
         .expect("finite core telemetry must encode");
 
-        prop_assert_eq!(len, SELECTIVE_VALUES_REPLY_FRAME_LEN);
-        let body = vesc_protocol::parse_short_frame(&tx[..len])
+        let frame = reply.encode_frame();
+        prop_assert_eq!(frame.len(), VALUES_SETUP_LCM_FRAME_LEN);
+        let body = vesc_protocol::parse_short_frame(&frame)
             .expect("encoded reply must be valid short frame");
-        prop_assert_eq!(body.len(), 20);
+        prop_assert_eq!(body.len(), VALUES_SETUP_LCM_PAYLOAD_LEN);
         prop_assert_eq!(body[0], vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE);
-        prop_assert_eq!(&body[1..5], &SELECTIVE_VALUES_MASK.to_be_bytes());
+        prop_assert_eq!(&body[1..5], &VALUES_SETUP_LCM_MASK.to_be_bytes());
         prop_assert_eq!(
             i32::from_be_bytes(body[5..9].try_into().unwrap()),
             vesc_protocol::buffer::saturating_round_f32_to_i32(input_current_amps * 100.0_f32)
@@ -112,12 +114,7 @@ proptest! {
             u16::from_be_bytes(body[17..19].try_into().unwrap()),
             expected_batt
         );
-        let expected_fault = if fault_active && fault_wire_code == 0 {
-            1
-        } else {
-            fault_wire_code
-        };
-        prop_assert_eq!(body[19], expected_fault);
+        prop_assert_eq!(body[19], normalize_fault_code(fault_active, fault_wire_code));
     }
 
     #[test]
@@ -125,23 +122,96 @@ proptest! {
         field in 0_u8..4,
         bad in non_finite_f32(),
     ) {
-        let mut sample = SelectiveValuesSample {
-            input_current_amps: 1.0,
-            duty_ratio: 0.2,
-            erpm: 100.0,
-            input_volts: 60.0,
-            battery_fraction: 0.5,
-            fault_active: false,
-            fault_wire_code: 0,
-        };
+        use vesc_protocol::telemetry::SelectiveValuesLcm;
+
+        let (mut curr, mut duty, mut erpm, mut volts) = (1.0_f32, 0.2_f32, 100.0_f32, 60.0_f32);
         match field {
-            0 => sample.input_current_amps = bad,
-            1 => sample.duty_ratio = bad,
-            2 => sample.erpm = bad,
-            _ => sample.input_volts = bad,
+            0 => curr = bad,
+            1 => duty = bad,
+            2 => erpm = bad,
+            _ => volts = bad,
         }
-        let mut tx = [0xa5_u8; MAX_TX_CHUNK];
-        prop_assert_eq!(encode_selective_values_reply_from(sample, &mut tx), None);
+        prop_assert_eq!(
+            SelectiveValuesLcm::try_from_telemetry_f32(curr, duty, erpm, volts, 0.5, false, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn footpad_state_from_adc_fails_closed_on_invalid_readings(
+        left in prop_oneof![
+            Just(None),
+            non_finite_f32().prop_map(Some),
+            (-10.0_f32..-0.001_f32).prop_map(Some),
+            (0.0_f32..=5.0_f32).prop_map(Some),
+        ],
+        right in prop_oneof![
+            Just(None),
+            non_finite_f32().prop_map(Some),
+            (-10.0_f32..-0.001_f32).prop_map(Some),
+            (0.0_f32..=5.0_f32).prop_map(Some),
+        ],
+    ) {
+        use refloat_protocol::FootpadState;
+
+        let actual = FootpadState::from_adc(left, right, FOOTPAD_ACTIVE_VOLTS);
+        let expected = match (left, right) {
+            (Some(l), Some(r)) if l.is_finite() && r.is_finite() && l >= 0.0 && r >= 0.0 => {
+                match (l >= FOOTPAD_ACTIVE_VOLTS, r >= FOOTPAD_ACTIVE_VOLTS) {
+                    (false, false) => FootpadState::None,
+                    (true, false) => FootpadState::Left,
+                    (false, true) => FootpadState::Right,
+                    (true, true) => FootpadState::Both,
+                }
+            }
+            _ => FootpadState::Both,
+        };
+        prop_assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn lcm_motor_sample_classifies_stationary_vs_startup_and_normalizes_fault(
+        input_current_amps in -5.0_f32..=5.0_f32,
+        duty_ratio in -0.5_f32..=0.5_f32,
+        erpm in -50.0_f32..=50.0_f32,
+        input_volts in 20.0_f32..=100.0_f32,
+        fault_active in any::<bool>(),
+        fault_wire_code in any::<u8>(),
+    ) {
+        use refloat_protocol::{
+            FootpadState, LcmMotorSample, LcmStationaryThresholds, RefloatState,
+        };
+
+        let sample = LcmMotorSample {
+            input_current_amps,
+            duty_ratio,
+            erpm,
+            input_volts,
+            fault_active,
+            fault_wire_code,
+        };
+        let thresholds = LcmStationaryThresholds::DEFAULT;
+        let expected_fault =
+            vesc_protocol::telemetry::normalize_fault_code(fault_active, fault_wire_code);
+        let expected_stationary = expected_fault == 0
+            && (-thresholds.max_erpm..=thresholds.max_erpm).contains(&erpm)
+            && (-thresholds.max_current_amps..=thresholds.max_current_amps)
+                .contains(&input_current_amps)
+            && (-thresholds.max_duty_ratio..=thresholds.max_duty_ratio).contains(&duty_ratio);
+
+        prop_assert_eq!(sample.normalized_fault(), expected_fault);
+        prop_assert_eq!(sample.is_stationary(thresholds), expected_stationary);
+
+        let built = sample
+            .try_to_sample(FootpadState::None, thresholds)
+            .expect("bounded valid voltage encodes");
+        let expected_state = if expected_stationary {
+            RefloatState::FaultStartup
+        } else {
+            RefloatState::Startup
+        };
+        prop_assert_eq!(built.flags().state, expected_state);
+        prop_assert_eq!(built.fault(), expected_fault);
     }
 
     #[test]

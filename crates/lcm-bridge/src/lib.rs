@@ -47,7 +47,10 @@ use core::time::Duration;
 
 use lcm_protocol::update;
 use vescpkg_rs::prelude::*;
-use vescpkg_rs::{AnalogPin, BaudRate, UartDuplexMode, UartSession};
+use vescpkg_rs::sync::PackageMutex;
+use vescpkg_rs::{
+    AnalogPin, AppDataReplyBuffer, AppDataReplyError, BaudRate, UartDuplexMode, UartSession,
+};
 
 pub use protocol::{
     CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET, CMD_STATUS,
@@ -56,120 +59,28 @@ pub use protocol::{
     UartStatus, handle_command,
 };
 pub use state::BridgeState;
-use state::{SELECTIVE_VALUES_MASK, TxAction};
+use state::TxAction;
 
-const SELECTIVE_VALUES_REPLY_FRAME_LEN: usize = 25;
 const FOOTPAD_ACTIVE_VOLTS: f32 = 1.5_f32;
-const PARKED_MAX_ERPM: f32 = 10.0_f32;
-const PARKED_MAX_CURRENT_AMPS: f32 = 1.0_f32;
-const PARKED_MAX_DUTY_RATIO: f32 = 0.05_f32;
-
-#[derive(Clone, Copy)]
-struct SelectiveValuesSample {
-    input_current_amps: f32,
-    duty_ratio: f32,
-    erpm: f32,
-    input_volts: f32,
-    battery_fraction: f32,
-    fault_active: bool,
-    fault_wire_code: u8,
-}
-
-fn encode_selective_values_reply_from(
-    sample: SelectiveValuesSample,
-    out: &mut [u8; MAX_TX_CHUNK],
-) -> Option<usize> {
-    if !sample.input_current_amps.is_finite()
-        || !sample.duty_ratio.is_finite()
-        || !sample.erpm.is_finite()
-        || !sample.input_volts.is_finite()
-    {
-        return None;
-    }
-    let frame = out.get_mut(..SELECTIVE_VALUES_REPLY_FRAME_LEN)?;
-    let body = frame.get_mut(2..22)?;
-    let mut writer = vesc_protocol::buffer::BeWriter::new(body);
-    writer
-        .write_u8(vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE)
-        .ok()?;
-    writer.write_u32(SELECTIVE_VALUES_MASK).ok()?;
-    writer
-        .write_i32(vesc_protocol::buffer::saturating_round_f32_to_i32(
-            sample.input_current_amps * 100.0_f32,
-        ))
-        .ok()?;
-    writer
-        .write_i16(vesc_protocol::buffer::saturating_round_f32_to_i16(
-            sample.duty_ratio * 1000.0_f32,
-        ))
-        .ok()?;
-    writer
-        .write_i32(vesc_protocol::buffer::saturating_round_f32_to_i32(
-            sample.erpm,
-        ))
-        .ok()?;
-    writer
-        .write_u16(vesc_protocol::buffer::saturating_round_f32_to_u16(
-            sample.input_volts * 10.0_f32,
-        ))
-        .ok()?;
-    let batt_permille = if sample.battery_fraction.is_finite()
-        && (0.0_f32..=1.0_f32).contains(&sample.battery_fraction)
-    {
-        vesc_protocol::buffer::saturating_round_f32_to_u16(sample.battery_fraction * 1000.0_f32)
-    } else {
-        u16::MAX
-    };
-    writer.write_u16(batt_permille).ok()?;
-    let wire_fault = if sample.fault_active && sample.fault_wire_code == 0 {
-        1
-    } else {
-        sample.fault_wire_code
-    };
-    writer.write_u8(wire_fault).ok()?;
-    if vesc_protocol::seal_short_frame(frame) {
-        Some(SELECTIVE_VALUES_REPLY_FRAME_LEN)
-    } else {
-        None
-    }
-}
-
-fn telemetry_sample(telemetry: vescpkg_rs::FirmwareMotorTelemetry) -> SelectiveValuesSample {
-    let (fault_active, fault_code) = telemetry.firmware_fault().active_and_wire_code();
-    SelectiveValuesSample {
-        input_current_amps: telemetry.battery_current().as_amps(),
-        duty_ratio: telemetry.duty_cycle().as_ratio(),
-        erpm: telemetry.electrical_speed().as_revolutions_per_minute(),
-        input_volts: telemetry.input_voltage().as_volts(),
-        battery_fraction: telemetry.battery_level().as_fraction(),
-        fault_active,
-        fault_wire_code: fault_code.wire_code(),
-    }
-}
 
 fn encode_selective_values_reply(
     telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     out: &mut [u8; MAX_TX_CHUNK],
 ) -> Option<usize> {
-    encode_selective_values_reply_from(telemetry_sample(telemetry), out)
-}
-
-fn decode_footpad_state(
-    adc1_volts: Option<f32>,
-    adc2_volts: Option<f32>,
-) -> refloat_protocol::FootpadState {
-    let (Some(left), Some(right)) = (adc1_volts, adc2_volts) else {
-        return refloat_protocol::FootpadState::Both;
-    };
-    if !left.is_finite() || !right.is_finite() || left < 0.0_f32 || right < 0.0_f32 {
-        return refloat_protocol::FootpadState::Both;
-    }
-    match (left >= FOOTPAD_ACTIVE_VOLTS, right >= FOOTPAD_ACTIVE_VOLTS) {
-        (false, false) => refloat_protocol::FootpadState::None,
-        (true, false) => refloat_protocol::FootpadState::Left,
-        (false, true) => refloat_protocol::FootpadState::Right,
-        (true, true) => refloat_protocol::FootpadState::Both,
-    }
+    let (fault_active, fault_code) = telemetry.firmware_fault().active_and_wire_code();
+    let sample = vesc_protocol::telemetry::SelectiveValuesLcm::try_from_telemetry_f32(
+        telemetry.battery_current().as_amps(),
+        telemetry.duty_cycle().as_ratio(),
+        telemetry.electrical_speed().as_revolutions_per_minute(),
+        telemetry.input_voltage().as_volts(),
+        telemetry.battery_level().as_fraction(),
+        fault_active,
+        fault_code.wire_code(),
+    )?;
+    let (dst, _) =
+        out.split_first_chunk_mut::<{ vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN }>()?;
+    *dst = sample.encode_frame();
+    Some(vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN)
 }
 
 fn sample_footpads(gpio: vescpkg_rs::Gpio) -> refloat_protocol::FootpadState {
@@ -183,61 +94,19 @@ fn sample_footpads(gpio: vescpkg_rs::Gpio) -> refloat_protocol::FootpadState {
         .ok()
         .flatten()
         .map(vescpkg_rs::AdcVoltage::as_volts);
-    decode_footpad_state(adc1, adc2)
+    refloat_protocol::FootpadState::from_adc(adc1, adc2, FOOTPAD_ACTIVE_VOLTS)
 }
 
-fn encode_refloat_poll_reply_from(
-    sample: SelectiveValuesSample,
-    pads: refloat_protocol::FootpadState,
-    out: &mut [u8; MAX_TX_CHUNK],
-) -> Option<usize> {
-    if !sample.input_current_amps.is_finite()
-        || !sample.duty_ratio.is_finite()
-        || !sample.erpm.is_finite()
-        || !sample.input_volts.is_finite()
-    {
-        return None;
+fn motor_sample(telemetry: vescpkg_rs::FirmwareMotorTelemetry) -> refloat_protocol::LcmMotorSample {
+    let (fault_active, fault_code) = telemetry.firmware_fault().active_and_wire_code();
+    refloat_protocol::LcmMotorSample {
+        input_current_amps: telemetry.battery_current().as_amps(),
+        duty_ratio: telemetry.duty_cycle().as_ratio(),
+        erpm: telemetry.electrical_speed().as_revolutions_per_minute(),
+        input_volts: telemetry.input_voltage().as_volts(),
+        fault_active,
+        fault_wire_code: fault_code.wire_code(),
     }
-    let decivolts = refloat_protocol::Decivolts::try_new(
-        vesc_protocol::buffer::saturating_round_f32_to_u16(sample.input_volts * 10.0_f32),
-    )?;
-    let wire_fault = if sample.fault_active && sample.fault_wire_code == 0 {
-        1
-    } else {
-        sample.fault_wire_code
-    };
-    let stationary = (-PARKED_MAX_ERPM..=PARKED_MAX_ERPM).contains(&sample.erpm)
-        && (-PARKED_MAX_CURRENT_AMPS..=PARKED_MAX_CURRENT_AMPS)
-            .contains(&sample.input_current_amps)
-        && (-PARKED_MAX_DUTY_RATIO..=PARKED_MAX_DUTY_RATIO).contains(&sample.duty_ratio)
-        && wire_fault == 0;
-    let state = if stationary {
-        refloat_protocol::RefloatState::FaultStartup
-    } else {
-        refloat_protocol::RefloatState::Startup
-    };
-    let flags = refloat_protocol::LcmFlags {
-        state,
-        footpad: pads,
-        handtest: false,
-    };
-    let erpm = vesc_protocol::buffer::saturating_round_f32_to_i16(sample.erpm);
-    let input_amps = vesc_protocol::buffer::saturating_round_f32_to_i16(sample.input_current_amps);
-    let lcm_sample = refloat_protocol::LcmSample::try_new(
-        flags,
-        wire_fault,
-        0,
-        erpm,
-        input_amps,
-        decivolts,
-        refloat_protocol::LcmExtension::None,
-    )
-    .ok()?;
-    refloat_protocol::encode_lcm_poll_reply_frame_into(
-        &refloat_protocol::LcmPollReply::Active(lcm_sample),
-        out,
-    )
-    .ok()
 }
 
 fn encode_refloat_poll_reply(
@@ -245,7 +114,9 @@ fn encode_refloat_poll_reply(
     pads: refloat_protocol::FootpadState,
     out: &mut [u8; MAX_TX_CHUNK],
 ) -> Option<usize> {
-    encode_refloat_poll_reply_from(telemetry_sample(telemetry), pads, out)
+    let reply = motor_sample(telemetry)
+        .try_to_poll_reply(pads, refloat_protocol::LcmStationaryThresholds::DEFAULT)?;
+    refloat_protocol::encode_lcm_poll_reply_frame_into(&reply, out).ok()
 }
 
 const UART_BAUD_RATE: u32 = 115_200;
@@ -300,7 +171,9 @@ impl LcmBridgeWorker {
     }
     fn dispatch_tx_action(
         uart: &mut UartSession,
-        ctx: &mut ThreadContext<BridgeState>,
+        shared: &PackageMutex<BridgeState>,
+        fw: Firmware,
+        io: &mut FirmwareEffects,
         action: TxAction,
         tx_buf: &mut [u8; MAX_TX_CHUNK],
     ) {
@@ -309,7 +182,7 @@ impl LcmBridgeWorker {
                 if let Some(frame) = tx_buf.get(..update::RESPONSE_LEN) {
                     let written = Self::write_all_bounded(uart, frame);
                     if written > 0 {
-                        let _ = ctx.with_state_mut(|state| {
+                        shared.with_lock(io, |state| {
                             state.record_update_sent(generation, page, written);
                         });
                     }
@@ -319,7 +192,7 @@ impl LcmBridgeWorker {
                 if let Some(bytes) = tx_buf.get(..usize::from(len.get())) {
                     let written = Self::write_all_bounded(uart, bytes);
                     if written > 0 {
-                        let _ = ctx.with_state_mut(|state| {
+                        shared.with_lock(io, |state| {
                             state.record_tx_bytes(written);
                         });
                     }
@@ -329,35 +202,32 @@ impl LcmBridgeWorker {
                 if let Some(bytes) = tx_buf.get(..usize::from(len.get())) {
                     let written = Self::write_all_bounded(uart, bytes);
                     if written > 0 {
-                        let _ = ctx.with_state_mut(|state| {
+                        shared.with_lock(io, |state| {
                             state.record_settings_sent(seq, written);
                         });
                     }
                 }
             }
             TxAction::ReplySelectiveValues => {
-                if let Some(len) = encode_selective_values_reply(ctx.firmware().telemetry(), tx_buf)
+                if let Some(len) = encode_selective_values_reply(fw.telemetry(), tx_buf)
                     && let Some(bytes) = tx_buf.get(..len)
                 {
                     let written = Self::write_all_bounded(uart, bytes);
                     if written > 0 {
-                        let _ = ctx.with_state_mut(|state| {
+                        shared.with_lock(io, |state| {
                             state.record_tx_bytes(written);
                         });
                     }
                 }
             }
             TxAction::ReplyRefloatPoll => {
-                let firmware = ctx.firmware();
-                if let Some(len) = encode_refloat_poll_reply(
-                    firmware.telemetry(),
-                    sample_footpads(firmware.gpio()),
-                    tx_buf,
-                ) && let Some(bytes) = tx_buf.get(..len)
+                if let Some(len) =
+                    encode_refloat_poll_reply(fw.telemetry(), sample_footpads(fw.gpio()), tx_buf)
+                    && let Some(bytes) = tx_buf.get(..len)
                 {
                     let written = Self::write_all_bounded(uart, bytes);
                     if written > 0 {
-                        let _ = ctx.with_state_mut(|state| {
+                        shared.with_lock(io, |state| {
                             state.record_tx_bytes(written);
                         });
                     }
@@ -368,20 +238,21 @@ impl LcmBridgeWorker {
     }
 }
 
-impl Worker for LcmBridgeWorker {
-    type State = BridgeState;
+impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
+    type Seed = ();
 
-    fn start(ctx: &mut ThreadContext<Self::State>) -> Option<Self> {
+    fn start(
+        shared: &PackageMutex<BridgeState>,
+        (): Self::Seed,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
+    ) -> Option<Self> {
         let baud = BaudRate::try_new(UART_BAUD_RATE).ok()?;
-        let (uart, status) = match ctx
-            .firmware()
-            .uart()
-            .take_over(baud, UartDuplexMode::FullDuplex)
-        {
+        let (uart, status) = match fw.uart().take_over(baud, UartDuplexMode::FullDuplex) {
             Ok(session) => (Some(session), UartStatus::Ready),
             Err(err) => (None, UartStatus::from_error(err)),
         };
-        let _ = ctx.with_state_mut(|state| {
+        shared.with_lock(io, |state| {
             state.set_uart_status(status);
         });
         Some(Self {
@@ -390,24 +261,25 @@ impl Worker for LcmBridgeWorker {
         })
     }
 
-    fn step(&mut self, ctx: &mut ThreadContext<Self::State>) -> Option<Duration> {
+    fn step(
+        &mut self,
+        shared: &PackageMutex<BridgeState>,
+        fw: &Firmware,
+        io: &mut FirmwareEffects,
+    ) -> Option<Duration> {
         let Some(uart) = self.uart.as_mut() else {
             self.uart_retry_ticks = self.uart_retry_ticks.saturating_add(1);
             if self.uart_retry_ticks >= UART_RETRY_POLLS {
                 self.uart_retry_ticks = 0;
                 if let Ok(baud) = BaudRate::try_new(UART_BAUD_RATE) {
-                    let status = match ctx
-                        .firmware()
-                        .uart()
-                        .take_over(baud, UartDuplexMode::FullDuplex)
-                    {
+                    let status = match fw.uart().take_over(baud, UartDuplexMode::FullDuplex) {
                         Ok(session) => {
                             self.uart = Some(session);
                             UartStatus::Ready
                         }
                         Err(err) => UartStatus::from_error(err),
                     };
-                    let _ = ctx.with_state_mut(|state| {
+                    shared.with_lock(io, |state| {
                         state.set_uart_status(status);
                     });
                 }
@@ -422,16 +294,16 @@ impl Worker for LcmBridgeWorker {
         let mut rx_offset = 0_usize;
         let rx_slice = rx_chunk.get(..rx_n).unwrap_or(&[]);
         while rx_offset < rx_n {
-            let action = ctx.with_state_mut(|state| {
+            let action = shared.with_lock(io, |state| {
                 state.process_rx_until_action(rx_slice, &mut rx_offset, &mut tx_buf)
-            })?;
-            Self::dispatch_tx_action(uart, ctx, action, &mut tx_buf);
+            });
+            Self::dispatch_tx_action(uart, shared, *fw, io, action, &mut tx_buf);
         }
 
-        let ota_active = ctx.with_state_mut(|state| {
+        let ota_active = shared.with_lock(io, |state| {
             state.tick_settings();
             state.is_ota_active()
-        })?;
+        });
 
         Some(if ota_active {
             OTA_POLL_INTERVAL
@@ -441,18 +313,22 @@ impl Worker for LcmBridgeWorker {
     }
 }
 
-struct LcmBridgeAppData;
+/// App-data callback handler for the LCM bridge package.
+pub struct LcmBridgeAppData;
 
-impl AppDataHandler for LcmBridgeAppData {
-    type State = BridgeState;
-
+impl AppDataHandler<PackageMutex<BridgeState>> for LcmBridgeAppData {
     fn handle(
-        context: &mut StatefulCallbackContext<'_, Self::State>,
+        &mut self,
+        shared: &PackageMutex<BridgeState>,
         packet: AppDataPacket<'_>,
         reply: &mut AppDataReply<'_>,
+        _fw: &Firmware,
+        io: &mut FirmwareEffects,
     ) {
-        let _ = reply.write_with_scratch::<MAX_REPLY_LEN>(|bytes| {
-            context.with_state_mut(|state| handle_command(state, packet.as_bytes(), bytes))
+        let _ = reply.write_with_scratch(|bytes| {
+            shared
+                .with_lock(io, |state| handle_command(state, packet.as_bytes(), bytes))
+                .ok_or(AppDataReplyError::SliceOutOfBounds)
         });
     }
 }
@@ -461,26 +337,35 @@ impl AppDataHandler for LcmBridgeAppData {
 pub struct LcmBridgePackage;
 
 impl VescPackage for LcmBridgePackage {
-    type State = BridgeState;
+    type Shared = PackageMutex<BridgeState>;
+    type Imu = ();
+    type AppData = LcmBridgeAppData;
+    type AppDataReply = AppDataReplyBuffer<MAX_REPLY_LEN>;
+    type CustomConfig = ();
+    type StartTokens = ();
+
+    fn init_payload(
+        payload: &mut PayloadInit<'_, Self>,
+        _fw: &Firmware,
+        _io: &mut FirmwareEffects,
+    ) -> Result<Self::StartTokens, PackageStartError> {
+        payload.init_shared_in_place(PackageMutex::init_in_place(BridgeState::init_in_place()));
+        payload.write_app_data(LcmBridgeAppData);
+        Ok(())
+    }
 
     fn start(
-        start: PackageStart<'_>,
-    ) -> Result<StatefulPackageStart<'_, Self::State>, PackageStartError> {
-        let mut started = start.install_runtime_state_in_place(BridgeState::init_in_place())?;
-        started.spawn_threads([ThreadSpec::worker::<LcmBridgeWorker, WORKER_STACK_BYTES>(
+        ctx: &mut PackageStartContext<'_, Self>,
+        (): Self::StartTokens,
+    ) -> Result<(), PackageStartError> {
+        ctx.spawn_worker::<LcmBridgeWorker, WORKER_STACK_BYTES>(
             vescpkg_rs::thread_name!("LCM Update"),
-        )])?;
-        started.register_app_data::<LcmBridgeAppData>()?;
-        Ok(started)
+            (),
+        )
     }
 }
 
-vescpkg_rs::vesc_package!(
-    LcmBridgePackage,
-    state = BridgeState,
-    app_data = LcmBridgeAppData,
-    library
-);
+vescpkg_rs::vesc_package!(LcmBridgePackage, library);
 
 #[cfg(test)]
 mod settings_roundtrip;
@@ -689,7 +574,7 @@ mod tests {
 
         let reset = pkg.dispatch_app_data(&[CMD_UPDATE_RESET]).unwrap();
         assert_eq!(reset.as_bytes(), Some(&[CMD_UPDATE_RESET, 0][..]));
-        assert!(pkg.stop());
+        assert_eq!(pkg.stop(), vescpkg_rs::PackageStopDisposition::Drop);
     }
 
     #[test]
@@ -820,11 +705,16 @@ mod tests {
 
         let ota = pkg.dispatch_app_data(&[CMD_UPDATE_STATUS]).unwrap();
         assert_eq!(ota.as_bytes().map(<[u8]>::len), Some(12));
-        assert!(pkg.stop());
+        assert_eq!(pkg.stop(), vescpkg_rs::PackageStopDisposition::Drop);
     }
 
     #[test]
     fn selective_values_poll_replies_with_telemetry_and_defers_to_enter_ota() {
+        use vesc_protocol::telemetry::{
+            SelectiveValuesLcm, VALUES_SETUP_LCM_FRAME_LEN, VALUES_SETUP_LCM_MASK,
+            VALUES_SETUP_LCM_PAYLOAD_LEN,
+        };
+
         let mut state = BridgeState::new();
         let poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
         let mut tx = [0_u8; MAX_TX_CHUNK];
@@ -834,27 +724,18 @@ mod tests {
             TxAction::ReplySelectiveValues
         );
 
-        let len = encode_selective_values_reply_from(
-            SelectiveValuesSample {
-                input_current_amps: 0.25,
-                duty_ratio: 0.0,
-                erpm: 0.0,
-                input_volts: 54.6,
-                battery_fraction: 0.72,
-                fault_active: false,
-                fault_wire_code: 0,
-            },
-            &mut tx,
-        )
-        .expect("finite telemetry encodes");
-        assert_eq!(len, SELECTIVE_VALUES_REPLY_FRAME_LEN);
-        let body = vesc_protocol::parse_short_frame(&tx[..len]).expect("valid short frame");
-        assert_eq!(body.len(), 20);
+        let reply =
+            SelectiveValuesLcm::try_from_telemetry_f32(0.25, 0.0, 0.0, 54.6, 0.72, false, 0)
+                .expect("finite telemetry encodes");
+        let frame = reply.encode_frame();
+        assert_eq!(frame.len(), VALUES_SETUP_LCM_FRAME_LEN);
+        let body = vesc_protocol::parse_short_frame(&frame).expect("valid short frame");
+        assert_eq!(body.len(), VALUES_SETUP_LCM_PAYLOAD_LEN);
         assert_eq!(
             body[0],
             vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE
         );
-        assert_eq!(&body[1..5], &SELECTIVE_VALUES_MASK.to_be_bytes());
+        assert_eq!(&body[1..5], &VALUES_SETUP_LCM_MASK.to_be_bytes());
         assert_eq!(i32::from_be_bytes(body[5..9].try_into().unwrap()), 25);
         assert_eq!(i16::from_be_bytes(body[9..11].try_into().unwrap()), 0);
         assert_eq!(i32::from_be_bytes(body[11..15].try_into().unwrap()), 0);
@@ -864,19 +745,24 @@ mod tests {
 
         // Non-finite motor telemetry fails closed.
         assert_eq!(
-            encode_selective_values_reply_from(
-                SelectiveValuesSample {
-                    input_current_amps: f32::NAN,
-                    duty_ratio: 0.0,
-                    erpm: 0.0,
-                    input_volts: 54.6,
-                    battery_fraction: 0.72,
-                    fault_active: false,
-                    fault_wire_code: 0,
-                },
-                &mut tx,
-            ),
+            SelectiveValuesLcm::try_from_telemetry_f32(f32::NAN, 0.0, 0.0, 54.6, 0.72, false, 0),
             None
+        );
+
+        // Unavailable battery fraction encodes sentinel u16::MAX.
+        assert_eq!(
+            SelectiveValuesLcm::try_from_telemetry_f32(0.25, 0.0, 0.0, 54.6, 1.2, false, 0)
+                .expect("battery sentinel keeps reply valid")
+                .battery_permille,
+            u16::MAX
+        );
+
+        // Active fault with zero wire code normalizes to 1.
+        assert_eq!(
+            SelectiveValuesLcm::try_from_telemetry_f32(0.25, 0.0, 0.0, 54.6, 0.72, true, 0)
+                .expect("active fault encodes")
+                .fault,
+            1
         );
 
         // Queued ENTER_OTA takes priority over replying with telemetry.
@@ -894,39 +780,48 @@ mod tests {
     }
 
     #[test]
-    fn decode_footpad_state_checks_thresholds_and_fails_closed() {
+    fn footpad_state_checks_thresholds_and_fails_closed() {
         use refloat_protocol::FootpadState;
 
         assert_eq!(
-            decode_footpad_state(Some(0.1), Some(0.2)),
+            FootpadState::from_adc(Some(0.1), Some(0.2), FOOTPAD_ACTIVE_VOLTS),
             FootpadState::None
         );
         assert_eq!(
-            decode_footpad_state(Some(1.5), Some(0.2)),
+            FootpadState::from_adc(Some(1.5), Some(0.2), FOOTPAD_ACTIVE_VOLTS),
             FootpadState::Left
         );
         assert_eq!(
-            decode_footpad_state(Some(0.2), Some(2.8)),
+            FootpadState::from_adc(Some(0.2), Some(2.8), FOOTPAD_ACTIVE_VOLTS),
             FootpadState::Right
         );
         assert_eq!(
-            decode_footpad_state(Some(2.5), Some(2.5)),
-            FootpadState::Both
-        );
-        assert_eq!(decode_footpad_state(None, Some(0.0)), FootpadState::Both);
-        assert_eq!(
-            decode_footpad_state(Some(f32::NAN), Some(0.0)),
+            FootpadState::from_adc(Some(2.5), Some(2.5), FOOTPAD_ACTIVE_VOLTS),
             FootpadState::Both
         );
         assert_eq!(
-            decode_footpad_state(Some(-0.1), Some(0.0)),
+            FootpadState::from_adc(None, Some(0.0), FOOTPAD_ACTIVE_VOLTS),
+            FootpadState::Both
+        );
+        assert_eq!(
+            FootpadState::from_adc(Some(f32::NAN), Some(0.0), FOOTPAD_ACTIVE_VOLTS),
+            FootpadState::Both
+        );
+        assert_eq!(
+            FootpadState::from_adc(Some(-0.1), Some(0.0), FOOTPAD_ACTIVE_VOLTS),
+            FootpadState::Both
+        );
+        assert_eq!(
+            FootpadState::from_adc(Some(0.1), Some(0.2), -1.0),
             FootpadState::Both
         );
     }
 
     #[test]
     fn refloat_poll_reply_encodes_live_telemetry_and_fails_closed_on_motion_or_fault() {
-        use refloat_protocol::{FootpadState, LcmPollReply, RefloatState};
+        use refloat_protocol::{
+            FootpadState, LcmMotorSample, LcmPollReply, LcmStationaryThresholds, RefloatState,
+        };
 
         let mut state = BridgeState::new();
         let mut tx = [0_u8; MAX_TX_CHUNK];
@@ -940,18 +835,18 @@ mod tests {
             TxAction::ReplyRefloatPoll
         );
 
-        let parked = SelectiveValuesSample {
+        let parked = LcmMotorSample {
             input_current_amps: 0.2,
             duty_ratio: 0.0,
             erpm: 0.0,
             input_volts: 62.6,
-            battery_fraction: 0.72,
             fault_active: false,
             fault_wire_code: 0,
         };
-        let decode_active = |sample: SelectiveValuesSample, pads: FootpadState| {
+        let decode_active = |sample: LcmMotorSample, pads: FootpadState| {
+            let reply = sample.try_to_poll_reply(pads, LcmStationaryThresholds::DEFAULT)?;
             let mut buf = [0_u8; MAX_TX_CHUNK];
-            let len = encode_refloat_poll_reply_from(sample, pads, &mut buf)?;
+            let len = refloat_protocol::encode_lcm_poll_reply_frame_into(&reply, &mut buf).ok()?;
             let body = vesc_protocol::parse_short_frame(&buf[..len])?;
             match refloat_protocol::decode_lcm_poll_payload(body).ok()? {
                 LcmPollReply::Active(s) => Some((
@@ -981,7 +876,7 @@ mod tests {
         );
         assert_eq!(
             decode_active(
-                SelectiveValuesSample {
+                LcmMotorSample {
                     erpm: 150.0,
                     ..parked
                 },
@@ -992,7 +887,7 @@ mod tests {
         );
         assert_eq!(
             decode_active(
-                SelectiveValuesSample {
+                LcmMotorSample {
                     fault_active: true,
                     fault_wire_code: 0,
                     ..parked
@@ -1004,7 +899,7 @@ mod tests {
         );
         assert_eq!(
             decode_active(
-                SelectiveValuesSample {
+                LcmMotorSample {
                     input_volts: 0.0,
                     ..parked
                 },
@@ -1014,7 +909,7 @@ mod tests {
         );
         assert_eq!(
             decode_active(
-                SelectiveValuesSample {
+                LcmMotorSample {
                     erpm: f32::NAN,
                     ..parked
                 },

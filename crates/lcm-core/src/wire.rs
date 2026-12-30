@@ -21,7 +21,7 @@ pub const UNIVERSAL_LCM_POLL_FRAME: [u8; 20] = encode_lcm_poll_frame::<20>(b"FWL
 /// ALCM compact `COMM_GET_VALUES_SETUP_SELECTIVE` bitmask (20-byte reply):
 /// `curr_in` (3), `duty_now` (4), `rpm` (5), `v_in` (7), `battery_level` (8),
 /// and `fault_code` (16).
-pub const VALUES_SETUP_SELECTIVE_MASK: u32 = 0x0001_01b8;
+pub const VALUES_SETUP_SELECTIVE_MASK: u32 = vesc_protocol::telemetry::VALUES_SETUP_LCM_MASK;
 
 /// Pre-sealed short UART frame requesting `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`)
 /// with [`VALUES_SETUP_SELECTIVE_MASK`].

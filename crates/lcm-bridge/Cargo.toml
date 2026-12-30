@@ -24,13 +24,13 @@ path = "src/main.rs"
 lcm-protocol = { path = "../lcm-protocol" }
 refloat-protocol = { workspace = true }
 vesc-protocol = { workspace = true }
-vescpkg-rs = { workspace = true, features = ["macros", "in-place-init", "global-allocator"] }
+vescpkg-rs = { workspace = true, features = ["macros", "global-allocator"] }
 
 [dev-dependencies]
 hk32f030m = { path = "../hk32f030m" }
 lcm-core = { path = "../lcm-core" }
 lcm-fw = { path = "../lcm-fw" }
-vescpkg-rs = { workspace = true, features = ["macros", "in-place-init", "global-allocator", "test-support"] }
+vescpkg-rs = { workspace = true, features = ["macros", "global-allocator", "test-support"] }
 
 [build-dependencies]
 vescpkg-build-support = { workspace = true }

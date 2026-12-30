@@ -85,37 +85,33 @@ impl Platform for Board {
                 len
             }
             TxAction::Raw { len } => usize::from(len.get()),
-            TxAction::ReplySelectiveValues => encode_selective_values_reply_from(
-                SelectiveValuesSample {
-                    input_current_amps: 0.0,
-                    duty_ratio: 0.0,
-                    erpm: self.erpm,
-                    input_volts: 60.0,
-                    battery_fraction: 0.75,
-                    fault_active: false,
-                    fault_wire_code: 0,
-                },
-                &mut reply,
-            )
-            .unwrap(),
+            TxAction::ReplySelectiveValues => {
+                let sample = vesc_protocol::telemetry::SelectiveValuesLcm::try_from_telemetry_f32(
+                    0.0, 0.0, self.erpm, 60.0, 0.75, false, 0,
+                )
+                .unwrap();
+                let frame = sample.encode_frame();
+                reply[..frame.len()].copy_from_slice(&frame);
+                frame.len()
+            }
             TxAction::ReplyRefloatPoll => {
                 if !self.answer_refloat {
                     return None;
                 }
-                encode_refloat_poll_reply_from(
-                    SelectiveValuesSample {
-                        input_current_amps: 0.0,
-                        duty_ratio: 0.0,
-                        erpm: self.erpm,
-                        input_volts: 60.0,
-                        battery_fraction: 0.75,
-                        fault_active: false,
-                        fault_wire_code: 0,
-                    },
+                let poll = refloat_protocol::LcmMotorSample {
+                    input_current_amps: 0.0,
+                    duty_ratio: 0.0,
+                    erpm: self.erpm,
+                    input_volts: 60.0,
+                    fault_active: false,
+                    fault_wire_code: 0,
+                }
+                .try_to_poll_reply(
                     self.pads,
-                    &mut reply,
+                    refloat_protocol::LcmStationaryThresholds::DEFAULT,
                 )
-                .unwrap()
+                .unwrap();
+                refloat_protocol::encode_lcm_poll_reply_frame_into(&poll, &mut reply).unwrap()
             }
         };
         rx[..len].copy_from_slice(&reply[..len]);
