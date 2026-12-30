@@ -14,10 +14,6 @@ const TELEMETRY_STALE_MISSES: u8 = 20;
 
 pub(super) const IMU_STALE_MISSES: u8 = 4;
 
-/// Local analog footpad activation threshold in millivolts (~2.5 V, matching ALCM).
-const ADC_FOOTPAD_THRESHOLD_MV: u16 = 2_500;
-/// ADV2 BMS `PD2` (`SENS_Charge`) active-low charger-present threshold (< 3.0 V).
-const ADV2_CHARGE_SENSE_MV: u16 = 3_000;
 /// ADV2 full-charge voltage threshold (`83.0 V` in decivolts).
 const ADV2_FULL_CHARGE_DV: u16 = 830;
 /// Dwell time at or above full-charge voltage before transitioning to [`ChargeState::Full`].
@@ -28,41 +24,16 @@ const _: () = {
     assert!(IMU_STALE_MISSES >= 2);
 };
 
-/// Sampled analog inputs from `ADC1` (`PC4`, `PD3`, `PD2`) in millivolts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AdcInputs {
-    /// Left / sensor 1 footpad voltage (`PC4` / `AIN2`), mV.
-    pub footpad1_mv: u16,
-    /// Right / sensor 2 footpad voltage (`PD3` / `AIN3`), mV.
-    pub footpad2_mv: u16,
-    /// Charge-sense voltage (`PD2` / `AIN4`), mV (defaults to 3300 mV = unplugged).
-    pub charge_mv: u16,
+/// Decoded analog inputs from `ADC1` (`PC4`/`PD3` footpads and ADV2 `PD2` charge sense).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdcState {
+    /// Decoded local footpad contact state (`>= 2.5 V` threshold).
+    pub footpads: FootpadState,
+    /// Whether ADV2 `PD2` hardware charge sense detects a plugged charger (`< 3.0 V`).
+    pub charger_present: bool,
 }
 
-impl Default for AdcInputs {
-    fn default() -> Self {
-        Self {
-            footpad1_mv: 0,
-            footpad2_mv: 0,
-            charge_mv: 3_300,
-        }
-    }
-}
-
-impl AdcInputs {
-    /// Decode local analog footpad contact state using the 2.5 V threshold.
-    #[must_use]
-    pub const fn footpads(self) -> FootpadState {
-        let left = self.footpad1_mv >= ADC_FOOTPAD_THRESHOLD_MV;
-        let right = self.footpad2_mv >= ADC_FOOTPAD_THRESHOLD_MV;
-        match (left, right) {
-            (false, false) => FootpadState::None,
-            (true, false) => FootpadState::Left,
-            (false, true) => FootpadState::Right,
-            (true, true) => FootpadState::Both,
-        }
-    }
-}
+const _: () = assert!(core::mem::size_of::<AdcState>() == 2);
 
 /// Hardware + Refloat charging display state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,9 +68,9 @@ impl ChargeTracker {
 
     pub(super) fn update(
         &mut self,
-        board: Board,
+        has_adv2_bms: bool,
         telemetry: Option<Telemetry>,
-        charge_mv: u16,
+        charger_present: bool,
         dt_ms: u16,
     ) -> ChargeState {
         let refloat_charging = match telemetry {
@@ -112,24 +83,17 @@ impl ChargeTracker {
             },
             None => false,
         };
-        let hw_charging = match board {
-            Board::Adv2 => charge_mv < ADV2_CHARGE_SENSE_MV,
-            Board::PintV
-            | Board::Xrv
-            | Board::Gtv
-            | Board::AdvP42a
-            | Board::AdvDg40
-            | Board::Atom => false,
-        };
+        let hw_charging = has_adv2_bms && charger_present;
         if !refloat_charging && !hw_charging {
             self.full_dwell_ms = 0;
             self.state = ChargeState::None;
             return self.state;
         }
-        let at_full_voltage = match (board, telemetry) {
-            (Board::Adv2, Some(t)) => t.decivolts.get() >= ADV2_FULL_CHARGE_DV,
-            _ => false,
-        };
+        let at_full_voltage = has_adv2_bms
+            && match telemetry {
+                Some(t) => t.decivolts.get() >= ADV2_FULL_CHARGE_DV,
+                None => false,
+            };
         if at_full_voltage {
             self.full_dwell_ms = self.full_dwell_ms.saturating_add(dt_ms);
             if self.full_dwell_ms >= FULL_CHARGE_DWELL_MS {

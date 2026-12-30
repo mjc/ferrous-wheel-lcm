@@ -78,12 +78,6 @@ impl Platform for Mock {
     fn button_pressed(&self) -> bool {
         self.button
     }
-    fn enter_ota(&mut self) {}
-    fn power_off(&mut self) -> ! {
-        loop {
-            core::hint::spin_loop();
-        }
-    }
 }
 fn frame(payload: &[u8]) -> [u8; 24] {
     let mut out = [0; 24];

@@ -71,6 +71,26 @@ enum Phase {
     },
 }
 
+/// Zero-sized mutable borrow token proving [`UartSession`] is idle.
+///
+/// While this token is alive, Rust's borrow checker prevents starting or
+/// polling a UART exchange, guaranteeing that timing-sensitive operations
+/// (WS2812 bitbanging, EEPROM flushes) cannot overlap active 115,200-baud RX.
+#[derive(Debug)]
+pub struct UartIdle<'a>(core::marker::PhantomData<&'a mut UartSession>);
+
+const _: () = assert!(core::mem::size_of::<UartIdle<'_>>() == 0);
+const _: () = assert!(core::mem::size_of::<Option<UartIdle<'_>>>() == 1);
+
+impl UartIdle<'static> {
+    /// Construct a simulated idle witness for host tests and `lcm-sim`.
+    #[cfg(not(target_os = "none"))]
+    #[must_use]
+    pub const fn simulated() -> UartIdle<'static> {
+        UartIdle(core::marker::PhantomData)
+    }
+}
+
 /// Single-owner nonblocking request/response session using wrapping 8-bit millisecond ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UartSession {
@@ -99,6 +119,20 @@ impl UartSession {
         match self.phase {
             Phase::Idle => true,
             Phase::Tx { .. } | Phase::Rx { .. } => false,
+        }
+    }
+
+    /// Return a zero-sized borrow witness when no UART exchange is active.
+    ///
+    /// Holding the returned [`UartIdle`] exclusively borrows this session,
+    /// preventing [`Self::start`] or [`Self::poll`] until the idle window ends.
+    #[inline]
+    #[must_use]
+    pub fn idle_window(&mut self) -> Option<UartIdle<'_>> {
+        if self.is_idle() {
+            Some(UartIdle(core::marker::PhantomData))
+        } else {
+            None
         }
     }
 
@@ -389,5 +423,82 @@ mod tests {
             parse_short_frame(&rx_buf[..reply.len()]),
             Some(&[36, 101, 24][..])
         );
+    }
+
+    #[test]
+    fn idle_window_is_zero_sized() {
+        assert_eq!(core::mem::size_of::<UartIdle<'_>>(), 0);
+        assert_eq!(core::mem::size_of::<Option<UartIdle<'_>>>(), 1);
+        let sim = UartIdle::simulated();
+        assert_eq!(core::mem::size_of_val(&sim), 0);
+    }
+
+    #[test]
+    fn idle_window_tracks_session_lifecycle() {
+        let mut port = MockPort::new(REQ_FRAME.len());
+        let mut session = UartSession::new();
+        let mut rx_buf = [0u8; 32];
+        let reply = make_reply(&[36, 101, 24]);
+
+        // Initially idle.
+        assert!(session.idle_window().is_some());
+
+        // Active TX phase blocks idle_window.
+        session.start(&mut port, &REQ_FRAME, 1, 0);
+        assert!(session.idle_window().is_none());
+
+        // Still in TX when port cannot accept bytes.
+        port.tx_accept = 0;
+        assert_eq!(
+            session.poll(&mut port, &mut rx_buf, 1),
+            ExchangeOutcome::Pending
+        );
+        assert!(session.idle_window().is_none());
+
+        // Transition to RX phase still blocks idle_window.
+        port.tx_accept = REQ_FRAME.len();
+        assert_eq!(
+            session.poll(&mut port, &mut rx_buf, 2),
+            ExchangeOutcome::Pending
+        );
+        assert!(session.idle_window().is_none());
+
+        // Frame completion restores idle_window.
+        for &b in &reply {
+            port.rx_queue.push_back(RxByte::Byte(b));
+        }
+        assert_eq!(
+            session.poll(&mut port, &mut rx_buf, 3),
+            ExchangeOutcome::Frame {
+                kind: 1,
+                len: u8::try_from(reply.len()).unwrap(),
+            }
+        );
+        assert!(session.idle_window().is_some());
+
+        // TX timeout restores idle_window.
+        port.tx_accept = 0;
+        session.start(&mut port, &REQ_FRAME, 2, 10);
+        assert!(session.idle_window().is_none());
+        assert_eq!(
+            session.poll(&mut port, &mut rx_buf, 10 + TX_TIMEOUT_MS),
+            ExchangeOutcome::Timeout { kind: 2 }
+        );
+        assert!(session.idle_window().is_some());
+
+        // RX timeout restores idle_window.
+        port.tx_accept = REQ_FRAME.len();
+        session.start(&mut port, &REQ_FRAME, 3, 30);
+        assert!(session.idle_window().is_none());
+        assert_eq!(
+            session.poll(&mut port, &mut rx_buf, 31),
+            ExchangeOutcome::Pending
+        );
+        assert!(session.idle_window().is_none());
+        assert_eq!(
+            session.poll(&mut port, &mut rx_buf, 31 + RX_TIMEOUT_MS),
+            ExchangeOutcome::Timeout { kind: 3 }
+        );
+        assert!(session.idle_window().is_some());
     }
 }

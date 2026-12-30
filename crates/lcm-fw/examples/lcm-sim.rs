@@ -32,10 +32,8 @@ fn main() -> std::process::ExitCode {
 mod sim {
     use core::fmt::Write as _;
     use hk32f030m::EepromRegion;
-    use lcm_core::{
-        Adv2, Board, BoardProfile, Headlight, HeadlightDrive, MAX_FRAME, PintV, RefloatState,
-    };
-    use lcm_fw::app::{App, AppAction, Platform};
+    use lcm_core::{Adv2, Board, Headlight, HeadlightDrive, MAX_FRAME, PintV, RefloatState};
+    use lcm_fw::app::{App, AppAction, BoardBms, Platform};
     use refloat_protocol::{
         Decivolts, FootpadState, LCM_POLL_HEADER, LcmBrightness, LcmExtension, LcmFlags,
         LcmPollReply, LcmSample, POLL_FRAME_OVERHEAD, Percent, PitchDegrees, Relay,
@@ -386,12 +384,6 @@ Commands:
             _: &[u8; N],
         ) -> Result<(), Self::WriteError> {
             Err(())
-        }
-        fn enter_ota(&mut self) {
-            unreachable!()
-        }
-        fn power_off(&mut self) -> ! {
-            unreachable!()
         }
         fn exchange_uart_frame(&mut self, request: &[u8], rx: &mut [u8]) -> Option<usize> {
             self.last_link_note = None;
@@ -758,7 +750,7 @@ Commands:
     }
 
     /// Simulation runner wrapping one real [`App<B, false>`] instance.
-    pub(crate) struct Simulator<B: BoardProfile> {
+    pub(crate) struct Simulator<B: BoardBms> {
         app: App<B, false>,
         platform: SimPlatform,
         frame_buf: [u8; MAX_FRAME],
@@ -777,7 +769,7 @@ Commands:
         pub(crate) watchdog_pets: usize,
     }
 
-    impl<B: BoardProfile> Simulator<B> {
+    impl<B: BoardBms> Simulator<B> {
         pub(crate) fn new(ansi: bool, delay_ms: u64) -> Self {
             let mut platform = SimPlatform::default();
             Self {
@@ -894,7 +886,7 @@ Commands:
         }
     }
 
-    fn run_step_emit<B: BoardProfile, W: Write>(
+    fn run_step_emit<B: BoardBms, W: Write>(
         sim: &mut Simulator<B>,
         out: &mut W,
         override_label: Option<&str>,
@@ -906,7 +898,7 @@ Commands:
     }
 
     /// Run the scripted demo tour across all major LCM states, ending in guarded shutdown.
-    pub(crate) fn run_demo<B: BoardProfile, W: Write>(
+    pub(crate) fn run_demo<B: BoardBms, W: Write>(
         sim: &mut Simulator<B>,
         out: &mut W,
     ) -> io::Result<SimSummary> {
@@ -1077,7 +1069,7 @@ Commands:
     }
 
     /// Run an interactive command loop reading line commands from `input`.
-    pub(crate) fn run_interactive<B: BoardProfile, R: BufRead, W: Write>(
+    pub(crate) fn run_interactive<B: BoardBms, R: BufRead, W: Write>(
         sim: &mut Simulator<B>,
         input: R,
         out: &mut W,
@@ -1217,7 +1209,7 @@ Commands:
         Ok(summary)
     }
 
-    fn execute<B: BoardProfile>(config: CliConfig) -> io::Result<SimSummary> {
+    fn execute<B: BoardBms>(config: CliConfig) -> io::Result<SimSummary> {
         let mut sim = Simulator::<B>::new(config.ansi, config.delay_ms);
         let stdout = io::stdout();
         let mut out = stdout.lock();

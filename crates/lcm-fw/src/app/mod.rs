@@ -1,6 +1,7 @@
 //! Hardware-independent controller for the light module.
 #![forbid(unsafe_code)]
 
+mod bms;
 mod eeprom_prefs;
 mod lighting;
 #[cfg(test)]
@@ -10,21 +11,24 @@ mod trackers;
 use hk32f030m::EepromRegion;
 
 use lcm_core::{
-    Board, BoardProfile, Headlight, Motion, anim::BAR_PIXELS, imu::COMM_GET_IMU_DATA_FRAME,
+    Headlight, Motion, anim::BAR_PIXELS, imu::COMM_GET_IMU_DATA_FRAME,
     is_external_shutdown_payload, prefs::Preferences,
 };
 use lcm_protocol::update::ENTER_OTA_FRAME;
 use vesc_protocol::parse_short_frame;
 
+pub use self::bms::{BmsOps, BoardBms};
 use self::eeprom_prefs::PrefsStore;
 use self::lighting::{Lighting, LightingInput};
-pub use self::trackers::AdcInputs;
+pub use self::trackers::AdcState;
 use self::trackers::{ChargeTracker, FreshInput, ImuTracker, TelemetryTracker};
 use crate::{
     buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
+    divider::Divider,
     input::{GestureEvent, GestureRecognizer, GestureSample},
     menu::{AdjustDir, MenuCategory, MenuFeedback, MenuInput, MenuStatus, SettingsMenu},
-    power::{ExternalShutdown, IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
+    power::{IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
+    uart::UartIdle,
 };
 
 const SHUTDOWN_CHIRP_MS: u32 = 50;
@@ -36,8 +40,6 @@ const POLL_KIND_TELEMETRY: u8 = 0;
 const POLL_KIND_IMU: u8 = 1;
 const HEADLIGHT_PERIOD_MS: u8 = 20;
 const WS2812_PERIOD_MS: u8 = 25;
-const ADV2_HEARTBEAT_MS: u16 = 1_000;
-const ADV2_HEARTBEAT_ON_MS: u16 = 500;
 
 /// Actions the board loop must perform after one application tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,6 +58,7 @@ pub trait Platform {
     /// Reload the independent watchdog.
     fn pet_watchdog(&mut self);
     /// Exchange one bounded short UART frame (used by host tests and simulator).
+    #[cfg(not(target_os = "none"))]
     fn exchange_uart_frame(&mut self, tx: &[u8], rx: &mut [u8]) -> Option<usize>;
     /// Set signed headlight and taillight brightness.
     fn set_headlights(&mut self, level: Headlight);
@@ -65,6 +68,7 @@ pub trait Platform {
     fn set_status_led(&mut self, on: bool);
     /// Wait out the part of the current period left after polling the ESC.
     /// A simulated exchange takes no time unless the platform overrides this.
+    #[cfg(not(target_os = "none"))]
     fn finish_frame(&mut self) {
         self.delay_ms(crate::power::IDLE_TICK_MS);
     }
@@ -87,14 +91,10 @@ pub trait Platform {
     ) -> Result<(), Self::WriteError>;
     /// Read normalized active-low button state.
     fn button_pressed(&self) -> bool;
-    /// Drain UART and reset into bootloader.
-    fn enter_ota(&mut self);
-    /// Turn off PWM and release the power latch permanently.
-    fn power_off(&mut self) -> !;
 }
 
 /// Combined app + user application state machine.
-pub struct App<B: BoardProfile, const BENCH_OTA: bool> {
+pub struct App<B: BoardBms, const BENCH_OTA: bool> {
     _board: core::marker::PhantomData<B>,
     telemetry: TelemetryTracker,
     imu: ImuTracker,
@@ -104,22 +104,20 @@ pub struct App<B: BoardProfile, const BENCH_OTA: bool> {
     menu: SettingsMenu,
     idle: IdleTimer,
     shutdown: Shutdown,
-    external_shutdown: ExternalShutdown,
+    bms: B::BmsState,
     charge: ChargeTracker,
     buzzer: BuzzerEngine,
-    adc: AdcInputs,
-    menu_status: MenuStatus,
+    adc: AdcState,
     pending_tone: Option<ToneId>,
     tick: u8,
     phase: u8,
-    buzz_ms: u8,
-    headlight_ms: u8,
-    ws_ms: u8,
+    buzz_div: Divider<BUZZER_TICK_MS>,
+    headlight_div: Divider<HEADLIGHT_PERIOD_MS>,
+    ws_div: Divider<WS2812_PERIOD_MS>,
     ws_due: bool,
-    hb_ms: u16,
 }
 
-impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
+impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     /// Load stored preferences (falling back to the mirrored backup slot if
     /// power dropped mid-write) and initialize all application state.
     #[must_use]
@@ -135,24 +133,22 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             menu: SettingsMenu::new(),
             idle: IdleTimer::new(),
             shutdown: Shutdown::default(),
-            external_shutdown: ExternalShutdown::new(),
+            bms: B::BmsState::new(),
             charge: ChargeTracker::new(),
             buzzer: BuzzerEngine::new(),
-            adc: AdcInputs::default(),
-            menu_status: MenuStatus::Closed,
+            adc: AdcState::default(),
             pending_tone: None,
             tick: 0,
             phase: 0,
-            buzz_ms: BUZZER_TICK_MS - 1,
-            headlight_ms: HEADLIGHT_PERIOD_MS - 1,
-            ws_ms: WS2812_PERIOD_MS - 1,
+            buzz_div: Divider::fire_first(),
+            headlight_div: Divider::fire_first(),
+            ws_div: Divider::fire_first(),
             ws_due: false,
-            hb_ms: 0,
         }
     }
 
-    /// Record the latest sampled `ADC1` footpad and charge-sense voltages.
-    pub fn observe_adc(&mut self, adc: AdcInputs) {
+    /// Record the latest decoded `ADC1` footpad and ADV2 charge-sense state.
+    pub fn observe_adc(&mut self, adc: AdcState) {
         self.adc = adc;
     }
 
@@ -186,11 +182,11 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             return self.apply_poll_result(kind, None, platform);
         }
         let payload = frame.and_then(parse_short_frame);
-        if matches_board_adv2(B::BOARD)
+        if B::HAS_ADV2_BMS
             && let Some(body) = payload
             && is_external_shutdown_payload(body)
         {
-            self.external_shutdown.trigger();
+            self.bms.trigger_external_shutdown();
             return AppAction::Continue;
         }
         self.apply_poll_result(kind, payload, platform)
@@ -218,7 +214,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
         let evidence = self
             .telemetry
-            .observe_poll_with_adc(payload, self.adc.footpads());
+            .observe_poll_with_adc(payload, self.adc.footpads);
         if let Some(sample) = self.telemetry.fresh_current() {
             self.lighting
                 .observe_sample(B::BOARD, sample, self.telemetry.last_vesc_battery_pct());
@@ -240,11 +236,15 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
     /// Run one 1 kHz (1 ms) cooperative control tick.
     ///
-    /// Services the watchdog, 5 ms button debouncer and gestures, immediate fault
-    /// kill, 10 ms buzzer, 20 ms 4-factor headlight fader, ADV2 1 Hz status LED
-    /// heartbeat, and UART-idle-gated 40 Hz WS2812 rendering + EEPROM flush.
+    /// Passing a borrow-checked [`UartIdle`] witness token guarantees that
+    /// timing-sensitive 40 Hz WS2812 bitbanging and blocking EEPROM flushes
+    /// can only run while the UART session is exclusively borrowed as idle.
     #[inline(never)]
-    pub fn tick_1ms<P: Platform>(&mut self, platform: &mut P, uart_idle: bool) -> AppAction {
+    pub fn tick_1ms<P: Platform>(
+        &mut self,
+        platform: &mut P,
+        uart_idle: Option<UartIdle<'_>>,
+    ) -> AppAction {
         platform.pet_watchdog();
         self.telemetry.tick_comm_ms(1);
 
@@ -265,40 +265,30 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             self.idle.pause_for_config();
         }
 
-        let ext_active = self.external_shutdown.tick_ms(1);
+        let ext_active = self.bms.tick_external_shutdown_ms(1);
         self.handle_gestures_and_menu(sample, input, 1);
 
         let mode = self.current_idle_mode();
         let current = self.telemetry.current();
 
-        // 10 ms buzzer engine tick.
-        self.buzz_ms += 1;
-        if self.buzz_ms >= BUZZER_TICK_MS {
-            self.buzz_ms = 0;
+        if self.buzz_div.tick() {
             self.step_buzzer(platform, input, mode, ext_active, sample.pressed);
         }
 
-        // 20 ms headlight 4-factor fader & charge dwell tick.
-        let mut do_headlights = false;
-        self.headlight_ms += 1;
-        if self.headlight_ms >= HEADLIGHT_PERIOD_MS {
-            self.headlight_ms = 0;
+        let do_headlights = self.headlight_div.tick();
+        if do_headlights {
             self.charge.update(
-                B::BOARD,
+                B::HAS_ADV2_BMS,
                 current,
-                self.adc.charge_mv,
+                self.adc.charger_present,
                 u16::from(HEADLIGHT_PERIOD_MS),
             );
-            do_headlights = true;
         }
 
-        // 25 ms (40 Hz) WS2812 render schedule, deferred until UART is idle.
-        self.ws_ms += 1;
-        if self.ws_ms >= WS2812_PERIOD_MS {
-            self.ws_ms = 0;
+        if self.ws_div.tick() {
             self.ws_due = true;
         }
-        let do_pixels = uart_idle && self.ws_due;
+        let do_pixels = uart_idle.is_some() && self.ws_due;
         if do_pixels {
             self.ws_due = false;
             self.phase = self.phase.wrapping_add(1);
@@ -309,7 +299,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 telemetry: self.telemetry.current_ref(),
                 prefs: &self.store.prefs,
                 mode,
-                menu_status: self.menu_status,
+                menu_status: self.menu.status(&self.store.prefs),
                 charge_state: self.charge.state(),
                 external_shutdown: ext_active,
                 comm_timeout_fault: self.telemetry.comm_timeout_fault(),
@@ -327,15 +317,11 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 self.lighting.render_pixels(platform, &light_in);
             }
         }
-        if uart_idle {
+        if uart_idle.is_some() {
             self.store.flush(platform);
         }
 
-        // Status indicator LED (PA1): 1 Hz heartbeat on ADV2, steady on others.
-        self.hb_ms += 1;
-        if self.hb_ms >= ADV2_HEARTBEAT_MS {
-            self.hb_ms = 0;
-        }
+        self.bms.tick_heartbeat_ms(1);
         platform.set_status_led(self.status_led_on(mode, ext_active, current.is_some()));
         AppAction::Continue
     }
@@ -362,20 +348,20 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         if self.shutdown.immediate_fault_kill(pressed, input.fault) {
             return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
         }
-        let ext_active = self.external_shutdown.tick_ms(dt_ms);
+        let ext_active = self.bms.tick_external_shutdown_ms(dt_ms);
         self.handle_gestures_and_menu(sample, input, dt_ms);
 
         let mode = self.current_idle_mode();
         let current = self.telemetry.current();
         self.charge
-            .update(B::BOARD, current, self.adc.charge_mv, dt_ms);
+            .update(B::HAS_ADV2_BMS, current, self.adc.charger_present, dt_ms);
         self.phase = self.tick;
 
         let light_in = LightingInput {
             telemetry: self.telemetry.current_ref(),
             prefs: &self.store.prefs,
             mode,
-            menu_status: self.menu_status,
+            menu_status: self.menu.status(&self.store.prefs),
             charge_state: self.charge.state(),
             external_shutdown: ext_active,
             comm_timeout_fault: self.telemetry.comm_timeout_fault(),
@@ -390,7 +376,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
         if mode != IdleMode::Off {
             self.step_buzzer(platform, input, mode, ext_active, pressed);
-            self.hb_ms = (self.hb_ms.wrapping_add(dt_ms)) % ADV2_HEARTBEAT_MS;
+            self.bms.tick_heartbeat_ms(dt_ms);
             platform.set_status_led(self.status_led_on(mode, ext_active, current.is_some()));
         }
 
@@ -420,11 +406,7 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         if mode == IdleMode::Off {
             return false;
         }
-        if matches_board_adv2(B::BOARD) {
-            self.hb_ms < ADV2_HEARTBEAT_ON_MS
-        } else {
-            has_telemetry
-        }
+        self.bms.status_led_steady(has_telemetry)
     }
 
     #[inline(never)]
@@ -499,7 +481,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             }
             if self.menu.is_active() {
                 self.menu.close();
-                self.menu_status = MenuStatus::Closed;
             }
             return;
         }
@@ -525,7 +506,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                     dt_ms,
                 },
             );
-            self.menu_status = out.status;
             if out.dirty {
                 self.store.mark_dirty();
                 if let MenuStatus::Open { category, .. } = out.status {
@@ -561,7 +541,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             return;
         }
 
-        self.menu_status = MenuStatus::Closed;
         match gesture {
             Some(GestureEvent::SingleClick) if safe => {
                 self.toggle_lights();
@@ -583,12 +562,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 if let Some(pads) = stationary_pads {
                     let _ = self.menu.open(pads);
                     self.idle.pause_for_config();
-                    self.menu_status = MenuStatus::Open {
-                        category: MenuCategory::HeadlightBrightness,
-                        preview: crate::menu::MenuPreview::CategoryFlash {
-                            category: MenuCategory::HeadlightBrightness,
-                        },
-                    };
                     self.pending_tone = Some(ToneId::MenuTick);
                 }
             }
@@ -633,15 +606,6 @@ impl<B: BoardProfile, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     fn reset_preferences(&mut self) {
         self.store.prefs = Preferences::defaults();
         self.store.mark_dirty();
-    }
-}
-
-const fn matches_board_adv2(board: Board) -> bool {
-    match board {
-        Board::Adv2 => true,
-        Board::PintV | Board::Xrv | Board::Gtv | Board::AdvP42a | Board::AdvDg40 | Board::Atom => {
-            false
-        }
     }
 }
 

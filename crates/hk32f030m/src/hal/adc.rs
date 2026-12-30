@@ -123,3 +123,30 @@ pub const fn counts_to_mv(counts: u16) -> u16 {
     let [b0, b1, ..] = mv.to_le_bytes();
     u16::from_le_bytes([b0, b1])
 }
+
+/// Convert a millivolt threshold (`0..=3300 mV`) into 12-bit ADC counts
+/// at compile time (`ceil(mv * 4096 / 3300)`, clamped to `4095`).
+#[inline]
+#[must_use]
+pub const fn mv_to_counts(mv: u16) -> u16 {
+    let [lo, hi] = mv.to_le_bytes();
+    let num = u32::from_le_bytes([lo, hi, 0, 0]) << 12;
+    let counts = num.div_ceil(3_300);
+    if counts >= 4_095 {
+        4_095
+    } else {
+        let [b0, b1, ..] = counts.to_le_bytes();
+        u16::from_le_bytes([b0, b1])
+    }
+}
+
+const _: () = {
+    assert!(mv_to_counts(0) == 0);
+    assert!(mv_to_counts(2_500) == 3_104);
+    assert!(counts_to_mv(3_103) < 2_500);
+    assert!(counts_to_mv(3_104) >= 2_500);
+    assert!(mv_to_counts(3_000) == 3_724);
+    assert!(counts_to_mv(3_723) < 3_000);
+    assert!(counts_to_mv(3_724) >= 3_000);
+    assert!(mv_to_counts(3_300) == 4_095);
+};

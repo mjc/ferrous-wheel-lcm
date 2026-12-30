@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroU16;
 use core::time::Duration;
 
 use lcm_core::Telemetry;
@@ -287,33 +288,34 @@ impl Shutdown {
 /// BMS-wait window after an ADV2 external shutdown request (`LCM_COMMAND_ID = 202`).
 pub const EXTERNAL_SHUTDOWN_WAIT_MS: u16 = 4_000;
 
-/// State of the ADV2 external shutdown animation/recovery window (`Power_Flag = 5`).
+const EXTERNAL_SHUTDOWN_WAIT: NonZeroU16 = match NonZeroU16::new(EXTERNAL_SHUTDOWN_WAIT_MS) {
+    Some(v) => v,
+    None => unreachable!(),
+};
+
+/// State of the ADV2 external shutdown animation/recovery window (`Power_Flag = 5`),
+/// niche-packed into 2 bytes via `Option<NonZeroU16>` countdown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ExternalShutdown {
-    /// Normal running state.
-    #[default]
-    Idle,
-    /// Waiting up to [`EXTERNAL_SHUTDOWN_WAIT_MS`] for the BMS to cut power without dropping `PA2`.
-    Waiting {
-        /// Elapsed milliseconds since entering the BMS-wait window.
-        elapsed_ms: u16,
-    },
+pub struct ExternalShutdown {
+    remaining_ms: Option<NonZeroU16>,
 }
 
+const _: () = assert!(core::mem::size_of::<ExternalShutdown>() == 2);
+
 impl ExternalShutdown {
-    /// Create a fresh tracker in [`ExternalShutdown::Idle`].
+    /// Create a fresh idle tracker.
     #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {
-        Self::Idle
+        Self { remaining_ms: None }
     }
 
     /// Enter the BMS-wait shutdown window when ADV2 receives `[36, 202, 0, 1]`.
     ///
     /// Idempotent while already waiting so repeated frames cannot prevent recovery.
     pub fn trigger(&mut self) {
-        if let Self::Idle = self {
-            *self = Self::Waiting { elapsed_ms: 0 };
+        if self.remaining_ms.is_none() {
+            self.remaining_ms = Some(EXTERNAL_SHUTDOWN_WAIT);
         }
     }
 
@@ -321,26 +323,23 @@ impl ExternalShutdown {
     #[inline(always)]
     #[must_use]
     pub const fn is_active(self) -> bool {
-        match self {
-            Self::Idle => false,
-            Self::Waiting { .. } => true,
-        }
+        self.remaining_ms.is_some()
     }
 
     /// Elapsed milliseconds in the current BMS-wait window, or `0` when idle.
     #[inline(always)]
     #[must_use]
     pub const fn elapsed_ms(self) -> u16 {
-        match self {
-            Self::Idle => 0,
-            Self::Waiting { elapsed_ms } => elapsed_ms,
+        match self.remaining_ms {
+            None => 0,
+            Some(rem) => EXTERNAL_SHUTDOWN_WAIT_MS - rem.get(),
         }
     }
 
-    /// Cancel an active wait window immediately and return to [`ExternalShutdown::Idle`].
+    /// Cancel an active wait window immediately and return to the idle state.
     #[inline(always)]
     pub fn cancel(&mut self) {
-        *self = Self::Idle;
+        self.remaining_ms = None;
     }
 
     /// Advance the BMS-wait window by `dt_ms` without dropping `PA2`.
@@ -348,19 +347,11 @@ impl ExternalShutdown {
     /// Returns `true` while still waiting (render shutdown animation/chirp), or `false`
     /// when idle or after recovering back to normal running state at [`EXTERNAL_SHUTDOWN_WAIT_MS`].
     pub fn tick_ms(&mut self, dt_ms: u16) -> bool {
-        match *self {
-            Self::Idle => false,
-            Self::Waiting { elapsed_ms } => {
-                let next = elapsed_ms.saturating_add(dt_ms);
-                if next >= EXTERNAL_SHUTDOWN_WAIT_MS {
-                    *self = Self::Idle;
-                    false
-                } else {
-                    *self = Self::Waiting { elapsed_ms: next };
-                    true
-                }
-            }
-        }
+        let Some(rem) = self.remaining_ms else {
+            return false;
+        };
+        self.remaining_ms = NonZeroU16::new(rem.get().saturating_sub(dt_ms));
+        self.remaining_ms.is_some()
     }
 }
 

@@ -134,6 +134,10 @@ pub enum Board {
 pub trait BoardProfile: Copy + Default {
     /// Runtime [`Board`] identifier for this compile-time profile.
     const BOARD: Board;
+
+    /// Whether this board has the ADV2 external BMS hardware (`PD2` charge
+    /// sense, cmd-202 external shutdown window, and 1 Hz `PA1` heartbeat).
+    const HAS_ADV2_BMS: bool = false;
 }
 
 /// PintV compile-time board profile (15S VTC6).
@@ -182,6 +186,7 @@ pub struct Adv2;
 
 impl BoardProfile for Adv2 {
     const BOARD: Board = Board::Adv2;
+    const HAS_ADV2_BMS: bool = true;
 }
 
 /// Atom compile-time board profile (22S RS50).
@@ -306,5 +311,15 @@ mod tests {
         assert_eq!(AdvDg40::BOARD, Board::AdvDg40);
         assert_eq!(Adv2::BOARD, Board::Adv2);
         assert_eq!(Atom::BOARD, Board::Atom);
+
+        const {
+            assert!(!PintV::HAS_ADV2_BMS);
+            assert!(!Xrv::HAS_ADV2_BMS);
+            assert!(!Gtv::HAS_ADV2_BMS);
+            assert!(!AdvP42a::HAS_ADV2_BMS);
+            assert!(!AdvDg40::HAS_ADV2_BMS);
+            assert!(Adv2::HAS_ADV2_BMS);
+            assert!(!Atom::HAS_ADV2_BMS);
+        }
     }
 }

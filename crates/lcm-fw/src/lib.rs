@@ -48,6 +48,8 @@ pub mod app_board;
 ))]
 pub mod board;
 pub mod buzzer;
+/// Zero-overhead const-generic tick divider.
+pub mod divider;
 pub mod input;
 pub mod menu;
 /// Single-owner UART and lighting state machine.

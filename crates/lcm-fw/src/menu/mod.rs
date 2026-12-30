@@ -323,6 +323,21 @@ impl SettingsMenu {
         self.open
     }
 
+    /// Return the current visible menu status and live preview derived from `prefs`.
+    ///
+    /// Single source of truth so callers never need to cache a separate `MenuStatus`.
+    #[must_use]
+    pub fn status(&self, prefs: &Preferences) -> MenuStatus {
+        if self.open {
+            MenuStatus::Open {
+                category: self.category,
+                preview: preview(prefs, self.category, self.flash_ms),
+            }
+        } else {
+            MenuStatus::Closed
+        }
+    }
+
     /// Open the menu at the first category using the current stationary pad state.
     ///
     /// Returns [`MenuFeedback::Enter`] and also latches it for the first [`Self::update`]
@@ -452,16 +467,8 @@ impl SettingsMenu {
         feedback: Option<MenuFeedback>,
         prefs: &Preferences,
     ) -> MenuOutcome {
-        let status = if self.open {
-            MenuStatus::Open {
-                category: self.category,
-                preview: preview(prefs, self.category, self.flash_ms),
-            }
-        } else {
-            MenuStatus::Closed
-        };
         MenuOutcome {
-            status,
+            status: self.status(prefs),
             dirty,
             feedback,
         }

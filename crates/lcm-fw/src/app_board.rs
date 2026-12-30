@@ -11,11 +11,12 @@ use hk32f030m::hal::{
 };
 use lcm_core::Headlight;
 
-use crate::app::{AdcInputs, App, AppAction, Platform};
+use crate::app::{AdcState, App, AppAction, Platform};
 use crate::board::{
     Buzzer, PowerButton, PowerLatch, SelectedBoard, StatusLed, Uart1Port, read_adc, set_headlights,
     show_pixels,
 };
+use crate::divider::Divider;
 use crate::signal::{ActiveInput, ActiveOutput};
 use crate::uart::{ExchangeOutcome, UartSession};
 
@@ -27,13 +28,34 @@ struct BoardPlatform {
     pwm: Pwm977Hz,
 }
 
+impl BoardPlatform {
+    fn enter_ota(&mut self) -> ! {
+        self.tick.delay_ms(2);
+        system::sys_reset()
+    }
+
+    fn power_off(&mut self) -> ! {
+        StatusLed::default().deactivate();
+        Buzzer::default().deactivate();
+        set_headlights(&self.pwm, Headlight::OFF);
+        self.pwm.set_percent(0);
+        PowerLatch::default().deactivate();
+        let mut released = false;
+        loop {
+            Watchdog::pet();
+            if !self.button_pressed() {
+                released = true;
+            } else if released {
+                system::sys_reset();
+            }
+            hk32f030m::cortex_m::asm::nop();
+        }
+    }
+}
+
 impl Platform for BoardPlatform {
     fn pet_watchdog(&mut self) {
         Watchdog::pet();
-    }
-
-    fn exchange_uart_frame(&mut self, _tx: &[u8], _rx: &mut [u8]) -> Option<usize> {
-        None
     }
 
     fn set_headlights(&mut self, level: Headlight) {
@@ -73,29 +95,6 @@ impl Platform for BoardPlatform {
     fn button_pressed(&self) -> bool {
         PowerButton::default().is_active()
     }
-
-    fn enter_ota(&mut self) {
-        self.tick.delay_ms(2);
-        system::sys_reset()
-    }
-
-    fn power_off(&mut self) -> ! {
-        StatusLed::default().deactivate();
-        Buzzer::default().deactivate();
-        set_headlights(&self.pwm, Headlight::OFF);
-        self.pwm.set_percent(0);
-        PowerLatch::default().deactivate();
-        let mut released = false;
-        loop {
-            Watchdog::pet();
-            if !self.button_pressed() {
-                released = true;
-            } else if released {
-                system::sys_reset();
-            }
-            hk32f030m::cortex_m::asm::nop();
-        }
-    }
 }
 
 /// Start the app peripherals (`976.6 Hz` PWM, `ADC1`, inherited `USART1`/`SysTick`)
@@ -114,9 +113,8 @@ pub fn run_app() -> ! {
     let mut uart = UartSession::new();
     let mut frame = [0u8; lcm_core::MAX_FRAME];
     let mut now_ms: u8 = 0;
-    // Trigger the first poll and ADC sample immediately on the first millisecond tick.
-    let mut poll_elapsed: u8 = POLL_PERIOD_MS - 1;
-    let mut adc_elapsed: u8 = ADC_PERIOD_MS - 1;
+    let mut poll_div = Divider::<POLL_PERIOD_MS>::fire_first();
+    let mut adc_div = Divider::<ADC_PERIOD_MS>::fire_first();
 
     loop {
         let mut action = AppAction::Continue;
@@ -134,25 +132,20 @@ pub fn run_app() -> ! {
         if action == AppAction::Continue && platform.tick.tick() {
             now_ms = now_ms.wrapping_add(1);
 
-            adc_elapsed += 1;
-            if adc_elapsed >= ADC_PERIOD_MS {
-                adc_elapsed = 0;
+            if adc_div.tick() {
                 let sample = read_adc(&adc);
-                app.observe_adc(AdcInputs {
-                    footpad1_mv: sample.footpad1_mv,
-                    footpad2_mv: sample.footpad2_mv,
-                    charge_mv: sample.charge_mv,
+                app.observe_adc(AdcState {
+                    footpads: sample.footpads,
+                    charger_present: sample.charger_present,
                 });
             }
 
-            poll_elapsed += 1;
-            if poll_elapsed >= POLL_PERIOD_MS && uart.is_idle() {
-                poll_elapsed = 0;
+            if poll_div.tick_when(uart.is_idle()) {
                 let (tx, kind) = app.next_poll_request();
                 uart.start(&mut port, tx, kind, now_ms);
             }
 
-            action = app.tick_1ms(&mut platform, uart.is_idle());
+            action = app.tick_1ms(&mut platform, uart.idle_window());
         }
 
         match action {

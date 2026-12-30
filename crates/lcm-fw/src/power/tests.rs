@@ -517,17 +517,24 @@ fn immediate_fault_kill_requires_release_and_active_fault() {
 }
 
 #[test]
+fn external_shutdown_is_niche_packed_to_two_bytes() {
+    assert_eq!(core::mem::size_of::<ExternalShutdown>(), 2);
+}
+
+#[test]
 fn external_shutdown_waits_four_seconds_then_recovers() {
     assert_eq!(EXTERNAL_SHUTDOWN_WAIT_MS, 4_000);
 
     let mut ext = ExternalShutdown::new();
-    assert_eq!(ext, ExternalShutdown::Idle);
+    assert_eq!(ext, ExternalShutdown::default());
     assert!(!ext.is_active());
     assert_eq!(ext.elapsed_ms(), 0);
     assert!(!ext.tick_ms(100));
 
     ext.trigger();
     assert!(ext.is_active());
+    assert_eq!(ext.elapsed_ms(), 0);
+    assert!(ext.tick_ms(0));
     assert_eq!(ext.elapsed_ms(), 0);
 
     assert!(ext.tick_ms(1_500));
@@ -542,7 +549,7 @@ fn external_shutdown_waits_four_seconds_then_recovers() {
 
     // At 4,000 ms, false-positive external shutdown recovers cleanly to Idle.
     assert!(!ext.tick_ms(1));
-    assert_eq!(ext, ExternalShutdown::Idle);
+    assert_eq!(ext, ExternalShutdown::new());
     assert!(!ext.is_active());
     assert_eq!(ext.elapsed_ms(), 0);
 
@@ -550,10 +557,14 @@ fn external_shutdown_waits_four_seconds_then_recovers() {
     ext.trigger();
     assert!(ext.tick_ms(500));
     ext.cancel();
-    assert_eq!(ext, ExternalShutdown::Idle);
+    assert_eq!(ext, ExternalShutdown::new());
+    assert!(!ext.is_active());
+    assert_eq!(ext.elapsed_ms(), 0);
     ext.trigger();
     assert!(!ext.tick_ms(u16::MAX));
-    assert_eq!(ext, ExternalShutdown::Idle);
+    assert_eq!(ext, ExternalShutdown::new());
+    assert!(!ext.is_active());
+    assert_eq!(ext.elapsed_ms(), 0);
 }
 
 #[test]

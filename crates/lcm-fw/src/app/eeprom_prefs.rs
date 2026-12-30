@@ -10,32 +10,33 @@ type Record = EepromRegion<PREFS_BYTES>;
 const PRIMARY: Record = Record::try_new(0).unwrap();
 const BACKUP: Record = Record::try_new(64).unwrap();
 
-const _: () = {
-    assert!(PRIMARY.range().end <= BACKUP.range().start);
-};
-
 pub(super) struct PrefsStore {
     pub(super) prefs: Preferences,
-    // Write the less trusted copy first. Only change order after a verified write.
-    order: [Record; 2],
+    // Write the less trusted copy first. Only flip after a verified write.
+    primary_first: bool,
     attempts_left: u8,
 }
+
+const _: () = {
+    assert!(PRIMARY.range().end <= BACKUP.range().start);
+    assert!(core::mem::size_of::<PrefsStore>() <= core::mem::size_of::<Preferences>() + 4);
+};
 
 impl PrefsStore {
     #[inline(never)]
     pub(super) fn load(platform: &mut impl Platform) -> Self {
         let mut store = Self {
             prefs: Preferences::defaults(),
-            order: [BACKUP, PRIMARY],
+            primary_first: false,
             attempts_left: 0,
         };
-        for [record, other] in [[PRIMARY, BACKUP], [BACKUP, PRIMARY]] {
+        for (record, next_primary_first) in [(PRIMARY, false), (BACKUP, true)] {
             if let Some(prefs) = platform
                 .read_eeprom(record)
                 .and_then(|raw| Preferences::decode(&raw))
             {
                 store.prefs = prefs;
-                store.order = [other, record];
+                store.primary_first = next_primary_first;
                 break;
             }
         }
@@ -58,9 +59,13 @@ impl PrefsStore {
 
     fn write_copies<P: Platform>(&mut self, platform: &mut P) -> Result<(), P::WriteError> {
         let raw = self.prefs.encode();
-        let [first, second] = self.order;
+        let (first, second) = if self.primary_first {
+            (PRIMARY, BACKUP)
+        } else {
+            (BACKUP, PRIMARY)
+        };
         platform.write_eeprom(first, &raw)?;
-        self.order = [second, first];
+        self.primary_first = !self.primary_first;
         platform.write_eeprom(second, &raw)
     }
 }

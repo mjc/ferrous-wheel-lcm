@@ -22,14 +22,14 @@ use crate::uart::{RxByte, UartPort};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, OutputPin};
 use hk32f030m::hal::{
-    adc::{Adc1, AdcChannel, counts_to_mv},
+    adc::{Adc1, AdcChannel, mv_to_counts},
     gpio::{self, Input, Output},
     tim1::Pwm977Hz,
     usart::{RxPoll, Uart1Ready},
     ws2812,
 };
 use hk32f030m::regs::{GPIOA_BASE, GPIOC_BASE, GPIOD_BASE, Pin};
-use lcm_core::Headlight;
+use lcm_core::{FootpadState, Headlight};
 
 const fn flag(on: bool) -> usize {
     if on { 1 } else { 0 }
@@ -152,6 +152,7 @@ const _: () = {
     assert!(size_of::<HeadlightRev>() == 0);
     assert!(size_of::<HeadlightFwd>() == 0);
     assert!(size_of::<SelectedBoard>() == 0);
+    assert!(size_of::<AdcReading>() == 2);
 };
 
 /// Set headlight/taillight direction (`PC6`/`PC7`) and 976.6 Hz `TIM1_CH2N` brightness (`PB4`).
@@ -206,27 +207,43 @@ impl UartPort for Uart1Port {
     }
 }
 
-/// Sampled millivolt readings from `ADC1` (`PC4`, `PD3`, `PD2`).
+/// Local analog footpad activation threshold (~2.5 V) in 12-bit ADC counts.
+const FOOTPAD_THRESHOLD_COUNTS: u16 = mv_to_counts(2_500);
+/// ADV2 BMS `PD2` (`SENS_Charge`) active-low charger-present threshold (< 3.0 V)
+/// in 12-bit ADC counts.
+#[cfg(feature = "adv2")]
+const ADV2_CHARGE_SENSE_COUNTS: u16 = mv_to_counts(3_000);
+
+/// Decoded analog input readings from `ADC1` (`PC4`, `PD3`, `PD2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AdcReading {
-    pub(crate) footpad1_mv: u16,
-    pub(crate) footpad2_mv: u16,
-    pub(crate) charge_mv: u16,
+    pub(crate) footpads: FootpadState,
+    pub(crate) charger_present: bool,
 }
 
-/// Sample the analog board channels (`PD2` charge sense is only sampled on ADV2).
+/// Sample the analog board channels and decode thresholded states
+/// (`PD2` charge sense is only sampled on ADV2).
 pub(crate) fn read_adc(adc: &Adc1) -> AdcReading {
     #[inline(never)]
-    fn read_mv(adc: &Adc1, ch: AdcChannel, fallback: u16) -> u16 {
-        adc.read_raw(ch).map_or(fallback, counts_to_mv)
+    fn read_above(adc: &Adc1, ch: AdcChannel, threshold: u16) -> bool {
+        adc.read_raw(ch).is_some_and(|counts| counts >= threshold)
     }
+    let left = read_above(adc, AdcChannel::Footpad1, FOOTPAD_THRESHOLD_COUNTS);
+    let right = read_above(adc, AdcChannel::Footpad2, FOOTPAD_THRESHOLD_COUNTS);
+    let footpads = match (left, right) {
+        (false, false) => FootpadState::None,
+        (true, false) => FootpadState::Left,
+        (false, true) => FootpadState::Right,
+        (true, true) => FootpadState::Both,
+    };
     #[cfg(feature = "adv2")]
-    let charge_mv = read_mv(adc, AdcChannel::ChargeSense, 3_300);
+    let charger_present = adc
+        .read_raw(AdcChannel::ChargeSense)
+        .is_some_and(|counts| counts < ADV2_CHARGE_SENSE_COUNTS);
     #[cfg(not(feature = "adv2"))]
-    let charge_mv = 3_300;
+    let charger_present = false;
     AdcReading {
-        footpad1_mv: read_mv(adc, AdcChannel::Footpad1, 0),
-        footpad2_mv: read_mv(adc, AdcChannel::Footpad2, 0),
-        charge_mv,
+        footpads,
+        charger_present,
     }
 }

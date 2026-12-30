@@ -272,12 +272,6 @@ impl Platform for WideMock {
     fn button_pressed(&self) -> bool {
         self.button
     }
-    fn enter_ota(&mut self) {}
-    fn power_off(&mut self) -> ! {
-        loop {
-            core::hint::spin_loop();
-        }
-    }
 }
 
 fn vesc_values_frame(erpm: i32, input_centiamps: i32) -> Vec<u8> {

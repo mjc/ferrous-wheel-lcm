@@ -471,3 +471,28 @@ fn effect_cycles_wrap_cleanly() {
     assert!(adjust(&mut p, MenuCategory::ShutdownAnim, false));
     assert_eq!(p.animation(AnimSlot::Shutdown), Effect::PersonalScan);
 }
+
+#[test]
+fn status_matches_menu_lifecycle_and_update_outcome() {
+    let mut m = SettingsMenu::new();
+    let mut p = Preferences::defaults();
+
+    assert_eq!(m.status(&p), MenuStatus::Closed);
+
+    let _ = m.open(FootpadState::None);
+    assert_eq!(
+        m.status(&p),
+        MenuStatus::Open {
+            category: MenuCategory::HeadlightBrightness,
+            preview: MenuPreview::CategoryFlash {
+                category: MenuCategory::HeadlightBrightness,
+            },
+        }
+    );
+
+    let out = m.update(&mut p, parked(CATEGORY_FLASH_MS));
+    assert_eq!(m.status(&p), out.status);
+
+    m.close();
+    assert_eq!(m.status(&p), MenuStatus::Closed);
+}

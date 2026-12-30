@@ -325,14 +325,14 @@ fn adv2_external_shutdown_waits_4s_without_dropping_latch_and_recovers() {
     let ext = frame(&[36, lcm_core::LCM_COMMAND_ID, 0, 1]);
     p.reply = Some(ext);
     assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
-    assert!(app.external_shutdown.is_active());
+    assert!(app.bms.is_external_shutdown_active());
 
     // Never returns Shutdown during the 4,000 ms BMS wait window, and recovers after 4,000 ms.
     p.reply = None;
     for _ in 0..60 {
         assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     }
-    assert!(!app.external_shutdown.is_active());
+    assert!(!app.bms.is_external_shutdown_active());
 }
 
 #[test]
@@ -414,10 +414,9 @@ fn adv2_pd2_charge_sense_transitions_to_full_after_2s_at_83v() {
     };
     let mut app = App::<lcm_core::Adv2, false>::new(&mut p);
     let mut rx = [0; lcm_core::MAX_FRAME];
-    app.observe_adc(AdcInputs {
-        footpad1_mv: 0,
-        footpad2_mv: 0,
-        charge_mv: 1_200, // < 3,000 mV -> charger plugged
+    app.observe_adc(AdcState {
+        footpads: FootpadState::None,
+        charger_present: true,
     });
     assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     assert_eq!(
@@ -446,16 +445,19 @@ fn cooperative_1khz_gates_ws2812_on_uart_idle_and_supports_button_menu() {
         AppAction::Continue
     );
 
-    // While UART is busy, 25 ms WS2812 renders must defer until uart_idle == true.
+    // While UART is busy, 25 ms WS2812 renders must defer until a UartIdle witness is passed.
     p.pixels = [[0; 3]; 10];
     for _ in 0..30 {
-        assert_eq!(app.tick_1ms(&mut p, false), AppAction::Continue);
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
     }
     assert_eq!(
         p.pixels, [[0; 3]; 10],
         "WS2812 must stay deferred while UART busy"
     );
-    assert_eq!(app.tick_1ms(&mut p, true), AppAction::Continue);
+    assert_eq!(
+        app.tick_1ms(&mut p, Some(crate::uart::UartIdle::simulated())),
+        AppAction::Continue
+    );
     assert!(
         p.pixels.iter().any(|px| *px != [0, 0, 0]),
         "WS2812 must flush immediately once UART returns idle"

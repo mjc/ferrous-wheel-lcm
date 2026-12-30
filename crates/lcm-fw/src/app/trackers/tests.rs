@@ -13,6 +13,7 @@ use vesc_protocol::comm::COMM_GET_VALUES;
 use vesc_protocol::telemetry::encode_imu_roll_pitch;
 
 use super::{
+    ADV2_FULL_CHARGE_DV, AdcState, ChargeState, ChargeTracker, FULL_CHARGE_DWELL_MS,
     IMU_STALE_MISSES, ImuTracker, TELEMETRY_STALE_MISSES, TelemetryAccess, TelemetryTracker,
     is_disabled_refloat,
 };
@@ -605,4 +606,125 @@ fn imu_tracker_cadence_retention_rejection_and_expiry() {
         assert!(!imu.lifted());
         assert!(!imu.rolled_on_side());
     }
+}
+
+fn telemetry_with(source: Source, decivolts: u16) -> Telemetry {
+    Telemetry {
+        source,
+        motion: Motion::Parked { pitch: 0 },
+        pads: FootpadState::None,
+        fault: None,
+        erpm: 0,
+        input_current: lcm_core::CentiampCurrent::ZERO,
+        decivolts: Decivolts::try_new(decivolts).unwrap(),
+    }
+}
+
+#[test]
+fn adc_state_is_two_bytes_and_defaults_unplugged() {
+    assert_eq!(core::mem::size_of::<AdcState>(), 2);
+    let state = AdcState::default();
+    assert_eq!(state.footpads, FootpadState::None);
+    assert!(!state.charger_present);
+}
+
+#[test]
+fn charge_tracker_non_adv2_ignores_hw_charge_and_never_enters_full() {
+    let mut tracker = ChargeTracker::new();
+    assert_eq!(tracker.state(), ChargeState::None);
+
+    let full_vesc = telemetry_with(Source::Vesc, ADV2_FULL_CHARGE_DV);
+    assert_eq!(
+        tracker.update(false, None, true, FULL_CHARGE_DWELL_MS),
+        ChargeState::None
+    );
+    assert_eq!(
+        tracker.update(false, Some(full_vesc), true, FULL_CHARGE_DWELL_MS),
+        ChargeState::None
+    );
+
+    let full_refloat_charging = telemetry_with(
+        Source::Refloat {
+            state: RefloatState::Charging,
+            handtest: false,
+            brightness: None,
+        },
+        ADV2_FULL_CHARGE_DV,
+    );
+    assert_eq!(
+        tracker.update(
+            false,
+            Some(full_refloat_charging),
+            false,
+            FULL_CHARGE_DWELL_MS
+        ),
+        ChargeState::Charging
+    );
+    assert_eq!(
+        tracker.update(
+            false,
+            Some(full_refloat_charging),
+            true,
+            FULL_CHARGE_DWELL_MS
+        ),
+        ChargeState::Charging
+    );
+    assert_eq!(
+        tracker.update(false, None, true, FULL_CHARGE_DWELL_MS),
+        ChargeState::None
+    );
+}
+
+#[test]
+fn charge_tracker_adv2_tracks_hw_charge_full_dwell_and_resets() {
+    let mut tracker = ChargeTracker::new();
+    let full_vesc = telemetry_with(Source::Vesc, ADV2_FULL_CHARGE_DV);
+    let below_full_vesc = telemetry_with(Source::Vesc, ADV2_FULL_CHARGE_DV - 1);
+
+    // Plugged charger enters Charging immediately without telemetry.
+    assert_eq!(
+        tracker.update(true, None, true, 1_000),
+        ChargeState::Charging
+    );
+    // Partial dwell at >= 83.0 V stays Charging.
+    assert_eq!(
+        tracker.update(true, Some(full_vesc), true, 1_500),
+        ChargeState::Charging
+    );
+    // Voltage dip resets dwell.
+    assert_eq!(
+        tracker.update(true, Some(below_full_vesc), true, 500),
+        ChargeState::Charging
+    );
+    // Must accumulate the full 2,000 ms again after the dip.
+    assert_eq!(
+        tracker.update(true, Some(full_vesc), true, 1_000),
+        ChargeState::Charging
+    );
+    assert_eq!(
+        tracker.update(true, Some(full_vesc), true, 999),
+        ChargeState::Charging
+    );
+    assert_eq!(
+        tracker.update(true, Some(full_vesc), true, 1),
+        ChargeState::Full
+    );
+    // Stays Full across a voltage dip while still plugged in.
+    assert_eq!(
+        tracker.update(true, Some(below_full_vesc), true, 500),
+        ChargeState::Full
+    );
+    // Unplug resets state and dwell.
+    assert_eq!(
+        tracker.update(true, Some(full_vesc), false, 500),
+        ChargeState::None
+    );
+    assert_eq!(
+        tracker.update(true, Some(full_vesc), true, 1_000),
+        ChargeState::Charging
+    );
+    assert_eq!(
+        tracker.update(true, Some(full_vesc), true, 1_000),
+        ChargeState::Full
+    );
 }
