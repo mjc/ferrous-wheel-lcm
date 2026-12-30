@@ -196,3 +196,69 @@ fn exhausted_retries_do_not_turn_an_unsaved_value_into_a_success() {
     board.advance(&mut rebooted, 12);
     assert_eq!(board.transact(&mut rebooted, &[0x40])[12], 80);
 }
+
+// Model the six preference bytes returned to VESC Tool without using the
+// firmware's preference setters or its EEPROM codec.
+fn edit() -> impl proptest::strategy::Strategy<Value = [u8; 3]> {
+    use proptest::prelude::*;
+    prop_oneof![
+        (0..4u8).prop_map(|v| [0x41, 1, v]),
+        (0..=20u8).prop_map(|v| [0x41, 2, v]),
+        proptest::sample::select(&[70u8, 80, 90, 95][..]).prop_map(|v| [0x41, 3, v]),
+        (4..=6u8, 0..=1u8).prop_map(|(op, v)| [0x41, op, v]),
+    ]
+}
+
+fn apply_edit([flags, preset, percent, idle, ride, duty]: &mut [u8; 6], [_, op, value]: [u8; 3]) {
+    match op {
+        1 => {
+            *preset = value;
+            *percent = [100, 70, 40, 15][usize::from(value)];
+        }
+        2 => {
+            *idle = value;
+            *ride = if value == 2 { 5 } else { value };
+            *flags = (*flags & !4) | (u8::from(value != 0) << 2);
+        }
+        3 => *duty = value,
+        4..=6 => {
+            let mask = [0x10, 0x06, 0x01][usize::from(op - 4)];
+            *flags = (*flags & !mask) | (value * mask);
+        }
+        _ => unreachable!(),
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn settings_edits_are_idempotent_and_survive_restart(
+        edits in proptest::collection::vec(edit(), 1..24),
+    ) {
+        let mut board = Board::parked();
+        let mut app = App::new(&mut board);
+        board.advance(&mut app, 12);
+        let mut expected = [0x1f, 0, 100, 2, 5, 70];
+        let initial = board.transact(&mut app, &[0x40]);
+        proptest::prop_assert_eq!(&initial[7..], &expected);
+        let mut writes = 0;
+        for request in edits {
+            let previous = expected;
+            apply_edit(&mut expected, request);
+            if expected != previous {
+                writes += 2;
+            }
+            // Repeating an acknowledged edit must not wear either EEPROM copy.
+            for _ in 0..2 {
+                let ack = board.transact(&mut app, &request);
+                proptest::prop_assert_eq!(&ack[5..7], &[0, 0x87]);
+                proptest::prop_assert_eq!(&ack[7..], &expected);
+                proptest::prop_assert_eq!(board.writes, writes);
+            }
+        }
+        let mut restarted = App::new(&mut board);
+        board.advance(&mut restarted, 12);
+        let read = board.transact(&mut restarted, &[0x40]);
+        proptest::prop_assert_eq!(&read[7..], &expected);
+        proptest::prop_assert_eq!(board.writes, writes);
+    }
+}
