@@ -32,10 +32,15 @@ fn c8(x: i32) -> u8 {
     }
 }
 
+#[inline(always)]
+fn c8_u16(x: u16) -> u8 {
+    if x >= 255 { 255 } else { x.to_le_bytes()[0] }
+}
+
 #[inline(never)]
 fn s4_pos(x: u8, k: u8) -> u8 {
     let v = (u16::from(x) * u16::from(k)) >> 4;
-    if v >= 255 { 255 } else { v.to_le_bytes()[0] }
+    c8_u16(v)
 }
 
 #[inline(always)]
@@ -93,12 +98,12 @@ pub(super) fn original_pixel(effect: Effect, pos: u8, packed: u32) -> [u8; 3] {
         Effect::Temper => {
             let d = dist_h(pos);
             let t = phase.wrapping_sub(d.wrapping_mul(11 + (d << 1)));
-            let u = (i32::from(t) * 50) >> 4;
+            let u = (u16::from(t) * 50) >> 4;
             let f = scale_u8(
-                20 + scale_u8(235, sq(255 - c8(u >> 1))),
-                ramp16(i32::from(t)),
+                20 + scale_u8(235, sq(255 - c8_u16(u >> 1))),
+                if t >= 16 { 255 } else { t << 4 },
             );
-            let uc = c8(u);
+            let uc = c8_u16(u);
             let seg = uc >> 6;
             let q = (uc & 63) << 2;
             ap(&mut c, seg + 1, scale_u8(f, 255 - q));
@@ -110,7 +115,7 @@ pub(super) fn original_pixel(effect: Effect, pos: u8, packed: u32) -> [u8; 3] {
             );
         }
         Effect::Interference => {
-            let x = (i32::from(pos) * 2 - 9) * 18;
+            let x = i32::from(pos) * 36 - 162;
             let p = i32::from(phase);
             let pa = (x - (p << 1)).to_le_bytes()[0];
             let pb = (x + (x >> 3) + p * 3 + 64).to_le_bytes()[0];
@@ -149,11 +154,12 @@ pub(super) fn original_pixel(effect: Effect, pos: u8, packed: u32) -> [u8; 3] {
             for k in 0..7u8 {
                 let age = phase.wrapping_sub(28 + k * 27);
                 if age.wrapping_sub(1) < 35 {
-                    let spread = (i32::from(age) * i32::from(10 + (k & 3)) * 15) >> 5;
+                    let spread =
+                        ((u16::from(age) * (150 + u16::from(k & 3) * 15)) >> 5).to_le_bytes()[0];
                     let yq = if (0b1001001u8 >> k) & 1 != 0 {
-                        xq - spread
+                        xq - i32::from(spread)
                     } else {
-                        xq + spread
+                        xq + i32::from(spread)
                     };
                     let fade = scale_u8(255 - age.wrapping_mul(7), 166);
                     ap(&mut c, 2, scale_u8(pk(iq - yq, 212), fade));

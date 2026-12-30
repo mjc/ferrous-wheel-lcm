@@ -310,7 +310,10 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
     assert_ne!(local_hl, remote.idle());
     assert_eq!(app.lighting.effective_status(saved_st), saved_st);
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    assert_eq!(app.lighting.effective_headlight(Percent::MAX, true), local_hl);
+    assert_eq!(
+        app.lighting.effective_headlight(Percent::MAX, true),
+        local_hl
+    );
     assert_eq!(app.lighting.effective_status(saved_st), saved_st);
     let changed = LcmBrightness::new(
         Percent::try_new(71).unwrap(),

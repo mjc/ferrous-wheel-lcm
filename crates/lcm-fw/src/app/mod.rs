@@ -148,8 +148,11 @@ pub trait Platform {
     /// Platform-specific failure when storing a record.
     type WriteError;
     /// Read one fixed-size image directly into `dst`, returning `false` when storage is unavailable.
-    fn read_eeprom_into<const N: usize>(&mut self, region: EepromRegion<N>, dst: &mut [u8; N])
-    -> bool;
+    fn read_eeprom_into<const N: usize>(
+        &mut self,
+        region: EepromRegion<N>,
+        dst: &mut [u8; N],
+    ) -> bool;
     /// Store a complete image at its validated location.
     ///
     /// # Errors

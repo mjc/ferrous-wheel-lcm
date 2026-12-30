@@ -15,6 +15,14 @@ use std::{
 mod elf;
 
 const TARGET: &str = "thumbv6m-none-eabi";
+const FIRMWARE_LLVM_ARGS: &str = include_str!("../../../lcm-fw/firmware-llvm-args.txt");
+
+fn firmware_llvm_args() -> impl Iterator<Item = &'static str> {
+    FIRMWARE_LLVM_ARGS
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+}
 
 // Image IDs are non-zero integers on the wire. Only named releases have a
 // separate display label, so existing custom image numbers stay unambiguous.
@@ -128,7 +136,12 @@ pub(crate) fn run_size() -> Result<()> {
             flash <= budget,
             "{bin} ({flash} B) exceeds flash budget ({budget} B)"
         );
-        rows.push((format!("{bin} (/ {budget} B)"), flash, ramcode, sram - ramcode));
+        rows.push((
+            format!("{bin} (/ {budget} B)"),
+            flash,
+            ramcode,
+            sram - ramcode,
+        ));
         run(Command::new("arm-none-eabi-size")
             .current_dir(&root)
             .arg(&elf))?;
@@ -153,12 +166,8 @@ fn build_binary(root: &Path, target_dir: &Path, bin: &str) -> Result<()> {
             "--target-dir",
         ])
         .arg(target_dir)
-        .args([
-            "--",
-            "-Cllvm-args=-inline-threshold=40",
-            "-Cllvm-args=-enable-ipra",
-            "-Cllvm-args=-min-jump-table-entries=8",
-        ]))
+        .arg("--")
+        .args(firmware_llvm_args()))
 }
 
 fn print_budget_table(rows: &[(String, usize, usize, usize)]) {

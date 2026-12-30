@@ -35,7 +35,14 @@ pub fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
     let region = div_by_43(hue);
     let remainder = hue - region * 43;
     let ramp = remainder.wrapping_mul(6);
-    let mid = scale_u8(val, if region & 1 == 0 { ramp } else { u8::MAX - ramp });
+    let mid = scale_u8(
+        val,
+        if region & 1 == 0 {
+            ramp
+        } else {
+            u8::MAX - ramp
+        },
+    );
     match region {
         0 => [val, mid, 0],
         1 => [mid, val, 0],
