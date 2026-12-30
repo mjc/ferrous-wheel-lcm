@@ -276,6 +276,96 @@ impl LcmBridgeWorker {
         }
         count
     }
+
+    fn write_all_bounded(uart: &mut UartSession, bytes: &[u8]) -> usize {
+        let mut total = 0_usize;
+        for _ in 0..bytes.len() {
+            let Some(remaining) = bytes.get(total..) else {
+                break;
+            };
+            if remaining.is_empty() {
+                break;
+            }
+            match uart.write(remaining) {
+                Ok(0) | Err(_) => break,
+                Ok(written) => {
+                    total = total.saturating_add(written).min(bytes.len());
+                    if total >= bytes.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        total
+    }
+    fn dispatch_tx_action(
+        uart: &mut UartSession,
+        ctx: &mut ThreadContext<BridgeState>,
+        action: TxAction,
+        tx_buf: &mut [u8; MAX_TX_CHUNK],
+    ) {
+        match action {
+            TxAction::SendPage { generation, page } => {
+                if let Some(frame) = tx_buf.get(..update::RESPONSE_LEN) {
+                    let written = Self::write_all_bounded(uart, frame);
+                    if written > 0 {
+                        let _ = ctx.with_state_mut(|state| {
+                            state.record_update_sent(generation, page, written);
+                        });
+                    }
+                }
+            }
+            TxAction::Raw { len } => {
+                if let Some(bytes) = tx_buf.get(..usize::from(len.get())) {
+                    let written = Self::write_all_bounded(uart, bytes);
+                    if written > 0 {
+                        let _ = ctx.with_state_mut(|state| {
+                            state.record_tx_bytes(written);
+                        });
+                    }
+                }
+            }
+            TxAction::SettingsRequest { seq, len } => {
+                if let Some(bytes) = tx_buf.get(..usize::from(len.get())) {
+                    let written = Self::write_all_bounded(uart, bytes);
+                    if written > 0 {
+                        let _ = ctx.with_state_mut(|state| {
+                            state.record_settings_sent(seq, written);
+                        });
+                    }
+                }
+            }
+            TxAction::ReplySelectiveValues => {
+                if let Some(len) = encode_selective_values_reply(ctx.firmware().telemetry(), tx_buf)
+                    && let Some(bytes) = tx_buf.get(..len)
+                {
+                    let written = Self::write_all_bounded(uart, bytes);
+                    if written > 0 {
+                        let _ = ctx.with_state_mut(|state| {
+                            state.record_tx_bytes(written);
+                        });
+                    }
+                }
+            }
+            TxAction::ReplyRefloatPoll => {
+                let firmware = ctx.firmware();
+                if let Some(len) = encode_refloat_poll_reply(
+                    firmware.telemetry(),
+                    sample_footpads(firmware.gpio()),
+                    tx_buf,
+                ) && let Some(bytes) = tx_buf.get(..len)
+                {
+                    let written = Self::write_all_bounded(uart, bytes);
+                    if written > 0 {
+                        let _ = ctx.with_state_mut(|state| {
+                            state.record_tx_bytes(written);
+                        });
+                    }
+                }
+            }
+            TxAction::None => {}
+        }
+    }
 }
 
 impl Worker for LcmBridgeWorker {
@@ -335,61 +425,7 @@ impl Worker for LcmBridgeWorker {
             let action = ctx.with_state_mut(|state| {
                 state.process_rx_until_action(rx_slice, &mut rx_offset, &mut tx_buf)
             })?;
-            match action {
-                TxAction::SendPage { generation, page } => {
-                    if let Some(frame) = tx_buf.get(..update::RESPONSE_LEN)
-                        && let Ok(written) = uart.write(frame)
-                    {
-                        let _ = ctx.with_state_mut(|state| {
-                            state.record_update_sent(generation, page, written);
-                        });
-                    }
-                }
-                TxAction::Raw { len } => {
-                    if let Some(bytes) = tx_buf.get(..usize::from(len.get()))
-                        && let Ok(written) = uart.write(bytes)
-                    {
-                        let _ = ctx.with_state_mut(|state| {
-                            state.record_tx_bytes(written);
-                        });
-                    }
-                }
-                TxAction::SettingsRequest { seq, len } => {
-                    if let Some(bytes) = tx_buf.get(..usize::from(len.get()))
-                        && let Ok(written) = uart.write(bytes)
-                    {
-                        let _ = ctx.with_state_mut(|state| {
-                            state.record_settings_sent(seq, written);
-                        });
-                    }
-                }
-                TxAction::ReplySelectiveValues => {
-                    if let Some(len) =
-                        encode_selective_values_reply(ctx.firmware().telemetry(), &mut tx_buf)
-                        && let Some(bytes) = tx_buf.get(..len)
-                        && let Ok(written) = uart.write(bytes)
-                    {
-                        let _ = ctx.with_state_mut(|state| {
-                            state.record_tx_bytes(written);
-                        });
-                    }
-                }
-                TxAction::ReplyRefloatPoll => {
-                    let firmware = ctx.firmware();
-                    if let Some(len) = encode_refloat_poll_reply(
-                        firmware.telemetry(),
-                        sample_footpads(firmware.gpio()),
-                        &mut tx_buf,
-                    ) && let Some(bytes) = tx_buf.get(..len)
-                        && let Ok(written) = uart.write(bytes)
-                    {
-                        let _ = ctx.with_state_mut(|state| {
-                            state.record_tx_bytes(written);
-                        });
-                    }
-                }
-                TxAction::None => {}
-            }
+            Self::dispatch_tx_action(uart, ctx, action, &mut tx_buf);
         }
 
         let ota_active = ctx.with_state_mut(|state| {
@@ -1005,6 +1041,7 @@ mod tests {
             idle_effect: 2,
             ride_effect: 5,
             duty_alert_pct: 70,
+            personal_color_hue: 142,
         }
     }
 
@@ -1077,7 +1114,7 @@ mod tests {
         );
         assert_eq!(
             handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
-            Some(13)
+            Some(14)
         );
         assert_eq!((reply[1], reply[4]), (2, 0));
 
@@ -1097,10 +1134,10 @@ mod tests {
         );
         assert_eq!(
             handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
-            Some(13)
+            Some(14)
         );
         assert_eq!((reply[1], reply[2], reply[4], reply[5]), (3, seq, 1, 0));
-        assert_eq!((reply[10], reply[11]), (2, 5));
+        assert_eq!((reply[10], reply[11], reply[13]), (2, 5, 142));
     }
 
     #[test]
@@ -1135,12 +1172,30 @@ mod tests {
         offset = 0;
         let _ = state.process_rx_until_action(&resp, &mut offset, &mut tx);
 
-        // Invalid SET rejected (5), and cancel invalidates in-flight seq.
-        assert_eq!(
-            handle_command(&mut state, &[CMD_SETTINGS_SET, 3, 75], &mut reply),
-            Some(3)
-        );
-        assert_eq!(reply[1], 5);
+        // Invalid SET rejected (5), including Get via SET and out-of-range bar preview.
+        for bad in [
+            [CMD_SETTINGS_SET, 3, 75],
+            [CMD_SETTINGS_SET, 0, 0],
+            [CMD_SETTINGS_SET, 2, 0x80 | settings::EFFECT_COUNT],
+        ] {
+            assert_eq!(handle_command(&mut state, &bad, &mut reply), Some(3));
+            assert_eq!(reply[1], 5);
+        }
+        // New preview and personal-color commands queue cleanly.
+        for valid in [
+            [CMD_SETTINGS_SET, 2, 0x80 | 4],
+            [CMD_SETTINGS_SET, 2, 0xff],
+            [CMD_SETTINGS_SET, 7, 180],
+            [CMD_SETTINGS_SET, 8, 90],
+        ] {
+            assert_eq!(handle_command(&mut state, &valid, &mut reply), Some(3));
+            assert_eq!(reply[1], 0);
+            assert_eq!(
+                handle_command(&mut state, &[CMD_SETTINGS_CANCEL], &mut reply),
+                Some(2)
+            );
+        }
+        // Cancel invalidates in-flight seq.
         assert_eq!(
             handle_command(&mut state, &[CMD_SETTINGS_SET, 1, 3], &mut reply),
             Some(3)
@@ -1169,7 +1224,7 @@ mod tests {
         );
         assert_eq!(
             handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
-            Some(13)
+            Some(14)
         );
         assert_eq!((reply[1], reply[8]), (0, 0));
 
@@ -1190,7 +1245,7 @@ mod tests {
         let mut reply = [0_u8; MAX_REPLY_LEN];
         let mut tx = [0_u8; MAX_TX_CHUNK];
 
-        // Fresh bridge with app polls flowing but no 0xfc reply -> Unsupported (5).
+        // Fresh bridge with app polls flowing but no 0xfc reply retries once before Unsupported (5).
         let mut old_fw = BridgeState::new();
         old_fw.set_uart_status(UartStatus::Ready);
         assert_eq!(
@@ -1210,7 +1265,31 @@ mod tests {
         }
         assert_eq!(
             handle_command(&mut old_fw, &[CMD_SETTINGS_POLL], &mut reply),
-            Some(13)
+            Some(14)
+        );
+        assert_eq!(reply[1], 1);
+        let retry_seq = reply[2];
+        assert_eq!(retry_seq, old_seq);
+
+        offset = 0;
+        let TxAction::SettingsRequest { seq: tx_seq, len } =
+            old_fw.process_rx_until_action(&poll, &mut offset, &mut tx)
+        else {
+            panic!("expected retried SettingsRequest");
+        };
+        assert_eq!(tx_seq, retry_seq);
+        assert_eq!(usize::from(len.get()), settings::REQUEST_FRAME_LEN);
+        old_fw.record_settings_sent(retry_seq, settings::REQUEST_FRAME_LEN);
+        for _ in 0..6 {
+            offset = 0;
+            assert_eq!(
+                old_fw.process_rx_until_action(&poll, &mut offset, &mut tx),
+                TxAction::ReplySelectiveValues
+            );
+        }
+        assert_eq!(
+            handle_command(&mut old_fw, &[CMD_SETTINGS_POLL], &mut reply),
+            Some(14)
         );
         assert_eq!(reply[1], 5);
 
@@ -1250,7 +1329,7 @@ mod tests {
         }
         assert_eq!(
             handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
-            Some(13)
+            Some(14)
         );
         assert_eq!(reply[1], 4);
     }

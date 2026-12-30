@@ -37,7 +37,7 @@ fn valid_bridge_commands() -> impl Strategy<Value = (std::vec::Vec<u8>, usize)> 
         Just((std::vec![CMD_UPDATE_EMBEDDED, 1], 2)),
         Just((std::vec![CMD_SETTINGS_GET], 3)),
         Just((std::vec![CMD_SETTINGS_SET, 1, 2], 3)),
-        Just((std::vec![CMD_SETTINGS_POLL], 13)),
+        Just((std::vec![CMD_SETTINGS_POLL], 14)),
         Just((std::vec![CMD_SETTINGS_CANCEL], 2)),
         (0_u8..108, any::<u8>()).prop_map(|(page, fill)| {
             let mut pkt = std::vec![CMD_UPDATE_PAGE, page];

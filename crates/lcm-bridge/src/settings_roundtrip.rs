@@ -41,13 +41,13 @@ impl Board {
 
     // Use the same request and result bytes as VESC Tool. A successful
     // enqueue alone must never stand in for a reply from the running app.
-    fn transact(&mut self, app: &mut App, request: &[u8]) -> [u8; 13] {
+    fn transact(&mut self, app: &mut App, request: &[u8]) -> [u8; 14] {
         let ack = self.command(request);
         assert_eq!(ack[..2], [request[0], 0]);
         let op = request.get(1).copied().unwrap_or(0);
         for _ in 0..8 {
             self.advance(app, 1);
-            let poll: [u8; 13] = self.command(&[0x42]).try_into().unwrap();
+            let poll: [u8; 14] = self.command(&[0x42]).try_into().unwrap();
             if poll[1] == 3 {
                 assert_eq!(poll[..5], [0x42, 3, ack[2], op, 1]);
                 return poll;
@@ -239,7 +239,7 @@ fn edits_cross_uart_and_survive_a_board_restart() {
     let mut app = App::new(&mut board);
     board.advance(&mut app, 12);
     let initial = board.transact(&mut app, &[0x40]);
-    assert_eq!(initial[5..], [0, 0x87, 0x1f, 0, 100, 2, 5, 70]);
+    assert_eq!(initial[5..], [0, 0x87, 0x1f, 0, 100, 2, 5, 70, 0]);
     assert_eq!(board.writes, 0);
     for (op, value) in [(1, 2), (2, 13), (3, 90), (4, 0), (5, 0), (6, 0)] {
         let result = board.transact(&mut app, &[0x41, op, value]);
@@ -250,7 +250,7 @@ fn edits_cross_uart_and_survive_a_board_restart() {
     let mut rebooted = App::new(&mut board);
     board.advance(&mut rebooted, 12);
     let readback = board.transact(&mut rebooted, &[0x40]);
-    assert_eq!(readback[5..], [0, 0x87, 0x08, 2, 40, 13, 13, 90]);
+    assert_eq!(readback[5..], [0, 0x87, 0x08, 2, 40, 13, 13, 90, 0]);
 
     board.erpm = 800.0;
     board.advance(&mut rebooted, 3);
@@ -292,7 +292,10 @@ fn edit() -> impl proptest::strategy::Strategy<Value = [u8; 3]> {
     ]
 }
 
-fn apply_edit([flags, preset, percent, idle, ride, duty]: &mut [u8; 6], [_, op, value]: [u8; 3]) {
+fn apply_edit(
+    [flags, preset, percent, idle, ride, duty, _hue]: &mut [u8; 7],
+    [_, op, value]: [u8; 3],
+) {
     match op {
         1 => {
             *preset = value;
@@ -320,7 +323,7 @@ proptest::proptest! {
         let mut board = Board::parked();
         let mut app = App::new(&mut board);
         board.advance(&mut app, 12);
-        let mut expected = [0x1f, 0, 100, 2, 5, 70];
+        let mut expected = [0x1f, 0, 100, 2, 5, 70, 0];
         let initial = board.transact(&mut app, &[0x40]);
         proptest::prop_assert_eq!(&initial[7..], &expected);
         let mut writes = 0;

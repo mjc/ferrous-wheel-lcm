@@ -306,7 +306,6 @@ proptest! {
                     }
                 }
                 LinkOp::ExpectSettings => {
-                    account_miss(pending, &mut phase);
                     pending = Some(PendingSource::Vesc);
                     link.expect_settings_telemetry();
                     link_into.expect_settings_telemetry();

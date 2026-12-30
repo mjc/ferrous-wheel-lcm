@@ -56,6 +56,7 @@ pub(super) struct SettingsSession {
     snapshot: SettingsSnapshot,
     polls_after_tx: u8,
     ticks_waited: u16,
+    get_retries_left: u8,
 }
 
 impl SettingsSession {
@@ -71,6 +72,7 @@ impl SettingsSession {
             snapshot: SettingsSnapshot::default(),
             polls_after_tx: 0,
             ticks_waited: 0,
+            get_retries_left: 0,
         })
     }
 
@@ -91,9 +93,11 @@ impl SettingsSession {
                 idle_effect: 0,
                 ride_effect: 0,
                 duty_alert_pct: settings::DUTY_ALARM_MIN,
+                personal_color_hue: 0,
             },
             polls_after_tx: 0,
             ticks_waited: 0,
+            get_retries_left: 0,
         }
     }
 
@@ -125,6 +129,7 @@ impl SettingsSession {
         self.phase = SettingsPhase::Queued;
         self.polls_after_tx = 0;
         self.ticks_waited = 0;
+        self.get_retries_left = u8::from(action == SettingsAction::Get && !self.has_snapshot);
         seq
     }
 
@@ -133,6 +138,7 @@ impl SettingsSession {
         self.phase = SettingsPhase::Idle;
         self.polls_after_tx = 0;
         self.ticks_waited = 0;
+        self.get_retries_left = 0;
     }
 
     pub(super) fn take_tx_into(&self, out: &mut [u8; MAX_TX_CHUNK]) -> Option<(u8, NonZeroU8)> {
@@ -173,7 +179,14 @@ impl SettingsSession {
         }
         self.polls_after_tx = self.polls_after_tx.saturating_add(1);
         if !self.has_snapshot && self.polls_after_tx >= UNSUPPORTED_POLL_THRESHOLD {
-            self.phase = SettingsPhase::Unsupported;
+            if self.get_retries_left > 0 {
+                self.get_retries_left = self.get_retries_left.saturating_sub(1);
+                self.polls_after_tx = 0;
+                self.ticks_waited = 0;
+                self.phase = SettingsPhase::Queued;
+            } else {
+                self.phase = SettingsPhase::Unsupported;
+            }
         } else if self.has_snapshot && self.polls_after_tx >= TIMEOUT_POLL_THRESHOLD {
             self.phase = SettingsPhase::Timeout;
         }
@@ -199,6 +212,7 @@ impl SettingsSession {
         self.phase = SettingsPhase::Done;
         self.polls_after_tx = 0;
         self.ticks_waited = 0;
+        self.get_retries_left = 0;
         true
     }
 

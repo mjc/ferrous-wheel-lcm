@@ -40,7 +40,7 @@ pub const MAX_REPLY_LEN: usize = STATUS_HEADER_LEN + MAX_CAPTURED_FRAME;
 
 const ACK_LEN: usize = 2;
 const SETTINGS_ACK_LEN: usize = 3;
-const SETTINGS_POLL_LEN: usize = 13;
+const SETTINGS_POLL_LEN: usize = 14;
 const STATUS_HEADER_LEN: usize = 15;
 const UPDATE_STATUS_LEN: usize = 12;
 const EMBEDDED_INFO_LEN: usize = 6;
@@ -304,6 +304,7 @@ fn encode_settings_poll(reply: &mut [u8], poll: SettingsPollSnapshot) -> Option<
     writer.write_u8(snap.idle_effect).ok()?;
     writer.write_u8(snap.ride_effect).ok()?;
     writer.write_u8(snap.duty_alert_pct).ok()?;
+    writer.write_u8(snap.personal_color_hue).ok()?;
     Some(writer.written())
 }
 

@@ -507,8 +507,8 @@ TestCase {
         visible = false
     }
 
-    function settingsPollReply(phase, seq, op, hasSnap, st, guard, pref, preset, hlPct, idleFx, rideFx, duty) {
-        return [0x42, phase, seq, op, hasSnap, st, guard, pref, preset, hlPct, idleFx, rideFx, duty]
+    function settingsPollReply(phase, seq, op, hasSnap, st, guard, pref, preset, hlPct, idleFx, rideFx, duty, hue) {
+        return [0x42, phase, seq, op, hasSnap, st, guard, pref, preset, hlPct, idleFx, rideFx, duty, hue || 0]
     }
 
     function test_directSettingsReadEditAndSafety() {
@@ -562,63 +562,193 @@ TestCase {
         compare(ui.settingsHeadlightPct, 40)
         compare(ui.settingsMessage, "Saved")
 
-        // Choosing an effect only changes the draft until Apply.
+        // Retired legacy effect IDs are hidden when not active on the board.
+        var effectsPopup = findChild(ui, "effects")
         findChild(ui, "barEffect").clicked()
-        var grid = findChild(ui, "effects").contentItem
-        findChild(grid, "effectChoice3").clicked()
-        compare(ui.settingsDraftEffect, 3)
-        compare(VescIf.sent.length, 0)
-        findChild(grid, "applyEffect").clicked()
-        compare(Array.from(request(0x41)), [0x41, 2, 3])
+        tryVerify(function() { return effectsPopup.opened })
+        var grid = effectsPopup.contentItem
+        for (var retired of [3, 5, 8, 11, 14, 15, 18, 19]) {
+            verify(!findChild(grid, "effectChoice" + retired), "retired id " + retired + " should be hidden")
+        }
+
+        // Tapping an effect sends a transient preview; closing without Apply clears it.
+        findChild(grid, "effectChoice4").clicked()
+        compare(ui.settingsDraftEffect, 4)
+        compare(Array.from(request(0x41)), [0x41, 2, 0x84])
         reply([0x41, 0, 3])
         compare(Array.from(request(0x42)), [0x42])
-        reply(settingsPollReply(3, 3, 2, 1, 0, 0x87, 0x1f, 2, 40, 3, 3, 70))
-        compare(ui.settingsIdleEffect, 3)
-        compare(ui.settingsRideEffect, 3)
-
-        findChild(ui, "dutyChoice90").clicked()
-        compare(Array.from(request(0x41)), [0x41, 3, 90])
+        reply(settingsPollReply(3, 3, 2, 1, 0, 0x87, 0x1f, 2, 40, 2, 5, 70, 0))
+        compare(ui.settingsMessage, "Saved")
+        effectsPopup.close()
+        tryVerify(function() { return !effectsPopup.opened })
+        compare(Array.from(request(0x41)), [0x41, 2, 0xff])
         reply([0x41, 0, 4])
         compare(Array.from(request(0x42)), [0x42])
-        reply(settingsPollReply(3, 4, 3, 1, 0, 0x87, 0x1f, 2, 40, 3, 3, 90))
+        reply(settingsPollReply(3, 4, 2, 1, 0, 0x87, 0x1f, 2, 40, 2, 5, 70, 0))
+
+        // Apply while a preview is still in flight queues commit without sending 0xff.
+        findChild(ui, "barEffect").clicked()
+        tryVerify(function() { return effectsPopup.opened })
+        findChild(grid, "effectChoice21").clicked()
+        compare(Array.from(request(0x41)), [0x41, 2, 0x80 | 21])
+        var applyEffectBtn = findChild(grid, "applyEffect")
+        verify(applyEffectBtn.enabled)
+        applyEffectBtn.clicked()
+        tryVerify(function() { return !effectsPopup.opened })
+        reply([0x41, 0, 5])
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 5, 2, 1, 0, 0x87, 0x1f, 2, 40, 2, 5, 70, 0))
+        compare(Array.from(request(0x41)), [0x41, 2, 21])
+        reply([0x41, 0, 6])
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 6, 2, 1, 0, 0x87, 0x1f, 2, 40, 21, 21, 70, 0))
+        compare(ui.settingsIdleEffect, 21)
+        compare(ui.settingsRideEffect, 21)
+
+        // Personal color picker previews live, clears on Cancel, and queues Apply.
+        var colorPopup = findChild(ui, "personalColorPopup")
+        findChild(ui, "personalColor").clicked()
+        tryVerify(function() { return colorPopup.opened })
+        var colorContent = colorPopup.contentItem
+        findChild(colorContent, "hueSwatch128").clicked()
+        compare(Array.from(request(0x41)), [0x41, 8, 128])
+        reply([0x41, 0, 7])
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 7, 8, 1, 0, 0x87, 0x1f, 2, 40, 21, 21, 70, 0))
+        colorPopup.close()
+        tryVerify(function() { return !colorPopup.opened })
+        compare(Array.from(request(0x41)), [0x41, 2, 0xff])
+        reply([0x41, 0, 8])
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 8, 2, 1, 0, 0x87, 0x1f, 2, 40, 21, 21, 70, 0))
+
+        findChild(ui, "personalColor").clicked()
+        tryVerify(function() { return colorPopup.opened })
+        findChild(colorContent, "hueSwatch85").clicked()
+        compare(Array.from(request(0x41)), [0x41, 8, 85])
+        var applyColorBtn = findChild(colorContent, "applyColor")
+        verify(applyColorBtn.enabled)
+        applyColorBtn.clicked()
+        tryVerify(function() { return !colorPopup.opened })
+        reply([0x41, 0, 9])
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 9, 8, 1, 0, 0x87, 0x1f, 2, 40, 21, 21, 70, 0))
+        compare(Array.from(request(0x41)), [0x41, 7, 85])
+        reply([0x41, 0, 10])
+        compare(Array.from(request(0x42)), [0x42])
+        reply(settingsPollReply(3, 10, 7, 1, 0, 0x87, 0x1f, 2, 40, 21, 21, 70, 85))
+        compare(ui.settingsPersonalHue, 85)
+
+        // Matching sPhase 3 poll refreshes live state, and stale "Saved" hides when !live.
+        findChild(ui, "dutyChoice90").clicked()
+        compare(Array.from(request(0x41)), [0x41, 3, 90])
+        reply([0x41, 0, 11])
+        compare(Array.from(request(0x42)), [0x42])
+        ui.live = false
+        ui.lastApp = 1000
+        reply(settingsPollReply(3, 11, 3, 1, 0, 0x87, 0x1f, 2, 40, 21, 21, 90, 85))
         compare(ui.settingsDutyPct, 90)
+        verify(ui.live)
+        var headerStatus = findChild(ui, "settingsHeaderStatus")
+        compare(headerStatus.text, "Saved")
+        ui.live = false
+        compare(headerStatus.text, "")
+        ui.live = true
 
         findChild(ui, "toggleIdle").clicked()
         compare(Array.from(request(0x41)), [0x41, 4, 0])
-        reply([0x41, 0, 5])
+        reply([0x41, 0, 12])
         compare(Array.from(request(0x42)), [0x42])
-        reply(settingsPollReply(3, 5, 4, 1, 0, 0x87, 0x0f, 2, 40, 3, 3, 90))
+        reply(settingsPollReply(3, 12, 4, 1, 0, 0x87, 0x0f, 2, 40, 21, 21, 90, 85))
         verify(!ui.settingsIdleOn)
 
         // SaveFailed must NOT claim saved and must display actual board values.
         lights.clicked()
         compare(Array.from(request(0x41)), [0x41, 5, 0])
-        reply([0x41, 0, 6])
+        reply([0x41, 0, 13])
         compare(Array.from(request(0x42)), [0x42])
-        reply(settingsPollReply(3, 6, 5, 1, 8, 0x07, 0x0f, 2, 40, 3, 3, 90))
+        reply(settingsPollReply(3, 13, 5, 1, 8, 0x07, 0x0f, 2, 40, 21, 21, 90, 85))
         verify(ui.settingsFailed)
         verify(banner.text.indexOf("survive a restart") >= 0)
         verify(ui.settingsHeadlightsOn)
 
-        // Read-only state (moving) disables toggles and choices.
+        // Read-only state (moving) AND !prefsSaved combines both messages.
         ui.settingsRead()
-        request(0x40); reply([0x40, 0, 7])
-        request(0x42); reply(settingsPollReply(3, 7, 0, 1, 0, 0x82, 0x0f, 2, 40, 3, 3, 90))
+        request(0x40); reply([0x40, 0, 14])
+        request(0x42); reply(settingsPollReply(3, 14, 0, 1, 0, 0x02, 0x0f, 2, 40, 3, 3, 90, 85))
         verify(!ui.settingsCanWrite && !lights.enabled && !sound.enabled)
         verify(banner.text.indexOf("moving") >= 0)
+        verify(banner.text.indexOf("Changes may be lost on restart.") >= 0)
+
+        // A retired ID currently active on the board remains visible in the picker.
+        findChild(ui, "barEffect").clicked()
+        tryVerify(function() { return effectsPopup.opened })
+        verify(findChild(grid, "effectChoice3"))
+        effectsPopup.close()
+        tryVerify(function() { return !effectsPopup.opened })
+
+        // Preview InvalidValue degrades silently so Apply still works on older boards.
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 15])
+        request(0x42); reply(settingsPollReply(3, 15, 0, 1, 0, 0x87, 0x0f, 2, 40, 2, 5, 70, 0))
+        findChild(ui, "barEffect").clicked()
+        tryVerify(function() { return effectsPopup.opened })
+        findChild(grid, "effectChoice4").clicked()
+        compare(Array.from(request(0x41)), [0x41, 2, 0x84])
+        reply([0x41, 0, 16])
+        request(0x42); reply(settingsPollReply(3, 16, 2, 1, 7, 0x87, 0x0f, 2, 40, 2, 5, 70, 0))
+        verify(ui.settingsPreviewUnsupported && !ui.settingsFailed && ui.settingsLoaded)
+        applyEffectBtn.clicked()
+        tryVerify(function() { return !effectsPopup.opened })
+        compare(Array.from(request(0x41)), [0x41, 2, 4])
+        reply([0x41, 0, 17])
+        request(0x42); reply(settingsPollReply(3, 17, 2, 1, 0, 0x87, 0x0f, 2, 40, 4, 4, 70, 0))
+        compare(ui.settingsIdleEffect, 4)
+
+        // sPhase === 0 reports failure instead of silently returning to idle.
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 18])
+        request(0x42); reply(settingsPollReply(0, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70, 0))
+        verify(ui.settingsFailed && banner.text.indexOf("interrupted") >= 0)
+
+        // Invalid settingsPoll length clears settingsSeq.
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 19])
+        request(0x42); reply([0x42, 3, 19, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70])
+        verify(ui.settingsFailed && ui.settingsSeq === 0)
+
+        // ACK error 4 clears settingsLoaded.
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 20])
+        request(0x42); reply(settingsPollReply(3, 20, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70, 0))
+        verify(ui.settingsLoaded)
+        ui.settingsWrite(5, 0)
+        request(0x41); reply([0x41, 4, 0])
+        verify(!ui.settingsLoaded && ui.settingsFailed)
+
+        // settingsDeadline timeout sends cmd.settingsCancel when !pending.
+        ui.settingsRead()
+        request(0x40); reply([0x40, 0, 21])
+        compare(ui.pending, 0)
+        ui.tick(ui.settingsDeadline)
+        var cancelPkt = VescIf.sent.shift()
+        verify(cancelPkt !== undefined)
+        compare(Array.from(cancelPkt), [0x43])
+        verify(ui.settingsTimedOut && ui.settingsFailed && !ui.settingsLoaded)
+        reply([0x43])
 
         // Unsupported firmware disables edits with explicit upgrade message.
         ui.settingsRead()
-        request(0x40); reply([0x40, 0, 8])
-        request(0x42); reply(settingsPollReply(5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
+        request(0x40); reply([0x40, 0, 22])
+        request(0x42); reply(settingsPollReply(5, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
         verify(ui.settingsUnsupported && !ui.settingsEditable)
         verify(banner.text.indexOf("LCM v0.2") >= 0)
         verify(!findChild(ui, "settingsControls").visible)
 
         // Timeout reports error cleanly.
         ui.settingsRead()
-        request(0x40); reply([0x40, 0, 9])
-        request(0x42); reply(settingsPollReply(4, 9, 0, 1, 0, 0x82, 0x0f, 2, 40, 3, 3, 90))
+        request(0x40); reply([0x40, 0, 23])
+        request(0x42); reply(settingsPollReply(4, 23, 0, 1, 0, 0x82, 0x0f, 2, 40, 3, 3, 90))
         verify(ui.settingsTimedOut && ui.settingsFailed)
         verify(banner.text.indexOf("No settings reply") >= 0)
 
@@ -696,7 +826,7 @@ TestCase {
         tryVerify(function() { return findChild(ui, "toggleIdle").height >= 44 })
         tryVerify(function() { return findChild(ui, "settingsControls").width > 0 })
         for (var name of ["installOrCancel", "changeFirmware", "toggleLights", "toggleSound",
-                          "brightnessChoice0", "barEffect", "dutyChoice95", "toggleIdle"]) {
+                          "brightnessChoice0", "barEffect", "personalColor", "dutyChoice95", "toggleIdle"]) {
             var button = findChild(ui, name)
             var pos = button.mapToItem(ui, button.width, button.height)
             verify(button.visible && button.enabled && button.height >= 44, name)
@@ -707,18 +837,30 @@ TestCase {
         tryVerify(function() { return effects.opened })
         verify(effects.y >= 0 && effects.y + effects.height <= ui.height)
         verify(findChild(effects.contentItem, "effectChoice26").visible)
+        for (var retired of [3, 5, 8, 11, 14, 15, 18, 19]) {
+            verify(!findChild(effects.contentItem, "effectChoice" + retired), "retired id " + retired)
+        }
         effects.close()
+        var colorPopup = findChild(ui, "personalColorPopup")
+        findChild(ui, "personalColor").clicked()
+        tryVerify(function() { return colorPopup.opened })
+        verify(colorPopup.y >= 0 && colorPopup.y + colorPopup.height <= ui.height)
+        var applyColor = findChild(colorPopup.contentItem, "applyColor")
+        verify(applyColor.visible && applyColor.height >= 44)
+        colorPopup.close()
         var sound = findChild(ui, "toggleSound")
+        var demoToggle = findChild(ui, "demoToggle")
         var top = sound.mapToItem(ui, 0, 0).y
         ui.nextPoll = 0
         sound.clicked()
         compare(Array.from(request(0x41)), [0x41, 6, 0])
         verify(!sound.enabled && sound.on)
+        verify(demoToggle.visible && !demoToggle.enabled)
         waitForPolish(findChild(ui, "mainControls"))
         compare(sound.mapToItem(ui, 0, 0).y, top)
         reply([0x41, 0, 2])
-        request(0x42); reply(settingsPollReply(3, 2, 6, 1, 0, 0x87, 0x1e, 0, 100, 2, 5, 70))
-        verify(!sound.on && sound.enabled)
+        request(0x42); reply(settingsPollReply(3, 2, 6, 1, 0, 0x87, 0x1e, 0, 100, 2, 5, 70, 0))
+        verify(!sound.on && sound.enabled && demoToggle.enabled)
         width = 320
         height = 480
         visible = false
@@ -756,6 +898,14 @@ TestCase {
         verify(ui.writeConfirmed)
         compare(ui.lastCommit, "v0.2")
         compare(statusLabel.text, "Installed v0.2")
+        var installedStatus = findChild(ui, "installedStatus")
+        var moreBtn = findChild(ui, "changeFirmware")
+        visible = true
+        ui.visible = true
+        verify(!statusLabel.visible && installedStatus.visible)
+        compare(installedStatus.text, "Installed v0.2")
+        verify(installedStatus.parent === moreBtn.parent)
+        visible = false
 
         // File-selected firmware ID 2 uses v0.2 and still enforces raw integer version checks.
         VescIf.connected = false; VescIf.portConnectedChanged()

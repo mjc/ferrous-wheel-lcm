@@ -107,6 +107,8 @@ pub(super) struct Lighting {
     toggle_flash_ms: u16,
     low_batt_timer_ms: u16,
     toggle_flash_enabled: bool,
+    preview_effect: Option<Effect>,
+    preview_hue: Option<u8>,
     pixels: [[u8; 3]; BAR_PIXELS],
 }
 
@@ -123,8 +125,23 @@ impl Lighting {
             toggle_flash_ms: 0,
             low_batt_timer_ms: 0,
             toggle_flash_enabled: false,
+            preview_effect: None,
+            preview_hue: None,
             pixels: Default::default(),
         }
+    }
+
+    pub(super) fn set_preview_effect(&mut self, effect: Option<Effect>) {
+        self.preview_effect = effect;
+    }
+
+    pub(super) fn set_preview_hue(&mut self, hue: Option<u8>) {
+        self.preview_hue = hue;
+    }
+
+    pub(super) fn clear_previews(&mut self) {
+        self.preview_effect = None;
+        self.preview_hue = None;
     }
 
     pub(super) const fn battery_soc(&self) -> BatterySoc {
@@ -249,8 +266,10 @@ impl Lighting {
                 base_span
             }
         } else if input.flag(LIGHT_EXT_SHUTDOWN) {
+            self.clear_previews();
             ext_shutdown_span(input.phase)
         } else {
+            self.clear_previews();
             comm_or_off_span(input.flag(LIGHT_COMM_FAULT), input.phase)
         };
         if let Some(s) = span {
@@ -289,6 +308,18 @@ impl Lighting {
         status_intensity: u8,
         overlay_active: bool,
     ) -> Option<PackedSpan> {
+        if match t.motion {
+            Motion::Riding { .. } => true,
+            Motion::Parked { .. } => false,
+        } || input.charge_state != ChargeState::None
+            || t.is_flywheel()
+            || t.fault.is_some()
+            || is_disabled_refloat(t)
+            || input.active_slot.is_some()
+            || input.mode >= IdleMode::Dozing
+        {
+            self.clear_previews();
+        }
         if !input.flag(LIGHT_SAFE)
             || input.active_slot.is_some()
             || input.charge_state != ChargeState::None
@@ -347,6 +378,7 @@ impl Lighting {
                 Motion::Parked { .. } => false,
             };
         let mut draw_off = false;
+        let hue = self.preview_hue.unwrap_or(input.prefs.personal_color_hue);
         if !high_duty {
             if self.battery.alert() == BatteryAlert::Critical {
                 self.boot_ms_elapsed = BOOT_ANIM_MS;
@@ -370,40 +402,41 @@ impl Lighting {
             } else if t.pads != FootpadState::None && Display::footpad_visible(t.motion, t.erpm) {
                 self.boot_ms_elapsed = BOOT_ANIM_MS;
                 None
-            } else if !input.prefs.enable_status_leds() {
+            } else if self.preview_effect.is_none() && !input.prefs.enable_status_leds() {
                 self.boot_ms_elapsed = BOOT_ANIM_MS;
                 draw_off = true;
                 None
             } else {
-                if boot_active {
-                    self.boot_ms_elapsed = self
-                        .boot_ms_elapsed
-                        .saturating_add(input.dt_ms)
-                        .min(BOOT_ANIM_MS);
-                }
-                let slot = if input.mode == IdleMode::Dozing {
-                    AnimSlot::Doze
-                } else if input.mode >= IdleMode::ShuttingDown {
-                    AnimSlot::Shutdown
-                } else if boot_active {
-                    AnimSlot::Boot
-                } else if input.flag(LIGHT_SAFE) {
-                    AnimSlot::Idle
+                let effect = if let Some(preview) = self.preview_effect {
+                    self.boot_ms_elapsed = BOOT_ANIM_MS;
+                    preview
                 } else {
-                    AnimSlot::Ride
+                    if boot_active {
+                        self.boot_ms_elapsed = self
+                            .boot_ms_elapsed
+                            .saturating_add(input.dt_ms)
+                            .min(BOOT_ANIM_MS);
+                    }
+                    let slot = if input.mode == IdleMode::Dozing {
+                        AnimSlot::Doze
+                    } else if input.mode >= IdleMode::ShuttingDown {
+                        AnimSlot::Shutdown
+                    } else if boot_active {
+                        AnimSlot::Boot
+                    } else if input.flag(LIGHT_SAFE) {
+                        AnimSlot::Idle
+                    } else {
+                        AnimSlot::Ride
+                    };
+                    input.prefs.animation(slot)
                 };
-                match input.prefs.animation(slot) {
+                match effect {
                     Effect::Battery => None,
                     Effect::Off => {
                         draw_off = true;
                         None
                     }
-                    effect => Some((
-                        effect,
-                        input.prefs.personal_color_hue,
-                        status_intensity,
-                        input.flag(LIGHT_ROLL_NEG),
-                    )),
+                    effect => Some((effect, hue, status_intensity, input.flag(LIGHT_ROLL_NEG))),
                 }
             };
             if let Some((effect, hue, intensity, flip)) = effect_params {
@@ -431,8 +464,7 @@ impl Lighting {
         }
         let soc = self.battery.percent();
         if soc.is_some() || high_duty || !t.pads.is_clear() {
-            let pad_rgb = (input.prefs.personal_color_hue != 0)
-                .then(|| hsv_to_rgb(input.prefs.personal_color_hue, status_intensity));
+            let pad_rgb = (hue != 0).then(|| hsv_to_rgb(hue, status_intensity));
             Display::status_bar_with_options(
                 soc.unwrap_or(Percent::MAX),
                 t,

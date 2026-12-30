@@ -32,6 +32,8 @@ Rectangle {
         "The Fuzz", "Scroll 120", "Comp. Wave", "Personal Scan",
         "Temper", "Aurora", "Flux", "Interference", "Eddy Current", "Weld"
     ]
+    readonly property var hiddenEffects: [3, 5, 8, 11, 14, 15, 18, 19]
+    readonly property var colorSwatches: [0, 20, 36, 85, 128, 170, 200, 228]
     readonly property var dutyStops: [70, 80, 90, 95]
 
     property bool settingsAttempted: false
@@ -51,9 +53,26 @@ Rectangle {
     property int settingsIdleEffect: 0
     property int settingsRideEffect: 0
     property int settingsDutyPct: 70
+    property int settingsPersonalHue: 0
     property int settingsDraftEffect: 2
+    property int settingsDraftHue: 0
+    property bool settingsPreviewActive: false
+    property bool settingsPreviewCommitted: false
+    property string settingsPendingKind: "" // "" | "previewEffect" | "previewHue" | "clearPreview" | "applyEffect" | "applyHue"
+    property int settingsPendingVal: 0
+    property string settingsInFlightKind: "" // "" | "preview" | "clear" | "commit"
+    property bool settingsPreviewUnsupported: false
     property string settingsMessage: ""
     property bool settingsFailed: false
+
+    readonly property var visibleEffects: {
+        var list = []
+        for (var i = 0; i < effectNames.length; ++i) {
+            if (hiddenEffects.indexOf(i) < 0 || settingsIdleEffect === i)
+                list.push(i)
+        }
+        return list
+    }
 
     readonly property bool settingsCanWrite: settingsLoaded && (settingsGuardFlags & 0x01) !== 0
     readonly property bool settingsPrefsSaved: settingsLoaded && (settingsGuardFlags & 0x80) !== 0
@@ -64,7 +83,42 @@ Rectangle {
     readonly property bool settingsIdleOn: (settingsPrefFlags & 0x10) !== 0
     readonly property bool settingsEditable: settingsAvailable && settingsCanWrite && !settingsUnsupported
         && (!lastApp || live)
+    readonly property bool settingsCanEditPopup: !confirming && !demoMode && connected && bridgeReady
+        && !busy && bridgeTxState < 2 && settingsCanWrite && !settingsUnsupported
+        && (!lastApp || live)
+        && (settingsBusy
+            ? (settingsInFlightKind === "preview" || settingsInFlightKind === "clear")
+            : (!pending || pending === cmd.status || pending === cmd.updateEmbedded))
 
+    function hueRgb(hue) {
+        var h = Math.max(0, Math.min(255, Math.round(hue)))
+        var region = Math.floor(h / 43)
+        var rem = h - region * 43
+        var ramp = (rem * 6) & 0xff
+        function scale255(s) { return (255 * (s + (s >> 7))) >> 8 }
+        var rising = scale255(ramp)
+        var falling = scale255(255 - ramp)
+        switch (region) {
+        case 0: return [255, rising, 0]
+        case 1: return [falling, 255, 0]
+        case 2: return [0, 255, rising]
+        case 3: return [0, falling, 255]
+        case 4: return [rising, 0, 255]
+        default: return [255, 0, falling]
+        }
+    }
+    function hueColor(hue) {
+        var c = hueRgb(hue)
+        return Qt.rgba(c[0] / 255, c[1] / 255, c[2] / 255, 1)
+    }
+    function hueHex(hue) {
+        var c = hueRgb(hue)
+        function hx(n) { return (n < 16 ? "0" : "") + n.toString(16).toUpperCase() }
+        return "#" + hx(c[0]) + hx(c[1]) + hx(c[2])
+    }
+    function hueLabel(hue) {
+        return hue === 0 ? "Default" : hueHex(hue)
+    }
     function settingsGuardReason() {
         if (!settingsLoaded) return ""
         var g = settingsGuardFlags
@@ -75,6 +129,12 @@ Rectangle {
         if ((g & 0x10) !== 0) return "Read-only: footpad active."
         if ((g & 0x20) !== 0) return "Read-only: local menu is open."
         return ""
+    }
+    function settingsBannerText() {
+        var reason = settingsGuardReason()
+        var unsaved = !settingsPrefsSaved ? "Changes may be lost on restart." : ""
+        if (reason && unsaved) return reason + " " + unsaved
+        return reason || unsaved
     }
     function settingsStatusError(code) {
         switch (code) {
@@ -92,6 +152,83 @@ Rectangle {
     function effectName(id) {
         return id >= 0 && id < effectNames.length ? effectNames[id] : ("#" + id)
     }
+    function clearPendingSettings() {
+        settingsPendingKind = ""
+        settingsPendingVal = 0
+    }
+    function resetPreviewState() {
+        settingsPreviewActive = false
+        settingsPreviewCommitted = false
+        settingsInFlightKind = ""
+        clearPendingSettings()
+    }
+    function queueSettingsOp(kind, val) {
+        if ((kind === "previewEffect" || kind === "previewHue") && settingsPreviewUnsupported)
+            return
+        if (kind === "clearPreview" && settingsPreviewUnsupported) {
+            settingsPreviewActive = false
+            return
+        }
+        if (settingsEditable) {
+            dispatchSettingsOp(kind, val)
+            return
+        }
+        if (settingsBusy && connected && bridgeReady && settingsCanWrite && !settingsUnsupported
+                && !busy && !confirming && !demoMode && bridgeTxState < 2 && (!lastApp || live)) {
+            if ((settingsPendingKind === "applyEffect" || settingsPendingKind === "applyHue")
+                    && (kind === "previewEffect" || kind === "previewHue" || kind === "clearPreview"))
+                return
+            settingsPendingKind = kind
+            settingsPendingVal = val
+        }
+    }
+    function dispatchSettingsOp(kind, val) {
+        if (kind === "previewEffect") {
+            settingsOp = 2
+            settingsSeq = 0
+            settingsTimedOut = false
+            settingsInFlightKind = "preview"
+            settingsPreviewActive = true
+            settingsPhase = "sending"
+            settingsDeadline = Date.now() + 4000
+            send([cmd.settingsSet, 2, 0x80 | val])
+        } else if (kind === "previewHue") {
+            settingsOp = 8
+            settingsSeq = 0
+            settingsTimedOut = false
+            settingsInFlightKind = "preview"
+            settingsPreviewActive = true
+            settingsPhase = "sending"
+            settingsDeadline = Date.now() + 4000
+            send([cmd.settingsSet, 8, val])
+        } else if (kind === "clearPreview") {
+            settingsOp = 2
+            settingsSeq = 0
+            settingsTimedOut = false
+            settingsInFlightKind = "clear"
+            settingsPreviewActive = false
+            settingsPhase = "sending"
+            settingsDeadline = Date.now() + 4000
+            send([cmd.settingsSet, 2, 0xff])
+        } else if (kind === "applyEffect") {
+            settingsPreviewActive = false
+            settingsWrite(2, val)
+        } else if (kind === "applyHue") {
+            settingsPreviewActive = false
+            settingsWrite(7, val)
+        }
+    }
+    function flushPendingSettings() {
+        if (!settingsPendingKind) return
+        var kind = settingsPendingKind
+        var val = settingsPendingVal
+        clearPendingSettings()
+        if (!settingsEditable) return
+        if ((kind === "previewEffect" || kind === "previewHue" || kind === "clearPreview")
+                && settingsPreviewUnsupported)
+            return
+        dispatchSettingsOp(kind, val)
+    }
     function selectBundle() {
         if (!embeddedVersion || busy || settingsBusy || demoMode) return
         image = null
@@ -102,7 +239,9 @@ Rectangle {
         fileError = ""
     }
     function resetSettings() {
+        resetPreviewState()
         effects.close()
+        personalColor.close()
         firmwareMenu.close()
         settingsAttempted = false
         settingsPhase = "idle"
@@ -120,15 +259,28 @@ Rectangle {
         settingsIdleEffect = 0
         settingsRideEffect = 0
         settingsDutyPct = 70
+        settingsPersonalHue = 0
         settingsDraftEffect = 2
+        settingsDraftHue = 0
+        settingsPreviewUnsupported = false
         settingsMessage = ""
         settingsFailed = false
     }
     function finishSettings(text, error) {
         settingsPhase = "idle"
+        settingsInFlightKind = ""
         settingsMessage = text
         settingsFailed = error
         nextPoll = 0
+        if (!error) flushPendingSettings()
+        else clearPendingSettings()
+    }
+    function finishPreview(shouldFlush) {
+        settingsPhase = "idle"
+        settingsInFlightKind = ""
+        nextPoll = 0
+        if (shouldFlush) flushPendingSettings()
+        else clearPendingSettings()
     }
     function applySettingsSnapshot(b) {
         settingsGuardFlags = b[6]
@@ -138,6 +290,7 @@ Rectangle {
         settingsIdleEffect = b[10]
         settingsRideEffect = b[11]
         settingsDutyPct = b[12]
+        settingsPersonalHue = b[13]
         settingsLoaded = true
     }
     // A tap supersedes an idle status or bundle query. receive() ignores
@@ -148,6 +301,7 @@ Rectangle {
     function settingsRead() {
         if (!settingsAvailable) return
         settingsAttempted = true
+        settingsInFlightKind = ""
         settingsOp = 0
         settingsSeq = 0
         settingsUnsupported = false
@@ -160,6 +314,7 @@ Rectangle {
     }
     function settingsWrite(op, value) {
         if (!settingsEditable) return
+        settingsInFlightKind = "commit"
         settingsOp = op
         settingsSeq = 0
         settingsTimedOut = false
@@ -173,6 +328,7 @@ Rectangle {
         if (!connected || !settingsBusy) return
         if (pending === cmd.settingsGet || pending === cmd.settingsSet || pending === cmd.settingsPoll)
             pending = 0
+        resetPreviewState()
         settingsPhase = "idle"
         settingsSeq = 0
         settingsLoaded = false
@@ -445,10 +601,13 @@ Rectangle {
             return
         }
         if (settingsBusy && now >= settingsDeadline) {
+            var canCancel = !pending
             settingsTimedOut = true
             settingsLoaded = false
             settingsSeq = 0
             pending = 0
+            resetPreviewState()
+            if (canCancel) send([cmd.settingsCancel])
             finishSettings("No settings reply from the LCM. Check the connection and retry.", true)
             return
         }
@@ -503,7 +662,7 @@ Rectangle {
                   || (f.length === 10 && f[2] === 51)
                   || (f.length === 8 && f[2] === 65)
                   || (f[2] === 36 && f[3] === 101 && f[4] === 24)
-                  || (f.length === 20 && f[2] === 36 && f[3] === 245 && f[4] === 80 && f[5] === 86 && f[6] === 252))
+                  || ((f.length === 20 || f.length === 21) && f[2] === 36 && f[3] === 245 && f[4] === 80 && f[5] === 86 && f[6] === 252))
         // Ignore cached frames. Once we see fresh traffic, treat later
         // dropouts as link errors for the rest of this connection.
         if (fresh && (app || loader)) lcmSeen = true
@@ -600,12 +759,22 @@ Rectangle {
                 return
             }
             if (b[1] !== 0) {
+                if ((settingsInFlightKind === "preview" || settingsInFlightKind === "clear") && b[1] === 5) {
+                    settingsPreviewUnsupported = true
+                    settingsPreviewActive = false
+                    finishPreview(true)
+                    return
+                }
                 var err = "Settings unavailable."
                 if (b[1] === 1) err = "Wait for the firmware update to finish."
                 else if (b[1] === 2) err = "Another settings request is in flight."
                 else if (b[1] === 3) err = "UART is unavailable."
-                else if (b[1] === 4) err = "Read the board before changing settings."
+                else if (b[1] === 4) {
+                    settingsLoaded = false
+                    err = "Read the board before changing settings."
+                }
                 else if (b[1] === 5) err = "Invalid setting value."
+                resetPreviewState()
                 finishSettings(err, true)
                 return
             }
@@ -619,7 +788,9 @@ Rectangle {
             return
         }
         if (b[0] === cmd.settingsPoll) {
-            if (b.length !== 13 || b[1] > 5 || b[5] > 8 || b[8] > 3 || b[9] > 100 || b[10] > 26 || b[11] > 26 || b[12] < 70 || b[12] > 95) {
+            if (b.length !== 14 || b[1] > 5 || b[5] > 8 || b[8] > 3 || b[9] > 100 || b[10] > 26 || b[11] > 26 || b[12] < 70 || b[12] > 95) {
+                settingsSeq = 0
+                resetPreviewState()
                 finishSettings("Unexpected settings status.", true)
                 return
             }
@@ -635,6 +806,7 @@ Rectangle {
                 settingsUnsupported = true
                 settingsTimedOut = false
                 settingsSeq = 0
+                resetPreviewState()
                 finishSettings("This LCM app can’t change settings remotely. Update to LCM v0.2 or later.", true)
                 return
             }
@@ -642,21 +814,41 @@ Rectangle {
                 settingsTimedOut = true
                 settingsSeq = 0
                 settingsLoaded = false
+                resetPreviewState()
                 finishSettings("No settings reply from the LCM. Check the connection and retry.", true)
                 return
             }
             if (sPhase === 3) {
                 if (b[4] !== 1) {
                     settingsLoaded = false
+                    settingsSeq = 0
+                    resetPreviewState()
                     finishSettings("No settings returned. Read the board again.", true)
                     return
                 }
+                lastApp = now
+                live = true
+                linkState = "LCM connected"
+                var inFlight = settingsInFlightKind
                 settingsStatus = b[5]
                 settingsUnsupported = false
                 settingsTimedOut = false
                 settingsSeq = 0
+                if (inFlight === "preview" || inFlight === "clear") {
+                    if (settingsStatus === 7) {
+                        settingsPreviewUnsupported = true
+                        settingsPreviewActive = false
+                    } else if (settingsStatus === 0) {
+                        applySettingsSnapshot(b)
+                    } else {
+                        settingsPreviewActive = false
+                    }
+                    finishPreview(true)
+                    return
+                }
                 applySettingsSnapshot(b)
                 if (settingsStatus !== 0) {
+                    resetPreviewState()
                     finishSettings(settingsStatusError(settingsStatus), true)
                 } else if (b[3] === 0) {
                     finishSettings(settingsGuardReason(), false)
@@ -668,7 +860,8 @@ Rectangle {
                 return
             }
             settingsSeq = 0
-            finishSettings("", false)
+            resetPreviewState()
+            finishSettings("Request interrupted. Read the board again.", true)
             return
         }
         if (b[0] === cmd.updateEmbedded) {
@@ -1944,7 +2137,7 @@ Rectangle {
     }
 
     readonly property int gap: height < 560 ? 6 : height < 660 ? 10 : 14
-    readonly property int rowHeight: Math.max(44, Math.min(66, Math.floor((height - 315) / 6)))
+    readonly property int rowHeight: Math.max(44, Math.min(66, Math.floor((height - 340) / 6)))
     readonly property int labelWidth: width < 360 ? 82 : 104
     readonly property int inset: width < 360 ? 9 : 14
 
@@ -2106,6 +2299,12 @@ Rectangle {
         padding: root.inset
         modal: true
         focus: true
+        onClosed: {
+            if (!root.settingsPreviewCommitted
+                    && (root.settingsPreviewActive || root.settingsPendingKind === "previewEffect")) {
+                root.queueSettingsOp("clearPreview", 0)
+            }
+        }
         background: Rectangle { radius: 18; color: root.surface; border.color: root.line }
         contentItem: ColumnLayout {
             spacing: 8
@@ -2116,25 +2315,30 @@ Rectangle {
                 rowSpacing: 4
                 Layout.fillWidth: true
                 Repeater {
-                    model: root.effectNames
+                    model: root.visibleEffects
                     AbstractButton {
                         id: effect
-                        objectName: "effectChoice" + index
-                        readonly property bool selected: root.settingsDraftEffect === index
-                        text: modelData
+                        objectName: "effectChoice" + modelData
+                        readonly property bool selected: root.settingsDraftEffect === modelData
+                        text: root.effectName(modelData)
                         Layout.fillWidth: true
                         Layout.preferredWidth: 1
-                        implicitHeight: Math.max(28, Math.min(44, (root.height - 182) / 9))
-                        onClicked: root.settingsDraftEffect = index
+                        implicitHeight: Math.max(32, Math.min(44, Math.floor((root.height - 196) / 7)))
+                        enabled: root.settingsCanEditPopup
+                        onClicked: {
+                            root.settingsDraftEffect = modelData
+                            root.queueSettingsOp("previewEffect", modelData)
+                        }
                         Accessible.role: Accessible.RadioButton
                         Accessible.checked: selected
                         contentItem: Copy {
                             text: effect.text
-                            font.pixelSize: root.width < 360 ? 12 : 13
+                            font.pixelSize: root.width < 360 ? 11 : 13
                             font.weight: Font.Medium
                             color: effect.selected ? "#27192a" : root.ink
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
+                            elide: Text.ElideRight
                         }
                         background: Rectangle {
                             color: effect.selected ? root.peach : effect.down ? root.line : root.color
@@ -2147,9 +2351,21 @@ Rectangle {
             Copy {
                 Layout.fillWidth: true
                 color: root.secondary
-                text: root.settingsDraftEffect === 2 ? "Shows Rainbow while riding."
+                text: root.settingsDraftEffect === 2
+                      ? (root.settingsIdleEffect === 2 && root.settingsRideEffect !== 5
+                         ? "Shows " + root.effectName(root.settingsRideEffect) + " while riding."
+                         : "Shows Rainbow while riding.")
                       : root.settingsDraftEffect === 0 ? "Turns off the status bar."
-                      : "Uses the same effect at rest and while riding."
+                      : root.settingsDraftEffect === root.settingsIdleEffect && root.settingsIdleEffect !== root.settingsRideEffect
+                        ? "Shows " + root.effectName(root.settingsRideEffect) + " while riding."
+                        : "Uses the same effect at rest and while riding."
+            }
+            Copy {
+                Layout.fillWidth: true
+                visible: !root.settingsCanEditPopup
+                color: root.warning
+                font.pixelSize: 12
+                text: root.settingsGuardReason() || "Waiting for the LCM…"
             }
             RowLayout {
                 Layout.fillWidth: true
@@ -2158,9 +2374,226 @@ Rectangle {
                     objectName: "applyEffect"
                     Layout.fillWidth: true
                     primary: true
-                    enabled: root.settingsEditable
+                    enabled: root.settingsCanEditPopup
                     text: "Apply effect"
-                    onClicked: { effects.close(); root.settingsWrite(2, root.settingsDraftEffect) }
+                    onClicked: {
+                        root.settingsPreviewCommitted = true
+                        effects.close()
+                        root.queueSettingsOp("applyEffect", root.settingsDraftEffect)
+                    }
+                }
+            }
+        }
+    }
+
+    Popup {
+        id: personalColor
+        objectName: "personalColorPopup"
+        parent: root
+        x: (root.width - width) / 2
+        y: (root.height - height) / 2
+        width: Math.min(440, root.width - 16)
+        padding: root.inset
+        modal: true
+        focus: true
+        onClosed: {
+            if (!root.settingsPreviewCommitted
+                    && (root.settingsPreviewActive || root.settingsPendingKind === "previewHue")) {
+                root.queueSettingsOp("clearPreview", 0)
+            }
+        }
+        background: Rectangle { radius: 18; color: root.surface; border.color: root.line }
+        contentItem: ColumnLayout {
+            spacing: 10
+            Copy { text: "Personal color"; font.pixelSize: 18; font.weight: Font.DemiBold }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+                Rectangle {
+                    width: 44
+                    height: 44
+                    radius: 12
+                    color: root.hueColor(root.settingsDraftHue)
+                    border.width: 1
+                    border.color: root.dark ? "#55ffffff" : "#33000000"
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+                    Copy {
+                        objectName: "colorHexReadout"
+                        text: root.hueHex(root.settingsDraftHue)
+                        font.pixelSize: 16
+                        font.weight: Font.DemiBold
+                    }
+                    Copy {
+                        color: root.secondary
+                        font.pixelSize: 12
+                        text: root.settingsDraftHue === 0
+                              ? "Default red · Hue 0"
+                              : "Hue " + root.settingsDraftHue
+                    }
+                }
+            }
+            Item {
+                id: hueBar
+                objectName: "hueBar"
+                Layout.fillWidth: true
+                implicitHeight: 44
+                focus: root.settingsCanEditPopup
+                Accessible.role: Accessible.Slider
+                Accessible.name: "Personal color hue"
+                Keys.onLeftPressed: if (root.settingsCanEditPopup) {
+                    var h = Math.max(0, root.settingsDraftHue - 4)
+                    root.settingsDraftHue = h
+                    root.queueSettingsOp("previewHue", h)
+                }
+                Keys.onRightPressed: if (root.settingsCanEditPopup) {
+                    var h = Math.min(255, root.settingsDraftHue + 4)
+                    root.settingsDraftHue = h
+                    root.queueSettingsOp("previewHue", h)
+                }
+                Canvas {
+                    anchors.fill: parent
+                    onWidthChanged: requestPaint()
+                    onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save()
+                        var r = 10
+                        c.beginPath()
+                        c.moveTo(r, 0)
+                        c.lineTo(width - r, 0)
+                        c.arcTo(width, 0, width, r, r)
+                        c.lineTo(width, height - r)
+                        c.arcTo(width, height, width - r, height, r)
+                        c.lineTo(r, height)
+                        c.arcTo(0, height, 0, height - r, r)
+                        c.lineTo(0, r)
+                        c.arcTo(0, 0, r, 0, r)
+                        c.closePath()
+                        c.clip()
+                        for (var h = 0; h < 256; ++h) {
+                            var rgb = root.hueRgb(h)
+                            c.fillStyle = "rgb(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + ")"
+                            var x0 = (h / 256) * width
+                            var x1 = ((h + 1) / 256) * width
+                            c.fillRect(x0, 0, (x1 - x0) + 0.5, height)
+                        }
+                        c.restore()
+                    }
+                }
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 10
+                    color: "transparent"
+                    border.width: hueBar.activeFocus ? 2 : 1
+                    border.color: hueBar.activeFocus ? root.ink : root.line
+                }
+                Rectangle {
+                    x: Math.round((root.settingsDraftHue / 255) * Math.max(0, hueBar.width - width))
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 22
+                    height: 22
+                    radius: 11
+                    color: root.hueColor(root.settingsDraftHue)
+                    border.width: 3
+                    border.color: "#ffffff"
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: -1
+                        radius: 12
+                        color: "transparent"
+                        border.width: 1
+                        border.color: "#66000000"
+                    }
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: root.settingsCanEditPopup
+                    function pickHue(mx) {
+                        var w = Math.max(1, hueBar.width - 22)
+                        var u = Math.max(0, Math.min(1, (mx - 11) / w))
+                        var h = Math.round(u * 255)
+                        if (h !== root.settingsDraftHue) {
+                            root.settingsDraftHue = h
+                            root.queueSettingsOp("previewHue", h)
+                        }
+                    }
+                    onPressed: pickHue(mouse.x)
+                    onPositionChanged: if (pressed) pickHue(mouse.x)
+                }
+            }
+            GridLayout {
+                columns: 4
+                columnSpacing: 6
+                rowSpacing: 6
+                Layout.fillWidth: true
+                Repeater {
+                    model: root.colorSwatches
+                    AbstractButton {
+                        id: swatchBtn
+                        objectName: "hueSwatch" + modelData
+                        readonly property bool selected: root.settingsDraftHue === modelData
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        implicitHeight: 44
+                        enabled: root.settingsCanEditPopup
+                        Accessible.role: Accessible.RadioButton
+                        Accessible.checked: selected
+                        Accessible.name: modelData === 0 ? "Default red" : "Hue " + modelData
+                        onClicked: {
+                            root.settingsDraftHue = modelData
+                            root.queueSettingsOp("previewHue", modelData)
+                        }
+                        background: Rectangle {
+                            radius: 10
+                            color: root.hueColor(modelData)
+                            border.width: swatchBtn.selected || swatchBtn.visualFocus ? 3 : 1
+                            border.color: swatchBtn.selected || swatchBtn.visualFocus
+                                          ? root.ink : (root.dark ? "#44ffffff" : "#33000000")
+                        }
+                        contentItem: Copy {
+                            visible: modelData === 0
+                            text: "Default"
+                            font.pixelSize: 11
+                            font.weight: Font.Bold
+                            color: "#ffffff"
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                }
+            }
+            Copy {
+                Layout.fillWidth: true
+                color: root.secondary
+                font.pixelSize: 12
+                text: "Tints Solid, Breathe, Expand, Sparkle, Comet, Wave, Classic, Personal Scan, and footpads."
+            }
+            Copy {
+                Layout.fillWidth: true
+                visible: !root.settingsCanEditPopup
+                color: root.warning
+                font.pixelSize: 12
+                text: root.settingsGuardReason() || "Waiting for the LCM…"
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Action { text: "Cancel"; flat: true; onClicked: personalColor.close() }
+                Action {
+                    objectName: "applyColor"
+                    Layout.fillWidth: true
+                    primary: true
+                    enabled: root.settingsCanEditPopup
+                    text: "Apply color"
+                    onClicked: {
+                        root.settingsPreviewCommitted = true
+                        personalColor.close()
+                        root.queueSettingsOp("applyHue", root.settingsDraftHue)
+                    }
                 }
             }
         }
@@ -2268,7 +2701,8 @@ Rectangle {
                     }
                     Action {
                         objectName: "demoToggle"
-                        visible: root.demoMode || (!root.busy && !root.settingsBusy && !root.confirming && root.bridgeTxState < 2)
+                        visible: root.demoMode || (!root.busy && !root.confirming && root.bridgeTxState < 2)
+                        enabled: root.demoMode || !root.settingsBusy
                         text: root.demoMode ? "Exit demo" : "Demo"
                         onClicked: root.demoMode ? root.exitDemo() : root.enterDemo()
                     }
@@ -2413,6 +2847,7 @@ Rectangle {
                     objectName: "selectionStatus"
                     Layout.fillWidth: true
                     visible: !root.demoMode && !root.busy && root.bridgeTxState < 2
+                             && !(root.writeConfirmed && root.hasSelection && !root.confirming)
                              && (root.confirming || !!root.fileError || !!root.image || root.writeConfirmed)
                     color: root.fileError ? root.warning : root.writeConfirmed ? root.good : root.secondary
                     text: root.fileError || (root.writeConfirmed ? "Installed " + root.lastCommit
@@ -2508,7 +2943,15 @@ Rectangle {
                         enabled: root.connected && root.bridgeReady && !root.settingsBusy
                         onClicked: root.confirming = !root.confirming
                     }
-                    Item { visible: root.writeConfirmed; Layout.fillWidth: true }
+                    Copy {
+                        objectName: "installedStatus"
+                        Layout.fillWidth: true
+                        visible: root.writeConfirmed && root.hasSelection && !root.confirming
+                        color: root.good
+                        text: "Installed " + root.lastCommit
+                        elide: Text.ElideRight
+                    }
+                    Item { visible: root.writeConfirmed && !root.hasSelection; Layout.fillWidth: true }
                     Action {
                         id: more
                         objectName: "changeFirmware"
@@ -2534,11 +2977,14 @@ Rectangle {
                             font.weight: Font.DemiBold
                         }
                         Copy {
+                            objectName: "settingsHeaderStatus"
                             Layout.fillWidth: true
                             horizontalAlignment: Text.AlignRight
                             color: root.good
-                            text: root.settingsBusy || (root.settingsOp && root.settingsLoaded && !root.settingsFailed)
-                                  ? root.settingsMessage : ""
+                            text: root.settingsBusy && root.settingsInFlightKind !== "preview" && root.settingsInFlightKind !== "clear"
+                                  ? root.settingsMessage
+                                  : (root.live && root.settingsOp && root.settingsLoaded && !root.settingsFailed
+                                     && root.settingsMessage !== "" ? root.settingsMessage : "")
                         }
                         Action {
                             objectName: "settingsRefresh"
@@ -2564,7 +3010,7 @@ Rectangle {
                               : root.settingsFailed ? root.settingsMessage
                               : root.lastApp && !root.live ? "Waiting for the LCM…"
                               : !root.settingsLoaded ? "Waiting for the LCM…"
-                              : root.settingsGuardReason() || (!root.settingsPrefsSaved ? "Changes may be lost on restart." : "")
+                              : root.settingsBannerText()
                     }
                     Rectangle {
                         objectName: "settingsControls"
@@ -2615,6 +3061,8 @@ Rectangle {
                                 Accessible.name: "Bar effect " + text
                                 onClicked: {
                                     root.settingsDraftEffect = root.settingsIdleEffect
+                                    root.settingsPreviewCommitted = false
+                                    root.settingsPreviewActive = false
                                     effects.open()
                                 }
                                 contentItem: RowLayout {
@@ -2635,6 +3083,49 @@ Rectangle {
                                 background: Rectangle {
                                     color: bar.down ? root.line : "transparent"
                                     border.color: bar.visualFocus ? root.peach : "transparent"
+                                    radius: 8
+                                }
+                            }
+                            Rule {}
+                            AbstractButton {
+                                id: colorRow
+                                objectName: "personalColor"
+                                Layout.fillWidth: true
+                                implicitHeight: root.rowHeight
+                                enabled: root.settingsEditable
+                                text: root.hueLabel(root.settingsPersonalHue)
+                                Accessible.name: "Color " + text
+                                onClicked: {
+                                    root.settingsDraftHue = root.settingsPersonalHue
+                                    root.settingsPreviewCommitted = false
+                                    root.settingsPreviewActive = false
+                                    personalColor.open()
+                                }
+                                contentItem: RowLayout {
+                                    spacing: 8
+                                    Copy {
+                                        text: "Color"
+                                        font.pixelSize: root.width < 360 ? 13 : 15
+                                        font.weight: Font.Medium
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    Rectangle {
+                                        width: 14
+                                        height: 14
+                                        radius: 7
+                                        color: root.hueColor(root.settingsPersonalHue)
+                                        border.width: 1
+                                        border.color: root.dark ? "#55ffffff" : "#44000000"
+                                    }
+                                    Copy {
+                                        text: colorRow.text
+                                        color: root.dark ? root.peach : root.warning
+                                    }
+                                    Icon { kind: "next"; tint: root.dark ? root.peach : root.warning; implicitWidth: 16; implicitHeight: 16 }
+                                }
+                                background: Rectangle {
+                                    color: colorRow.down ? root.line : "transparent"
+                                    border.color: colorRow.visualFocus ? root.peach : "transparent"
                                     radius: 8
                                 }
                             }

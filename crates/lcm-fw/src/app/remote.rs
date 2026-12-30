@@ -95,6 +95,7 @@ impl App {
             idle_effect: prefs.animation(AnimSlot::Idle).id(),
             ride_effect: prefs.animation(AnimSlot::Ride).id(),
             duty_alert_pct: prefs.duty_alert_pct.get(),
+            personal_color_hue: prefs.personal_color_hue,
         }
     }
 
@@ -109,12 +110,33 @@ impl App {
             return;
         }
         if let (_, Some(denial)) = self.settings_write_gate() {
+            self.lighting.clear_previews();
             self.queue_settings_reply(req.seq, denial);
             return;
         }
+        self.idle.pause_for_config();
         let prev = self.store.prefs;
         match req.action {
             SettingsAction::Get => {}
+            SettingsAction::PreviewBarEffect(opt) => {
+                match opt {
+                    Some(raw) => {
+                        let Some(effect) = Effect::from_wire_id(raw) else {
+                            self.queue_settings_reply(req.seq, SettingsStatus::InvalidValue);
+                            return;
+                        };
+                        self.lighting.set_preview_effect(Some(effect));
+                    }
+                    None => self.lighting.clear_previews(),
+                }
+                self.queue_settings_reply(req.seq, SettingsStatus::Ok);
+                return;
+            }
+            SettingsAction::PreviewPersonalColor(hue) => {
+                self.lighting.set_preview_hue(Some(hue));
+                self.queue_settings_reply(req.seq, SettingsStatus::Ok);
+                return;
+            }
             SettingsAction::SetBrightness(raw) => {
                 let Some(preset) = HeadlightPreset::from_wire_id(raw) else {
                     self.queue_settings_reply(req.seq, SettingsStatus::InvalidValue);
@@ -130,6 +152,7 @@ impl App {
                     return;
                 };
                 self.store.prefs.apply_bar_effect(effect);
+                self.lighting.set_preview_effect(None);
             }
             SettingsAction::SetDutyAlarm(pct) => {
                 let Some(threshold) = DutyAlertThreshold::try_new(pct) else {
@@ -140,9 +163,6 @@ impl App {
             }
             SettingsAction::SetIdleTimeout(on) => {
                 self.store.prefs.apply_idle_timeout(on);
-                if !on {
-                    self.idle.pause_for_config();
-                }
             }
             SettingsAction::SetLights(on) => {
                 self.store.prefs.apply_lights_enabled(on);
@@ -150,6 +170,10 @@ impl App {
             }
             SettingsAction::SetSound(on) => {
                 self.store.prefs.apply_sound_enabled(on);
+            }
+            SettingsAction::SetPersonalColor(hue) => {
+                self.store.prefs.personal_color_hue = hue;
+                self.lighting.set_preview_hue(None);
             }
         }
         if self.store.prefs != prev || self.store.is_dirty() {

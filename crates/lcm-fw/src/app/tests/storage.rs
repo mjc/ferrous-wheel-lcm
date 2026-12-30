@@ -9,7 +9,7 @@ fn failed_eeprom_write_stops_retrying_after_bound() {
     };
     let mut app = App::new(&mut p);
     click_sequence(&mut app, &mut p, 1);
-    for _ in 0..35 {
+    for _ in 0..90 {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
     assert_eq!(p.writes.len(), usize::from(MAX_WRITE_ATTEMPTS));
@@ -299,6 +299,7 @@ proptest! {
                                 prop_assert_eq!(board.storage, prev_storage);
                                 prop_assert!(!ok);
                                 consecutive_failures += 1;
+                                model_debounce = super::super::eeprom_prefs::EEPROM_DEBOUNCE_20MS;
                                 model_save = if attempts == 1 {
                                     ModelSave::Failed
                                 } else {
@@ -309,6 +310,7 @@ proptest! {
                                 model_primary_first = !model_primary_first;
                                 prop_assert!(!ok);
                                 consecutive_failures += 1;
+                                model_debounce = super::super::eeprom_prefs::EEPROM_DEBOUNCE_20MS;
                                 model_save = if attempts == 1 {
                                     ModelSave::Failed
                                 } else {
@@ -354,6 +356,8 @@ proptest! {
                             }
                             ModelSave::Pending(attempts) => {
                                 if fail_first {
+                                    model_debounce =
+                                        super::super::eeprom_prefs::EEPROM_DEBOUNCE_20MS;
                                     model_save = if attempts == 1 {
                                         ModelSave::Failed
                                     } else {
@@ -362,6 +366,8 @@ proptest! {
                                     prop_assert_eq!(failed_now, attempts == 1);
                                 } else if fail_second {
                                     model_primary_first = !model_primary_first;
+                                    model_debounce =
+                                        super::super::eeprom_prefs::EEPROM_DEBOUNCE_20MS;
                                     model_save = if attempts == 1 {
                                         ModelSave::Failed
                                     } else {

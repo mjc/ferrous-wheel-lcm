@@ -11,10 +11,14 @@ fn action_strategy() -> impl Strategy<Value = SettingsAction> {
         Just(SettingsAction::Get),
         (0..HEADLIGHT_PRESET_COUNT).prop_map(SettingsAction::SetBrightness),
         (0..EFFECT_COUNT).prop_map(SettingsAction::SetBarEffect),
+        (0..EFFECT_COUNT).prop_map(|v| SettingsAction::PreviewBarEffect(Some(v))),
+        Just(SettingsAction::PreviewBarEffect(None)),
         prop::sample::select(DUTY_ALARM_STOPS.to_vec()).prop_map(SettingsAction::SetDutyAlarm),
         any::<bool>().prop_map(SettingsAction::SetIdleTimeout),
         any::<bool>().prop_map(SettingsAction::SetLights),
         any::<bool>().prop_map(SettingsAction::SetSound),
+        any::<u8>().prop_map(SettingsAction::SetPersonalColor),
+        any::<u8>().prop_map(SettingsAction::PreviewPersonalColor),
     ]
 }
 
@@ -45,6 +49,7 @@ fn valid_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
         0..EFFECT_COUNT,
         0..EFFECT_COUNT,
         DUTY_ALARM_MIN..=DUTY_ALARM_MAX,
+        any::<u8>(),
     )
         .prop_map(
             |(
@@ -55,6 +60,7 @@ fn valid_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
                 idle_effect,
                 ride_effect,
                 duty_alert_pct,
+                personal_color_hue,
             )| SettingsSnapshot {
                 guard_flags,
                 pref_flags,
@@ -63,6 +69,7 @@ fn valid_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
                 idle_effect,
                 ride_effect,
                 duty_alert_pct,
+                personal_color_hue,
             },
         )
 }
@@ -76,6 +83,7 @@ fn any_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
         any::<u8>(),
         any::<u8>(),
         any::<u8>(),
+        any::<u8>(),
     )
         .prop_map(
             |(
@@ -86,6 +94,7 @@ fn any_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
                 idle_effect,
                 ride_effect,
                 duty_alert_pct,
+                personal_color_hue,
             )| SettingsSnapshot {
                 guard_flags,
                 pref_flags,
@@ -94,6 +103,7 @@ fn any_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
                 idle_effect,
                 ride_effect,
                 duty_alert_pct,
+                personal_color_hue,
             },
         )
 }
@@ -122,6 +132,8 @@ fn model_action_from_raw(op: u8, value: u8) -> Option<SettingsAction> {
         (0, 0) => Some(SettingsAction::Get),
         (1, 0..=3) => Some(SettingsAction::SetBrightness(value)),
         (2, 0..=26) => Some(SettingsAction::SetBarEffect(value)),
+        (2, 0x80..=0x9a) => Some(SettingsAction::PreviewBarEffect(Some(value & 0x7f))),
+        (2, 0xff) => Some(SettingsAction::PreviewBarEffect(None)),
         (3, 70 | 80 | 90 | 95) => Some(SettingsAction::SetDutyAlarm(value)),
         (4, 0) => Some(SettingsAction::SetIdleTimeout(false)),
         (4, 1) => Some(SettingsAction::SetIdleTimeout(true)),
@@ -129,6 +141,8 @@ fn model_action_from_raw(op: u8, value: u8) -> Option<SettingsAction> {
         (5, 1) => Some(SettingsAction::SetLights(true)),
         (6, 0) => Some(SettingsAction::SetSound(false)),
         (6, 1) => Some(SettingsAction::SetSound(true)),
+        (7, hue) => Some(SettingsAction::SetPersonalColor(hue)),
+        (8, hue) => Some(SettingsAction::PreviewPersonalColor(hue)),
         _ => None,
     }
 }
@@ -244,6 +258,7 @@ proptest! {
             s.idle_effect,
             s.ride_effect,
             s.duty_alert_pct,
+            s.personal_color_hue,
         ]);
         let expected_frame = model_short_frame(&expected_payload);
 
@@ -276,6 +291,7 @@ proptest! {
         payload[12] = snap.idle_effect;
         payload[13] = snap.ride_effect;
         payload[14] = snap.duty_alert_pct;
+        payload[15] = snap.personal_color_hue;
 
         let resp = SettingsResponse {
             seq,
@@ -314,6 +330,7 @@ proptest! {
         payload[12] = snap.idle_effect;
         payload[13] = snap.ride_effect;
         payload[14] = snap.duty_alert_pct;
+        payload[15] = snap.personal_color_hue;
 
         let mut bad_stat = payload;
         bad_stat[7] = bad_status;

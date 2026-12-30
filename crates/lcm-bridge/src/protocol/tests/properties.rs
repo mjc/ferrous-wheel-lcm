@@ -85,6 +85,7 @@ fn settings_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
         any::<u8>(),
         any::<u8>(),
         any::<u8>(),
+        any::<u8>(),
     )
         .prop_map(
             |(
@@ -95,6 +96,7 @@ fn settings_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
                 idle_effect,
                 ride_effect,
                 duty_alert_pct,
+                personal_color_hue,
             )| SettingsSnapshot {
                 guard_flags,
                 pref_flags,
@@ -103,6 +105,7 @@ fn settings_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
                 idle_effect,
                 ride_effect,
                 duty_alert_pct,
+                personal_color_hue,
             },
         )
 }
@@ -385,6 +388,7 @@ proptest! {
             prop_assert_eq!(buf[10], snapshot.idle_effect);
             prop_assert_eq!(buf[11], snapshot.ride_effect);
             prop_assert_eq!(buf[12], snapshot.duty_alert_pct);
+            prop_assert_eq!(buf[13], snapshot.personal_color_hue);
             prop_assert!(buf[SETTINGS_POLL_LEN..].iter().all(|&b| b == 0xa5));
         }
     }

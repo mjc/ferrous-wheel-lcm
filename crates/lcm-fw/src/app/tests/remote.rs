@@ -65,6 +65,7 @@ fn remote_settings_reads_edits_preserves_invariants_and_persists() {
     assert_eq!(get.snapshot.idle_effect, Effect::Battery.id());
     assert_eq!(get.snapshot.ride_effect, Effect::Rainbow.id());
     assert_eq!(get.snapshot.duty_alert_pct, 70);
+    assert_eq!(get.snapshot.personal_color_hue, 142);
     assert!(p.writes.is_empty());
 
     // Brightness -> Medium (preset 2 = 40%).
@@ -280,15 +281,24 @@ fn generic_vesc_settings_reply_refreshes_telemetry_on_cmd51_response() {
 fn arb_settings_action() -> impl Strategy<Value = lcm_protocol::settings::SettingsAction> {
     use lcm_protocol::settings::SettingsAction;
     prop_oneof![
-        Just(SettingsAction::Get),
-        (0u8..lcm_protocol::settings::HEADLIGHT_PRESET_COUNT)
-            .prop_map(SettingsAction::SetBrightness),
-        (0u8..lcm_protocol::settings::EFFECT_COUNT).prop_map(SettingsAction::SetBarEffect),
-        prop::sample::select(&lcm_protocol::settings::DUTY_ALARM_STOPS[..])
-            .prop_map(SettingsAction::SetDutyAlarm),
-        any::<bool>().prop_map(SettingsAction::SetIdleTimeout),
-        any::<bool>().prop_map(SettingsAction::SetLights),
-        any::<bool>().prop_map(SettingsAction::SetSound),
+        prop_oneof![
+            Just(SettingsAction::Get),
+            (0u8..lcm_protocol::settings::HEADLIGHT_PRESET_COUNT)
+                .prop_map(SettingsAction::SetBrightness),
+            (0u8..lcm_protocol::settings::EFFECT_COUNT).prop_map(SettingsAction::SetBarEffect),
+            (0u8..lcm_protocol::settings::EFFECT_COUNT)
+                .prop_map(|id| SettingsAction::PreviewBarEffect(Some(id))),
+            Just(SettingsAction::PreviewBarEffect(None)),
+        ],
+        prop_oneof![
+            prop::sample::select(&lcm_protocol::settings::DUTY_ALARM_STOPS[..])
+                .prop_map(SettingsAction::SetDutyAlarm),
+            any::<bool>().prop_map(SettingsAction::SetIdleTimeout),
+            any::<bool>().prop_map(SettingsAction::SetLights),
+            any::<bool>().prop_map(SettingsAction::SetSound),
+            any::<u8>().prop_map(SettingsAction::SetPersonalColor),
+            any::<u8>().prop_map(SettingsAction::PreviewPersonalColor),
+        ],
     ]
 }
 
@@ -299,14 +309,15 @@ fn arb_invalid_settings_op_val() -> impl Strategy<Value = (u8, u8)> {
     prop_oneof![
         (1u8..=u8::MAX).prop_map(|v| (SettingsOp::Get.id(), v)),
         (HEADLIGHT_PRESET_COUNT..=u8::MAX).prop_map(|v| (SettingsOp::SetBrightness.id(), v)),
-        (EFFECT_COUNT..=u8::MAX).prop_map(|v| (SettingsOp::SetBarEffect.id(), v)),
+        prop_oneof![EFFECT_COUNT..=0x7fu8, 0x9bu8..=0xfeu8]
+            .prop_map(|v| (SettingsOp::SetBarEffect.id(), v)),
         (0u8..=u8::MAX)
             .prop_filter("must not be valid stop", |&v| !is_duty_alarm_stop(v))
             .prop_map(|v| (SettingsOp::SetDutyAlarm.id(), v)),
         (2u8..=u8::MAX).prop_map(|v| (SettingsOp::SetIdleTimeout.id(), v)),
         (2u8..=u8::MAX).prop_map(|v| (SettingsOp::SetLights.id(), v)),
         (2u8..=u8::MAX).prop_map(|v| (SettingsOp::SetSound.id(), v)),
-        (7u8..=u8::MAX, any::<u8>()),
+        (9u8..=u8::MAX, any::<u8>()),
     ]
 }
 
@@ -380,14 +391,21 @@ proptest! {
             let resp = send_settings_req(&mut app, &mut p, seq, action);
             prop_assert_eq!(resp.seq, seq);
 
-            if action == SettingsAction::Get {
+            if action == SettingsAction::Get
+                || matches!(
+                    action,
+                    SettingsAction::PreviewBarEffect(_) | SettingsAction::PreviewPersonalColor(_)
+                )
+            {
                 prop_assert_eq!(resp.status, SettingsStatus::Ok);
                 prop_assert!(p.writes.is_empty());
                 prop_assert_eq!(app.store.prefs, model);
             } else {
                 let prev = model;
                 match action {
-                    SettingsAction::Get => unreachable!(),
+                    SettingsAction::Get
+                    | SettingsAction::PreviewBarEffect(_)
+                    | SettingsAction::PreviewPersonalColor(_) => unreachable!(),
                     SettingsAction::SetBrightness(raw) => {
                         let preset = lcm_core::prefs::HeadlightPreset::from_wire_id(raw).unwrap();
                         model.apply_headlight_preset(preset);
@@ -408,6 +426,9 @@ proptest! {
                     }
                     SettingsAction::SetSound(on) => {
                         model.apply_sound_enabled(on);
+                    }
+                    SettingsAction::SetPersonalColor(hue) => {
+                        model.personal_color_hue = hue;
                     }
                 }
                 if model != prev || model_dirty {
@@ -454,10 +475,11 @@ proptest! {
             prop_assert_eq!(resp.snapshot.idle_effect, model.animation(AnimSlot::Idle).id());
             prop_assert_eq!(resp.snapshot.ride_effect, model.animation(AnimSlot::Ride).id());
             prop_assert_eq!(resp.snapshot.duty_alert_pct, model.duty_alert_pct.get());
+            prop_assert_eq!(resp.snapshot.personal_color_hue, model.personal_color_hue);
 
             // Unrelated prefs are never modified by remote settings.
             prop_assert_eq!(app.store.prefs.status_brightness, initial.status_brightness);
-            prop_assert_eq!(app.store.prefs.personal_color_hue, initial.personal_color_hue);
+            prop_assert_eq!(app.store.prefs.personal_color_hue, model.personal_color_hue);
             prop_assert_eq!(app.store.prefs.animation(AnimSlot::Boot), initial.animation(AnimSlot::Boot));
             prop_assert_eq!(app.store.prefs.animation(AnimSlot::Doze), initial.animation(AnimSlot::Doze));
             prop_assert_eq!(app.store.prefs.animation(AnimSlot::Shutdown), initial.animation(AnimSlot::Shutdown));
@@ -585,9 +607,295 @@ proptest! {
             prop_assert_eq!(resp.status, denial);
             prop_assert_eq!(app.store.prefs, initial_prefs);
             prop_assert!(p.writes.is_empty());
+        } else if matches!(
+            action,
+            SettingsAction::PreviewBarEffect(_) | SettingsAction::PreviewPersonalColor(_)
+        ) {
+            prop_assert_eq!(resp.status, SettingsStatus::Ok);
+            prop_assert_eq!(app.store.prefs, initial_prefs);
+            prop_assert!(p.writes.is_empty());
         } else {
             prop_assert_eq!(resp.status, SettingsStatus::Ok);
             prop_assert!(!app.store.is_dirty());
         }
     }
+}
+
+#[test]
+fn preview_bar_effect_renders_without_persisting_and_clear_reverts() {
+    use lcm_protocol::settings::{SettingsAction, SettingsStatus};
+
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        battery_permille: Some(720),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    app.store
+        .prefs
+        .set_animation(AnimSlot::Idle, Effect::Battery);
+    app.store
+        .prefs
+        .set_animation(AnimSlot::Boot, Effect::Battery);
+    app.lighting.observe_battery(Percent::try_new(72).unwrap());
+
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    let saved_prefs = app.store.prefs;
+    p.writes.clear();
+
+    let render_once = |app: &mut App, p: &mut Mock, flags: u8| {
+        let input = LightingInput {
+            telemetry: app.telemetry.current_ref(),
+            prefs: &app.store.prefs,
+            mode: IdleMode::Active,
+            active_slot: None,
+            charge_state: super::trackers::ChargeState::None,
+            flags,
+            phase: 0,
+            dt_ms: 25,
+        };
+        app.lighting.render(p, input);
+        p.pixels
+    };
+
+    // Baseline parked battery bar has pixels 0..8 lit and 8..10 dark.
+    let base_pixels = render_once(&mut app, &mut p, LIGHT_SAFE);
+    assert!(base_pixels[..8].iter().all(|px| *px != [0; 3]));
+    assert_eq!(base_pixels[8..], [[0; 3]; 2]);
+
+    // Preview Wave in RAM without touching prefs or EEPROM.
+    let r = send_settings_req(
+        &mut app,
+        &mut p,
+        1,
+        SettingsAction::PreviewBarEffect(Some(Effect::Wave.id())),
+    );
+    assert_eq!(r.status, SettingsStatus::Ok);
+    assert_eq!(app.store.prefs, saved_prefs);
+    assert!(p.writes.is_empty());
+
+    // Simulate stationary cmd 51 SettingsReply (LIGHT_SAFE drops transiently); preview must stay active.
+    let vesc_still = vesc_selective_frame(600, 720);
+    assert_eq!(
+        app.observe_frame(PollKind::SettingsReply, Some(&vesc_still), &mut p),
+        AppAction::Continue
+    );
+    let mut expected_anim = Animator::new();
+    let mut expected_wave = [[0u8; 3]; BAR_PIXELS];
+    expected_anim.render_effect_oriented(
+        Effect::Wave,
+        0,
+        scale_percent(app.store.prefs.status_brightness.get()),
+        false,
+        &mut expected_wave,
+    );
+    let wave_pixels = render_once(&mut app, &mut p, 0);
+    assert_eq!(wave_pixels, expected_wave);
+
+    // Preview Off decays the bar to all zeros without modifying prefs or EEPROM.
+    let r = send_settings_req(
+        &mut app,
+        &mut p,
+        2,
+        SettingsAction::PreviewBarEffect(Some(Effect::Off.id())),
+    );
+    assert_eq!(r.status, SettingsStatus::Ok);
+    assert_eq!(app.store.prefs, saved_prefs);
+    assert!(p.writes.is_empty());
+    let mut off_pixels = wave_pixels;
+    for _ in 0..60 {
+        off_pixels = render_once(&mut app, &mut p, LIGHT_SAFE);
+    }
+    assert_eq!(off_pixels, [[0; 3]; BAR_PIXELS]);
+
+    // Clearing preview reverts to the saved Battery bar.
+    let r = send_settings_req(&mut app, &mut p, 3, SettingsAction::PreviewBarEffect(None));
+    assert_eq!(r.status, SettingsStatus::Ok);
+    assert_eq!(app.store.prefs, saved_prefs);
+    assert!(p.writes.is_empty());
+    let reverted = render_once(&mut app, &mut p, LIGHT_SAFE);
+    assert_eq!(reverted, base_pixels);
+}
+
+#[test]
+fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
+    use lcm_protocol::settings::{SettingsAction, SettingsStatus};
+
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    app.store.prefs.set_animation(AnimSlot::Idle, Effect::Solid);
+    app.store.prefs.set_animation(AnimSlot::Boot, Effect::Solid);
+    app.store.prefs.personal_color_hue = 0;
+
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    p.writes.clear();
+
+    let render_once = |app: &mut App, p: &mut Mock, telemetry_override: Option<Telemetry>| {
+        let fallback = telemetry_override.or_else(|| app.telemetry.current_ref().copied());
+        let input = LightingInput {
+            telemetry: fallback.as_ref(),
+            prefs: &app.store.prefs,
+            mode: IdleMode::Active,
+            active_slot: None,
+            charge_state: super::trackers::ChargeState::None,
+            flags: LIGHT_SAFE,
+            phase: 0,
+            dt_ms: 25,
+        };
+        app.lighting.render(p, input);
+        p.pixels
+    };
+
+    // Preview green hue (85) without mutating prefs or writing EEPROM.
+    let r = send_settings_req(
+        &mut app,
+        &mut p,
+        1,
+        SettingsAction::PreviewPersonalColor(85),
+    );
+    assert_eq!(r.status, SettingsStatus::Ok);
+    assert_eq!(r.snapshot.personal_color_hue, 0);
+    assert_eq!(app.store.prefs.personal_color_hue, 0);
+    assert!(p.writes.is_empty());
+    let green_pixels = render_once(&mut app, &mut p, None);
+    assert!(green_pixels[0][1] > green_pixels[0][0]);
+
+    // Preview hue also overrides footpad indicator RGB (`pad_rgb`).
+    let mut pad_sample = safe_telemetry();
+    pad_sample.pads = FootpadState::Left;
+    let pad_pixels = render_once(&mut app, &mut p, Some(pad_sample));
+    assert!(pad_pixels[0][1] > pad_pixels[0][0]);
+    assert_eq!(pad_pixels[5..], [[0; 3]; 5]);
+
+    // Clear preview reverts back to saved red (hue 0).
+    let r = send_settings_req(&mut app, &mut p, 2, SettingsAction::PreviewBarEffect(None));
+    assert_eq!(r.status, SettingsStatus::Ok);
+    let red_pixels = render_once(&mut app, &mut p, None);
+    assert!(red_pixels[0][0] > red_pixels[0][1]);
+
+    // SetPersonalColor persists hue to mirrored EEPROM and updates snapshot.
+    let r = send_settings_req(&mut app, &mut p, 3, SettingsAction::SetPersonalColor(170));
+    assert_eq!(r.status, SettingsStatus::Ok);
+    assert_eq!(r.snapshot.personal_color_hue, 170);
+    assert_eq!(app.store.prefs.personal_color_hue, 170);
+    assert_eq!(p.writes.len(), 2);
+    let stored = p.storage.expect("mirrored EEPROM written");
+    for offset in [0, 64] {
+        let rec = stored[offset..offset + PREFS_BYTES].try_into().unwrap();
+        assert_eq!(Preferences::decode(rec), Some(app.store.prefs));
+    }
+}
+
+#[test]
+fn remote_settings_wakes_idle_dozing() {
+    use lcm_protocol::settings::{SettingsAction, SettingsStatus};
+
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+
+    let enter_dozing = |app: &mut App| {
+        for _ in 0..crate::power::IDLE_DOZING_AT {
+            app.idle.update(false, ShutdownEvidence::Parked);
+        }
+        assert_eq!(app.idle.mode(), IdleMode::Dozing);
+    };
+
+    enter_dozing(&mut app);
+    let r = send_settings_req(
+        &mut app,
+        &mut p,
+        1,
+        SettingsAction::PreviewBarEffect(Some(Effect::Breathe.id())),
+    );
+    assert_eq!(r.status, SettingsStatus::Ok);
+    assert_eq!(app.idle.mode(), IdleMode::Active);
+
+    enter_dozing(&mut app);
+    let r = send_settings_req(
+        &mut app,
+        &mut p,
+        2,
+        SettingsAction::SetBarEffect(Effect::Breathe.id()),
+    );
+    assert_eq!(r.status, SettingsStatus::Ok);
+    assert_eq!(app.idle.mode(), IdleMode::Active);
+}
+
+#[test]
+fn save_failed_reloads_debounce_instead_of_burning_retries() {
+    use lcm_protocol::settings::{SettingsAction, SettingsStatus};
+
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        fail_eeprom_writes: true,
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    p.writes.clear();
+
+    let r = send_settings_req(&mut app, &mut p, 1, SettingsAction::SetBrightness(2));
+    assert_eq!(r.status, SettingsStatus::SaveFailed);
+    assert_eq!(p.writes.len(), 1);
+
+    // 24 steps = 96 * 20 ms ticks (< 100-tick debounce): attempt 2 must not fire yet.
+    for _ in 0..24 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert_eq!(p.writes.len(), 1);
+
+    // Step 25 hits the 100-tick debounce boundary and triggers attempt 2.
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    assert_eq!(p.writes.len(), 2);
+
+    // Next 24 steps keep attempt 3 waiting for another full debounce interval.
+    for _ in 0..24 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert_eq!(p.writes.len(), 2);
+
+    // Step 50 triggers final attempt 3 and stops retrying.
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    assert_eq!(p.writes.len(), usize::from(MAX_WRITE_ATTEMPTS));
+    for _ in 0..30 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert_eq!(p.writes.len(), usize::from(MAX_WRITE_ATTEMPTS));
+}
+
+#[test]
+fn consecutive_displaced_refloat_probes_do_not_enter_vesc_fallback() {
+    use lcm_protocol::settings::{SettingsAction, SettingsStatus};
+
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    let vesc_still = vesc_selective_frame(600, 720);
+
+    for seq in 0u8..10 {
+        let r = send_settings_req(&mut app, &mut p, seq, SettingsAction::Get);
+        assert_eq!(r.status, SettingsStatus::Ok);
+        assert_eq!(
+            app.observe_frame(PollKind::SettingsReply, Some(&vesc_still), &mut p),
+            AppAction::Continue
+        );
+        assert!(!app.telemetry.in_vesc_fallback());
+    }
+
+    let (next_tx, kind) = app.next_poll_request();
+    assert_eq!(kind, PollKind::Telemetry);
+    assert_ne!(next_tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
 }

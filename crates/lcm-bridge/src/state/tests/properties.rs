@@ -79,11 +79,15 @@ fn valid_settings_action() -> impl Strategy<Value = SettingsAction> {
         Just(SettingsAction::Get),
         (0..settings::HEADLIGHT_PRESET_COUNT).prop_map(SettingsAction::SetBrightness),
         (0..settings::EFFECT_COUNT).prop_map(SettingsAction::SetBarEffect),
+        (0..settings::EFFECT_COUNT).prop_map(|id| SettingsAction::PreviewBarEffect(Some(id))),
+        Just(SettingsAction::PreviewBarEffect(None)),
         prop_oneof![Just(70_u8), Just(80), Just(90), Just(95)]
             .prop_map(SettingsAction::SetDutyAlarm),
         any::<bool>().prop_map(SettingsAction::SetIdleTimeout),
         any::<bool>().prop_map(SettingsAction::SetLights),
         any::<bool>().prop_map(SettingsAction::SetSound),
+        any::<u8>().prop_map(SettingsAction::SetPersonalColor),
+        any::<u8>().prop_map(SettingsAction::PreviewPersonalColor),
     ]
 }
 
@@ -110,6 +114,7 @@ fn valid_settings_snapshot() -> impl Strategy<Value = SettingsSnapshot> {
         0..settings::EFFECT_COUNT,
         0..settings::EFFECT_COUNT,
         settings::DUTY_ALARM_MIN..=settings::DUTY_ALARM_MAX,
+        any::<u8>(),
     )
         .prop_map(
             |(
@@ -120,6 +125,7 @@ fn valid_settings_snapshot() -> impl Strategy<Value = SettingsSnapshot> {
                 idle_effect,
                 ride_effect,
                 duty_alert_pct,
+                personal_color_hue,
             )| SettingsSnapshot {
                 guard_flags,
                 pref_flags,
@@ -128,6 +134,7 @@ fn valid_settings_snapshot() -> impl Strategy<Value = SettingsSnapshot> {
                 idle_effect,
                 ride_effect,
                 duty_alert_pct,
+                personal_color_hue,
             },
         )
 }
@@ -377,6 +384,7 @@ proptest! {
         let mut snapshot = SettingsSnapshot::default();
         let mut polls_after_tx = 0_u8;
         let mut ticks_waited = 0_u16;
+        let mut get_retries_left = 0_u8;
 
         for op in ops {
             match op {
@@ -388,6 +396,7 @@ proptest! {
                     phase = SettingsPhase::Queued;
                     polls_after_tx = 0;
                     ticks_waited = 0;
+                    get_retries_left = u8::from(action == SettingsAction::Get && !has_snapshot);
                     prop_assert_eq!(session.queue(action), seq);
                     prop_assert_ne!(seq, 0);
                 }
@@ -396,6 +405,7 @@ proptest! {
                     phase = SettingsPhase::Idle;
                     polls_after_tx = 0;
                     ticks_waited = 0;
+                    get_retries_left = 0;
                     session.cancel();
                     prop_assert_ne!(seq, 0);
                 }
@@ -437,7 +447,14 @@ proptest! {
                     if phase == SettingsPhase::WaitingReply {
                         polls_after_tx = polls_after_tx.saturating_add(1);
                         if !has_snapshot && polls_after_tx >= CONTRACT_UNSUPPORTED_POLL_THRESHOLD {
-                            phase = SettingsPhase::Unsupported;
+                            if get_retries_left > 0 {
+                                get_retries_left = get_retries_left.saturating_sub(1);
+                                polls_after_tx = 0;
+                                ticks_waited = 0;
+                                phase = SettingsPhase::Queued;
+                            } else {
+                                phase = SettingsPhase::Unsupported;
+                            }
                         } else if has_snapshot && polls_after_tx >= CONTRACT_TIMEOUT_POLL_THRESHOLD {
                             phase = SettingsPhase::Timeout;
                         }
@@ -473,6 +490,7 @@ proptest! {
                         phase = SettingsPhase::Done;
                         polls_after_tx = 0;
                         ticks_waited = 0;
+                        get_retries_left = 0;
                     } else {
                         prop_assert!(!accepted);
                     }
@@ -685,7 +703,7 @@ proptest! {
                 BridgeOp::CmdSettingsPoll => {
                     let len = handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply).unwrap();
                     let snap = state.settings_snapshot();
-                    prop_assert_eq!(len, 13);
+                    prop_assert_eq!(len, 14);
                     prop_assert_eq!(reply[0], CMD_SETTINGS_POLL);
                     prop_assert_eq!(reply[1], snap.phase.id());
                     prop_assert_eq!(reply[2], snap.seq);
@@ -693,7 +711,7 @@ proptest! {
                     prop_assert_eq!(reply[4], u8::from(snap.has_snapshot));
                     prop_assert_eq!(reply[5], snap.status.id());
                     prop_assert_eq!(
-                        &reply[6..13],
+                        &reply[6..14],
                         &[
                             snap.snapshot.guard_flags,
                             snap.snapshot.pref_flags,
@@ -702,6 +720,7 @@ proptest! {
                             snap.snapshot.idle_effect,
                             snap.snapshot.ride_effect,
                             snap.snapshot.duty_alert_pct,
+                            snap.snapshot.personal_color_hue,
                         ]
                     );
                 }

@@ -110,10 +110,13 @@ impl PrefsStore {
         };
         self.save = match self.write_copies(platform) {
             Ok(()) => SaveState::Clean,
-            Err(_) => match NonZeroU8::new(attempts.get() - 1) {
-                Some(n) => SaveState::Pending(n),
-                None => SaveState::Failed,
-            },
+            Err(_) => {
+                self.debounce_20ms = EEPROM_DEBOUNCE_20MS;
+                match NonZeroU8::new(attempts.get() - 1) {
+                    Some(n) => SaveState::Pending(n),
+                    None => SaveState::Failed,
+                }
+            }
         };
         !self.is_dirty()
     }

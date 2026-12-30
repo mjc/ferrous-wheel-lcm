@@ -552,9 +552,12 @@ impl Link {
 
     /// The Update Bridge answers a settings response with selective VESC
     /// telemetry, even when its request displaced a Refloat discovery reply.
+    ///
+    /// Displacing a Refloat poll for a settings reply does not count as an
+    /// unanswered Refloat miss, so consecutive settings requests cannot force
+    /// a 3.7 s VESC fallback.
     #[inline(always)]
     pub fn expect_settings_telemetry(&mut self) {
-        self.account_for_unanswered_refloat();
         self.pending = Some(PendingSource::Vesc);
     }
 

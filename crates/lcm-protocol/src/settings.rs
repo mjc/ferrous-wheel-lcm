@@ -3,9 +3,10 @@
 //! Frame layout uses standard VESC short framing (`0x02 <len> <payload> <crc16_be> 0x03`):
 //! - Request (`9`-byte payload, `14`-byte frame):
 //!   `[36, 0xf5, b'P', b'V', 0xfc, 0x10, seq, op, value]`
-//! - Response (`15`-byte payload, `20`-byte frame):
+//! - Response (`16`-byte payload, `21`-byte frame; legacy `15`-byte payload accepted on decode):
 //!   `[36, 0xf5, b'P', b'V', 0xfc, 0x11, seq, status, guard_flags, pref_flags,
-//!     headlight_preset, headlight_brightness, idle_effect, ride_effect, duty_alert_pct]`
+//!     headlight_preset, headlight_brightness, idle_effect, ride_effect, duty_alert_pct,
+//!     personal_color_hue]`
 
 use vesc_protocol::{
     LeReader, LeWriter, comm::COMM_CUSTOM_APP_DATA, parse_short_frame, seal_short_frame, wire_enum,
@@ -24,7 +25,9 @@ pub const REQUEST_PAYLOAD_LEN: usize = 9;
 /// Complete short-frame length for a settings request.
 pub const REQUEST_FRAME_LEN: usize = REQUEST_PAYLOAD_LEN + vesc_protocol::SHORT_FRAME_OVERHEAD;
 /// Response payload length, excluding short-frame header and trailer.
-pub const RESPONSE_PAYLOAD_LEN: usize = 15;
+pub const RESPONSE_PAYLOAD_LEN: usize = 16;
+/// Legacy v0.2 response payload length without `personal_color_hue`.
+pub const LEGACY_RESPONSE_PAYLOAD_LEN: usize = 15;
 /// Complete short-frame length for a settings response.
 pub const RESPONSE_FRAME_LEN: usize = RESPONSE_PAYLOAD_LEN + vesc_protocol::SHORT_FRAME_OVERHEAD;
 
@@ -32,6 +35,10 @@ pub const RESPONSE_FRAME_LEN: usize = RESPONSE_PAYLOAD_LEN + vesc_protocol::SHOR
 pub const HEADLIGHT_PRESET_COUNT: u8 = 4;
 /// Number of status-bar animation effects (`0..=26`).
 pub const EFFECT_COUNT: u8 = 27;
+/// Bit flag on `SetBarEffect` values selecting transient RAM-only preview (`0x80 | id`).
+pub const BAR_EFFECT_PREVIEW_FLAG: u8 = 0x80;
+/// Sentinel value on `SetBarEffect` clearing any active RAM-only effect/color preview.
+pub const BAR_EFFECT_CLEAR_PREVIEW: u8 = 0xff;
 /// Configurable duty-alarm stops (percent).
 pub const DUTY_ALARM_STOPS: [u8; 4] = [70, 80, 90, 95];
 /// Minimum valid duty-alarm threshold on readback.
@@ -76,7 +83,7 @@ wire_enum! {
         Get = 0,
         /// Set headlight preset (`0..=3`), syncing manual brightness.
         SetBrightness = 1,
-        /// Set status-bar effect (`0..=26`), keeping the Idle/Ride split invariant.
+        /// Set status-bar effect (`0..=26` commit, `0x80 | id` preview, `0xff` clear preview).
         SetBarEffect = 2,
         /// Set duty-alarm stop (`70 | 80 | 90 | 95`), keeping duty alerts enabled.
         SetDutyAlarm = 3,
@@ -86,6 +93,10 @@ wire_enum! {
         SetLights = 5,
         /// Set audible feedback (`0` = off, `1` = on).
         SetSound = 6,
+        /// Set persistent personal color hue (`0..=255`).
+        SetPersonalColor = 7,
+        /// Preview personal color hue in RAM without persisting (`0..=255`).
+        PreviewPersonalColor = 8,
     }
 }
 
@@ -124,6 +135,8 @@ pub enum SettingsAction {
     SetBrightness(u8),
     /// Set bar effect (`0..=26`).
     SetBarEffect(u8),
+    /// Preview bar effect in RAM (`Some(0..=26)`), or clear active previews (`None`).
+    PreviewBarEffect(Option<u8>),
     /// Set duty-alarm stop (`70 | 80 | 90 | 95`).
     SetDutyAlarm(u8),
     /// Set idle auto-shutoff enabled.
@@ -132,6 +145,10 @@ pub enum SettingsAction {
     SetLights(bool),
     /// Set audible feedback enabled.
     SetSound(bool),
+    /// Set persistent personal color hue (`0..=255`).
+    SetPersonalColor(u8),
+    /// Preview personal color hue in RAM without persisting (`0..=255`).
+    PreviewPersonalColor(u8),
 }
 
 impl SettingsAction {
@@ -156,6 +173,14 @@ impl SettingsAction {
             Some(SettingsOp::SetBarEffect) => {
                 if value < EFFECT_COUNT {
                     Some(Self::SetBarEffect(value))
+                } else if value == BAR_EFFECT_CLEAR_PREVIEW {
+                    Some(Self::PreviewBarEffect(None))
+                } else if value & BAR_EFFECT_PREVIEW_FLAG != 0
+                    && (value & !BAR_EFFECT_PREVIEW_FLAG) < EFFECT_COUNT
+                {
+                    Some(Self::PreviewBarEffect(Some(
+                        value & !BAR_EFFECT_PREVIEW_FLAG,
+                    )))
                 } else {
                     None
                 }
@@ -182,6 +207,8 @@ impl SettingsAction {
                 1 => Some(Self::SetSound(true)),
                 _ => None,
             },
+            Some(SettingsOp::SetPersonalColor) => Some(Self::SetPersonalColor(value)),
+            Some(SettingsOp::PreviewPersonalColor) => Some(Self::PreviewPersonalColor(value)),
             None => None,
         }
     }
@@ -193,10 +220,16 @@ impl SettingsAction {
             Self::Get => (SettingsOp::Get, 0),
             Self::SetBrightness(v) => (SettingsOp::SetBrightness, v),
             Self::SetBarEffect(v) => (SettingsOp::SetBarEffect, v),
+            Self::PreviewBarEffect(Some(v)) => {
+                (SettingsOp::SetBarEffect, v | BAR_EFFECT_PREVIEW_FLAG)
+            }
+            Self::PreviewBarEffect(None) => (SettingsOp::SetBarEffect, BAR_EFFECT_CLEAR_PREVIEW),
             Self::SetDutyAlarm(v) => (SettingsOp::SetDutyAlarm, v),
             Self::SetIdleTimeout(on) => (SettingsOp::SetIdleTimeout, if on { 1 } else { 0 }),
             Self::SetLights(on) => (SettingsOp::SetLights, if on { 1 } else { 0 }),
             Self::SetSound(on) => (SettingsOp::SetSound, if on { 1 } else { 0 }),
+            Self::SetPersonalColor(hue) => (SettingsOp::SetPersonalColor, hue),
+            Self::PreviewPersonalColor(hue) => (SettingsOp::PreviewPersonalColor, hue),
         }
     }
 }
@@ -236,6 +269,8 @@ pub struct SettingsSnapshot {
     pub ride_effect: u8,
     /// High-duty alert threshold (`70..=95`).
     pub duty_alert_pct: u8,
+    /// Personal color HSV hue (`0..=255`, `0` = default red).
+    pub personal_color_hue: u8,
 }
 
 impl Default for SettingsSnapshot {
@@ -248,6 +283,7 @@ impl Default for SettingsSnapshot {
             idle_effect: 0,
             ride_effect: 0,
             duty_alert_pct: DUTY_ALARM_MIN,
+            personal_color_hue: 0,
         }
     }
 }
@@ -338,6 +374,7 @@ pub fn encode_response_into(
         || writer.write_u8(snap.idle_effect).is_err()
         || writer.write_u8(snap.ride_effect).is_err()
         || writer.write_u8(snap.duty_alert_pct).is_err()
+        || writer.write_u8(snap.personal_color_hue).is_err()
     {
         return false;
     }
@@ -345,9 +382,10 @@ pub fn encode_response_into(
 }
 
 /// Decode a settings response payload (excluding short-frame header and trailer).
+/// Accepts both the current 16-byte payload and legacy 15-byte payloads.
 #[must_use]
 pub fn decode_response_payload(payload: &[u8]) -> Option<SettingsResponse> {
-    if payload.len() != RESPONSE_PAYLOAD_LEN {
+    if payload.len() != RESPONSE_PAYLOAD_LEN && payload.len() != LEGACY_RESPONSE_PAYLOAD_LEN {
         return None;
     }
     let mut reader = LeReader::new(payload);
@@ -356,14 +394,27 @@ pub fn decode_response_payload(payload: &[u8]) -> Option<SettingsResponse> {
     }
     let seq = reader.read_u8().ok()?;
     let status = SettingsStatus::from_wire_id(reader.read_u8().ok()?)?;
+    let guard_flags = reader.read_u8().ok()?;
+    let pref_flags = reader.read_u8().ok()?;
+    let headlight_preset = reader.read_u8().ok()?;
+    let headlight_brightness = reader.read_u8().ok()?;
+    let idle_effect = reader.read_u8().ok()?;
+    let ride_effect = reader.read_u8().ok()?;
+    let duty_alert_pct = reader.read_u8().ok()?;
+    let personal_color_hue = if payload.len() == RESPONSE_PAYLOAD_LEN {
+        reader.read_u8().ok()?
+    } else {
+        0
+    };
     let snapshot = SettingsSnapshot {
-        guard_flags: reader.read_u8().ok()?,
-        pref_flags: reader.read_u8().ok()?,
-        headlight_preset: reader.read_u8().ok()?,
-        headlight_brightness: reader.read_u8().ok()?,
-        idle_effect: reader.read_u8().ok()?,
-        ride_effect: reader.read_u8().ok()?,
-        duty_alert_pct: reader.read_u8().ok()?,
+        guard_flags,
+        pref_flags,
+        headlight_preset,
+        headlight_brightness,
+        idle_effect,
+        ride_effect,
+        duty_alert_pct,
+        personal_color_hue,
     };
     snapshot.is_valid().then_some(SettingsResponse {
         seq,
@@ -396,6 +447,7 @@ mod tests {
                 idle_effect: 2,
                 ride_effect: 5,
                 duty_alert_pct: 85, // custom EEPROM value remains readable
+                personal_color_hue: 142,
             },
         };
         let mut frame = [0u8; RESPONSE_FRAME_LEN];
@@ -403,6 +455,15 @@ mod tests {
         let payload = parse_short_frame(&frame).unwrap();
         assert_eq!(decode_response_payload(payload), Some(resp));
         assert_eq!(decode_request_payload(payload), None);
+
+        // Legacy 15-byte response payload still decodes with hue defaulted to 0.
+        let legacy_payload = &payload[..LEGACY_RESPONSE_PAYLOAD_LEN];
+        let mut expected_legacy = resp;
+        expected_legacy.snapshot.personal_color_hue = 0;
+        assert_eq!(
+            decode_response_payload(legacy_payload),
+            Some(expected_legacy)
+        );
     }
 
     #[test]
