@@ -67,10 +67,22 @@ The package includes the app you just built. Omit `--features embed-app` to buil
 | `lcm-factory-v0.2.bin` | Full 16 KiB universal image for first installation over SWD |
 | `lcm-bootloader.bin` | Universal bootloader input for a factory image |
 
+## Settings in VESC Tool
+
+Open **Ferrous Wheel** in the Update Bridge and select **Read board settings**. This requires an LCM app that supports settings, starting with v0.2. If the board has an older app, install the bundled firmware first.
+
+Keep the board stationary, release both footpad zones and exit the power-button menu. Use **Lights** or **Sound** for quick changes. **Next** and **Back** take you through brightness, bar effect, duty alarm and idle shutoff. Selecting a value saves it immediately, except for the bar effect. Choose an effect, then select **Apply**.
+
+Wait for **Saved to board**. If you lose the connection or cancel a save, read the settings again to check what the board received. Reinstall Refloat before riding.
+
+### Preview the update animation
+
+Select **Demo** and drag the slider through the 108 pages in either direction. The preview works offline and sends no commands. **Exit demo** returns to the update screen. Reaching page 108 in the preview leaves the installed firmware unchanged.
+
 ## Install an update with VESC Tool
 
 1. With the board parked, install the Update Bridge package on the ESC. Open **Ferrous Wheel** in VESC Tool.
-2. Select **Choose firmware** and open the board's `.lcm` file. Check the version and confirm the install.
+2. Check the bundled app version or select **Change** to choose another `.lcm` file. If the package has no bundled app, select **Choose firmware**. Confirm the version before installing.
 3. Keep the board powered. If the app cannot enter recovery automatically, hold the power button for four seconds at startup and release it when the status LED lights.
 4. Wait for the LCM to confirm the version. Restore Refloat before riding.
 
