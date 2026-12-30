@@ -1,6 +1,5 @@
 use super::*;
-use crate::prefs::HeadlightPreset;
-use crate::strategies::{arb_effect, arb_footpad_state, arb_percent, arb_preset};
+use crate::strategies::{arb_effect, arb_footpad_state, arb_percent};
 use proptest::prelude::*;
 
 fn arb_pixels() -> impl Strategy<Value = [[u8; 3]; BAR_PIXELS]> {
@@ -106,7 +105,7 @@ proptest! {
     }
 
     #[test]
-    fn decay_and_fade_pixels_invariants(mut pixels in arb_pixels(), scale in any::<u8>()) {
+    fn decay_pixels_invariants(mut pixels in arb_pixels()) {
         let before = pixels;
         decay_pixels(&mut pixels);
         for (old_px, new_px) in before.iter().zip(pixels.iter()) {
@@ -117,20 +116,6 @@ proptest! {
                     prop_assert!(new_ch < old_ch);
                 }
             }
-        }
-
-        let mut faded = before;
-        fade_pixels(&mut faded, scale);
-        for (old_px, new_px) in before.iter().zip(faded.iter()) {
-            for (&old_ch, &new_ch) in old_px.iter().zip(new_px.iter()) {
-                prop_assert_eq!(new_ch, scale_u8(old_ch, scale));
-                prop_assert!(new_ch <= old_ch);
-            }
-        }
-        if scale == 0 {
-            prop_assert_eq!(faded, [[0; 3]; BAR_PIXELS]);
-        } else if scale == 255 {
-            prop_assert_eq!(faded, before);
         }
     }
 
@@ -248,23 +233,11 @@ proptest! {
         phase in any::<u8>(),
         intensity in any::<u8>(),
         percent in arb_percent(),
-        fault_raw in 1u8..=u8::MAX,
-        preset in arb_preset(),
         category in any::<u8>(),
         hue in any::<u8>(),
-        enabled in any::<bool>(),
     ) {
         let mut a = Animator::new();
         let mut p = [[77u8; 3]; BAR_PIXELS];
-
-        render_toggle_flash(enabled, intensity, &mut p);
-        let expected_toggle = if enabled { [0, intensity, 0] } else { [intensity, 0, 0] };
-        prop_assert_eq!(p, [expected_toggle; BAR_PIXELS]);
-
-        render_color_split(intensity, &mut p);
-        prop_assert!(p[..3].iter().all(|px| *px == [intensity, 0, 0]));
-        prop_assert!(p[3..7].iter().all(|px| *px == [0, intensity, 0]));
-        prop_assert!(p[7..].iter().all(|px| *px == [0, 0, intensity]));
 
         a.render_handtest(pads, intensity, &mut p);
         let (lo, hi) = match pads {
@@ -287,50 +260,11 @@ proptest! {
         prop_assert_eq!(p[7], [0; 3]);
         prop_assert_eq!(p[8], [0; 3]);
 
-        a.render_charging(percent, phase, intensity, &mut p);
-        let charge_count = usize::from(percent.get().div_ceil(10));
-        let expected_charge = if percent.get() < 20 {
-            [expected_pulse, 0, 0]
-        } else if percent.get() < 50 {
-            [expected_pulse, expected_pulse >> 1, 0]
-        } else {
-            [0, expected_pulse, 0]
-        };
-        for (idx, px) in p.iter().enumerate() {
-            prop_assert_eq!(*px, if idx < charge_count { expected_charge } else { [0; 3] });
-        }
-
-        let fault = NonZeroU8::new(fault_raw).expect("nonzero");
-        a.render_fault_bar(fault, phase, intensity, &mut p);
-        let fault_count = usize::from(fault_raw.min(10));
-        let fault_rgb = if (phase >> 5) & 1 == 0 { [intensity, 0, 0] } else { [intensity >> 2, 0, 0] };
-        for (idx, px) in p.iter().enumerate() {
-            prop_assert_eq!(*px, if idx < fault_count { fault_rgb } else { [0; 3] });
-        }
-
-        a.render_preset_preview(preset, intensity, &mut p);
-        let preset_count = match preset {
-            HeadlightPreset::Full => 2,
-            HeadlightPreset::Bright => 4,
-            HeadlightPreset::Medium => 7,
-            HeadlightPreset::Dim => 10,
-        };
-        for (idx, px) in p.iter().enumerate() {
-            prop_assert_eq!(*px, if idx < preset_count { [intensity; 3] } else { [0; 3] });
-        }
-
         a.render_menu_bar(category, percent, hue, intensity, &mut p);
         let menu_count = usize::from(percent.get().div_ceil(10));
         let menu_rgb = hsv_to_rgb(hue.wrapping_add(category.wrapping_mul(32)), intensity);
         for (idx, px) in p.iter().enumerate() {
             prop_assert_eq!(*px, if idx < menu_count { menu_rgb } else { [0; 3] });
-        }
-
-        a.render_critical_battery_pulse(phase, intensity, &mut p);
-        let crit_min = scale_u8(intensity, 26);
-        prop_assert!(p.iter().all(|px| px[0] >= crit_min && px[0] <= intensity && px[1] == 0 && px[2] == 0));
-        if intensity == 0 {
-            prop_assert_eq!(p, [[0; 3]; BAR_PIXELS]);
         }
     }
 

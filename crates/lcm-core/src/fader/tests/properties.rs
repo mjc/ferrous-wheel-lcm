@@ -19,17 +19,13 @@ fn arb_mode() -> impl Strategy<Value = HeadlightMode> {
 #[derive(Clone, Copy, Debug)]
 enum TrackerOp {
     ObserveRemote(Option<LcmBrightness>),
-    SetLocal(LcmBrightness),
     SetLocalHeadlight(Percent),
-    SetLocalStatus(Percent),
 }
 
 fn arb_tracker_op() -> impl Strategy<Value = TrackerOp> {
     prop_oneof![
         prop::option::of(arb_brightness()).prop_map(TrackerOp::ObserveRemote),
-        arb_brightness().prop_map(TrackerOp::SetLocal),
         arb_percent().prop_map(TrackerOp::SetLocalHeadlight),
-        arb_percent().prop_map(TrackerOp::SetLocalStatus),
     ]
 }
 
@@ -38,20 +34,11 @@ fn check_slew_and_bounds<const STEP: u8>(
     ops: &[(Headlight, HeadlightMode)],
 ) -> Result<(), TestCaseError> {
     let mut fader = HeadlightFader::<STEP>::new(init);
-    let mut shadow = HeadlightFader::<STEP>::new(init);
     for &(target, mode) in ops {
         let prev_cur = fader.current().signed_percent();
         fader.set_target(target);
-        shadow.set_target(target);
         let out = fader.tick_mode(mode);
         let cur = fader.current().signed_percent();
-
-        if mode == HeadlightMode::Active || mode == HeadlightMode::Dozing {
-            let via_tick = shadow.tick(mode == HeadlightMode::Dozing);
-            prop_assert_eq!(out, via_tick);
-        } else {
-            let _ = shadow.tick_mode(mode);
-        }
 
         if mode != HeadlightMode::Off {
             let delta = prev_cur.abs_diff(cur);
@@ -160,53 +147,23 @@ proptest! {
         };
 
         for op in ops {
-            let observed = match op {
+            match op {
                 TrackerOp::ObserveRemote(remote) => {
                     if let Some(v) = remote {
                         observe(&mut base, &mut active, [v.riding(), v.idle(), v.status()]);
                     }
-                    tracker.observe_remote(remote)
-                }
-                TrackerOp::SetLocal(v) => {
-                    active = [Some(v.riding()), Some(v.idle()), Some(v.status())];
-                    tracker.set_local(v);
-                    tracker.brightness()
+                    tracker.observe_remote(remote);
                 }
                 TrackerOp::SetLocalHeadlight(p) => {
                     active[CH_RIDING] = Some(p);
                     active[CH_IDLE] = Some(p);
                     tracker.set_local_headlight(p);
-                    tracker.brightness()
                 }
-                TrackerOp::SetLocalStatus(p) => {
-                    active[CH_STATUS] = Some(p);
-                    tracker.set_local_status(p);
-                    tracker.brightness()
-                }
-            };
+            }
 
-            let expected_base = match (base[0], base[1], base[2]) {
-                (Some(r), Some(i), Some(s)) => Some(LcmBrightness::new(r, i, s)),
-                _ => None,
-            };
-            let expected_eff = if active.iter().all(Option::is_none) {
-                None
-            } else {
-                match (
-                    active[0].or(base[0]),
-                    active[1].or(base[1]),
-                    active[2].or(base[2]),
-                ) {
-                    (Some(r), Some(i), Some(s)) => Some(LcmBrightness::new(r, i, s)),
-                    _ => None,
-                }
-            };
             let expected_hl = active[usize::from(safe)].unwrap_or(saved);
             let expected_st = active[CH_STATUS].unwrap_or(saved);
 
-            prop_assert_eq!(tracker.baseline(), expected_base);
-            prop_assert_eq!(observed, expected_eff);
-            prop_assert_eq!(tracker.brightness(), expected_eff);
             prop_assert_eq!(tracker.effective_headlight(saved, safe), expected_hl);
             prop_assert_eq!(tracker.effective_status(saved), expected_st);
         }

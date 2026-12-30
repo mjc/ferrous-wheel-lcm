@@ -78,34 +78,6 @@ const fn percent_from_curve(series: u8, min_mv: u16, upper_mv: &[u16; 10], deciv
     100
 }
 
-/// Pack chemistry curve shared by exact percentage estimation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatteryCurve {
-    series: u8,
-    min_mv: u16,
-    upper_mv: [u16; 10],
-}
-
-impl BatteryCurve {
-    /// Compute the exact cell voltage in mV for a pack voltage in tenths of a volt.
-    ///
-    /// Uses fixed-point reciprocals matching `dv * 100 / series` without linking
-    /// 32-bit software division on Cortex-M0 (`20S` and `22S` are exact across all
-    /// `u16` decivolts; `15S` and `18S` are exact up to `100.0 V` and stay strictly
-    /// above `4200 mV` beyond that).
-    #[inline]
-    #[must_use]
-    pub const fn cell_mv(self, decivolts: u16) -> u32 {
-        cell_mv_for_series(self.series, decivolts)
-    }
-
-    /// Estimate exact display-only battery percentage (`0..=100`).
-    #[must_use]
-    pub const fn percent(self, decivolts: u16) -> u8 {
-        percent_from_curve(self.series, self.min_mv, &self.upper_mv, decivolts)
-    }
-}
-
 /// A board and battery combination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Board {
@@ -197,10 +169,10 @@ impl BoardProfile for Atom {
 
 /// Compact integer-only status-bar animations and special display patterns.
 pub mod anim;
-/// Voltage filtering, load-sag compensation, and custom battery curve estimation.
+/// Battery alert policy and board-agnostic VESC state-of-charge tracking.
 pub mod battery;
 mod display;
-pub use display::{Display, Headlight, HeadlightDir, HeadlightDrive, Lights};
+pub use display::{Display, Headlight, HeadlightDir, HeadlightDrive};
 /// Smooth headlight PWM fader, direction crossfade, and remote brightness tracking.
 pub mod fader;
 /// Fixed-point VESC `COMM_GET_IMU_DATA` decoder and lift/roll orientation tracking.
@@ -219,44 +191,6 @@ pub use wire::{
 };
 
 impl Board {
-    /// Return the single canonical [`BatteryCurve`] for this board profile.
-    #[inline]
-    #[must_use]
-    pub const fn battery_curve(self) -> BatteryCurve {
-        match self {
-            Self::PintV | Self::Xrv => BatteryCurve {
-                series: 15,
-                min_mv: STD_MIN_MV,
-                upper_mv: VTC6_CURVE,
-            },
-            Self::Gtv => BatteryCurve {
-                series: 18,
-                min_mv: STD_MIN_MV,
-                upper_mv: P42A_CURVE,
-            },
-            Self::AdvP42a => BatteryCurve {
-                series: 20,
-                min_mv: STD_MIN_MV,
-                upper_mv: P42A_CURVE,
-            },
-            Self::AdvDg40 => BatteryCurve {
-                series: 20,
-                min_mv: STD_MIN_MV,
-                upper_mv: DG40_CURVE,
-            },
-            Self::Adv2 => BatteryCurve {
-                series: 20,
-                min_mv: STD_MIN_MV,
-                upper_mv: S50S_CURVE,
-            },
-            Self::Atom => BatteryCurve {
-                series: 22,
-                min_mv: RS50_MIN_MV,
-                upper_mv: RS50_CURVE,
-            },
-        }
-    }
-
     /// Compute the exact cell voltage in mV for a pack voltage in tenths of a volt.
     ///
     /// Uses fixed-point reciprocals matching `dv * 100 / series` without linking

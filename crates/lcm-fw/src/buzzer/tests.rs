@@ -641,35 +641,4 @@ proptest! {
         let high_edges = count_rising_edges(high, threshold, 200);
         prop_assert!(high_edges >= low_edges);
     }
-
-    #[test]
-    fn legacy_step_wrapper_matches_step_10ms(
-        steps in prop::collection::vec(
-            (
-                duty_strategy(),
-                threshold_strategy(),
-                any::<bool>(),
-                any::<bool>(),
-                prop::option::weighted(0.25, tone_strategy()),
-            ),
-            0..=64,
-        ),
-    ) {
-        let mut legacy = BuzzerEngine::new();
-        let mut modern = BuzzerEngine::new();
-        for (duty, threshold, fault_active, muted, trigger) in steps {
-            let l = legacy.step(duty, threshold, fault_active, muted, trigger);
-            let m = modern.step_10ms(BuzzerInput {
-                duty,
-                duty_alert_pct: threshold,
-                flywheel_active: false,
-                fault_active,
-                lock_alarm_active: false,
-                force_unmuted: false,
-                muted,
-                trigger,
-            });
-            prop_assert_eq!(l, m);
-        }
-    }
 }

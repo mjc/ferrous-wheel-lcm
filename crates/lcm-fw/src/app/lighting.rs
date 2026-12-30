@@ -2,8 +2,6 @@
 //! fade-to-black transitions, and startup/charging/flywheel/handtest policies.
 
 use core::num::NonZeroU32;
-#[cfg(test)]
-use lcm_core::LcmBrightness;
 use lcm_core::{
     Display, FootpadState, Headlight, HeadlightDir, Motion, Percent, Source, Telemetry,
     anim::{
@@ -582,18 +580,13 @@ impl Lighting {
     }
 
     #[cfg(test)]
-    pub(super) const fn brightness(&self) -> Option<LcmBrightness> {
-        self.brightness.brightness()
-    }
-
-    #[cfg(test)]
     pub(super) const fn effective_headlight(&self, saved: Percent, safe: bool) -> Percent {
         self.brightness.effective_headlight(saved, safe)
     }
 
     #[cfg(test)]
-    pub(super) const fn baseline(&self) -> Option<LcmBrightness> {
-        self.brightness.baseline()
+    pub(super) const fn effective_status(&self, saved: Percent) -> Percent {
+        self.brightness.effective_status(saved)
     }
 
     #[cfg(test)]

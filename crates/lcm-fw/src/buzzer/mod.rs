@@ -250,26 +250,4 @@ impl BuzzerEngine {
             | (!active_critical & duty_on)
             | (active_on & (input.force_unmuted | !input.muted))
     }
-
-    /// Legacy wrapper forwarding to [`Self::step_10ms`] until callers migrate.
-    #[inline(never)]
-    pub fn step(
-        &mut self,
-        duty: u8,
-        duty_alert_pct: DutyAlertThreshold,
-        fault_active: bool,
-        muted: bool,
-        trigger: Option<ToneId>,
-    ) -> bool {
-        self.step_10ms(BuzzerInput {
-            duty,
-            duty_alert_pct,
-            flywheel_active: false,
-            fault_active,
-            lock_alarm_active: false,
-            force_unmuted: false,
-            muted,
-            trigger,
-        })
-    }
 }

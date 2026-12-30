@@ -118,8 +118,13 @@ impl Platform for Board {
         Some(len)
     }
 
-    fn read_eeprom<const N: usize>(&mut self, region: EepromRegion<N>) -> Option<[u8; N]> {
-        self.eeprom[region.range()].try_into().ok()
+    fn read_eeprom_into<const N: usize>(
+        &mut self,
+        region: EepromRegion<N>,
+        dst: &mut [u8; N],
+    ) -> bool {
+        dst.copy_from_slice(&self.eeprom[region.range()]);
+        true
     }
 
     fn write_eeprom<const N: usize>(

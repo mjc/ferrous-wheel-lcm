@@ -377,8 +377,12 @@ Commands:
             self.button
         }
         type WriteError = ();
-        fn read_eeprom<const N: usize>(&mut self, _: EepromRegion<N>) -> Option<[u8; N]> {
-            None
+        fn read_eeprom_into<const N: usize>(
+            &mut self,
+            _: EepromRegion<N>,
+            _: &mut [u8; N],
+        ) -> bool {
+            false
         }
         fn write_eeprom<const N: usize>(
             &mut self,

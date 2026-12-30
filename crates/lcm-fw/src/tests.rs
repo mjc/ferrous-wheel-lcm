@@ -29,13 +29,21 @@ fn final_hold_sample_agrees_with_full_telemetry() {
                 full.request(BOARD);
                 compact.request(BOARD);
                 let mut guard = power::Shutdown::default();
-                guard.sample(false, None);
+                guard.update(false, power::ShutdownEvidence::Missing);
                 for _ in 0..30 {
-                    assert!(!guard.sample_parked(true, true));
+                    assert!(!guard.update(true, power::ShutdownEvidence::Parked));
                 }
-                let expected = full
-                    .receive(&frame)
-                    .map(|reply| guard.sample(true, reply.as_ref()));
+                let expected = full.receive(&frame).map(|reply| {
+                    let ev = if reply
+                        .as_ref()
+                        .is_some_and(lcm_core::Telemetry::is_safe_parked_for_shutdown)
+                    {
+                        power::ShutdownEvidence::Parked
+                    } else {
+                        power::ShutdownEvidence::Unsafe
+                    };
+                    guard.update(true, ev)
+                });
                 assert_eq!(
                     compact.receive_parked(&frame),
                     expected,
@@ -78,13 +86,21 @@ proptest! {
         full.request(BOARD);
         compact.request(BOARD);
         let mut guard = power::Shutdown::default();
-        guard.sample(false, None);
+        guard.update(false, power::ShutdownEvidence::Missing);
         for _ in 0..30 {
-            prop_assert!(!guard.sample_parked(true, true));
+            prop_assert!(!guard.update(true, power::ShutdownEvidence::Parked));
         }
-        let expected = full
-            .receive(&frame)
-            .map(|reply| guard.sample(true, reply.as_ref()));
+        let expected = full.receive(&frame).map(|reply| {
+            let ev = if reply
+                .as_ref()
+                .is_some_and(lcm_core::Telemetry::is_safe_parked_for_shutdown)
+            {
+                power::ShutdownEvidence::Parked
+            } else {
+                power::ShutdownEvidence::Unsafe
+            };
+            guard.update(true, ev)
+        });
         prop_assert_eq!(compact.receive_parked(&frame), expected);
     }
 }

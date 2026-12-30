@@ -36,25 +36,6 @@ pub trait UartPort {
     fn poll_rx(&mut self) -> RxByte;
 }
 
-/// Compact outcome returned from [`UartSession::poll`] (3 bytes on Thumb-1 for 1-byte `K`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExchangeOutcome<K: Copy = u8> {
-    /// Exchange is still in progress, or the session is idle.
-    Pending,
-    /// A complete short frame of `len` bytes was buffered for request `kind`.
-    Frame {
-        /// Caller-supplied request identifier echoed from [`UartSession::start`].
-        kind: K,
-        /// Total raw frame length in bytes written into `rx_buf`.
-        len: u8,
-    },
-    /// TX or RX deadline elapsed for request `kind`; the session returned to idle.
-    Timeout {
-        /// Caller-supplied request identifier echoed from [`UartSession::start`].
-        kind: K,
-    },
-}
-
 const STATE_IDLE: u8 = 0;
 const STATE_TX: u8 = 1;
 const STATE_RX: u8 = 2;
@@ -120,7 +101,7 @@ impl<K: Copy> UartSession<K> {
     /// Return a zero-sized borrow witness when no UART exchange is active.
     ///
     /// Holding the returned [`UartIdle`] exclusively borrows this session,
-    /// preventing [`Self::start`] or [`Self::poll`] until the idle window ends.
+    /// preventing [`Self::start`] or [`Self::poll_frame_shared`] until the idle window ends.
     #[inline]
     #[must_use]
     pub fn idle_window(&mut self) -> Option<UartIdle<'_, K>> {
@@ -160,20 +141,6 @@ impl<K: Copy> UartSession<K> {
         self.pos = 0;
         self.started_ms = now_ms;
         self.kind = Some(kind);
-    }
-
-    /// Advance the active TX or RX exchange without blocking.
-    ///
-    /// Returns `None` while pending/idle, `Some((kind, 0))` on timeout, or
-    /// `Some((kind, len))` when a complete short frame (`len >= 6`) is buffered.
-    #[inline(never)]
-    pub fn poll_frame(
-        &mut self,
-        port: &mut impl UartPort,
-        rx_buf: &mut [u8],
-        now_ms: u8,
-    ) -> Option<(K, u8)> {
-        self.poll_frame_with_tx(port, self.tx.unwrap_or(&[]), rx_buf, now_ms)
     }
 
     /// Advance the active TX or RX exchange using a single shared buffer for both
@@ -290,24 +257,6 @@ impl<K: Copy> UartSession<K> {
         }
         self.pos = u8::try_from(used_usize).unwrap_or_default();
         None
-    }
-
-    /// Advance the active TX or RX exchange without blocking.
-    ///
-    /// Short-frame framing uses deferred CRC verification (`verify_crc = false`),
-    /// matching `board::receive_short_frame` and `Module::push` so callers validate
-    /// the completed frame once with `parse_short_frame`.
-    pub fn poll(
-        &mut self,
-        port: &mut impl UartPort,
-        rx_buf: &mut [u8],
-        now_ms: u8,
-    ) -> ExchangeOutcome<K> {
-        match self.poll_frame(port, rx_buf, now_ms) {
-            None => ExchangeOutcome::Pending,
-            Some((kind, 0)) => ExchangeOutcome::Timeout { kind },
-            Some((kind, len)) => ExchangeOutcome::Frame { kind, len },
-        }
     }
 }
 
@@ -444,11 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn outcome_fits_in_one_thumb_register() {
-        assert!(core::mem::size_of::<ExchangeOutcome>() <= 4);
-    }
-
-    #[test]
     fn idle_window_is_zero_sized() {
         assert_eq!(core::mem::size_of::<UartIdle<'_>>(), 0);
         assert_eq!(core::mem::size_of::<Option<UartIdle<'_>>>(), 1);
@@ -521,14 +465,14 @@ mod tests {
             } else {
                 tx_session.start(&mut tx_port, &REQ_FRAME, kind, start_ms);
                 prop_assert_eq!(
-                    tx_session.poll(&mut tx_port, &mut rx_buf, start_ms.wrapping_add(tx_pending_dt)),
-                    ExchangeOutcome::Pending
+                    tx_session.poll_frame_with_tx(&mut tx_port, &[], &mut rx_buf, start_ms.wrapping_add(tx_pending_dt)),
+                    None
                 );
                 prop_assert!(!tx_session.is_idle());
                 prop_assert!(tx_session.idle_window().is_none());
                 prop_assert_eq!(
-                    tx_session.poll(&mut tx_port, &mut rx_buf, start_ms.wrapping_add(tx_timeout_dt)),
-                    ExchangeOutcome::Timeout { kind }
+                    tx_session.poll_frame_with_tx(&mut tx_port, &[], &mut rx_buf, start_ms.wrapping_add(tx_timeout_dt)),
+                    Some((kind, 0))
                 );
             }
             prop_assert!(tx_session.is_idle());
@@ -557,18 +501,18 @@ mod tests {
             } else {
                 rx_session.start(&mut rx_port, &REQ_FRAME, kind, start_ms);
                 prop_assert_eq!(
-                    rx_session.poll(&mut rx_port, &mut rx_buf, rx_started),
-                    ExchangeOutcome::Pending
+                    rx_session.poll_frame_with_tx(&mut rx_port, &[], &mut rx_buf, rx_started),
+                    None
                 );
                 prop_assert_eq!(rx_port.tx_written.as_slice(), REQ_FRAME.as_slice());
                 prop_assert_eq!(
-                    rx_session.poll(&mut rx_port, &mut rx_buf, rx_started.wrapping_add(rx_pending_dt)),
-                    ExchangeOutcome::Pending
+                    rx_session.poll_frame_with_tx(&mut rx_port, &[], &mut rx_buf, rx_started.wrapping_add(rx_pending_dt)),
+                    None
                 );
                 prop_assert!(rx_session.idle_window().is_none());
                 prop_assert_eq!(
-                    rx_session.poll(&mut rx_port, &mut rx_buf, rx_started.wrapping_add(rx_timeout_dt)),
-                    ExchangeOutcome::Timeout { kind }
+                    rx_session.poll_frame_with_tx(&mut rx_port, &[], &mut rx_buf, rx_started.wrapping_add(rx_timeout_dt)),
+                    Some((kind, 0))
                 );
             }
             prop_assert!(rx_session.is_idle());
@@ -601,8 +545,8 @@ mod tests {
             let mut tx_done = false;
             for &cap in tx_accept_steps.iter().cycle().take(20) {
                 port.tx_accept = cap;
-                let out = session.poll(&mut port, &mut rx_buf, now);
-                prop_assert_eq!(out, ExchangeOutcome::Pending);
+                let out = session.poll_frame_with_tx(&mut port, &[], &mut rx_buf, now);
+                prop_assert_eq!(out, None);
                 prop_assert!(session.idle_window().is_none());
                 if port.tx_written.len() == REQ_FRAME.len() {
                     tx_done = true;
@@ -611,7 +555,10 @@ mod tests {
             }
             if !tx_done {
                 port.tx_accept = REQ_FRAME.len();
-                prop_assert_eq!(session.poll(&mut port, &mut rx_buf, now), ExchangeOutcome::Pending);
+                prop_assert_eq!(
+                    session.poll_frame_with_tx(&mut port, &[], &mut rx_buf, now),
+                    None
+                );
             }
             prop_assert_eq!(port.tx_written.as_slice(), REQ_FRAME.as_slice());
 
@@ -632,23 +579,17 @@ mod tests {
                 port.rx_queue.extend(stream[cursor..end].iter().copied());
                 cursor = end;
                 now = start_ms; // Keep within RX timeout while streaming chunks.
-                match session.poll(&mut port, &mut rx_buf, now) {
-                    ExchangeOutcome::Pending => {
+                match session.poll_frame_with_tx(&mut port, &[], &mut rx_buf, now) {
+                    None => {
                         prop_assert!(session.idle_window().is_none());
                     }
                     other => {
-                        completed = Some(other);
+                        completed = other;
                     }
                 }
             }
 
-            prop_assert_eq!(
-                completed,
-                Some(ExchangeOutcome::Frame {
-                    kind,
-                    len: u8::try_from(reply.len()).unwrap(),
-                })
-            );
+            prop_assert_eq!(completed, Some((kind, u8::try_from(reply.len()).unwrap())));
             prop_assert!(session.is_idle());
             prop_assert!(session.idle_window().is_some());
             prop_assert_eq!(parse_short_frame(&rx_buf[..reply.len()]), Some(payload.as_slice()));
@@ -685,21 +626,17 @@ mod tests {
                         now = now.wrapping_add(dt_ms);
                         port.tx_accept = tx_accept;
                         let polls_before = port.rx_polls;
-                        let outcome = match session.poll_frame_with_tx(&mut port, &REQ_FRAME, &mut rx_buf, now) {
-                            None => ExchangeOutcome::Pending,
-                            Some((kind, 0)) => ExchangeOutcome::Timeout { kind },
-                            Some((kind, len)) => ExchangeOutcome::Frame { kind, len },
-                        };
+                        let outcome = session.poll_frame_with_tx(&mut port, &REQ_FRAME, &mut rx_buf, now);
                         let polls_used = port.rx_polls - polls_before;
                         prop_assert!(polls_used <= usize::from(MAX_DRAIN_POLLS));
 
                         match outcome {
-                            ExchangeOutcome::Pending => {}
-                            ExchangeOutcome::Timeout { kind } => {
+                            None => {}
+                            Some((kind, 0)) => {
                                 prop_assert_eq!(expected_kind, Some(kind));
                                 expected_kind = None;
                             }
-                            ExchangeOutcome::Frame { kind, len } => {
+                            Some((kind, len)) => {
                                 prop_assert_eq!(expected_kind, Some(kind));
                                 let len_usize = usize::from(len);
                                 prop_assert!(len_usize >= 6 && len_usize <= rx_buf.len());

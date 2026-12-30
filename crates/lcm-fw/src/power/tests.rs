@@ -1,8 +1,7 @@
 extern crate std;
 
 use super::*;
-use crate::tests::strategies::{arb_footpad, arb_refloat_state};
-use lcm_core::{CentiampCurrent, Decivolts, FootpadState, Motion, RefloatState, Source};
+use lcm_core::{CentiampCurrent, Decivolts, FootpadState, Motion, RefloatState, Source, Telemetry};
 use proptest::prelude::*;
 
 const IDLE: Telemetry = Telemetry {
@@ -24,55 +23,6 @@ fn evidence_strategy() -> impl Strategy<Value = ShutdownEvidence> {
         Just(ShutdownEvidence::Parked),
         Just(ShutdownEvidence::Unsafe),
         Just(ShutdownEvidence::Missing),
-    ]
-}
-
-fn motion_strategy() -> impl Strategy<Value = Motion> {
-    prop_oneof![
-        any::<u8>().prop_map(|pitch| Motion::Parked { pitch }),
-        (0u8..=100, any::<bool>()).prop_map(|(duty, inverted)| Motion::Riding { duty, inverted }),
-    ]
-}
-
-fn boundary_i32_strategy(limit: i32) -> impl Strategy<Value = i32> {
-    prop_oneof![
-        3 => -(limit + 2)..=(limit + 2),
-        1 => Just(i32::MIN),
-        1 => Just(i32::MAX),
-        1 => any::<i32>(),
-    ]
-}
-
-fn telemetry_strategy() -> impl Strategy<Value = Option<Telemetry>> {
-    let source = prop_oneof![
-        3 => (arb_refloat_state(), any::<bool>()).prop_map(|(state, handtest)| {
-            Source::Refloat {
-                state,
-                handtest,
-                brightness: None,
-            }
-        }),
-        1 => Just(Source::Vesc),
-    ];
-    let tele = (
-        source,
-        motion_strategy(),
-        arb_footpad(),
-        boundary_i32_strategy(10),
-        boundary_i32_strategy(100),
-    )
-        .prop_map(|(source, motion, pads, erpm, centiamps)| Telemetry {
-            source,
-            motion,
-            pads,
-            fault: None,
-            erpm,
-            input_current: CentiampCurrent::from_centiamps(centiamps),
-            decivolts: const { Decivolts::try_new(600).unwrap() },
-        });
-    prop_oneof![
-        1 => Just(None),
-        4 => tele.prop_map(Some),
     ]
 }
 
@@ -126,10 +76,6 @@ fn model_idle_mode(ticks: u16) -> IdleMode {
 
 #[derive(Clone, Copy, Debug)]
 enum ShutdownOp {
-    SampleParked {
-        pressed: bool,
-        parked: bool,
-    },
     Update {
         pressed: bool,
         evidence: ShutdownEvidence,
@@ -145,9 +91,7 @@ enum ShutdownOp {
 
 fn shutdown_op_strategy() -> impl Strategy<Value = ShutdownOp> {
     prop_oneof![
-        3 => (any::<bool>(), any::<bool>())
-            .prop_map(|(pressed, parked)| ShutdownOp::SampleParked { pressed, parked }),
-        3 => (any::<bool>(), evidence_strategy())
+        6 => (any::<bool>(), evidence_strategy())
             .prop_map(|(pressed, evidence)| ShutdownOp::Update { pressed, evidence }),
         2 => any::<bool>()
             .prop_map(|pressed| ShutdownOp::ObserveButtonWithoutPoll { pressed }),
@@ -205,13 +149,13 @@ fn comm_op_strategy() -> impl Strategy<Value = CommOp> {
 fn requires_release_and_full_hold() {
     let mut guard = Shutdown::default();
     for _ in 0..40 {
-        assert!(!guard.sample(true, Some(&IDLE)))
+        assert!(!guard.update(true, ShutdownEvidence::Parked))
     }
-    assert!(!guard.sample(false, Some(&IDLE)));
+    assert!(!guard.update(false, ShutdownEvidence::Parked));
     for _ in 0..30 {
-        assert!(!guard.sample(true, Some(&IDLE)))
+        assert!(!guard.update(true, ShutdownEvidence::Parked))
     }
-    assert!(guard.sample(true, Some(&IDLE)));
+    assert!(guard.update(true, ShutdownEvidence::Parked));
 }
 
 #[test]
@@ -264,13 +208,21 @@ fn unsafe_or_missing_sample_cancels_until_released() {
         }),
     ] {
         let mut guard = Shutdown::default();
-        guard.sample(false, None);
+        guard.update(false, ShutdownEvidence::Missing);
         for _ in 0..30 {
-            assert!(!guard.sample(true, Some(&IDLE)))
+            assert!(!guard.update(true, ShutdownEvidence::Parked))
         }
-        assert!(!guard.sample(true, bad.as_ref()), "{bad:?}");
+        let ev = if bad
+            .as_ref()
+            .is_some_and(Telemetry::is_safe_parked_for_shutdown)
+        {
+            ShutdownEvidence::Parked
+        } else {
+            ShutdownEvidence::Unsafe
+        };
+        assert!(!guard.update(true, ev), "{bad:?}");
         for _ in 0..40 {
-            assert!(!guard.sample(true, Some(&IDLE)))
+            assert!(!guard.update(true, ShutdownEvidence::Parked))
         }
     }
 }
@@ -579,30 +531,6 @@ proptest! {
 
         for op in ops {
             let (actual, expected) = match op {
-                ShutdownOp::SampleParked { pressed, parked } => {
-                    let prev_armed = armed;
-                    let exp = if !pressed {
-                        armed = true;
-                        count = 0;
-                        false
-                    } else if !parked {
-                        armed = false;
-                        count = 0;
-                        false
-                    } else if !armed {
-                        false
-                    } else if count >= SHUTDOWN_HOLD_SAMPLES - 1 {
-                        true
-                    } else {
-                        count += 1;
-                        false
-                    };
-                    let act = guard.sample_parked(pressed, parked);
-                    if act {
-                        prop_assert!(prev_armed && pressed && parked);
-                    }
-                    (act, exp)
-                }
                 ShutdownOp::Update { pressed, evidence } => {
                     let parked = evidence != ShutdownEvidence::Unsafe;
                     let prev_armed = armed;
@@ -654,23 +582,6 @@ proptest! {
             prop_assert_eq!(actual, expected);
             prop_assert_eq!(guard.hold_step(), count);
             prop_assert!(guard.hold_step() < SHUTDOWN_HOLD_SAMPLES);
-        }
-    }
-
-    #[test]
-    fn shutdown_sample_matches_parked_predicate_on_arbitrary_telemetry(
-        steps in prop::collection::vec((any::<bool>(), telemetry_strategy()), 0..=80),
-    ) {
-        let mut by_sample = Shutdown::default();
-        let mut by_bool = Shutdown::default();
-
-        for (pressed, tele) in steps {
-            let parked = tele.as_ref().is_some_and(Telemetry::is_safe_parked_for_shutdown);
-            prop_assert_eq!(
-                by_sample.sample(pressed, tele.as_ref()),
-                by_bool.sample_parked(pressed, parked),
-            );
-            prop_assert_eq!(by_sample.hold_step(), by_bool.hold_step());
         }
     }
 

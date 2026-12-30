@@ -1,26 +1,16 @@
 //! Pure display targets. Hardware PWM, LED timing and beeper cadence are separate.
 use core::num::{NonZeroU8, NonZeroU16};
 
-use crate::{Board, FootpadState, LcmBrightness, Motion, Percent, Source, Telemetry};
+use crate::{FootpadState, Motion, Percent, Source, Telemetry};
 
 use crate::anim::{BAR_PIXELS, div_by_10, scale_u8};
 
-/// Default `[riding, idle, status_bar]` brightness percentages when omitted.
-const DEFAULT_BRIGHTNESS: LcmBrightness = LcmBrightness::new(
-    Percent::MAX,
-    const { Percent::try_new(20).unwrap() },
-    const { Percent::try_new(20).unwrap() },
-);
 /// Minimum absolute ERPM required before updating forward/reverse headlight direction.
 const DIRECTION_ERPM_DEADBAND: u32 = 100;
 /// Parked pitch range (degrees) where the headlight is hidden to indicate lifting.
 const LIFT_HIDE_PITCH_RANGE: core::ops::Range<u8> = 76..105;
 /// Duty percentage at which the status bar switches from battery to duty gauge.
 const DUTY_BAR_MIN: u8 = 70;
-/// Duty percentage that latches the alarm buzzer and red duty bar.
-const DUTY_ALARM_SET: u8 = 90;
-/// Duty percentage below which the latched alarm clears (hysteresis).
-const DUTY_ALARM_CLEAR: u8 = 85;
 /// Battery percentage at or below which the status bar renders red (always visible).
 const BATTERY_RED_MAX_PCT: u8 = 20;
 /// Battery percentage threshold where the amber zone begins.
@@ -69,10 +59,7 @@ pub enum HeadlightDrive {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Headlight(i8);
 
-const _: () = {
-    assert!(core::mem::size_of::<Headlight>() == 1);
-    assert!(core::mem::size_of::<Lights>() == 32);
-};
+const _: () = assert!(core::mem::size_of::<Headlight>() == 1);
 
 impl Headlight {
     /// Headlights off (`0%`).
@@ -141,26 +128,6 @@ fn div_by_3(value: u8) -> u8 {
     ((u32::from(value) * 171) >> 9).to_le_bytes()[0]
 }
 
-/// Validated brightness levels derived from one telemetry frame.
-#[derive(Clone, Copy)]
-struct Brightness {
-    ride: Percent,
-    idle: Percent,
-    bar_intensity: u8,
-}
-
-impl Brightness {
-    #[inline(always)]
-    fn from_raw(raw: Option<LcmBrightness>) -> Self {
-        let b = raw.unwrap_or(DEFAULT_BRIGHTNESS);
-        Self {
-            ride: b.riding(),
-            idle: b.idle(),
-            bar_intensity: crate::anim::scale_pct_to_u8(b.status().get()),
-        }
-    }
-}
-
 /// Semantic status-bar colors encoded as RGB channel masks (`bit 0 = R`,
 /// `bit 1 = G`, `bit 2 = B`, `bit 3 = G/3` for Amber) to avoid a Thumb-1
 /// jump table in [`paint_gauge`].
@@ -216,12 +183,6 @@ enum BarPattern {
         lead_q16: Option<NonZeroU16>,
         color: BarColor,
     },
-    /// Light the left (`0..5`) and/or right (`5..10`) footpad zones with ERPM fade scale.
-    Footpads {
-        pads: FootpadState,
-        color: BarColor,
-        scale: u8,
-    },
 }
 
 /// Paint a gauge directly from `color` + `intensity`, avoiding a duplicate
@@ -257,32 +218,6 @@ fn paint_footpads(pixels: &mut [[u8; 3]; BAR_PIXELS], pads: FootpadState, rgb: [
         10
     };
     crate::anim::fill_range(pixels, start, end, rgb);
-}
-
-impl BarPattern {
-    #[inline(always)]
-    fn paint(self, pixels: &mut [[u8; 3]; BAR_PIXELS], intensity: u8) {
-        match self {
-            Self::Off => crate::anim::solid_bar(pixels, [0; 3]),
-            Self::Gauge {
-                count,
-                lead_q16,
-                color,
-            } => paint_gauge(pixels, count, lead_q16, color, intensity),
-            Self::Footpads { pads, color, scale } => {
-                paint_footpads(pixels, pads, color.to_rgb(scale_u8(intensity, scale)));
-            }
-        }
-    }
-}
-
-#[inline(always)]
-const fn directed_headlight(level: Percent, reverse: bool) -> Headlight {
-    if reverse {
-        Headlight::reverse(level)
-    } else {
-        Headlight::forward(level)
-    }
 }
 
 /// Compute Floatwheel's footpad fade scale (`None` once faded out at `|erpm| >= 475`).
@@ -358,80 +293,10 @@ const fn is_slow_riding(motion: Motion, erpm: i32) -> bool {
     }
 }
 
-/// Return the non-zero footpad fade scale when a footpad indicator should override
-/// the battery bar.
-#[inline(always)]
-fn active_footpad_scale(t: &Telemetry, bar_intensity: u8) -> Option<u8> {
-    if t.pads.is_clear() {
-        return None;
-    }
-    let scale = footpad_fade_scale(t.motion, t.erpm)?;
-    (scale_u8(bar_intensity, scale) > 0).then_some(scale)
-}
-
-/// Select the highest-priority status-bar pattern for one telemetry sample
-/// using an already-computed battery percentage (excluding fault overlays).
-#[inline(always)]
-fn classify_bar_no_fault(percent: Percent, t: &Telemetry, bar_intensity: u8) -> BarPattern {
-    if let Motion::Riding {
-        duty: duty @ DUTY_BAR_MIN..,
-        ..
-    } = t.motion
-    {
-        return BarPattern::Gauge {
-            count: div_by_10(duty.min(100)),
-            lead_q16: None,
-            color: if duty >= DUTY_ALARM_SET {
-                BarColor::Red
-            } else {
-                BarColor::Green
-            },
-        };
-    }
-    if let Some(scale) = active_footpad_scale(t, bar_intensity) {
-        let color = match t.source {
-            Source::Refloat { .. } => BarColor::Teal,
-            Source::Vesc => BarColor::Blue,
-        };
-        return BarPattern::Footpads {
-            pads: t.pads,
-            color,
-            scale,
-        };
-    }
-    classify_battery_bar(percent, is_parked(t.motion))
-}
-
-/// Select the highest-priority status-bar pattern for one telemetry sample
-/// using an already-computed battery percentage.
-#[inline(always)]
-fn classify_bar(percent: Percent, t: &Telemetry, bar_intensity: u8) -> BarPattern {
-    if t.fault.is_some() {
-        return BarPattern::Gauge {
-            count: 10,
-            lead_q16: None,
-            color: BarColor::Red,
-        };
-    }
-    classify_bar_no_fault(percent, t, bar_intensity)
-}
-
-/// Logical ten-pixel status bar. Each pixel is RGB, prior to GRB serialization.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Lights {
-    /// Signed brightness percent. Negative selects the reverse direction.
-    pub headlight: Headlight,
-    /// Requested color per pixel.
-    pub pixels: [[u8; 3]; BAR_PIXELS],
-    /// Request the duty or fault warning cadence.
-    pub alarm: bool,
-}
-
-/// History for light direction and alarm hysteresis.
+/// History for light direction.
 #[derive(Default)]
 pub struct Display {
     reverse: bool,
-    warning: bool,
 }
 
 impl Display {
@@ -467,23 +332,6 @@ impl Display {
                 }
             }
         }
-    }
-
-    /// Track direction for a client that renders its own status bar and alarms.
-    pub fn headlight(&mut self, t: &Telemetry) -> Headlight {
-        self.update_headlight(t, Brightness::from_raw(t.brightness()))
-            .0
-    }
-
-    /// Paint the standard status bar onto an already-zeroed pixel buffer when
-    /// fault overlays have already been handled by the caller.
-    pub fn status_bar_into_blank(
-        percent: Percent,
-        t: &Telemetry,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        let intensity = Brightness::from_raw(t.brightness()).bar_intensity;
-        classify_bar_no_fault(percent, t, intensity).paint(pixels, intensity);
     }
 
     /// Paint the status bar with explicit brightness, configurable red duty-alarm
@@ -542,82 +390,14 @@ impl Display {
                 lead_q16,
                 color,
             } => paint_gauge(pixels, count, lead_q16, color, bar_intensity),
-            BarPattern::Footpads { .. } => {}
         }
-    }
-
-    /// Paint the standard status bar using an already-computed battery percentage
-    /// so callers sharing a [`crate::battery::BatteryEstimator`] stay consistent
-    /// across the bar, charging view, and critical-battery alert.
-    pub fn status_bar_for_percent(
-        percent: Percent,
-        t: &Telemetry,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        let intensity = Brightness::from_raw(t.brightness()).bar_intensity;
-        classify_bar(percent, t, intensity).paint(pixels, intensity);
-    }
-
-    /// Paint the standard status bar from raw terminal voltage when no other
-    /// scene has priority.
-    pub fn status_bar(board: Board, t: &Telemetry, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-        let percent = Percent::try_new(board.battery(t.decivolts.get())).unwrap_or(Percent::MAX);
-        Self::status_bar_for_percent(percent, t, pixels);
-    }
-
-    /// Compute a target from a fresh sample. A missing sample must not be
-    /// interpreted as parked or as permission to switch power off.
-    pub fn render(&mut self, board: Board, t: &Telemetry) -> Lights {
-        let mut out = Lights::default();
-        self.render_into(board, t, &mut out);
-        out
-    }
-
-    /// Compute a target in place from a fresh sample, avoiding returning the
-    /// 32-byte [`Lights`] struct by value on stack-constrained targets.
-    #[inline(never)]
-    pub fn render_into(&mut self, board: Board, t: &Telemetry, out: &mut Lights) {
-        let brightness = Brightness::from_raw(t.brightness());
-        let (headlight, duty) = self.update_headlight(t, brightness);
-        out.headlight = headlight;
-        out.alarm = self.update_alarm(t.fault, duty);
-        Self::status_bar(board, t, &mut out.pixels);
-    }
-
-    /// Update latched riding direction and return `(headlight, active_duty)`.
-    #[inline(always)]
-    fn update_headlight(&mut self, t: &Telemetry, brightness: Brightness) -> (Headlight, u8) {
-        match t.motion {
-            Motion::Riding { duty, inverted } => {
-                if t.erpm.unsigned_abs() > DIRECTION_ERPM_DEADBAND {
-                    self.reverse = (t.erpm < 0) ^ inverted;
-                }
-                (directed_headlight(brightness.ride, self.reverse), duty)
-            }
-            Motion::Parked { pitch } => {
-                self.reverse = false;
-                let headlight = if LIFT_HIDE_PITCH_RANGE.contains(&pitch) {
-                    Headlight::OFF
-                } else {
-                    directed_headlight(brightness.idle, false)
-                };
-                (headlight, 0)
-            }
-        }
-    }
-
-    /// Apply ALCM duty alarm hysteresis (latch >= 90%, clear < 85%) plus motor faults.
-    #[inline(always)]
-    fn update_alarm(&mut self, fault: Option<NonZeroU8>, duty: u8) -> bool {
-        self.warning = duty >= DUTY_ALARM_SET || (self.warning && duty >= DUTY_ALARM_CLEAR);
-        fault.is_some() || self.warning
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Decivolts, RefloatState};
+    use crate::{Decivolts, LcmBrightness, RefloatState};
     fn brightness(raw: [u8; 3]) -> LcmBrightness {
         LcmBrightness::parse(raw).expect("valid brightness")
     }
@@ -646,13 +426,6 @@ mod tests {
         }
     }
 
-    fn dv_for_percent(board: Board, target: u8) -> Decivolts {
-        (1..=1000u16)
-            .find(|&dv| board.battery(dv) == target)
-            .and_then(Decivolts::try_new)
-            .unwrap_or_else(|| panic!("no decivolts for {target}% on {board:?}"))
-    }
-
     #[test]
     fn fractional_tenth_matches_division_and_keeps_1pct_visible() {
         for intensity in 1..=u8::MAX {
@@ -675,7 +448,7 @@ mod tests {
             assert_eq!(div_by_10(v), v / 10);
             assert_eq!(div_by_3(v), v / 3);
             let pct = v.min(100);
-            let bar = Brightness::from_raw(Some(brightness([80, 20, pct]))).bar_intensity;
+            let bar = crate::anim::scale_pct_to_u8(pct);
             assert_eq!(bar, ((u16::from(pct) * 255) / 100) as u8);
             assert_eq!(scale_u8(v, 0), 0);
             assert_eq!(scale_u8(v, 255), v);
@@ -686,72 +459,21 @@ mod tests {
     }
 
     #[test]
-    fn classify_bar_respects_priority_order() {
-        let bar_intensity = Brightness::from_raw(Some(brightness([80, 20, 50]))).bar_intensity;
-        let mut t = sample(Motion::Riding {
-            duty: 95,
-            inverted: false,
-        });
-        t.fault = NonZeroU8::new(3);
-        let full_pct = Percent::MAX;
-        assert_eq!(
-            classify_bar(full_pct, &t, bar_intensity),
-            BarPattern::Gauge {
-                count: 10,
-                lead_q16: None,
-                color: BarColor::Red
-            }
-        );
-
-        t.fault = None;
-        assert_eq!(
-            classify_bar(full_pct, &t, bar_intensity),
-            BarPattern::Gauge {
-                count: 9,
-                lead_q16: None,
-                color: BarColor::Red
-            }
-        );
-
-        t.motion = Motion::Riding {
-            duty: 75,
-            inverted: false,
-        };
-        assert_eq!(
-            classify_bar(full_pct, &t, bar_intensity),
-            BarPattern::Gauge {
-                count: 7,
-                lead_q16: None,
-                color: BarColor::Green
-            }
-        );
-
-        t.motion = Motion::Parked { pitch: 0 };
-        t.pads = FootpadState::Both;
-        assert_eq!(
-            classify_bar(full_pct, &t, bar_intensity),
-            BarPattern::Footpads {
-                pads: FootpadState::Both,
-                color: BarColor::Teal,
-                scale: 255,
-            }
-        );
-    }
-
-    #[test]
     fn fractional_battery_bar_and_three_color_ramp() {
-        let mut display = Display::default();
-        let bar = 100u8;
-        let intensity = Brightness::from_raw(Some(brightness([80, 20, bar]))).bar_intensity;
-        assert_eq!(intensity, 255);
+        let bar_intensity = 255u8;
 
         for pct in [0u8, 1, 15, 20, 25, 40, 45, 99, 100] {
-            let dv = dv_for_percent(Board::PintV, pct);
-
-            let mut parked = sample(Motion::Parked { pitch: 0 });
-            parked.decivolts = dv;
-            parked.source = refloat_source(Some(brightness([80, 20, bar])));
-            let parked_lights = display.render(Board::PintV, &parked);
+            let parked = sample(Motion::Parked { pitch: 0 });
+            let mut parked_pixels = [[0u8; 3]; BAR_PIXELS];
+            Display::status_bar_with_options(
+                percent(pct),
+                &parked,
+                bar_intensity,
+                90,
+                None,
+                false,
+                &mut parked_pixels,
+            );
 
             let expected_color = if pct <= 20 {
                 BarColor::Red
@@ -762,39 +484,46 @@ mod tests {
             };
             let mut expected = [[0u8; 3]; BAR_PIXELS];
             if pct == 0 {
-                expected[0] = BarColor::Red.to_rgb(intensity);
+                expected[0] = BarColor::Red.to_rgb(bar_intensity);
             } else {
                 let full = usize::from(pct / 10);
                 let rem = pct % 10;
                 for slot in &mut expected[..full] {
-                    *slot = expected_color.to_rgb(intensity);
+                    *slot = expected_color.to_rgb(bar_intensity);
                 }
                 if rem > 0 {
                     expected[full] = expected_color
-                        .to_rgb(scale_q16_nonzero(intensity, u16::from(rem) * TENTH_Q16));
+                        .to_rgb(scale_q16_nonzero(bar_intensity, u16::from(rem) * TENTH_Q16));
                 }
             }
             assert_eq!(
-                parked_lights.pixels, expected,
-                "parked battery bar mismatch at {pct}% ({dv:?} dV)"
+                parked_pixels, expected,
+                "parked battery bar mismatch at {pct}%"
             );
 
             // Riding with duty < 70% keeps low/critical bars visible and hides > 40%.
-            let mut riding = sample(Motion::Riding {
+            let riding = sample(Motion::Riding {
                 duty: 30,
                 inverted: false,
             });
-            riding.decivolts = dv;
-            riding.source = refloat_source(Some(brightness([80, 20, bar])));
-            let riding_lights = display.render(Board::PintV, &riding);
+            let mut riding_pixels = [[0u8; 3]; BAR_PIXELS];
+            Display::status_bar_with_options(
+                percent(pct),
+                &riding,
+                bar_intensity,
+                90,
+                None,
+                false,
+                &mut riding_pixels,
+            );
             if pct > 40 {
                 assert_eq!(
-                    riding_lights.pixels, [[0u8; 3]; BAR_PIXELS],
+                    riding_pixels, [[0u8; 3]; BAR_PIXELS],
                     "riding healthy battery should be off at {pct}%"
                 );
             } else {
                 assert_eq!(
-                    riding_lights.pixels, expected,
+                    riding_pixels, expected,
                     "riding low battery mismatch at {pct}%"
                 );
             }
@@ -803,16 +532,16 @@ mod tests {
 
     #[test]
     fn footpads_use_teal_for_refloat_and_blue_for_vesc_for_each_zone() {
-        let mut display = Display::default();
-        let refloat_intensity = Brightness::from_raw(Some(brightness([80, 20, 100]))).bar_intensity;
-        let vesc_intensity = Brightness::from_raw(None).bar_intensity;
+        let refloat_intensity = crate::anim::scale_pct_to_u8(100);
+        let vesc_intensity = crate::anim::scale_pct_to_u8(20);
 
-        for (source, rgb) in [
+        for (source, bar_intensity, rgb) in [
             (
                 refloat_source(Some(brightness([80, 20, 100]))),
+                refloat_intensity,
                 [0, refloat_intensity, refloat_intensity],
             ),
-            (Source::Vesc, [0, 0, vesc_intensity]),
+            (Source::Vesc, vesc_intensity, [0, 0, vesc_intensity]),
         ] {
             for (pads, left, right) in [
                 (FootpadState::Left, true, false),
@@ -823,14 +552,23 @@ mod tests {
                 t.source = source;
                 t.pads = pads;
                 t.erpm = 1000; // Parked footpads stay full intensity regardless of ERPM.
-                let lights = display.render(Board::PintV, &t);
+                let mut pixels = [[0u8; 3]; BAR_PIXELS];
+                Display::status_bar_with_options(
+                    percent(80),
+                    &t,
+                    bar_intensity,
+                    90,
+                    None,
+                    false,
+                    &mut pixels,
+                );
                 assert_eq!(
-                    lights.pixels[..5],
+                    pixels[..5],
                     [if left { rgb } else { [0; 3] }; 5],
                     "left pad mismatch for {source:?} pads={pads:?}"
                 );
                 assert_eq!(
-                    lights.pixels[5..],
+                    pixels[5..],
                     [if right { rgb } else { [0; 3] }; 5],
                     "right pad mismatch for {source:?} pads={pads:?}"
                 );
@@ -840,10 +578,7 @@ mod tests {
 
     #[test]
     fn riding_footpads_fade_with_erpm_and_fall_through_to_battery_bar() {
-        let mut display = Display::default();
-        let bar_pct = 100u8;
-        let intensity = Brightness::from_raw(Some(brightness([80, 20, bar_pct]))).bar_intensity;
-        let low_dv = dv_for_percent(Board::PintV, 15);
+        let intensity = 255u8;
 
         let cases = [
             (0, Some(255u8)),
@@ -863,26 +598,33 @@ mod tests {
                 duty: 20,
                 inverted: false,
             });
-            t.source = refloat_source(Some(brightness([80, 20, bar_pct])));
             t.pads = FootpadState::Both;
             t.erpm = erpm;
-            t.decivolts = low_dv;
-            let lights = display.render(Board::PintV, &t);
+            let mut pixels = [[0u8; 3]; BAR_PIXELS];
+            Display::status_bar_with_options(
+                percent(15),
+                &t,
+                intensity,
+                90,
+                None,
+                false,
+                &mut pixels,
+            );
 
             match expected_scale {
                 Some(scale) => {
                     let level = scale_u8(intensity, scale);
                     assert_eq!(
-                        lights.pixels,
+                        pixels,
                         [[0, level, level]; BAR_PIXELS],
                         "footpad fade mismatch at erpm={erpm}"
                     );
                 }
                 None => {
                     let expected_lead = scale_q16_nonzero(intensity, 5 * TENTH_Q16);
-                    assert_eq!(lights.pixels[0], [intensity, 0, 0], "erpm={erpm}");
-                    assert_eq!(lights.pixels[1], [expected_lead, 0, 0], "erpm={erpm}");
-                    assert_eq!(lights.pixels[2..], [[0; 3]; 8], "erpm={erpm}");
+                    assert_eq!(pixels[0], [intensity, 0, 0], "erpm={erpm}");
+                    assert_eq!(pixels[1], [expected_lead, 0, 0], "erpm={erpm}");
+                    assert_eq!(pixels[2..], [[0; 3]; 8], "erpm={erpm}");
                 }
             }
         }
@@ -892,13 +634,12 @@ mod tests {
             duty: 20,
             inverted: false,
         });
-        dim.source = refloat_source(Some(brightness([80, 20, 2]))); // bar_intensity=5, scale_u8(5, 28) == 0
         dim.pads = FootpadState::Both;
         dim.erpm = 450; // step=8, scale=28
-        dim.decivolts = low_dv;
-        let dim_lights = display.render(Board::PintV, &dim);
-        assert_eq!(dim_lights.pixels[0], [5, 0, 0]);
-        assert_eq!(dim_lights.pixels[1], [2, 0, 0]);
+        let mut dim_pixels = [[0u8; 3]; BAR_PIXELS];
+        Display::status_bar_with_options(percent(15), &dim, 5, 90, None, false, &mut dim_pixels);
+        assert_eq!(dim_pixels[0], [5, 0, 0]);
+        assert_eq!(dim_pixels[1], [2, 0, 0]);
     }
 
     #[test]
@@ -909,17 +650,11 @@ mod tests {
             inverted: false,
         });
         t.erpm = -500;
-        assert_eq!(
-            display.render(Board::PintV, &t).headlight,
-            Headlight::reverse(percent(80))
-        );
+        assert_eq!(display.headlight_dir(&t), HeadlightDir::Reverse);
 
         // Inside deadband (|erpm| <= 100), latched reverse direction holds.
         t.erpm = 100;
-        assert_eq!(
-            display.render(Board::PintV, &t).headlight,
-            Headlight::reverse(percent(80))
-        );
+        assert_eq!(display.headlight_dir(&t), HeadlightDir::Reverse);
 
         // Darkride inverts negative ERPM back to forward polarity.
         t.motion = Motion::Riding {
@@ -927,10 +662,7 @@ mod tests {
             inverted: true,
         };
         t.erpm = -500;
-        assert_eq!(
-            display.render(Board::PintV, &t).headlight,
-            Headlight::forward(percent(80))
-        );
+        assert_eq!(display.headlight_dir(&t), HeadlightDir::Forward);
     }
 
     #[test]

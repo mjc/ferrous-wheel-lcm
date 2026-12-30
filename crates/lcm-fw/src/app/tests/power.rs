@@ -538,8 +538,16 @@ impl Platform for WideMock {
     fn delay_ms(&mut self, _ms: u32) {}
     fn show_pixels(&mut self, _pixels: &[[u8; 3]; 10]) {}
     type WriteError = ();
-    fn read_eeprom<const N: usize>(&mut self, region: EepromRegion<N>) -> Option<[u8; N]> {
-        self.storage.as_ref()?[region.range()].try_into().ok()
+    fn read_eeprom_into<const N: usize>(
+        &mut self,
+        region: EepromRegion<N>,
+        dst: &mut [u8; N],
+    ) -> bool {
+        let Some(storage) = self.storage.as_ref() else {
+            return false;
+        };
+        dst.copy_from_slice(&storage[region.range()]);
+        true
     }
     fn write_eeprom<const N: usize>(
         &mut self,

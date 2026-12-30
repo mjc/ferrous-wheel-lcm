@@ -110,9 +110,6 @@ pub enum PollKind {
     SettingsReply = 4,
 }
 
-// Rust niche-packs ExchangeOutcome<PollKind> into 2 bytes (smaller than ExchangeOutcome<u8>'s 3 bytes!).
-const _: () = assert!(core::mem::size_of::<crate::uart::ExchangeOutcome<PollKind>>() == 2);
-
 /// Actions the board loop must perform after one application tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AppAction {
@@ -150,21 +147,9 @@ pub trait Platform {
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]);
     /// Platform-specific failure when storing a record.
     type WriteError;
-    /// Read one fixed-size image, or return None when storage is unavailable.
-    fn read_eeprom<const N: usize>(&mut self, region: EepromRegion<N>) -> Option<[u8; N]>;
     /// Read one fixed-size image directly into `dst`, returning `false` when storage is unavailable.
-    fn read_eeprom_into<const N: usize>(
-        &mut self,
-        region: EepromRegion<N>,
-        dst: &mut [u8; N],
-    ) -> bool {
-        if let Some(bytes) = self.read_eeprom(region) {
-            *dst = bytes;
-            true
-        } else {
-            false
-        }
-    }
+    fn read_eeprom_into<const N: usize>(&mut self, region: EepromRegion<N>, dst: &mut [u8; N])
+    -> bool;
     /// Store a complete image at its validated location.
     ///
     /// # Errors

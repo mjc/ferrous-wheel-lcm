@@ -78,10 +78,6 @@ impl Platform for BoardPlatform {
 
     type WriteError = eeprom::EepromError;
 
-    fn read_eeprom<const N: usize>(&mut self, region: EepromRegion<N>) -> Option<[u8; N]> {
-        Some(region.read())
-    }
-
     fn read_eeprom_into<const N: usize>(
         &mut self,
         region: EepromRegion<N>,
