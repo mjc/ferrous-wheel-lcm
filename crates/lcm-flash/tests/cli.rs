@@ -1,12 +1,7 @@
 //! End-to-end CLI integration tests for the compiled `lcm-flash` binary.
 #![forbid(unsafe_code)]
 
-use hk32f030m::VECTORS_LEN;
-use lcm_flash::{
-    chip,
-    firmware::update::{CODE_OFFSET, MARKER_LEN},
-    programmer,
-};
+use lcm_flash::{chip, firmware::update::MARKER_LEN, programmer};
 use lcm_protocol::update::{APP_BASE, APP_MARKER};
 use std::{
     fmt::Write as _,
@@ -29,17 +24,17 @@ fn build_thumb_image(
     insns: &[u16],
     pool: &[u32],
 ) -> Vec<u8> {
-    let code_off = if marker.is_some() { CODE_OFFSET } else { 16 };
-    let mut out = vec![0u8; code_off];
-    out[..4].copy_from_slice(&chip::INITIAL_MSP.to_le_bytes());
-    let entry = base + u32::try_from(code_off).unwrap() + 1;
-    let vec_count = if marker.is_some() { VECTORS_LEN / 4 } else { 4 };
-    for i in 1..vec_count {
-        out[i * 4..i * 4 + 4].copy_from_slice(&entry.to_le_bytes());
-    }
-    if let Some(m) = marker {
-        out[VECTORS_LEN..CODE_OFFSET].copy_from_slice(m);
-    }
+    let mut out = if let Some(m) = marker {
+        m.to_vec()
+    } else {
+        let mut hdr = vec![0u8; 16];
+        hdr[..4].copy_from_slice(&chip::INITIAL_MSP.to_le_bytes());
+        let entry = base + 17;
+        for i in 1..4 {
+            hdr[i * 4..i * 4 + 4].copy_from_slice(&entry.to_le_bytes());
+        }
+        hdr
+    };
     for &hw in insns {
         out.extend_from_slice(&hw.to_le_bytes());
     }

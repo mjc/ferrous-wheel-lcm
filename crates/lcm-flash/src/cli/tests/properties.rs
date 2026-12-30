@@ -62,12 +62,13 @@ proptest! {
         );
 
         let cli = Cli::try_parse_from([
-            "lcm-flash", "update", "bundle", &loader, &v, &app, &output,
+            "lcm-flash", "update", "bundle", "shim.bin", &loader, &v, &app, &output,
         ]).unwrap();
         prop_assert_eq!(
             cli.command,
             Command::Update(update::UpdateArgs {
                 command: update::UpdateCommand::Bundle {
+                    shim: PathBuf::from("shim.bin"),
                     bootloader: PathBuf::from(&loader),
                     version,
                     app: PathBuf::from(&app),

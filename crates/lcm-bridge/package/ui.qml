@@ -413,23 +413,35 @@ Rectangle {
         if (Qt.platform.os === "windows") path = path.replace(/^\/([A-Za-z]:)/, "$1")
         if (!/\.(lcm|bin)$/i.test(path)) return
         var bytes = new Uint8Array(Utility.readAllFromFile(path))
-        if (bytes.length !== 13824) return
-        var manifest = 13696
+        if (bytes.length !== 14336) return
+        var manifest = 14208
         var appVersion = u32(bytes, manifest + 12)
         var bodySize = u32(bytes, manifest + 16)
-        var appCrc = crc(bytes, manifest, manifest + 20, 0)
+        var entryPc = u32(bytes, manifest + 20)
+        var appCrc = crc(bytes, manifest, manifest + 24, 0)
         appCrc = crc(bytes, 0, manifest, appCrc)
-        var vectorsOk = u32(bytes, 0) === 0x20000800
-            && tag(bytes, 192, "PVAPP003")
-            && bodySize >= 202 && bodySize <= 13696
-        for (var vi = 4; vectorsOk && vi < 192; vi += 4) {
-            var vpc = u32(bytes, vi) - 0x08000a00
-            if (!(vpc & 1) || vpc < 201 || vpc >= bodySize) vectorsOk = false
+        var entryOff = (entryPc & ~1) - 0x08000800
+        var isSlotB = tag(bytes, 0, "FWB2")
+        var bodyOk = isSlotB
+            ? (bodySize >= 18 && bodySize <= 14208 && (entryPc & 1) === 1
+               && entryOff >= 16 && entryOff <= bodySize - 2)
+            : (tag(bytes, 0, "PVAPP004") && bodySize >= 10 && bodySize <= 14208
+               && (entryPc & 1) === 1 && entryOff >= 8 && entryOff <= bodySize - 2)
+        if (isSlotB && bodyOk) {
+            var blLen = bytes[8] | (bytes[9] << 8)
+            var h = 0x811c9dc5
+            for (var i = 0; i < blLen; i++) {
+                if (i === 12) i = 16
+                if (i >= blLen) break
+                h = Math.imul((h ^ bytes[i]) >>> 0, 0x01000193) >>> 0
+            }
+            bodyOk = blLen >= 18 && blLen <= bodySize && entryPc === u32(bytes, 4)
+                && u32(bytes, 12) === h
         }
-        if (!vectorsOk || !tag(bytes, manifest, "PVAPP003")
-                || u32(bytes, manifest + 8) !== 0x08000a00
+        if (!bodyOk || !tag(bytes, manifest, "PVAPP004")
+                || u32(bytes, manifest + 8) !== 0x08000800
                 || !appVersion
-                || bytes[13822] * 256 + bytes[13823] !== appCrc) {
+                || bytes[14334] * 256 + bytes[14335] !== appCrc) {
             fileError = "Invalid firmware image. Export a new .lcm file."
             return
         }
@@ -463,7 +475,7 @@ Rectangle {
         deadline = Date.now() + 120000
         failed = false
         message = sending
-                ? "Installing firmware (" + pagesSent + " / 108). Keep power on."
+                ? "Installing firmware (" + pagesSent + " / 112). Keep power on."
                 : "Firmware ready. Restart the LCM to install it."
         nextPoll = 0
     }
@@ -533,7 +545,7 @@ Rectangle {
     }
 
     function sendPage() {
-        if (page >= 108) {
+        if (page >= 112) {
             var c16 = crc(image, 0, image.length, 0)
             send([cmd.updateArm, (c16 >> 8) & 255, c16 & 255])
             return
@@ -803,7 +815,7 @@ Rectangle {
         }
         pending = 0
         if (b[0] === cmd.updateStatus) {
-            if (b.length !== 12 || b[1] > 5 || b[2] > 108) { finish("Unexpected status.", true); return }
+            if (b.length !== 12 || b[1] > 5 || b[2] > 112) { finish("Unexpected status.", true); return }
             updateState = b[1]
             pagesSent = b[2]
             confirmedVersion = u32(b, 8)
@@ -812,7 +824,7 @@ Rectangle {
                     bridgeTxState = updateState
                     confirmClear = false
                     finish(updateState === 3
-                           ? "An update is in progress (" + pagesSent + " / 108). Watch it finish or discard it."
+                           ? "An update is in progress (" + pagesSent + " / 112). Watch it finish or discard it."
                            : "An update is already queued. Watch it finish or discard it.", true)
                     return
                 }
@@ -833,7 +845,7 @@ Rectangle {
             var monitoring = phase === "waiting" || phase === "ready"
             if (monitoring && updateState === 4) {
                 var expectedVersion = watchingExisting ? confirmedVersion : version
-                if (confirmedVersion > 0 && confirmedVersion === expectedVersion && pagesSent === 108) {
+                if (confirmedVersion > 0 && confirmedVersion === expectedVersion && pagesSent === 112) {
                     if (!watchingExisting) writeConfirmed = true
                     lastCommit = formatVersion(confirmedVersion)
                     watchingExisting = false
@@ -846,7 +858,7 @@ Rectangle {
                 phase = "waiting"
                 restartsLeft = 0
                 confirmClear = false
-                message = "Installing firmware (" + pagesSent + " / 108). Keep power on."
+                message = "Installing firmware (" + pagesSent + " / 112). Keep power on."
             } else if (monitoring && updateState === 5) {
                 watchingExisting = false
                 finish("Update failed. Check the board before retrying.", true)
@@ -1015,7 +1027,7 @@ Rectangle {
         }
         if (b[0] === cmd.updatePage) {
             ++page
-            if (page % 9 === 0) message = "Uploading page " + page + " / 108"
+            if (page % 9 === 0) message = "Uploading page " + page + " / 112"
             sendPage()
             return
         }
@@ -2703,9 +2715,9 @@ Rectangle {
                     root.height - controls.implicitHeight - root.gap))
                 visible: root.height - controls.implicitHeight >= 72
                 active: root.transferring
-                progress: root.progressPages / 108
+                progress: root.progressPages / 112
                 completed: root.writeConfirmed
-                           || (!root.failed && root.updateState === 4 && root.pagesSent === 108)
+                           || (!root.failed && root.updateState === 4 && root.pagesSent === 112)
                 holding: root.busy && root.phase !== "ready"
                 aborted: root.failed || !root.connected || root.phase === "ready"
                 Copy {
@@ -2804,7 +2816,7 @@ Rectangle {
                     id: progress
                     visible: !root.demoMode && root.transferring
                     spacing: 10
-                    readonly property real fraction: Math.min(1, root.progressPages / 108)
+                    readonly property real fraction: Math.min(1, root.progressPages / 112)
                     Rectangle {
                         Layout.fillWidth: true
                         height: 6; radius: 3
@@ -2817,7 +2829,7 @@ Rectangle {
                     }
                     Copy {
                         font.weight: Font.DemiBold
-                        text: root.progressPages + " / 108"
+                        text: root.progressPages + " / 112"
                     }
                 }
                 RowLayout {

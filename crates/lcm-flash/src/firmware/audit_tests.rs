@@ -3,7 +3,7 @@ use crate::chip::{
     CHARGER_ENABLE_PIN, FLASH_BASE, GPIO_AFRL, GPIO_BRR, GPIO_MODER, GPIOA_BASE, GPIOB_BASE,
     GPIOC_BASE, GPIOD_BASE, INITIAL_MSP, OPT_KEY1, OPT_KEY2,
 };
-use crate::firmware::update::CODE_OFFSET;
+const CODE_OFFSET: usize = VECTORS_LEN + 8;
 use lcm_protocol::update::{APP_BASE, APP_MARKER, BOOTLOADER_MARKER};
 
 fn build_thumb_image(base: u32, marker: Option<&[u8; 8]>, insns: &[u16], pool: &[u32]) -> Vec<u8> {

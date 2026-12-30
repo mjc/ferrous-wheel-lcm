@@ -21,13 +21,15 @@ pub struct UpdateArgs {
 /// Build update files or install an app.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum UpdateCommand {
-    /// Build a validated 16 KiB first-install image containing the bootloader and app.
+    /// Build a validated 16 KiB first-install image containing the shim, bootloader, and app.
     Bundle {
-        /// Raw Rev 3 bootloader binary.
+        /// Raw Stage-0 micro-shim binary (`lcm-shim.bin`, `0x0800_0000`).
+        shim: PathBuf,
+        /// Sealed Stage-1 Slot A bootloader binary (`lcm-bootloader.bin`, `0x0800_0200`).
         bootloader: PathBuf,
         /// New non-zero firmware version.
         version: u32,
-        /// Raw app binary linked at `0x0800_0A00`.
+        /// Raw vector-less app binary linked at `0x0800_0A00`.
         app: PathBuf,
         /// New full-chip image output file.
         output: PathBuf,
@@ -73,6 +75,7 @@ pub struct ResetArgs {
 pub(crate) fn run(args: UpdateArgs) -> Result<()> {
     match args.command {
         UpdateCommand::Bundle {
+            shim: shim_path,
             bootloader: loader_path,
             version,
             app,
@@ -80,10 +83,12 @@ pub(crate) fn run(args: UpdateArgs) -> Result<()> {
         } => {
             let version =
                 ImageVersion::try_new(version).context("image version must be non-zero")?;
+            let shim = std::fs::read(&shim_path)
+                .with_context(|| format!("read {}", shim_path.display()))?;
             let loader = std::fs::read(&loader_path)
                 .with_context(|| format!("read {}", loader_path.display()))?;
             let raw = std::fs::read(&app).with_context(|| format!("read {}", app.display()))?;
-            let image = update::create_bundle(&loader, version, &raw)?;
+            let image = update::create_bundle(&shim, &loader, version, &raw)?;
             swd::plan(&image)?;
             programmer::save_new_file(&output, &image)?;
             println!(

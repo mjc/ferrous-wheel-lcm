@@ -4,9 +4,8 @@ use std::sync::LazyLock;
 
 pub fn valid_image(version: u32, fill: u8) -> [u8; update::APP_SLOT_SIZE] {
     let mut body = [fill; 256];
-    body[..4].copy_from_slice(&0x2000_0800_u32.to_le_bytes());
-    body[4..8].copy_from_slice(&(update::APP_BASE + 201).to_le_bytes());
-    body[192..200].copy_from_slice(update::APP_MARKER);
+    body[..update::APP_MARKER_LEN].copy_from_slice(update::APP_MARKER);
+    body[update::APP_CODE_OFFSET..update::APP_CODE_OFFSET + 2].copy_from_slice(&[0xfe, 0xe7]);
     update::package_app(update::ImageVersion::try_new(version).unwrap(), &body).unwrap()
 }
 

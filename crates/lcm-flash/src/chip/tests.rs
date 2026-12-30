@@ -94,7 +94,7 @@ fn write_protection_classifies_and_formats_register_values() {
     assert_eq!(loader.raw(), LOADER_PROTECTED);
     assert!(!loader.is_unprotected());
     assert!(loader.is_loader_only());
-    assert!(loader.to_string().contains("0xffffffe0"));
+    assert!(loader.to_string().contains("0xfffffff0"));
     assert!(loader.to_string().contains("loader protected"));
 
     let other = WriteProtection(0xffff_fffe);

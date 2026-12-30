@@ -1,4 +1,4 @@
-use hk32f030m::{INITIAL_MSP, PAGE_SIZE, VECTORS_LEN};
+use hk32f030m::PAGE_SIZE;
 use vesc_protocol::{LeWriter, parse_short_frame, seal_short_frame};
 
 use super::layout::{CRC_OFFSET, DATA_OFFSET};
@@ -6,11 +6,8 @@ use super::*;
 
 fn body() -> [u8; MIN_APP_LEN] {
     let mut b = [0xff; MIN_APP_LEN];
-    b[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
-    b[4..8]
-        .copy_from_slice(&(APP_BASE + u32::try_from(VECTORS_LEN + 8 + 1).unwrap()).to_le_bytes());
-    b[VECTORS_LEN..VECTORS_LEN + 8].copy_from_slice(APP_MARKER);
-    b[VECTORS_LEN + 8..].copy_from_slice(&[0xfe, 0xe7]);
+    b[..APP_MARKER_LEN].copy_from_slice(APP_MARKER);
+    b[APP_MARKER_LEN..].copy_from_slice(&[0xfe, 0xe7]);
     b
 }
 
@@ -247,14 +244,50 @@ fn every_pre_commit_power_cut_leaves_no_bootable_partial_image() {
 }
 
 #[test]
-fn verify_rejects_corrupt_crc_and_invalid_vectors() {
+fn verify_rejects_corrupt_crc_and_invalid_entry_or_marker() {
     let mut image = package_app(ImageVersion::try_new(7).unwrap(), &body()).unwrap();
     image[APP_BODY_SIZE + CRC_OFFSET] ^= 1;
     assert_eq!(verify_app(&image), None);
+    let image = package_app_with_entry(
+        ImageVersion::try_new(7).unwrap(),
+        &body(),
+        APP_BASE + 8, // even (non-Thumb)
+    )
+    .unwrap();
+    assert_eq!(verify_app(&image), None);
     let mut bad_body = body();
-    bad_body[4] &= !1;
+    bad_body[0] ^= 1;
     let image = package_app(ImageVersion::try_new(7).unwrap(), &bad_body).unwrap();
     assert_eq!(verify_app(&image), None);
+}
+
+#[test]
+fn bl_header_roundtrip_seal_and_slot_b_manifest() {
+    let mut bl = [0u8; BL_MIN_LEN + 14];
+    let hdr = BlHeader {
+        magic: *BL_SLOT_B_MAGIC,
+        entry_pc: SLOT_B_BASE + 17,
+        body_len: 0,
+        bl_version: 3,
+        app_start_page: BOOTLOADER_PAGES_U8,
+        fnv32: 0,
+    };
+    bl[..BL_HEADER_LEN].copy_from_slice(&hdr.encode());
+    bl[BL_HEADER_LEN..BL_HEADER_LEN + 2].copy_from_slice(&[0xfe, 0xe7]);
+    let sealed = seal_bl_image(&mut bl, BL_SLOT_B_MAGIC, SLOT_B_BASE, APP_BODY_SIZE).unwrap();
+    assert_eq!(sealed.body_len as usize, bl.len());
+    assert_eq!(
+        verify_bl_slot(&bl, BL_SLOT_B_MAGIC, SLOT_B_BASE, APP_BODY_SIZE),
+        Some(SLOT_B_BASE + 17)
+    );
+    let slot = package_app(ImageVersion::try_new(9).unwrap(), &bl).unwrap();
+    assert_eq!(verify_app(&slot).unwrap().get(), 9);
+    // Corrupting a byte breaks both verify_bl_slot and verify_app.
+    bl[BL_HEADER_LEN] ^= 1;
+    assert_eq!(
+        verify_bl_slot(&bl, BL_SLOT_B_MAGIC, SLOT_B_BASE, APP_BODY_SIZE),
+        None
+    );
 }
 
 #[test]

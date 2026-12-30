@@ -5,8 +5,33 @@ use core::ops::Range;
 use hk32f030m::{FLASH_BASE, FLASH_SIZE, MainFlashPage, PAGE_SIZE, VECTORS_LEN};
 use vesc_protocol::comm::COMM_CUSTOM_APP_DATA;
 
-/// Number of flash pages reserved for bootloader (20 pages = 2,560 B; must be a multiple of 4 for `FLASH_WRPR`).
-pub const BOOTLOADER_PAGES_U8: u8 = 20;
+/// Number of flash pages reserved for the immutable Stage-0 micro-shim (`2 * 128 = 256 B`).
+pub const SHIM_PAGES_U8: u8 = 2;
+/// Number of flash pages reserved for the updatable Stage-1 bootloader Slot A (`14 * 128 = 1,792 B`).
+pub const BL_PAGES_U8: u8 = 14;
+/// Total flash pages reserved before the application slot (`SHIM_PAGES_U8 + BL_PAGES_U8 = 16 pages = 2,048 B`, 4 WRPR sectors).
+pub const BOOTLOADER_PAGES_U8: u8 = SHIM_PAGES_U8 + BL_PAGES_U8;
+
+/// Immutable Stage-0 micro-shim base address (`0x0800_0000`).
+pub const SHIM_BASE: u32 = FLASH_BASE;
+/// Immutable Stage-0 micro-shim slot size in bytes (`256 B`).
+pub const SHIM_SIZE: usize = widen_u8(SHIM_PAGES_U8) * PAGE_SIZE;
+/// Immutable Stage-0 micro-shim slot size as `u32` (`256`).
+pub const SHIM_SIZE_U32: u32 = u32::from_le_bytes([SHIM_PAGES_U8, 0, 0, 0]) * 128;
+/// Updatable Stage-1 bootloader Slot A base address (`0x0800_0100`).
+pub const BL_BASE: u32 = FLASH_BASE + SHIM_SIZE_U32;
+/// Updatable Stage-1 bootloader Slot A size in bytes (`1,792 B`).
+pub const BL_SIZE: usize = widen_u8(BL_PAGES_U8) * PAGE_SIZE;
+/// Updatable Stage-1 bootloader Slot A size as `u32` (`1,792`).
+pub const BL_SIZE_U32: u32 = u32::from_le_bytes([BL_PAGES_U8, 0, 0, 0]) * 128;
+/// Fixed fallback Slot B address for the staged bootloader updater (`0x0800_0800`).
+pub const SLOT_B_BASE: u32 = APP_BASE;
+/// Fixed 16-byte header length shared by Slot A (`FWBL`) and Slot B (`FWB2`).
+pub const BL_HEADER_LEN: usize = 16;
+/// Slot A (`lcm-bootloader`) 4-byte magic.
+pub const BL_SLOT_A_MAGIC: &[u8; 4] = b"FWBL";
+/// Slot B (`lcm-bl-updater`) 4-byte magic.
+pub const BL_SLOT_B_MAGIC: &[u8; 4] = b"FWB2";
 
 const fn widen_u8(value: u8) -> usize {
     #[cfg(target_pointer_width = "16")]
@@ -45,14 +70,20 @@ pub const APP_PAGES_U8: u8 = 128 - BOOTLOADER_PAGES_U8;
 pub const MANIFEST_PAGE_INDEX: u8 = APP_PAGES_U8 - 1;
 /// Completion page sentinel.
 pub const DONE_PAGE_INDEX: u8 = 0xff;
-/// Minimum body size: vector table, 8-byte marker, plus one Thumb instruction.
-pub const MIN_APP_LEN: usize = VECTORS_LEN + 8 + 2;
-/// bootloader binary identity marker.
+/// Minimum body size: 8-byte `PVAPP004` marker plus one Thumb instruction.
+pub const MIN_APP_LEN: usize = APP_MARKER_LEN + 2;
+/// Byte length of the vector-less application marker (`b"PVAPP004"`).
+pub const APP_MARKER_LEN: usize = 8;
+/// Byte offset where executable Thumb code begins inside a `PVAPP004` app body.
+pub const APP_CODE_OFFSET: usize = APP_MARKER_LEN;
+/// Immutable Stage-0 micro-shim identity marker placed immediately after its vector table.
+pub const SHIM_MARKER: &[u8; 8] = b"PVSHM004";
+/// Legacy bootloader binary identity marker (kept for compatibility checks).
 pub const BOOTLOADER_MARKER: &[u8; 8] = b"PVSTG003";
-/// app and application identity marker.
-pub const APP_MARKER: &[u8; 8] = b"PVAPP003";
+/// Vector-less application identity marker.
+pub const APP_MARKER: &[u8; 8] = b"PVAPP004";
 /// Application manifest magic.
-pub const MANIFEST_MAGIC: &[u8; 8] = b"PVAPP003";
+pub const MANIFEST_MAGIC: &[u8; 8] = b"PVAPP004";
 /// Wire protocol prefix.
 pub const FRAME_PREFIX: [u8; 5] = [COMM_CUSTOM_APP_DATA, 0xf5, b'P', b'V', 3];
 /// Page request frame length.
@@ -70,19 +101,21 @@ pub const ENTER_OTA_FRAME: [u8; 10] = {
     f
 };
 
-pub(super) const FIELDS_LEN: usize = 20;
+pub(super) const FIELDS_LEN: usize = 24;
 pub(super) const CRC_OFFSET: usize = PAGE_SIZE - 2;
 pub(super) const DATA_OFFSET: usize = 13;
-pub(super) const VECTORS_LEN_U32: u32 = 192;
-pub(super) const CODE_OFFSET_U32: u32 = VECTORS_LEN_U32 + 8;
-pub(super) const MIN_APP_LEN_U32: u32 = CODE_OFFSET_U32 + 2;
+pub(super) const APP_CODE_OFFSET_U32: u32 = 8;
+pub(super) const MIN_APP_LEN_U32: u32 = APP_CODE_OFFSET_U32 + 2;
 
+const _: () = assert!(SHIM_PAGES_U8 == 2);
 const _: () = assert!(BOOTLOADER_PAGES_U8.is_multiple_of(4));
-const _: () = assert!(BOOTLOADER_SIZE == 2_560);
-const _: () = assert!(APP_SLOT_SIZE == 13_824);
-const _: () = assert!(APP_BODY_SIZE == 13_696);
+const _: () = assert!(SHIM_SIZE == 256 && BL_SIZE == 1_792);
+const _: () = assert!(BOOTLOADER_SIZE == 2_048);
+const _: () = assert!(APP_SLOT_SIZE == 14_336);
+const _: () = assert!(APP_BODY_SIZE == 14_208);
 const _: () = assert!(APP_BODY_SIZE / PAGE_SIZE == widen_u8(MANIFEST_PAGE_INDEX));
 const _: () = assert!(VECTORS_LEN == 192);
+const _: () = assert!(APP_CODE_OFFSET == 8);
 
 /// A validated page index inside the application slot. It cannot name bootloader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

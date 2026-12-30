@@ -1,9 +1,13 @@
-//! Revision 3 single-slot recovery protocol for the compact bootloader.
+//! Revision 4 immutable-shim + dual-slot bootloader recovery protocol.
 //!
-//! The bootloader occupies the first `BOOTLOADER_PAGES_U8` flash pages (20 pages = 2,560 B).
-//! The remaining flash is one application slot whose manifest page is written
-//! only after the body verifies.
+//! Flash layout (16 KiB = 128 x 128 B pages):
+//! - Pages `0..4` (`0x0800_0000..0x0800_0200`, 512 B): immutable Stage-0 micro-shim (`lcm-shim`).
+//! - Pages `4..20` (`0x0800_0200..0x0800_0A00`, 2,048 B): updatable Stage-1 bootloader Slot A (`FWBL`).
+//! - Pages `20..127` (`0x0800_0A00..0x0800_3F80`, 13,696 B): vector-less app body (`PVAPP004`)
+//!   or temporary Slot B bootloader updater (`FWB2`).
+//! - Page `127` (`0x0800_3F80..0x0800_4000`, 128 B): app manifest page written last.
 
+mod bootloader;
 #[cfg(not(target_os = "none"))]
 mod host;
 mod layout;
@@ -13,14 +17,21 @@ mod tests;
 mod transfer;
 
 pub use crate::ImageVersion;
+pub use bootloader::{
+    BL_FNV_LEN, BL_FNV_OFFSET, BL_MIN_LEN, BL_VERSION_CURRENT, BlHeader, FNV1A_OFFSET_BASIS,
+    FNV1A_PRIME, bootloader_fnv1a, fnv1a_update, is_slot_b_header, read_slot_a_version,
+    seal_bl_image, verify_bl_slot,
+};
 #[cfg(not(target_os = "none"))]
-pub use host::{Sender, UpdateError, package_app};
+pub use host::{Sender, UpdateError, package_app, package_app_with_entry};
 pub use layout::{
-    APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_MARKER, APP_PAGES_U8, APP_SLOT_SIZE,
-    APP_WRITABLE_MASK, BOOTLOADER_MARKER, BOOTLOADER_PAGES_U8, BOOTLOADER_SIZE,
-    BOOTLOADER_SIZE_U32, BOOTLOADER_WRPR_MASK, BodyPage, CONFIRM_LEN, DONE_PAGE_INDEX,
-    ENTER_OTA_FRAME, FRAME_PREFIX, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX, MIN_APP_LEN, PageIndex,
-    REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN, Storage,
+    APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET, APP_MARKER, APP_MARKER_LEN,
+    APP_PAGES_U8, APP_SLOT_SIZE, APP_WRITABLE_MASK, BL_BASE, BL_HEADER_LEN, BL_PAGES_U8, BL_SIZE,
+    BL_SIZE_U32, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC, BOOTLOADER_MARKER, BOOTLOADER_PAGES_U8,
+    BOOTLOADER_SIZE, BOOTLOADER_SIZE_U32, BOOTLOADER_WRPR_MASK, BodyPage, CONFIRM_LEN,
+    DONE_PAGE_INDEX, ENTER_OTA_FRAME, FRAME_PREFIX, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX,
+    MIN_APP_LEN, PageIndex, REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN, SHIM_BASE, SHIM_MARKER,
+    SHIM_PAGES_U8, SHIM_SIZE, SHIM_SIZE_U32, SLOT_B_BASE, Storage,
 };
 pub use manifest::verify_app;
 pub use transfer::{InstallStep, Installer, Message, decode_request_payload, encode_response_into};

@@ -13,9 +13,7 @@ fn init_in_place_matches_new() {
 fn armed_update_request_returns_a_144_byte_recovery_action() {
     let mut state = BridgeState::new();
     let mut body = [0x5a_u8; 256];
-    body[..4].copy_from_slice(&0x2000_0800_u32.to_le_bytes());
-    body[4..8].copy_from_slice(&(lcm_protocol::update::APP_BASE + 201).to_le_bytes());
-    body[192..200].copy_from_slice(lcm_protocol::update::APP_MARKER);
+    body[..lcm_protocol::update::APP_MARKER_LEN].copy_from_slice(lcm_protocol::update::APP_MARKER);
     let image = lcm_protocol::update::package_app(
         lcm_protocol::update::ImageVersion::try_new(9).unwrap(),
         &body,

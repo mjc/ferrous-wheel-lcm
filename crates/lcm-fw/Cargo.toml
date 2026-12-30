@@ -25,7 +25,15 @@ refloat-protocol = { workspace = true }
 
 [features]
 default = []
+bl-updater = []
+shim-migrator = []
 emulator = ["dep:unicorn-engine"]
+
+[[bin]]
+name = "lcm-shim"
+path = "src/bin/lcm-shim.rs"
+test = false
+bench = false
 
 [[bin]]
 name = "lcm-bootloader"
@@ -36,6 +44,18 @@ bench = false
 [[bin]]
 name = "lcm-app"
 path = "src/bin/lcm-app.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "lcm-bl-updater"
+path = "src/bin/lcm-bl-updater.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "lcm-shim-migrator"
+path = "src/bin/lcm-shim-migrator.rs"
 test = false
 bench = false
 

@@ -3,10 +3,13 @@ use crate::chip::{
     EEPROM_END, EEPROM_START, FLASH_BASE, FLASH_END, OPT_BYTES_BASE, OPT_BYTES_WORD_END,
     PERIPH_START, SRAM_BASE, SRAM_END, SYSTEM_MEM_START,
 };
-use crate::firmware::update::{CODE_OFFSET, create_bundle, package_app, validate_bundle};
+use crate::firmware::update::{
+    CODE_OFFSET, create_bundle, package_app, seal_bootloader, validate_bundle,
+};
 use lcm_protocol::update::{
-    APP_BASE, APP_BODY_SIZE, APP_MARKER, APP_SLOT_SIZE, BOOTLOADER_MARKER, BOOTLOADER_SIZE,
-    ImageVersion, verify_app,
+    APP_BODY_SIZE, APP_MARKER, APP_SLOT_SIZE, BL_BASE, BL_HEADER_LEN, BL_SIZE, BL_SLOT_A_MAGIC,
+    BOOTLOADER_PAGES_U8, BOOTLOADER_SIZE, BlHeader, ImageVersion, SHIM_BASE, SHIM_MARKER,
+    SHIM_SIZE, verify_app,
 };
 use proptest::prelude::*;
 
@@ -25,24 +28,60 @@ fn hex_record_case(addr: u16, rec_type: u8, data: &[u8], lowercase: bool) -> Str
     format!(":{encoded}")
 }
 
-fn safe_role_image(base: u32, marker: [u8; 8], len: usize) -> Vec<u8> {
+const SHIM_CODE_OFFSET: usize = hk32f030m::SHIM_VECTORS_LEN + 8;
+
+fn safe_shim_image(len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
     out[..4].copy_from_slice(&hk32f030m::INITIAL_MSP.to_le_bytes());
-    let entry = base + u32::try_from(CODE_OFFSET).unwrap() + 1;
-    for vector in out[4..hk32f030m::VECTORS_LEN].as_chunks_mut::<4>().0 {
+    let entry = SHIM_BASE + u32::try_from(SHIM_CODE_OFFSET).unwrap() + 1;
+    for vector in out[4..hk32f030m::SHIM_VECTORS_LEN].as_chunks_mut::<4>().0 {
         vector.copy_from_slice(&entry.to_le_bytes());
     }
-    out[hk32f030m::VECTORS_LEN..CODE_OFFSET].copy_from_slice(&marker);
-    // Fill code area with Thumb-1 NOP (0x46c0) and terminate with `b .` (0xe7fe).
-    // Neither halfword ends in 0xff, so erased-tail trimming preserves exact length.
+    out[hk32f030m::SHIM_VECTORS_LEN..SHIM_CODE_OFFSET].copy_from_slice(SHIM_MARKER);
+    let mut pos = SHIM_CODE_OFFSET;
+    while pos + 2 < len {
+        out[pos..pos + 2].copy_from_slice(&0x46c0u16.to_le_bytes());
+        pos += 2;
+    }
+    if len >= SHIM_CODE_OFFSET + 2 {
+        out[len - 2..len].copy_from_slice(&0xe7feu16.to_le_bytes());
+    }
+    out
+}
+
+fn safe_bl_image(len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let hdr = BlHeader {
+        magic: *BL_SLOT_A_MAGIC,
+        entry_pc: BL_BASE + u32::try_from(BL_HEADER_LEN).unwrap() + 1,
+        body_len: 0,
+        bl_version: 1,
+        app_start_page: BOOTLOADER_PAGES_U8,
+        fnv32: 0,
+    };
+    out[..BL_HEADER_LEN].copy_from_slice(&hdr.encode());
+    let mut pos = BL_HEADER_LEN;
+    while pos + 2 < len {
+        out[pos..pos + 2].copy_from_slice(&0x46c0u16.to_le_bytes());
+        pos += 2;
+    }
+    if len >= BL_HEADER_LEN + 2 {
+        out[len - 2..len].copy_from_slice(&0xe7feu16.to_le_bytes());
+    }
+    seal_bootloader(&mut out).unwrap();
+    out
+}
+
+fn safe_app_image(len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    out[..CODE_OFFSET].copy_from_slice(APP_MARKER);
     let mut pos = CODE_OFFSET;
     while pos + 2 < len {
         out[pos..pos + 2].copy_from_slice(&0x46c0u16.to_le_bytes());
         pos += 2;
     }
     if len >= CODE_OFFSET + 2 {
-        let tail = len - 2;
-        out[tail..len].copy_from_slice(&0xe7feu16.to_le_bytes());
+        out[len - 2..len].copy_from_slice(&0xe7feu16.to_le_bytes());
     }
     out
 }
@@ -285,27 +324,32 @@ proptest! {
     #[test]
     fn firmware_update_package_and_bundle_roundtrip_and_tamper_detection(
         version_raw in 1u32..=u32::MAX,
+        shim_len in prop_oneof![
+            2 => prop::sample::select(vec![SHIM_CODE_OFFSET + 2, SHIM_CODE_OFFSET + 4, SHIM_SIZE]),
+            2 => SHIM_CODE_OFFSET + 2..=SHIM_SIZE,
+        ],
         loader_len in prop_oneof![
-            2 => prop::sample::select(vec![CODE_OFFSET + 2, CODE_OFFSET + 4, BOOTLOADER_SIZE]),
-            2 => CODE_OFFSET + 2..=BOOTLOADER_SIZE,
+            2 => prop::sample::select(vec![BL_HEADER_LEN + 2, BL_HEADER_LEN + 4, BL_SIZE]),
+            2 => BL_HEADER_LEN + 2..=BL_SIZE,
         ],
         app_len in prop_oneof![
             2 => prop::sample::select(vec![CODE_OFFSET + 2, CODE_OFFSET + 4, APP_BODY_SIZE]),
             2 => CODE_OFFSET + 2..=(CODE_OFFSET + 512),
         ],
         tamper_slot_idx in 0usize..APP_SLOT_SIZE,
-        tamper_loader_idx in 0usize..CODE_OFFSET,
+        tamper_loader_idx in 0usize..BL_HEADER_LEN,
         tamper_bit in 0u8..8,
     ) {
         let version = ImageVersion::try_new(version_raw).unwrap();
-        let loader = safe_role_image(FLASH_BASE, *BOOTLOADER_MARKER, loader_len);
-        let app = safe_role_image(APP_BASE, *APP_MARKER, app_len);
+        let shim = safe_shim_image(shim_len);
+        let loader = safe_bl_image(loader_len);
+        let app = safe_app_image(app_len);
 
         let slot = package_app(version, &app).unwrap();
         prop_assert_eq!(slot.len(), APP_SLOT_SIZE);
         prop_assert_eq!(verify_app(&slot), Some(version));
 
-        let bundle = create_bundle(&loader, version, &app).unwrap();
+        let bundle = create_bundle(&shim, &loader, version, &app).unwrap();
         prop_assert_eq!(bundle.len(), FLASH_SIZE);
         prop_assert_eq!(validate_bundle(&bundle).unwrap(), version);
 
@@ -314,22 +358,11 @@ proptest! {
         bad_app[BOOTLOADER_SIZE + tamper_slot_idx] ^= 1u8 << tamper_bit;
         prop_assert!(validate_bundle(&bad_app).is_err());
 
-        // Bootloader has no checksum/manifest: MSP and marker bit flips must fail,
-        // while vector flips fail iff the modified entry leaves the odd Thumb code range.
+        // Flipping any bit in the FWBL header must fail CRC-16 validation.
         let mut bad_loader = bundle;
-        bad_loader[tamper_loader_idx] ^= 1u8 << tamper_bit;
-        let expected_loader_ok = if (4..hk32f030m::VECTORS_LEN).contains(&tamper_loader_idx) {
-            let vec_off = (tamper_loader_idx / 4) * 4;
-            let vec = u32::from_le_bytes(bad_loader[vec_off..vec_off + 4].try_into().unwrap());
-            let code_start = FLASH_BASE + u32::try_from(CODE_OFFSET).unwrap();
-            let code_end = FLASH_BASE + u32::try_from(loader_len - 2).unwrap();
-            (vec & 1) == 1 && (code_start..=code_end).contains(&(vec & !1))
-        } else {
-            false
-        };
-        prop_assert_eq!(
-            validate_bundle(&bad_loader).is_ok(),
-            expected_loader_ok,
+        bad_loader[SHIM_SIZE + tamper_loader_idx] ^= 1u8 << tamper_bit;
+        prop_assert!(
+            validate_bundle(&bad_loader).is_err(),
             "tamper_loader_idx={} tamper_bit={} loader_len={}",
             tamper_loader_idx,
             tamper_bit,

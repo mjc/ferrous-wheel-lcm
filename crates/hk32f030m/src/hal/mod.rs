@@ -18,64 +18,13 @@ pub mod time;
 pub mod usart;
 pub mod ws2812;
 
-/// Emit the HK32F030M Cortex-M0 vector table (`.vectors`), 8-byte image marker
-/// (`.marker`), `Halt` exception handler, `#[panic_handler]`, compact ARM EABI
-/// memory helpers, and `Reset` entrypoint.
-///
-/// The linker script (`lcm.ld`) places `.vectors` (192 bytes) followed
-/// immediately by `.marker` (8 bytes), matching `lcm-flash`'s image format.
-///
-/// `Reset` performs no `.data`/`.bss` initialization and jumps directly to
-/// `$entry`; linked images must enforce `SIZEOF(.data) == 0 && SIZEOF(.bss) == 0`.
+/// Emit a compact `#[panic_handler]` and ARM EABI memory helpers for bare-metal images.
 #[macro_export]
-macro_rules! boot_image {
-    (marker = $marker:expr, entry = $entry:path $(,)?) => {
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        union __Hk32Vector {
-            sp: u32,
-            handler: unsafe extern "C" fn() -> !,
-        }
-
-        // SAFETY: linker places these 48 words at the start of the image.
-        #[used]
-        #[unsafe(link_section = ".vectors")]
-        static __HK32_VECTORS: [__Hk32Vector; 48] = {
-            const {
-                assert!(
-                    core::mem::size_of::<[__Hk32Vector; 48]>() == $crate::VECTORS_LEN,
-                    "vector table size must match VECTORS_LEN"
-                );
-            }
-            let mut table = [__Hk32Vector { handler: Halt }; 48];
-            table[0] = __Hk32Vector {
-                sp: $crate::INITIAL_MSP,
-            };
-            table[1] = __Hk32Vector { handler: Reset };
-            table
-        };
-
-        // SAFETY: packaging tool verifies this 8-byte marker right after `.vectors`.
-        #[used]
-        #[unsafe(link_section = ".marker")]
-        static __HK32_MARKER: [u8; 8] = *$marker;
-
-        // SAFETY: unique vector target of this name in the linked binary.
-        #[unsafe(no_mangle)]
-        extern "C" fn Halt() -> ! {
-            $crate::hal::system::halt()
-        }
-
+macro_rules! __hk32_eabi_runtime {
+    (halt = $halt:path) => {
         #[panic_handler]
         fn __hk32_panic(_: &core::panic::PanicInfo) -> ! {
-            Halt()
-        }
-
-        // SAFETY: unique reset entry symbol referenced by `lcm.ld` (`ENTRY(Reset)`).
-        #[doc(hidden)]
-        #[unsafe(no_mangle)]
-        pub extern "C" fn Reset() -> ! {
-            $entry()
+            $halt()
         }
 
         // Compact ARM EABI memory helpers for this single-core Thumb target.
@@ -166,5 +115,189 @@ macro_rules! boot_image {
             // SAFETY: zero fill covers doubleword-aligned inputs.
             unsafe { __aeabi_memset(dst, n, 0) }
         }
+    };
+}
+
+/// Emit a vector-less application image starting directly with an 8-byte `.marker`
+/// followed by `Reset` (no 192-byte Cortex-M0 vector table).
+#[macro_export]
+macro_rules! boot_app_image {
+    (marker = $marker:expr, entry = $entry:path $(,)?) => {
+        #[used]
+        #[unsafe(link_section = ".marker")]
+        static __HK32_MARKER: [u8; 8] = *$marker;
+
+        #[unsafe(no_mangle)]
+        extern "C" fn Halt() -> ! {
+            $crate::hal::system::halt()
+        }
+
+        #[doc(hidden)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn Reset() -> ! {
+            $entry()
+        }
+
+        $crate::__hk32_eabi_runtime!(halt = Halt);
+    };
+}
+
+/// Emit a Stage-1 bootloader / Slot B image starting with a 16-byte `.bl_header`
+/// (`magic`, `entry_pc`, `body_len=0`, `bl_version`, `app_start_page`, `fnv32=0`)
+/// stamped by `lcm-flash` after linking.
+#[macro_export]
+macro_rules! boot_bl_image {
+    (
+        magic = $magic:expr,
+        bl_version = $ver:expr,
+        app_start_page = $app_page:expr,
+        entry = $entry:path $(,)?
+    ) => {
+        #[repr(C)]
+        struct __Hk32BlHeader {
+            magic: [u8; 4],
+            entry_pc: unsafe extern "C" fn() -> !,
+            body_len: u16,
+            bl_version: u8,
+            app_start_page: u8,
+            fnv32: u32,
+        }
+
+        // SAFETY: linker places this 16-byte header at offset 0 (`__HK32_BL_HEADER`).
+        #[used]
+        #[unsafe(link_section = ".bl_header")]
+        static __HK32_BL_HEADER: __Hk32BlHeader = __Hk32BlHeader {
+            magic: *$magic,
+            entry_pc: Reset,
+            body_len: 0,
+            bl_version: $ver,
+            app_start_page: $app_page,
+            fnv32: 0,
+        };
+
+        #[unsafe(no_mangle)]
+        extern "C" fn Halt() -> ! {
+            $crate::hal::system::halt()
+        }
+
+        #[doc(hidden)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn Reset() -> ! {
+            $entry()
+        }
+
+        $crate::__hk32_eabi_runtime!(halt = Halt);
+    };
+}
+
+/// Emit the HK32F030M Cortex-M0 vector table (`.vectors`), 8-byte image marker
+/// (`.marker`), `Halt` exception handler, `#[panic_handler]`, compact ARM EABI
+/// memory helpers, and `Reset` entrypoint.
+///
+/// The linker script (`lcm.ld`) places `.vectors` (192 bytes) followed
+/// immediately by `.marker` (8 bytes), matching `lcm-flash`'s image format.
+///
+/// `Reset` performs no `.data`/`.bss` initialization and jumps directly to
+/// `$entry`; linked images must enforce `SIZEOF(.data) == 0 && SIZEOF(.bss) == 0`.
+#[macro_export]
+macro_rules! boot_image {
+    (marker = $marker:expr, entry = $entry:path $(,)?) => {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        union __Hk32Vector {
+            sp: u32,
+            handler: unsafe extern "C" fn() -> !,
+        }
+
+        // SAFETY: linker places these 48 words at the start of the image.
+        #[used]
+        #[unsafe(link_section = ".vectors")]
+        static __HK32_VECTORS: [__Hk32Vector; 48] = {
+            const {
+                assert!(
+                    core::mem::size_of::<[__Hk32Vector; 48]>() == $crate::VECTORS_LEN,
+                    "vector table size must match VECTORS_LEN"
+                );
+            }
+            let mut table = [__Hk32Vector { handler: Halt }; 48];
+            table[0] = __Hk32Vector {
+                sp: $crate::INITIAL_MSP,
+            };
+            table[1] = __Hk32Vector { handler: Reset };
+            table
+        };
+
+        // SAFETY: packaging tool verifies this 8-byte marker right after `.vectors`.
+        #[used]
+        #[unsafe(link_section = ".marker")]
+        static __HK32_MARKER: [u8; 8] = *$marker;
+
+        // SAFETY: unique vector target of this name in the linked binary.
+        #[unsafe(no_mangle)]
+        extern "C" fn Halt() -> ! {
+            $crate::hal::system::halt()
+        }
+
+        // SAFETY: unique reset entry symbol referenced by `lcm.ld` (`ENTRY(Reset)`).
+        #[doc(hidden)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn Reset() -> ! {
+            $entry()
+        }
+
+        $crate::__hk32_eabi_runtime!(halt = Halt);
+    };
+}
+
+/// Emit the 2-page Stage-0 shim image with the 16-word Cortex-M0 core exception table
+/// (`.vectors`, 64 bytes: MSP, Reset, NMI, HardFault, SVCall, PendSV, SysTick), 8-byte
+/// `.marker`, `Halt`, `Reset`, and compact EABI runtime.
+#[macro_export]
+macro_rules! boot_shim_image {
+    (marker = $marker:expr, entry = $entry:path $(,)?) => {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        union __Hk32Vector {
+            sp: u32,
+            handler: unsafe extern "C" fn() -> !,
+        }
+
+        // SAFETY: linker places these 16 core exception words at the start of flash.
+        #[used]
+        #[unsafe(link_section = ".vectors")]
+        static __HK32_VECTORS: [__Hk32Vector; 16] = {
+            const {
+                assert!(
+                    core::mem::size_of::<[__Hk32Vector; 16]>() == $crate::SHIM_VECTORS_LEN,
+                    "shim vector table size must match SHIM_VECTORS_LEN"
+                );
+            }
+            let mut table = [__Hk32Vector { handler: Halt }; 16];
+            table[0] = __Hk32Vector {
+                sp: $crate::INITIAL_MSP,
+            };
+            table[1] = __Hk32Vector { handler: Reset };
+            table
+        };
+
+        // SAFETY: packaging tool verifies this 8-byte marker right after `.vectors`.
+        #[used]
+        #[unsafe(link_section = ".marker")]
+        static __HK32_MARKER: [u8; 8] = *$marker;
+
+        // SAFETY: unique vector target of this name in the linked binary.
+        #[unsafe(no_mangle)]
+        extern "C" fn Halt() -> ! {
+            $crate::hal::system::halt()
+        }
+
+        // SAFETY: unique reset entry symbol referenced by `lcm-shim.ld` (`ENTRY(Reset)`).
+        #[doc(hidden)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn Reset() -> ! {
+            $entry()
+        }
+
+        $crate::__hk32_eabi_runtime!(halt = Halt);
     };
 }

@@ -51,20 +51,20 @@ TestCase {
     }
     function firmware(appVersion) {
         if (appVersion === undefined) appVersion = 19
-        var file = new Uint8Array(13824)
+        var file = new Uint8Array(14336)
         var view = new DataView(file.buffer)
-        var base = 0x08000a00
-        view.setUint32(0, 0x20000800, true)
-        for (var i = 4; i < 192; i += 4) view.setUint32(i, base + 201, true)
-        file.set([80,86,65,80,80,48,48,51], 192)
-        var manifest = 13696
-        file.set([80,86,65,80,80,48,48,51], manifest)
+        var base = 0x08000800
+        file.set([80,86,65,80,80,48,48,52], 0)
+        file.set([0xfe, 0xe7], 8)
+        var manifest = 14208
+        file.set([80,86,65,80,80,48,48,52], manifest)
         view.setUint32(manifest + 8, base, true)
         view.setUint32(manifest + 12, appVersion, true)
         view.setUint32(manifest + 16, 256, true)
-        var sum = ui.crc(file, manifest, manifest + 20, 0)
+        view.setUint32(manifest + 20, base + 9, true)
+        var sum = ui.crc(file, manifest, manifest + 24, 0)
         sum = ui.crc(file, 0, manifest, sum)
-        view.setUint16(13822, sum, false)
+        view.setUint16(14334, sum, false)
         return file
     }
     function choose(file) {
@@ -104,7 +104,7 @@ TestCase {
         verify(!warning.visible)
         sample(13000, 0, [])
         verify(warning.visible)
-        sample(13750, 1, [2,11,36,245,80,86,3,0,107,6,0,0,0,0,0,3])
+        sample(13750, 1, [2,11,36,245,80,86,3,0,111,6,0,0,0,0,0,3])
         verify(!warning.visible)
         compare(VescIf.sent.length, 0)
         visible = false
@@ -120,7 +120,7 @@ TestCase {
         reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         compare(Array.from(request(0x30)), [0x30])
         reply([0x30, 0])
-        for (var i = 0; i < 108; ++i) {
+        for (var i = 0; i < 112; ++i) {
             var packet = request(0x31)
             compare(packet.length, 130)
             compare(packet[1], i)
@@ -140,23 +140,23 @@ TestCase {
         reply([0x33, 3, 12, 7, 5, 0, 0, 0, 0, 0, 0, 0])
         compare(ui.phase, "waiting")
         compare(Array.from(request(0x33)), [0x33])
-        reply([0x33, 4, 108, 107, 5, 0, 0, 0, 19, 0, 0, 0])
+        reply([0x33, 4, 112, 111, 5, 0, 0, 0, 19, 0, 0, 0])
         compare(ui.phase, "idle")
         verify(ui.writeConfirmed)
         compare(ui.lastCommit, "v19")
     }
     function test_updatePhysicalRecoveryFromReadyAndErrors() {
-        // Invalid image missing PVAPP003 body marker must be rejected.
+        // Invalid image missing PVAPP004 body marker must be rejected.
         var bad = firmware()
-        bad[192] = 0
-        var sum = ui.crc(bad, 13696, 13716, 0)
-        sum = ui.crc(bad, 0, 13696, sum)
-        new DataView(bad.buffer).setUint16(13822, sum, false)
+        bad[0] = 0
+        var sum = ui.crc(bad, 14208, 14232, 0)
+        sum = ui.crc(bad, 0, 14208, sum)
+        new DataView(bad.buffer).setUint16(14334, sum, false)
         choose(bad)
         compare(ui.image, null)
         verify(ui.fileError.indexOf(".lcm") >= 0)
 
-        var loader = [2,11,36,245,80,86,3,0,107,1,0,0,0]
+        var loader = [2,11,36,245,80,86,3,0,111,1,0,0,0]
         var lcrc = ui.crc(loader, 2, loader.length, 0)
         loader = loader.concat([lcrc >> 8, lcrc & 255, 3])
         ui.statusReply(new Uint8Array(status(1, poll)), 1000)
@@ -170,22 +170,22 @@ TestCase {
         ui.startUpload()
         request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x30); reply([0x30, 0])
-        for (var i = 0; i < 108; ++i) { request(0x31); reply([0x31, i]) }
+        for (var i = 0; i < 112; ++i) { request(0x31); reply([0x31, i]) }
         request(0x32); reply([0x32, 0])
         request(0x33); reply([0x33, 3, 42, 41, 1, 0, 0, 0, 0, 0, 0, 0])
         compare(ui.phase, "waiting")
-        request(0x33); reply([0x33, 4, 108, 107, 1, 0, 0, 0, 19, 0, 0, 0])
+        request(0x33); reply([0x33, 4, 112, 111, 1, 0, 0, 0, 19, 0, 0, 0])
         compare(ui.phase, "idle")
         verify(ui.writeConfirmed)
         compare(ui.lastCommit, "v19")
 
-        // Done with < 108 pages must fail instead of claiming success.
+        // Done with < 112 pages must fail instead of claiming success.
         choose(firmware())
         ui.confirming = true
         ui.startUpload()
         request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x30); reply([0x30, 0])
-        for (var j = 0; j < 108; ++j) { request(0x31); reply([0x31, j]) }
+        for (var j = 0; j < 112; ++j) { request(0x31); reply([0x31, j]) }
         request(0x32); reply([0x32, 0])
         request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x34); reply([0x34, 0])
@@ -200,7 +200,7 @@ TestCase {
         ui.startUpload()
         request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x30); reply([0x30, 0])
-        for (var k = 0; k < 108; ++k) { request(0x31); reply([0x31, k]) }
+        for (var k = 0; k < 112; ++k) { request(0x31); reply([0x31, k]) }
         request(0x32); reply([0x32, 0])
         request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x34); reply([0x34, 0])
@@ -213,7 +213,7 @@ TestCase {
         ui.startUpload()
         request(0x33); reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x30); reply([0x30, 0])
-        for (var m = 0; m < 108; ++m) { request(0x31); reply([0x31, m]) }
+        for (var m = 0; m < 112; ++m) { request(0x31); reply([0x31, m]) }
         request(0x32); reply([0x32, 0])
         request(0x33); reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x34); reply([0x34, 0])
@@ -253,7 +253,7 @@ TestCase {
         compare(ui.phase, "waiting")
         verify(ui.watchingExisting)
         request(0x33)
-        reply([0x33, 4, 108, 107, 1, 0, 0, 0, 21, 0, 0, 0])
+        reply([0x33, 4, 112, 111, 1, 0, 0, 0, 21, 0, 0, 0])
         compare(ui.phase, "idle")
         compare(ui.lastCommit, "v21")
         verify(!ui.writeConfirmed)
@@ -336,7 +336,7 @@ TestCase {
         ui.deadline = Date.now() + 5000
         ui.version = 19
         request(0x33)
-        reply([0x33, 4, 108, 107, 1, 0, 0, 0, 18, 0, 0, 0])
+        reply([0x33, 4, 112, 111, 1, 0, 0, 0, 18, 0, 0, 0])
         verify(ui.failed && !ui.writeConfirmed)
     }
 
@@ -384,9 +384,9 @@ TestCase {
         ui.retryAfter = Date.now()
         request(0x33); reply(armed)
         request(0x34); reply([0x34, 0])
-        request(0x33); reply([0x33, 3, 1, 107, 1, 0, 0, 0, 0, 0, 0, 0])
+        request(0x33); reply([0x33, 3, 1, 111, 1, 0, 0, 0, 0, 0, 0, 0])
         ui.retryAfter = Date.now()
-        request(0x33); reply([0x33, 4, 108, 106, 1, 0, 0, 0, 2, 0, 0, 0])
+        request(0x33); reply([0x33, 4, 112, 110, 1, 0, 0, 0, 2, 0, 0, 0])
         verify(ui.writeConfirmed)
         compare(VescIf.sent.length, 0)
     }
@@ -418,7 +418,7 @@ TestCase {
         request(0x34); reply([0x34, 0])
         compare(ui.restartsLeft, ui.maxRestarts - 2)
         request(0x33); reply([0x33, 3, 7, 5, 1, 0, 0, 0, 0, 0, 0, 0])
-        request(0x33); reply([0x33, 4, 108, 106, 1, 0, 0, 0, 2, 0, 0, 0])
+        request(0x33); reply([0x33, 4, 112, 110, 1, 0, 0, 0, 2, 0, 0, 0])
         verify(ui.writeConfirmed)
     }
     function test_watchNeverRestartsAnExistingSession() {
@@ -463,7 +463,7 @@ TestCase {
         compare(Array.from(request(0x34)), [0x34])
         reply([0x34, 0])
         compare(Array.from(request(0x33)), [0x33])
-        reply([0x33, 4, 108, 107, 1, 0, 0, 0, 1, 0, 0, 0])
+        reply([0x33, 4, 112, 111, 1, 0, 0, 0, 1, 0, 0, 0])
         compare(ui.phase, "idle")
         verify(ui.writeConfirmed)
         compare(ui.lastCommit, "v1")
@@ -503,9 +503,9 @@ TestCase {
         wait(60)
         verify(hero.rideLoaded && hero.rideRunning)
 
-        // Match receive()'s exact assignment order: updateState=4 before pagesSent=108 & writeConfirmed=true.
+        // Match receive()'s exact assignment order: updateState=4 before pagesSent=112 & writeConfirmed=true.
         ui.updateState = 4
-        ui.pagesSent = 108
+        ui.pagesSent = 112
         ui.writeConfirmed = true
         ui.phase = "idle"
         verify(hero.rideLoaded && hero.finishMode)
@@ -903,7 +903,7 @@ TestCase {
         compare(Array.from(request(0x33)), [0x33])
         reply([0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
         request(0x34); reply([0x34, 0])
-        request(0x33); reply([0x33, 4, 108, 107, 1, 0, 0, 0, 2, 0, 0, 0])
+        request(0x33); reply([0x33, 4, 112, 111, 1, 0, 0, 0, 2, 0, 0, 0])
         verify(ui.writeConfirmed)
         compare(ui.lastCommit, "v0.0.2")
         compare(statusLabel.text, "Installed v0.0.2")
@@ -930,7 +930,7 @@ TestCase {
         ui.phase = "waiting"
         ui.deadline = Date.now() + 5000
         request(0x33)
-        reply([0x33, 4, 108, 107, 1, 0, 0, 0, 1, 0, 0, 0])
+        reply([0x33, 4, 112, 111, 1, 0, 0, 0, 1, 0, 0, 0])
         verify(ui.failed && !ui.writeConfirmed)
 
         // Other IDs keep their existing formatting.
@@ -1197,7 +1197,7 @@ TestCase {
         ui.writeConfirmed = true
         ui.lastCommit = "v0.0.2"
         ui.updateState = 4
-        ui.pagesSent = 108
+        ui.pagesSent = 112
         ui.enterDemo()
         verify(ui.demoMode)
         ui.exitDemo()
@@ -1455,7 +1455,7 @@ TestCase {
         request(0x34); reply([0x34, 0])
         request(0x33); reply([0x33, 3, 54, 53, 1, 0, 0, 0, 0, 0, 0, 0])
         tryVerify(function() { return hero.rideLoaded })
-        request(0x33); reply([0x33, 4, 108, 107, 1, 0, 0, 0, 2, 0, 0, 0])
+        request(0x33); reply([0x33, 4, 112, 111, 1, 0, 0, 0, 2, 0, 0, 0])
         verify(ui.writeConfirmed && !ui.failed && !ui.busy && hero.rideLoaded && hero.finishMode)
 
         // Post-install idle status poll timeout must not set failed or tear down the hero.

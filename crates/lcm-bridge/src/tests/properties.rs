@@ -41,7 +41,7 @@ fn valid_bridge_commands() -> impl Strategy<Value = (std::vec::Vec<u8>, usize)> 
         Just((std::vec![CMD_SETTINGS_SET, 1, 2], 3)),
         Just((std::vec![CMD_SETTINGS_POLL], 14)),
         Just((std::vec![CMD_SETTINGS_CANCEL], 2)),
-        (0_u8..108, any::<u8>()).prop_map(|(page, fill)| {
+        (0_u8..lcm_protocol::update::APP_PAGES_U8, any::<u8>()).prop_map(|(page, fill)| {
             let mut pkt = std::vec![CMD_UPDATE_PAGE, page];
             pkt.resize(2 + PAGE_SIZE, fill);
             (pkt, 2)

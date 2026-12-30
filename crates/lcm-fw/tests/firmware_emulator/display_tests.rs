@@ -8,9 +8,9 @@ use std::collections::HashSet;
 
 #[test]
 fn every_effect_drives_the_bar_and_fits_the_stack() {
-    let (bootloader, app) = build_firmware();
-    let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
-    let flash = build_flash_image(&bootloader, &image);
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
     for id in 0..Effect::COUNT {
         let effect = Effect::from_wire_id(id).unwrap();
         let prefs = Preferences {
@@ -55,9 +55,9 @@ fn every_effect_drives_the_bar_and_fits_the_stack() {
 
 #[test]
 fn menu_walk_drives_the_bar_and_fits_the_stack() {
-    let (bootloader, app) = build_firmware();
-    let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
-    let flash = build_flash_image(&bootloader, &image);
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
     let mut prefs = Preferences {
         headlight_preset: HeadlightPreset::Medium,
         personal_color_hue: 73,
@@ -95,9 +95,9 @@ fn menu_walk_drives_the_bar_and_fits_the_stack() {
 
 #[test]
 fn uart_reply_and_imu_timeout_share_the_same_frame_period() {
-    let (bootloader, app) = build_firmware();
-    let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
-    let flash = build_flash_image(&bootloader, &image);
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
     // Refloat replies, cmd 51 battery reply, and unanswered IMU request all share exact 76 ms period.
     let res = run_unicorn(&flash, EmuConfig::adv2_cold_boot());
     assert_app_running_cleanly(&res);

@@ -43,12 +43,10 @@ impl Storage for Flash {
 }
 
 fn body() -> [u8; 208] {
-    // The bootloader requires INITIAL_MSP, PVAPP003 marker at offset 192,
-    // and an odd reset vector into the body after the marker.
+    // The bootloader requires the PVAPP004 marker at offset 0 and valid entry_pc.
     let mut body = [0xff; 208];
-    body[..4].copy_from_slice(&0x2000_0800_u32.to_le_bytes());
-    body[4..8].copy_from_slice(&(update::APP_BASE + 201).to_le_bytes());
-    body[192..200].copy_from_slice(update::APP_MARKER);
+    body[..update::APP_MARKER_LEN].copy_from_slice(update::APP_MARKER);
+    body[update::APP_CODE_OFFSET..update::APP_CODE_OFFSET + 2].copy_from_slice(&[0xfe, 0xe7]);
     body
 }
 
@@ -91,9 +89,9 @@ fn install(bridge: &mut StagedImage, flash: &mut Flash, mut transfer: Installer)
 
 #[test]
 fn staging_constants_match_update_wire_and_flash_layout() {
-    assert_eq!(APP_SLOT_SIZE, 13_824);
+    assert_eq!(APP_SLOT_SIZE, 14_336);
     assert_eq!(PAGE_SIZE, 128);
-    assert_eq!(usize::from(APP_PAGES_U8), 108);
+    assert_eq!(usize::from(APP_PAGES_U8), 112);
     assert_eq!(FRAME_PREFIX, [36, 0xf5, b'P', b'V', 3]);
     assert_eq!(REQUEST_LEN, 16);
     assert_eq!(RESPONSE_LEN, 144);
@@ -214,7 +212,7 @@ fn in_place_initialization_reports_exact_buffer_and_metadata_sizes() {
     println!(
         "StagedImage size: {staging_size} bytes; image: {image_size} bytes; metadata overhead: {metadata_size} bytes"
     );
-    assert_eq!(image_size, 13_824);
+    assert_eq!(image_size, 14_336);
     assert!(metadata_size <= 48);
     assert_eq!(staging.armed_generation(), None);
 }
@@ -230,9 +228,8 @@ mod prop_tests {
         for (i, slot) in body[208..].iter_mut().enumerate() {
             *slot = fill ^ salt.wrapping_add(u8::try_from(i).unwrap_or(0));
         }
-        body[..4].copy_from_slice(&0x2000_0800_u32.to_le_bytes());
-        body[4..8].copy_from_slice(&(update::APP_BASE + 201).to_le_bytes());
-        body[192..200].copy_from_slice(update::APP_MARKER);
+        body[..update::APP_MARKER_LEN].copy_from_slice(update::APP_MARKER);
+        body[update::APP_CODE_OFFSET..update::APP_CODE_OFFSET + 2].copy_from_slice(&[0xfe, 0xe7]);
         body
     }
 

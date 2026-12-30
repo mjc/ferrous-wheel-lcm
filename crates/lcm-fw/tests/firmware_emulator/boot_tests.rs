@@ -3,9 +3,9 @@ use super::*;
 
 #[test]
 fn unicorn_cold_boot_boots_app_and_measures_stack() {
-    let (bootloader, app) = build_firmware();
-    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package v1");
-    let flash = build_flash_image(&bootloader, &app_v1);
+    let bins = build_firmware();
+    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package v1");
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
 
     let res = run_unicorn(&flash, EmuConfig::cold_boot());
     assert_app_running_cleanly(&res);
@@ -19,8 +19,8 @@ fn unicorn_cold_boot_boots_app_and_measures_stack() {
 
     println!(
         "[unicorn_cold_boot] binaries: bootloader={} B, app={} B | Bootloader: .ramcode={} B, stack={} B / {SRAM_BYTES} B (free={} B) | App: stack={} B / {SRAM_BYTES} B (free={} B) | polls={}, iwdg_pets={}, adc_reads={}, ws2812_writes={}",
-        bootloader.len(),
-        app.len(),
+        bins.bootloader.len(),
+        bins.app.len(),
         res.ramcode_bytes,
         res.bootloader_stack_bytes,
         SRAM_BYTES - res.ramcode_bytes - res.bootloader_stack_bytes,
@@ -35,10 +35,10 @@ fn unicorn_cold_boot_boots_app_and_measures_stack() {
 
 #[test]
 fn unicorn_bootloader_watchdog_crash_recovers_and_allows_downgrade() {
-    let (bootloader, app) = build_firmware();
-    let app_v5 = package_app(ImageVersion::try_new(5).unwrap(), &app).expect("package v5");
-    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &app).expect("package v2");
-    let flash_v5 = build_flash_image(&bootloader, &app_v5);
+    let bins = build_firmware();
+    let app_v5 = package_app(ImageVersion::try_new(5).unwrap(), &bins.app).expect("package v5");
+    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).expect("package v2");
+    let flash_v5 = build_flash_image(&bins.shim, &bins.bootloader, &app_v5);
 
     // Run 1: IWDGRSTF with valid v5 and NO bridge -> brief recovery poll, then boot v5 (NEVER drop PA2!).
     let mut cfg_no_bridge = EmuConfig::cold_boot();
@@ -57,7 +57,8 @@ fn unicorn_bootloader_watchdog_crash_recovers_and_allows_downgrade() {
 
     // Run 1b: IWDGRSTF with NO valid app and NO bridge -> full recovery window, then safe power_off().
     let mut flash_blank = [0xffu8; FLASH_SIZE];
-    flash_blank[..bootloader.len()].copy_from_slice(&bootloader);
+    flash_blank[..bins.shim.len()].copy_from_slice(&bins.shim);
+    flash_blank[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()].copy_from_slice(&bins.bootloader);
     let mut cfg_blank = EmuConfig::cold_boot();
     cfg_blank.reset_csr = rcc::CSR_IWDGRSTF;
     cfg_blank.hold_ms = 0;
@@ -88,7 +89,10 @@ fn unicorn_bootloader_watchdog_crash_recovers_and_allows_downgrade() {
         verify_app(res2.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
         Some(ImageVersion::try_new(2).unwrap())
     );
-    assert_eq!(&res2.flash[..bootloader.len()], bootloader.as_slice());
+    assert_eq!(
+        &res2.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
+        bins.bootloader.as_slice()
+    );
 
     println!(
         "[unicorn_bootloader_watchdog_downgrade] v5->v2 recovery: .ramcode={} B, recovery_stack={} B / {SRAM_BYTES} B (free={} B), app_stack={} B / {SRAM_BYTES} B | erases={}, halfwords={}, confirms={:?}",
@@ -104,11 +108,11 @@ fn unicorn_bootloader_watchdog_crash_recovers_and_allows_downgrade() {
 
 #[test]
 fn unicorn_bootloader_4s_hold_and_enter_ota_soft_reset_upgrade() {
-    let (bootloader, app) = build_firmware();
-    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package v1");
-    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &app).expect("package v2");
-    let app_v3 = package_app(ImageVersion::try_new(3).unwrap(), &app).expect("package v3");
-    let flash_v1 = build_flash_image(&bootloader, &app_v1);
+    let bins = build_firmware();
+    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package v1");
+    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).expect("package v2");
+    let app_v3 = package_app(ImageVersion::try_new(3).unwrap(), &bins.app).expect("package v3");
+    let flash_v1 = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
 
     // Run 1: Cold boot with 4,000 ms button hold -> upgrades v1 -> v2, commits & boots v2.
     let mut cfg_hold = EmuConfig::cold_boot();
@@ -142,6 +146,10 @@ fn unicorn_bootloader_4s_hold_and_enter_ota_soft_reset_upgrade() {
     cfg_soft_reset.sender_image = Some(app_v3);
     let res2b = run_unicorn(&res2a.flash, cfg_soft_reset);
     assert_app_running_cleanly(&res2b);
+    assert!(
+        res2b.shim_pa2_latched_after_ahb_sync,
+        "lcm-shim warm reset must sync RCC_AHBENR before latching PA2 HIGH"
+    );
     assert_eq!(res2b.confirms, vec![3, 3, 3]);
     assert_eq!(
         verify_app(res2b.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
@@ -159,10 +167,10 @@ fn unicorn_bootloader_4s_hold_and_enter_ota_soft_reset_upgrade() {
 
 #[test]
 fn unicorn_bootloader_interrupted_update_every_erase_program_and_manifest_boundary() {
-    let (bootloader, app) = build_firmware();
-    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package v1");
-    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &app).expect("package v2");
-    let flash_v1 = build_flash_image(&bootloader, &app_v1);
+    let bins = build_firmware();
+    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package v1");
+    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).expect("package v2");
+    let flash_v1 = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
     let commit_replace = usize::from(BODY_PAGES) + 1; // Manifest follows the body.
 
     // Collect every Unicorn power-cut boundary:
@@ -193,7 +201,7 @@ fn unicorn_bootloader_interrupted_update_every_erase_program_and_manifest_bounda
         },
         FlashCut::Program {
             replace: commit_replace,
-            halfwords: 10,
+            halfwords: 12,
         },
         FlashCut::Program {
             replace: commit_replace,
@@ -239,7 +247,10 @@ fn unicorn_bootloader_interrupted_update_every_erase_program_and_manifest_bounda
         assert!(res.cut_hit, "Unicorn power cut was not reached: {cut:?}");
         assert_eq!(res.stop_reason, Some(StopReason::PowerCut));
         assert!(!res.app_entered);
-        assert_eq!(&res.flash[..bootloader.len()], bootloader.as_slice());
+        assert_eq!(
+            &res.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
+            bins.bootloader.as_slice()
+        );
 
         let slot: &[u8; APP_SLOT_SIZE] = res.flash[BOOTLOADER_SIZE..].try_into().unwrap();
         assert_eq!(
@@ -252,13 +263,13 @@ fn unicorn_bootloader_interrupted_update_every_erase_program_and_manifest_bounda
         if cut
             == (FlashCut::Program {
                 replace: commit_replace,
-                halfwords: 10,
+                halfwords: 12,
             })
         {
             assert_eq!(
-                &res.flash[manifest_off..manifest_off + 20],
-                &app_v2[APP_BODY_SIZE..APP_BODY_SIZE + 20],
-                "manifest fields must be written at halfword 10 cut"
+                &res.flash[manifest_off..manifest_off + 24],
+                &app_v2[APP_BODY_SIZE..APP_BODY_SIZE + 24],
+                "manifest fields must be written at halfword 12 cut"
             );
             assert_eq!(
                 &res.flash[manifest_off + PAGE_SIZE - 2..manifest_off + PAGE_SIZE],
@@ -320,10 +331,10 @@ fn unicorn_bootloader_interrupted_update_every_erase_program_and_manifest_bounda
 
 #[test]
 fn unicorn_universal_cold_boot_wakes_without_button_press_and_latches_adv2_pd2() {
-    let (bootloader, app) = build_firmware();
-    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package v1");
-    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &app).expect("package v2");
-    let flash = build_flash_image(&bootloader, &app_v1);
+    let bins = build_firmware();
+    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package v1");
+    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).expect("package v2");
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
 
     // Universal bootloader wakes after 500 ms settle without button press, and ADV2 PD2 >= 3.0 V
     // self-latches `active_low_charge_sense` into persistent EEPROM.
@@ -359,10 +370,10 @@ fn unicorn_universal_cold_boot_wakes_without_button_press_and_latches_adv2_pd2()
 
 #[test]
 fn unicorn_bootloader_universal_blank_flash_and_parked_re_ota() {
-    let (bootloader, app) = build_firmware();
-    let flash = build_flash_image(&bootloader, &[0xff; APP_SLOT_SIZE]);
-    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package v1");
-    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &app).expect("package v2");
+    let bins = build_firmware();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package v1");
+    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).expect("package v2");
     let mut cfg_v1 = EmuConfig::adv2_cold_boot();
     cfg_v1.reset_csr = rcc::CSR_SFTRSTF;
     cfg_v1.hold_ms = 0;
@@ -403,16 +414,16 @@ fn unicorn_bootloader_universal_blank_flash_and_parked_re_ota() {
 
 #[test]
 fn unicorn_pc5_stays_floating_input_on_boot_and_power_off() {
-    let (bootloader, app) = build_firmware();
+    let bins = build_firmware();
     // Cold boot into valid app.
-    let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
-    let flash = build_flash_image(&bootloader, &image);
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
     let boot_res = run_unicorn(&flash, EmuConfig::cold_boot());
     assert_app_running_cleanly(&boot_res);
     assert_eq!(boot_res.pc5_reset_count, 0);
 
     // Blank app slot after IWDGRSTF -> recovery timeout -> power_off().
-    let flash_blank = build_flash_image(&bootloader, &[0xff; APP_SLOT_SIZE]);
+    let flash_blank = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
     let mut off_cfg = EmuConfig::cold_boot();
     off_cfg.reset_csr = rcc::CSR_IWDGRSTF;
     off_cfg.hold_ms = 0;
@@ -426,9 +437,9 @@ fn unicorn_pc5_stays_floating_input_on_boot_and_power_off() {
 
 #[test]
 fn unicorn_click_persists_both_preferences_and_reboot_only_programs_changes() {
-    let (bootloader, app) = build_firmware();
-    let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
-    let flash = build_flash_image(&bootloader, &image);
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
     let mut eeprom = [0xff; EEPROM_BYTES];
 
     // Exact v2 records (duty_alert_pct = 70%), including big-endian CRC, independent of the encoder.
@@ -459,4 +470,206 @@ fn unicorn_click_persists_both_preferences_and_reboot_only_programs_changes() {
         assert_eq!(result.flash, flash);
         eeprom = result.eeprom;
     }
+}
+
+#[test]
+fn unicorn_shim_zero_brick_power_cut_matrix() {
+    let bins = build_firmware();
+    let updater_slot =
+        package_app(ImageVersion::try_new(99).unwrap(), &bins.updater).expect("package updater");
+    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package app");
+
+    let updater_cfg = |cut: Option<FlashCut>| EmuConfig {
+        reset_csr: 0,
+        wrpr: u32::MAX,
+        hold_ms: 0,
+        allow_flash_writes: true,
+        writable_flash_range: BL_BASE as u64..ROM + FLASH_SIZE as u64,
+        allow_slot_b_standalone: true,
+        cut,
+        stop_after_refloat_polls: None,
+        max_insns: 80_000_000,
+        ..EmuConfig::cold_boot()
+    };
+
+    // Case 1: Slot A is completely erased (0xFF), only Slot B (FWB2) is present.
+    // `lcm-shim` must boot Slot B, install Slot A, erase manifest + Slot B header, and reset.
+    let erased_slot_a = build_flash_image(&bins.shim, &[0xff; BL_SIZE], &updater_slot);
+    let clean = run_unicorn(&erased_slot_a, updater_cfg(None));
+    assert_eq!(clean.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(&clean.flash[..bins.shim.len()], bins.shim.as_slice());
+    assert_eq!(
+        &clean.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
+        bins.bootloader.as_slice()
+    );
+    assert!(
+        verify_bl_slot(
+            &clean.flash[SHIM_SIZE..SHIM_SIZE + BL_SIZE],
+            BL_SLOT_A_MAGIC,
+            BL_BASE,
+            BL_SIZE
+        )
+        .is_some()
+    );
+    assert_eq!(
+        verify_app(clean.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
+        None,
+        "updater must erase manifest before reset"
+    );
+    assert_eq!(
+        verify_bl_slot(
+            &clean.flash[BOOTLOADER_SIZE..BOOTLOADER_SIZE + APP_BODY_SIZE],
+            BL_SLOT_B_MAGIC,
+            SLOT_B_BASE,
+            APP_BODY_SIZE
+        ),
+        None,
+        "updater must erase Slot B FWB2 header before reset"
+    );
+
+    // Rebooting after cleanup must run the newly installed Slot A bootloader -> recovery -> app v1.
+    let mut recover_cfg = EmuConfig::cold_boot();
+    recover_cfg.reset_csr = rcc::CSR_SFTRSTF;
+    recover_cfg.hold_ms = 0;
+    recover_cfg.allow_flash_writes = true;
+    recover_cfg.sender_image = Some(app_v1);
+    let booted = run_unicorn(&clean.flash, recover_cfg);
+    assert_app_running_cleanly(&booted);
+    assert_eq!(booted.confirms, vec![1, 1, 1]);
+
+    // Case 2: Exhaustive power cuts during EVERY single page replace (header invalidate,
+    // all 15 body pages, header commit, and cleanup erases) starting from erased Slot A.
+    let total_replaces = clean.erase_count;
+    assert!(
+        total_replaces >= 16,
+        "expected full Slot A + cleanup writes (got {total_replaces})"
+    );
+
+    let mut cut_count = 0usize;
+    for replace in 0..total_replaces {
+        for cut in [
+            FlashCut::Erase { replace },
+            FlashCut::Program {
+                replace,
+                halfwords: 16,
+            },
+        ] {
+            let torn = run_unicorn(&erased_slot_a, updater_cfg(Some(cut)));
+            assert!(torn.cut_hit, "cut not reached: {cut:?}");
+            assert_eq!(torn.stop_reason, Some(StopReason::PowerCut));
+            assert_eq!(
+                &torn.flash[..bins.shim.len()],
+                bins.shim.as_slice(),
+                "lcm-shim must never be modified at {cut:?}"
+            );
+
+            // Reboot from 0x0800_0000 after power cut: MUST always succeed with zero brick!
+            let resumed = run_unicorn(&torn.flash, updater_cfg(None));
+            if resumed.stop_reason == Some(StopReason::SysResetReq) {
+                assert_eq!(
+                    &resumed.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
+                    bins.bootloader.as_slice(),
+                    "resumed Slot A mismatch after {cut:?}"
+                );
+            } else {
+                // Only valid after Slot A was already fully committed and manifest erased
+                // (so `lcm-shim` booted the NEW valid Slot A bootloader into recovery!).
+                assert_eq!(
+                    &torn.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
+                    bins.bootloader.as_slice(),
+                    "Slot A must already be complete when shim skips Slot B after {cut:?}"
+                );
+            }
+            cut_count += 1;
+        }
+    }
+
+    // Case 3: Valid-but-older Slot A (locked GPIO handoff) launches Slot B `lcm-bl-updater`
+    // and cleanly upgrades Slot A's bl_version from 0 -> 1 without touching locked GPIOA_MODER.
+    let mut older_bl = bins.bootloader.clone();
+    older_bl[12] = 0;
+    seal_bl_image(&mut older_bl, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).expect("seal older BL");
+    let older_flash = build_flash_image(&bins.shim, &older_bl, &updater_slot);
+    let upgraded = run_unicorn(&older_flash, updater_cfg(None));
+    assert_eq!(upgraded.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(
+        &upgraded.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
+        bins.bootloader.as_slice()
+    );
+    assert_eq!(&upgraded.flash[..bins.shim.len()], bins.shim.as_slice());
+
+    println!(
+        "[unicorn_shim_zero_brick] verified {cut_count} power cuts across {total_replaces} flash replaces + locked-GPIO BL handoff — ZERO brick window!"
+    );
+}
+
+#[test]
+fn unicorn_legacy_shim_migrator_end_to_end() {
+    let bins = build_firmware();
+    let root = target_root();
+    let rel = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref())
+        .join("thumbv6m-none-eabi/release");
+    let migrator_slot_path = rel.join("lcm-shim-migrator-v100.lcm");
+    if !migrator_slot_path.exists() {
+        eprintln!(
+            "skipping migrator test: {} missing",
+            migrator_slot_path.display()
+        );
+        return;
+    }
+    let migrator_slot: [u8; APP_SLOT_SIZE] = fs::read(&migrator_slot_path)
+        .expect("read migrator")
+        .try_into()
+        .expect("13824 B migrator slot");
+    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package app");
+
+    // Simulate legacy PVSTG003 bootloader handoff: fake pages 0..20, locked GPIO,
+    // PA2 high, IWDG armed, WRPR unprotected, starting straight at migrator Reset.
+    let mut flash = [0xa5u8; FLASH_SIZE];
+    flash[BOOTLOADER_SIZE..].copy_from_slice(&migrator_slot);
+    // Put a minimal valid reset vector at 0x0800_0000 pointing to migrator's Reset
+    // so run_unicorn enters migrator directly with locked-like conditions.
+    let mig_reset = u32::from_le_bytes(migrator_slot[4..8].try_into().unwrap());
+    flash[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
+    flash[4..8].copy_from_slice(&mig_reset.to_le_bytes());
+
+    let cfg = EmuConfig {
+        reset_csr: 0,
+        wrpr: u32::MAX,
+        hold_ms: 0,
+        allow_flash_writes: true,
+        allow_slot_b_standalone: true,
+        writable_flash_range: ROM..ROM + FLASH_SIZE as u64,
+        stop_after_refloat_polls: None,
+        iwdg_already_armed: true,
+        max_insns: 80_000_000,
+        ..EmuConfig::cold_boot()
+    };
+    let migrated = run_unicorn(&flash, cfg);
+    assert_eq!(migrated.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(&migrated.flash[..bins.shim.len()], bins.shim.as_slice());
+    assert_eq!(
+        &migrated.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
+        bins.bootloader.as_slice()
+    );
+    assert_eq!(
+        verify_app(migrated.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
+        None,
+        "page 127 manifest must be erased after migration"
+    );
+
+    // Now reboot from 0x0800_0000: `lcm-shim` boots `lcm-bootloader` (FWBL),
+    // which sees erased manifest and installs PVAPP004 `lcm-app` v1 cleanly!
+    let mut recover = EmuConfig::cold_boot();
+    recover.reset_csr = rcc::CSR_SFTRSTF;
+    recover.hold_ms = 0;
+    recover.allow_flash_writes = true;
+    recover.sender_image = Some(app_v1);
+    let booted = run_unicorn(&migrated.flash, recover);
+    assert_app_running_cleanly(&booted);
+    assert_eq!(booted.confirms, vec![1, 1, 1]);
+    println!(
+        "[unicorn_legacy_shim_migrator] migrated 20 pages ({} erases, {} halfwords), erased page 127, rebooted into lcm-shim -> FWBL -> PVAPP004 app!",
+        migrated.erase_count, migrated.halfword_writes
+    );
 }
