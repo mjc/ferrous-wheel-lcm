@@ -304,7 +304,25 @@ proptest! {
             prop_assert_eq!(decode_response_payload(&payload), Some(resp));
         } else {
             prop_assert!(!encode_response_into(resp, &mut out));
-            prop_assert_eq!(decode_response_payload(&payload), None);
+            let normalized = SettingsSnapshot {
+                idle_effect: match snap.idle_effect {
+                    25 => 23,
+                    26 => 24,
+                    other => other,
+                },
+                ride_effect: match snap.ride_effect {
+                    25 => 23,
+                    26 => 24,
+                    other => other,
+                },
+                ..snap
+            };
+            let expected = model_is_valid_snapshot(&normalized).then_some(SettingsResponse {
+                seq,
+                status,
+                snapshot: normalized,
+            });
+            prop_assert_eq!(decode_response_payload(&payload), expected);
         }
     }
 
@@ -353,4 +371,35 @@ proptest! {
         let _ = decode_request_frame(&bytes);
         let _ = decode_response_payload(&bytes);
     }
+}
+
+#[test]
+fn legacy_effect_ids_map_eddy_and_weld_on_decode() {
+    let mut payload = [0u8; RESPONSE_PAYLOAD_LEN];
+    payload[..5].copy_from_slice(&FRAME_PREFIX);
+    payload[5] = KIND_RESPONSE;
+    payload[6] = 7;
+    payload[7] = SettingsStatus::Ok.id();
+    payload[8] = GUARD_CAN_WRITE | GUARD_PREFS_SAVED;
+    payload[9] = PREF_FLAGS_MASK;
+    payload[10] = 0;
+    payload[11] = 100;
+    payload[12] = 25;
+    payload[13] = 26;
+    payload[14] = 80;
+    payload[15] = 42;
+
+    let decoded = decode_response_payload(&payload).expect("legacy 25/26 should decode");
+    assert_eq!(decoded.snapshot.idle_effect, 23);
+    assert_eq!(decoded.snapshot.ride_effect, 24);
+    assert_eq!(decoded.snapshot.personal_color_hue, 42);
+
+    let legacy = decode_response_payload(&payload[..LEGACY_RESPONSE_PAYLOAD_LEN])
+        .expect("15-byte legacy 25/26 should decode");
+    assert_eq!(legacy.snapshot.idle_effect, 23);
+    assert_eq!(legacy.snapshot.ride_effect, 24);
+    assert_eq!(legacy.snapshot.personal_color_hue, 0);
+
+    payload[12] = 27;
+    assert_eq!(decode_response_payload(&payload), None);
 }

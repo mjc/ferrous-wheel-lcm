@@ -35,6 +35,14 @@ pub const RESPONSE_FRAME_LEN: usize = RESPONSE_PAYLOAD_LEN + vesc_protocol::SHOR
 pub const HEADLIGHT_PRESET_COUNT: u8 = 4;
 /// Number of status-bar animation effects (`0..=24`).
 pub const EFFECT_COUNT: u8 = 25;
+/// Legacy pre-removal effect count (`0..=26`, accepted on response decode).
+const fn normalize_legacy_effect_id(id: u8) -> u8 {
+    match id {
+        25 => 23, // pre-removal EddyCurrent
+        26 => 24, // pre-removal Weld
+        other => other,
+    }
+}
 /// Bit flag on `SetBarEffect` values selecting transient RAM-only preview (`0x80 | id`).
 pub const BAR_EFFECT_PREVIEW_FLAG: u8 = 0x80;
 /// Sentinel value on `SetBarEffect` clearing any active RAM-only effect/color preview.
@@ -398,8 +406,8 @@ pub fn decode_response_payload(payload: &[u8]) -> Option<SettingsResponse> {
     let pref_flags = reader.read_u8().ok()?;
     let headlight_preset = reader.read_u8().ok()?;
     let headlight_brightness = reader.read_u8().ok()?;
-    let idle_effect = reader.read_u8().ok()?;
-    let ride_effect = reader.read_u8().ok()?;
+    let idle_effect = normalize_legacy_effect_id(reader.read_u8().ok()?);
+    let ride_effect = normalize_legacy_effect_id(reader.read_u8().ok()?);
     let duty_alert_pct = reader.read_u8().ok()?;
     let personal_color_hue = if payload.len() == RESPONSE_PAYLOAD_LEN {
         reader.read_u8().ok()?
