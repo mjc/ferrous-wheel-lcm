@@ -1,9 +1,12 @@
 {pkgs, inputs, config, ...}: let
   armTargets = ["thumbv6m-none-eabi" "thumbv7em-none-eabihf"];
-  # shortcut: wraps prebuilt rust-overlay 1.101.0 because its Cortex-M target
-  # specs set `"frame-pointer": "always"` (ignoring `-C force-frame-pointers=no`)
-  # and ship prebuilt rust-std crates with frame pointers; drop once upstream
-  # switches to may-omit or nixpkgs ships a source rustc at the pinned version.
+  # shortcut: wraps prebuilt rust-overlay 1.101.0 because upstream's arm_none.rs
+  # sets `frame_pointer: FramePointer::Always` (to preserve LR across noreturn
+  # calls for debugging) and `FramePointer::ratchet` is one-way so
+  # `-C force-frame-pointers=no` cannot lower it; prebuilt rust-std also bakes
+  # frame pointers in. Upstream lowered it to NonLeaf in rust-lang/rust
+  # 555a777654 (after 1.101.0), which still keeps frame pointers in non-leaf
+  # functions. Keep the jq assertion so a future bump flags the change.
   armNoFpOverlay = final: prev: let
     rustBase = prev.rust-bin.stable."1.101.0".default.override {
       extensions = ["llvm-tools-preview" "rust-src"];
