@@ -2817,7 +2817,7 @@ Rectangle {
                              && (root.confirming || !!root.fileError || !!root.image || root.writeConfirmed)
                     color: root.fileError ? root.warning : root.writeConfirmed ? root.good : root.secondary
                     text: root.fileError || (root.writeConfirmed ? "Installed " + root.lastCommit
-                          : root.confirming ? "Restart the LCM and install " + root.filename + "? Keep the board parked and powered on."
+                          : root.confirming ? "Press install one more time to continue. Do not power the board off during install."
                           : root.filename)
                     maximumLineCount: root.confirming ? 4 : 2
                     elide: Text.ElideMiddle

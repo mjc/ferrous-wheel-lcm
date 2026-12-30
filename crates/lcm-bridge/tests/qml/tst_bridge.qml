@@ -886,6 +886,7 @@ TestCase {
         compare(installBtn.text, "Install v0.2")
         ui.confirming = true
         compare(confirmBtn.text, "Install v0.2")
+        compare(statusLabel.text, "Press install one more time to continue. Do not power the board off during install.")
         ui.startUpload()
         compare(Array.from(request(0x33)), [0x33])
         reply([0x33, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -916,6 +917,7 @@ TestCase {
         ui.bridgeReady = true
         ui.confirming = true
         compare(confirmBtn.text, "Install v0.2")
+        compare(statusLabel.text, "Press install one more time to continue. Do not power the board off during install.")
         ui.confirming = false
         ui.phase = "waiting"
         ui.deadline = Date.now() + 5000
