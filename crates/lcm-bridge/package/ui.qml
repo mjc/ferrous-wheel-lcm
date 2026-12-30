@@ -677,12 +677,12 @@ Rectangle {
             return
         }
         if (now < nextPoll) return
-        nextPoll = now + (busy ? 200 : 750)
+        nextPoll = now + (busy ? 200 : !live && !showInstallHint ? 150 : 750)
         if (phase === "waiting" || phase === "ready") {
             nextPoll = now + (phase === "waiting" ? 150 : 1000)
             send([cmd.updateStatus])
         } else if (settingsPhase === "polling") {
-            nextPoll = now + 200
+            nextPoll = now + 100
             send([cmd.settingsPoll])
         } else if (!busy && bridgeReady && !embeddedChecked && !image && !confirming) {
             send([cmd.updateEmbedded])
@@ -700,6 +700,8 @@ Rectangle {
             if (busy) finish("Check the bridge and UART connection.", true)
             return
         }
+        var wasBridgeReady = bridgeReady
+        var wasLive = live
         if (!bridgeReady) listeningSince = now
         bridgeReady = true
         var n = u32(b, 10)
@@ -726,6 +728,8 @@ Rectangle {
         }
         live = app && lastApp > 0 && now - lastApp < 1500
         linkState = live ? "LCM connected" : loader && fresh ? "Recovery mode" : "Waiting for LCM"
+        // Advance startup handshake steps on the next timer tick instead of sleeping 750 ms.
+        if (!wasBridgeReady || (!wasLive && live && !settingsAttempted)) nextPoll = 0
     }
     function receive(data) {
         var b = new Uint8Array(data)
@@ -854,7 +858,7 @@ Rectangle {
             if (b[2] !== settingsSeq || b[3] !== settingsOp) return
             var sPhase = b[1]
             if (sPhase === 1 || sPhase === 2) {
-                nextPoll = now + 200
+                nextPoll = now + 100
                 return
             }
             if (sPhase === 5) {
@@ -917,6 +921,7 @@ Rectangle {
                 if (embeddedVersion > 0 && !image && !fileError && !busy) {
                     selectBundle()
                 }
+                nextPoll = 0
                 return
             }
             if (b.length === 2 && b[1] === 0) {

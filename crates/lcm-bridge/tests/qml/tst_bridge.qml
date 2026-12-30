@@ -1550,4 +1550,57 @@ TestCase {
         verify(!ui.failed)
         visible = false
     }
+
+    function test_startupHandshakePollsImmediately() {
+        var t = Date.now()
+        // First status reply marks bridgeReady and advances immediately to updateEmbedded.
+        ui.tick(t)
+        compare(Array.from(VescIf.sent.shift()), [0x01])
+        verify(ui.nextPoll - t <= 200)
+        reply(status(1, poll))
+        verify(ui.bridgeReady && !ui.live)
+        compare(ui.nextPoll, 0)
+
+        // updateEmbedded reply advances immediately to the second status poll.
+        ui.tick(t + 100)
+        compare(Array.from(VescIf.sent.shift()), [0x36])
+        verify(ui.nextPoll - (t + 100) <= 200)
+        reply([0x36, 1, 2, 0, 0, 0])
+        verify(ui.embeddedChecked)
+        compare(ui.nextPoll, 0)
+
+        // Fresh status reply marks live and advances immediately to settingsRead.
+        ui.tick(t + 200)
+        compare(Array.from(VescIf.sent.shift()), [0x01])
+        reply(status(2, poll))
+        verify(ui.live && !ui.settingsAttempted)
+        compare(ui.nextPoll, 0)
+
+        // settingsRead polls at 100 ms intervals instead of 200 ms.
+        ui.tick(t + 300)
+        compare(Array.from(VescIf.sent.shift()), [0x40])
+        reply([0x40, 0, 1])
+        verify(ui.nextPoll - Date.now() <= 100)
+        ui.tick(ui.nextPoll)
+        compare(Array.from(VescIf.sent.shift()), [0x42])
+        reply(settingsPollReply(2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70))
+        verify(ui.nextPoll - Date.now() <= 100)
+        ui.tick(ui.nextPoll)
+        compare(Array.from(VescIf.sent.shift()), [0x42])
+        reply(settingsPollReply(3, 1, 0, 1, 0, 0x87, 0x1f, 0, 100, 2, 5, 70))
+        verify(ui.settingsLoaded)
+
+        // Steady-state idle polls stay at 750 ms; missing LCM backs off after showInstallHint.
+        ui.tick(Date.now())
+        compare(Array.from(VescIf.sent.shift()), [0x01])
+        verify(ui.nextPoll - Date.now() >= 700)
+        reply(status(3, poll))
+        ui.live = false
+        ui.showInstallHint = true
+        ui.nextPoll = 0
+        var t2 = Date.now()
+        ui.tick(t2)
+        compare(Array.from(VescIf.sent.shift()), [0x01])
+        verify(ui.nextPoll - t2 >= 700)
+    }
 }
