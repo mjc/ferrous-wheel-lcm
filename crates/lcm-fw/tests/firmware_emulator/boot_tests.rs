@@ -319,13 +319,14 @@ fn unicorn_bootloader_interrupted_update_every_erase_program_and_manifest_bounda
 }
 
 #[test]
-fn unicorn_adv2_cold_boot_wakes_without_button_press() {
-    let (bootloader, app) = build_adv2_firmware();
+fn unicorn_universal_cold_boot_wakes_without_button_press_and_latches_adv2_pd2() {
+    let (bootloader, app) = build_firmware();
     let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package v1");
     let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &app).expect("package v2");
     let flash = build_flash_image(&bootloader, &app_v1);
 
-    // Production ADV2 (non-bench-ota) cold boot with button released from reset wakes into app.
+    // Universal bootloader wakes after 500 ms settle without button press, and ADV2 PD2 >= 3.0 V
+    // self-latches `active_low_charge_sense` into persistent EEPROM.
     let mut cfg_wake = EmuConfig::adv2_cold_boot();
     cfg_wake.reset_csr = 0;
     cfg_wake.hold_ms = 0;
@@ -335,6 +336,9 @@ fn unicorn_adv2_cold_boot_wakes_without_button_press() {
     assert_eq!(res.halfword_writes, 0, "cold boot must not program flash");
     assert_eq!(res.recovery_requests, 0);
     assert_eq!(res.ignored_recovery_polls, 0);
+    let saved = lcm_core::prefs::Preferences::decode(res.eeprom[..16].try_into().unwrap())
+        .expect("ADV2 PD2 >= 3.0 V must self-latch active_low_charge_sense to EEPROM");
+    assert!(saved.active_low_charge_sense);
 
     // Holding the button for 4,000 ms from cold boot still enters bootloader OTA recovery.
     let mut cfg_hold = EmuConfig::adv2_cold_boot();
@@ -352,8 +356,8 @@ fn unicorn_adv2_cold_boot_wakes_without_button_press() {
 }
 
 #[test]
-fn unicorn_bootloader_adv2_bench_ota_blank_flash_and_re_ota_without_refloat() {
-    let (bootloader, app) = build_adv2_bench_firmware();
+fn unicorn_bootloader_universal_blank_flash_and_parked_re_ota() {
+    let (bootloader, app) = build_firmware();
     let flash = build_flash_image(&bootloader, &[0xff; APP_SLOT_SIZE]);
     let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package v1");
     let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &app).expect("package v2");
@@ -370,17 +374,17 @@ fn unicorn_bootloader_adv2_bench_ota_blank_flash_and_re_ota_without_refloat() {
         Some(ImageVersion::try_new(1).unwrap())
     );
 
-    // Step 2: Bridge-only ESC (no Refloat telemetry ever received!) sends ENTER_OTA_FRAME on poll 1.
+    // Step 2: Fresh parked Refloat on poll 1 authorizes ENTER_OTA_FRAME on poll 2.
     let mut cfg_enter = EmuConfig::adv2_cold_boot();
     cfg_enter.hold_ms = 0;
     cfg_enter.stop_after_refloat_polls = None;
-    cfg_enter.inject_enter_ota_at_poll = Some(1);
+    cfg_enter.inject_enter_ota_at_poll = Some(2);
     let res_enter = run_unicorn(&res_v1.flash, cfg_enter);
     assert_eq!(res_enter.stop_reason, Some(StopReason::SysResetReq));
     assert!(res_enter.app_entered);
-    assert_eq!(res_enter.refloat_polls, 1);
+    assert_eq!(res_enter.refloat_polls, 2);
 
-    // Step 3: SYSRESETREQ into bench-ota bootloader -> upgrades v1 -> v2 cleanly.
+    // Step 3: SYSRESETREQ into universal bootloader -> upgrades v1 -> v2 cleanly.
     let mut cfg_v2 = EmuConfig::adv2_cold_boot();
     cfg_v2.reset_csr = rcc::CSR_SFTRSTF;
     cfg_v2.hold_ms = 0;
@@ -396,34 +400,26 @@ fn unicorn_bootloader_adv2_bench_ota_blank_flash_and_re_ota_without_refloat() {
 }
 
 #[test]
-fn unicorn_pc5_policy_matches_board_profile_on_boot_and_power_off() {
-    for (policy, (bootloader, app)) in [
-        (Pc5Policy::LowOutput, build_firmware()),
-        (Pc5Policy::FloatingInput, build_adv2_firmware()),
-    ] {
-        // Cold boot into valid app.
-        let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
-        let flash = build_flash_image(&bootloader, &image);
-        let mut boot_cfg = EmuConfig::cold_boot();
-        boot_cfg.pc5_policy = policy;
-        let boot_res = run_unicorn(&flash, boot_cfg);
-        assert_app_running_cleanly(&boot_res);
+fn unicorn_pc5_stays_floating_input_on_boot_and_power_off() {
+    let (bootloader, app) = build_firmware();
+    // Cold boot into valid app.
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
+    let flash = build_flash_image(&bootloader, &image);
+    let boot_res = run_unicorn(&flash, EmuConfig::cold_boot());
+    assert_app_running_cleanly(&boot_res);
+    assert_eq!(boot_res.pc5_reset_count, 0);
 
-        // Blank app slot after IWDGRSTF -> recovery timeout -> power_off().
-        let flash_blank = build_flash_image(&bootloader, &[0xff; APP_SLOT_SIZE]);
-        let mut off_cfg = EmuConfig::cold_boot();
-        off_cfg.pc5_policy = policy;
-        off_cfg.reset_csr = rcc::CSR_IWDGRSTF;
-        off_cfg.hold_ms = 0;
-        let off_res = run_unicorn(&flash_blank, off_cfg);
-        assert_eq!(off_res.stop_reason, Some(StopReason::PowerOff));
-        assert!(!off_res.app_entered);
-        assert!(off_res.power_off_seen);
-        assert!(off_res.gpioc_brr_count >= 2);
-        if policy == Pc5Policy::LowOutput {
-            assert!(off_res.pc5_reset_count >= 2);
-        }
-    }
+    // Blank app slot after IWDGRSTF -> recovery timeout -> power_off().
+    let flash_blank = build_flash_image(&bootloader, &[0xff; APP_SLOT_SIZE]);
+    let mut off_cfg = EmuConfig::cold_boot();
+    off_cfg.reset_csr = rcc::CSR_IWDGRSTF;
+    off_cfg.hold_ms = 0;
+    let off_res = run_unicorn(&flash_blank, off_cfg);
+    assert_eq!(off_res.stop_reason, Some(StopReason::PowerOff));
+    assert!(!off_res.app_entered);
+    assert!(off_res.power_off_seen);
+    assert_eq!(off_res.pc5_reset_count, 0);
+    assert!(off_res.gpioc_brr_count >= 2);
 }
 
 #[test]

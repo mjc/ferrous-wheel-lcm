@@ -44,8 +44,7 @@ mod target {
     };
 
     const MAINTENANCE_POLLS: u32 = 600;
-    const BENCH_POLLS: u32 = 20;
-    #[cfg(all(feature = "adv2", not(feature = "bench-ota")))]
+    const RECOVERY_POLLS: u32 = 20;
     const COLD_BOOT_WAIT_MS: u32 = 500;
     const HOLD_MS: u32 = 4_000;
     const RELEASE_WAIT_MS: u32 = 10_000;
@@ -86,27 +85,19 @@ mod target {
     const PORT_B: PortConfig<GPIOB_BASE> = PortConfig::empty()
         .alternate::<4>(AF3)
         .mode::<4>(PinMode::AlternateFunction);
-    // ADV2 ties PC5 to PD2/CHG_IN. Only PintV drives PC5 low.
+    // Leave PC5 as a floating input on every board: ADV2 ties PC5 to PD2/CHG_IN,
+    // and V3.4/PintV boards keep PC5 in its hardware reset Hi-Z state (never driven).
     const HEADLIGHTS: u32 = Pin::<GPIOC_BASE, 6>::new().bit() | Pin::<GPIOC_BASE, 7>::new().bit();
-    const GPIOC_RESET_MASK: u32 = if cfg!(feature = "adv2") {
-        HEADLIGHTS
-    } else {
-        HEADLIGHTS | Pin::<GPIOC_BASE, 5>::new().bit()
-    };
-    const PORT_C: PortConfig<GPIOC_BASE> = {
-        let port = PortConfig::empty()
-            .pull::<3>(Pull::Up)
-            .mode::<3>(PinMode::Input)
-            .alternate::<4>(AF7)
-            .mode::<4>(PinMode::Analog)
-            .mode::<6>(PinMode::Output)
-            .mode::<7>(PinMode::Output);
-        if cfg!(feature = "adv2") {
-            port.pull::<5>(Pull::None).mode::<5>(PinMode::Input)
-        } else {
-            port.mode::<5>(PinMode::Output)
-        }
-    };
+    const GPIOC_RESET_MASK: u32 = HEADLIGHTS;
+    const PORT_C: PortConfig<GPIOC_BASE> = PortConfig::empty()
+        .pull::<3>(Pull::Up)
+        .mode::<3>(PinMode::Input)
+        .alternate::<4>(AF7)
+        .mode::<4>(PinMode::Analog)
+        .pull::<5>(Pull::None)
+        .mode::<5>(PinMode::Input)
+        .mode::<6>(PinMode::Output)
+        .mode::<7>(PinMode::Output);
     const PORT_D: PortConfig<GPIOD_BASE> = PortConfig::empty()
         .alternate::<1>(AF1)
         .otype::<1>(OutputType::PushPull)
@@ -178,7 +169,6 @@ mod target {
     const PRE_GPIO_START: usize = 6 * 3 + 1;
     const PRE_GPIO: &[[u8; 3]] = &[
         gpio_rmw_op(2, GPIO_PUPDR, 0, PORT_C.pupdr()),
-        #[cfg(feature = "adv2")]
         gpio_rmw_op(2, GPIO_PUPDR, 1, PORT_C.pupdr()),
         gpio_rmw_op(2, GPIO_AFRL, 2, PORT_C.afrl()),
         gpio_rmw_op(2, GPIO_MODER, 0, PORT_C.moder()),
@@ -641,7 +631,6 @@ mod target {
             (self.0 & Self::SFT) != 0 && !self.is_iwdg()
         }
 
-        #[cfg(not(feature = "bench-ota"))]
         #[inline(always)]
         const fn is_cold_boot(self) -> bool {
             !self.is_iwdg() && !self.is_soft_reset()
@@ -755,11 +744,8 @@ mod target {
         tick: &MillisecondTick,
         reset_flags: ResetFlags,
     ) -> bool {
-        let mut remaining = if reset_flags.is_iwdg()
-            || reset_flags.is_soft_reset()
-            || cfg!(feature = "bench-ota")
-        {
-            BENCH_POLLS
+        let mut remaining = if reset_flags.is_iwdg() || reset_flags.is_soft_reset() {
+            RECOVERY_POLLS
         } else {
             0
         };
@@ -786,7 +772,7 @@ mod target {
         const {
             assert!(APP_WRITABLE_MASK == !0x1f);
         }
-        if cfg!(feature = "bench-ota") || (!flash::wrpr()) >> 5 == 0 {
+        if (!flash::wrpr()) >> 5 == 0 {
             let mut storage = core::mem::MaybeUninit::<WorkBuf>::uninit();
             let work = init_work_ff(&mut storage);
             let mut ver = initial.map_or(0, ImageVersion::get);
@@ -866,7 +852,7 @@ mod target {
     #[inline(always)]
     fn power_off() -> ! {
         // PA2 (power latch) + PA3 (buzzer) LOW; PA1 (status LED) HIGH (off);
-        // PC6/PC7 (headlights) LOW, plus PC5 LOW only on non-ADV2 profiles (ADV2 leaves PC5 floating).
+        // PC6/PC7 (headlights) LOW; PC5 remains a floating input on every board.
         gpio::reset_pins::<GPIOA_BASE, 0x000c>();
         gpio::set_pins::<GPIOA_BASE, 0x0002>();
         gpio::reset_pins::<GPIOC_BASE, GPIOC_RESET_MASK>();
@@ -943,19 +929,13 @@ mod target {
         // SAFETY: `PRE_GPIO_START` holds compile-time SWD-checked `PORT_C` ops.
         unsafe { apply_reg_ops(PRE_GPIO_START, GPIOA_BASE) };
 
-        #[cfg(not(feature = "bench-ota"))]
         if reset_flags.is_cold_boot() {
-            // ADV2 wakes unconditionally on BMS/charger power after a 500 ms settle window;
-            // non-ADV2 profiles wait for a button press before latching PA2.
-            #[cfg(feature = "adv2")]
-            {
-                let mut wait = 0u32;
-                while !button_pressed() && wait < COLD_BOOT_WAIT_MS {
-                    wait += u32::from(periph.tick.tick());
-                }
+            // Wake immediately on button press (preserving the 4 s recovery hold check),
+            // or latch PA2 unconditionally after a 500 ms settle window for BMS/charger wakes.
+            let mut wait = 0u32;
+            while !button_pressed() && wait < COLD_BOOT_WAIT_MS {
+                wait += u32::from(periph.tick.tick());
             }
-            #[cfg(not(feature = "adv2"))]
-            while !button_pressed() {}
         }
 
         gpio::reset_pins::<GPIOA_BASE, 0x0008>();

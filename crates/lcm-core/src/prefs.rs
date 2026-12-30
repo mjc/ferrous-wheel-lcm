@@ -14,8 +14,13 @@ const FLAG_HEADLIGHTS: u8 = 1 << 1;
 const FLAG_STATUS_LEDS: u8 = 1 << 2;
 const FLAG_DUTY_ALERTS: u8 = 1 << 3;
 const FLAG_IDLE_TIMEOUT: u8 = 1 << 4;
-const RESERVED_FLAGS_MASK: u8 =
-    !(FLAG_BEEP | FLAG_HEADLIGHTS | FLAG_STATUS_LEDS | FLAG_DUTY_ALERTS | FLAG_IDLE_TIMEOUT);
+const FLAG_ACTIVE_LOW_CHG_SENSE: u8 = 1 << 5;
+const RESERVED_FLAGS_MASK: u8 = !(FLAG_BEEP
+    | FLAG_HEADLIGHTS
+    | FLAG_STATUS_LEDS
+    | FLAG_DUTY_ALERTS
+    | FLAG_IDLE_TIMEOUT
+    | FLAG_ACTIVE_LOW_CHG_SENSE);
 /// Step size used for continuous config-mode brightness adjustment.
 const BRIGHTNESS_STEP_PCT: u8 = 5;
 
@@ -139,6 +144,8 @@ pub struct Preferences {
     pub enable_duty_alerts: bool,
     /// Enable idle timeout behavior.
     pub idle_timeout_enabled: bool,
+    /// Latched hardware capability: `PD2` (`CHG_IN`) has an active-low pull-up (ADV2 BMS).
+    pub active_low_charge_sense: bool,
     /// Headlight preset, from 0 through 3.
     pub headlight_preset: HeadlightPreset,
     /// Manual headlight brightness, from 0 through 100.
@@ -163,6 +170,7 @@ impl Preferences {
             enable_status_leds: true,
             enable_duty_alerts: true,
             idle_timeout_enabled: true,
+            active_low_charge_sense: false,
             headlight_preset: HeadlightPreset::Full,
             headlight_brightness: Percent::MAX,
             status_brightness: Percent::try_new(20).unwrap(),
@@ -206,7 +214,8 @@ impl Preferences {
             | flag_if(self.enable_headlights, FLAG_HEADLIGHTS)
             | flag_if(self.enable_status_leds, FLAG_STATUS_LEDS)
             | flag_if(self.enable_duty_alerts, FLAG_DUTY_ALERTS)
-            | flag_if(self.idle_timeout_enabled, FLAG_IDLE_TIMEOUT);
+            | flag_if(self.idle_timeout_enabled, FLAG_IDLE_TIMEOUT)
+            | flag_if(self.active_low_charge_sense, FLAG_ACTIVE_LOW_CHG_SENSE);
         let mut record = [0u8; PREFS_BYTES];
         record[0] = MAGIC[0];
         record[1] = MAGIC[1];
@@ -251,6 +260,7 @@ impl Preferences {
             enable_status_leds: flags & FLAG_STATUS_LEDS != 0,
             enable_duty_alerts: flags & FLAG_DUTY_ALERTS != 0,
             idle_timeout_enabled: flags & FLAG_IDLE_TIMEOUT != 0,
+            active_low_charge_sense: flags & FLAG_ACTIVE_LOW_CHG_SENSE != 0,
             headlight_preset,
             headlight_brightness,
             status_brightness,
@@ -286,9 +296,12 @@ mod tests {
 
     #[test]
     fn defaults_and_roundtrip() {
-        let p = Preferences::defaults();
+        let mut p = Preferences::defaults();
+        assert!(!p.active_low_charge_sense);
         let b = p.encode();
         assert_eq!(Preferences::decode(&b), Some(p));
+        p.active_low_charge_sense = true;
+        assert_eq!(Preferences::decode(&p.encode()), Some(p));
         assert_eq!(Effect::Off.next(), Effect::Solid);
         assert_eq!(Effect::PersonalScan.next(), Effect::Off);
     }

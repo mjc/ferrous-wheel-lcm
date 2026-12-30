@@ -1,6 +1,6 @@
 # Ferrous Wheel
 
-Ferrous Wheel is experimental firmware. It runs the lights and power button on the HK32F030MF4P6 light control module (LCM). The firmware build produces PintV and ADV2 (ADV200) images.
+Ferrous Wheel is experimental firmware. It runs the lights and power button on the HK32F030MF4P6 light control module (LCM). A single universal bootloader and `.lcm` app image support PintV, XRV, GTV, ADV, ADV2, Atom, and other VESC packs.
 
 | Component | Where it runs | What it does |
 | --- | --- | --- |
@@ -13,7 +13,7 @@ Ferrous Wheel is experimental firmware. It runs the lights and power button on t
 
 ## Build the firmware
 
-In this checkout's devenv, `cargo build -p lcm-fw` builds the ADV2 bootloader and app as Cortex-M0 release ELFs. For PintV, use `cargo build -p lcm-fw --no-default-features --features pintv`.
+In this checkout's devenv, `cargo build -p lcm-fw` builds the universal bootloader and app as Cortex-M0 release ELFs.
 
 To create installable files, run
 
@@ -22,16 +22,14 @@ cargo vesc lcm build
 cargo vescpkg build -p lcm-bridge
 ```
 
-The package build prints the path to `LCM-Update-Bridge-0.1.0.vescpkg`. `cargo vesc lcm build` builds and audits production and bench firmware for PintV and ADV2 under `$CARGO_TARGET_DIR/thumbv6m-none-eabi/release`.
+The package build prints the path to `LCM-Update-Bridge-0.1.0.vescpkg`. `cargo vesc lcm build` builds and audits the universal bootloader and app under `$CARGO_TARGET_DIR/thumbv6m-none-eabi/release`.
 
 | File | Use |
 | --- | --- |
-| `lcm-app-adv2-v1.lcm` | App update for the Update Bridge in VESC Tool |
-| `lcm-app-adv2.bin` | Raw app for `cargo vesc lcm update` |
-| `lcm-factory-adv2-v1.bin` | Full 16 KiB image for first installation over SWD |
-| `lcm-bootloader-adv2.bin` | ADV2 bootloader input for a factory image (`lcm-bootloader-pintv.bin` for PintV) |
-
-Files with `-bench` in the name enable development behavior. Keep those builds on the bench.
+| `lcm-app-v1.lcm` | Universal app update for the Update Bridge in VESC Tool |
+| `lcm-app.bin` | Raw app for `cargo vesc lcm update` |
+| `lcm-factory-v1.bin` | Full 16 KiB universal image for first installation over SWD |
+| `lcm-bootloader.bin` | Universal bootloader input for a factory image |
 
 ## Install an update with VESC Tool
 

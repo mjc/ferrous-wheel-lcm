@@ -6,9 +6,8 @@ use super::trackers::IMU_STALE_MISSES;
 use super::*;
 use core::num::NonZeroU8;
 use lcm_core::anim::{Animator, Effect};
-use lcm_core::battery::BatteryEstimator;
 use lcm_core::prefs::{AnimSlot, PREFS_BYTES};
-use lcm_core::{Board, Display, FootpadState, LcmBrightness, Percent, Source, Telemetry};
+use lcm_core::{Display, FootpadState, LcmBrightness, Percent, Source, Telemetry};
 use refloat_protocol::{
     LcmExtension, LcmFlags, LcmPollReply, LcmSample, Relay, encode_lcm_poll_reply_frame_into,
 };
@@ -17,6 +16,9 @@ use vesc_protocol::{SHORT_FRAME_OVERHEAD, seal_short_frame};
 #[derive(Default)]
 struct Mock {
     reply: Option<[u8; 24]>,
+    /// Optional `cmd 51` `battery_level` permille (`0..=1000`) returned when the
+    /// app sends `VALUES_SETUP_SELECTIVE_REQUEST_FRAME`.
+    battery_permille: Option<u16>,
     pets: u32,
     buzz: bool,
     buzz_seen: bool,
@@ -34,7 +36,14 @@ impl Platform for Mock {
     fn pet_watchdog(&mut self) {
         self.pets += 1;
     }
-    fn exchange_uart_frame(&mut self, _tx: &[u8], rx: &mut [u8]) -> Option<usize> {
+    fn exchange_uart_frame(&mut self, tx: &[u8], rx: &mut [u8]) -> Option<usize> {
+        if tx == lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME
+            && let Some(permille) = self.battery_permille
+        {
+            let reply = vesc_selective_frame(600, permille);
+            rx[..reply.len()].copy_from_slice(&reply);
+            return Some(reply.len());
+        }
         let frame = self.reply?;
         let len = usize::from(frame[1]) + 5;
         rx[..len].copy_from_slice(&frame[..len]);
@@ -78,6 +87,17 @@ impl Platform for Mock {
     fn button_pressed(&self) -> bool {
         self.button
     }
+}
+fn vesc_selective_frame(decivolts: u16, battery_permille: u16) -> [u8; 25] {
+    let mut payload = [0u8; 20];
+    payload[0] = vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE;
+    payload[1..5].copy_from_slice(&lcm_core::VALUES_SETUP_SELECTIVE_MASK.to_be_bytes());
+    payload[15..17].copy_from_slice(&i16::try_from(decivolts).unwrap().to_be_bytes());
+    payload[17..19].copy_from_slice(&i16::try_from(battery_permille).unwrap().to_be_bytes());
+    let mut out = [0u8; 25];
+    out[2..22].copy_from_slice(&payload);
+    assert!(seal_short_frame(&mut out));
+    out
 }
 fn frame(payload: &[u8]) -> [u8; 24] {
     let mut out = [0; 24];
@@ -166,7 +186,7 @@ fn safe_telemetry() -> Telemetry {
         decivolts: Decivolts::try_new(600).unwrap(),
     }
 }
-fn click_sequence(app: &mut App<lcm_core::PintV, false>, p: &mut Mock, count: usize) {
+fn click_sequence(app: &mut App, p: &mut Mock, count: usize) {
     let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
     for click in 0..count {
         p.button = true;
@@ -186,7 +206,7 @@ fn click_sequence(app: &mut App<lcm_core::PintV, false>, p: &mut Mock, count: us
 #[test]
 fn starts_and_pets_watchdog_and_delays_loop() {
     let mut p = Mock::default();
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue

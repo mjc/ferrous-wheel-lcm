@@ -11,10 +11,9 @@ use hk32f030m::hal::{
 };
 use lcm_core::Headlight;
 
-use crate::app::{AdcState, App, AppAction, Platform};
+use crate::app::{AdcState, App, AppAction, Platform, PollKind};
 use crate::board::{
-    Buzzer, PowerButton, PowerLatch, SelectedBoard, StatusLed, Uart1Port, read_adc, set_headlights,
-    show_pixels,
+    Buzzer, PowerButton, PowerLatch, StatusLed, Uart1Port, read_adc, set_headlights, show_pixels,
 };
 use crate::divider::Divider;
 use crate::signal::{ActiveInput, ActiveOutput};
@@ -109,8 +108,8 @@ pub fn run_app() -> ! {
         tick: inherited.tick,
         pwm,
     };
-    let mut app = App::<SelectedBoard, { cfg!(feature = "bench-ota") }>::new(&mut platform);
-    let mut uart = UartSession::new();
+    let mut app = App::new(&mut platform);
+    let mut uart = UartSession::<PollKind>::new();
     let mut frame = [0u8; lcm_core::MAX_FRAME];
     let mut now_ms: u8 = 0;
     let mut poll_div = Divider::<POLL_PERIOD_MS>::fire_first();
@@ -136,7 +135,7 @@ pub fn run_app() -> ! {
                 let sample = read_adc(&adc);
                 app.observe_adc(AdcState {
                     footpads: sample.footpads,
-                    charger_present: sample.charger_present,
+                    pd2_high: sample.pd2_high,
                 });
             }
 

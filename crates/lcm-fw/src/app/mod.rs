@@ -11,13 +11,13 @@ mod trackers;
 use hk32f030m::EepromRegion;
 
 use lcm_core::{
-    Headlight, Motion, anim::BAR_PIXELS, imu::COMM_GET_IMU_DATA_FRAME,
-    is_external_shutdown_payload, prefs::Preferences,
+    Headlight, Motion, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, anim::BAR_PIXELS,
+    imu::COMM_GET_IMU_DATA_FRAME, is_external_shutdown_payload, prefs::Preferences,
 };
 use lcm_protocol::update::ENTER_OTA_FRAME;
 use vesc_protocol::parse_short_frame;
 
-pub use self::bms::{BmsOps, BoardBms};
+use self::bms::BmsState;
 use self::eeprom_prefs::PrefsStore;
 use self::lighting::{Lighting, LightingInput};
 pub use self::trackers::AdcState;
@@ -32,14 +32,27 @@ use crate::{
 };
 
 const SHUTDOWN_CHIRP_MS: u32 = 50;
-// One in eight polls is reserved for orientation, including counter wrap.
-const IMU_PERIOD: u8 = 8;
-const _: () = assert!(IMU_PERIOD.is_power_of_two());
+// One in eight polls is reserved for slow VESC queries (alternating IMU and battery SoC).
+const SLOW_SLOT_PERIOD: u8 = 8;
+const _: () = assert!(SLOW_SLOT_PERIOD.is_power_of_two());
 
-const POLL_KIND_TELEMETRY: u8 = 0;
-const POLL_KIND_IMU: u8 = 1;
 const HEADLIGHT_PERIOD_MS: u8 = 20;
 const WS2812_PERIOD_MS: u8 = 25;
+
+/// Typed UART poll request kind carried through [`crate::uart::UartSession`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollKind {
+    /// Primary Refloat `LCM_POLL` or fallback `COMM_GET_VALUES_SETUP_SELECTIVE`.
+    Telemetry = 0,
+    /// `COMM_GET_IMU_DATA` roll/pitch orientation query.
+    Imu = 1,
+    /// Dedicated `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`) battery SoC query.
+    Battery = 2,
+}
+
+// Rust niche-packs ExchangeOutcome<PollKind> into 2 bytes (smaller than ExchangeOutcome<u8>'s 3 bytes!).
+const _: () = assert!(core::mem::size_of::<crate::uart::ExchangeOutcome<PollKind>>() == 2);
 
 /// Actions the board loop must perform after one application tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,9 +106,8 @@ pub trait Platform {
     fn button_pressed(&self) -> bool;
 }
 
-/// Combined app + user application state machine.
-pub struct App<B: BoardBms, const BENCH_OTA: bool> {
-    _board: core::marker::PhantomData<B>,
+/// Universal hardware-independent LCM application state machine.
+pub struct App {
     telemetry: TelemetryTracker,
     imu: ImuTracker,
     lighting: Lighting,
@@ -104,7 +116,7 @@ pub struct App<B: BoardBms, const BENCH_OTA: bool> {
     menu: SettingsMenu,
     idle: IdleTimer,
     shutdown: Shutdown,
-    bms: B::BmsState,
+    bms: BmsState,
     charge: ChargeTracker,
     buzzer: BuzzerEngine,
     adc: AdcState,
@@ -116,13 +128,12 @@ pub struct App<B: BoardBms, const BENCH_OTA: bool> {
     ws_div: Divider<WS2812_PERIOD_MS>,
 }
 
-impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
+impl App {
     /// Load stored preferences (falling back to the mirrored backup slot if
     /// power dropped mid-write) and initialize all application state.
     #[must_use]
     pub fn new<P: Platform>(platform: &mut P) -> Self {
         Self {
-            _board: core::marker::PhantomData,
             telemetry: TelemetryTracker::new(),
             imu: ImuTracker::new(),
             lighting: Lighting::new(),
@@ -131,7 +142,7 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             menu: SettingsMenu::new(),
             idle: IdleTimer::new(),
             shutdown: Shutdown::default(),
-            bms: B::BmsState::new(),
+            bms: BmsState::new(),
             charge: ChargeTracker::new(),
             buzzer: BuzzerEngine::new(),
             adc: AdcState::default(),
@@ -144,18 +155,33 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         }
     }
 
-    /// Record the latest decoded `ADC1` footpad and ADV2 charge-sense state.
+    /// Record the latest decoded `ADC1` footpad and `PD2` charge-sense state.
+    ///
+    /// Seeing `PD2 >= 3.0 V` physically proves an active-low ADV2 `CHG_IN`
+    /// pull-up and latches `active_low_charge_sense` into persistent prefs.
     pub fn observe_adc(&mut self, adc: AdcState) {
         self.adc = adc;
+        if adc.pd2_high && !self.store.prefs.active_low_charge_sense {
+            self.store.prefs.active_low_charge_sense = true;
+            self.store.mark_dirty();
+        }
     }
 
-    /// Advance the 7-telemetry / 1-IMU poll schedule and return `(tx_frame, kind)`.
-    pub fn next_poll_request(&mut self) -> (&'static [u8], u8) {
+    /// Advance the adaptive poll schedule and return `(tx_frame, kind)`.
+    ///
+    /// Every 8th poll alternates `Battery` (`tick & 8 != 0`, starting at poll 8 /
+    /// ~608 ms after boot) and `Imu` (`tick & 8 == 0`), skipping `Battery` in
+    /// VESC fallback mode where every telemetry poll already fetches `cmd 51`.
+    pub fn next_poll_request(&mut self) -> (&'static [u8], PollKind) {
         self.tick = self.tick.wrapping_add(1);
-        if self.tick.is_multiple_of(IMU_PERIOD) {
-            (&COMM_GET_IMU_DATA_FRAME[..], POLL_KIND_IMU)
+        if self.tick.is_multiple_of(SLOW_SLOT_PERIOD) {
+            if (self.tick & SLOW_SLOT_PERIOD) != 0 && !self.telemetry.in_vesc_fallback() {
+                (&VALUES_SETUP_SELECTIVE_REQUEST_FRAME[..], PollKind::Battery)
+            } else {
+                (&COMM_GET_IMU_DATA_FRAME[..], PollKind::Imu)
+            }
         } else {
-            (self.telemetry.request(B::BOARD), POLL_KIND_TELEMETRY)
+            (self.telemetry.request(), PollKind::Telemetry)
         }
     }
 
@@ -164,13 +190,13 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     #[inline(never)]
     pub fn observe_frame<P: Platform>(
         &mut self,
-        kind: u8,
+        kind: PollKind,
         frame: Option<&[u8]>,
         platform: &mut P,
     ) -> AppAction {
         let payload = if let Some(bytes) = frame {
             if same_frame(bytes, &ENTER_OTA_FRAME) {
-                if self.telemetry.allows_enter_ota::<BENCH_OTA>() {
+                if self.telemetry.allows_enter_ota() {
                     self.store.flush(platform);
                     return AppAction::EnterOta;
                 }
@@ -182,8 +208,7 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         } else {
             None
         };
-        if B::HAS_ADV2_BMS
-            && let Some(body) = payload
+        if let Some(body) = payload
             && is_external_shutdown_payload(body)
         {
             self.bms.trigger_external_shutdown();
@@ -195,30 +220,37 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     #[inline(never)]
     fn apply_poll_result<P: Platform>(
         &mut self,
-        kind: u8,
+        kind: PollKind,
         payload: Option<&[u8]>,
         platform: &mut P,
     ) -> AppAction {
         let pressed = platform.button_pressed();
-        let evidence = if kind == POLL_KIND_IMU {
-            self.imu.observe(payload);
-            self.shutdown.observe_button_without_poll(pressed);
-            None
-        } else {
-            let ev = self
-                .telemetry
-                .observe_poll_with_adc(payload, self.adc.footpads);
-            if let Some(sample) = self.telemetry.fresh_current() {
-                self.lighting.observe_sample(
-                    B::BOARD,
-                    sample,
-                    self.telemetry.last_vesc_battery_pct(),
-                );
+        let evidence = match kind {
+            PollKind::Battery => {
+                if let Some(pct) = self.telemetry.observe_battery_poll(payload) {
+                    self.lighting.observe_battery(pct);
+                }
+                self.shutdown.observe_button_without_poll(pressed);
+                None
             }
-            if self.shutdown.update(pressed, ev) {
-                return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
+            PollKind::Imu => {
+                self.imu.observe(payload);
+                self.shutdown.observe_button_without_poll(pressed);
+                None
             }
-            Some(ev)
+            PollKind::Telemetry => {
+                let ev = self
+                    .telemetry
+                    .observe_poll_with_adc(payload, self.adc.footpads);
+                if let Some(sample) = self.telemetry.fresh_current() {
+                    self.lighting
+                        .observe_sample(sample, self.telemetry.last_vesc_battery_pct());
+                }
+                if self.shutdown.update(pressed, ev) {
+                    return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
+                }
+                Some(ev)
+            }
         };
 
         if self.idle_inhibited() {
@@ -249,7 +281,7 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     pub fn tick_1ms<P: Platform>(
         &mut self,
         platform: &mut P,
-        uart_idle: Option<UartIdle<'_>>,
+        uart_idle: Option<UartIdle<'_, PollKind>>,
     ) -> AppAction {
         platform.pet_watchdog();
         self.telemetry.tick_comm_ms(1);
@@ -271,7 +303,7 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             self.idle.pause_for_config();
         }
 
-        let ext_active = B::HAS_ADV2_BMS && self.bms.tick_external_shutdown_ms(1);
+        let ext_active = self.bms.tick_external_shutdown_ms(1);
         self.handle_gestures_and_menu(sample, input, 1);
 
         let mode = self.current_idle_mode();
@@ -282,10 +314,11 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
         let do_headlights = self.headlight_div.tick();
         if do_headlights {
+            let charger_present = self.store.prefs.active_low_charge_sense && !self.adc.pd2_high;
             self.charge.update(
-                B::HAS_ADV2_BMS,
                 self.telemetry.current(),
-                self.adc.charger_present,
+                charger_present,
+                self.lighting.battery_soc().is_full(),
                 u16::from(HEADLIGHT_PERIOD_MS),
             );
         }
@@ -313,10 +346,10 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 dt_ms: u16::from(WS2812_PERIOD_MS),
             };
             if do_headlights {
-                self.lighting.update_headlights::<B, P>(platform, &light_in);
+                self.lighting.update_headlights(platform, &light_in);
             }
             if do_pixels {
-                self.lighting.render_pixels::<B, P>(platform, &light_in);
+                self.lighting.render_pixels(platform, &light_in);
             }
         }
         if idle_now {
@@ -359,8 +392,13 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
         let mode = self.current_idle_mode();
         let current = self.telemetry.current();
-        self.charge
-            .update(B::HAS_ADV2_BMS, current, self.adc.charger_present, dt_ms);
+        let charger_present = self.store.prefs.active_low_charge_sense && !self.adc.pd2_high;
+        self.charge.update(
+            current,
+            charger_present,
+            self.lighting.battery_soc().is_full(),
+            dt_ms,
+        );
         self.phase = self.tick;
 
         let light_in = LightingInput {
@@ -378,7 +416,7 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             phase: self.phase,
             dt_ms,
         };
-        self.lighting.render::<B, P>(platform, light_in);
+        self.lighting.render(platform, light_in);
 
         if mode != IdleMode::Off {
             self.step_buzzer(platform, input, mode, ext_active, pressed);
@@ -417,7 +455,8 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         if mode == IdleMode::Off {
             return false;
         }
-        self.bms.status_led_steady(has_telemetry)
+        self.bms
+            .status_led_steady(self.store.prefs.active_low_charge_sense, has_telemetry)
     }
 
     #[inline(never)]
@@ -623,7 +662,9 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
     #[inline(never)]
     fn reset_preferences(&mut self) {
+        let active_low_charge_sense = self.store.prefs.active_low_charge_sense;
         self.store.prefs = Preferences::defaults();
+        self.store.prefs.active_low_charge_sense = active_low_charge_sense;
         self.store.mark_dirty();
     }
 }

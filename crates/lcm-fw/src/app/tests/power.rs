@@ -7,7 +7,7 @@ fn continuous_button_hold_reaches_shutdown_when_parked_and_never_while_riding() 
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
@@ -28,7 +28,7 @@ fn continuous_button_hold_reaches_shutdown_when_parked_and_never_while_riding() 
     // Production build with riding telemetry must never shut down on hold.
     p.button = false;
     p.reply = Some(riding_frame(30));
-    let mut riding_app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut riding_app = App::new(&mut p);
     let _ = riding_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     p.button = true;
     for _ in 0..40 {
@@ -37,24 +37,6 @@ fn continuous_button_hold_reaches_shutdown_when_parked_and_never_while_riding() 
             AppAction::Continue
         );
     }
-
-    // Bench build with missing telemetry (bridge mode) shuts down on 31-tick hold.
-    p.button = false;
-    p.reply = None;
-    let mut bench_app = App::<lcm_core::PintV, true>::new(&mut p);
-    let _ = bench_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    p.button = true;
-    let mut bench_shut_down = false;
-    for _ in 0..40 {
-        if bench_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
-            bench_shut_down = true;
-            break;
-        }
-    }
-    assert!(
-        bench_shut_down,
-        "bench-ota hold with missing telemetry must shut down"
-    );
 }
 
 #[test]
@@ -63,7 +45,7 @@ fn stale_parked_telemetry_never_triggers_idle_shutdown_and_expires_display() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
@@ -88,7 +70,7 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     let mut saw_default = false;
     let mut saw_dozing = false;
     let mut saw_shutting_down = false;
@@ -106,8 +88,8 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
             }
             IdleMode::Off => {
                 assert_eq!(step, AppAction::Shutdown);
-                // Frame 7936 is an IMU slot, so warning starts on 7937.
-                // A further fourteen frames include the full warning interval.
+                // Frame 7936 is a slow slot, so warning starts on 7937 and runs the
+                // full warning interval before Off.
                 assert_eq!(p.pets, 7951);
                 saw_shutdown = true;
                 break;
@@ -119,7 +101,7 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
         "idle timer must traverse all tiers and return Shutdown"
     );
 
-    let mut no_timeout = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut no_timeout = App::new(&mut p);
     no_timeout.store.prefs.idle_timeout_enabled = false;
     for _ in 0..max_ticks {
         assert_eq!(
@@ -143,7 +125,7 @@ fn framed_remote_shutdown_is_blocked_while_riding() {
         )),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
@@ -156,7 +138,7 @@ fn parked_idle_timer_reaches_off_and_returns_shutdown() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     let mut shutdown_step = None;
     let max_ticks = usize::from(crate::power::IDLE_OFF_AT) * 2;
     for step_idx in 0..max_ticks {
@@ -174,7 +156,7 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     // Arm shutdown hold with a released tick (tick 1).
     p.button = false;
     assert_eq!(
@@ -220,7 +202,7 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
     );
 
     // Pressing the button ON an IMU tick during ShuttingDown must immediately cancel idle shutdown.
-    let mut idle_app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut idle_app = App::new(&mut p);
     p.button = false;
     p.reply = Some(parked_frame());
     while idle_app.idle.mode() != IdleMode::ShuttingDown {
@@ -289,7 +271,7 @@ fn vesc_values_frame(erpm: i32, input_centiamps: i32) -> Vec<u8> {
 #[test]
 fn production_allows_manual_shutdown_when_no_refloat_or_vesc_responds() {
     let mut p = WideMock::default();
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     // Holding from boot without releasing must not shut down.
     p.button = true;
     for _ in 0..45 {
@@ -326,7 +308,7 @@ fn production_allows_manual_shutdown_on_stationary_vesc_fallback_and_blocks_moti
         reply: Some(disabled[..disabled_len].to_vec()),
         ..WideMock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     // Refloat reports Disabled -> Link transitions to COMM_GET_VALUES fallback.
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
@@ -365,7 +347,7 @@ fn production_allows_manual_shutdown_on_stationary_vesc_fallback_and_blocks_moti
     );
 
     // Moving VESC fallback must block manual shutdown even on a continuous hold.
-    let mut moving_app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut moving_app = App::new(&mut p);
     p.button = false;
     p.reply = Some(disabled[..disabled_len].to_vec());
     let _ = moving_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
@@ -388,7 +370,7 @@ fn missing_telemetry_after_riding_still_blocks_manual_shutdown_until_stationary(
         reply: Some(riding[..riding_len].to_vec()),
         ..WideMock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue

@@ -6,7 +6,7 @@ fn opaque_refloat_relay_and_raw_outer_payloads_have_no_command_side_effects() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
@@ -34,22 +34,17 @@ fn opaque_refloat_relay_and_raw_outer_payloads_have_no_command_side_effects() {
     }
 }
 #[test]
-fn ota_frame_is_blocked_without_parked_telemetry_except_bench() {
+fn ota_frame_is_blocked_without_parked_telemetry() {
     let mut control = [0; 24];
     control[..ENTER_OTA_FRAME.len()].copy_from_slice(&ENTER_OTA_FRAME);
     let mut p = Mock {
         reply: Some(control),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
-    );
-    let mut bench = App::<lcm_core::PintV, true>::new(&mut p);
-    assert_eq!(
-        bench.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
-        AppAction::EnterOta
     );
 }
 #[test]
@@ -58,7 +53,7 @@ fn parked_enter_ota_frame_is_accepted_and_riding_frame_is_rejected() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut parked = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut parked = App::new(&mut p);
     assert_eq!(
         parked.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
@@ -71,18 +66,18 @@ fn parked_enter_ota_frame_is_accepted_and_riding_frame_is_rejected() {
         AppAction::EnterOta
     );
 
-    // Even bench builds must reject ENTER_OTA_FRAME when fresh telemetry reports riding.
-    let mut bench = App::<lcm_core::PintV, true>::new(&mut p);
+    // Must reject ENTER_OTA_FRAME when fresh telemetry reports riding.
+    let mut riding = App::new(&mut p);
     p.reply = Some(riding_frame(40));
     assert_eq!(
-        bench.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+        riding.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
     );
     p.reply = Some(frame(
         parse_short_frame(&ENTER_OTA_FRAME).expect("valid OTA control frame"),
     ));
     assert_eq!(
-        bench.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+        riding.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
     );
 }
@@ -93,7 +88,7 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
 
     click_sequence(&mut app, &mut p, 1);
     assert!(!app.store.prefs.enable_headlights);
@@ -148,7 +143,7 @@ fn saved_headlight_preset_survives_reboot_without_remote_brightness() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     click_sequence(&mut app, &mut p, 2); // Full (100%) -> Bright (70%)
     assert_eq!(
         app.store.prefs.headlight_preset,
@@ -156,7 +151,7 @@ fn saved_headlight_preset_survives_reboot_without_remote_brightness() {
     );
 
     // Reboot into a fresh App using persisted EEPROM and Refloat frames with no brightness.
-    let mut rebooted = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut rebooted = App::new(&mut p);
     let _ = rebooted.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert_eq!(
         rebooted.lighting.fader_target(),
@@ -177,7 +172,7 @@ fn disabled_refloat_shows_lock_indicator_and_inhibits_button_shortcut() {
         )),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     let was_enabled = app.store.prefs.enable_headlights;
     click_sequence(&mut app, &mut p, 1);
     assert_eq!(app.store.prefs.enable_headlights, was_enabled);
@@ -206,7 +201,7 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
         )),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     click_sequence(&mut app, &mut p, 2);
     let local = app.lighting.brightness();
@@ -237,7 +232,7 @@ fn local_gesture_toggles_headlights_and_opens_menu() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     p.button = true;
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
@@ -260,35 +255,34 @@ fn local_gesture_toggles_headlights_and_opens_menu() {
 }
 
 #[test]
-fn bench_rejects_repeated_riding_ota_frames_until_fresh_parked_sample() {
+fn rejects_repeated_riding_ota_frames_until_fresh_parked_sample() {
     let ota_reply = frame(parse_short_frame(&ENTER_OTA_FRAME).unwrap());
 
-    // Bench build must reject repeated ENTER_OTA_FRAME while riding (never ageing out unsafe guard).
     let mut bp = Mock {
         reply: Some(riding_frame(45)),
         ..Mock::default()
     };
-    let mut bench = App::<lcm_core::PintV, true>::new(&mut bp);
+    let mut app = App::new(&mut bp);
     assert_eq!(
-        bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
+        app.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
     );
     bp.reply = Some(ota_reply);
     for _ in 0..2 {
         assert_eq!(
-            bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
+            app.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
             AppAction::Continue
         );
     }
     // Only a fresh parked sample clears the riding guard.
     bp.reply = Some(parked_frame());
     assert_eq!(
-        bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
+        app.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
     );
     bp.reply = Some(ota_reply);
     assert_eq!(
-        bench.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
+        app.step(&mut bp, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::EnterOta
     );
 }
@@ -300,7 +294,7 @@ fn parked_control_requires_an_exact_frame_including_checksum() {
             reply: Some(parked_frame()),
             ..Mock::default()
         };
-        let mut app = App::<lcm_core::Adv2, false>::new(&mut platform);
+        let mut app = App::new(&mut platform);
         let mut rx = [0; lcm_core::MAX_FRAME];
         assert_eq!(app.step(&mut platform, &mut rx), AppAction::Continue);
         let mut corrupted = [0; 24];
@@ -317,7 +311,7 @@ fn adv2_external_shutdown_waits_4s_without_dropping_latch_and_recovers() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::Adv2, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     let mut rx = [0; lcm_core::MAX_FRAME];
     assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
 
@@ -341,7 +335,7 @@ fn comm_timeout_fault_after_5_misses_and_immediate_fault_kill() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     let mut rx = [0; lcm_core::MAX_FRAME];
     // Establish VESC alive and arm shutdown hold with released button.
     assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
@@ -372,7 +366,7 @@ fn flywheel_suppresses_headlights_and_duty_buzzer_unless_pads_pressed() {
         )),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     let mut rx = [0; lcm_core::MAX_FRAME];
     for _ in 0..4 {
         assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
@@ -400,30 +394,53 @@ fn flywheel_suppresses_headlights_and_duty_buzzer_unless_pads_pressed() {
 }
 
 #[test]
-fn adv2_pd2_charge_sense_transitions_to_full_after_2s_at_83v() {
+fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_reset() {
     let mut p = Mock {
-        reply: Some(refloat_frame(
-            lcm_core::RefloatState::FaultStartup,
-            FootpadState::None,
-            0,
-            835,
-            None,
-            &[],
-        )),
+        reply: Some(parked_frame()),
+        battery_permille: Some(995),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::Adv2, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     let mut rx = [0; lcm_core::MAX_FRAME];
+
+    // Before PD2 is ever seen >= 3.0 V, a low PD2 (e.g. PintV unplugged) must NOT trigger charging.
     app.observe_adc(AdcState {
         footpads: FootpadState::None,
-        charger_present: true,
+        pd2_high: false,
+    });
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    assert!(!app.store.prefs.active_low_charge_sense);
+    assert_eq!(
+        app.charge.state(),
+        super::super::trackers::ChargeState::None
+    );
+
+    // Seeing PD2 >= 3.0 V physically proves an ADV2 active-low pull-up and persists it.
+    app.observe_adc(AdcState {
+        footpads: FootpadState::None,
+        pd2_high: true,
+    });
+    assert!(app.store.prefs.active_low_charge_sense);
+    // Advance to poll 8 (`tick & 8 != 0`), which fetches VESC cmd 51 battery_level (99.5% -> 99% full).
+    for _ in 0..7 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert!(app.lighting.battery_soc().is_full());
+
+    // Factory reset preserves the latched hardware capability flag.
+    app.reset_preferences();
+    assert!(app.store.prefs.active_low_charge_sense);
+
+    // Dropping PD2 < 3.0 V now enters Charging and reaches Full after 2,000 ms dwell.
+    app.observe_adc(AdcState {
+        footpads: FootpadState::None,
+        pd2_high: false,
     });
     assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     assert_eq!(
         app.charge.state(),
         super::super::trackers::ChargeState::Charging
     );
-
     for _ in 0..30 {
         assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     }
@@ -436,7 +453,7 @@ fn adv2_pd2_charge_sense_transitions_to_full_after_2s_at_83v() {
 #[test]
 fn cooperative_1khz_gates_ws2812_on_uart_idle_and_supports_button_menu() {
     let mut p = Mock::default();
-    let mut app = App::<lcm_core::Adv2, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     let parked = parked_frame();
     let len = usize::from(parked[1]) + 5;
     let (_, kind) = app.next_poll_request();
@@ -444,6 +461,7 @@ fn cooperative_1khz_gates_ws2812_on_uart_idle_and_supports_button_menu() {
         app.observe_frame(kind, Some(&parked[..len]), &mut p),
         AppAction::Continue
     );
+    app.lighting.observe_battery(Percent::try_new(80).unwrap());
 
     // While UART is busy, 25 ms WS2812 renders must defer until a UartIdle witness is passed.
     p.pixels = [[0; 3]; 10];

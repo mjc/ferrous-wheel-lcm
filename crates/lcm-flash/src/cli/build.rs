@@ -51,57 +51,34 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     let release = target_dir.join(TARGET).join("release");
     let mut rows = Vec::new();
     let mut packages = Vec::new();
-    for bench in [false, true] {
-        let suffix = if bench { "-bench" } else { "" };
-        for board in ["pintv", "adv2"] {
-            let features = if bench {
-                format!("{board},bench-ota")
-            } else {
-                board.to_owned()
-            };
-            let mut compile = |bin: &str, region| -> Result<Vec<u8>> {
-                let name = format!("{bin}-{board}{suffix}");
-                build_binary(&root, &target_dir, bin, &features)?;
-                let elf = release.join(bin);
-                let ramcode = elf::audit(&elf, region)?;
-                let path = release.join(format!("{name}.bin"));
-                run(Command::new("arm-none-eabi-objcopy")
-                    .args(["-O", "binary"])
-                    .arg(&elf)
-                    .arg(&path))?;
-                let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-                let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
-                rows.push((
-                    format!("{bin} {features}"),
-                    bytes.len(),
-                    ramcode,
-                    sram - ramcode,
-                ));
-                Ok(bytes)
-            };
+    let mut compile = |bin: &str, region| -> Result<Vec<u8>> {
+        build_binary(&root, &target_dir, bin)?;
+        let elf = release.join(bin);
+        let ramcode = elf::audit(&elf, region)?;
+        let path = release.join(format!("{bin}.bin"));
+        run(Command::new("arm-none-eabi-objcopy")
+            .args(["-O", "binary"])
+            .arg(&elf)
+            .arg(&path))?;
+        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
+        rows.push((bin.to_owned(), bytes.len(), ramcode, sram - ramcode));
+        Ok(bytes)
+    };
 
-            let loader = compile("lcm-bootloader", FLASH_BASE..APP_BASE)?;
-            let app = compile("lcm-app", APP_BASE..APP_BASE + APP_BODY_SIZE_U32)?;
-            // create_bundle audits both binaries and verifies the packaged slot.
-            let factory = update::create_bundle(&loader, version, &app)?;
-            let mut save = |name: String, bytes: &[u8]| -> Result<()> {
-                let path = release.join(name);
-                replace_file(&path, bytes)?;
-                packages.push((path, bytes.len(), crate::programmer::digest(bytes)));
-                Ok(())
-            };
-            let tag = format!("{board}{suffix}-v{}", version.get());
-            save(format!("lcm-app-{tag}.lcm"), &factory[BOOTLOADER_SIZE..])?;
-            save(format!("lcm-factory-{tag}.bin"), &factory)?;
-            if board == "adv2" && bench && version.get() != 2 {
-                const V2: ImageVersion = ImageVersion::try_new(2).unwrap();
-                save(
-                    "lcm-app-adv2-bench-v2.lcm".into(),
-                    &update::package_app(V2, &app)?,
-                )?;
-            }
-        }
-    }
+    let loader = compile("lcm-bootloader", FLASH_BASE..APP_BASE)?;
+    let app = compile("lcm-app", APP_BASE..APP_BASE + APP_BODY_SIZE_U32)?;
+    // create_bundle audits both binaries and verifies the packaged slot.
+    let factory = update::create_bundle(&loader, version, &app)?;
+    let mut save = |name: String, bytes: &[u8]| -> Result<()> {
+        let path = release.join(name);
+        replace_file(&path, bytes)?;
+        packages.push((path, bytes.len(), crate::programmer::digest(bytes)));
+        Ok(())
+    };
+    let tag = format!("v{}", version.get());
+    save(format!("lcm-app-{tag}.lcm"), &factory[BOOTLOADER_SIZE..])?;
+    save(format!("lcm-factory-{tag}.bin"), &factory)?;
     print_budget_table(&rows);
     println!("\nBuilt firmware packages:");
     for (path, len, digest) in packages {
@@ -114,34 +91,29 @@ pub(crate) fn run_size() -> Result<()> {
     let root = workspace_root()?;
     let target_dir = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref());
     let elf = target_dir.join(TARGET).join("release/lcm-size");
-    for board in ["pintv", "xrv", "gtv", "adv-p42a", "adv-dg40", "adv2"] {
-        eprintln!("Checking LCM budget for {board}");
-        run(Command::new(cargo_program())
-            .current_dir(&root)
-            .args([
-                "build",
-                "--locked",
-                "--release",
-                "-p",
-                "lcm-fw",
-                "--bin",
-                "lcm-size",
-                "--target",
-                TARGET,
-                "--no-default-features",
-                "--features",
-                board,
-                "--target-dir",
-            ])
-            .arg(&target_dir))?;
-        run(Command::new("arm-none-eabi-size")
-            .current_dir(&root)
-            .arg(&elf))?;
-    }
+    eprintln!("Checking universal LCM budget");
+    run(Command::new(cargo_program())
+        .current_dir(&root)
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            "lcm-fw",
+            "--bin",
+            "lcm-size",
+            "--target",
+            TARGET,
+            "--target-dir",
+        ])
+        .arg(&target_dir))?;
+    run(Command::new("arm-none-eabi-size")
+        .current_dir(&root)
+        .arg(&elf))?;
     Ok(())
 }
 
-fn build_binary(root: &Path, target_dir: &Path, bin: &str, features: &str) -> Result<()> {
+fn build_binary(root: &Path, target_dir: &Path, bin: &str) -> Result<()> {
     run(Command::new(cargo_program())
         .current_dir(root)
         .args([
@@ -152,9 +124,6 @@ fn build_binary(root: &Path, target_dir: &Path, bin: &str, features: &str) -> Re
             "--target",
             TARGET,
             "--release",
-            "--no-default-features",
-            "--features",
-            features,
             "--bin",
             bin,
             "--target-dir",

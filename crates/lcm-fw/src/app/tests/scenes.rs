@@ -60,7 +60,7 @@ fn boot_animation_is_one_shot_and_does_not_repeat_at_tick_257() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     app.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
     let boot_pixels = expected_solid_red(255);
 
@@ -90,7 +90,7 @@ fn boot_animation_is_one_shot_and_does_not_repeat_at_tick_257() {
 fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden() {
     // First telemetry frame missed -> plays Boot once when parked telemetry arrives on tick 2.
     let mut p = Mock::default();
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     app.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
     let boot_pixels = expected_solid_red(255);
 
@@ -112,7 +112,7 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
 
     // First telemetry is riding -> must NOT show Boot late when parked later.
     let mut ride_p = Mock::default();
-    let mut ride_app = App::<lcm_core::PintV, false>::new(&mut ride_p);
+    let mut ride_app = App::new(&mut ride_p);
     ride_app.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
     let _ = ride_app.step(&mut ride_p, &mut [0; lcm_core::MAX_FRAME]);
     ride_p.reply = Some(riding_frame(20));
@@ -126,20 +126,9 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
     );
 
     // First telemetry is a higher-priority condition -> must NOT show Boot late once cleared.
-    for (name, initial_frame, status_leds_enabled) in [
-        ("charging", charging_frame(600), true),
-        (
-            "critical_battery",
-            refloat_frame(
-                lcm_core::RefloatState::FaultStartup,
-                FootpadState::None,
-                0,
-                460,
-                None,
-                &[],
-            ),
-            true,
-        ),
+    for (name, initial_frame, status_leds_enabled, low_soc) in [
+        ("charging", charging_frame(600), true, false),
+        ("critical_battery", parked_frame(), true, true),
         (
             "locked",
             refloat_frame(
@@ -151,8 +140,9 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
                 &[],
             ),
             true,
+            false,
         ),
-        ("fault", fault_frame(3), true),
+        ("fault", fault_frame(3), true, false),
         (
             "footpad",
             refloat_frame(
@@ -164,19 +154,26 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
                 &[],
             ),
             true,
+            false,
         ),
-        ("status_leds_off", parked_frame(), false),
+        ("status_leds_off", parked_frame(), false, false),
     ] {
         let mut hp = Mock {
             reply: Some(initial_frame),
             ..Mock::default()
         };
-        let mut happ = App::<lcm_core::PintV, false>::new(&mut hp);
+        let mut happ = App::new(&mut hp);
         happ.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
         happ.store.prefs.enable_status_leds = status_leds_enabled;
+        if low_soc {
+            happ.lighting.observe_battery(Percent::try_new(3).unwrap());
+        }
         let _ = happ.step(&mut hp, &mut [0; lcm_core::MAX_FRAME]);
 
         happ.store.prefs.enable_status_leds = true;
+        if low_soc {
+            happ.lighting.observe_battery(Percent::try_new(80).unwrap());
+        }
         hp.reply = Some(parked_frame());
         let _ = happ.step(&mut hp, &mut [0; lcm_core::MAX_FRAME]);
         assert_ne!(
@@ -200,7 +197,7 @@ fn display_scene_precedence_and_override_state_advancement() {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     app.store.prefs.headlight_preset = lcm_core::prefs::HeadlightPreset::Full;
 
@@ -235,27 +232,13 @@ fn display_scene_precedence_and_override_state_advancement() {
     assert_eq!(p.pixels, expected, "PresetPreview must beat Lock");
 
     // Verify CriticalBattery beats PresetPreview and renders non-black pulse.
-    // Use a fresh App so the battery EMA starts at the critical voltage (46.0 V).
-    let mut crit_app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut crit_app = App::new(&mut p);
     crit_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     crit_app.lighting.set_preview_ms(500);
-    p.reply = Some(refloat_frame(
-        lcm_core::RefloatState::FaultStartup,
-        FootpadState::None,
-        0,
-        460,
-        None,
-        &[],
-    ));
+    let crit_pct = Percent::try_new(3).unwrap();
+    crit_app.lighting.observe_battery(crit_pct);
+    p.reply = Some(parked_frame());
     let _ = crit_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    let est = {
-        let mut b = BatteryEstimator::default();
-        b.update(
-            Board::PintV,
-            lcm_core::Decivolts::try_new(460).unwrap(),
-            lcm_core::CentiampCurrent::ZERO,
-        )
-    };
     ref_anim.render_critical_battery_pulse(
         crit_app.tick,
         scale_percent(crit_app.store.prefs.status_brightness.get()).max(64),
@@ -270,7 +253,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     p.reply = Some(charging_frame(460));
     let _ = crit_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     ref_anim.render_charging(
-        est.percent,
+        crit_pct,
         crit_app.tick,
         scale_percent(crit_app.store.prefs.status_brightness.get()).max(128),
         &mut expected,
@@ -281,7 +264,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     );
 
     // Verify Fault beats Charging, PresetPreview still decrements under Fault, and Handtest beats Fault.
-    let mut f_app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut f_app = App::new(&mut p);
     f_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     f_app.lighting.set_preview_ms(500);
     p.reply = Some(fault_frame(3));
@@ -318,7 +301,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     assert_eq!(p.pixels, expected, "Handtest must beat Fault");
 
     // Handtest closes the menu via App::step's parked guard, then shows handtest.
-    let mut m_app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut m_app = App::new(&mut p);
     m_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     p.reply = Some(parked_frame());
     click_sequence(&mut m_app, &mut p, 4);
@@ -349,8 +332,8 @@ fn display_scene_precedence_and_override_state_advancement() {
         preview: crate::menu::MenuPreview::StatusBrightness(Percent::try_new(60).unwrap()),
     };
     let direct_prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
-    direct_lighting.observe_sample(Board::PintV, ht_fault_sample, None);
-    direct_lighting.render::<lcm_core::PintV, _>(
+    direct_lighting.observe_sample(ht_fault_sample, None);
+    direct_lighting.render(
         &mut p,
         LightingInput {
             telemetry: Some(&ht_fault_sample),
@@ -374,7 +357,7 @@ fn display_scene_precedence_and_override_state_advancement() {
         "Menu must beat Handtest and Fault"
     );
 
-    direct_lighting.render::<lcm_core::PintV, _>(
+    direct_lighting.render(
         &mut p,
         LightingInput {
             telemetry: Some(&ht_fault_sample),
@@ -399,7 +382,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     );
 
     // Verify Fault overlay over Rainbow still advances animator phase.
-    let mut a_app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut a_app = App::new(&mut p);
     a_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     p.reply = Some(fault_frame(2));
     let _ = a_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]); // advances Rainbow phase 0 -> 1
@@ -415,7 +398,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     );
 
     // ShutdownFlash beats Menu when tick & 4 == 0, and Menu wins again when tick & 4 != 0.
-    let mut s_app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut s_app = App::new(&mut p);
     s_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     p.reply = Some(parked_frame());
     while s_app.idle.mode() != IdleMode::ShuttingDown {
@@ -429,7 +412,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     assert_eq!(p.pixels, [[255, 0, 0]; BAR_PIXELS]);
 
     // StatusBar (!enable_status_leds overridden by footpads / high duty).
-    let mut sb_app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut sb_app = App::new(&mut p);
     sb_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     sb_app.store.prefs.enable_status_leds = false;
     p.reply = Some(parked_frame());
@@ -438,12 +421,12 @@ fn display_scene_precedence_and_override_state_advancement() {
     let mut pad_sample = safe_telemetry();
     pad_sample.pads = FootpadState::Left;
     Display::status_bar_with_options(
-        Percent::try_new(Board::PintV.battery(600)).unwrap(),
+        Percent::MAX,
         &pad_sample,
         255,
         true,
         None,
-        true,
+        false,
         &mut expected,
     );
     p.reply = Some(refloat_frame(

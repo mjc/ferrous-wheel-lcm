@@ -15,6 +15,9 @@ use vesc_protocol::comm::{COMM_CUSTOM_APP_DATA, COMM_GET_VALUES, COMM_GET_VALUES
 use vesc_protocol::telemetry::decode_values_view as decode_vesc_values_view;
 pub use vesc_units::CentiampCurrent;
 
+/// Unified Refloat identification poll frame used by universal LCM firmware.
+pub const UNIVERSAL_LCM_POLL_FRAME: [u8; 20] = encode_lcm_poll_frame::<20>(b"FWLCM_0_1_0\0");
+
 /// ALCM compact `COMM_GET_VALUES_SETUP_SELECTIVE` bitmask (20-byte reply):
 /// `curr_in` (3), `duty_now` (4), `rpm` (5), `v_in` (7), `battery_level` (8),
 /// and `fault_code` (16).
@@ -433,10 +436,41 @@ impl Link {
         Percent::try_new(self.last_vesc_battery_pct)
     }
 
+    /// Return `true` while the link is in generic VESC fallback mode (already
+    /// polling `COMM_GET_VALUES_SETUP_SELECTIVE` on every telemetry slot).
+    #[inline(always)]
+    #[must_use]
+    pub const fn in_vesc_fallback(&self) -> bool {
+        match self.phase {
+            LinkPhase::VescFallback { .. } => true,
+            LinkPhase::Refloat { .. } => false,
+        }
+    }
+
+    /// Return the next short packet for universal board-agnostic firmware.
+    pub fn request_universal(&mut self) -> &'static [u8] {
+        self.request_with(&UNIVERSAL_LCM_POLL_FRAME)
+    }
+
     /// Return the next short packet. After three missed polls or a disabled
     /// response, spend 49 slots on `COMM_GET_VALUES_SETUP_SELECTIVE` before
     /// rechecking Refloat.
     pub fn request(&mut self, board: Board) -> &'static [u8] {
+        let identify: &'static [u8] = match board {
+            Board::PintV => &const { encode_lcm_poll_frame::<20>(b"PintV_0_1_0\0") },
+            Board::Xrv => &const { encode_lcm_poll_frame::<18>(b"XRV_0_1_0\0") },
+            Board::Gtv => &const { encode_lcm_poll_frame::<18>(b"GTV_0_1_0\0") },
+            Board::AdvP42a | Board::AdvDg40 => {
+                &const { encode_lcm_poll_frame::<18>(b"ADV_0_1_0\0") }
+            }
+            Board::Adv2 => &const { encode_lcm_poll_frame::<19>(b"ADV2_0_1_0\0") },
+            Board::Atom => &const { encode_lcm_poll_frame::<19>(b"Atom_0_1_0\0") },
+        };
+        self.request_with(identify)
+    }
+
+    #[inline(always)]
+    fn request_with(&mut self, identify_frame: &'static [u8]) -> &'static [u8] {
         if self.pending == Some(PendingSource::Refloat) {
             self.phase = self.phase.on_miss();
         }
@@ -465,16 +499,7 @@ impl Link {
                 identified: false, ..
             } => {
                 self.pending = Some(PendingSource::Refloat);
-                match board {
-                    Board::PintV => &const { encode_lcm_poll_frame::<20>(b"PintV_0_1_0\0") },
-                    Board::Xrv => &const { encode_lcm_poll_frame::<18>(b"XRV_0_1_0\0") },
-                    Board::Gtv => &const { encode_lcm_poll_frame::<18>(b"GTV_0_1_0\0") },
-                    Board::AdvP42a | Board::AdvDg40 => {
-                        &const { encode_lcm_poll_frame::<18>(b"ADV_0_1_0\0") }
-                    }
-                    Board::Adv2 => &const { encode_lcm_poll_frame::<19>(b"ADV2_0_1_0\0") },
-                    Board::Atom => &const { encode_lcm_poll_frame::<19>(b"Atom_0_1_0\0") },
-                }
+                identify_frame
             }
         }
     }

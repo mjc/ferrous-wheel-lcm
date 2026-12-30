@@ -4,13 +4,12 @@
 #[cfg(test)]
 use lcm_core::LcmBrightness;
 use lcm_core::{
-    Board, BoardProfile, Display, FootpadState, Headlight, HeadlightDir, Motion, Percent, Source,
-    Telemetry,
+    Display, FootpadState, Headlight, HeadlightDir, Motion, Percent, Source, Telemetry,
     anim::{
         Animator, BAR_PIXELS, Effect, decay_pixels, fill_bar, hsv_to_rgb, rem_by_10,
         render_color_split, render_toggle_flash, solid_bar,
     },
-    battery::{BatteryAlert, BatteryEstimator},
+    battery::{BatteryAlert, BatterySoc},
     fader::{BrightnessTracker, HeadlightFader, HeadlightMode},
     prefs::{AnimSlot, Preferences},
 };
@@ -69,22 +68,15 @@ enum OverlayKind {
     Fault,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ObservedSample {
-    display_dir: HeadlightDir,
-    battery_percent: Percent,
-    battery_alert: BatteryAlert,
-}
-
 /// Owns display history, pixel animator, 4-factor headlight fader, per-channel
-/// brightness arbitration, battery estimation, timers, and in-place pixel buffer.
+/// brightness arbitration, board-agnostic VESC SoC, timers, and pixel buffer.
 pub(super) struct Lighting {
     fader: HeadlightFader<HEADLIGHT_RAMP_STEP>,
     display: Display,
     animator: Animator,
     brightness: BrightnessTracker,
-    battery: BatteryEstimator,
-    observed: Option<ObservedSample>,
+    battery: BatterySoc,
+    display_dir: Option<HeadlightDir>,
     boot_ms_left: u16,
     preview_ms_left: u16,
     flashlight_peek_ms: u16,
@@ -101,8 +93,8 @@ impl Lighting {
             display: Display::default(),
             animator: Animator::new(),
             brightness: BrightnessTracker::new(),
-            battery: BatteryEstimator::default(),
-            observed: None,
+            battery: BatterySoc::UNKNOWN,
+            display_dir: None,
             boot_ms_left: BOOT_ANIM_MS,
             preview_ms_left: 0,
             flashlight_peek_ms: 0,
@@ -111,6 +103,14 @@ impl Lighting {
             toggle_flash_enabled: false,
             pixels: [[0; 3]; BAR_PIXELS],
         }
+    }
+
+    pub(super) const fn battery_soc(&self) -> BatterySoc {
+        self.battery
+    }
+
+    pub(super) fn observe_battery(&mut self, percent: Percent) {
+        self.battery.observe(percent);
     }
 
     pub(super) fn set_local_headlight(&mut self, percent: Percent) {
@@ -133,37 +133,24 @@ impl Lighting {
     }
 
     /// Update remote per-channel brightness baselines, light direction history,
-    /// and the battery estimator (with VESC `battery_level` fallback) once per poll.
+    /// and any VESC `battery_level` carried by fallback telemetry.
     #[inline(never)]
-    pub(super) fn observe_sample(
-        &mut self,
-        board: Board,
-        t: Telemetry,
-        vesc_battery_pct: Option<Percent>,
-    ) {
+    pub(super) fn observe_sample(&mut self, t: Telemetry, vesc_battery_pct: Option<Percent>) {
         self.brightness.observe_remote(t.brightness());
-        let display_dir = self.display.headlight_dir(&t);
-        let estimate = self.battery.update_with_fallback(
-            board,
-            t.decivolts,
-            t.input_current,
-            vesc_battery_pct,
-        );
-        self.observed = Some(ObservedSample {
-            display_dir,
-            battery_percent: estimate.percent,
-            battery_alert: estimate.alert,
-        });
+        self.display_dir = Some(self.display.headlight_dir(&t));
+        if let Some(pct) = vesc_battery_pct {
+            self.battery.observe(pct);
+        }
     }
 
     /// Advance headlight 4-factor fader (call at 20 ms cadence or per step).
     #[inline(never)]
-    pub(super) fn update_headlights<B: BoardProfile, P: Platform>(
+    pub(super) fn update_headlights<P: Platform>(
         &mut self,
         platform: &mut P,
         input: &LightingInput<'_>,
     ) {
-        let output = if let (Some(t), Some(observed)) = (input.telemetry, self.observed) {
+        let output = if let (Some(t), Some(display_dir)) = (input.telemetry, self.display_dir) {
             let menu_open = !matches_closed(input.menu_status);
             let enabled = input.prefs.enable_headlights;
             let safe = input.safe;
@@ -182,7 +169,7 @@ impl Lighting {
                 // Surfdado: flywheel mode suppresses headlights unless pads are pressed.
                 Headlight::OFF
             } else {
-                match observed.display_dir {
+                match display_dir {
                     HeadlightDir::Off => Headlight::OFF,
                     HeadlightDir::Forward => Headlight::forward(percent),
                     HeadlightDir::Reverse => Headlight::reverse(percent),
@@ -190,24 +177,23 @@ impl Lighting {
             };
 
             self.fader.set_target(headlight);
-            let hl_mode =
-                if (B::HAS_ADV2_BMS && input.external_shutdown) || mode == IdleMode::ShuttingDown {
-                    HeadlightMode::ShuttingDown
-                } else if menu_open || self.flashlight_peek_ms > 0 {
-                    HeadlightMode::Active
-                } else if !enabled {
-                    HeadlightMode::Off
-                } else if mode == IdleMode::Dozing || (safe && input.imu_rolled_on_side) {
-                    HeadlightMode::Dozing
-                } else if safe && mode == IdleMode::Parked {
-                    HeadlightMode::IdleDim
-                } else {
-                    HeadlightMode::Active
-                };
+            let hl_mode = if input.external_shutdown || mode == IdleMode::ShuttingDown {
+                HeadlightMode::ShuttingDown
+            } else if menu_open || self.flashlight_peek_ms > 0 {
+                HeadlightMode::Active
+            } else if !enabled {
+                HeadlightMode::Off
+            } else if mode == IdleMode::Dozing || (safe && input.imu_rolled_on_side) {
+                HeadlightMode::Dozing
+            } else if safe && mode == IdleMode::Parked {
+                HeadlightMode::IdleDim
+            } else {
+                HeadlightMode::Active
+            };
             self.fader.tick_mode(hl_mode)
         } else {
             self.fader = HeadlightFader::new(Headlight::OFF);
-            self.observed = None;
+            self.display_dir = None;
             Headlight::OFF
         };
         platform.set_headlights(output);
@@ -215,7 +201,7 @@ impl Lighting {
 
     /// Render status bar pixels (call at 25 ms / 40 Hz when UART is idle).
     #[inline(never)]
-    pub(super) fn render_pixels<B: BoardProfile, P: Platform>(
+    pub(super) fn render_pixels<P: Platform>(
         &mut self,
         platform: &mut P,
         input: &LightingInput<'_>,
@@ -225,14 +211,15 @@ impl Lighting {
         self.flashlight_peek_ms = self.flashlight_peek_ms.saturating_sub(input.dt_ms);
         self.toggle_flash_ms = self.toggle_flash_ms.saturating_sub(input.dt_ms);
 
-        if let (Some(t), Some(observed)) = (input.telemetry, self.observed) {
+        if let (Some(t), Some(_)) = (input.telemetry, self.display_dir) {
             let status_pct = self
                 .brightness
                 .effective_status(input.prefs.status_brightness);
             let status_intensity = scale_pct_to_u8(status_pct.get());
 
-            // Track 10 s low-battery (< 10%) flash timer while parked.
-            if input.safe && observed.battery_percent.get() < 10 {
+            // Track 10 s low-battery (< 10%) flash timer while parked once SoC is known.
+            let is_low_batt = self.battery.percent().is_some_and(|p| p.get() < 10);
+            if input.safe && is_low_batt {
                 let next = self.low_batt_timer_ms.saturating_add(input.dt_ms);
                 self.low_batt_timer_ms =
                     if next >= LOW_BATT_FLASH_INTERVAL_MS + LOW_BATT_FLASH_WIDTH_MS {
@@ -244,12 +231,12 @@ impl Lighting {
                 self.low_batt_timer_ms = 0;
             }
 
-            let overlay = self.select_overlay::<B>(t, input);
-            self.render_base_or_advance(t, input, observed, status_intensity, overlay.is_some());
+            let overlay = self.select_overlay(t, input);
+            self.render_base_or_advance(t, input, status_intensity, overlay.is_some());
             if let Some(kind) = overlay {
-                self.render_overlay::<B>(kind, t, input, status_intensity);
+                self.render_overlay(kind, t, input, status_intensity);
             }
-        } else if B::HAS_ADV2_BMS && input.external_shutdown {
+        } else if input.external_shutdown {
             render_external_shutdown(input.phase, &mut self.pixels);
         } else {
             render_comm_or_off(input.comm_timeout_fault, input.phase, &mut self.pixels);
@@ -259,13 +246,9 @@ impl Lighting {
 
     /// Convenience combined update for host tests (`App::step`).
     #[cfg(not(target_os = "none"))]
-    pub(super) fn render<B: BoardProfile, P: Platform>(
-        &mut self,
-        platform: &mut P,
-        input: LightingInput<'_>,
-    ) {
-        self.update_headlights::<B, P>(platform, &input);
-        self.render_pixels::<B, P>(platform, &input);
+    pub(super) fn render<P: Platform>(&mut self, platform: &mut P, input: LightingInput<'_>) {
+        self.update_headlights(platform, &input);
+        self.render_pixels(platform, &input);
     }
 
     /// Render the highest-priority base scene, or when an overlay hides the bar,
@@ -275,7 +258,6 @@ impl Lighting {
         &mut self,
         t: &Telemetry,
         input: &LightingInput<'_>,
-        observed: ObservedSample,
         status_intensity: u8,
         overlay_active: bool,
     ) {
@@ -299,12 +281,12 @@ impl Lighting {
                     self.animator
                         .render_fully_charged(intensity, &mut self.pixels);
                 } else {
-                    self.animator.render_charging(
-                        observed.battery_percent,
-                        input.phase,
-                        intensity,
-                        &mut self.pixels,
-                    );
+                    let pct = self
+                        .battery
+                        .percent()
+                        .unwrap_or(const { Percent::try_new(10).unwrap() });
+                    self.animator
+                        .render_charging(pct, input.phase, intensity, &mut self.pixels);
                 }
             }
             return;
@@ -325,7 +307,7 @@ impl Lighting {
             };
         let mut draw_off = false;
         if !high_duty {
-            if observed.battery_alert == BatteryAlert::Critical {
+            if self.battery.alert() == BatteryAlert::Critical {
                 self.boot_ms_left = 0;
                 if !overlay_active {
                     // Never black at 0%: pulse red at >= CRITICAL_MIN_INTENSITY.
@@ -414,11 +396,11 @@ impl Lighting {
         if draw_off {
             // In-place ~750 ms perceptual fade-to-black without a second pixel buffer.
             decay_pixels(&mut self.pixels);
-        } else {
+        } else if let Some(battery_percent) = self.battery.percent() {
             let pad_rgb = (input.prefs.personal_color_hue != 0)
                 .then(|| hsv_to_rgb(input.prefs.personal_color_hue, status_intensity));
             Display::status_bar_with_options(
-                observed.battery_percent,
+                battery_percent,
                 t,
                 status_intensity,
                 input.prefs.enable_duty_alerts,
@@ -426,15 +408,26 @@ impl Lighting {
                 true,
                 &mut self.pixels,
             );
+        } else if high_duty || !t.pads.is_clear() {
+            // Footpads and high-duty warnings render immediately on tick 1 before cmd 51 arrives.
+            let pad_rgb = (input.prefs.personal_color_hue != 0)
+                .then(|| hsv_to_rgb(input.prefs.personal_color_hue, status_intensity));
+            Display::status_bar_with_options(
+                Percent::MAX,
+                t,
+                status_intensity,
+                input.prefs.enable_duty_alerts,
+                pad_rgb,
+                false,
+                &mut self.pixels,
+            );
+        } else {
+            solid_bar(&mut self.pixels, [0; 3]);
         }
     }
 
-    fn select_overlay<B: BoardProfile>(
-        &self,
-        t: &Telemetry,
-        input: &LightingInput<'_>,
-    ) -> Option<OverlayKind> {
-        if B::HAS_ADV2_BMS && input.external_shutdown {
+    fn select_overlay(&self, t: &Telemetry, input: &LightingInput<'_>) -> Option<OverlayKind> {
+        if input.external_shutdown {
             Some(OverlayKind::ExternalShutdown)
         } else if input.mode == IdleMode::ShuttingDown && input.phase & 4 == 0 {
             Some(OverlayKind::ShutdownFlash)
@@ -455,7 +448,7 @@ impl Lighting {
     }
 
     #[inline(never)]
-    fn render_overlay<B: BoardProfile>(
+    fn render_overlay(
         &mut self,
         kind: OverlayKind,
         t: &Telemetry,
@@ -464,9 +457,7 @@ impl Lighting {
     ) {
         match kind {
             OverlayKind::ExternalShutdown => {
-                if B::HAS_ADV2_BMS {
-                    render_external_shutdown(input.phase, &mut self.pixels);
-                }
+                render_external_shutdown(input.phase, &mut self.pixels);
             }
             OverlayKind::ShutdownFlash => solid_bar(&mut self.pixels, [255, 0, 0]),
             OverlayKind::Menu => {

@@ -19,33 +19,11 @@
 )]
 
 pub mod app;
-/// app physical board adapter reusing [`board`] peripherals and pin guards.
-#[cfg(all(
-    target_os = "none",
-    any(
-        feature = "pintv",
-        feature = "xrv",
-        feature = "gtv",
-        feature = "adv-p42a",
-        feature = "adv-dg40",
-        feature = "adv2",
-        feature = "atom"
-    )
-))]
+/// Physical board adapter reusing [`board`] peripherals and pin guards.
+#[cfg(target_os = "none")]
 pub mod app_board;
 /// Bare-metal HK32F030MF4P6 LCM board support package.
-#[cfg(all(
-    target_os = "none",
-    any(
-        feature = "pintv",
-        feature = "xrv",
-        feature = "gtv",
-        feature = "adv-p42a",
-        feature = "adv-dg40",
-        feature = "adv2",
-        feature = "atom"
-    )
-))]
+#[cfg(target_os = "none")]
 pub mod board;
 pub mod buzzer;
 /// Zero-overhead const-generic tick divider.

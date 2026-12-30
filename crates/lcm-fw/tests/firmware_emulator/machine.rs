@@ -50,7 +50,7 @@ pub(super) struct EmuConfig {
 impl EmuConfig {
     pub(super) fn cold_boot() -> Self {
         Self {
-            pc5_policy: Pc5Policy::LowOutput,
+            pc5_policy: Pc5Policy::FloatingInput,
             reset_csr: 0,
             wrpr: BOOTLOADER_WRPR_PROTECTED,
             hold_ms: 1,
@@ -63,7 +63,7 @@ impl EmuConfig {
             cut: None,
             stop_after_refloat_polls: Some(8),
             inject_enter_ota_at_poll: None,
-            adc_charge_raw: 4_095,
+            adc_charge_raw: 0,
             adc_batt_raw: 0,
             iwdg_already_armed: false,
             stop_on_iwdg_expire: false,
@@ -74,6 +74,7 @@ impl EmuConfig {
     pub(super) fn adv2_cold_boot() -> Self {
         Self {
             pc5_policy: Pc5Policy::FloatingInput,
+            adc_charge_raw: 4_095,
             ..Self::cold_boot()
         }
     }
@@ -1438,6 +1439,21 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             st.ignored_recovery_polls += 1;
                         }
                     }
+                } else if frame == lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME {
+                    // Dedicated cmd 51 battery SoC query: respond with exact VESC battery_level (80%).
+                    if in_app && let Some(prev) = st.last_poll_ms.replace(st.sim_ms) {
+                        st.poll_periods_ms.push(st.sim_ms - prev);
+                    }
+                    st.other_vesc_frames += 1;
+                    let mut payload = [0u8; 20];
+                    payload[0] = vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE;
+                    payload[1..5]
+                        .copy_from_slice(&lcm_core::VALUES_SETUP_SELECTIVE_MASK.to_be_bytes());
+                    payload[15..17]
+                        .copy_from_slice(&i16::try_from(st.decivolts).unwrap().to_be_bytes());
+                    payload[17..19].copy_from_slice(&800i16.to_be_bytes());
+                    let reply = vesc_packet(&payload);
+                    st.queue_rx_bytes(&reply);
                 } else {
                     // Valid app VESC frames (charging report, IMU poll).
                     if in_app && let Some(prev) = st.last_poll_ms.replace(st.sim_ms) {

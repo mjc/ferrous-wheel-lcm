@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 #[test]
 fn every_effect_drives_the_bar_and_fits_the_stack() {
-    let (bootloader, app) = build_adv2_firmware();
+    let (bootloader, app) = build_firmware();
     let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
     let flash = build_flash_image(&bootloader, &image);
     for id in 0..Effect::COUNT {
@@ -55,13 +55,14 @@ fn every_effect_drives_the_bar_and_fits_the_stack() {
 
 #[test]
 fn menu_walk_drives_the_bar_and_fits_the_stack() {
-    let (bootloader, app) = build_adv2_firmware();
+    let (bootloader, app) = build_firmware();
     let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
     let flash = build_flash_image(&bootloader, &image);
     let prefs = Preferences {
         headlight_preset: HeadlightPreset::Medium,
         personal_color_hue: 73,
         animations: [Effect::Solid; 5],
+        active_low_charge_sense: true,
         ..Preferences::defaults()
     };
     let mut cfg = EmuConfig {
@@ -97,13 +98,17 @@ fn menu_walk_drives_the_bar_and_fits_the_stack() {
 
 #[test]
 fn uart_reply_and_imu_timeout_share_the_same_frame_period() {
-    let (bootloader, app) = build_adv2_firmware();
+    let (bootloader, app) = build_firmware();
     let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
     let flash = build_flash_image(&bootloader, &image);
-    // Seven immediate Refloat replies and one unanswered IMU request.
+    // Refloat replies, cmd 51 battery reply, and unanswered IMU request all share exact 76 ms period.
     let res = run_unicorn(&flash, EmuConfig::adv2_cold_boot());
     assert_app_running_cleanly(&res);
-    assert_eq!(res.poll_periods_ms, [76; 8]);
+    assert!(
+        res.poll_periods_ms.len() >= 8 && res.poll_periods_ms.iter().all(|&dt| dt == 76),
+        "expected exact 76 ms poll periods across Refloat, cmd 51, and IMU timeout (got {:?})",
+        res.poll_periods_ms
+    );
     assert!(
         res.periods_ms.len() >= 500,
         "1 kHz watchdog loop should pet >= 500 times over 8 polls (got {})",

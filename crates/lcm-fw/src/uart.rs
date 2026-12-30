@@ -36,37 +36,37 @@ pub trait UartPort {
     fn poll_rx(&mut self) -> RxByte;
 }
 
-/// Compact outcome returned from [`UartSession::poll`] (3 bytes on Thumb-1).
+/// Compact outcome returned from [`UartSession::poll`] (3 bytes on Thumb-1 for 1-byte `K`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExchangeOutcome {
+pub enum ExchangeOutcome<K: Copy = u8> {
     /// Exchange is still in progress, or the session is idle.
     Pending,
     /// A complete short frame of `len` bytes was buffered for request `kind`.
     Frame {
         /// Caller-supplied request identifier echoed from [`UartSession::start`].
-        kind: u8,
+        kind: K,
         /// Total raw frame length in bytes written into `rx_buf`.
         len: u8,
     },
     /// TX or RX deadline elapsed for request `kind`; the session returned to idle.
     Timeout {
         /// Caller-supplied request identifier echoed from [`UartSession::start`].
-        kind: u8,
+        kind: K,
     },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
+enum Phase<K: Copy> {
     Idle,
     Tx {
         tx: &'static [u8],
         pos: u8,
-        kind: u8,
+        kind: K,
         started_ms: u8,
     },
     Rx {
         used: u8,
-        kind: u8,
+        kind: K,
         started_ms: u8,
     },
 }
@@ -77,33 +77,33 @@ enum Phase {
 /// polling a UART exchange, guaranteeing that timing-sensitive operations
 /// (WS2812 bitbanging, EEPROM flushes) cannot overlap active 115,200-baud RX.
 #[derive(Debug)]
-pub struct UartIdle<'a>(core::marker::PhantomData<&'a mut UartSession>);
+pub struct UartIdle<'a, K: Copy = u8>(core::marker::PhantomData<&'a mut UartSession<K>>);
 
 const _: () = assert!(core::mem::size_of::<UartIdle<'_>>() == 0);
 const _: () = assert!(core::mem::size_of::<Option<UartIdle<'_>>>() == 1);
 
-impl UartIdle<'static> {
+impl<K: Copy> UartIdle<'static, K> {
     /// Construct a simulated idle witness for host tests and `lcm-sim`.
     #[cfg(not(target_os = "none"))]
     #[must_use]
-    pub const fn simulated() -> UartIdle<'static> {
+    pub const fn simulated() -> UartIdle<'static, K> {
         UartIdle(core::marker::PhantomData)
     }
 }
 
 /// Single-owner nonblocking request/response session using wrapping 8-bit millisecond ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UartSession {
-    phase: Phase,
+pub struct UartSession<K: Copy = u8> {
+    phase: Phase<K>,
 }
 
-impl Default for UartSession {
+impl<K: Copy> Default for UartSession<K> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl UartSession {
+impl<K: Copy> UartSession<K> {
     /// Create an idle UART session.
     #[must_use]
     pub const fn new() -> Self {
@@ -128,7 +128,7 @@ impl UartSession {
     /// preventing [`Self::start`] or [`Self::poll`] until the idle window ends.
     #[inline]
     #[must_use]
-    pub fn idle_window(&mut self) -> Option<UartIdle<'_>> {
+    pub fn idle_window(&mut self) -> Option<UartIdle<'_, K>> {
         if self.is_idle() {
             Some(UartIdle(core::marker::PhantomData))
         } else {
@@ -138,7 +138,7 @@ impl UartSession {
 
     /// Drain up to [`MAX_DRAIN_POLLS`] stale RX bytes or errors and begin transmitting `tx`.
     #[inline(never)]
-    pub fn start(&mut self, port: &mut impl UartPort, tx: &'static [u8], kind: u8, now_ms: u8) {
+    pub fn start(&mut self, port: &mut impl UartPort, tx: &'static [u8], kind: K, now_ms: u8) {
         let mut remaining = MAX_DRAIN_POLLS;
         while remaining != 0 {
             match port.poll_rx() {
@@ -165,7 +165,7 @@ impl UartSession {
         port: &mut impl UartPort,
         rx_buf: &mut [u8],
         now_ms: u8,
-    ) -> ExchangeOutcome {
+    ) -> ExchangeOutcome<K> {
         match self.phase {
             Phase::Idle => ExchangeOutcome::Pending,
             Phase::Tx {
@@ -429,7 +429,7 @@ mod tests {
     fn idle_window_is_zero_sized() {
         assert_eq!(core::mem::size_of::<UartIdle<'_>>(), 0);
         assert_eq!(core::mem::size_of::<Option<UartIdle<'_>>>(), 1);
-        let sim = UartIdle::simulated();
+        let sim = UartIdle::<u8>::simulated();
         assert_eq!(core::mem::size_of_val(&sim), 0);
     }
 

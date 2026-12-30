@@ -26,16 +26,8 @@ unicorn-engine = { version = "2.1.5", default-features = false, features = ["arc
 refloat-protocol = { workspace = true }
 
 [features]
-default = ["adv2"]
+default = []
 emulator = ["dep:unicorn-engine"]
-pintv = []
-xrv = []
-gtv = []
-adv-p42a = []
-adv-dg40 = []
-adv2 = []
-atom = []
-bench-ota = []
 
 [[bin]]
 name = "lcm-size"

@@ -127,10 +127,8 @@ pub enum Board {
 
 /// Compile-time board profile marker.
 ///
-/// Carrying the board as a zero-sized type parameter (for example
-/// `App<Adv2, BENCH_OTA>`) guarantees LLVM monomorphizes a single board
-/// constant at compile time, stripping unused Refloat poll strings and
-/// battery curves from Cortex-M0 firmware images.
+/// Carrying the board as a zero-sized type parameter lets host tools and
+/// simulators select a board profile without runtime branching.
 pub trait BoardProfile: Copy + Default {
     /// Runtime [`Board`] identifier for this compile-time profile.
     const BOARD: Board;
@@ -213,8 +211,9 @@ mod wire;
 pub use wire::{
     CentiampCurrent, Decivolts, Error, FootpadState, LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS,
     LCM_COMMAND_ID, LcmBrightness, Link, Motion, Percent, RefloatFlags, RefloatState, Reply,
-    Source, Telemetry, VALUES_SETUP_SELECTIVE_MASK, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, crc,
-    decode, decode_values_selective, encode_charge, is_external_shutdown_payload,
+    Source, Telemetry, UNIVERSAL_LCM_POLL_FRAME, VALUES_SETUP_SELECTIVE_MASK,
+    VALUES_SETUP_SELECTIVE_REQUEST_FRAME, crc, decode, decode_values_selective, encode_charge,
+    is_external_shutdown_payload,
 };
 
 impl Board {

@@ -8,13 +8,13 @@ From the repository's devenv, use `cargo vesc lcm`. The underlying tool is `lcm-
 cargo vesc lcm build
 cargo vesc lcm size
 images="$CARGO_TARGET_DIR/thumbv6m-none-eabi/release"
-cargo vesc lcm audit --app "$images/lcm-app-adv2.bin"
-cargo vesc lcm update bundle "$images/lcm-bootloader-adv2.bin" 3 "$images/lcm-app-adv2.bin" adv2-factory-v3.bin
+cargo vesc lcm audit --app "$images/lcm-app.bin"
+cargo vesc lcm update bundle "$images/lcm-bootloader.bin" 3 "$images/lcm-app.bin" lcm-factory-v3.bin
 ```
 
-The default build audits and creates production and bench images for PintV and ADV2. `size` checks all six supported board profiles. Pass `--version 3` to set the version in generated `.lcm` and factory files. To package a custom app binary linked at `0x0800_0A00`, use `cargo vesc lcm build --version 3 --app app.bin --output custom-v3.lcm`. The 13,824-byte `.lcm` file is for VESC Tool. The 16,384-byte factory bundle includes the bootloader and is only for first installation or physical recovery.
+The default build audits and creates the universal bootloader and app images. `size` checks the universal size probe. Pass `--version 3` to set the version in generated `.lcm` and factory files. To package a custom app binary linked at `0x0800_0A00`, use `cargo vesc lcm build --version 3 --app app.bin --output custom-v3.lcm`. The 13,824-byte `.lcm` file is for VESC Tool. The 16,384-byte factory bundle includes the bootloader and is only for first installation or physical recovery.
 
-For a quick ADV2 ARM release ELF build, use `cargo build -p lcm-fw`. For PintV, use `cargo build -p lcm-fw --no-default-features --features pintv`.
+For a quick ARM release ELF build, use `cargo build -p lcm-fw`.
 
 ## Install an app
 
@@ -25,8 +25,8 @@ cargo vesc lcm update ble --help
 cargo vesc lcm update uart --help
 ```
 
-- `cargo vesc lcm update ble --usb 3 "$images/lcm-app-adv2.bin"` uses the Update Bridge over a USB connection to the ESC. Use the device selector shown in the help for Bluetooth.
-- `cargo vesc lcm update uart 3 "$images/lcm-app-adv2.bin" /dev/ttyUSB0` serves pages directly to an LCM in recovery. Replace the example port with the connected adapter.
+- `cargo vesc lcm update ble --usb 3 "$images/lcm-app.bin"` uses the Update Bridge over a USB connection to the ESC. Use the device selector shown in the help for Bluetooth.
+- `cargo vesc lcm update uart 3 "$images/lcm-app.bin" /dev/ttyUSB0` serves pages directly to an LCM in recovery. Replace the example port with the connected adapter.
 - `cargo vesc lcm update reset --usb` discards the bridge session. This can interrupt an active transfer. It cannot restore the previous app.
 
 ## ST-Link over SWD

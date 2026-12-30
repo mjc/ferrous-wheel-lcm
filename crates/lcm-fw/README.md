@@ -14,7 +14,7 @@ The [bootloader](src/bin/lcm-bootloader.rs) initializes the clocks, pins, millis
 
 Hold the button for four seconds at startup to open the longer recovery window. An invalid app also opens that window. The bootloader requests the manifest first. Once it accepts that manifest it invalidates the one in flash, writes the 107 body pages, checks the vectors and body checksum, then writes the new manifest. It sends the installed version back over UART.
 
-If recovery times out before the bootloader invalidates a valid app, the existing app can still boot. With no valid app, the bootloader releases the power latch. The next startup retries recovery. The standard build requires writable app pages. The `bench-ota` build skips the protection check in software and allows recovery requests without fresh parked telemetry unless the last known state was unsafe.
+If recovery times out before the bootloader invalidates a valid app, the existing app can still boot. With no valid app, the bootloader releases the power latch. The next startup retries recovery. Recovery requires writable app pages in `FLASH_WRPR`.
 
 ## App
 
@@ -29,11 +29,11 @@ With idle timeout enabled and continuous parked telemetry, the idle timer enters
 | `PA1` | Status LED | Push-pull output, active-low |
 | `PA2` | Power latch | Push-pull output, active-high |
 | `PA3` | Buzzer | Push-pull output, active-high |
-| `PB4` | Headlight / taillight PWM | `TIM1_CH2N` `AF3`, 100 Hz inverted |
+| `PB4` | Headlight / taillight PWM | `TIM1_CH2N` `AF3`, 976.6 Hz inverted |
 | `PB5` | `SWCLK` | Strictly preserved (compile-time checked) |
 | `PC3` | Power button | Input with internal pull-up, active-low |
 | `PC4` | `ADC1` input | Analog `AF7` |
-| `PC5` | Charge control | ADV2 leaves this pin floating. PintV holds it LOW. |
+| `PC5` | Charge control / `CHG_IN` | Floating input universally (never driven HIGH or LOW) |
 | `PC6` | Reverse headlight direction | Push-pull output, LOW at boot |
 | `PC7` | Forward headlight direction | Push-pull output, LOW at boot |
 | `PD1` | `USART1` TX | `AF1` push-pull, 115200 8N1 |
@@ -55,4 +55,4 @@ cargo vesc lcm size
 cargo run --locked -p lcm-fw --example lcm-sim -- --board adv2 --interactive
 ```
 
-The Unicorn tests execute the linked Cortex-M0 firmware, including recovery after interrupted page writes. The size probe measures a subset of the software for six board profiles. Only `cargo vesc lcm build` produces the installable images.
+The Unicorn tests execute the linked Cortex-M0 firmware, including recovery after interrupted page writes. The size probe measures the universal image subset. Only `cargo vesc lcm build` produces the installable images.

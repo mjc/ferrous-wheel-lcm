@@ -3,7 +3,7 @@
 use core::num::NonZeroU8;
 
 use lcm_core::{
-    Board, Error, FootpadState, Link, Percent, RefloatState, Source, Telemetry,
+    Error, FootpadState, Link, Percent, RefloatState, Source, Telemetry, decode_values_selective,
     imu::{ImuOrientation, ImuSample},
 };
 
@@ -14,9 +14,7 @@ const TELEMETRY_STALE_MISSES: u8 = 20;
 
 pub(super) const IMU_STALE_MISSES: u8 = 4;
 
-/// ADV2 full-charge voltage threshold (`83.0 V` in decivolts).
-const ADV2_FULL_CHARGE_DV: u16 = 830;
-/// Dwell time at or above full-charge voltage before transitioning to [`ChargeState::Full`].
+/// Dwell time at full charge (`>= 99%`) before transitioning to [`ChargeState::Full`].
 const FULL_CHARGE_DWELL_MS: u16 = 2_000;
 
 const _: () = {
@@ -24,13 +22,13 @@ const _: () = {
     assert!(IMU_STALE_MISSES >= 2);
 };
 
-/// Decoded analog inputs from `ADC1` (`PC4`/`PD3` footpads and ADV2 `PD2` charge sense).
+/// Decoded analog inputs from `ADC1` (`PC4`/`PD3` footpads and `PD2` charge sense).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdcState {
     /// Decoded local footpad contact state (`>= 2.5 V` threshold).
     pub footpads: FootpadState,
-    /// Whether ADV2 `PD2` hardware charge sense detects a plugged charger (`< 3.0 V`).
-    pub charger_present: bool,
+    /// Whether `PD2` (`ADC1 CH4`) reads at or above `3.0 V` (proving an ADV2 active-low pull-up).
+    pub pd2_high: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<AdcState>() == 2);
@@ -43,7 +41,7 @@ pub(super) enum ChargeState {
     None,
     /// Actively charging (Refloat `Charging` or ADV2 `PD2 < 3.0 V`).
     Charging,
-    /// Charging complete (`>= 83.0 V` for `> 2 s` on ADV2).
+    /// Charging complete (`>= 99%` VESC SoC for `>= 2 s` while charging).
     Full,
 }
 
@@ -68,9 +66,9 @@ impl ChargeTracker {
 
     pub(super) fn update(
         &mut self,
-        has_adv2_bms: bool,
         telemetry: Option<Telemetry>,
         charger_present: bool,
+        is_full_soc: bool,
         dt_ms: u16,
     ) -> ChargeState {
         let refloat_charging = match telemetry {
@@ -83,19 +81,12 @@ impl ChargeTracker {
             },
             None => false,
         };
-        if !refloat_charging && !(has_adv2_bms && charger_present) {
+        if !refloat_charging && !charger_present {
             self.full_dwell_ms = 0;
             self.state = ChargeState::None;
             return ChargeState::None;
         }
-        if !has_adv2_bms {
-            self.full_dwell_ms = 0;
-            self.state = ChargeState::Charging;
-            return ChargeState::Charging;
-        }
-        if let Some(t) = telemetry
-            && t.decivolts.get() >= ADV2_FULL_CHARGE_DV
-        {
+        if is_full_soc {
             self.full_dwell_ms = self.full_dwell_ms.saturating_add(dt_ms);
             if self.full_dwell_ms >= FULL_CHARGE_DWELL_MS {
                 self.state = ChargeState::Full;
@@ -132,37 +123,6 @@ impl TelemetryAccess {
         match self {
             Self::Stationary(pads) => pads.is_clear(),
             Self::Unsafe => false,
-        }
-    }
-}
-
-/// Sticky safety guard across unconfirmed (`Missing`) telemetry frames.
-///
-/// - `Clear`: initial state or fresh parked Refloat/FOB telemetry; allows both
-///   bench OTA and missing-telemetry manual shutdown.
-/// - `ManualShutdownOnly`: fresh stationary generic VESC fallback (no Refloat/FOB);
-///   allows missing-telemetry manual shutdown while still blocking bench OTA.
-/// - `Blocked`: active riding, charging, footpads, handtest, or moving/loaded VESC;
-///   blocks both bench OTA and missing-telemetry manual shutdown until parked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SafetyGuard {
-    Clear,
-    ManualShutdownOnly,
-    Blocked,
-}
-
-impl SafetyGuard {
-    const fn allows_bench_ota(self) -> bool {
-        match self {
-            Self::Clear => true,
-            Self::ManualShutdownOnly | Self::Blocked => false,
-        }
-    }
-
-    const fn allows_missing_shutdown(self) -> bool {
-        match self {
-            Self::Clear | Self::ManualShutdownOnly => true,
-            Self::Blocked => false,
         }
     }
 }
@@ -212,7 +172,9 @@ pub(super) struct TelemetryTracker {
     link: Link,
     current: Option<Telemetry>,
     freshness: SampleFreshness,
-    guard: SafetyGuard,
+    /// Sticky riding guard: `true` initially or after fresh parked/stationary telemetry;
+    /// `false` after active riding, charging, footpads, handtest, or moving/loaded VESC.
+    missing_shutdown_allowed: bool,
     comm: CommHealth,
 }
 
@@ -222,13 +184,17 @@ impl TelemetryTracker {
             link: Link::default(),
             current: None,
             freshness: SampleFreshness::Unavailable,
-            guard: SafetyGuard::Clear,
+            missing_shutdown_allowed: true,
             comm: CommHealth::new(),
         }
     }
 
-    pub(super) fn request(&mut self, board: Board) -> &'static [u8] {
-        self.link.request(board)
+    pub(super) fn request(&mut self) -> &'static [u8] {
+        self.link.request_universal()
+    }
+
+    pub(super) const fn in_vesc_fallback(&self) -> bool {
+        self.link.in_vesc_fallback()
     }
 
     pub(super) const fn current(&self) -> Option<Telemetry> {
@@ -284,7 +250,7 @@ impl TelemetryTracker {
     }
 
     const fn missing_evidence(&self) -> ShutdownEvidence {
-        if self.guard.allows_missing_shutdown() {
+        if self.missing_shutdown_allowed {
             ShutdownEvidence::Missing
         } else {
             ShutdownEvidence::Unsafe
@@ -292,14 +258,21 @@ impl TelemetryTracker {
     }
 
     /// Return whether an OTA control frame may be accepted right now.
-    pub(super) fn allows_enter_ota<const BENCH_OTA: bool>(&self) -> bool {
-        if BENCH_OTA {
-            return self.guard.allows_bench_ota();
-        }
+    pub(super) fn allows_enter_ota(&self) -> bool {
         match self.freshness {
             SampleFreshness::Fresh(access) => access.allows_parked_actions(),
             SampleFreshness::Cached(_) | SampleFreshness::Unavailable => false,
         }
+    }
+
+    /// Decode a dedicated slow-slot `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`)
+    /// reply solely for its VESC-computed `battery_level` percentage without
+    /// altering Refloat telemetry freshness or safety guards.
+    pub(super) fn observe_battery_poll(&mut self, payload: Option<&[u8]>) -> Option<Percent> {
+        let body = payload?;
+        let (_, pct) = decode_values_selective(body).ok()?;
+        self.comm.record_reply();
+        pct
     }
 
     /// Ingest one non-IMU poll payload (with local ADC footpad fallback for
@@ -318,24 +291,24 @@ impl TelemetryTracker {
             Ok(Some(mut telemetry)) => {
                 self.comm.record_reply();
                 let mut access = TelemetryAccess::Unsafe;
-                let mut guard = SafetyGuard::Blocked;
+                let mut allow_missing = false;
                 let mut evidence = ShutdownEvidence::Unsafe;
                 if let Source::Vesc = telemetry.source {
                     telemetry.pads = adc_pads;
                     if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
-                        guard = SafetyGuard::ManualShutdownOnly;
+                        allow_missing = true;
                         evidence = ShutdownEvidence::Missing;
                     }
                 } else if telemetry.is_stationary_for_menu() {
                     access = TelemetryAccess::Stationary(telemetry.pads);
                     if telemetry.pads.is_clear() {
-                        guard = SafetyGuard::Clear;
+                        allow_missing = true;
                         evidence = ShutdownEvidence::Parked;
                     }
                 }
                 self.current = Some(telemetry);
                 self.freshness = SampleFreshness::Fresh(access);
-                self.guard = guard;
+                self.missing_shutdown_allowed = allow_missing;
                 evidence
             }
             Ok(None) => {
@@ -372,10 +345,11 @@ impl TelemetryTracker {
 
 /// Freshness-tracked IMU lift, side-roll, and roll-sign detector.
 ///
+/// Uses a 2-sample side-roll dwell (`~2.4 s` at the 1.2 s interleaved IMU cadence).
 /// `misses == IMU_STALE_MISSES` represents the initial/expired state with
 /// `orientation` and all output flags cleared.
 pub(super) struct ImuTracker {
-    orientation: ImuOrientation,
+    orientation: ImuOrientation<65, 2>,
     misses: u8,
     lifted: bool,
     rolled_on_side: bool,

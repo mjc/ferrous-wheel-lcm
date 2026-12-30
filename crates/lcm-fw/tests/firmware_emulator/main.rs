@@ -125,23 +125,11 @@ type FirmwareBinaries = (Vec<u8>, Vec<u8>);
 
 fn build_firmware() -> FirmwareBinaries {
     static BINS: OnceLock<FirmwareBinaries> = OnceLock::new();
-    BINS.get_or_init(|| compile_firmware("lcm-bootloader-emu-cache", "pintv"))
+    BINS.get_or_init(|| compile_firmware("lcm-bootloader-emu-universal-cache"))
         .clone()
 }
 
-fn build_adv2_bench_firmware() -> FirmwareBinaries {
-    static BINS: OnceLock<FirmwareBinaries> = OnceLock::new();
-    BINS.get_or_init(|| compile_firmware("lcm-bootloader-emu-adv2-bench-cache", "adv2,bench-ota"))
-        .clone()
-}
-
-fn build_adv2_firmware() -> FirmwareBinaries {
-    static BINS: OnceLock<FirmwareBinaries> = OnceLock::new();
-    BINS.get_or_init(|| compile_firmware("lcm-bootloader-emu-adv2-cache", "adv2"))
-        .clone()
-}
-
-fn compile_firmware(cache_name: &str, features: &str) -> FirmwareBinaries {
+fn compile_firmware(cache_name: &str) -> FirmwareBinaries {
     let root = target_root();
     let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref()).join(cache_name);
     for name in ["lcm-bootloader", "lcm-app"] {
@@ -155,9 +143,6 @@ fn compile_firmware(cache_name: &str, features: &str) -> FirmwareBinaries {
                 "--target",
                 "thumbv6m-none-eabi",
                 "--release",
-                "--no-default-features",
-                "--features",
-                features,
                 "--bin",
                 name,
                 "--target-dir",

@@ -32,8 +32,10 @@ fn main() -> std::process::ExitCode {
 mod sim {
     use core::fmt::Write as _;
     use hk32f030m::EepromRegion;
-    use lcm_core::{Adv2, Board, Headlight, HeadlightDrive, MAX_FRAME, PintV, RefloatState};
-    use lcm_fw::app::{App, AppAction, BoardBms, Platform};
+    use lcm_core::{
+        Adv2, Board, BoardProfile, Headlight, HeadlightDrive, MAX_FRAME, PintV, RefloatState,
+    };
+    use lcm_fw::app::{App, AppAction, Platform};
     use refloat_protocol::{
         Decivolts, FootpadState, LCM_POLL_HEADER, LcmBrightness, LcmExtension, LcmFlags,
         LcmPollReply, LcmSample, POLL_FRAME_OVERHEAD, Percent, PitchDegrees, Relay,
@@ -749,9 +751,10 @@ Commands:
         }
     }
 
-    /// Simulation runner wrapping one real [`App<B, false>`] instance.
-    pub(crate) struct Simulator<B: BoardBms> {
-        app: App<B, false>,
+    /// Simulation runner wrapping one real universal [`App`] instance.
+    pub(crate) struct Simulator<B: BoardProfile> {
+        _board: core::marker::PhantomData<B>,
+        app: App,
         platform: SimPlatform,
         frame_buf: [u8; MAX_FRAME],
         tick: usize,
@@ -769,10 +772,11 @@ Commands:
         pub(crate) watchdog_pets: usize,
     }
 
-    impl<B: BoardBms> Simulator<B> {
+    impl<B: BoardProfile> Simulator<B> {
         pub(crate) fn new(ansi: bool, delay_ms: u64) -> Self {
             let mut platform = SimPlatform::default();
             Self {
+                _board: core::marker::PhantomData,
                 app: App::new(&mut platform),
                 platform,
                 frame_buf: [0u8; MAX_FRAME],
@@ -886,7 +890,7 @@ Commands:
         }
     }
 
-    fn run_step_emit<B: BoardBms, W: Write>(
+    fn run_step_emit<B: BoardProfile, W: Write>(
         sim: &mut Simulator<B>,
         out: &mut W,
         override_label: Option<&str>,
@@ -898,7 +902,7 @@ Commands:
     }
 
     /// Run the scripted demo tour across all major LCM states, ending in guarded shutdown.
-    pub(crate) fn run_demo<B: BoardBms, W: Write>(
+    pub(crate) fn run_demo<B: BoardProfile, W: Write>(
         sim: &mut Simulator<B>,
         out: &mut W,
     ) -> io::Result<SimSummary> {
@@ -1069,7 +1073,7 @@ Commands:
     }
 
     /// Run an interactive command loop reading line commands from `input`.
-    pub(crate) fn run_interactive<B: BoardBms, R: BufRead, W: Write>(
+    pub(crate) fn run_interactive<B: BoardProfile, R: BufRead, W: Write>(
         sim: &mut Simulator<B>,
         input: R,
         out: &mut W,
@@ -1209,7 +1213,7 @@ Commands:
         Ok(summary)
     }
 
-    fn execute<B: BoardBms>(config: CliConfig) -> io::Result<SimSummary> {
+    fn execute<B: BoardProfile>(config: CliConfig) -> io::Result<SimSummary> {
         let mut sim = Simulator::<B>::new(config.ansi, config.delay_ms);
         let stdout = io::stdout();
         let mut out = stdout.lock();
@@ -1485,8 +1489,8 @@ hold 35
         assert!(output.contains("HL:OFF   0%"));
         assert!(output.contains("Shutdown"));
 
-        // Exercise VESC fallback path cleanly.
-        let vesc_script = "vesc v=600 erpm=1500 duty=45\nstep 14\nquit\n";
+        // Exercise VESC fallback path cleanly (2% per fader step reaches 100% in 50 steps).
+        let vesc_script = "vesc v=600 erpm=1500 duty=45\nstep 52\nquit\n";
         let mut vesc_sim = Simulator::<PintV>::new(false, 0);
         let mut vesc_buf = Vec::new();
         let vesc_summary = run_interactive(

@@ -7,7 +7,7 @@ fn failed_eeprom_write_stops_retrying_after_bound() {
         fail_eeprom_writes: true,
         ..Mock::default()
     };
-    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut app = App::new(&mut p);
     click_sequence(&mut app, &mut p, 1);
     for _ in 0..10 {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
@@ -28,7 +28,7 @@ fn corrupt_primary_eeprom_recovers_from_mirrored_backup_slot() {
         storage: Some(storage),
         ..Mock::default()
     };
-    let app = App::<lcm_core::PintV, false>::new(&mut mock);
+    let app = App::new(&mut mock);
     assert_eq!(app.store.prefs, saved);
 }
 

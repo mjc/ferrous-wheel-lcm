@@ -1,19 +1,19 @@
-//! Bare-metal PintV / ADV2 LCM board support on top of [`hk32f030m`].
+//! Universal bare-metal HK32F030MF4P6 LCM board support on top of [`hk32f030m`].
 //!
-//! Pinout from `surfdado/floatwheel 5e64fdc21 LCM/Code/Drive` on the
-//! HK32F030MF4P6 TSSOP-20:
+//! Pinout from `surfdado/floatwheel 5e64fdc21 LCM/Code/Drive` and `ADV2_LCM_ESC_Core.PDF`
+//! on the HK32F030MF4P6 TSSOP-20:
 //! - `PA1`: status LED (active-low)
 //! - `PA2`: power latch (active-high)
 //! - `PA3`: buzzer (active-high)
 //! - `PB4`: headlight/taillight PWM (`TIM1_CH2N` `AF3`)
 //! - `PB5`: `SWCLK` (strictly preserved)
 //! - `PC3`: power button (active-low, internal pull-up)
-//! - `PC4`: `ADC1` input (`AF7` analog)
-//! - `PC5`: charge control / `CHG_IN` (never driven HIGH; floating input on ADV2
-//!   per `ADV2_LCM_ESC_Core.PDF`, output LOW on non-ADV2; hardware continuity unverified)
+//! - `PC4`: `ADC1` input (`AF7` analog, footpad 1)
+//! - `PC5`: floating input universally (never driven HIGH or LOW; safe on ADV2
+//!   where `PC5` ties to `PD2`/`CHG_IN` and preserves HK32 reset Hi-Z on V3.4/PintV)
 //! - `PC6` / `PC7`: reverse / forward headlight direction outputs
 //! - `PD1` / `PD6`: `USART1` TX / RX (`AF1`, 115200 8N1)
-//! - `PD2` / `PD3`: `ADC1` inputs (`AF7` analog)
+//! - `PD2` / `PD3`: `ADC1` inputs (`AF7` analog, charge sense / footpad 2)
 //! - `PD4`: 10-LED WS2812 status bar (GRB order)
 //! - `PD5`: `SWDIO` (strictly preserved)
 
@@ -31,30 +31,12 @@ use hk32f030m::hal::{
 use hk32f030m::regs::{GPIOA_BASE, GPIOC_BASE, GPIOD_BASE, Pin};
 use lcm_core::{FootpadState, Headlight};
 
-const fn flag(on: bool) -> usize {
-    if on { 1 } else { 0 }
-}
-
-const BOARD_FEATURE_COUNT: usize = flag(cfg!(feature = "pintv"))
-    + flag(cfg!(feature = "xrv"))
-    + flag(cfg!(feature = "gtv"))
-    + flag(cfg!(feature = "adv-p42a"))
-    + flag(cfg!(feature = "adv-dg40"))
-    + flag(cfg!(feature = "adv2"))
-    + flag(cfg!(feature = "atom"));
-
-const _: () = assert!(
-    BOARD_FEATURE_COUNT == 1,
-    "select exactly one LCM board feature (use --no-default-features --features <board>)"
-);
-
-/// Zero-sized board output pin that refuses `PC5` on every profile at compile time.
+/// Zero-sized board output pin that refuses `PC5` at compile time.
 ///
-/// The LCM firmware never drives `PC5` high. On non-ADV2 boards the bootloader
-/// holds `PC5` LOW; on ADV2 the published schematic ties `PC5` to `PD2`/`CHG_IN`
-/// so the bootloader leaves it a floating input. Wrapping [`Output`] in
-/// `BoardOutput` makes driving `PC5` high impossible to compile, complementing
-/// the static Thumb-1 binary auditor.
+/// The universal bootloader leaves `PC5` as a floating input and locks all
+/// GPIO ports before launching the app. Wrapping [`Output`] in `BoardOutput`
+/// makes driving `PC5` impossible to compile, complementing the static
+/// Thumb-1 binary auditor.
 #[derive(Clone, Copy, Debug)]
 pub struct BoardOutput<const PORT: u32, const PIN: u8>(Output<PORT, PIN>);
 
@@ -121,28 +103,6 @@ pub type HeadlightFwd = ActiveHigh<BoardOutput<GPIOC_BASE, 7>>;
 const PC6: Pin<GPIOC_BASE, 6> = Pin::new(); // reverse headlight direction
 const PC7: Pin<GPIOC_BASE, 7> = Pin::new(); // forward headlight direction
 
-/// Compile-time board profile ZST for the linked app slot.
-#[cfg(feature = "pintv")]
-pub type SelectedBoard = lcm_core::PintV;
-/// Compile-time board profile ZST for the linked app slot.
-#[cfg(feature = "xrv")]
-pub type SelectedBoard = lcm_core::Xrv;
-/// Compile-time board profile ZST for the linked app slot.
-#[cfg(feature = "gtv")]
-pub type SelectedBoard = lcm_core::Gtv;
-/// Compile-time board profile ZST for the linked app slot.
-#[cfg(feature = "adv-p42a")]
-pub type SelectedBoard = lcm_core::AdvP42a;
-/// Compile-time board profile ZST for the linked app slot.
-#[cfg(feature = "adv-dg40")]
-pub type SelectedBoard = lcm_core::AdvDg40;
-/// Compile-time board profile ZST for the linked app slot.
-#[cfg(feature = "adv2")]
-pub type SelectedBoard = lcm_core::Adv2;
-/// Compile-time board profile ZST for the linked app slot.
-#[cfg(feature = "atom")]
-pub type SelectedBoard = lcm_core::Atom;
-
 const _: () = {
     use core::mem::size_of;
     assert!(size_of::<PowerButton>() == 0);
@@ -151,7 +111,6 @@ const _: () = {
     assert!(size_of::<Buzzer>() == 0);
     assert!(size_of::<HeadlightRev>() == 0);
     assert!(size_of::<HeadlightFwd>() == 0);
-    assert!(size_of::<SelectedBoard>() == 0);
     assert!(size_of::<AdcReading>() == 2);
 };
 
@@ -209,20 +168,21 @@ impl UartPort for Uart1Port {
 
 /// Local analog footpad activation threshold (~2.5 V) in 12-bit ADC counts.
 const FOOTPAD_THRESHOLD_COUNTS: u16 = mv_to_counts(2_500);
-/// ADV2 BMS `PD2` (`SENS_Charge`) active-low charger-present threshold (< 3.0 V)
-/// in 12-bit ADC counts.
-#[cfg(feature = "adv2")]
-const ADV2_CHARGE_SENSE_COUNTS: u16 = mv_to_counts(3_000);
+/// ADV2 BMS `PD2` (`CHG_IN`) unplugged pull-up threshold (>= 3.0 V) in 12-bit ADC counts.
+///
+/// Boards with an active-low BMS pull-up on `PD2` read `>= 3.0 V` unplugged and
+/// `< 3.0 V` while a charger is plugged in. Boards without that pull-up sit
+/// near `0 V` unplugged and never self-latch active-low charge detection.
+const PD2_HIGH_COUNTS: u16 = mv_to_counts(3_000);
 
 /// Decoded analog input readings from `ADC1` (`PC4`, `PD3`, `PD2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AdcReading {
     pub(crate) footpads: FootpadState,
-    pub(crate) charger_present: bool,
+    pub(crate) pd2_high: bool,
 }
 
-/// Sample the analog board channels and decode thresholded states
-/// (`PD2` charge sense is only sampled on ADV2).
+/// Sample all three analog board channels and decode thresholded states.
 pub(crate) fn read_adc(adc: &Adc1) -> AdcReading {
     #[inline(never)]
     fn read_above(adc: &Adc1, ch: AdcChannel, threshold: u16) -> bool {
@@ -230,20 +190,12 @@ pub(crate) fn read_adc(adc: &Adc1) -> AdcReading {
     }
     let left = read_above(adc, AdcChannel::Footpad1, FOOTPAD_THRESHOLD_COUNTS);
     let right = read_above(adc, AdcChannel::Footpad2, FOOTPAD_THRESHOLD_COUNTS);
+    let pd2_high = read_above(adc, AdcChannel::ChargeSense, PD2_HIGH_COUNTS);
     let footpads = match (left, right) {
         (false, false) => FootpadState::None,
         (true, false) => FootpadState::Left,
         (false, true) => FootpadState::Right,
         (true, true) => FootpadState::Both,
     };
-    #[cfg(feature = "adv2")]
-    let charger_present = adc
-        .read_raw(AdcChannel::ChargeSense)
-        .is_some_and(|counts| counts < ADV2_CHARGE_SENSE_COUNTS);
-    #[cfg(not(feature = "adv2"))]
-    let charger_present = false;
-    AdcReading {
-        footpads,
-        charger_present,
-    }
+    AdcReading { footpads, pd2_high }
 }
