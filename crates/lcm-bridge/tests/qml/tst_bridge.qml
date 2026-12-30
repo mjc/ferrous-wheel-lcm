@@ -379,17 +379,31 @@ TestCase {
     }
     function test_missedRestartOffersManualRecovery() {
         stageBundledUpdate()
+        var header = findChild(ui, "headerStatus")
+        compare(header.text, "Updating LCM")
         var armed = [0x33, 2, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]
         for (var i = 0; i < 6; ++i) {
             ui.retryAfter = Date.now()
             request(0x33); reply(armed)
             request(0x34); reply([0x34, 0])
+            // Fast 150 ms status polling tracks bootloader progress without waiting 1 s.
+            verify(ui.nextPoll - Date.now() <= 250)
+            compare(header.text, "Updating LCM")
         }
         ui.retryAfter = Date.now()
         request(0x33); reply(armed)
         compare(ui.phase, "ready")
         request(0x33); reply(armed)
         compare(VescIf.sent.length, 0)
+
+        // Manual Restart LCM retries up to maxRestarts times instead of a single attempt.
+        ui.enterRecovery()
+        request(0x34); reply([0x34, 0])
+        compare(ui.restartsLeft, ui.maxRestarts - 1)
+        ui.retryAfter = Date.now()
+        request(0x33); reply(armed)
+        request(0x34); reply([0x34, 0])
+        compare(ui.restartsLeft, ui.maxRestarts - 2)
         request(0x33); reply([0x33, 3, 7, 5, 1, 0, 0, 0, 0, 0, 0, 0])
         request(0x33); reply([0x33, 4, 108, 106, 1, 0, 0, 0, 2, 0, 0, 0])
         verify(ui.writeConfirmed)

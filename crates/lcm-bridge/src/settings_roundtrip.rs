@@ -12,6 +12,8 @@ struct Board {
     writes: usize,
     displaced_probes: usize,
     erpm: f32,
+    pads: refloat_protocol::FootpadState,
+    answer_refloat: bool,
     fail_writes: bool,
 }
 
@@ -25,6 +27,8 @@ impl Board {
             writes: 0,
             displaced_probes: 0,
             erpm: 0.0,
+            pads: refloat_protocol::FootpadState::None,
+            answer_refloat: true,
             fail_writes: false,
         }
     }
@@ -94,6 +98,25 @@ impl Platform for Board {
                 &mut reply,
             )
             .unwrap(),
+            TxAction::ReplyRefloatPoll => {
+                if !self.answer_refloat {
+                    return None;
+                }
+                encode_refloat_poll_reply_from(
+                    SelectiveValuesSample {
+                        input_current_amps: 0.0,
+                        duty_ratio: 0.0,
+                        erpm: self.erpm,
+                        input_volts: 60.0,
+                        battery_fraction: 0.75,
+                        fault_active: false,
+                        fault_wire_code: 0,
+                    },
+                    self.pads,
+                    &mut reply,
+                )
+                .unwrap()
+            }
         };
         rx[..len].copy_from_slice(&reply[..len]);
         Some(len)
@@ -132,22 +155,82 @@ fn settings_readback_keeps_telemetry_fresh_across_refloat_probes() {
     use lcm_protocol::settings::{GUARD_CAN_WRITE, GUARD_STATIONARY, GUARD_TELEMETRY_FRESH};
     const PARKED: u8 = GUARD_CAN_WRITE | GUARD_STATIONARY | GUARD_TELEMETRY_FRESH;
 
+    // Exercise both direct Refloat poll replies (normal bridge path) and VESC fallback.
+    for (answer_refloat, expected_min_probes) in [(true, 3), (false, 2)] {
+        let mut board = Board::parked();
+        board.answer_refloat = answer_refloat;
+        let mut app = App::new(&mut board);
+        board.advance(&mut app, 12);
+        for i in 0..102 {
+            let read = board.transact(&mut app, &[0x40]);
+            assert_eq!(
+                read[6] & PARKED,
+                PARKED,
+                "lost parked telemetry on read {i} (answer_refloat={answer_refloat})"
+            );
+        }
+        assert!(board.displaced_probes >= expected_min_probes);
+        assert_eq!(board.writes, 0);
+    }
+}
+
+#[test]
+fn refloat_poll_reply_enables_parked_ota_and_blocks_footpads_or_motion() {
     let mut board = Board::parked();
     let mut app = App::new(&mut board);
-    board.advance(&mut app, 12);
-    // One settings exchange per app poll spans two 49-slot fallback windows.
-    // The bridge always returns cmd 51 after a settings response, even when
-    // the preceding request took the place of a Refloat discovery reply.
-    for i in 0..102 {
-        let read = board.transact(&mut app, &[0x40]);
-        assert_eq!(
-            read[6] & PARKED,
-            PARKED,
-            "lost parked telemetry on read {i}"
-        );
+    board.advance(&mut app, 4);
+
+    // Arm a staged image and queue ENTER_OTA while a footpad is pressed: must stay blocked.
+    let img = support::valid_image(2, 0x5a);
+    let mut reply = [0; MAX_REPLY_LEN];
+    assert_eq!(
+        handle_command(&mut board.bridge, &[CMD_UPDATE_BEGIN], &mut reply),
+        Some(2)
+    );
+    for page in 0..lcm_protocol::update::APP_PAGES_U8 {
+        let mut pkt = std::vec![CMD_UPDATE_PAGE, page];
+        pkt.extend_from_slice(&img[usize::from(page) * 128..(usize::from(page) + 1) * 128]);
+        assert_eq!(handle_command(&mut board.bridge, &pkt, &mut reply), Some(2));
     }
-    assert_eq!(board.displaced_probes, 2);
-    assert_eq!(board.writes, 0);
+    let mut arm = [CMD_UPDATE_ARM, 0, 0];
+    arm[1..3].copy_from_slice(&lcm_protocol::crc(&img).to_be_bytes());
+    assert_eq!(handle_command(&mut board.bridge, &arm, &mut reply), Some(2));
+
+    board.pads = refloat_protocol::FootpadState::Left;
+    board.advance(&mut app, 2);
+    assert_eq!(
+        handle_command(&mut board.bridge, &[CMD_UPDATE_ENTER_OTA], &mut reply),
+        Some(2)
+    );
+    assert_eq!(
+        app.step(&mut board, &mut [0; MAX_FRAME]),
+        AppAction::Continue
+    );
+
+    // Moving wheel must also keep ENTER_OTA blocked.
+    board.pads = refloat_protocol::FootpadState::None;
+    board.erpm = 200.0;
+    board.advance(&mut app, 2);
+    assert_eq!(
+        handle_command(&mut board.bridge, &[CMD_UPDATE_ENTER_OTA], &mut reply),
+        Some(2)
+    );
+    assert_eq!(
+        app.step(&mut board, &mut [0; MAX_FRAME]),
+        AppAction::Continue
+    );
+
+    // Parked with clear footpads accepts ENTER_OTA on the next poll.
+    board.erpm = 0.0;
+    board.advance(&mut app, 2);
+    assert_eq!(
+        handle_command(&mut board.bridge, &[CMD_UPDATE_ENTER_OTA], &mut reply),
+        Some(2)
+    );
+    assert_eq!(
+        app.step(&mut board, &mut [0; MAX_FRAME]),
+        AppAction::EnterOta
+    );
 }
 
 #[test]

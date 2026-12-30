@@ -397,13 +397,13 @@ Rectangle {
     function requestRestart() {
         nextPoll = 0
         phase = "restarting"
-        message = "Requesting LCM restart…"
+        message = "Waiting for the LCM to restart…"
         send([cmd.enterRecovery])
     }
 
     function enterRecovery() {
         if (demoMode || !connected || phase !== "ready" || confirmClear) return
-        restartsLeft = 0
+        restartsLeft = maxRestarts - 1
         deadline = Date.now() + 45000
         requestRestart()
     }
@@ -467,7 +467,7 @@ Rectangle {
         if (now < nextPoll) return
         nextPoll = now + (busy ? 200 : 750)
         if (phase === "waiting" || phase === "ready") {
-            nextPoll = now + 1000
+            nextPoll = now + (phase === "waiting" ? 150 : 1000)
             send([cmd.updateStatus])
         } else if (settingsPhase === "polling") {
             nextPoll = now + 200
@@ -500,6 +500,7 @@ Rectangle {
                          && f[4] === 80 && f[5] === 86 && f[6] === 3
         var app = framed && ((f.length === 6 && f[2] === 4)
                   || (f.length === 10 && f[2] === 51)
+                  || (f.length === 8 && f[2] === 65)
                   || (f[2] === 36 && f[3] === 101 && f[4] === 24)
                   || (f.length === 20 && f[2] === 36 && f[3] === 245 && f[4] === 80 && f[5] === 86 && f[6] === 252))
         // Ignore cached frames. Once we see fresh traffic, treat later
@@ -580,7 +581,7 @@ Rectangle {
                 finish("Bridge reset before update completed. Retry.", true)
             } else if (phase === "waiting" && updateState === 2) {
                 if (now < retryAfter) return
-                if (!watchingExisting && pagesSent === 0 && restartsLeft > 0) {
+                if (pagesSent === 0 && restartsLeft > 0) {
                     --restartsLeft
                     requestRestart()
                 } else {
@@ -723,7 +724,7 @@ Rectangle {
             phase = "waiting"
             retryAfter = now + 1500
             message = "Waiting for the LCM to restart…"
-            nextPoll = now + 1000
+            nextPoll = now + 150
             return
         }
         if (b[0] === cmd.updateReset) {
@@ -2233,6 +2234,7 @@ Rectangle {
                     spacing: 8
                     ColumnLayout {
                         Layout.fillWidth: true
+                        Layout.minimumHeight: 44
                         spacing: 4
                         RowLayout {
                             spacing: 8
@@ -2243,12 +2245,15 @@ Rectangle {
                                        : root.live ? root.good : root.secondary
                             }
                             Copy {
+                                objectName: "headerStatus"
                                 Layout.fillWidth: true
                                 font.pixelSize: 16
                                 font.weight: Font.DemiBold
                                 text: root.demoMode ? "Demo mode"
                                       : !root.connected ? "Disconnected"
-                                      : root.transferring ? "Updating LCM" : root.linkState
+                                      : root.phase === "reset" ? "Discarding update"
+                                      : root.busy && root.phase !== "ready" ? "Updating LCM"
+                                      : root.linkState
                             }
                         }
                         Copy {

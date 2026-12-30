@@ -74,6 +74,7 @@ pub(crate) enum TxAction {
         len: NonZeroU8,
     },
     ReplySelectiveValues,
+    ReplyRefloatPoll,
 }
 
 /// Exact `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`) payload polled by the
@@ -172,7 +173,7 @@ impl BridgeState {
         };
         // The app drains RX before every request, then listens for just 30 ms.
         // Answer the next CRC-checked GET_VALUES or Refloat poll in this tick.
-        if is_app_poll_payload(payload) {
+        if let Some(poll) = classify_app_poll(payload) {
             let enter = self.update.take_enter_ota_into(ota_reply);
             if let TxAction::Raw { .. } = enter {
                 return enter;
@@ -183,8 +184,12 @@ impl BridgeState {
                 }
                 self.settings.note_app_poll();
             }
-            if payload == SELECTIVE_VALUES_REQUEST_PAYLOAD {
-                return TxAction::ReplySelectiveValues;
+            match poll {
+                AppPoll::SelectiveValues if payload == SELECTIVE_VALUES_REQUEST_PAYLOAD => {
+                    return TxAction::ReplySelectiveValues;
+                }
+                AppPoll::Refloat => return TxAction::ReplyRefloatPoll,
+                AppPoll::LegacyValues | AppPoll::SelectiveValues => {}
             }
         }
         if let Some(response) = settings::decode_response_payload(payload) {
@@ -211,7 +216,8 @@ impl BridgeState {
             TxAction::None
             | TxAction::Raw { .. }
             | TxAction::SettingsRequest { .. }
-            | TxAction::ReplySelectiveValues => false,
+            | TxAction::ReplySelectiveValues
+            | TxAction::ReplyRefloatPoll => false,
         }
     }
 
@@ -234,7 +240,8 @@ impl BridgeState {
                 TxAction::SendPage { .. }
                 | TxAction::Raw { .. }
                 | TxAction::SettingsRequest { .. }
-                | TxAction::ReplySelectiveValues => return action,
+                | TxAction::ReplySelectiveValues
+                | TxAction::ReplyRefloatPoll => return action,
             }
         }
         TxAction::None
@@ -351,18 +358,24 @@ impl BridgeState {
     }
 }
 
-fn is_app_poll_payload(payload: &[u8]) -> bool {
+enum AppPoll {
+    LegacyValues,
+    SelectiveValues,
+    Refloat,
+}
+
+fn classify_app_poll(payload: &[u8]) -> Option<AppPoll> {
     let [h0, h1, h2] = refloat_protocol::LCM_POLL_HEADER;
     match payload {
-        [vesc_protocol::comm::COMM_GET_VALUES]
-        | [
+        [vesc_protocol::comm::COMM_GET_VALUES] => Some(AppPoll::LegacyValues),
+        [
             vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE,
             _,
             _,
             _,
             _,
-        ] => true,
-        [b0, b1, b2, ..] => *b0 == h0 && *b1 == h1 && *b2 == h2,
-        _ => false,
+        ] => Some(AppPoll::SelectiveValues),
+        [b0, b1, b2, ..] if *b0 == h0 && *b1 == h1 && *b2 == h2 => Some(AppPoll::Refloat),
+        _ => None,
     }
 }

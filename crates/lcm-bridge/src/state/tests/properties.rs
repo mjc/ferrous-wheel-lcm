@@ -170,7 +170,7 @@ fn drain_with_chunks(
                 TxAction::Raw { len } | TxAction::SettingsRequest { len, .. } => {
                     events.push((action, tx[..usize::from(len.get())].to_vec()));
                 }
-                TxAction::ReplySelectiveValues => {
+                TxAction::ReplySelectiveValues | TxAction::ReplyRefloatPoll => {
                     events.push((action, std::vec::Vec::new()));
                 }
             }
