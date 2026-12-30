@@ -364,4 +364,36 @@ TestCase {
         ui.tick(ui.sentAt + 3000)
         verify(ui.failed && !ui.busy && !ui.bridgeReady)
     }
+
+    function test_trailRideAnimationLifecycle() {
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        var hero = findChild(ui, "trailHero")
+        verify(hero)
+        verify(!hero.rideLoaded && !hero.rideRunning)
+
+        // Entering active LCM flash loads and runs the night-ride scene.
+        ui.deadline = Date.now() + 60000
+        ui.phase = "waiting"
+        ui.updateState = 3
+        ui.pagesSent = 0
+        tryVerify(function() { return hero.rideLoaded && hero.rideRunning })
+        ui.pagesSent = 54
+        wait(60)
+        verify(hero.rideLoaded && hero.rideRunning)
+
+        // Match receive()'s exact assignment order: updateState=4 before pagesSent=108 & writeConfirmed=true.
+        ui.updateState = 4
+        ui.pagesSent = 108
+        ui.writeConfirmed = true
+        ui.phase = "idle"
+        verify(hero.rideLoaded && hero.finishMode)
+
+        // Starting fresh / disconnecting unloads ride layers back to static sunset.
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        verify(!hero.rideLoaded && !hero.rideRunning && !hero.finishMode)
+        visible = false
+    }
 }

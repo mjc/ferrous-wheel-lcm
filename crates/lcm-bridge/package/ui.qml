@@ -452,194 +452,1052 @@ Rectangle {
         onAccepted: root.openImage(file)
     }
 
-    // The package installs a single QML file. Draw the landscape once at the
-    // width of the tab, keeping it independent of the live UART counters.
-    component Trail: Canvas {
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
-        onPaint: {
-            if (!width || !height) return
-            var c = getContext("2d")
-            c.save()
-            c.scale(width / 400, height / 156)
-            function shape(fill, xy) {
-                c.beginPath()
-                c.moveTo(xy[0], xy[1])
-                for (var i = 2; i < xy.length; i += 2) c.lineTo(xy[i], xy[i+1])
-                c.closePath()
-                c.fillStyle = fill
-                c.fill()
-            }
-            function disc(fill, x, y, r) {
-                c.beginPath()
-                c.arc(x, y, r, 0, Math.PI * 2)
-                c.fillStyle = fill
-                c.fill()
-            }
-            function beam(x, y, r, color) {
-                var glow = c.createRadialGradient(x, y, 0, x, y, r)
-                glow.addColorStop(0, color)
-                glow.addColorStop(1, "transparent")
-                disc(glow, x, y, r)
-            }
+    // The package installs a single QML file. While idle, a single static Canvas
+    // renders the CutOut sunset with zero timers. During an active update, a
+    // lazy-loaded layered scene animates sunset -> night -> dawn from real page
+    // progress using paint-once canvases composited by the scene graph.
+    component Trail: Item {
+        id: trail
+        clip: true
+        property bool active: false
+        property real progress: 0
+        property bool completed: false
+        property bool holding: false
+        property bool aborted: false
 
-            // Match CutOut's sunset. Use a fixed seed so resizing the tab
-            // leaves every star and ridge in the same place.
-            var seed = 727
-            function random() {
-                seed = seed * 16807 % 2147483647
-                return seed / 2147483647
-            }
-            var sky = c.createLinearGradient(0, 0, 0, 148)
-            sky.addColorStop(0, "#151322")
-            sky.addColorStop(0.28, "#49335d")
-            sky.addColorStop(0.52, "#b75d76")
-            sky.addColorStop(0.68, "#ffae75")
-            c.fillStyle = sky
-            c.fillRect(0, 0, 400, 156)
-            for (var i = 0; i < 112; i++)
-                disc("#99fff1da", random()*400, random()*79, 0.22 + random()*0.48)
+        readonly property real kx: width / 400
+        readonly property real ky: (height + 2) / 156
+        property bool rideLoaded: false
+        property bool rideRunning: false
+        property bool finishMode: false
 
-            c.save()
-            c.scale(1.32, 1)
-            var glow = c.createRadialGradient(205, 87, 0, 205, 87, 93)
-            glow.addColorStop(0, "#ffda92")
-            glow.addColorStop(0.65, "#50ff9d6c")
-            glow.addColorStop(1, "#00ff8d60")
-            disc(glow, 205, 87, 93)
-            c.restore()
-            disc("#fff1be", 267, 85, 24)
-            c.fillStyle = "#55ffecce"
-            c.fillRect(192, 61, 45, 0.8)
-            c.fillRect(218, 65, 32, 0.8)
-            c.fillRect(231, 74, 14, 0.8)
-            c.fillRect(307, 57, 45, 0.8)
-            c.fillRect(338, 61, 38, 0.8)
+        readonly property var ridgeSpecs: [
+            { v: 2.2, warm: "#d57268", cold: "#3c4377", top: 54, h: [72,66,71,59,67,81,71,80,78,62,76,85,91,94,92,86,78,65,74,70] },
+            { v: 4.5, warm: "#9a4d64", cold: "#2b3263", top: 66, h: [75,74,71,79,81,74,85,83,91,85,78,91,97,103,97,94,85,83,79,72] },
+            { v: 8.0, warm: "#663952", cold: "#1e244c", top: 62, h: [67,72,75,83,87,81,89,94,98,90,94,101,108,106,103,99,92,89,85,77] },
+            { v: 14.0, warm: "#39253f", cold: "#141938", top: 66, h: [72,80,83,89,86,90,98,101,96,104,108,109,113,112,108,105,101,94,96,86] },
+            { v: 24.0, warm: "#191422", cold: "#0b0e22", top: 80, h: [86,89,95,97,100,98,102,107,110,112,117,119,120,118,116,114,109,105,102,97] }
+        ]
 
-            // Sample each ridgeline at equal intervals. Small variations
-            // break up the silhouettes without shipping a bitmap.
-            function ridge(color, heights) {
-                c.beginPath()
-                c.moveTo(0,156)
-                var step = 400 / (heights.length - 1)
-                for (var x = 0; x < 400; x++) {
-                    var k = Math.floor(x/step)
-                    var y = heights[k] + (heights[k+1]-heights[k]) * (x/step-k)
-                    y += Math.sin(x*0.32 + heights[0]) + 0.6*Math.sin(x*0.83) + 1.8*random()
-                    c.lineTo(x,y)
-                }
-                c.lineTo(400,heights[heights.length-1])
-                c.lineTo(400,156)
-                c.fillStyle = color
-                c.fill()
+        function rng(seed) {
+            var s = seed
+            return function() {
+                s = s * 16807 % 2147483647
+                return s / 2147483647
             }
-            ridge("#d57268", [72,66,71,59,67,81,71,80,78,62,76,85,91,94,92,86,78,65,74,70,57])
-            ridge("#9a4d64", [75,74,71,79,81,74,85,83,91,85,78,91,97,103,97,94,85,83,79,72,63])
-            ridge("#663952", [67,72,75,83,87,81,89,94,98,90,94,101,108,106,103,99,92,89,85,77,74])
-            ridge("#39253f", [72,80,83,89,86,90,98,101,96,104,108,109,113,112,108,105,101,94,96,86,81])
-            ridge("#191422", [86,89,95,97,100,98,102,107,110,112,117,119,120,118,116,114,109,105,102,97,92])
-
-            var dusk = c.createLinearGradient(0,0,236,0)
-            dusk.addColorStop(0, "#ba151322")
-            dusk.addColorStop(0.7, "#50151322")
-            dusk.addColorStop(1, "#00151322")
-            c.fillStyle = dusk
-            c.fillRect(0,0,236,156)
-
-            // The switchbacks start in the pass and widen toward the rider.
-            function trail() {
-                c.beginPath()
-                c.moveTo(269,108)
-                c.bezierCurveTo(239,112,296,114,262,119)
-                c.bezierCurveTo(208,126,216,129,254,133)
-                c.bezierCurveTo(296,139,269,147,220,156)
-            }
-            c.lineCap = "round"
-            for (i = 0; i < 5; i++) {
-                trail()
-                c.lineWidth = 15 - i*3
-                c.strokeStyle = "#12ff895d"
-                c.stroke()
-            }
-            var road = c.createLinearGradient(0,108,0,156)
-            road.addColorStop(0, "#ffefc1")
-            road.addColorStop(0.65, "#ffae75")
-            road.addColorStop(1, "#fa755e")
-            trail()
-            c.lineTo(236,156)
-            c.bezierCurveTo(290,146,301,137,254,131)
-            c.bezierCurveTo(223,128,217,127,262,120)
-            c.bezierCurveTo(299,114,241,112,269,108)
-            c.fillStyle = road
+        }
+        function shape(c, fill, xy) {
+            c.beginPath()
+            c.moveTo(xy[0], xy[1])
+            for (var i = 2; i < xy.length; i += 2) c.lineTo(xy[i], xy[i + 1])
+            c.closePath()
+            c.fillStyle = fill
             c.fill()
+        }
+        function disc(c, fill, x, y, r) {
+            c.beginPath()
+            c.arc(x, y, r, 0, Math.PI * 2)
+            c.fillStyle = fill
+            c.fill()
+        }
+        function beam(c, x, y, r, color) {
+            var glow = c.createRadialGradient(x, y, 0, x, y, r)
+            glow.addColorStop(0, color)
+            glow.addColorStop(1, "transparent")
+            disc(c, glow, x, y, r)
+        }
+        function wash(c, stops, h) {
+            var g = c.createLinearGradient(0, 0, 0, h || 156)
+            for (var i = 0; i < stops.length; ++i) g.addColorStop(stops[i][0], stops[i][1])
+            c.fillStyle = g
+            c.fillRect(0, 0, 400, 156)
+        }
+        function ridgeYs(h, seedOffset) {
+            var r = rng(727 + seedOffset)
+            var ys = []
+            for (var x = 0; x < 400; ++x) {
+                var k = Math.floor(x / 20)
+                var n = h[(k + 1) % 20]
+                ys.push(h[k] + (n - h[k]) * (x / 20 - k)
+                        + Math.sin(x * Math.PI / 10 + h[0])
+                        + 0.6 * Math.sin(x * Math.PI * 53 / 200)
+                        + 1.8 * r())
+            }
+            return ys
+        }
+        function syncMode() {
+            if (aborted) {
+                rideRunning = false
+                finishMode = false
+                rideLoaded = false
+                return
+            }
+            if (active) {
+                if (!rideLoaded) {
+                    rideLoaded = true
+                }
+                finishMode = false
+                rideRunning = true
+                if (rideLoader.item) rideLoader.item.beginRide(progress)
+            } else if (completed && rideLoaded) {
+                if (!finishMode) {
+                    finishMode = true
+                    rideRunning = true
+                    if (rideLoader.item) rideLoader.item.beginFinish()
+                }
+            } else if (!completed && !holding) {
+                rideRunning = false
+                finishMode = false
+                rideLoaded = false
+            }
+        }
+        onActiveChanged: syncMode()
+        onCompletedChanged: syncMode()
+        onHoldingChanged: syncMode()
+        onAbortedChanged: syncMode()
 
-            for (i = 0; i < 29; i++) {
-                var x = 192 + random()*208
-                var y = 116 + random()*29 - Math.abs(x-260)*0.08
-                beam(x,y,2.1,"#9fffbb59")
-                disc("#ffdf9c",x,y,0.34 + random()*0.38)
-            }
-            var shade = c.createLinearGradient(0,136,0,156)
-            shade.addColorStop(0, "#00151322")
-            shade.addColorStop(1, "#151322")
-            c.fillStyle = shade
-            c.fillRect(0,136,400,20)
+        Rectangle { anchors.fill: parent; color: "#151322" }
 
-            c.save()
-            c.translate(112,142)
-            c.scale(1, 0.07)
-            beam(0, 0, 91, "#bb080715")
-            c.restore()
+        // Static parked sunset (used while idle; stays behind loader during handoff).
+        Canvas {
+            id: idleArt
+            anchors.fill: parent
+            visible: !trail.rideLoaded || rideLoader.status !== Loader.Ready
+            onWidthChanged: if (visible) requestPaint()
+            onHeightChanged: if (visible) requestPaint()
+            onVisibleChanged: if (visible) requestPaint()
+            onPaint: {
+                if (!width || !height) return
+                var c = getContext("2d")
+                c.save()
+                c.scale(trail.kx, trail.ky)
+                var random = trail.rng(727)
+                trail.wash(c, [[0, "#151322"], [0.28, "#49335d"], [0.52, "#b75d76"], [0.68, "#ffae75"]], 148)
+                for (var i = 0; i < 112; ++i)
+                    trail.disc(c, "#99fff1da", random() * 400, random() * 79, 0.22 + random() * 0.48)
 
-            // Rail, tire, hub and lights, pitched up the trail.
-            c.translate(112, 117)
-            c.scale(0.76, 0.76)
-            c.rotate(-0.105)
-            shape("#0b0c18", [-115,-10, -107,-15, -38,-12, -25,-6, 25,-6, 38,-12,
-                  107,-15, 115,-10, 110,1, 70,11, -70,11, -110,1])
-            shape("#e79c87", [-112,-11, -107,-15, -38,-12, -45,-10])
-            shape("#ffeece", [41,-10, 107,-15, 111,-12])
-            disc("#b88691", 0,0,33)
-            disc("#090b16", 0,0,31.8)
-            c.save()
-            for (i = 0; i < 32; ++i) {
-                c.rotate(Math.PI/16)
-                shape("#282943", [-2,-30, 2,-30, 3,-26, -1,-26])
+                c.save()
+                c.scale(1.32, 1)
+                var glow = c.createRadialGradient(205, 87, 0, 205, 87, 93)
+                glow.addColorStop(0, "#ffda92")
+                glow.addColorStop(0.65, "#50ff9d6c")
+                glow.addColorStop(1, "#00ff8d60")
+                trail.disc(c, glow, 205, 87, 93)
+                c.restore()
+                trail.disc(c, "#fff1be", 267, 85, 24)
+                c.fillStyle = "#55ffecce"
+                c.fillRect(192, 61, 45, 0.8)
+                c.fillRect(218, 65, 32, 0.8)
+                c.fillRect(231, 74, 14, 0.8)
+                c.fillRect(307, 57, 45, 0.8)
+                c.fillRect(338, 61, 38, 0.8)
+
+                function ridge(color, heights) {
+                    c.beginPath()
+                    c.moveTo(0, 156)
+                    var step = 400 / (heights.length - 1)
+                    for (var x = 0; x < 400; ++x) {
+                        var k = Math.floor(x / step)
+                        var y = heights[k] + (heights[k + 1] - heights[k]) * (x / step - k)
+                        y += Math.sin(x * 0.32 + heights[0]) + 0.6 * Math.sin(x * 0.83) + 1.8 * random()
+                        c.lineTo(x, y)
+                    }
+                    c.lineTo(400, heights[heights.length - 1])
+                    c.lineTo(400, 156)
+                    c.fillStyle = color
+                    c.fill()
+                }
+                ridge("#d57268", [72,66,71,59,67,81,71,80,78,62,76,85,91,94,92,86,78,65,74,70,57])
+                ridge("#9a4d64", [75,74,71,79,81,74,85,83,91,85,78,91,97,103,97,94,85,83,79,72,63])
+                ridge("#663952", [67,72,75,83,87,81,89,94,98,90,94,101,108,106,103,99,92,89,85,77,74])
+                ridge("#39253f", [72,80,83,89,86,90,98,101,96,104,108,109,113,112,108,105,101,94,96,86,81])
+                ridge("#191422", [86,89,95,97,100,98,102,107,110,112,117,119,120,118,116,114,109,105,102,97,92])
+
+                var dusk = c.createLinearGradient(0, 0, 236, 0)
+                dusk.addColorStop(0, "#ba151322")
+                dusk.addColorStop(0.7, "#50151322")
+                dusk.addColorStop(1, "#00151322")
+                c.fillStyle = dusk
+                c.fillRect(0, 0, 236, 156)
+
+                function swPath() {
+                    c.beginPath()
+                    c.moveTo(269, 108)
+                    c.bezierCurveTo(239, 112, 296, 114, 262, 119)
+                    c.bezierCurveTo(208, 126, 216, 129, 254, 133)
+                    c.bezierCurveTo(296, 139, 269, 147, 220, 156)
+                }
+                c.lineCap = "round"
+                for (i = 0; i < 5; ++i) {
+                    swPath()
+                    c.lineWidth = 15 - i * 3
+                    c.strokeStyle = "#12ff895d"
+                    c.stroke()
+                }
+                var road = c.createLinearGradient(0, 108, 0, 156)
+                road.addColorStop(0, "#ffefc1")
+                road.addColorStop(0.65, "#ffae75")
+                road.addColorStop(1, "#fa755e")
+                swPath()
+                c.lineTo(236, 156)
+                c.bezierCurveTo(290, 146, 301, 137, 254, 131)
+                c.bezierCurveTo(223, 128, 217, 127, 262, 120)
+                c.bezierCurveTo(299, 114, 241, 112, 269, 108)
+                c.fillStyle = road
+                c.fill()
+
+                for (i = 0; i < 29; ++i) {
+                    var fx = 192 + random() * 208
+                    var fy = 116 + random() * 29 - Math.abs(fx - 260) * 0.08
+                    trail.beam(c, fx, fy, 2.1, "#9fffbb59")
+                    trail.disc(c, "#ffdf9c", fx, fy, 0.34 + random() * 0.38)
+                }
+                var shade = c.createLinearGradient(0, 136, 0, 156)
+                shade.addColorStop(0, "#00151322")
+                shade.addColorStop(1, "#151322")
+                c.fillStyle = shade
+                c.fillRect(0, 136, 400, 20)
+
+                c.save()
+                c.translate(112, 142)
+                c.scale(1, 0.07)
+                trail.beam(c, 0, 0, 91, "#bb080715")
+                c.restore()
+
+                c.translate(112, 117)
+                c.scale(0.76, 0.76)
+                c.rotate(-0.105)
+                trail.shape(c, "#0b0c18", [-115,-10, -107,-15, -38,-12, -25,-6, 25,-6, 38,-12,
+                    107,-15, 115,-10, 110,1, 70,11, -70,11, -110,1])
+                trail.shape(c, "#e79c87", [-112,-11, -107,-15, -38,-12, -45,-10])
+                trail.shape(c, "#ffeece", [41,-10, 107,-15, 111,-12])
+                trail.disc(c, "#b88691", 0, 0, 33)
+                trail.disc(c, "#090b16", 0, 0, 31.8)
+                c.save()
+                for (i = 0; i < 32; ++i) {
+                    c.rotate(Math.PI / 16)
+                    trail.shape(c, "#282943", [-2,-30, 2,-30, 3,-26, -1,-26])
+                }
+                c.restore()
+                trail.disc(c, "#47405d", 0, 0, 21)
+                trail.disc(c, "#17182a", 0, 0, 19.4)
+                c.save()
+                for (i = 0; i < 12; ++i) {
+                    c.rotate(Math.PI / 6)
+                    trail.disc(c, "#848096", 0, 17, 0.9)
+                }
+                c.restore()
+                trail.disc(c, "#c37368", 0, 0, 14)
+                trail.disc(c, "#25233a", 0, 0, 12.5)
+                trail.shape(c, "#814458", [-104,-6, -40,-5, 45,-5, 104,-7, 96,0, 60,6, -60,6, -96,0])
+                trail.shape(c, "#fa8958", [-104,-7, -23,-5, 40,-5, 104,-8, 96,-2, 60,2, -60,2, -96,-2])
+                trail.shape(c, "#ffcf98", [-100,-7, -43,-7, 46,-6, 103,-8, 94,-6, -45,-5])
+                trail.disc(c, "#101222", 0, -1, 8)
+                trail.disc(c, "#a6a2ad", 0, -1, 4.5)
+                trail.disc(c, "#343247", 0, -1, 2.6)
+                for (i = -1; i <= 1; i += 2) {
+                    trail.disc(c, "#452339", i * 36, -2, 1.8)
+                    trail.disc(c, "#452339", i * 65, -3, 1.8)
+                }
+                for (i = 0; i < 10; ++i) {
+                    c.fillStyle = "#b8faff"
+                    c.fillRect(52 + i * 3, -10 - i * 0.16, 2, 1.6)
+                }
+                trail.beam(c, -111, -6, 19, "#ff3753")
+                trail.disc(c, "#ff7572", -111, -6, 3.4)
+                var light = c.createLinearGradient(110, 0, 196, 0)
+                light.addColorStop(0, "#a1baf5ff")
+                light.addColorStop(1, "#00baf5ff")
+                trail.shape(c, light, [110,-8, 205,-20, 205,7, 110,-4])
+                trail.beam(c, 112, -6, 22, "#93eeff")
+                trail.disc(c, "#f4ffff", 112, -6, 3.8)
+                c.restore()
             }
-            c.restore()
-            disc("#47405d", 0,0,21)
-            disc("#17182a", 0,0,19.4)
-            c.save()
-            for (i = 0; i < 12; ++i) {
-                c.rotate(Math.PI/6)
-                disc("#848096", 0,17,0.9)
+        }
+
+        // Layered night-ride scene, only instantiated while updating or settling.
+        Loader {
+            id: rideLoader
+            anchors.fill: parent
+            active: trail.rideLoaded
+            sourceComponent: rideScene
+            onLoaded: {
+                if (trail.finishMode) item.beginFinish()
+                else item.beginRide(trail.progress)
             }
-            c.restore()
-            disc("#c37368", 0,0,14)
-            disc("#25233a", 0,0,12.5)
-            shape("#814458", [-104,-6, -40,-5, 45,-5, 104,-7, 96,0, 60,6, -60,6, -96,0])
-            shape("#fa8958", [-104,-7, -23,-5, 40,-5, 104,-8, 96,-2, 60,2, -60,2, -96,-2])
-            shape("#ffcf98", [-100,-7, -43,-7, 46,-6, 103,-8, 94,-6, -45,-5])
-            disc("#101222", 0,-1,8)
-            disc("#a6a2ad", 0,-1,4.5)
-            disc("#343247", 0,-1,2.6)
-            for (i = -1; i <= 1; i += 2) {
-                disc("#452339", i*36,-2,1.8)
-                disc("#452339", i*65,-3,1.8)
+        }
+
+        Component {
+            id: rideScene
+            Item {
+                id: scene
+                anchors.fill: parent
+                property real p: 0
+                property real go: 0
+                property real ride: 0
+                property real dist: 0
+                property real t: 0
+                property real done: -1
+                property double lastMs: 0
+                property real aur1Sy: 1
+                property real boardAngle: -6
+                property var flySpecs: []
+
+                function smooth(a, b, x) {
+                    var u = Math.max(0, Math.min(1, (x - a) / (b - a)))
+                    return u * u * (3 - 2 * u)
+                }
+                function beginRide(initialP) {
+                    if (done >= 0) {
+                        p = Math.max(0, Math.min(1, initialP))
+                        go = 0; ride = 0; dist = 0; t = 0; done = -1
+                    } else if (t === 0) {
+                        p = Math.max(0, Math.min(1, initialP))
+                    }
+                    lastMs = Date.now()
+                    applyFrame()
+                }
+                function beginFinish() {
+                    if (done < 0) done = 0
+                    lastMs = Date.now()
+                    applyFrame()
+                }
+                function stepFrame() {
+                    var now = Date.now()
+                    var dt = lastMs > 0 ? Math.min(0.05, Math.max(0.001, (now - lastMs) / 1000)) : 0.016
+                    lastMs = now
+                    t += dt
+                    var target = trail.finishMode ? 1 : Math.max(0, Math.min(1, trail.progress))
+                    p += (target - p) * Math.min(1, dt * 4)
+                    var on = trail.active && !trail.finishMode
+                    go += ((on ? 1 : 0) - go) * Math.min(1, dt * (on ? 1.1 : 1.6))
+                    if (on) ride = Math.min(1, ride + dt / 2.2)
+                    dist += 90 * go * dt
+                    if (trail.finishMode) {
+                        done += dt
+                        if (go < 0.002 && Math.abs(1 - p) < 0.002 && done >= 1.8) {
+                            go = 0
+                            p = 1
+                            done = 2.0
+                            applyFrame()
+                            trail.rideRunning = false
+                            return
+                        }
+                    }
+                    applyFrame()
+                }
+                function applyFrame() {
+                    var kx = trail.kx, ky = trail.ky
+                    var n = smooth(0.08, 0.34, p) * (1 - smooth(0.76, 0.93, p))
+                    var late = p > 0.55
+                    var day = smooth(0.74, 0.97, p)
+                    sunsetSky.opacity = late ? 0 : 1
+                    dawnSky.opacity = late ? 1 : 0
+                    nightSky.opacity = n
+                    for (var ti = 0; ti < 3; ++ti) {
+                        var tw = twinklesRep.itemAt(ti)
+                        if (tw) tw.opacity = n * (0.45 + 0.55 * Math.sin(t * (0.9 + ti * 0.37) + ti * 2.1))
+                    }
+                    var a = smooth(0.24, 0.42, p) * (1 - smooth(0.66, 0.82, p))
+                    aur1.x = (-60 + 14 * Math.sin(t * 0.16)) * kx
+                    aur1.y = (2 * Math.sin(t * 0.31)) * ky
+                    aur1Sy = 1 + 0.05 * Math.sin(t * 0.43)
+                    aur1.opacity = a * (0.72 + 0.28 * Math.sin(t * 0.5))
+                    aur2.x = (-60 - 18 * Math.sin(t * 0.12 + 1)) * kx
+                    aur2.opacity = a * (0.5 + 0.35 * Math.sin(t * 0.37 + 2))
+
+                    moonCanvas.x = (310 + 30 - 62 * smooth(0.15, 0.9, p)) * kx
+                    moonCanvas.y = (8 + 62 - 62 * Math.sin(Math.PI * smooth(0.12, 0.88, p) * 0.98 + 0.02) - 4) * ky
+                    moonCanvas.opacity = n
+
+                    var q = ((t * 0.11) % 1) * 9
+                    starCanvas.opacity = q < 1 ? a * Math.sin(q * Math.PI) : 0
+                    starCanvas.x = (150 + q * 120) * kx
+                    starCanvas.y = (14 + q * 26) * ky
+
+                    sunCanvas.x = (60 + (late ? 22 : 0)) * kx
+                    sunCanvas.y = (-60 + (late ? 52 - 62 * day : 58 * smooth(0, 0.28, p))) * ky
+                    sunCanvas.opacity = late ? day : 1 - smooth(0.2, 0.32, p)
+                    cloudsBox.opacity = late ? day : 1 - smooth(0.05, 0.25, p)
+
+                    for (var ri = 0; ri < 5; ++ri) {
+                        var rb = ridgesRep.itemAt(ri)
+                        if (rb) {
+                            rb.x = -((dist * trail.ridgeSpecs[ri].v / 90) % 400) * kx
+                            rb.coldOpacity = n * 0.98
+                        }
+                    }
+
+                    roadCanvas.opacity = 1 - ride
+                    var rise = (1 - ride) * 34
+                    pinesCanvas.opacity = ride
+                    pinesCanvas.x = -((dist * 0.5) % 400) * kx
+                    pinesCanvas.y = (70 + rise * 0.4) * ky
+                    groundCanvas.opacity = ride
+                    groundCanvas.x = -(dist % 400) * kx
+                    roadColdRect.opacity = ride * n * 0.8
+                    grassCanvas.opacity = ride
+                    grassCanvas.x = -((dist * 1.5) % 400) * kx
+                    grassCanvas.y = (138 + rise) * ky
+
+                    var bob = go * (Math.sin(t * 2.3) * 0.7 + Math.sin(t * 5.1) * 0.25)
+                    boardBox.y = bob * 0.35 * ky
+                    boardAngle = -6 * (1 - ride) - ride * 1.1 + go * Math.sin(t * 1.35) * 0.8
+                    wheelCanvas.rotation = (dist / 25) * 57.2957795
+                    lightCanvas.opacity = 0.42 + 0.58 * n
+                    poolCanvas.opacity = ride * n * (0.55 + 0.05 * Math.sin(t * 9))
+
+                    for (var li = 0; li < 10; ++li) {
+                        var led = ledsRep.itemAt(li)
+                        if (!led) continue
+                        var lit = Math.max(0, Math.min(1, p * 10 - li))
+                        var head = lit > 0 && lit < 1
+                        var sweep = done < 0 ? 0 : smooth(li * 0.07, li * 0.07 + 0.25, done)
+                        led.cyanOpacity = (1 - sweep) * (head ? 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(t * 5)) : lit)
+                        led.greenOpacity = sweep
+                    }
+                    for (var fi = 0; fi < flySpecs.length; ++fi) {
+                        var fl = fliesRep.itemAt(fi)
+                        if (!fl) continue
+                        var fs = flySpecs[fi]
+                        var fx = ((fs.x - dist * 0.42 * fs.z) % 430 + 430) % 430 - 15
+                        fl.x = (fx + 7 * Math.sin(t * fs.r + fs.a) - 5) * kx
+                        fl.y = (fs.y + 6 * Math.sin(t * fs.r * 1.3 + fs.a * 2) - 5) * ky
+                        fl.opacity = Math.max(0, Math.sin(t * fs.r * 1.7 + fs.a)) * (0.25 + 0.75 * n) * (1 - day * 0.8)
+                    }
+                }
+
+                Component.onCompleted: {
+                    var r = trail.rng(9137)
+                    var list = []
+                    for (var i = 0; i < 13; ++i) {
+                        list.push({
+                            x: r() * 430, y: 112 + r() * 34,
+                            a: r() * 6.28, r: 0.5 + r() * 0.7, z: 0.5 + r() * 0.7
+                        })
+                    }
+                    flySpecs = list
+                    applyFrame()
+                }
+                onWidthChanged: applyFrame()
+                onHeightChanged: applyFrame()
+
+                Timer {
+                    interval: 16
+                    repeat: true
+                    running: trail.rideRunning && trail.visible && root.visible && Qt.application.state === Qt.ApplicationActive
+                    onRunningChanged: if (running) scene.lastMs = Date.now()
+                    onTriggered: scene.stepFrame()
+                }
+
+                // ── Sky: sunset, dawn and night stacked
+                Canvas {
+                    id: sunsetSky
+                    x: 0; y: 0; width: 400 * trail.kx; height: 156 * trail.ky
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save(); c.scale(trail.kx, trail.ky)
+                        var r = trail.rng(727)
+                        trail.wash(c, [[0, "#151322"], [0.28, "#49335d"], [0.52, "#b75d76"], [0.68, "#ffae75"]], 148)
+                        for (var i = 0; i < 112; ++i)
+                            trail.disc(c, "#99fff1da", r() * 400, r() * 79, 0.22 + r() * 0.48)
+                        c.restore()
+                    }
+                }
+                Rectangle {
+                    id: dawnSky
+                    x: 0; y: 0; width: 400 * trail.kx; height: 156 * trail.ky
+                    opacity: 0
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: "#33406f" }
+                        GradientStop { position: 0.21; color: "#6d6a9f" }
+                        GradientStop { position: 0.40; color: "#d58fa3" }
+                        GradientStop { position: 0.53; color: "#ffc39a" }
+                        GradientStop { position: 0.66; color: "#ffe6b4" }
+                        GradientStop { position: 1.0; color: "#ffe6b4" }
+                    }
+                }
+                Canvas {
+                    id: nightSky
+                    x: 0; y: 0; width: 400 * trail.kx; height: 156 * trail.ky
+                    opacity: 0
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save(); c.scale(trail.kx, trail.ky)
+                        var r = trail.rng(1729)
+                        trail.wash(c, [[0, "#060818"], [0.3, "#0e1537"], [0.55, "#232b5e"], [0.75, "#4a4a80"]], 148)
+                        c.save(); c.translate(235, 42); c.rotate(-0.42)
+                        var mwCols = ["#12a9a6ff", "#12ffd9e0", "#128fc7ff"]
+                        for (var i = 0; i < 26; ++i) {
+                            var mx = (r() - 0.5) * 430
+                            c.save(); c.translate(mx, (r() - 0.5) * 12); c.scale(2.6, 1)
+                            trail.beam(c, 0, 0, 9 + r() * 9, mwCols[i % 3])
+                            c.restore()
+                        }
+                        var mwStars = ["#55e9e8ff", "#77e9e8ff", "#99e9e8ff"]
+                        for (i = 0; i < 520; ++i) {
+                            var my = (r() + r() + r() - 1.5) * 24
+                            trail.disc(c, mwStars[i % 3], (r() - 0.5) * 460, my, 0.12 + r() * 0.24)
+                        }
+                        c.restore()
+                        var stCols = ["#ccffffff", "#cccfe0ff", "#ccffe9cf"]
+                        for (i = 0; i < 150; ++i)
+                            trail.disc(c, stCols[i % 3], r() * 400, r() * 100, 0.18 + Math.pow(r(), 5) * 0.75)
+                        c.restore()
+                    }
+                }
+                Repeater {
+                    id: twinklesRep
+                    model: 3
+                    Canvas {
+                        x: 0; y: 0; width: 400 * trail.kx; height: 90 * trail.ky
+                        opacity: 0
+                        onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                        onPaint: {
+                            if (!width || !height) return
+                            var c = getContext("2d")
+                            c.clearRect(0, 0, width, height)
+                            c.save(); c.scale(trail.kx, trail.ky)
+                            var r = trail.rng(2301 + index * 97)
+                            for (var i = 0; i < 9; ++i) {
+                                var sx = r() * 400, sy = 4 + r() * 68
+                                trail.beam(c, sx, sy, 3.2, "#66cfe2ff")
+                                trail.disc(c, "#ffffff", sx, sy, 0.62)
+                            }
+                            c.restore()
+                        }
+                    }
+                }
+
+                // Aurora curtains painted in native pixel columns to avoid vertical seams.
+                function paintAurora(c, w, h, a, b, base, amp) {
+                    c.clearRect(0, 0, w, h)
+                    var ky = trail.ky
+                    var cols = Math.ceil(w)
+                    for (var px = 0; px < cols; ++px) {
+                        var x = -60 + (px / cols) * 520
+                        var y = base + amp * Math.sin(x * 0.021 + a) + amp * 0.45 * Math.sin(x * 0.053 + a * 2)
+                        var hgt = 40 + 15 * Math.sin(x * 0.037 + b) + 6 * Math.sin(x * 0.19 + a) + 4 * Math.sin(x * 0.43)
+                        var edge = Math.min(1, Math.min((x + 60) / 70, (460 - x) / 70))
+                        var s = Math.max(0, 0.55 + 0.45 * Math.sin(x * 0.017 + b))
+                              * (0.75 + 0.25 * Math.sin(x * 0.29 + a)) * edge
+                        if (s <= 0.002) continue
+                        var y0 = (y - hgt) * ky
+                        var y1 = (y + 7) * ky
+                        var g = c.createLinearGradient(0, y0, 0, y1)
+                        g.addColorStop(0, "rgba(160,107,255,0)")
+                        g.addColorStop(0.35, "rgba(154,108,255," + (0.20 * s).toFixed(3) + ")")
+                        g.addColorStop(0.75, "rgba(95,230,196," + (0.50 * s).toFixed(3) + ")")
+                        g.addColorStop(0.92, "rgba(184,255,224," + (0.62 * s).toFixed(3) + ")")
+                        g.addColorStop(1, "rgba(117,229,193,0)")
+                        c.fillStyle = g
+                        c.fillRect(px, y0, 1, y1 - y0)
+                    }
+                }
+                Canvas {
+                    id: aur1
+                    x: -60 * trail.kx; y: 0; width: 520 * trail.kx; height: 112 * trail.ky
+                    opacity: 0
+                    transform: Scale { origin.y: aur1.height * 0.5; yScale: scene.aur1Sy }
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: if (width && height) scene.paintAurora(getContext("2d"), width, height, 0.6, 2.1, 66, 8)
+                }
+                Canvas {
+                    id: aur2
+                    x: -60 * trail.kx; y: 0; width: 520 * trail.kx; height: 112 * trail.ky
+                    opacity: 0
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: if (width && height) scene.paintAurora(getContext("2d"), width, height, 3.1, 0.4, 53, 10)
+                }
+                Canvas {
+                    id: moonCanvas
+                    x: 310 * trail.kx; y: 8 * trail.ky; width: 60 * trail.kx; height: 60 * trail.ky
+                    opacity: 0
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save(); c.scale(trail.kx, trail.ky); c.translate(-310, -8)
+                        trail.beam(c, 340, 38, 29, "#55dfe6ff")
+                        trail.disc(c, "#f7f3e4", 340, 38, 8.4)
+                        trail.disc(c, "#dcd6cc", 337, 36, 1.7)
+                        trail.disc(c, "#dcd6cc", 342.5, 40.5, 2.2)
+                        trail.disc(c, "#e3ddd2", 343, 34, 1.1)
+                        c.restore()
+                    }
+                }
+                Canvas {
+                    id: starCanvas
+                    x: 0; y: 0; width: 60 * trail.kx; height: 10 * trail.ky
+                    transformOrigin: Item.TopLeft
+                    rotation: 12
+                    opacity: 0
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save(); c.scale(trail.kx, trail.ky)
+                        var g = c.createLinearGradient(0, 0, 56, 0)
+                        g.addColorStop(0, "#00cfe2ff")
+                        g.addColorStop(1, "#ffffff")
+                        trail.shape(c, g, [0, 5, 56, 4.4, 56, 5.6])
+                        trail.beam(c, 55, 5, 3.5, "#ccffffff")
+                        c.restore()
+                    }
+                }
+                Canvas {
+                    id: sunCanvas
+                    x: 60 * trail.kx; y: -60 * trail.ky; width: 414 * trail.kx; height: 300 * trail.ky
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save(); c.scale(trail.kx, trail.ky); c.translate(-60, 60)
+                        c.save(); c.scale(1.32, 1)
+                        var g = c.createRadialGradient(205, 87, 0, 205, 87, 93)
+                        g.addColorStop(0, "#ffda92")
+                        g.addColorStop(0.65, "#50ff9d6c")
+                        g.addColorStop(1, "#00ff8d60")
+                        trail.disc(c, g, 205, 87, 93)
+                        c.restore()
+                        trail.disc(c, "#fff1be", 267, 85, 24)
+                        c.restore()
+                    }
+                }
+                Item {
+                    id: cloudsBox
+                    anchors.fill: parent
+                    Repeater {
+                        model: [[192,61,45], [218,65,32], [231,74,14], [307,57,45], [338,61,38]]
+                        Rectangle {
+                            x: modelData[0] * trail.kx
+                            y: modelData[1] * trail.ky
+                            width: modelData[2] * trail.kx
+                            height: Math.max(1, 0.8 * trail.ky)
+                            color: "#55ffecce"
+                        }
+                    }
+                }
+
+                // ── Ridges: wrapped silhouettes scrolling with parallax
+                Repeater {
+                    id: ridgesRep
+                    model: trail.ridgeSpecs
+                    Item {
+                        id: ridgePair
+                        x: 0; y: modelData.top * trail.ky
+                        width: 800 * trail.kx
+                        height: (156 - modelData.top) * trail.ky
+                        property real coldOpacity: 0
+                        readonly property var ys: trail.ridgeYs(modelData.h, index * 31)
+                        function paintRidge(c, col, rim) {
+                            c.clearRect(0, 0, width, height)
+                            c.save(); c.scale(trail.kx, trail.ky); c.translate(0, -modelData.top)
+                            c.beginPath()
+                            c.moveTo(0, 156)
+                            for (var x = 0; x <= 800; ++x) c.lineTo(x, ys[x % 400])
+                            c.lineTo(800, 156)
+                            c.fillStyle = col
+                            c.fill()
+                            if (rim) {
+                                c.beginPath()
+                                for (x = 0; x <= 800; ++x) c.lineTo(x, ys[x % 400] + 0.3)
+                                c.strokeStyle = rim
+                                c.lineWidth = 0.6
+                                c.stroke()
+                            }
+                            c.restore()
+                        }
+                        Canvas {
+                            anchors.fill: parent
+                            onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                            onPaint: if (width && height) ridgePair.paintRidge(getContext("2d"), modelData.warm, null)
+                        }
+                        Canvas {
+                            anchors.fill: parent
+                            opacity: ridgePair.coldOpacity
+                            onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                            onPaint: if (width && height) ridgePair.paintRidge(getContext("2d"), modelData.cold, "#228fa4e8")
+                        }
+                    }
+                }
+                Rectangle {
+                    x: 0; y: 0; width: 236 * trail.kx; height: 156 * trail.ky
+                    gradient: Gradient {
+                        orientation: Gradient.Horizontal
+                        GradientStop { position: 0.0; color: "#ba151322" }
+                        GradientStop { position: 0.7; color: "#50151322" }
+                        GradientStop { position: 1.0; color: "#00151322" }
+                    }
+                }
+
+                // ── Parked switchbacks: fade as the ride begins
+                Canvas {
+                    id: roadCanvas
+                    x: 0; y: 100 * trail.ky; width: 400 * trail.kx; height: 56 * trail.ky
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save(); c.scale(trail.kx, trail.ky); c.translate(0, -100)
+                        function swPath() {
+                            c.beginPath()
+                            c.moveTo(269, 108)
+                            c.bezierCurveTo(239, 112, 296, 114, 262, 119)
+                            c.bezierCurveTo(208, 126, 216, 129, 254, 133)
+                            c.bezierCurveTo(296, 139, 269, 147, 220, 156)
+                        }
+                        c.lineCap = "round"
+                        for (var i = 0; i < 5; ++i) {
+                            swPath(); c.lineWidth = 15 - i * 3; c.strokeStyle = "#12ff895d"; c.stroke()
+                        }
+                        var g = c.createLinearGradient(0, 108, 0, 156)
+                        g.addColorStop(0, "#ffefc1"); g.addColorStop(0.65, "#ffae75"); g.addColorStop(1, "#fa755e")
+                        swPath()
+                        c.lineTo(236, 156)
+                        c.bezierCurveTo(290, 146, 301, 137, 254, 131)
+                        c.bezierCurveTo(223, 128, 217, 127, 262, 120)
+                        c.bezierCurveTo(299, 114, 241, 112, 269, 108)
+                        c.fillStyle = g; c.fill()
+                        var s = c.createLinearGradient(0, 136, 0, 156)
+                        s.addColorStop(0, "#00151322"); s.addColorStop(1, "#151322")
+                        c.fillStyle = s; c.fillRect(0, 136, 400, 20)
+                        c.restore()
+                    }
+                }
+
+                // ── Ride foreground: pines, ground trail, night tint
+                function wrapDraw(x, r, fn) {
+                    fn(x); fn(x + 400)
+                    if (x < r) fn(x + 800)
+                    if (x > 400 - r) fn(x - 400)
+                }
+                Canvas {
+                    id: pinesCanvas
+                    x: 0; y: 70 * trail.ky; width: 800 * trail.kx; height: 86 * trail.ky
+                    opacity: 0
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save(); c.scale(trail.kx, trail.ky); c.translate(0, -70)
+                        var r = trail.rng(4421)
+                        var x = 8
+                        while (x < 392) {
+                            var h = 13 + Math.pow(r(), 1.7) * 42
+                            var w = h * (0.17 + r() * 0.05)
+                            var n = 5 + Math.floor(h / 8)
+                            var j = []
+                            for (var k = 0; k < n; ++k) j.push(r())
+                            scene.wrapDraw(x, 20, function(X) {
+                                var pts = [X, 143 - h]
+                                for (var i = 1; i <= n; ++i)
+                                    pts.push(X + w * (i / n) * (0.85 + 0.3 * j[i - 1]), 143 - h + h * 0.92 * i / n,
+                                             X + w * (i / n) * 0.5, 143 - h + h * 0.92 * i / n - 0.6)
+                                for (i = n; i > 0; --i)
+                                    pts.push(X - w * (i / n) * 0.5, 143 - h + h * 0.92 * i / n - 0.6,
+                                             X - w * (i / n) * (0.8 + 0.35 * j[n - i]), 143 - h + h * 0.92 * i / n)
+                                trail.shape(c, "#0c0b19", pts)
+                                c.fillRect(X - 0.7, 140, 1.4, 4)
+                            })
+                            x += r() < 0.24 ? 42 + r() * 46 : 5 + r() * 13
+                        }
+                        c.restore()
+                    }
+                }
+                Canvas {
+                    id: groundCanvas
+                    x: 0; y: 136 * trail.ky; width: 800 * trail.kx; height: 20 * trail.ky
+                    opacity: 0
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save(); c.scale(trail.kx, trail.ky); c.translate(0, -136)
+                        c.fillStyle = "#0b0a17"; c.fillRect(0, 142, 800, 14)
+                        var g = c.createLinearGradient(0, 141.4, 0, 149)
+                        g.addColorStop(0, "#f2a47e"); g.addColorStop(0.16, "#a35d66"); g.addColorStop(1, "#002b1c33")
+                        c.fillStyle = g; c.fillRect(0, 141.6, 800, 7.5)
+                        var r = trail.rng(5503)
+                        for (var i = 0; i < 60; ++i) {
+                            var gx = r() * 400, gy = 143.4 + r() * 4.4, gw = 2 + r() * 9
+                            var col = i % 3 ? "#661a1126" : "#44ffd9ac"
+                            scene.wrapDraw(gx, 12, function(X) { c.fillStyle = col; c.fillRect(X, gy, gw, 0.6) })
+                        }
+                        c.restore()
+                    }
+                }
+                Rectangle {
+                    id: roadColdRect
+                    x: 0; y: 141.5 * trail.ky; width: 400 * trail.kx; height: 8 * trail.ky
+                    opacity: 0
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: "#182046" }
+                        GradientStop { position: 1.0; color: "#000b0e22" }
+                    }
+                }
+
+                // ── Ground shadow & headlight pool
+                Canvas {
+                    x: 10 * trail.kx; y: 130 * trail.ky; width: 204 * trail.kx; height: 24 * trail.ky
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save(); c.scale(trail.kx, trail.ky); c.translate(-10, -130)
+                        c.translate(112, 142); c.scale(1, 0.07)
+                        trail.beam(c, 0, 0, 91, "#bb080715")
+                        c.restore()
+                    }
+                }
+                Canvas {
+                    id: poolCanvas
+                    x: 185 * trail.kx; y: 136 * trail.ky; width: 200 * trail.kx; height: 14 * trail.ky
+                    opacity: 0
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save(); c.scale(trail.kx, trail.ky); c.translate(-185, -136)
+                        c.translate(262, 143); c.scale(1, 0.075)
+                        trail.beam(c, 0, 0, 72, "#ccd9f7ff")
+                        c.restore()
+                    }
+                }
+
+                // ── Board: split so the wheel turns and the 10 LEDs show real pages
+                Item {
+                    id: boardBox
+                    x: 0; y: 0; width: parent.width; height: parent.height
+                    transform: Rotation {
+                        origin.x: 112 * trail.kx
+                        origin.y: 142 * trail.ky
+                        angle: scene.boardAngle
+                    }
+                    Canvas {
+                        x: 10 * trail.kx; y: 85 * trail.ky; width: 204 * trail.kx; height: 64 * trail.ky
+                        onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                        onPaint: {
+                            if (!width || !height) return
+                            var c = getContext("2d")
+                            c.clearRect(0, 0, width, height)
+                            c.save(); c.scale(trail.kx, trail.ky); c.translate(102, 32); c.scale(0.76, 0.76)
+                            trail.shape(c, "#0b0c18", [-115,-10,-107,-15,-38,-12,-25,-6,25,-6,38,-12,
+                                107,-15,115,-10,110,1,70,11,-70,11,-110,1])
+                            trail.shape(c, "#e79c87", [-112,-11,-107,-15,-38,-12,-45,-10])
+                            trail.shape(c, "#ffeece", [41,-10,107,-15,111,-12])
+                            c.restore()
+                        }
+                    }
+                    Canvas {
+                        id: wheelCanvas
+                        x: 86 * trail.kx; y: 91 * trail.ky; width: 52 * trail.kx; height: 52 * trail.ky
+                        transformOrigin: Item.Center
+                        onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                        onPaint: {
+                            if (!width || !height) return
+                            var c = getContext("2d")
+                            c.clearRect(0, 0, width, height)
+                            c.save(); c.scale(trail.kx, trail.ky); c.translate(26, 26); c.scale(0.76, 0.76)
+                            trail.disc(c, "#b88691", 0, 0, 33)
+                            trail.disc(c, "#090b16", 0, 0, 31.8)
+                            c.save()
+                            for (var i = 0; i < 32; ++i) {
+                                c.rotate(Math.PI / 16)
+                                trail.shape(c, "#343654", [-2,-30, 2,-30, 3,-26, -1,-26])
+                            }
+                            c.restore()
+                            trail.disc(c, "#47405d", 0, 0, 21)
+                            trail.disc(c, "#17182a", 0, 0, 19.4)
+                            c.save()
+                            for (i = 0; i < 12; ++i) {
+                                c.rotate(Math.PI / 6)
+                                trail.disc(c, "#848096", 0, 17, 0.9)
+                            }
+                            c.restore()
+                            trail.disc(c, "#c37368", 0, 0, 14)
+                            trail.disc(c, "#25233a", 0, 0, 12.5)
+                            c.save()
+                            for (i = 0; i < 5; ++i) {
+                                c.rotate(Math.PI * 0.4)
+                                trail.shape(c, "#5b5673", [-1.4,-12, 1.4,-12, 0.9,-7, -0.9,-7])
+                            }
+                            c.restore()
+                            c.restore()
+                        }
+                    }
+                    Canvas {
+                        id: lightCanvas
+                        x: 150 * trail.kx; y: 55 * trail.ky; width: 250 * trail.kx; height: 110 * trail.ky
+                        opacity: 0.42
+                        onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                        onPaint: {
+                            if (!width || !height) return
+                            var c = getContext("2d")
+                            c.clearRect(0, 0, width, height)
+                            c.save(); c.scale(trail.kx, trail.ky); c.translate(-38, 62); c.scale(0.76, 0.76)
+                            var g = c.createLinearGradient(110, 0, 330, 0)
+                            g.addColorStop(0, "#b0d3fbff")
+                            g.addColorStop(0.35, "#44baf5ff")
+                            g.addColorStop(1, "#00baf5ff")
+                            for (var i = 0; i < 5; ++i) {
+                                c.globalAlpha = 0.34
+                                var k = 1 + i * 0.55
+                                trail.shape(c, g, [111,-8, 340,-8 - 9 * k, 340,-1 + 9 * k, 111,-4])
+                            }
+                            c.globalAlpha = 1
+                            c.restore()
+                        }
+                    }
+                    Canvas {
+                        x: 10 * trail.kx; y: 85 * trail.ky; width: 204 * trail.kx; height: 64 * trail.ky
+                        onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                        onPaint: {
+                            if (!width || !height) return
+                            var c = getContext("2d")
+                            c.clearRect(0, 0, width, height)
+                            c.save(); c.scale(trail.kx, trail.ky); c.translate(102, 32); c.scale(0.76, 0.76)
+                            trail.shape(c, "#814458", [-104,-6,-40,-5,45,-5,104,-7,96,0,60,6,-60,6,-96,0])
+                            trail.shape(c, "#fa8958", [-104,-7,-23,-5,40,-5,104,-8,96,-2,60,2,-60,2,-96,-2])
+                            trail.shape(c, "#ffcf98", [-100,-7,-43,-7,46,-6,103,-8,94,-6,-45,-5])
+                            trail.disc(c, "#101222", 0, -1, 8)
+                            trail.disc(c, "#a6a2ad", 0, -1, 4.5)
+                            trail.disc(c, "#343247", 0, -1, 2.6)
+                            for (var s = -1; s <= 1; s += 2) {
+                                trail.disc(c, "#452339", s * 36, -2, 1.8)
+                                trail.disc(c, "#452339", s * 65, -3, 1.8)
+                            }
+                            for (var i = 0; i < 10; ++i) {
+                                c.fillStyle = "#33222f"
+                                c.fillRect(50 + i * 4, -11.2 - i * 0.16, 3, 2.4)
+                            }
+                            trail.beam(c, -111, -6, 19, "#ff3753")
+                            trail.disc(c, "#ff7572", -111, -6, 3.4)
+                            trail.beam(c, 112, -6, 22, "#93eeff")
+                            trail.disc(c, "#f4ffff", 112, -6, 3.8)
+                            c.restore()
+                        }
+                    }
+                    // 10 live progress LEDs aligned directly over the board's LED bar recesses.
+                    Repeater {
+                        id: ledsRep
+                        model: 10
+                        Item {
+                            id: ledItem
+                            property real cyanOpacity: 0
+                            property real greenOpacity: 0
+                            x: (150 + index * 3.04) * trail.kx
+                            y: (108.488 - index * 0.1216) * trail.ky
+                            width: 2.28 * trail.kx
+                            height: 1.824 * trail.ky
+                            Item {
+                                anchors.fill: parent
+                                opacity: ledItem.cyanOpacity
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 9.5 * trail.kx; height: 9.5 * trail.ky
+                                    radius: width * 0.5; color: "#1cc9fbff"
+                                }
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 5.5 * trail.kx; height: 5.5 * trail.ky
+                                    radius: width * 0.5; color: "#3ac9fbff"
+                                }
+                                Rectangle { anchors.fill: parent; color: "#c9fbff" }
+                            }
+                            Item {
+                                anchors.fill: parent
+                                opacity: ledItem.greenOpacity
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 9.5 * trail.kx; height: 9.5 * trail.ky
+                                    radius: width * 0.5; color: "#1c75e5a0"
+                                }
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 5.5 * trail.kx; height: 5.5 * trail.ky
+                                    radius: width * 0.5; color: "#3a75e5a0"
+                                }
+                                Rectangle { anchors.fill: parent; color: "#75e5a0" }
+                            }
+                        }
+                    }
+                }
+
+                // Drifting fireflies (pure scene-graph items, zero extra textures).
+                Repeater {
+                    id: fliesRep
+                    model: 13
+                    Item {
+                        width: 10 * trail.kx; height: 10 * trail.ky
+                        opacity: 0
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: 9 * trail.kx; height: 9 * trail.ky
+                            radius: width * 0.5; color: "#18ffd27a"
+                        }
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: 5 * trail.kx; height: 5 * trail.ky
+                            radius: width * 0.5; color: "#38ffd27a"
+                        }
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: Math.max(1.5, 1.5 * trail.kx); height: Math.max(1.5, 1.5 * trail.ky)
+                            radius: width * 0.5; color: "#fff0b8"
+                        }
+                    }
+                }
+
+                // Foreground grass tufts scrolling fastest.
+                Canvas {
+                    id: grassCanvas
+                    x: 0; y: 138 * trail.ky; width: 800 * trail.kx; height: 18 * trail.ky
+                    opacity: 0
+                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                    onPaint: {
+                        if (!width || !height) return
+                        var c = getContext("2d")
+                        c.clearRect(0, 0, width, height)
+                        c.save(); c.scale(trail.kx, trail.ky); c.translate(0, -138)
+                        c.strokeStyle = "#060510"; c.lineCap = "round"
+                        var r = trail.rng(7717)
+                        for (var i = 0; i < 34; ++i) {
+                            var gx = r() * 400
+                            var n = 5 + Math.floor(r() * 7)
+                            var q = []
+                            for (var qi = 0; qi < 12; ++qi) q.push(r())
+                            scene.wrapDraw(gx, 16, function(X) {
+                                for (var k = 0; k < n; ++k) {
+                                    var h = 3 + q[k] * 7
+                                    c.lineWidth = 0.9
+                                    c.beginPath()
+                                    c.moveTo(X + k * 1.5, 157)
+                                    c.quadraticCurveTo(X + k * 1.5, 157 - h * 0.6,
+                                                       X + k * 1.5 + (q[(k + 5) % 12] - 0.35) * 6, 157 - h)
+                                    c.stroke()
+                                }
+                            })
+                        }
+                        c.fillStyle = "#060510"; c.fillRect(0, 154, 800, 3)
+                        c.restore()
+                    }
+                }
             }
-            for (i = 0; i < 10; ++i) {
-                c.fillStyle = "#b8faff"
-                c.fillRect(52 + i * 3, -10 - i*0.16, 2, 1.6)
-            }
-            beam(-111,-6,19,"#ff3753")
-            disc("#ff7572",-111,-6,3.4)
-            var light = c.createLinearGradient(110,0,196,0)
-            light.addColorStop(0, "#a1baf5ff")
-            light.addColorStop(1, "#00baf5ff")
-            shape(light, [110,-8, 205,-20, 205,7, 110,-4])
-            beam(112,-6,22,"#93eeff")
-            disc("#f4ffff",112,-6,3.8)
-            c.restore()
         }
     }
     readonly property color hostBackground: Utility.getAppHexColor("normalBackground")
@@ -752,8 +1610,16 @@ Rectangle {
             x: (view.width - width) / 2
             spacing: 0
             Trail {
+                id: hero
+                objectName: "trailHero"
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.round(body.width * 0.39)
+                active: root.transferring
+                progress: root.progressPages / 108
+                completed: root.writeConfirmed
+                           || (!root.failed && root.updateState === 4 && root.pagesSent === 108)
+                holding: root.busy && root.phase !== "ready"
+                aborted: root.failed || !root.connected || root.phase === "ready"
                 Copy {
                     x: root.margin
                     y: Math.round(parent.height * 0.086)
