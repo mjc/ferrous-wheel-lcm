@@ -134,14 +134,14 @@ const NINETY_DEG_RAD: u32 = 0x3fc9_0fdb;
 const NEG_NINETY_DEG_RAD: u32 = 0xbfc9_0fdb;
 
 fn poll_refloat(tracker: &mut TelemetryTracker, payload: &[u8]) -> ShutdownEvidence {
-    let _ = tracker.request();
+    let _ = tracker.request(false);
     tracker.observe_poll(Some(payload))
 }
 
 fn enter_vesc_fallback(tracker: &mut TelemetryTracker) {
     // 3 missed Refloat probes trigger VESC GET_VALUES fallback on the 4th request.
     for _ in 0..3 {
-        let _ = tracker.request();
+        let _ = tracker.request(false);
         assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
     }
 }
@@ -327,7 +327,7 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     assert!(!tracker.allows_enter_ota());
 
     // Next request switches straight to VESC GET_VALUES_SETUP_SELECTIVE.
-    let tx = tracker.request();
+    let tx = tracker.request(false);
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     let vesc_ok = vesc_values_payload(3, 0, 0);
     assert_eq!(
@@ -358,7 +358,7 @@ fn stale_expiry_retains_cached_until_timeout_and_never_wraps() {
     assert!(expected.is_some());
 
     // Miss #1 makes fresh_current None immediately, but keeps current cached.
-    let _ = tracker.request();
+    let _ = tracker.request(false);
     assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
     assert_eq!(tracker.fresh_current(), None);
     assert_eq!(tracker.current(), expected);
@@ -370,21 +370,21 @@ fn stale_expiry_retains_cached_until_timeout_and_never_wraps() {
 
     // Misses #2 through TELEMETRY_STALE_MISSES - 1 retain cached telemetry.
     for _ in 1..usize::from(TELEMETRY_STALE_MISSES - 1) {
-        let _ = tracker.request();
+        let _ = tracker.request(false);
         assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
         assert_eq!(tracker.fresh_current(), None);
         assert_eq!(tracker.current(), expected);
     }
 
     // Miss #TELEMETRY_STALE_MISSES clears cached telemetry.
-    let _ = tracker.request();
+    let _ = tracker.request(false);
     assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
     assert_eq!(tracker.current(), None);
     assert_eq!(tracker.fresh_current(), None);
 
     // Extra misses well past u8::MAX must never wrap back to fresh.
     for _ in 0..270 {
-        let _ = tracker.request();
+        let _ = tracker.request(false);
         assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
         assert_eq!(tracker.current(), None);
         assert_eq!(tracker.fresh_current(), None);
@@ -403,7 +403,7 @@ fn rejected_payloads_count_as_misses_without_clearing_cached_early_or_guard() {
     assert!(cached.is_some());
 
     // Malformed payload while guard is blocked reports Unsafe (cached kept, fresh dropped).
-    let _ = tracker.request();
+    let _ = tracker.request(false);
     assert_eq!(
         tracker.observe_poll(Some(&[0xff, 0x00])),
         ShutdownEvidence::Unsafe
@@ -414,7 +414,7 @@ fn rejected_payloads_count_as_misses_without_clearing_cached_early_or_guard() {
 
     // Unexpected VESC GET_VALUES reply to a Refloat request counts as miss #2.
     let vesc_reply = vesc_values_payload(0, 0, 0);
-    let _ = tracker.request();
+    let _ = tracker.request(false);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_reply)),
         ShutdownEvidence::Unsafe
@@ -448,7 +448,7 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
     assert!(!tracker.allows_enter_ota());
 
     // Stationary VESC fallback with clear ADC pads allows manual shutdown and OTA.
-    let tx = tracker.request();
+    let tx = tracker.request(false);
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
@@ -458,7 +458,7 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
     assert!(tracker.allows_enter_ota());
 
     // Active local ADC footpad blocks OTA even with 0 ERPM / 0 A VESC telemetry.
-    let tx = tracker.request();
+    let tx = tracker.request(false);
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll_with_adc(Some(&vesc_ok), FootpadState::Left),
@@ -468,7 +468,7 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
 
     // Moving VESC sample (above Motion::Parked threshold) blocks manual shutdown and OTA.
     let vesc_moving = vesc_values_payload(0, 150, 0);
-    let tx = tracker.request();
+    let tx = tracker.request(false);
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_moving)),
@@ -479,7 +479,7 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
 
     // Misses past stale expiry and u8::MAX still do not clear the guard.
     for _ in 0..270 {
-        let _ = tracker.request();
+        let _ = tracker.request(false);
         assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Unsafe);
         assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Unsafe);
         assert!(!tracker.allows_enter_ota());
@@ -490,7 +490,7 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
     let left_pad = pads_payload(FootpadState::Left);
     let mut cleared = false;
     for _ in 0..60 {
-        let tx = tracker.request();
+        let tx = tracker.request(false);
         if tx.get(2..5) == Some(LCM_POLL_HEADER.as_slice()) {
             assert_eq!(
                 tracker.observe_poll(Some(&left_pad)),
@@ -515,14 +515,14 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
     assert!(tracker.allows_enter_ota());
 
     // Missing after parked keeps OTA blocked while allowing manual shutdown.
-    let _ = tracker.request();
+    let _ = tracker.request(false);
     assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
     assert!(!tracker.allows_enter_ota());
 
     // Entering VESC fallback and receiving a 0-ERPM / <=1 A VESC sample with clear ADC pads
     // allows manual shutdown and OTA entry, while a subsequent miss blocks OTA again.
     enter_vesc_fallback(&mut tracker);
-    let tx = tracker.request();
+    let tx = tracker.request(false);
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
@@ -530,9 +530,39 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
     );
     assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
     assert!(tracker.allows_enter_ota());
-    let _ = tracker.request();
+    let _ = tracker.request(false);
     assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
     assert!(!tracker.allows_enter_ota());
+}
+
+#[test]
+fn vesc_fallback_defers_refloat_reprobe_while_menu_open() {
+    let mut tracker = TelemetryTracker::new();
+    let vesc_ok = vesc_values_payload(0, 0, 0);
+    enter_vesc_fallback(&mut tracker);
+
+    // Passing defer_reprobe = true (settings menu open) stays on VESC cmd 51 past 49 polls.
+    for _ in 0..65 {
+        let tx = tracker.request(true);
+        assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
+        assert_eq!(
+            tracker.observe_poll(Some(&vesc_ok)),
+            ShutdownEvidence::Missing
+        );
+        assert!(tracker.fresh_input().control_pads().is_some());
+    }
+
+    // Closing the menu resumes Refloat re-probe within two polls.
+    let mut saw_refloat_probe = false;
+    for _ in 0..3 {
+        let tx = tracker.request(false);
+        if tx.get(2..5) == Some(LCM_POLL_HEADER.as_slice()) {
+            saw_refloat_probe = true;
+            break;
+        }
+        let _ = tracker.observe_poll(Some(&vesc_ok));
+    }
+    assert!(saw_refloat_probe, "expected Refloat re-probe after menu closed");
 }
 
 #[test]

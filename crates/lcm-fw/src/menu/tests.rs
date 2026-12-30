@@ -88,6 +88,7 @@ fn bar_look_slot_cycles_idle_and_ride_and_repeats_on_hold() {
         (true, SlotCue::CONFIRM)
     );
     assert_eq!(p.animation(AnimSlot::Idle), Effect::Battery);
+    assert_eq!(p.animation(AnimSlot::Ride), Effect::Rainbow);
 }
 
 #[test]

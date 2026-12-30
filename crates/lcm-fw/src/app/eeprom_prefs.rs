@@ -72,24 +72,36 @@ impl PrefsStore {
     }
 
     /// Flush only after the 2-second edit debounce window has elapsed.
+    ///
+    /// Returns `true` when the final retry just failed.
     #[inline(always)]
-    pub(super) fn flush_debounced(&mut self, platform: &mut impl Platform) {
+    pub(super) fn flush_debounced(&mut self, platform: &mut impl Platform) -> bool {
         if self.debounce_20ms == 0 {
-            self.flush(platform);
+            self.flush(platform)
+        } else {
+            false
         }
     }
 
     /// Flush immediately, bypassing the debounce window (shutdown, OTA, and tests).
+    ///
+    /// Returns `true` when the final retry just failed.
     #[inline(never)]
-    pub(super) fn flush(&mut self, platform: &mut impl Platform) {
+    pub(super) fn flush(&mut self, platform: &mut impl Platform) -> bool {
         self.debounce_20ms = 0;
         let Some(remaining) = self.attempts_left.checked_sub(1) else {
-            return;
+            return false;
         };
-        self.attempts_left = match self.write_copies(platform) {
-            Ok(()) => 0,
-            Err(_) => remaining,
-        };
+        match self.write_copies(platform) {
+            Ok(()) => {
+                self.attempts_left = 0;
+                false
+            }
+            Err(_) => {
+                self.attempts_left = remaining;
+                remaining == 0
+            }
+        }
     }
 
     fn write_copies<P: Platform>(&mut self, platform: &mut P) -> Result<(), P::WriteError> {

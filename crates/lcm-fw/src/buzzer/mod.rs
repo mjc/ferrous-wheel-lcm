@@ -37,7 +37,7 @@ const DUTY_MIN_PERIOD_TICKS: u8 = 8;
 pub enum ToneId {
     /// Short acknowledgement (`0xC000`).
     Ack = 1,
-    /// Double-blip rejection / unrecognized click (`0xCC00`).
+    /// Solid blunt rejection / limit stop (`0xFC00`, 120 ms).
     Nack = 2,
     /// Mute enabled confirmation (`0xF000`).
     MuteOn = 3,
@@ -59,7 +59,7 @@ pub enum ToneId {
 // mask. Order must match `tone_index`.
 const PATTERN_BITS_LSB: [u16; 9] = [
     0xC000_u16.reverse_bits(), // Ack
-    0xCC00_u16.reverse_bits(), // Nack
+    0xFC00_u16.reverse_bits(), // Nack
     0xF000_u16.reverse_bits(), // MuteOn
     0x8F00_u16.reverse_bits(), // MuteOff
     0xAA00_u16.reverse_bits(), // LockInhibited

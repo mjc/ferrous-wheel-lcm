@@ -269,7 +269,7 @@ impl App {
                 (&COMM_GET_IMU_DATA_FRAME[..], PollKind::Imu)
             }
         } else {
-            (self.telemetry.request(), PollKind::Telemetry)
+            (self.telemetry.request(self.menu.is_active()), PollKind::Telemetry)
         }
     }
 
@@ -382,10 +382,10 @@ impl App {
         let sample = self.button.sample_ms(raw_pressed);
         let input = self.telemetry.fresh_input();
 
-        if self
-            .shutdown
-            .immediate_fault_kill(sample.pressed, input.fault())
-        {
+        if self.shutdown.immediate_fault_kill(
+            sample.pressed,
+            input.fault() && self.telemetry.allows_fault_kill(),
+        ) {
             return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
         }
         if sample.pressed || self.idle_inhibited() {
@@ -444,8 +444,8 @@ impl App {
                 self.lighting.render_pixels(platform, &light_in);
             }
         }
-        if idle_now {
-            self.store.flush_debounced(platform);
+        if idle_now && self.store.flush_debounced(platform) {
+            self.pending_tone = Some(ToneId::Nack);
         }
 
         self.bms.tick_heartbeat_ms(1);
@@ -472,7 +472,10 @@ impl App {
         let sample = self.button.sample(pressed);
         let input = self.telemetry.fresh_input();
 
-        if self.shutdown.immediate_fault_kill(pressed, input.fault()) {
+        if self
+            .shutdown
+            .immediate_fault_kill(pressed, input.fault() && self.telemetry.allows_fault_kill())
+        {
             return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
         }
         let ext_active = self.bms.tick_external_shutdown_ms(dt_ms);
@@ -516,7 +519,9 @@ impl App {
             ));
         }
 
-        self.store.flush_debounced(platform);
+        if self.store.flush_debounced(platform) {
+            self.pending_tone = Some(ToneId::Nack);
+        }
         platform.finish_frame();
         AppAction::Continue
     }

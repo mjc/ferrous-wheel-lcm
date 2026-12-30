@@ -235,7 +235,14 @@ fn apply_edit(prefs: &mut Preferences, slot: SettingSlot, right: bool) -> (bool,
         SettingSlot::BarLook => {
             let next = prefs.animation(AnimSlot::Idle).step(right);
             prefs.set_animation(AnimSlot::Idle, next);
-            prefs.set_animation(AnimSlot::Ride, next);
+            prefs.set_animation(
+                AnimSlot::Ride,
+                if next == Effect::Battery {
+                    Effect::Rainbow
+                } else {
+                    next
+                },
+            );
             prefs.set_flag(Preferences::FLAG_STATUS_LEDS, next != Effect::Off);
             let cue = if next == Effect::Battery {
                 SlotCue::CONFIRM

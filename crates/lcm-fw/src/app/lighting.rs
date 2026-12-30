@@ -474,12 +474,27 @@ impl Lighting {
                     PackedSpan::bar(count, [SLOT_INTENSITY; 3])
                 }
                 SettingSlot::BarLook => {
-                    self.animator.render_effect(
-                        input.prefs.animation(AnimSlot::Idle),
-                        input.prefs.personal_color_hue,
-                        SLOT_INTENSITY,
-                        &mut self.pixels,
-                    );
+                    let effect = input.prefs.animation(AnimSlot::Idle);
+                    if effect == Effect::Battery
+                        && let Some(soc) = self.battery.percent()
+                    {
+                        Display::status_bar_with_options(
+                            soc,
+                            t,
+                            SLOT_INTENSITY,
+                            input.prefs.duty_alert_pct.get(),
+                            None,
+                            true,
+                            &mut self.pixels,
+                        );
+                    } else {
+                        self.animator.render_effect(
+                            effect,
+                            input.prefs.personal_color_hue,
+                            SLOT_INTENSITY,
+                            &mut self.pixels,
+                        );
+                    }
                     None
                 }
                 SettingSlot::DutyAlarm => {

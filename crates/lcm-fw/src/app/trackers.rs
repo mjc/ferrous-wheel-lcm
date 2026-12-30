@@ -257,7 +257,10 @@ impl TelemetryTracker {
         }
     }
 
-    pub(super) fn request(&mut self) -> &'static [u8] {
+    pub(super) fn request(&mut self, defer_reprobe: bool) -> &'static [u8] {
+        if defer_reprobe {
+            self.link.defer_refloat_reprobe();
+        }
         self.link.request_universal()
     }
 
@@ -330,6 +333,13 @@ impl TelemetryTracker {
         } else {
             ShutdownEvidence::Missing
         }
+    }
+
+    /// Return whether an immediate fault-kill button press is permitted
+    /// (requires the sticky riding shutdown guard not to be active).
+    #[inline(always)]
+    pub(super) const fn allows_fault_kill(&self) -> bool {
+        !self.missing_shutdown_blocked
     }
 
     /// Return whether an OTA control frame may be accepted right now.

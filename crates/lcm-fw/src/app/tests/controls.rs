@@ -432,9 +432,33 @@ fn comm_timeout_fault_after_5_misses_and_immediate_fault_kill() {
     }
     assert!(app.telemetry.comm_timeout_fault());
 
-    // A fresh button press during an active fault triggers immediate kill.
+    // A fresh button press during an active fault while parked triggers immediate kill.
     p.button = true;
     assert_eq!(app.step(&mut p, &mut rx), AppAction::Shutdown);
+}
+
+#[test]
+fn comm_timeout_after_riding_never_bypasses_shutdown_guard() {
+    let mut p = Mock {
+        reply: Some(riding_frame(20)),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    // Establish riding telemetry (sets sticky riding guard).
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    assert!(!app.telemetry.allows_fault_kill());
+
+    // Lose UART comms for 5+ polls so comm_timeout_fault activates.
+    p.reply = None;
+    for _ in 0..5 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert!(app.telemetry.comm_timeout_fault());
+
+    // Bumping the power button while riding guard is active must NOT cut power.
+    p.button = true;
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
 }
 
 #[test]

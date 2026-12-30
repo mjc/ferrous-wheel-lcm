@@ -540,6 +540,16 @@ impl Link {
         self.phase >= PHASE_VESC_FALLBACK_MIN
     }
 
+    /// Hold off the periodic Refloat re-probe by one slot while local settings
+    /// are open so an unanswered Refloat probe does not drop VESC telemetry and
+    /// close the menu early.
+    #[inline(always)]
+    pub fn defer_refloat_reprobe(&mut self) {
+        if self.phase == PHASE_VESC_FALLBACK_MIN {
+            self.phase = PHASE_VESC_FALLBACK_MIN + 1;
+        }
+    }
+
     /// Return the next short packet for universal board-agnostic firmware.
     pub fn request_universal(&mut self) -> &'static [u8] {
         self.request_with(&UNIVERSAL_LCM_POLL_FRAME)
