@@ -1,7 +1,6 @@
 //! Shared power-button gesture recognition for local LCM controls.
 #![forbid(unsafe_code)]
 
-use core::num::NonZeroU8;
 use core::time::Duration;
 
 use crate::power::Frames;
@@ -53,25 +52,25 @@ pub struct GestureSample {
     pub event: Option<GestureEvent>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
-    WaitRelease { clear_ms: u8 },
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    WaitRelease,
     Idle,
-    PendingClicks { clicks: NonZeroU8, gap_ms: u16 },
-    Pressed { prior_clicks: u8, elapsed_ms: u16 },
-    Held { held_clicks: u8 },
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self::WaitRelease { clear_ms: 0 }
-    }
+    PendingClicks,
+    Pressed,
+    Held,
 }
 
 /// One shared click and hold state machine for all local button actions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GestureRecognizer {
-    state: State,
+    phase: Phase,
+    // In WaitRelease, tracks consecutive low samples while debounced_pressed is false.
+    // In PendingClicks/Pressed, tracks prior clicks (0..=6); in Held, normalized to 0..=2; in Idle, 0.
+    clicks: u8,
+    // Countdown to the next hold or inter-click deadline.
+    timer_ms: u16,
     debounced_pressed: bool,
     debounce_count: u8,
 }
@@ -81,7 +80,9 @@ impl GestureRecognizer {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            state: State::WaitRelease { clear_ms: 0 },
+            phase: Phase::WaitRelease,
+            clicks: 0,
+            timer_ms: 0,
             debounced_pressed: false,
             debounce_count: 0,
         }
@@ -92,31 +93,25 @@ impl GestureRecognizer {
     #[inline(never)]
     pub fn sample_ms(&mut self, raw_pressed: bool) -> GestureSample {
         let prev_pressed = self.debounced_pressed;
-        if raw_pressed == self.debounced_pressed {
+        if raw_pressed == prev_pressed {
+            self.debounce_count = 0;
+        } else if self.debounce_count >= DEBOUNCE_MS - 1 {
+            self.debounced_pressed = raw_pressed;
             self.debounce_count = 0;
         } else {
-            let next = self.debounce_count.saturating_add(1);
-            if next >= DEBOUNCE_MS {
-                self.debounced_pressed = raw_pressed;
-                self.debounce_count = 0;
-            } else {
-                self.debounce_count = next;
-            }
+            self.debounce_count += 1;
         }
         let pressed = self.debounced_pressed;
-        if let State::WaitRelease { clear_ms } = self.state {
-            if prev_pressed && !pressed {
-                // Debouncer just confirmed DEBOUNCE_MS consecutive released samples.
-                self.state = State::Idle;
-            } else if !raw_pressed && !pressed {
-                let next = clear_ms.saturating_add(1);
-                if next >= DEBOUNCE_MS {
-                    self.state = State::Idle;
-                } else {
-                    self.state = State::WaitRelease { clear_ms: next };
-                }
+        if self.phase == Phase::WaitRelease {
+            if pressed || raw_pressed {
+                self.clicks = 0;
+            } else if prev_pressed || self.clicks >= DEBOUNCE_MS - 1 {
+                // Either the debouncer just confirmed a release from pressed,
+                // or DEBOUNCE_MS consecutive low samples passed since boot.
+                self.phase = Phase::Idle;
+                self.clicks = 0;
             } else {
-                self.state = State::WaitRelease { clear_ms: 0 };
+                self.clicks += 1;
             }
             return GestureSample {
                 pressed,
@@ -125,16 +120,17 @@ impl GestureRecognizer {
                 event: None,
             };
         }
-        self.step_debounced(pressed, INTER_CLICK_MS, HOLD_MS, true)
+        self.step_debounced(pressed, INTER_CLICK_MS - 1, HOLD_MS - 2, true)
     }
 
     /// Sample the normalized button level once per legacy 76 ms foreground tick.
     pub fn sample(&mut self, pressed: bool) -> GestureSample {
         self.debounced_pressed = pressed;
         self.debounce_count = 0;
-        if let State::WaitRelease { .. } = self.state {
+        if self.phase == Phase::WaitRelease {
             if !pressed {
-                self.state = State::Idle;
+                self.phase = Phase::Idle;
+                self.clicks = 0;
             }
             return GestureSample {
                 pressed,
@@ -145,8 +141,8 @@ impl GestureRecognizer {
         }
         self.step_debounced(
             pressed,
-            u16::from(INTER_CLICK_TICKS),
-            u16::from(LONG_HOLD_TICKS),
+            u16::from(INTER_CLICK_TICKS - 1),
+            u16::from(LONG_HOLD_TICKS - 2),
             false,
         )
     }
@@ -154,78 +150,65 @@ impl GestureRecognizer {
     fn step_debounced(
         &mut self,
         pressed: bool,
-        inter_click: u16,
-        hold: u16,
+        inter_click_rem: u16,
+        hold_rem: u16,
         emit_hold: bool,
     ) -> GestureSample {
         let mut event = None;
-        match self.state {
-            State::WaitRelease { .. } => {}
-            State::Idle if pressed => {
-                self.state = State::Pressed {
-                    prior_clicks: 0,
-                    elapsed_ms: 1,
-                };
-            }
-            State::Idle => {}
-            State::PendingClicks { clicks, .. } if pressed => {
-                self.state = State::Pressed {
-                    prior_clicks: clicks.get(),
-                    elapsed_ms: 1,
-                };
-            }
-            State::PendingClicks { clicks, gap_ms } => {
-                let next = gap_ms.saturating_add(1);
-                if next >= inter_click {
-                    event = click_event(clicks.get());
-                    self.state = State::Idle;
-                } else {
-                    self.state = State::PendingClicks {
-                        clicks,
-                        gap_ms: next,
-                    };
+        let mut held = false;
+        let mut held_clicks = 0;
+        if pressed {
+            match self.phase {
+                Phase::WaitRelease => {}
+                Phase::Idle | Phase::PendingClicks => {
+                    self.phase = Phase::Pressed;
+                    // Current sample counts as tick 1 of the press.
+                    self.timer_ms = hold_rem;
                 }
-            }
-            State::Pressed {
-                prior_clicks,
-                elapsed_ms,
-            } => {
-                if pressed {
-                    let next = elapsed_ms.saturating_add(1);
-                    if next >= hold {
-                        let (hold_ev, held_clicks) = hold_event(prior_clicks);
-                        self.state = State::Held { held_clicks };
+                Phase::Pressed => {
+                    if self.timer_ms == 0 {
+                        let (hold_ev, clicks) = hold_event(self.clicks);
+                        self.phase = Phase::Held;
+                        self.clicks = clicks;
+                        held = true;
+                        held_clicks = clicks;
                         if emit_hold {
                             event = Some(hold_ev);
                         }
                     } else {
-                        self.state = State::Pressed {
-                            prior_clicks,
-                            elapsed_ms: next,
-                        };
+                        self.timer_ms -= 1;
                     }
-                } else {
-                    let raw_clicks = prior_clicks.saturating_add(1).min(6);
-                    let clicks = match NonZeroU8::new(raw_clicks) {
-                        Some(n) => n,
-                        None => NonZeroU8::MIN,
-                    };
-                    self.state = State::PendingClicks { clicks, gap_ms: 0 };
+                }
+                Phase::Held => {
+                    held = true;
+                    held_clicks = self.clicks;
                 }
             }
-            State::Held { .. } => {
-                if !pressed {
-                    self.state = State::Idle;
+        } else {
+            match self.phase {
+                Phase::WaitRelease | Phase::Idle => {}
+                Phase::PendingClicks => {
+                    if self.timer_ms == 0 {
+                        event = click_event(self.clicks);
+                        self.phase = Phase::Idle;
+                        self.clicks = 0;
+                    } else {
+                        self.timer_ms -= 1;
+                    }
+                }
+                Phase::Pressed => {
+                    self.phase = Phase::PendingClicks;
+                    if self.clicks < 6 {
+                        self.clicks += 1;
+                    }
+                    self.timer_ms = inter_click_rem;
+                }
+                Phase::Held => {
+                    self.phase = Phase::Idle;
+                    self.clicks = 0;
                 }
             }
         }
-        let (held, held_clicks) = match self.state {
-            State::Held { held_clicks } => (true, held_clicks),
-            State::WaitRelease { .. }
-            | State::Idle
-            | State::PendingClicks { .. }
-            | State::Pressed { .. } => (false, 0),
-        };
         GestureSample {
             pressed,
             held,

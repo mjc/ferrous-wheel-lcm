@@ -4,11 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use lcm_core::{
-    FootpadState, Percent,
-    anim::Effect,
-    prefs::{AnimSlot, Preferences},
-};
+use lcm_core::{FootpadState, Percent, anim::Effect, prefs::Preferences};
 
 /// Menu inactivity timeout in milliseconds.
 pub const MENU_TIMEOUT_MS: u16 = 15_000;
@@ -124,35 +120,28 @@ impl MenuCategory {
         }
     }
 
+    const fn step(self, forward: bool) -> Self {
+        let idx = self.index();
+        let next_idx = if forward {
+            if idx >= Self::COUNT - 1 { 0 } else { idx + 1 }
+        } else if idx == 0 {
+            Self::COUNT - 1
+        } else {
+            idx - 1
+        };
+        Self::from_index(next_idx)
+    }
+
     /// Advance to the next category, wrapping after [`Self::EnableStatusLeds`].
     #[must_use]
     pub const fn next(self) -> Self {
-        let idx = self.index();
-        Self::from_index(if idx + 1 >= Self::COUNT { 0 } else { idx + 1 })
+        self.step(true)
     }
 
     /// Step back to the previous category, wrapping before [`Self::HeadlightBrightness`].
     #[must_use]
     pub const fn prev(self) -> Self {
-        let idx = self.index();
-        Self::from_index(if idx == 0 { Self::COUNT - 1 } else { idx - 1 })
-    }
-
-    const fn anim_slot(self) -> Option<AnimSlot> {
-        match self {
-            Self::BootAnim => Some(AnimSlot::Boot),
-            Self::IdleAnim => Some(AnimSlot::Idle),
-            Self::RideAnim => Some(AnimSlot::Ride),
-            Self::DozeAnim => Some(AnimSlot::Doze),
-            Self::ShutdownAnim => Some(AnimSlot::Shutdown),
-            Self::HeadlightBrightness
-            | Self::StatusBrightness
-            | Self::PersonalColor
-            | Self::DutyAlerts
-            | Self::IdleTimeout
-            | Self::EnableBeep
-            | Self::EnableStatusLeds => None,
-        }
+        self.step(false)
     }
 
     const fn repeat_interval_ms(self) -> Option<u16> {
@@ -326,6 +315,7 @@ impl SettingsMenu {
     /// Return the current visible menu status and live preview derived from `prefs`.
     ///
     /// Single source of truth so callers never need to cache a separate `MenuStatus`.
+    #[inline(never)]
     #[must_use]
     pub fn status(&self, prefs: &Preferences) -> MenuStatus {
         if self.open {
@@ -358,6 +348,15 @@ impl SettingsMenu {
         self.open = false;
     }
 
+    fn exit_outcome(&mut self) -> MenuOutcome {
+        self.open = false;
+        MenuOutcome {
+            status: MenuStatus::Closed,
+            dirty: false,
+            feedback: Some(MenuFeedback::Exit),
+        }
+    }
+
     /// Update menu state and mutate validated persistent preferences directly.
     #[inline(never)]
     pub fn update(&mut self, prefs: &mut Preferences, input: MenuInput) -> MenuOutcome {
@@ -365,21 +364,10 @@ impl SettingsMenu {
             return MenuOutcome::default();
         }
         let Some(pads) = input.stationary_pads else {
-            self.open = false;
-            return MenuOutcome {
-                status: MenuStatus::Closed,
-                dirty: false,
-                feedback: Some(MenuFeedback::Exit),
-            };
+            return self.exit_outcome();
         };
-
         if input.exit_requested {
-            self.open = false;
-            return MenuOutcome {
-                status: MenuStatus::Closed,
-                dirty: false,
-                feedback: Some(MenuFeedback::Exit),
-            };
+            return self.exit_outcome();
         }
 
         let enter_pending = self.enter_pending;
@@ -390,21 +378,9 @@ impl SettingsMenu {
             None
         };
         let mut dirty = false;
-        let mut switched = false;
-
-        match (input.next_category, input.prev_category) {
-            (true, false) => {
-                self.category = self.category.next();
-                switched = true;
-            }
-            (false, true) => {
-                self.category = self.category.prev();
-                switched = true;
-            }
-            (true, true) | (false, false) => {}
-        }
-
+        let switched = input.next_category != input.prev_category;
         if switched {
+            self.category = self.category.step(input.next_category);
             feedback = Some(MenuFeedback::Confirm);
             self.idle_ms = 0;
             self.hold_ms = 0;
@@ -414,59 +390,39 @@ impl SettingsMenu {
         }
 
         let dir = effective_dir(input.button_adjust, pads);
-        match dir {
-            AdjustDir::Up | AdjustDir::Down => {
-                let increment = match dir {
-                    AdjustDir::Up => true,
-                    AdjustDir::Down | AdjustDir::None => false,
-                };
-                let trigger = if dir != self.last_dir {
+        let prev_dir = self.last_dir;
+        self.last_dir = dir;
+        if dir == AdjustDir::None {
+            self.hold_ms = 0;
+            if !switched && !enter_pending {
+                self.idle_ms = self.idle_ms.saturating_add(input.dt_ms);
+                if self.idle_ms >= MENU_TIMEOUT_MS {
+                    return self.exit_outcome();
+                }
+            }
+        } else {
+            self.idle_ms = 0;
+            let trigger = if dir != prev_dir {
+                self.hold_ms = 0;
+                true
+            } else {
+                self.hold_ms = self.hold_ms.saturating_add(input.dt_ms);
+                if let Some(interval) = self.category.repeat_interval_ms()
+                    && self.hold_ms >= interval
+                {
                     self.hold_ms = 0;
                     true
                 } else {
-                    self.hold_ms = self.hold_ms.saturating_add(input.dt_ms);
-                    match self.category.repeat_interval_ms() {
-                        Some(interval) if self.hold_ms >= interval => {
-                            self.hold_ms = 0;
-                            true
-                        }
-                        Some(_) | None => false,
-                    }
-                };
-                self.last_dir = dir;
-                self.idle_ms = 0;
-                if trigger {
-                    dirty = adjust(prefs, self.category, increment);
-                    self.flash_ms = 0;
-                    feedback = Some(MenuFeedback::Tick);
+                    false
                 }
-            }
-            AdjustDir::None => {
-                self.last_dir = AdjustDir::None;
-                self.hold_ms = 0;
-                if !switched && !enter_pending {
-                    self.idle_ms = self.idle_ms.saturating_add(input.dt_ms);
-                    if self.idle_ms >= MENU_TIMEOUT_MS {
-                        self.open = false;
-                        return MenuOutcome {
-                            status: MenuStatus::Closed,
-                            dirty,
-                            feedback: Some(MenuFeedback::Exit),
-                        };
-                    }
-                }
+            };
+            if trigger {
+                dirty = adjust(prefs, self.category, dir == AdjustDir::Up);
+                self.flash_ms = 0;
+                feedback = Some(MenuFeedback::Tick);
             }
         }
 
-        self.outcome(dirty, feedback, prefs)
-    }
-
-    fn outcome(
-        &self,
-        dirty: bool,
-        feedback: Option<MenuFeedback>,
-        prefs: &Preferences,
-    ) -> MenuOutcome {
         MenuOutcome {
             status: self.status(prefs),
             dirty,
@@ -475,97 +431,97 @@ impl SettingsMenu {
     }
 }
 
+enum FieldMut<'a> {
+    Brightness(&'a mut Percent),
+    Anim(&'a mut Effect),
+    Hue(&'a mut u8),
+    Bool(&'a mut bool),
+}
+
+/// Resolve a menu category to the backing mutable field in `Preferences`.
+///
+/// Single source of truth shared by both [`adjust`] and [`preview`] so neither
+/// function carries its own 12-way `MenuCategory` switch.
+#[inline(never)]
+fn resolve_mut(p: &mut Preferences, c: MenuCategory) -> FieldMut<'_> {
+    let anim_off = usize::from(c.index().wrapping_sub(2));
+    if anim_off < p.animations.len() {
+        // Disjoint field borrow: only `p.animations` is borrowed in `Some`.
+        if let Some(slot) = p.animations.get_mut(anim_off) {
+            FieldMut::Anim(slot)
+        } else {
+            FieldMut::Hue(&mut p.personal_color_hue)
+        }
+    } else {
+        match c {
+            MenuCategory::HeadlightBrightness => FieldMut::Brightness(&mut p.headlight_brightness),
+            MenuCategory::StatusBrightness => FieldMut::Brightness(&mut p.status_brightness),
+            MenuCategory::DutyAlerts => FieldMut::Bool(&mut p.enable_duty_alerts),
+            MenuCategory::IdleTimeout => FieldMut::Bool(&mut p.idle_timeout_enabled),
+            MenuCategory::EnableBeep => FieldMut::Bool(&mut p.enable_beep),
+            MenuCategory::EnableStatusLeds => FieldMut::Bool(&mut p.enable_status_leds),
+            // `BootAnim..=ShutdownAnim` (`idx` 2..=6) are handled by the `if` branch above.
+            MenuCategory::PersonalColor
+            | MenuCategory::BootAnim
+            | MenuCategory::IdleAnim
+            | MenuCategory::RideAnim
+            | MenuCategory::DozeAnim
+            | MenuCategory::ShutdownAnim => FieldMut::Hue(&mut p.personal_color_hue),
+        }
+    }
+}
+
 fn preview(p: &Preferences, c: MenuCategory, flash_ms: u16) -> MenuPreview {
     if flash_ms > 0 {
         return MenuPreview::CategoryFlash { category: c };
     }
-    if let Some(slot) = c.anim_slot() {
-        return MenuPreview::Animation(p.animation(slot));
-    }
-    match c {
-        MenuCategory::HeadlightBrightness => MenuPreview::HeadlightLevel(p.headlight_brightness),
-        MenuCategory::StatusBrightness => MenuPreview::StatusBrightness(p.status_brightness),
-        MenuCategory::PersonalColor => MenuPreview::PersonalColor(p.personal_color_hue),
-        MenuCategory::DutyAlerts => MenuPreview::Toggle(p.enable_duty_alerts),
-        MenuCategory::IdleTimeout => MenuPreview::Toggle(p.idle_timeout_enabled),
-        MenuCategory::EnableBeep => MenuPreview::Toggle(p.enable_beep),
-        MenuCategory::EnableStatusLeds => MenuPreview::Toggle(p.enable_status_leds),
-        MenuCategory::BootAnim
-        | MenuCategory::IdleAnim
-        | MenuCategory::RideAnim
-        | MenuCategory::DozeAnim
-        | MenuCategory::ShutdownAnim => MenuPreview::Animation(Effect::Off),
+    let mut copy = *p;
+    match resolve_mut(&mut copy, c) {
+        FieldMut::Brightness(v) => {
+            if c == MenuCategory::HeadlightBrightness {
+                MenuPreview::HeadlightLevel(*v)
+            } else {
+                MenuPreview::StatusBrightness(*v)
+            }
+        }
+        FieldMut::Anim(v) => MenuPreview::Animation(*v),
+        FieldMut::Hue(v) => MenuPreview::PersonalColor(*v),
+        FieldMut::Bool(v) => MenuPreview::Toggle(*v),
     }
 }
 
 #[cfg(test)]
 #[allow(dead_code)]
 fn value(p: &Preferences, c: MenuCategory) -> Percent {
-    if let Some(slot) = c.anim_slot() {
-        return clamp_percent(p.animation(slot).id());
-    }
-    match c {
-        MenuCategory::HeadlightBrightness => p.headlight_brightness,
-        MenuCategory::StatusBrightness => p.status_brightness,
-        MenuCategory::PersonalColor => hue_to_percent(p.personal_color_hue),
-        MenuCategory::DutyAlerts => bool_percent(p.enable_duty_alerts),
-        MenuCategory::IdleTimeout => bool_percent(p.idle_timeout_enabled),
-        MenuCategory::EnableBeep => bool_percent(p.enable_beep),
-        MenuCategory::EnableStatusLeds => bool_percent(p.enable_status_leds),
-        MenuCategory::BootAnim
-        | MenuCategory::IdleAnim
-        | MenuCategory::RideAnim
-        | MenuCategory::DozeAnim
-        | MenuCategory::ShutdownAnim => PERCENT_ZERO,
+    let mut copy = *p;
+    match resolve_mut(&mut copy, c) {
+        FieldMut::Brightness(v) => *v,
+        FieldMut::Anim(v) => clamp_percent(v.id()),
+        FieldMut::Hue(v) => hue_to_percent(*v),
+        FieldMut::Bool(v) => bool_percent(*v),
     }
 }
 
 /// Apply one adjustment step and return whether persistent state actually changed.
 fn adjust(p: &mut Preferences, c: MenuCategory, increment: bool) -> bool {
-    if let Some(slot) = c.anim_slot() {
-        let current = p.animation(slot);
-        let next = if increment {
-            current.next()
-        } else {
-            current.prev()
-        };
-        p.set_animation(slot, next);
-        return next != current;
-    }
-    match c {
-        MenuCategory::HeadlightBrightness | MenuCategory::StatusBrightness => {
-            let slot = if c == MenuCategory::HeadlightBrightness {
-                &mut p.headlight_brightness
-            } else {
-                &mut p.status_brightness
-            };
+    match resolve_mut(p, c) {
+        FieldMut::Brightness(slot) => {
             let prev = *slot;
             *slot = step_percent(prev, increment, BRIGHTNESS_STEP);
             *slot != prev
         }
-        MenuCategory::PersonalColor => {
-            p.personal_color_hue =
-                p.personal_color_hue
-                    .wrapping_add(if increment { HUE_STEP } else { HUE_NEG_STEP });
+        FieldMut::Anim(slot) => {
+            let prev = *slot;
+            *slot = if increment { prev.next() } else { prev.prev() };
+            *slot != prev
+        }
+        FieldMut::Hue(slot) => {
+            *slot = slot.wrapping_add(if increment { HUE_STEP } else { HUE_NEG_STEP });
             true
         }
-        MenuCategory::DutyAlerts
-        | MenuCategory::IdleTimeout
-        | MenuCategory::EnableBeep
-        | MenuCategory::EnableStatusLeds => {
-            let flag = match c {
-                MenuCategory::DutyAlerts => &mut p.enable_duty_alerts,
-                MenuCategory::IdleTimeout => &mut p.idle_timeout_enabled,
-                MenuCategory::EnableBeep => &mut p.enable_beep,
-                _ => &mut p.enable_status_leds,
-            };
-            *flag = !*flag;
+        FieldMut::Bool(slot) => {
+            *slot = !*slot;
             true
         }
-        MenuCategory::BootAnim
-        | MenuCategory::IdleAnim
-        | MenuCategory::RideAnim
-        | MenuCategory::DozeAnim
-        | MenuCategory::ShutdownAnim => false,
     }
 }

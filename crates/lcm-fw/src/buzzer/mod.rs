@@ -9,16 +9,27 @@ use lcm_core::prefs::DutyAlertThreshold;
 /// Fixed engine tick period in milliseconds.
 pub const BUZZER_TICK_MS: u8 = 10;
 
-const BIT_TICKS: u8 = 2;
-const CRITICAL_FLAG: u8 = 0x80;
-
 const PRESET_ON_TICKS: u8 = 5;
 const PRESET_PERIOD_TICKS: u8 = 20;
+
+const MENU_TICK_IDX: u8 = 5;
+const MENU_CONFIRM_IDX: u8 = 6;
+const FIRST_CRITICAL_IDX: u8 = 7;
+const FAULT_IDX: u8 = 8;
+
+const TONE_TICKS_4_BIT: u8 = 8;
+const TONE_TICKS_8_BIT: u8 = 16;
+const TONE_TICKS_16_BIT: u8 = 32;
+
+const MODE_IDLE: u8 = 0;
+const MODE_PRESET: u8 = 1;
+const MODE_FIRST_TONE: u8 = 2;
+const MODE_FIRST_CRITICAL: u8 = MODE_FIRST_TONE + FIRST_CRITICAL_IDX;
+const MODE_FAULT_LOOP: u8 = 12;
 
 const DUTY_SOLID_PCT: u8 = 98;
 const DUTY_MAX_SPAN: u8 = 28;
 const DUTY_MIN_PERIOD_TICKS: u8 = 8;
-const DUTY_MIN_ON_TICKS: u8 = 2;
 
 /// Tone patterns use MSB-first 16-bit masks at 20 ms per bit (two 10 ms ticks).
 #[repr(u8)]
@@ -46,33 +57,22 @@ pub enum ToneId {
     Shutdown = 9,
 }
 
-const PATTERN_BITS: [u16; 10] = [
-    0xC000, // Ack
-    0xCC00, // Nack
-    0xF000, // MuteOn
-    0x8F00, // MuteOff
-    0xAA00, // LockInhibited
-    0x8000, // MenuTick
-    0xCC00, // MenuConfirm
-    0xF3CF, // FactoryReset
-    0xAAAF, // Fault
-    0xF0F0, // Shutdown
+// Stored bit-reversed (LSB-first) so playback shifts right without an `0x8000`
+// mask. Order must match `tone_index`.
+const PATTERN_BITS_LSB: [u16; 10] = [
+    0xC000_u16.reverse_bits(), // Ack
+    0xCC00_u16.reverse_bits(), // Nack
+    0xF000_u16.reverse_bits(), // MuteOn
+    0x8F00_u16.reverse_bits(), // MuteOff
+    0xAA00_u16.reverse_bits(), // LockInhibited
+    0x8000_u16.reverse_bits(), // MenuTick
+    0xCC00_u16.reverse_bits(), // MenuConfirm
+    0xF3CF_u16.reverse_bits(), // FactoryReset
+    0xAAAF_u16.reverse_bits(), // Fault
+    0xF0F0_u16.reverse_bits(), // Shutdown
 ];
 
-const PATTERN_META: [u8; 10] = [
-    16,                 // Ack
-    16,                 // Nack
-    16,                 // MuteOn
-    16,                 // MuteOff
-    16,                 // LockInhibited
-    4,                  // MenuTick
-    8,                  // MenuConfirm
-    16 | CRITICAL_FLAG, // FactoryReset
-    16 | CRITICAL_FLAG, // Fault
-    16 | CRITICAL_FLAG, // Shutdown
-];
-
-const fn tone_index(id: ToneId) -> usize {
+const fn tone_index(id: ToneId) -> u8 {
     match id {
         ToneId::Ack => 0,
         ToneId::Nack => 1,
@@ -85,19 +85,6 @@ const fn tone_index(id: ToneId) -> usize {
         ToneId::Fault => 8,
         ToneId::Shutdown => 9,
     }
-}
-
-fn pattern(id: ToneId) -> (u16, u8, bool) {
-    let idx = tone_index(id);
-    let bits = match PATTERN_BITS.get(idx) {
-        Some(&b) => b,
-        None => 0,
-    };
-    let meta = match PATTERN_META.get(idx) {
-        Some(&m) => m,
-        None => 0,
-    };
-    (bits, meta & !CRITICAL_FLAG, meta & CRITICAL_FLAG != 0)
 }
 
 /// Inputs sampled on each 10 ms call to [`BuzzerEngine::step_10ms`].
@@ -136,27 +123,14 @@ impl Default for BuzzerInput {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-enum PlaybackState {
-    #[default]
-    Idle,
-    Tone {
-        id: ToneId,
-        tick: u8,
-    },
-    FaultRepeat {
-        tick: u8,
-    },
-    PresetBeeps {
-        remaining: u8,
-        tick: u8,
-    },
-}
-
 /// Stateful tone player, preset beeper, and smooth duty-warning cadence generator.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuzzerEngine {
-    playback: PlaybackState,
+    /// Active playback mode: `0` idle, `1` preset beeps, `2..=11` one-shot tone,
+    /// `12` looping fault. Modes `>= 9` are critical and override mute and duty alerts.
+    mode: u8,
+    tick: u8,
+    remaining: u8,
     duty_phase: u8,
 }
 
@@ -165,7 +139,9 @@ impl BuzzerEngine {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            playback: PlaybackState::Idle,
+            mode: MODE_IDLE,
+            tick: 0,
+            remaining: 0,
             duty_phase: 0,
         }
     }
@@ -175,22 +151,12 @@ impl BuzzerEngine {
     /// Interruptible by critical alerts and ignored while a critical tone is active.
     /// Passing `0` leaves current playback unchanged.
     pub fn trigger_preset_beeps(&mut self, count: u8) {
-        if count == 0 {
+        if count == 0 || self.mode >= MODE_FIRST_CRITICAL {
             return;
         }
-        if let PlaybackState::FaultRepeat { .. } = self.playback {
-            return;
-        }
-        if let PlaybackState::Tone { id, .. } = self.playback {
-            let (_, _, critical) = pattern(id);
-            if critical {
-                return;
-            }
-        }
-        self.playback = PlaybackState::PresetBeeps {
-            remaining: count,
-            tick: 0,
-        };
+        self.mode = MODE_PRESET;
+        self.tick = 0;
+        self.remaining = count;
     }
 
     /// Advance one 10 ms tick and return whether the active buzzer pin is high.
@@ -201,98 +167,82 @@ impl BuzzerEngine {
     /// the duty warning completely.
     #[inline(never)]
     pub fn step_10ms(&mut self, input: BuzzerInput) -> bool {
-        let effective_muted = input.muted && !input.force_unmuted;
-
         if input.fault_active {
-            match self.playback {
-                PlaybackState::FaultRepeat { .. } => {}
-                PlaybackState::Idle
-                | PlaybackState::Tone { .. }
-                | PlaybackState::PresetBeeps { .. } => {
-                    self.playback = PlaybackState::FaultRepeat { tick: 0 };
-                }
+            if self.mode != MODE_FAULT_LOOP {
+                self.mode = MODE_FAULT_LOOP;
+                self.tick = 0;
             }
         } else {
-            if let PlaybackState::FaultRepeat { .. } = self.playback {
-                self.playback = PlaybackState::Idle;
+            if self.mode == MODE_FAULT_LOOP {
+                self.mode = MODE_IDLE;
             }
             if let Some(id) = input.trigger {
-                self.playback = PlaybackState::Tone { id, tick: 0 };
+                self.mode = MODE_FIRST_TONE + tone_index(id);
+                self.tick = 0;
+                self.remaining = 1;
             }
         }
 
-        let (active_on, active_critical) = match self.playback {
-            PlaybackState::Idle => (false, false),
-            PlaybackState::FaultRepeat { tick } => {
-                let (bits, len_bits, _) = pattern(ToneId::Fault);
-                let total_ticks = len_bits.saturating_mul(BIT_TICKS);
-                let bit_idx = tick >> 1;
-                let shift = 15_u8.saturating_sub(bit_idx);
-                let on = bits & (1_u16 << shift) != 0;
-                let next = tick.saturating_add(1);
-                self.playback = PlaybackState::FaultRepeat {
-                    tick: if next >= total_ticks { 0 } else { next },
-                };
-                (on, true)
-            }
-            PlaybackState::Tone { id, tick } => {
-                let (bits, len_bits, critical) = pattern(id);
-                let total_ticks = len_bits.saturating_mul(BIT_TICKS);
-                let bit_idx = tick >> 1;
-                let shift = 15_u8.saturating_sub(bit_idx);
-                let bit_on = bits & (1_u16 << shift) != 0;
-                let on = (critical || !effective_muted) && bit_on;
-                let next = tick.saturating_add(1);
-                self.playback = if next >= total_ticks {
-                    PlaybackState::Idle
+        let (active_on, active_critical) = if self.mode == MODE_IDLE {
+            (false, false)
+        } else {
+            let (bit_on, total_ticks) = if self.mode == MODE_PRESET {
+                (self.tick < PRESET_ON_TICKS, PRESET_PERIOD_TICKS)
+            } else {
+                let idx = if self.mode == MODE_FAULT_LOOP {
+                    FAULT_IDX
                 } else {
-                    PlaybackState::Tone { id, tick: next }
+                    self.mode - MODE_FIRST_TONE
                 };
-                (on, critical)
-            }
-            PlaybackState::PresetBeeps { remaining, tick } => {
-                let on = !effective_muted && tick < PRESET_ON_TICKS;
-                let next_tick = tick.saturating_add(1);
-                self.playback = if next_tick >= PRESET_PERIOD_TICKS {
-                    let next_remaining = remaining.saturating_sub(1);
-                    if next_remaining == 0 {
-                        PlaybackState::Idle
-                    } else {
-                        PlaybackState::PresetBeeps {
-                            remaining: next_remaining,
-                            tick: 0,
-                        }
-                    }
-                } else {
-                    PlaybackState::PresetBeeps {
-                        remaining,
-                        tick: next_tick,
-                    }
+                let bits = match PATTERN_BITS_LSB.get(usize::from(idx)) {
+                    Some(&b) => b,
+                    None => 0,
                 };
-                (on, false)
+                let total_ticks = match idx {
+                    MENU_TICK_IDX => TONE_TICKS_4_BIT,
+                    MENU_CONFIRM_IDX => TONE_TICKS_8_BIT,
+                    _ => TONE_TICKS_16_BIT,
+                };
+                let bit_idx = (self.tick >> 1) & 15;
+                ((bits >> bit_idx) & 1 != 0, total_ticks)
+            };
+
+            let critical = self.mode >= MODE_FIRST_CRITICAL;
+            let next_tick = self.tick.saturating_add(1);
+            if next_tick >= total_ticks {
+                self.tick = 0;
+                if self.mode != MODE_FAULT_LOOP {
+                    self.remaining = self.remaining.saturating_sub(1);
+                    if self.remaining == 0 {
+                        self.mode = MODE_IDLE;
+                    }
+                }
+            } else {
+                self.tick = next_tick;
             }
+            (bit_on, critical)
         };
 
         let duty_on = if !input.flywheel_active && input.duty >= input.duty_alert_pct.get() {
             if input.duty >= DUTY_SOLID_PCT {
                 self.duty_phase = 0;
-                !effective_muted
+                true
             } else {
-                let span = DUTY_SOLID_PCT.saturating_sub(input.duty).min(DUTY_MAX_SPAN);
-                let period_ticks = DUTY_MIN_PERIOD_TICKS.saturating_add(span);
-                let on_ticks = (period_ticks >> 2).max(DUTY_MIN_ON_TICKS);
+                let span = (DUTY_SOLID_PCT - input.duty).min(DUTY_MAX_SPAN);
+                let period_ticks = DUTY_MIN_PERIOD_TICKS + span;
+                let on_ticks = period_ticks >> 2;
                 let phase = if self.duty_phase >= period_ticks {
                     0
                 } else {
                     self.duty_phase
                 };
-                let next_phase = phase.saturating_add(1);
+                let next_phase = phase + 1;
                 self.duty_phase = if next_phase >= period_ticks {
                     0
                 } else {
                     next_phase
                 };
-                !effective_muted && phase < on_ticks
+                phase < on_ticks
             }
         } else {
             self.duty_phase = 0;
@@ -305,7 +255,7 @@ impl BuzzerEngine {
         if active_critical {
             return active_on;
         }
-        active_on || duty_on
+        !(input.muted && !input.force_unmuted) && (active_on || duty_on)
     }
 
     /// Legacy wrapper forwarding to [`Self::step_10ms`] until callers migrate.

@@ -3,7 +3,7 @@
 use core::num::NonZeroU8;
 
 use lcm_core::{
-    Board, FootpadState, Link, Percent, RefloatState, Source, Telemetry,
+    Board, Error, FootpadState, Link, Percent, RefloatState, Source, Telemetry,
     imu::{ImuOrientation, ImuSample},
 };
 
@@ -83,22 +83,23 @@ impl ChargeTracker {
             },
             None => false,
         };
-        let hw_charging = has_adv2_bms && charger_present;
-        if !refloat_charging && !hw_charging {
+        if !refloat_charging && !(has_adv2_bms && charger_present) {
             self.full_dwell_ms = 0;
             self.state = ChargeState::None;
-            return self.state;
+            return ChargeState::None;
         }
-        let at_full_voltage = has_adv2_bms
-            && match telemetry {
-                Some(t) => t.decivolts.get() >= ADV2_FULL_CHARGE_DV,
-                None => false,
-            };
-        if at_full_voltage {
+        if !has_adv2_bms {
+            self.full_dwell_ms = 0;
+            self.state = ChargeState::Charging;
+            return ChargeState::Charging;
+        }
+        if let Some(t) = telemetry
+            && t.decivolts.get() >= ADV2_FULL_CHARGE_DV
+        {
             self.full_dwell_ms = self.full_dwell_ms.saturating_add(dt_ms);
             if self.full_dwell_ms >= FULL_CHARGE_DWELL_MS {
                 self.state = ChargeState::Full;
-                return self.state;
+                return ChargeState::Full;
             }
         } else {
             self.full_dwell_ms = 0;
@@ -120,14 +121,6 @@ pub(super) enum TelemetryAccess {
 }
 
 impl TelemetryAccess {
-    const fn classify(telemetry: Telemetry) -> Self {
-        if telemetry.is_stationary_for_menu() {
-            Self::Stationary(telemetry.pads)
-        } else {
-            Self::Unsafe
-        }
-    }
-
     pub(super) const fn stationary_pads(self) -> Option<FootpadState> {
         match self {
             Self::Stationary(pads) => Some(pads),
@@ -139,14 +132,6 @@ impl TelemetryAccess {
         match self {
             Self::Stationary(pads) => pads.is_clear(),
             Self::Unsafe => false,
-        }
-    }
-
-    const fn shutdown_evidence(self) -> ShutdownEvidence {
-        if self.allows_parked_actions() {
-            ShutdownEvidence::Parked
-        } else {
-            ShutdownEvidence::Unsafe
         }
     }
 }
@@ -167,16 +152,6 @@ enum SafetyGuard {
 }
 
 impl SafetyGuard {
-    const fn from_fresh(access: TelemetryAccess, vesc_parked: bool) -> Self {
-        if access.allows_parked_actions() {
-            Self::Clear
-        } else if vesc_parked {
-            Self::ManualShutdownOnly
-        } else {
-            Self::Blocked
-        }
-    }
-
     const fn allows_bench_ota(self) -> bool {
         match self {
             Self::Clear => true,
@@ -335,32 +310,41 @@ impl TelemetryTracker {
         payload: Option<&[u8]>,
         adc_pads: FootpadState,
     ) -> ShutdownEvidence {
-        match payload.map(|p| self.link.receive_body(p)) {
-            Some(Ok(Some(mut telemetry))) => {
-                if telemetry.source == Source::Vesc && telemetry.pads.is_clear() {
-                    telemetry.pads = adc_pads;
-                }
+        let reply = match payload {
+            Some(p) => self.link.receive_body(p),
+            None => Err(Error::Payload),
+        };
+        match reply {
+            Ok(Some(mut telemetry)) => {
                 self.comm.record_reply();
-                let access = TelemetryAccess::classify(telemetry);
-                let vesc_parked =
-                    telemetry.is_stationary_vesc_for_shutdown() && telemetry.pads.is_clear();
-                let evidence = if vesc_parked {
-                    ShutdownEvidence::Missing
-                } else {
-                    access.shutdown_evidence()
-                };
+                let mut access = TelemetryAccess::Unsafe;
+                let mut guard = SafetyGuard::Blocked;
+                let mut evidence = ShutdownEvidence::Unsafe;
+                if let Source::Vesc = telemetry.source {
+                    telemetry.pads = adc_pads;
+                    if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
+                        guard = SafetyGuard::ManualShutdownOnly;
+                        evidence = ShutdownEvidence::Missing;
+                    }
+                } else if telemetry.is_stationary_for_menu() {
+                    access = TelemetryAccess::Stationary(telemetry.pads);
+                    if telemetry.pads.is_clear() {
+                        guard = SafetyGuard::Clear;
+                        evidence = ShutdownEvidence::Parked;
+                    }
+                }
                 self.current = Some(telemetry);
                 self.freshness = SampleFreshness::Fresh(access);
-                self.guard = SafetyGuard::from_fresh(access, vesc_parked);
+                self.guard = guard;
                 evidence
             }
-            Some(Ok(None)) => {
+            Ok(None) => {
                 self.comm.record_reply();
                 self.current = None;
                 self.freshness = SampleFreshness::Unavailable;
                 self.missing_evidence()
             }
-            Some(Err(_)) | None => {
+            Err(_) => {
                 self.comm.record_miss();
                 match self.freshness {
                     SampleFreshness::Fresh(_) => {
@@ -386,76 +370,55 @@ impl TelemetryTracker {
     }
 }
 
-/// Active vs expired IMU orientation state.
-enum ImuState {
-    /// Initial or expired state; orientation dwell has been reset.
-    Unavailable,
-    /// Valid sample accepted within the last `IMU_STALE_MISSES - 1` misses.
-    Active {
-        orientation: ImuOrientation,
-        misses: u8,
-        lifted: bool,
-        rolled_on_side: bool,
-        roll_negative: bool,
-    },
-}
-
 /// Freshness-tracked IMU lift, side-roll, and roll-sign detector.
+///
+/// `misses == IMU_STALE_MISSES` represents the initial/expired state with
+/// `orientation` and all output flags cleared.
 pub(super) struct ImuTracker {
-    state: ImuState,
+    orientation: ImuOrientation,
+    misses: u8,
+    lifted: bool,
+    rolled_on_side: bool,
+    roll_negative: bool,
 }
 
 impl ImuTracker {
-    pub(super) fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
-            state: ImuState::Unavailable,
+            orientation: ImuOrientation::new(),
+            misses: IMU_STALE_MISSES,
+            lifted: false,
+            rolled_on_side: false,
+            roll_negative: false,
         }
     }
 
     pub(super) const fn lifted(&self) -> bool {
-        match self.state {
-            ImuState::Active { lifted, .. } => lifted,
-            ImuState::Unavailable => false,
-        }
+        self.lifted
     }
 
     pub(super) const fn rolled_on_side(&self) -> bool {
-        match self.state {
-            ImuState::Active { rolled_on_side, .. } => rolled_on_side,
-            ImuState::Unavailable => false,
-        }
+        self.rolled_on_side
     }
 
     pub(super) const fn roll_negative(&self) -> bool {
-        match self.state {
-            ImuState::Active { roll_negative, .. } => roll_negative,
-            ImuState::Unavailable => false,
-        }
+        self.roll_negative
     }
 
     #[inline(never)]
     pub(super) fn observe(&mut self, payload: Option<&[u8]>) {
         if let Some(sample) = payload.and_then(ImuSample::decode_payload) {
-            let mut orientation = match self.state {
-                ImuState::Active { orientation, .. } => orientation,
-                ImuState::Unavailable => ImuOrientation::default(),
-            };
-            let lifted = ImuOrientation::is_lifted(sample);
-            let rolled_on_side = orientation.is_rolled_on_side(sample);
-            let roll_negative = ImuOrientation::is_roll_negative(sample);
-            self.state = ImuState::Active {
-                orientation,
-                misses: 0,
-                lifted,
-                rolled_on_side,
-                roll_negative,
-            };
-        } else if let ImuState::Active { misses, .. } = &mut self.state {
-            let next = *misses + 1;
-            if next < IMU_STALE_MISSES {
-                *misses = next;
-            } else {
-                self.state = ImuState::Unavailable;
+            self.misses = 0;
+            self.lifted = ImuOrientation::is_lifted(sample);
+            self.rolled_on_side = self.orientation.is_rolled_on_side(sample);
+            self.roll_negative = ImuOrientation::is_roll_negative(sample);
+        } else if self.misses < IMU_STALE_MISSES {
+            self.misses += 1;
+            if self.misses == IMU_STALE_MISSES {
+                self.orientation = ImuOrientation::new();
+                self.lifted = false;
+                self.rolled_on_side = false;
+                self.roll_negative = false;
             }
         }
     }

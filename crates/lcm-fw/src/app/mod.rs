@@ -114,7 +114,6 @@ pub struct App<B: BoardBms, const BENCH_OTA: bool> {
     buzz_div: Divider<BUZZER_TICK_MS>,
     headlight_div: Divider<HEADLIGHT_PERIOD_MS>,
     ws_div: Divider<WS2812_PERIOD_MS>,
-    ws_due: bool,
 }
 
 impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
@@ -122,13 +121,12 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
     /// power dropped mid-write) and initialize all application state.
     #[must_use]
     pub fn new<P: Platform>(platform: &mut P) -> Self {
-        let store = PrefsStore::load(platform);
         Self {
             _board: core::marker::PhantomData,
             telemetry: TelemetryTracker::new(),
             imu: ImuTracker::new(),
             lighting: Lighting::new(),
-            store,
+            store: PrefsStore::load(platform),
             gestures: GestureRecognizer::new(),
             menu: SettingsMenu::new(),
             idle: IdleTimer::new(),
@@ -143,7 +141,6 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             buzz_div: Divider::fire_first(),
             headlight_div: Divider::fire_first(),
             ws_div: Divider::fire_first(),
-            ws_due: false,
         }
     }
 
@@ -171,17 +168,20 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         frame: Option<&[u8]>,
         platform: &mut P,
     ) -> AppAction {
-        if let Some(bytes) = frame
-            && same_frame(bytes, &ENTER_OTA_FRAME)
-        {
-            if self.telemetry.allows_enter_ota::<BENCH_OTA>() {
-                self.store.flush(platform);
-                return AppAction::EnterOta;
+        let payload = if let Some(bytes) = frame {
+            if same_frame(bytes, &ENTER_OTA_FRAME) {
+                if self.telemetry.allows_enter_ota::<BENCH_OTA>() {
+                    self.store.flush(platform);
+                    return AppAction::EnterOta;
+                }
+                // Keep the riding guard on rejected control frames.
+                None
+            } else {
+                parse_short_frame(bytes)
             }
-            // Keep the riding guard on rejected control frames.
-            return self.apply_poll_result(kind, None, platform);
-        }
-        let payload = frame.and_then(parse_short_frame);
+        } else {
+            None
+        };
         if B::HAS_ADV2_BMS
             && let Some(body) = payload
             && is_external_shutdown_payload(body)
@@ -200,36 +200,42 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         platform: &mut P,
     ) -> AppAction {
         let pressed = platform.button_pressed();
-        if kind == POLL_KIND_IMU {
+        let evidence = if kind == POLL_KIND_IMU {
             self.imu.observe(payload);
             self.shutdown.observe_button_without_poll(pressed);
-            if !self.store.prefs.idle_timeout_enabled || self.menu.is_active() {
-                self.idle.pause_for_config();
-            } else {
+            None
+        } else {
+            let ev = self
+                .telemetry
+                .observe_poll_with_adc(payload, self.adc.footpads);
+            if let Some(sample) = self.telemetry.fresh_current() {
+                self.lighting.observe_sample(
+                    B::BOARD,
+                    sample,
+                    self.telemetry.last_vesc_battery_pct(),
+                );
+            }
+            if self.shutdown.update(pressed, ev) {
+                return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
+            }
+            Some(ev)
+        };
+
+        if self.idle_inhibited() {
+            self.idle.pause_for_config();
+            return AppAction::Continue;
+        }
+        match evidence {
+            None => {
                 let safe = self.telemetry.fresh_input().access.allows_parked_actions();
                 let _ = self.idle.observe_imu_slot(pressed, safe);
             }
-            return AppAction::Continue;
-        }
-
-        let evidence = self
-            .telemetry
-            .observe_poll_with_adc(payload, self.adc.footpads);
-        if let Some(sample) = self.telemetry.fresh_current() {
-            self.lighting
-                .observe_sample(B::BOARD, sample, self.telemetry.last_vesc_battery_pct());
-        }
-        if self.shutdown.update(pressed, evidence) {
-            return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
-        }
-        let mode = if !self.store.prefs.idle_timeout_enabled || self.menu.is_active() {
-            self.idle.pause_for_config();
-            IdleMode::Active
-        } else {
-            self.idle.update(pressed, evidence)
-        };
-        if mode == IdleMode::Off && evidence == ShutdownEvidence::Parked {
-            return self.shutdown_outputs(platform, 80);
+            Some(ev) => {
+                if self.idle.update(pressed, ev) == IdleMode::Off && ev == ShutdownEvidence::Parked
+                {
+                    return self.shutdown_outputs(platform, 80);
+                }
+            }
         }
         AppAction::Continue
     }
@@ -261,15 +267,14 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         {
             return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
         }
-        if sample.pressed || self.menu.is_active() || !self.store.prefs.idle_timeout_enabled {
+        if sample.pressed || self.idle_inhibited() {
             self.idle.pause_for_config();
         }
 
-        let ext_active = self.bms.tick_external_shutdown_ms(1);
+        let ext_active = B::HAS_ADV2_BMS && self.bms.tick_external_shutdown_ms(1);
         self.handle_gestures_and_menu(sample, input, 1);
 
         let mode = self.current_idle_mode();
-        let current = self.telemetry.current();
 
         if self.buzz_div.tick() {
             self.step_buzzer(platform, input, mode, ext_active, sample.pressed);
@@ -279,18 +284,15 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         if do_headlights {
             self.charge.update(
                 B::HAS_ADV2_BMS,
-                current,
+                self.telemetry.current(),
                 self.adc.charger_present,
                 u16::from(HEADLIGHT_PERIOD_MS),
             );
         }
 
-        if self.ws_div.tick() {
-            self.ws_due = true;
-        }
-        let do_pixels = uart_idle.is_some() && self.ws_due;
+        let idle_now = uart_idle.is_some();
+        let do_pixels = self.ws_div.tick_when(idle_now);
         if do_pixels {
-            self.ws_due = false;
             self.phase = self.phase.wrapping_add(1);
         }
 
@@ -311,18 +313,22 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                 dt_ms: u16::from(WS2812_PERIOD_MS),
             };
             if do_headlights {
-                self.lighting.update_headlights(platform, &light_in);
+                self.lighting.update_headlights::<B, P>(platform, &light_in);
             }
             if do_pixels {
-                self.lighting.render_pixels(platform, &light_in);
+                self.lighting.render_pixels::<B, P>(platform, &light_in);
             }
         }
-        if uart_idle.is_some() {
+        if idle_now {
             self.store.flush(platform);
         }
 
         self.bms.tick_heartbeat_ms(1);
-        platform.set_status_led(self.status_led_on(mode, ext_active, current.is_some()));
+        platform.set_status_led(self.status_led_on(
+            mode,
+            ext_active,
+            self.telemetry.current_ref().is_some(),
+        ));
         AppAction::Continue
     }
 
@@ -372,7 +378,7 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             phase: self.phase,
             dt_ms,
         };
-        self.lighting.render(platform, light_in);
+        self.lighting.render::<B, P>(platform, light_in);
 
         if mode != IdleMode::Off {
             self.step_buzzer(platform, input, mode, ext_active, pressed);
@@ -385,8 +391,13 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         AppAction::Continue
     }
 
+    #[inline(always)]
+    fn idle_inhibited(&self) -> bool {
+        !self.store.prefs.idle_timeout_enabled || self.menu.is_active()
+    }
+
     fn current_idle_mode(&self) -> IdleMode {
-        if !self.store.prefs.idle_timeout_enabled || self.menu.is_active() {
+        if self.idle_inhibited() {
             IdleMode::Active
         } else {
             self.idle.mode()
@@ -418,16 +429,16 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
         ext_active: bool,
         pressed: bool,
     ) {
-        let current = self.telemetry.current();
         let mut tone = self.pending_tone.take();
-        if (ext_active || (current.is_some() && mode == IdleMode::ShuttingDown))
-            && self.phase.is_multiple_of(8)
-        {
-            tone = Some(ToneId::Shutdown);
-        }
         if mode == IdleMode::Off {
             platform.set_buzzer(false);
             return;
+        }
+        let current = self.telemetry.current_ref();
+        if (ext_active || (mode == IdleMode::ShuttingDown && current.is_some()))
+            && self.phase.is_multiple_of(8)
+        {
+            tone = Some(ToneId::Shutdown);
         }
         let duty = if self.store.prefs.enable_duty_alerts {
             current.map_or(0, |t| match t.motion {
@@ -463,21 +474,23 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
 
     #[inline(never)]
     fn handle_gestures_and_menu(&mut self, sample: GestureSample, input: FreshInput, dt_ms: u16) {
-        let safe = input.access.allows_parked_actions();
-        let stationary_pads = input.access.stationary_pads();
         let gesture = sample.event;
 
         if input.locked {
-            if let Some(
-                GestureEvent::SingleClick
-                | GestureEvent::DoubleClick
-                | GestureEvent::TripleClick
-                | GestureEvent::QuadClick
-                | GestureEvent::PentaClick
-                | GestureEvent::UnknownClick,
-            ) = gesture
-            {
-                self.pending_tone = Some(ToneId::LockInhibited);
+            if let Some(event) = gesture {
+                match event {
+                    GestureEvent::SingleClick
+                    | GestureEvent::DoubleClick
+                    | GestureEvent::TripleClick
+                    | GestureEvent::QuadClick
+                    | GestureEvent::PentaClick
+                    | GestureEvent::UnknownClick => {
+                        self.pending_tone = Some(ToneId::LockInhibited);
+                    }
+                    GestureEvent::Hold
+                    | GestureEvent::ClickHold
+                    | GestureEvent::DoubleClickHold => {}
+                }
             }
             if self.menu.is_active() {
                 self.menu.close();
@@ -502,7 +515,7 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
                     prev_category: gesture == Some(GestureEvent::DoubleClick),
                     exit_requested: gesture == Some(GestureEvent::QuadClick),
                     button_adjust,
-                    stationary_pads,
+                    stationary_pads: input.access.stationary_pads(),
                     dt_ms,
                 },
             );
@@ -541,56 +554,62 @@ impl<B: BoardBms, const BENCH_OTA: bool> App<B, BENCH_OTA> {
             return;
         }
 
-        match gesture {
-            Some(GestureEvent::SingleClick) if safe => {
+        let Some(event) = gesture else {
+            return;
+        };
+        let safe = input.access.allows_parked_actions();
+        let tone = match event {
+            GestureEvent::SingleClick if safe => {
                 self.toggle_lights();
-                self.pending_tone = Some(ToneId::Ack);
+                Some(ToneId::Ack)
             }
-            Some(GestureEvent::DoubleClick) if safe => {
+            GestureEvent::DoubleClick if safe => {
                 self.cycle_preset();
+                None
             }
-            Some(GestureEvent::TripleClick) => {
-                self.store.prefs.enable_beep = !self.store.prefs.enable_beep;
+            GestureEvent::TripleClick => {
+                let next = !self.store.prefs.enable_beep;
+                self.store.prefs.enable_beep = next;
                 self.store.mark_dirty();
-                self.pending_tone = Some(if self.store.prefs.enable_beep {
+                Some(if next {
                     ToneId::MuteOff
                 } else {
                     ToneId::MuteOn
-                });
+                })
             }
-            Some(GestureEvent::QuadClick) => {
-                if let Some(pads) = stationary_pads {
+            GestureEvent::QuadClick => {
+                if let Some(pads) = input.access.stationary_pads() {
                     let _ = self.menu.open(pads);
                     self.idle.pause_for_config();
-                    self.pending_tone = Some(ToneId::MenuTick);
+                    Some(ToneId::MenuTick)
+                } else {
+                    None
                 }
             }
-            Some(GestureEvent::PentaClick) if safe => {
+            GestureEvent::PentaClick if safe => {
                 self.reset_preferences();
-                self.pending_tone = Some(ToneId::FactoryReset);
+                Some(ToneId::FactoryReset)
             }
-            Some(GestureEvent::UnknownClick) => {
-                self.pending_tone = Some(ToneId::Nack);
-            }
-            Some(
-                GestureEvent::SingleClick
-                | GestureEvent::DoubleClick
-                | GestureEvent::PentaClick
-                | GestureEvent::Hold
-                | GestureEvent::ClickHold
-                | GestureEvent::DoubleClickHold,
-            )
-            | None => {}
+            GestureEvent::UnknownClick => Some(ToneId::Nack),
+            GestureEvent::SingleClick
+            | GestureEvent::DoubleClick
+            | GestureEvent::PentaClick
+            | GestureEvent::Hold
+            | GestureEvent::ClickHold
+            | GestureEvent::DoubleClickHold => None,
+        };
+        if let Some(tone) = tone {
+            self.pending_tone = Some(tone);
         }
     }
 
     fn cycle_preset(&mut self) {
-        self.store.prefs.headlight_preset = self.store.prefs.headlight_preset.next();
-        let pct = self.store.prefs.headlight_preset.percent();
+        let preset = self.store.prefs.headlight_preset.next();
+        self.store.prefs.headlight_preset = preset;
+        let pct = preset.percent();
         self.store.prefs.headlight_brightness = pct;
         self.lighting.preview_preset(pct);
-        self.buzzer
-            .trigger_preset_beeps(4 - self.store.prefs.headlight_preset.id());
+        self.buzzer.trigger_preset_beeps(4 - preset.id());
         self.store.mark_dirty();
     }
 

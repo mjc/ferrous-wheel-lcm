@@ -311,31 +311,40 @@ pub fn decode_values_selective(body: &[u8]) -> Result<(Telemetry, Option<Percent
     let Some(prefix) = body.first_chunk::<20>() else {
         return Err(Error::Payload);
     };
+    let [m0, m1, m2, m3] = VALUES_SETUP_SELECTIVE_MASK.to_be_bytes();
     if prefix[0] != COMM_GET_VALUES_SETUP_SELECTIVE
-        || [prefix[1], prefix[2], prefix[3], prefix[4]] != VALUES_SETUP_SELECTIVE_MASK.to_be_bytes()
+        || prefix[1] != m0
+        || prefix[2] != m1
+        || prefix[3] != m2
+        || prefix[4] != m3
     {
         return Err(Error::Payload);
     }
-    let input_current = CentiampCurrent::from_centiamps(i32::from_be_bytes([
-        prefix[5], prefix[6], prefix[7], prefix[8],
-    ]));
-    let duty_permille = i16::from_be_bytes([prefix[9], prefix[10]]);
-    if duty_permille.unsigned_abs() > 1000 {
+    let duty_abs = i16::from_be_bytes([prefix[9], prefix[10]]).unsigned_abs();
+    if duty_abs > 1000 {
         return Err(Error::Payload);
     }
-    let duty = permille_to_percent(duty_permille.unsigned_abs());
-    let erpm = i32::from_be_bytes([prefix[11], prefix[12], prefix[13], prefix[14]]);
     let voltage = Decivolts::from_wire_i16(i16::from_be_bytes([prefix[15], prefix[16]]))
         .ok_or(Error::Payload)?;
-    let battery_permille = i16::from_be_bytes([prefix[17], prefix[18]]);
-    let battery_pct = if (0..=1000).contains(&battery_permille) {
-        Percent::try_new(permille_to_percent(battery_permille.unsigned_abs()))
+    let battery_raw = u16::from_be_bytes([prefix[17], prefix[18]]);
+    let battery_pct = if battery_raw <= 1000 {
+        Percent::try_new(permille_to_percent(battery_raw))
     } else {
         None
     };
-    let fault = NonZeroU8::new(prefix[19]);
+    let input_current = CentiampCurrent::from_centiamps(i32::from_be_bytes([
+        prefix[5], prefix[6], prefix[7], prefix[8],
+    ]));
+    let erpm = i32::from_be_bytes([prefix[11], prefix[12], prefix[13], prefix[14]]);
+    let duty = permille_to_percent(duty_abs);
     Ok((
-        vesc_telemetry(duty, erpm, input_current, voltage, fault),
+        vesc_telemetry(
+            duty,
+            erpm,
+            input_current,
+            voltage,
+            NonZeroU8::new(prefix[19]),
+        ),
         battery_pct,
     ))
 }
@@ -498,33 +507,31 @@ impl Link {
     /// already verified by the caller.
     #[inline(always)]
     pub fn receive_body(&mut self, body: &[u8]) -> Result<Option<Telemetry>, Error> {
-        match body.first() {
+        let (source, disabled, vesc_battery_pct, telemetry) = match body.first() {
             #[cfg(not(target_os = "none"))]
-            Some(&COMM_GET_VALUES) => {
-                let sample = decode_values(body)?;
-                self.accept_source(PendingSource::Vesc, false, NO_VESC_BATTERY_PCT)?;
-                Ok(Some(sample))
-            }
+            Some(&COMM_GET_VALUES) => (
+                PendingSource::Vesc,
+                false,
+                NO_VESC_BATTERY_PCT,
+                Some(decode_values(body)?),
+            ),
             Some(&COMM_GET_VALUES_SETUP_SELECTIVE) => {
                 let (sample, battery_pct) = decode_values_selective(body)?;
-                let raw_pct = match battery_pct {
-                    Some(pct) => pct.get(),
-                    None => NO_VESC_BATTERY_PCT,
-                };
-                self.accept_source(PendingSource::Vesc, false, raw_pct)?;
-                Ok(Some(sample))
+                let raw_pct = battery_pct.map_or(NO_VESC_BATTERY_PCT, Percent::get);
+                (PendingSource::Vesc, false, raw_pct, Some(sample))
             }
             _ => match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
-                LcmPollReply::Disabled => {
-                    self.accept_source(PendingSource::Refloat, true, NO_VESC_BATTERY_PCT)?;
-                    Ok(None)
-                }
-                LcmPollReply::Active(sample) => {
-                    self.accept_source(PendingSource::Refloat, false, NO_VESC_BATTERY_PCT)?;
-                    Ok(Some(telemetry_from_refloat(&sample)))
-                }
+                LcmPollReply::Disabled => (PendingSource::Refloat, true, NO_VESC_BATTERY_PCT, None),
+                LcmPollReply::Active(sample) => (
+                    PendingSource::Refloat,
+                    false,
+                    NO_VESC_BATTERY_PCT,
+                    Some(telemetry_from_refloat(&sample)),
+                ),
             },
-        }
+        };
+        self.accept_source(source, disabled, vesc_battery_pct)?;
+        Ok(telemetry)
     }
 
     /// Accept one matching reply. A corrupt packet leaves the slot pending.

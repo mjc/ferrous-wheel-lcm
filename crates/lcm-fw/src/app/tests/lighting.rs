@@ -171,7 +171,7 @@ fn status_bar_uses_battery_estimator_instead_of_raw_voltage() {
     ride_prefs.set_animation(AnimSlot::Ride, Effect::Battery);
     let mut sag_lighting = super::super::lighting::Lighting::new();
     sag_lighting.observe_sample(Board::PintV, sagged, None);
-    sag_lighting.render(
+    sag_lighting.render::<lcm_core::PintV, _>(
         &mut p,
         super::super::lighting::LightingInput {
             telemetry: Some(&sagged),

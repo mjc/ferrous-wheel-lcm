@@ -58,22 +58,18 @@ impl HeadlightPreset {
     /// Advance one preset, wrapping at the dimmest setting.
     #[must_use]
     pub const fn next(self) -> Self {
-        match self {
-            Self::Full => Self::Bright,
-            Self::Bright => Self::Medium,
-            Self::Medium => Self::Dim,
-            Self::Dim => Self::Full,
+        match Self::from_wire_id(self.id().wrapping_add(1) & 3) {
+            Some(preset) => preset,
+            None => Self::Full,
         }
     }
 
     /// Go back one preset, wrapping at full brightness.
     #[must_use]
     pub const fn prev(self) -> Self {
-        match self {
-            Self::Full => Self::Dim,
-            Self::Bright => Self::Full,
-            Self::Medium => Self::Bright,
-            Self::Dim => Self::Medium,
+        match Self::from_wire_id(self.id().wrapping_sub(1) & 3) {
+            Some(preset) => preset,
+            None => Self::Full,
         }
     }
 
@@ -211,68 +207,44 @@ impl Preferences {
             | flag_if(self.enable_status_leds, FLAG_STATUS_LEDS)
             | flag_if(self.enable_duty_alerts, FLAG_DUTY_ALERTS)
             | flag_if(self.idle_timeout_enabled, FLAG_IDLE_TIMEOUT);
-        let [boot, idle, ride, doze, shutdown] = self.animations.map(Effect::id);
-        let mut record = [
-            MAGIC[0],
-            MAGIC[1],
-            VERSION,
-            flags,
-            self.headlight_preset.id(),
-            self.headlight_brightness.get(),
-            self.status_brightness.get(),
-            self.personal_color_hue,
-            self.duty_alert_pct.get(),
-            boot,
-            idle,
-            ride,
-            doze,
-            shutdown,
-            0,
-            0,
-        ];
-        let (body, checksum) = record.split_at_mut(PREFS_BYTES - 2);
-        checksum.copy_from_slice(&crc16(body).to_be_bytes());
+        let mut record = [0u8; PREFS_BYTES];
+        record[0] = MAGIC[0];
+        record[1] = MAGIC[1];
+        record[2] = VERSION;
+        record[3] = flags;
+        record[4] = self.headlight_preset.id();
+        record[5] = self.headlight_brightness.get();
+        record[6] = self.status_brightness.get();
+        record[7] = self.personal_color_hue;
+        record[8] = self.duty_alert_pct.get();
+        for (slot, &effect) in record[9..14].iter_mut().zip(&self.animations) {
+            *slot = effect.id();
+        }
+        let [crc_hi, crc_lo] = crc16(&record[..PREFS_BYTES - 2]).to_be_bytes();
+        record[14] = crc_hi;
+        record[15] = crc_lo;
         record
     }
 
     /// Decode a record, rejecting unknown versions, invalid animation values, or bad CRC.
     #[must_use]
     pub fn decode(raw: &[u8; PREFS_BYTES]) -> Option<Self> {
-        let [
-            m0,
-            m1,
-            version,
-            flags,
-            preset_id,
-            headlight_pct,
-            status_pct,
-            personal_color_hue,
-            duty_pct,
-            a0,
-            a1,
-            a2,
-            a3,
-            a4,
-            crc_hi,
-            crc_lo,
-        ] = *raw;
-        if u16::from_be_bytes([crc_hi, crc_lo]) != crc16(&raw[..PREFS_BYTES - 2]) {
+        if [raw[0], raw[1]] != MAGIC
+            || raw[2] != VERSION
+            || raw[3] & RESERVED_FLAGS_MASK != 0
+            || u16::from_be_bytes([raw[14], raw[15]]) != crc16(&raw[..PREFS_BYTES - 2])
+        {
             return None;
         }
-        if [m0, m1] != MAGIC || version != VERSION || flags & RESERVED_FLAGS_MASK != 0 {
-            return None;
+        let flags = raw[3];
+        let headlight_preset = HeadlightPreset::from_wire_id(raw[4])?;
+        let headlight_brightness = Percent::try_new(raw[5])?;
+        let status_brightness = Percent::try_new(raw[6])?;
+        let duty_alert_pct = DutyAlertThreshold::try_new(raw[8])?;
+        let mut animations = [Effect::Off; 5];
+        for (slot, &wire_id) in animations.iter_mut().zip(&raw[9..14]) {
+            *slot = Effect::from_wire_id(wire_id)?;
         }
-        let headlight_preset = HeadlightPreset::from_wire_id(preset_id)?;
-        let headlight_brightness = Percent::try_new(headlight_pct)?;
-        let status_brightness = Percent::try_new(status_pct)?;
-        let duty_alert_pct = DutyAlertThreshold::try_new(duty_pct)?;
-        let animations = [
-            Effect::from_wire_id(a0)?,
-            Effect::from_wire_id(a1)?,
-            Effect::from_wire_id(a2)?,
-            Effect::from_wire_id(a3)?,
-            Effect::from_wire_id(a4)?,
-        ];
         Some(Self {
             enable_beep: flags & FLAG_BEEP != 0,
             enable_headlights: flags & FLAG_HEADLIGHTS != 0,
@@ -282,7 +254,7 @@ impl Preferences {
             headlight_preset,
             headlight_brightness,
             status_brightness,
-            personal_color_hue,
+            personal_color_hue: raw[7],
             duty_alert_pct,
             animations,
         })

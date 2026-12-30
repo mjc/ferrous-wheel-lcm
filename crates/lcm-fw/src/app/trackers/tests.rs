@@ -132,6 +132,7 @@ fn disabled_header_payload() -> [u8; 3] {
 
 const ZERO_RAD: u32 = 0x0000_0000;
 const NINETY_DEG_RAD: u32 = 0x3fc9_0fdb;
+const NEG_NINETY_DEG_RAD: u32 = 0xbfc9_0fdb;
 
 fn poll_refloat(tracker: &mut TelemetryTracker, payload: &[u8]) -> ShutdownEvidence {
     let _ = tracker.request(Board::PintV);
@@ -540,12 +541,25 @@ fn imu_tracker_cadence_retention_rejection_and_expiry() {
     let mut imu = ImuTracker::new();
     assert!(!imu.lifted());
     assert!(!imu.rolled_on_side());
+    assert!(!imu.roll_negative());
+
+    // Valid negative-roll sample sets roll_negative until IMU_STALE_MISSES.
+    let neg_roll = encode_imu_roll_pitch(NEG_NINETY_DEG_RAD, ZERO_RAD);
+    imu.observe(Some(&neg_roll));
+    assert!(imu.roll_negative());
+    for _ in 0..usize::from(IMU_STALE_MISSES - 1) {
+        imu.observe(None);
+        assert!(imu.roll_negative());
+    }
+    imu.observe(None);
+    assert!(!imu.roll_negative());
 
     // Valid lifted sample (pitch 90, roll 0).
     let lifted = encode_imu_roll_pitch(ZERO_RAD, NINETY_DEG_RAD);
     imu.observe(Some(&lifted));
     assert!(imu.lifted());
     assert!(!imu.rolled_on_side());
+    assert!(!imu.roll_negative());
 
     // Retained across IMU_STALE_MISSES - 1 misses / invalid payloads.
     for _ in 0..usize::from(IMU_STALE_MISSES - 1) {

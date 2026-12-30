@@ -25,28 +25,30 @@ const _: () = {
 impl PrefsStore {
     #[inline(never)]
     pub(super) fn load(platform: &mut impl Platform) -> Self {
-        let mut store = Self {
+        for primary_first in [false, true] {
+            let record = if primary_first { BACKUP } else { PRIMARY };
+            if let Some(raw) = platform.read_eeprom(record)
+                && let Some(prefs) = Preferences::decode(&raw)
+            {
+                return Self {
+                    prefs,
+                    primary_first,
+                    attempts_left: 0,
+                };
+            }
+        }
+        Self {
             prefs: Preferences::defaults(),
             primary_first: false,
             attempts_left: 0,
-        };
-        for (record, next_primary_first) in [(PRIMARY, false), (BACKUP, true)] {
-            if let Some(prefs) = platform
-                .read_eeprom(record)
-                .and_then(|raw| Preferences::decode(&raw))
-            {
-                store.prefs = prefs;
-                store.primary_first = next_primary_first;
-                break;
-            }
         }
-        store
     }
 
     pub(super) fn mark_dirty(&mut self) {
         self.attempts_left = MAX_WRITE_ATTEMPTS;
     }
 
+    #[inline(never)]
     pub(super) fn flush(&mut self, platform: &mut impl Platform) {
         let Some(remaining) = self.attempts_left.checked_sub(1) else {
             return;

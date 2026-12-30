@@ -5,8 +5,6 @@ use crate::{Board, FootpadState, LcmBrightness, Motion, Percent, Source, Telemet
 
 use crate::anim::{BAR_PIXELS, div_by_10, scale_u8};
 
-/// Half-bar split for left (`0..5`) and right (`5..10`) footpad indicators.
-const HALF_BAR_PIXELS: usize = BAR_PIXELS / 2;
 /// Default `[riding, idle, status_bar]` brightness percentages when omitted.
 const DEFAULT_BRIGHTNESS: LcmBrightness = LcmBrightness::new(
     Percent::MAX,
@@ -186,7 +184,7 @@ enum BarPattern {
     /// Fill `0..count` at full intensity and optionally dim pixel `count` by
     /// `lead_q16 / 65536` when the optional fraction is present.
     Gauge {
-        count: usize,
+        count: u8,
         lead_q16: Option<NonZeroU16>,
         color: BarColor,
     },
@@ -200,17 +198,19 @@ enum BarPattern {
 
 /// Paint a gauge directly from `color` + `intensity`, avoiding a duplicate
 /// `BarColor::to_rgb` jump table on Cortex-M0.
-#[inline(always)]
+#[inline(never)]
 fn paint_gauge(
     pixels: &mut [[u8; 3]; BAR_PIXELS],
-    count: usize,
+    count: u8,
     lead_q16: Option<NonZeroU16>,
     color: BarColor,
     intensity: u8,
 ) {
     let rgb = color.to_rgb(intensity);
-    pixels.iter_mut().take(count).for_each(|p| *p = rgb);
-    if let Some((lead_q16, lead)) = lead_q16.and_then(|q| pixels.get_mut(count).map(|p| (q, p))) {
+    crate::anim::fill_bar(pixels, count, rgb);
+    if let Some((lead_q16, lead)) =
+        lead_q16.and_then(|q| pixels.get_mut(usize::from(count)).map(|p| (q, p)))
+    {
         *lead = rgb.map(|c| scale_q16_nonzero(c, lead_q16.get()));
     }
 }
@@ -219,20 +219,18 @@ fn paint_gauge(
 fn paint_footpads(pixels: &mut [[u8; 3]; BAR_PIXELS], pads: FootpadState, rgb: [u8; 3]) {
     let (start, end) = match pads {
         FootpadState::None => (0, 0),
-        FootpadState::Left => (0, HALF_BAR_PIXELS),
-        FootpadState::Right => (HALF_BAR_PIXELS, BAR_PIXELS),
-        FootpadState::Both => (0, BAR_PIXELS),
+        FootpadState::Left => (0, 5),
+        FootpadState::Right => (5, 10),
+        FootpadState::Both => (0, 10),
     };
-    if let Some(slice) = pixels.get_mut(start..end) {
-        slice.fill(rgb);
-    }
+    crate::anim::fill_range(pixels, start, end, rgb);
 }
 
 impl BarPattern {
     #[inline(always)]
     fn paint(self, pixels: &mut [[u8; 3]; BAR_PIXELS], intensity: u8) {
         match self {
-            Self::Off => {}
+            Self::Off => crate::anim::solid_bar(pixels, [0; 3]),
             Self::Gauge {
                 count,
                 lead_q16,
@@ -301,7 +299,7 @@ fn classify_battery_bar(percent: Percent, parked: bool) -> BarPattern {
     };
     let (full, rem) = vesc_math::div_rem_const_u8::<10>(percent);
     BarPattern::Gauge {
-        count: usize::from(full),
+        count: full,
         lead_q16: NonZeroU16::new(u16::from(rem) * TENTH_Q16),
         color,
     }
@@ -347,7 +345,7 @@ fn classify_bar_no_fault(percent: Percent, t: &Telemetry, bar_intensity: u8) -> 
     } = t.motion
     {
         return BarPattern::Gauge {
-            count: usize::from(div_by_10(duty.min(100))),
+            count: div_by_10(duty.min(100)),
             lead_q16: None,
             color: if duty >= DUTY_ALARM_SET {
                 BarColor::Red
@@ -376,7 +374,7 @@ fn classify_bar_no_fault(percent: Percent, t: &Telemetry, bar_intensity: u8) -> 
 fn classify_bar(percent: Percent, t: &Telemetry, bar_intensity: u8) -> BarPattern {
     if t.fault.is_some() {
         return BarPattern::Gauge {
-            count: BAR_PIXELS,
+            count: 10,
             lead_q16: None,
             color: BarColor::Red,
         };
@@ -457,7 +455,6 @@ impl Display {
         slow_ride_battery: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        crate::anim::solid_bar(pixels, [0; 3]);
         if duty_enabled
             && let Motion::Riding {
                 duty: duty @ DUTY_BAR_MIN..,
@@ -469,13 +466,7 @@ impl Display {
             } else {
                 BarColor::Green
             };
-            paint_gauge(
-                pixels,
-                usize::from(div_by_10(duty.min(100))),
-                None,
-                color,
-                bar_intensity,
-            );
+            paint_gauge(pixels, div_by_10(duty.min(100)), None, color, bar_intensity);
             return;
         }
         if !t.pads.is_clear()
@@ -510,7 +501,6 @@ impl Display {
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         let intensity = Brightness::from_raw(t.brightness()).bar_intensity;
-        crate::anim::solid_bar(pixels, [0; 3]);
         classify_bar(percent, t, intensity).paint(pixels, intensity);
     }
 

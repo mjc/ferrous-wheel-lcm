@@ -1,5 +1,5 @@
 use super::*;
-use lcm_core::anim::Effect;
+use lcm_core::{anim::Effect, prefs::AnimSlot};
 
 fn parked(dt_ms: u16) -> MenuInput {
     MenuInput {
@@ -495,4 +495,76 @@ fn status_matches_menu_lifecycle_and_update_outcome() {
 
     m.close();
     assert_eq!(m.status(&p), MenuStatus::Closed);
+}
+
+#[test]
+fn all_12_categories_preview_and_adjust_target_expected_fields() {
+    let mut p = Preferences::defaults();
+    p.headlight_brightness = Percent::try_new(80).unwrap();
+    p.status_brightness = Percent::try_new(35).unwrap();
+    p.animations = [
+        Effect::Solid,
+        Effect::Fire,
+        Effect::Wave,
+        Effect::Comet,
+        Effect::Police,
+    ];
+    p.personal_color_hue = 40;
+    p.enable_duty_alerts = true;
+    p.idle_timeout_enabled = false;
+    p.enable_beep = true;
+    p.enable_status_leds = false;
+
+    let expected_previews = [
+        (
+            MenuCategory::HeadlightBrightness,
+            MenuPreview::HeadlightLevel(Percent::try_new(80).unwrap()),
+        ),
+        (
+            MenuCategory::StatusBrightness,
+            MenuPreview::StatusBrightness(Percent::try_new(35).unwrap()),
+        ),
+        (
+            MenuCategory::BootAnim,
+            MenuPreview::Animation(Effect::Solid),
+        ),
+        (MenuCategory::IdleAnim, MenuPreview::Animation(Effect::Fire)),
+        (MenuCategory::RideAnim, MenuPreview::Animation(Effect::Wave)),
+        (
+            MenuCategory::DozeAnim,
+            MenuPreview::Animation(Effect::Comet),
+        ),
+        (
+            MenuCategory::ShutdownAnim,
+            MenuPreview::Animation(Effect::Police),
+        ),
+        (MenuCategory::PersonalColor, MenuPreview::PersonalColor(40)),
+        (MenuCategory::DutyAlerts, MenuPreview::Toggle(true)),
+        (MenuCategory::IdleTimeout, MenuPreview::Toggle(false)),
+        (MenuCategory::EnableBeep, MenuPreview::Toggle(true)),
+        (MenuCategory::EnableStatusLeds, MenuPreview::Toggle(false)),
+    ];
+
+    for (category, expected) in expected_previews {
+        assert_eq!(preview(&p, category, 0), expected);
+        assert!(adjust(&mut p, category, true));
+    }
+
+    assert_eq!(p.headlight_brightness.get(), 85);
+    assert_eq!(p.status_brightness.get(), 40);
+    assert_eq!(
+        p.animations,
+        [
+            Effect::Battery,
+            Effect::Rainbow,
+            Effect::Classic,
+            Effect::Police,
+            Effect::Wave,
+        ]
+    );
+    assert_eq!(p.personal_color_hue, 48);
+    assert!(!p.enable_duty_alerts);
+    assert!(p.idle_timeout_enabled);
+    assert!(!p.enable_beep);
+    assert!(p.enable_status_leds);
 }

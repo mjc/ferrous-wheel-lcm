@@ -6,9 +6,9 @@ mod tests;
 
 use core::num::NonZeroU8;
 
-pub(crate) use color::div_by_10;
-pub use color::{BAR_PIXELS, hsv_to_rgb, rem_by_10, scale_u8, tri_wave};
-use color::{ceil_div_by_10, fill_bar, rem_by_6, rem_by_18};
+pub use color::{BAR_PIXELS, fill_bar, hsv_to_rgb, rem_by_10, scale_u8, tri_wave};
+use color::{ceil_div_by_10, rem_by_6};
+pub(crate) use color::{div_by_10, fill_range};
 
 vesc_protocol::wire_enum! {
     /// Selectable bar animation.
@@ -107,12 +107,6 @@ pub fn solid_bar(pixels: &mut [[u8; 3]; BAR_PIXELS], color: [u8; 3]) {
     fill_bar(pixels, BAR_LEN, color);
 }
 
-fn paint(pixels: &mut [[u8; 3]; BAR_PIXELS], color: impl Fn(u8) -> [u8; 3]) {
-    for (position, pixel) in (0..BAR_LEN).zip(pixels) {
-        *pixel = color(position);
-    }
-}
-
 #[inline(always)]
 const fn center_dist(position: u8) -> u8 {
     if position < 5 {
@@ -131,6 +125,12 @@ const fn bar_pos(position: u8, flip_bar: bool) -> u8 {
     }
 }
 
+// Shared half-range pulse curve for charging and handtest-idle overlays.
+#[inline(never)]
+fn pulse_half(intensity: u8, phase: u8) -> u8 {
+    scale_u8(intensity, 128 + (tri_wave(phase) >> 1))
+}
+
 /// Render an ALCM toggle-feedback bar: green when enabled, red when disabled.
 pub fn render_toggle_flash(enabled: bool, intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
     solid_bar(
@@ -145,15 +145,17 @@ pub fn render_toggle_flash(enabled: bool, intensity: u8, pixels: &mut [[u8; 3]; 
 
 /// Render the ALCM `3R-4G-3B` color split for personal-color category feedback.
 pub fn render_color_split(intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-    paint(pixels, |position| {
-        if position < 3 {
-            [intensity, 0, 0]
+    for (position, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
+        *pixel = [0; 3];
+        let ch = if position < 3 {
+            0
         } else if position < 7 {
-            [0, intensity, 0]
+            1
         } else {
-            [0, 0, intensity]
-        }
-    });
+            2
+        };
+        pixel[ch] = intensity;
+    }
 }
 
 /// Decay every channel in place toward zero by ~1/8 per frame (~750 ms at 40 Hz).
@@ -205,27 +207,8 @@ impl Animator {
     /// Advance the animation without drawing a bar hidden by a higher priority scene.
     pub fn advance(&mut self, effect: Effect) {
         self.phase = self.phase.wrapping_add(1);
-        match effect {
-            Effect::Fire | Effect::Sparkle => self.next_random(),
-            Effect::Off
-            | Effect::Solid
-            | Effect::Battery
-            | Effect::KnightRider
-            | Effect::Rainbow
-            | Effect::Breathe
-            | Effect::Expand
-            | Effect::Implode
-            | Effect::Comet
-            | Effect::Police
-            | Effect::Wave
-            | Effect::Classic
-            | Effect::RainbowScan
-            | Effect::RainbowMirror
-            | Effect::RainbowBar
-            | Effect::TheFuzz
-            | Effect::Scroll120
-            | Effect::ComplementaryWave
-            | Effect::PersonalScan => {}
+        if effect == Effect::Fire || effect == Effect::Sparkle {
+            self.next_random();
         }
     }
 
@@ -251,6 +234,7 @@ impl Animator {
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         const HUE_RED: u8 = 0;
+        const HUE_FIRE: u8 = 12;
         const HUE_GREEN: u8 = 86;
         const HUE_BLUE: u8 = 172;
 
@@ -261,22 +245,11 @@ impl Animator {
         }
         let random = self.random.to_le_bytes()[0];
 
-        if effect == Effect::Fire {
-            let flicker = random & 31;
-            paint(pixels, |position| {
-                let heat = intensity
-                    .saturating_sub(position.saturating_mul(12))
-                    .saturating_add(flicker)
-                    .min(intensity);
-                [heat, scale_u8(heat, 72), 0]
-            });
-            return;
-        }
-
-        // All 20 remaining effects share ONE 10-pixel loop and ONE `hsv_to_rgb` call site.
+        // All 21 effects share ONE 10-pixel loop and ONE `hsv_to_rgb` call site.
+        // (`hsv_to_rgb(HUE_FIRE = 12, heat)` computes `[heat, scale_u8(heat, 72), 0]` identically.)
         for (position, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
             let (pixel_hue, pixel_val) = match effect {
-                Effect::Off | Effect::Fire => (HUE_RED, 0),
+                Effect::Off => (HUE_RED, 0),
                 Effect::Solid => (hue, intensity),
                 Effect::Battery => (
                     HUE_GREEN,
@@ -285,6 +258,13 @@ impl Animator {
                     } else {
                         0
                     },
+                ),
+                Effect::Fire => (
+                    HUE_FIRE,
+                    intensity
+                        .saturating_sub(position.saturating_mul(12))
+                        .saturating_add(random & 31)
+                        .min(intensity),
                 ),
                 Effect::Breathe => (hue, scale_u8(tri_wave(phase), intensity)),
                 Effect::Classic => {
@@ -304,10 +284,11 @@ impl Animator {
                 | Effect::RainbowScan
                 | Effect::PersonalScan => {
                     let is_comet = effect == Effect::Comet;
+                    let step = phase >> 3;
                     let head = if is_comet {
-                        rem_by_10(phase >> 3)
+                        rem_by_10(step)
                     } else {
-                        let raw = rem_by_18(phase >> 3);
+                        let raw = if step >= 18 { step - 18 } else { step };
                         if raw >= 10 { 18 - raw } else { raw }
                     };
                     let fade = if is_comet { 48 } else { 44 };
@@ -409,14 +390,12 @@ impl Animator {
         let active = rem_by_10(phase);
         let cycle = rem_by_6(div_by_10(phase));
         let channel = if cycle >= 3 { cycle - 3 } else { cycle };
-        let color = match channel {
-            0 => [intensity, 0, 0],
-            1 => [0, intensity, 0],
-            _ => [0, 0, intensity],
-        };
         solid_bar(pixels, [0; 3]);
-        if let Some(slot) = pixels.get_mut(usize::from(active)) {
-            *slot = color;
+        if let Some(ch) = pixels
+            .get_mut(usize::from(active))
+            .and_then(|slot| slot.get_mut(usize::from(channel)))
+        {
+            *ch = intensity;
         }
     }
 
@@ -429,26 +408,21 @@ impl Animator {
         intensity: u8,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        let pulse = scale_u8(intensity, 128 + (tri_wave(phase) >> 1));
-        let amber = [pulse, pulse >> 1, 0];
+        let pulse = pulse_half(intensity, phase);
+        fill_range(pixels, 3, 7, [pulse, pulse >> 1, 0]);
         let blue = [0, 0, intensity];
-        let left = match pads {
-            crate::FootpadState::Left | crate::FootpadState::Both => true,
-            crate::FootpadState::None | crate::FootpadState::Right => false,
+        let (left, right) = match pads {
+            crate::FootpadState::None => (false, false),
+            crate::FootpadState::Left => (true, false),
+            crate::FootpadState::Right => (false, true),
+            crate::FootpadState::Both => (true, true),
         };
-        let right = match pads {
-            crate::FootpadState::Right | crate::FootpadState::Both => true,
-            crate::FootpadState::None | crate::FootpadState::Left => false,
-        };
-        paint(pixels, |position| {
-            if (3..7).contains(&position) {
-                amber
-            } else if (position == 0 && left) || (position == BAR_LEN - 1 && right) {
-                blue
-            } else {
-                [0; 3]
-            }
-        });
+        if left {
+            pixels[0] = blue;
+        }
+        if right {
+            pixels[BAR_PIXELS - 1] = blue;
+        }
     }
 
     /// Render Surfdado `Charge_Flag = 3` solid green-tinted white.
@@ -475,16 +449,13 @@ impl Animator {
         intensity: u8,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        let color = [0, intensity, 0];
-        for (i, pixel) in pixels.iter_mut().enumerate() {
-            let active = match pads {
-                crate::FootpadState::None => false,
-                crate::FootpadState::Left => i < 5,
-                crate::FootpadState::Right => i >= 5,
-                crate::FootpadState::Both => true,
-            };
-            *pixel = if active { color } else { [0; 3] };
-        }
+        let (start, end) = match pads {
+            crate::FootpadState::None => (0, 0),
+            crate::FootpadState::Left => (0, 5),
+            crate::FootpadState::Right => (5, BAR_LEN),
+            crate::FootpadState::Both => (0, BAR_LEN),
+        };
+        fill_range(pixels, start, end, [0, intensity, 0]);
     }
 
     /// Render a pulsing charging progress bar, selecting green, amber, or red by charge.
@@ -497,7 +468,7 @@ impl Animator {
     ) {
         let bounded = percent.get();
         let count = ceil_div_by_10(bounded);
-        let pulse = scale_u8(intensity, 128 + (tri_wave(phase) >> 1));
+        let pulse = pulse_half(intensity, phase);
         let color = if bounded < 20 {
             [pulse, 0, 0]
         } else if bounded < 50 {

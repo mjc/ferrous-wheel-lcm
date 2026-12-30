@@ -350,7 +350,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     };
     let direct_prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     direct_lighting.observe_sample(Board::PintV, ht_fault_sample, None);
-    direct_lighting.render(
+    direct_lighting.render::<lcm_core::PintV, _>(
         &mut p,
         LightingInput {
             telemetry: Some(&ht_fault_sample),
@@ -374,7 +374,7 @@ fn display_scene_precedence_and_override_state_advancement() {
         "Menu must beat Handtest and Fault"
     );
 
-    direct_lighting.render(
+    direct_lighting.render::<lcm_core::PintV, _>(
         &mut p,
         LightingInput {
             telemetry: Some(&ht_fault_sample),

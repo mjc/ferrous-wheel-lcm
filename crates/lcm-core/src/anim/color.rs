@@ -62,6 +62,7 @@ pub(super) fn div_by_43(value: u8) -> u8 {
     (((u32::from(value) * 191) >> 13).to_le_bytes())[0]
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub(super) fn rem_by_18(value: u8) -> u8 {
     let q = ((u32::from(value) * 1_821) >> 15).to_le_bytes()[0];
@@ -74,11 +75,19 @@ pub(super) fn rem_by_6(value: u8) -> u8 {
     value - q * 6
 }
 
-// Share the same loop across the menu, battery, fault and preset overlays.
+/// Fill the first `count` pixels with `color` and clear the rest of the bar.
+#[inline(always)]
+pub fn fill_bar(pixels: &mut [[u8; 3]; BAR_PIXELS], count: u8, color: [u8; 3]) {
+    fill_range(pixels, 0, count, color);
+}
+
+// Share the same loop across the menu, battery, fault, handtest and preset overlays.
 #[inline(never)]
-pub(super) fn fill_bar(pixels: &mut [[u8; 3]; BAR_PIXELS], count: u8, color: [u8; 3]) {
+pub(crate) fn fill_range(pixels: &mut [[u8; 3]; BAR_PIXELS], start: u8, end: u8, color: [u8; 3]) {
+    let lo = usize::from(start);
+    let hi = usize::from(end);
     for (index, pixel) in pixels.iter_mut().enumerate() {
-        *pixel = if index < usize::from(count) {
+        *pixel = if index >= lo && index < hi {
             color
         } else {
             [0; 3]

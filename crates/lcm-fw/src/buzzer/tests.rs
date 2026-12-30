@@ -162,6 +162,44 @@ fn preset_beeps_are_blocked_by_and_interrupted_by_critical_alerts() {
         fault_active: true,
         ..BuzzerInput::default()
     }));
+
+    // One-shot critical Fault (fault_active=false) also blocks preset beeps,
+    // stays critical on its final tick (tick 31), and returns to idle after it.
+    let mut b3 = BuzzerEngine::new();
+    assert!(b3.step_10ms(BuzzerInput {
+        muted: true,
+        trigger: Some(ToneId::Fault),
+        ..BuzzerInput::default()
+    }));
+    b3.trigger_preset_beeps(2);
+    for _ in 1..31 {
+        let _ = b3.step_10ms(BuzzerInput {
+            muted: true,
+            ..BuzzerInput::default()
+        });
+    }
+    assert!(b3.step_10ms(BuzzerInput {
+        muted: true,
+        duty: 99,
+        ..BuzzerInput::default()
+    }));
+    assert!(!b3.step_10ms(BuzzerInput {
+        muted: true,
+        ..BuzzerInput::default()
+    }));
+}
+
+#[test]
+fn preset_beeps_max_count_is_finite_not_fault_loop() {
+    let mut b = BuzzerEngine::new();
+    b.trigger_preset_beeps(u8::MAX);
+    for beep in 0..u8::MAX {
+        for t in 0..20 {
+            let on = b.step_10ms(input(None));
+            assert_eq!(on, t < 5, "beep={beep} tick={t}");
+        }
+    }
+    assert!(!b.step_10ms(input(None)));
 }
 
 #[test]
