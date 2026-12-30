@@ -35,6 +35,10 @@ const FOOTPAD_FADE_START_ERPM: u32 = 250;
 const FOOTPAD_FADE_END_ERPM: u32 = 475;
 /// Reciprocals `round(255 / fade)` for `fade = 1 + (|erpm| - 250) / 25` over `1..=9`.
 const FOOTPAD_FADE_RECIP: [u8; 9] = [255, 128, 85, 64, 51, 43, 36, 32, 28];
+/// Minimum absolute ERPM (exclusive) for ALCM slow-riding battery display.
+const SLOW_RIDE_MIN_ERPM: u32 = 20;
+/// Maximum absolute ERPM (exclusive) for ALCM slow-riding battery display.
+const SLOW_RIDE_MAX_ERPM: u32 = 2000;
 
 /// Fixed-point Q0.16 representation of `1/10` (`round(65536 / 10)`).
 const TENTH_Q16: u16 = 6_554;
@@ -211,6 +215,19 @@ fn paint_gauge(
     }
 }
 
+#[inline(always)]
+fn paint_footpads(pixels: &mut [[u8; 3]; BAR_PIXELS], pads: FootpadState, rgb: [u8; 3]) {
+    let (start, end) = match pads {
+        FootpadState::None => (0, 0),
+        FootpadState::Left => (0, HALF_BAR_PIXELS),
+        FootpadState::Right => (HALF_BAR_PIXELS, BAR_PIXELS),
+        FootpadState::Both => (0, BAR_PIXELS),
+    };
+    if let Some(slice) = pixels.get_mut(start..end) {
+        slice.fill(rgb);
+    }
+}
+
 impl BarPattern {
     #[inline(always)]
     fn paint(self, pixels: &mut [[u8; 3]; BAR_PIXELS], intensity: u8) {
@@ -222,16 +239,7 @@ impl BarPattern {
                 color,
             } => paint_gauge(pixels, count, lead_q16, color, intensity),
             Self::Footpads { pads, color, scale } => {
-                let rgb = color.to_rgb(scale_u8(intensity, scale));
-                let (start, end) = match pads {
-                    FootpadState::None => (0, 0),
-                    FootpadState::Left => (0, HALF_BAR_PIXELS),
-                    FootpadState::Right => (HALF_BAR_PIXELS, BAR_PIXELS),
-                    FootpadState::Both => (0, BAR_PIXELS),
-                };
-                if let Some(slice) = pixels.get_mut(start..end) {
-                    slice.fill(rgb);
-                }
+                paint_footpads(pixels, pads, color.to_rgb(scale_u8(intensity, scale)));
             }
         }
     }
@@ -304,6 +312,17 @@ const fn is_parked(motion: Motion) -> bool {
     match motion {
         Motion::Parked { .. } => true,
         Motion::Riding { .. } => false,
+    }
+}
+
+#[inline(always)]
+const fn is_slow_riding(motion: Motion, erpm: i32) -> bool {
+    match motion {
+        Motion::Riding { .. } => {
+            let abs_erpm = erpm.unsigned_abs();
+            abs_erpm > SLOW_RIDE_MIN_ERPM && abs_erpm < SLOW_RIDE_MAX_ERPM
+        }
+        Motion::Parked { .. } => false,
     }
 }
 
@@ -423,6 +442,62 @@ impl Display {
     ) {
         let intensity = Brightness::from_raw(t.brightness()).bar_intensity;
         classify_bar_no_fault(percent, t, intensity).paint(pixels, intensity);
+    }
+
+    /// Paint the status bar with explicit brightness, optional duty-gauge
+    /// suppression, optional personal-color footpads, and optional ALCM
+    /// slow-riding battery display (`20 < |erpm| < 2000` while riding).
+    pub fn status_bar_with_options(
+        percent: Percent,
+        t: &Telemetry,
+        bar_intensity: u8,
+        duty_enabled: bool,
+        pad_color_rgb: Option<[u8; 3]>,
+        slow_ride_battery: bool,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
+        crate::anim::solid_bar(pixels, [0; 3]);
+        if duty_enabled
+            && let Motion::Riding {
+                duty: duty @ DUTY_BAR_MIN..,
+                ..
+            } = t.motion
+        {
+            let color = if duty >= DUTY_ALARM_SET {
+                BarColor::Red
+            } else {
+                BarColor::Green
+            };
+            paint_gauge(
+                pixels,
+                usize::from(div_by_10(duty.min(100))),
+                None,
+                color,
+                bar_intensity,
+            );
+            return;
+        }
+        if !t.pads.is_clear()
+            && let Some(scale) = footpad_fade_scale(t.motion, t.erpm)
+        {
+            let rgb = match pad_color_rgb {
+                Some(base) => base.map(|c| scale_u8(c, scale)),
+                None => {
+                    let color = match t.source {
+                        Source::Refloat { .. } => BarColor::Teal,
+                        Source::Vesc => BarColor::Blue,
+                    };
+                    color.to_rgb(scale_u8(bar_intensity, scale))
+                }
+            };
+            if rgb != [0; 3] {
+                paint_footpads(pixels, t.pads, rgb);
+                return;
+            }
+        }
+        let show_healthy =
+            is_parked(t.motion) || (slow_ride_battery && is_slow_riding(t.motion, t.erpm));
+        classify_battery_bar(percent, show_healthy).paint(pixels, bar_intensity);
     }
 
     /// Paint the standard status bar using an already-computed battery percentage
@@ -824,5 +899,105 @@ mod tests {
             Headlight::reverse(percent(1)).drive(),
             HeadlightDrive::Reverse(NonZeroU8::MIN)
         );
+    }
+
+    #[test]
+    fn status_bar_with_options_uses_explicit_intensity_and_suppresses_duty() {
+        let mut t = sample(Motion::Riding {
+            duty: 80,
+            inverted: false,
+        });
+        let mut pixels = [[9u8; 3]; BAR_PIXELS];
+        Display::status_bar_with_options(percent(30), &t, 120, true, None, false, &mut pixels);
+        assert_eq!(pixels[..8], [[0, 120, 0]; 8]);
+        assert_eq!(pixels[8..], [[0; 3]; 2]);
+
+        // Disabling duty alerts hides the riding duty gauge and falls through to battery bar.
+        Display::status_bar_with_options(percent(30), &t, 120, false, None, false, &mut pixels);
+        assert_eq!(pixels[..3], [[120, div_by_3(120), 0]; 3]);
+        assert_eq!(pixels[3..], [[0; 3]; 7]);
+
+        // Explicit bar_intensity overrides telemetry brightness even for battery bars.
+        t.motion = Motion::Parked { pitch: 0 };
+        Display::status_bar_with_options(percent(50), &t, 200, true, None, false, &mut pixels);
+        assert_eq!(pixels[..5], [[200, 200, 200]; 5]);
+        assert_eq!(pixels[5..], [[0; 3]; 5]);
+    }
+
+    #[test]
+    fn status_bar_with_options_paints_personal_color_footpads_with_erpm_fade() {
+        let pad_rgb = [180, 60, 220];
+        let mut t = sample(Motion::Parked { pitch: 0 });
+        t.pads = FootpadState::Left;
+        let mut pixels = [[0u8; 3]; BAR_PIXELS];
+
+        Display::status_bar_with_options(
+            percent(80),
+            &t,
+            50,
+            true,
+            Some(pad_rgb),
+            false,
+            &mut pixels,
+        );
+        assert_eq!(pixels[..5], [pad_rgb; 5]);
+        assert_eq!(pixels[5..], [[0; 3]; 5]);
+
+        // Riding at 275 ERPM fades personal color by scale_u8(..., 128).
+        t.motion = Motion::Riding {
+            duty: 20,
+            inverted: false,
+        };
+        t.erpm = 275;
+        t.pads = FootpadState::Both;
+        let faded = pad_rgb.map(|c| scale_u8(c, 128));
+        Display::status_bar_with_options(
+            percent(80),
+            &t,
+            50,
+            true,
+            Some(pad_rgb),
+            false,
+            &mut pixels,
+        );
+        assert_eq!(pixels, [faded; BAR_PIXELS]);
+
+        // None falls back to teal for Refloat / blue for VESC.
+        t.motion = Motion::Parked { pitch: 0 };
+        t.erpm = 0;
+        t.pads = FootpadState::Right;
+        Display::status_bar_with_options(percent(80), &t, 90, true, None, false, &mut pixels);
+        assert_eq!(pixels[..5], [[0; 3]; 5]);
+        assert_eq!(pixels[5..], [[0, 90, 90]; 5]);
+        t.source = Source::Vesc;
+        Display::status_bar_with_options(percent(80), &t, 90, true, None, false, &mut pixels);
+        assert_eq!(pixels[..5], [[0; 3]; 5]);
+        assert_eq!(pixels[5..], [[0, 0, 90]; 5]);
+    }
+
+    #[test]
+    fn status_bar_with_options_slow_ride_battery_window() {
+        let mut t = sample(Motion::Riding {
+            duty: 20,
+            inverted: false,
+        });
+        let mut pixels = [[0u8; 3]; BAR_PIXELS];
+
+        // Healthy >40% battery stays hidden when slow_ride_battery is false.
+        t.erpm = 500;
+        Display::status_bar_with_options(percent(80), &t, 100, true, None, false, &mut pixels);
+        assert_eq!(pixels, [[0; 3]; BAR_PIXELS]);
+
+        // Inside 20 < |erpm| < 2000, healthy battery bar is shown.
+        Display::status_bar_with_options(percent(80), &t, 100, true, None, true, &mut pixels);
+        assert_eq!(pixels[..8], [[100, 100, 100]; 8]);
+        assert_eq!(pixels[8..], [[0; 3]; 2]);
+
+        // Outside the window (<= 20 or >= 2000), healthy battery bar stays hidden.
+        for erpm in [0, 20, -20, 2000, -2000, 3500] {
+            t.erpm = erpm;
+            Display::status_bar_with_options(percent(80), &t, 100, true, None, true, &mut pixels);
+            assert_eq!(pixels, [[0; 3]; BAR_PIXELS], "erpm={erpm}");
+        }
     }
 }

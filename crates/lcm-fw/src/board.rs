@@ -18,29 +18,35 @@
 //! - `PD5`: `SWDIO` (strictly preserved)
 
 use crate::signal::{ActiveHigh, ActiveLow, ActiveOutput};
+use crate::uart::{RxByte, UartPort};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, OutputPin};
 use hk32f030m::hal::{
+    adc::{Adc1, AdcChannel, counts_to_mv},
     gpio::{self, Input, Output},
-    tim1::Pwm100Hz,
-    time::MillisecondTick,
+    tim1::Pwm977Hz,
     usart::{RxPoll, Uart1Ready},
     ws2812,
 };
 use hk32f030m::regs::{GPIOA_BASE, GPIOC_BASE, GPIOD_BASE, Pin};
 use lcm_core::Headlight;
-use vesc_protocol::push_short_frame_byte;
 
-#[cfg(all(feature = "pintv", feature = "adv2"))]
-compile_error!("select one board: use --no-default-features --features pintv to override ADV2");
+const fn flag(on: bool) -> usize {
+    if on { 1 } else { 0 }
+}
 
-#[cfg(any(
-    feature = "xrv",
-    feature = "gtv",
-    feature = "adv-p42a",
-    feature = "adv-dg40"
-))]
-compile_error!("the LCM binaries currently support pintv and adv2 board features");
+const BOARD_FEATURE_COUNT: usize = flag(cfg!(feature = "pintv"))
+    + flag(cfg!(feature = "xrv"))
+    + flag(cfg!(feature = "gtv"))
+    + flag(cfg!(feature = "adv-p42a"))
+    + flag(cfg!(feature = "adv-dg40"))
+    + flag(cfg!(feature = "adv2"))
+    + flag(cfg!(feature = "atom"));
+
+const _: () = assert!(
+    BOARD_FEATURE_COUNT == 1,
+    "select exactly one LCM board feature (use --no-default-features --features <board>)"
+);
 
 /// Zero-sized board output pin that refuses `PC5` on every profile at compile time.
 ///
@@ -114,12 +120,28 @@ pub type HeadlightFwd = ActiveHigh<BoardOutput<GPIOC_BASE, 7>>;
 
 const PC6: Pin<GPIOC_BASE, 6> = Pin::new(); // reverse headlight direction
 const PC7: Pin<GPIOC_BASE, 7> = Pin::new(); // forward headlight direction
+
+/// Compile-time board profile ZST for the linked app slot.
+#[cfg(feature = "pintv")]
+pub type SelectedBoard = lcm_core::PintV;
+/// Compile-time board profile ZST for the linked app slot.
+#[cfg(feature = "xrv")]
+pub type SelectedBoard = lcm_core::Xrv;
+/// Compile-time board profile ZST for the linked app slot.
+#[cfg(feature = "gtv")]
+pub type SelectedBoard = lcm_core::Gtv;
+/// Compile-time board profile ZST for the linked app slot.
+#[cfg(feature = "adv-p42a")]
+pub type SelectedBoard = lcm_core::AdvP42a;
+/// Compile-time board profile ZST for the linked app slot.
+#[cfg(feature = "adv-dg40")]
+pub type SelectedBoard = lcm_core::AdvDg40;
 /// Compile-time board profile ZST for the linked app slot.
 #[cfg(feature = "adv2")]
 pub type SelectedBoard = lcm_core::Adv2;
 /// Compile-time board profile ZST for the linked app slot.
-#[cfg(not(feature = "adv2"))]
-pub type SelectedBoard = lcm_core::PintV;
+#[cfg(feature = "atom")]
+pub type SelectedBoard = lcm_core::Atom;
 
 const _: () = {
     use core::mem::size_of;
@@ -132,8 +154,8 @@ const _: () = {
     assert!(size_of::<SelectedBoard>() == 0);
 };
 
-/// Set headlight/taillight direction (`PC6`/`PC7`) and `TIM1_CH2N` brightness (`PB4`).
-pub fn set_headlights(pwm: &Pwm100Hz, level: Headlight) {
+/// Set headlight/taillight direction (`PC6`/`PC7`) and 976.6 Hz `TIM1_CH2N` brightness (`PB4`).
+pub fn set_headlights(pwm: &Pwm977Hz, level: Headlight) {
     // Keep each `GPIOC_BSRR` write in a separate non-inlined function so the
     // static Thumb-1 auditor always sees constant masks without bit 5 (`PC5`).
     #[inline(never)]
@@ -149,14 +171,14 @@ pub fn set_headlights(pwm: &Pwm100Hz, level: Headlight) {
     let pct = level.signed_percent();
     let duty = if pct > 0 {
         enable_forward();
-        u16::from(pct.unsigned_abs())
+        pct.unsigned_abs()
     } else if pct < 0 {
         enable_reverse();
-        u16::from(pct.unsigned_abs())
+        pct.unsigned_abs()
     } else {
         0
     };
-    pwm.set_legacy_floatwheel_percent(duty);
+    pwm.set_percent(duty);
 }
 
 /// Bitbang 10 RGB pixels onto the `PD4` WS2812 status bar.
@@ -166,99 +188,41 @@ pub fn show_pixels(pixels: &[[u8; 3]; 10]) {
 
 /// Default timeout (`ms`) for transmitting one short recovery or poll frame.
 pub const TX_TIMEOUT_MS: u32 = 10;
-/// Maximum consecutive reads performed by [`drain_rx`] so a permanently faulted
-/// RX line cannot spin forever without returning to the watchdog loop.
-const MAX_DRAIN_POLLS: u8 = 64;
 
-/// Drain stale RX bytes and clear pending `USART1_ISR` line errors before TX.
-#[inline(never)]
-pub fn drain_rx(uart: &Uart1Ready) {
-    let mut remaining = MAX_DRAIN_POLLS;
-    while remaining != 0 {
-        match uart.poll_rx() {
-            RxPoll::Empty => return,
-            RxPoll::Byte(_) | RxPoll::Error => remaining -= 1,
+/// Hardware `USART1` adapter implementing [`UartPort`] for the nonblocking session driver.
+pub(crate) struct Uart1Port(pub(crate) Uart1Ready);
+
+impl UartPort for Uart1Port {
+    fn try_write_byte(&mut self, byte: u8) -> bool {
+        self.0.try_write_byte(byte)
+    }
+
+    fn poll_rx(&mut self) -> RxByte {
+        match self.0.poll_rx() {
+            RxPoll::Empty => RxByte::Empty,
+            RxPoll::Byte(b) => RxByte::Byte(b),
+            RxPoll::Error => RxByte::Error,
         }
     }
 }
 
-/// One timebase for UART deadlines and the remaining display period.
-/// COUNTFLAG only records one wrap while unpolled. Long blocking work (e.g.
-/// EEPROM programming) can lengthen a frame, never create catch-up frames.
-pub(crate) struct FrameClock {
-    pub(crate) tick: MillisecondTick,
-    elapsed: u32,
+/// Sampled millivolt readings from `ADC1` (`PC4`, `PD3`, `PD2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AdcReading {
+    pub(crate) footpad1_mv: u16,
+    pub(crate) footpad2_mv: u16,
+    pub(crate) charge_mv: u16,
 }
 
-impl FrameClock {
-    pub(crate) fn new(tick: MillisecondTick) -> Self {
-        Self { tick, elapsed: 0 }
+/// Sample all three analog board channels once (`None` falls back to neutral high/low).
+pub(crate) fn read_adc(adc: &Adc1) -> AdcReading {
+    #[inline(never)]
+    fn read_mv(adc: &Adc1, ch: AdcChannel, fallback: u16) -> u16 {
+        adc.read_raw(ch).map_or(fallback, counts_to_mv)
     }
-
-    fn tick(&mut self) {
-        let wrapped = self.tick.tick();
-        self.elapsed += u32::from(wrapped);
+    AdcReading {
+        footpad1_mv: read_mv(adc, AdcChannel::Footpad1, 0),
+        footpad2_mv: read_mv(adc, AdcChannel::Footpad2, 0),
+        charge_mv: read_mv(adc, AdcChannel::ChargeSense, 3_300),
     }
-
-    pub(crate) fn finish(&mut self) {
-        // Keep the phase of the inherited millisecond timer across frames.
-        self.tick
-            .wait_ms_ticks(crate::power::IDLE_TICK_MS.saturating_sub(self.elapsed));
-        self.elapsed = 0;
-    }
-}
-
-/// Transmit `bytes` over `USART1` using a bounded `SysTick` timeout.
-///
-/// Returns `false` if `TXE` stalls past `timeout_ms` ticks.
-#[inline(never)]
-pub(crate) fn write_bytes_timeout(
-    uart: &Uart1Ready,
-    clock: &mut FrameClock,
-    bytes: &[u8],
-    timeout_ms: u32,
-) -> bool {
-    let deadline = clock.elapsed + timeout_ms;
-    for &b in bytes {
-        while !uart.try_write_byte(b) {
-            if clock.elapsed == deadline {
-                return false;
-            }
-            clock.tick();
-        }
-    }
-    true
-}
-
-/// Receive one short VESC frame (`0x02 <len> <payload> <crc16_be> 0x03`) from
-/// `USART1` within `timeout_ms` 1 ms SysTick ticks.
-#[inline(always)]
-pub(crate) fn receive_short_frame(
-    uart: &Uart1Ready,
-    clock: &mut FrameClock,
-    buf: &mut [u8],
-    timeout_ms: u32,
-) -> Option<usize> {
-    if buf.len() < vesc_protocol::SHORT_FRAME_OVERHEAD {
-        return None;
-    }
-    let mut used = 0;
-    let deadline = clock.elapsed + timeout_ms;
-    while clock.elapsed != deadline {
-        clock.tick();
-        let byte = match uart.poll_rx() {
-            RxPoll::Empty => continue,
-            RxPoll::Error => {
-                used = 0;
-                continue;
-            }
-            RxPoll::Byte(b) => b,
-        };
-        match push_short_frame_byte(buf, &mut used, byte, false) {
-            Ok(Some(len)) => return Some(len),
-            Ok(None) => {}
-            Err(_) => used = 0,
-        }
-    }
-    None
 }

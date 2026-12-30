@@ -15,17 +15,28 @@
 /// Maximum Refloat poll response with all 64 optional bytes.
 pub const MAX_FRAME: usize = refloat_protocol::MAX_LCM_POLL_FRAME;
 
-/// Upper bounds (mV/cell) of each 10% interval starting at 3000 mV, from
-/// `surfdado/floatwheel` `5e64fdc21` `CheckPowerLevel` and release definitions.
+/// Upper bounds (mV/cell) of each 10% interval starting at `STD_MIN_MV` (3000 mV)
+/// or `RS50_MIN_MV` (2700 mV), from `surfdado/floatwheel` `5e64fdc21` (`CheckPowerLevel`)
+/// and `atom` `4a3bb362a` (`RS50`).
+const STD_MIN_MV: u16 = 3000;
+const RS50_MIN_MV: u16 = 2700;
 const VTC6_CURVE: [u16; 10] = [3292, 3459, 3559, 3655, 3745, 3821, 3895, 4015, 4064, 4200];
 const P42A_CURVE: [u16; 10] = [3342, 3460, 3543, 3618, 3695, 3776, 3854, 3938, 4065, 4200];
 const DG40_CURVE: [u16; 10] = [3237, 3381, 3498, 3600, 3717, 3799, 3867, 3944, 4047, 4200];
 const S50S_CURVE: [u16; 10] = [3160, 3375, 3520, 3640, 3735, 3820, 3900, 4040, 4075, 4200];
+const RS50_CURVE: [u16; 10] = [2989, 3198, 3388, 3532, 3672, 3790, 3888, 4002, 4055, 4200];
 
 #[inline(always)]
 const fn widen_u16(value: u16) -> u32 {
     let [lo, hi] = value.to_le_bytes();
     u32::from_le_bytes([lo, hi, 0, 0])
+}
+
+/// Exact `decivolts * 100 / 22` (`decivolts * 50 / 11`) across all `u16`
+/// decivolts without linking `__aeabi_uidiv` or `__aeabi_lmul` on Cortex-M0.
+#[inline(always)]
+const fn cell_mv_22s(decivolts: u16) -> u32 {
+    vesc_math::scale_ratio_floor::<50, 11, { widen_u16(u16::MAX) }>(widen_u16(decivolts))
 }
 
 #[inline(always)]
@@ -34,6 +45,7 @@ const fn cell_mv_for_series(series: u8, decivolts: u16) -> u32 {
     match series {
         15 => (dv * 6_827) >> 10,
         18 => (dv * 5_689) >> 10,
+        22 => cell_mv_22s(decivolts),
         _ => dv * 5,
     }
 }
@@ -41,9 +53,9 @@ const fn cell_mv_for_series(series: u8, decivolts: u16) -> u32 {
 /// Compute exact display-only battery percentage directly from a static curve
 /// reference so Cortex-M0 firmware never copies the 20-byte table to the stack.
 #[inline(never)]
-const fn percent_from_curve(series: u8, upper_mv: &[u16; 10], decivolts: u16) -> u8 {
+const fn percent_from_curve(series: u8, min_mv: u16, upper_mv: &[u16; 10], decivolts: u16) -> u8 {
     let mv = cell_mv_for_series(series, decivolts);
-    let mut low = 3000u32;
+    let mut low = widen_u16(min_mv);
     let mut pct = 0u8;
     let mut i = 0usize;
     while i < upper_mv.len() {
@@ -70,15 +82,17 @@ const fn percent_from_curve(series: u8, upper_mv: &[u16; 10], decivolts: u16) ->
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatteryCurve {
     series: u8,
+    min_mv: u16,
     upper_mv: [u16; 10],
 }
 
 impl BatteryCurve {
     /// Compute the exact cell voltage in mV for a pack voltage in tenths of a volt.
     ///
-    /// Uses fixed-point reciprocals matching `dv * 100 / series` exactly for all
-    /// pack voltages up to 100.0 V (staying strictly above 4200 mV beyond that)
-    /// without linking 32-bit software division on Cortex-M0.
+    /// Uses fixed-point reciprocals matching `dv * 100 / series` without linking
+    /// 32-bit software division on Cortex-M0 (`20S` and `22S` are exact across all
+    /// `u16` decivolts; `15S` and `18S` are exact up to `100.0 V` and stay strictly
+    /// above `4200 mV` beyond that).
     #[inline]
     #[must_use]
     pub const fn cell_mv(self, decivolts: u16) -> u32 {
@@ -88,7 +102,7 @@ impl BatteryCurve {
     /// Estimate exact display-only battery percentage (`0..=100`).
     #[must_use]
     pub const fn percent(self, decivolts: u16) -> u8 {
-        percent_from_curve(self.series, &self.upper_mv, decivolts)
+        percent_from_curve(self.series, self.min_mv, &self.upper_mv, decivolts)
     }
 }
 
@@ -107,6 +121,8 @@ pub enum Board {
     AdvDg40,
     /// ADV2, 20S 50S.
     Adv2,
+    /// Atom, 22S RS50.
+    Atom,
 }
 
 /// Compile-time board profile marker.
@@ -168,6 +184,14 @@ impl BoardProfile for Adv2 {
     const BOARD: Board = Board::Adv2;
 }
 
+/// Atom compile-time board profile (22S RS50).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Atom;
+
+impl BoardProfile for Atom {
+    const BOARD: Board = Board::Atom;
+}
+
 /// Compact integer-only status-bar animations and special display patterns.
 pub mod anim;
 /// Voltage filtering, load-sag compensation, and custom battery curve estimation.
@@ -182,8 +206,10 @@ pub mod imu;
 pub mod prefs;
 mod wire;
 pub use wire::{
-    CentiampCurrent, Decivolts, Error, FootpadState, LcmBrightness, Link, Motion, Percent,
-    RefloatFlags, RefloatState, Reply, Source, Telemetry, crc, decode, encode_charge,
+    CentiampCurrent, Decivolts, Error, FootpadState, LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS,
+    LCM_COMMAND_ID, LcmBrightness, Link, Motion, Percent, RefloatFlags, RefloatState, Reply,
+    Source, Telemetry, VALUES_SETUP_SELECTIVE_MASK, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, crc,
+    decode, decode_values_selective, encode_charge, is_external_shutdown_payload,
 };
 
 impl Board {
@@ -194,39 +220,68 @@ impl Board {
         match self {
             Self::PintV | Self::Xrv => BatteryCurve {
                 series: 15,
+                min_mv: STD_MIN_MV,
                 upper_mv: VTC6_CURVE,
             },
             Self::Gtv => BatteryCurve {
                 series: 18,
+                min_mv: STD_MIN_MV,
                 upper_mv: P42A_CURVE,
             },
             Self::AdvP42a => BatteryCurve {
                 series: 20,
+                min_mv: STD_MIN_MV,
                 upper_mv: P42A_CURVE,
             },
             Self::AdvDg40 => BatteryCurve {
                 series: 20,
+                min_mv: STD_MIN_MV,
                 upper_mv: DG40_CURVE,
             },
             Self::Adv2 => BatteryCurve {
                 series: 20,
+                min_mv: STD_MIN_MV,
                 upper_mv: S50S_CURVE,
             },
+            Self::Atom => BatteryCurve {
+                series: 22,
+                min_mv: RS50_MIN_MV,
+                upper_mv: RS50_CURVE,
+            },
         }
+    }
+
+    /// Compute the exact cell voltage in mV for a pack voltage in tenths of a volt.
+    ///
+    /// Uses fixed-point reciprocals matching `dv * 100 / series` without linking
+    /// 32-bit software division on Cortex-M0 (`20S` and `22S` are exact across all
+    /// `u16` decivolts; `15S` and `18S` are exact up to `100.0 V` and stay strictly
+    /// above `4200 mV` beyond that).
+    #[inline]
+    #[must_use]
+    pub const fn cell_mv(self, decivolts: u16) -> u32 {
+        let series = match self {
+            Self::PintV | Self::Xrv => 15,
+            Self::Gtv => 18,
+            Self::AdvP42a | Self::AdvDg40 | Self::Adv2 => 20,
+            Self::Atom => 22,
+        };
+        cell_mv_for_series(series, decivolts)
     }
 
     /// Display-only pack estimate from tenths of a volt. Never a charge cutoff.
     #[inline(always)]
     #[must_use]
     pub fn battery(self, decivolts: u16) -> u8 {
-        let (series, curve) = match self {
-            Self::PintV | Self::Xrv => (15, &VTC6_CURVE),
-            Self::Gtv => (18, &P42A_CURVE),
-            Self::AdvP42a => (20, &P42A_CURVE),
-            Self::AdvDg40 => (20, &DG40_CURVE),
-            Self::Adv2 => (20, &S50S_CURVE),
+        let (series, min_mv, curve) = match self {
+            Self::PintV | Self::Xrv => (15, STD_MIN_MV, &VTC6_CURVE),
+            Self::Gtv => (18, STD_MIN_MV, &P42A_CURVE),
+            Self::AdvP42a => (20, STD_MIN_MV, &P42A_CURVE),
+            Self::AdvDg40 => (20, STD_MIN_MV, &DG40_CURVE),
+            Self::Adv2 => (20, STD_MIN_MV, &S50S_CURVE),
+            Self::Atom => (22, RS50_MIN_MV, &RS50_CURVE),
         };
-        percent_from_curve(series, curve, decivolts)
+        percent_from_curve(series, min_mv, curve, decivolts)
     }
 }
 
@@ -242,6 +297,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<AdvP42a>(), 0);
         assert_eq!(core::mem::size_of::<AdvDg40>(), 0);
         assert_eq!(core::mem::size_of::<Adv2>(), 0);
+        assert_eq!(core::mem::size_of::<Atom>(), 0);
 
         assert_eq!(PintV::BOARD, Board::PintV);
         assert_eq!(Xrv::BOARD, Board::Xrv);
@@ -249,5 +305,6 @@ mod tests {
         assert_eq!(AdvP42a::BOARD, Board::AdvP42a);
         assert_eq!(AdvDg40::BOARD, Board::AdvDg40);
         assert_eq!(Adv2::BOARD, Board::Adv2);
+        assert_eq!(Atom::BOARD, Board::Atom);
     }
 }

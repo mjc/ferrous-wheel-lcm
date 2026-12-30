@@ -1,156 +1,386 @@
 use super::*;
 use lcm_core::{anim::Effect, prefs::HeadlightPreset};
-fn parked() -> MenuInput {
+
+fn parked(dt_ms: u16) -> MenuInput {
     MenuInput {
         stationary_pads: Some(FootpadState::None),
+        dt_ms,
         ..MenuInput::default()
     }
 }
+
+fn open_menu(m: &mut SettingsMenu, p: &mut Preferences) -> MenuOutcome {
+    m.update(
+        p,
+        MenuInput {
+            next_category: true,
+            ..parked(20)
+        },
+    )
+}
+
+fn step_to(m: &mut SettingsMenu, p: &mut Preferences, target: MenuCategory) -> MenuOutcome {
+    for _ in 0..MenuCategory::COUNT {
+        let out = m.update(
+            p,
+            MenuInput {
+                next_category: true,
+                ..parked(20)
+            },
+        );
+        if let MenuStatus::Open { category, .. } = out.status
+            && category == target
+        {
+            return out;
+        }
+    }
+    panic!("did not reach category {target:?}");
+}
+
 #[test]
-fn requires_parked_and_opens_on_click() {
+fn requires_parked_and_opens_with_enter_feedback_and_flash() {
     let mut m = SettingsMenu::new();
     let mut p = Preferences::defaults();
     assert_eq!(
         m.update(
             &mut p,
             MenuInput {
-                click: true,
+                next_category: true,
+                dt_ms: 20,
                 ..MenuInput::default()
             }
         )
         .status,
         MenuStatus::Closed
     );
-    let out = m.update(
-        &mut p,
-        MenuInput {
-            click: true,
-            ..parked()
-        },
-    );
+
+    let out = open_menu(&mut m, &mut p);
     assert_eq!(out.feedback, Some(MenuFeedback::Enter));
     assert_eq!(
         out.status,
         MenuStatus::Open {
             category: MenuCategory::HeadlightPreset,
-            value: Percent::try_new(0).unwrap()
+            preview: MenuPreview::CategoryFlash {
+                category: MenuCategory::HeadlightPreset,
+            },
         }
     );
-}
-#[test]
-fn click_advances_and_right_pad_edits() {
-    let mut m = SettingsMenu::new();
-    let mut p = Preferences::defaults();
-    let _ = m.update(
-        &mut p,
-        MenuInput {
-            click: true,
-            ..parked()
-        },
-    );
-    let out = m.update(
-        &mut p,
-        MenuInput {
-            click: true,
-            ..parked()
-        },
-    );
+
+    // Explicit open() also returns Enter and preserves it for the first update().
+    let mut m2 = SettingsMenu::new();
+    assert_eq!(m2.open(FootpadState::None), MenuFeedback::Enter);
+    let first = m2.update(&mut p, parked(20));
+    assert_eq!(first.feedback, Some(MenuFeedback::Enter));
     assert_eq!(
-        out.status,
+        first.status,
         MenuStatus::Open {
-            category: MenuCategory::StatusBrightness,
-            value: Percent::try_new(20).unwrap()
+            category: MenuCategory::HeadlightPreset,
+            preview: MenuPreview::CategoryFlash {
+                category: MenuCategory::HeadlightPreset,
+            },
         }
     );
-    let _ = m.update(
-        &mut p,
-        MenuInput {
-            stationary_pads: Some(FootpadState::Right),
-            ..parked()
-        },
-    );
-    assert_eq!(p.status_brightness.get(), 40);
-}
-#[test]
-fn preset_and_effect_cycles_are_validated() {
-    let mut p = Preferences::defaults();
-    p.headlight_preset = HeadlightPreset::Dim;
-    adjust(&mut p, MenuCategory::HeadlightPreset, true);
-    assert_eq!(p.headlight_preset, HeadlightPreset::Full);
-    p.set_animation(AnimSlot::Shutdown, Effect::Classic);
-    adjust(&mut p, MenuCategory::ShutdownAnim, true);
-    assert_eq!(p.animation(AnimSlot::Shutdown), Effect::Off);
-}
-#[test]
-fn unsafe_motion_exits_and_timeout_exits() {
-    let mut m = SettingsMenu::new();
-    let mut p = Preferences::defaults();
-    let _ = m.update(
-        &mut p,
-        MenuInput {
-            click: true,
-            ..parked()
-        },
-    );
-    assert_eq!(
-        m.update(&mut p, MenuInput::default()).feedback,
-        Some(MenuFeedback::Exit)
-    );
-    let _ = m.update(
-        &mut p,
-        MenuInput {
-            click: true,
-            ..parked()
-        },
-    );
-    let mut out = MenuOutcome::default();
-    for _ in 0..MENU_TIMEOUT_TICKS {
-        out = m.update(&mut p, parked());
-    }
-    assert_eq!(out.status, MenuStatus::Closed);
-    assert_eq!(out.feedback, Some(MenuFeedback::Exit));
-}
-#[test]
-fn both_pads_do_not_change_setting() {
-    let mut m = SettingsMenu::new();
-    let mut p = Preferences::defaults();
-    let _ = m.update(
-        &mut p,
-        MenuInput {
-            click: true,
-            ..parked()
-        },
-    );
-    let out = m.update(
-        &mut p,
-        MenuInput {
-            stationary_pads: Some(FootpadState::Both),
-            ..parked()
-        },
-    );
-    assert!(!out.dirty);
+    let second = m2.update(&mut p, parked(20));
+    assert_eq!(second.feedback, None);
 }
 
 #[test]
-fn held_pad_does_not_spam_boolean_toggles_and_rate_limits_continuous_values() {
+fn all_13_categories_wrap_forward_and_backward() {
+    let mut cat = MenuCategory::HeadlightPreset;
+    let expected = [
+        MenuCategory::HeadlightPreset,
+        MenuCategory::HeadlightBrightness,
+        MenuCategory::StatusBrightness,
+        MenuCategory::BootAnim,
+        MenuCategory::IdleAnim,
+        MenuCategory::RideAnim,
+        MenuCategory::DozeAnim,
+        MenuCategory::ShutdownAnim,
+        MenuCategory::PersonalColor,
+        MenuCategory::DutyAlerts,
+        MenuCategory::IdleTimeout,
+        MenuCategory::EnableBeep,
+        MenuCategory::EnableStatusLeds,
+    ];
+    assert_eq!(expected.len(), usize::from(MenuCategory::COUNT));
+
+    for (idx, exp) in expected.iter().enumerate() {
+        assert_eq!(cat, *exp);
+        assert_eq!(usize::from(cat.index()), idx);
+        assert_eq!(cat.next().prev(), cat);
+        assert_eq!(cat.prev().next(), cat);
+        cat = cat.next();
+    }
+    assert_eq!(cat, MenuCategory::HeadlightPreset);
+
+    // Verify backwards button-only navigation through the menu.
     let mut m = SettingsMenu::new();
     let mut p = Preferences::defaults();
-    // Open menu -> HeadlightPreset (discrete, edge-only).
+    let _ = open_menu(&mut m, &mut p);
+    let prev_out = m.update(
+        &mut p,
+        MenuInput {
+            prev_category: true,
+            ..parked(20)
+        },
+    );
+    assert_eq!(prev_out.feedback, Some(MenuFeedback::Confirm));
+    assert_eq!(
+        prev_out.status,
+        MenuStatus::Open {
+            category: MenuCategory::EnableStatusLeds,
+            preview: MenuPreview::CategoryFlash {
+                category: MenuCategory::EnableStatusLeds,
+            },
+        }
+    );
+}
+
+#[test]
+fn button_only_adjust_sweeps_brightness_and_hue_and_toggles_new_flags() {
+    let mut m = SettingsMenu::new();
+    let mut p = Preferences::defaults();
+    let _ = open_menu(&mut m, &mut p);
+
+    // HeadlightBrightness: starts at 100%, step Down by 5% with button hold.
+    let _ = step_to(&mut m, &mut p, MenuCategory::HeadlightBrightness);
+    let down = m.update(
+        &mut p,
+        MenuInput {
+            button_adjust: AdjustDir::Down,
+            ..parked(20)
+        },
+    );
+    assert!(down.dirty);
+    assert_eq!(down.feedback, Some(MenuFeedback::Tick));
+    assert_eq!(p.headlight_brightness.get(), 95);
+    assert_eq!(
+        down.status,
+        MenuStatus::Open {
+            category: MenuCategory::HeadlightBrightness,
+            preview: MenuPreview::HeadlightLevel(Percent::try_new(95).unwrap()),
+        }
+    );
+
+    // Holding Down for 100 ms repeats another 5% step (works across 20 ms ticks).
+    let mut repeat_dirty = 0u8;
+    for _ in 0..5 {
+        if m.update(
+            &mut p,
+            MenuInput {
+                button_adjust: AdjustDir::Down,
+                ..parked(20)
+            },
+        )
+        .dirty
+        {
+            repeat_dirty += 1;
+        }
+    }
+    assert_eq!(repeat_dirty, 1);
+    assert_eq!(p.headlight_brightness.get(), 90);
+
+    // Clamping at 100% does not mark dirty.
+    p.headlight_brightness = Percent::MAX;
+    let _ = m.update(&mut p, parked(20)); // release
+    let clamped = m.update(
+        &mut p,
+        MenuInput {
+            button_adjust: AdjustDir::Up,
+            ..parked(20)
+        },
+    );
+    assert!(!clamped.dirty);
+    assert_eq!(p.headlight_brightness.get(), 100);
+
+    // StatusBrightness: starts at 20%, Up -> 25% -> 30% with 100 ms repeat.
+    let _ = step_to(&mut m, &mut p, MenuCategory::StatusBrightness);
+    let sb = m.update(
+        &mut p,
+        MenuInput {
+            button_adjust: AdjustDir::Up,
+            ..parked(1)
+        },
+    );
+    assert_eq!(p.status_brightness.get(), 25);
+    assert_eq!(
+        sb.status,
+        MenuStatus::Open {
+            category: MenuCategory::StatusBrightness,
+            preview: MenuPreview::StatusBrightness(Percent::try_new(25).unwrap()),
+        }
+    );
+    for _ in 0..CONTINUOUS_REPEAT_MS {
+        let _ = m.update(
+            &mut p,
+            MenuInput {
+                button_adjust: AdjustDir::Up,
+                ..parked(1)
+            },
+        );
+    }
+    assert_eq!(p.status_brightness.get(), 30);
+
+    // PersonalColor sweeps by +8 / -8 with wrap-around.
+    let _ = step_to(&mut m, &mut p, MenuCategory::PersonalColor);
+    let _ = m.update(&mut p, parked(20)); // release
+    let hue_up = m.update(
+        &mut p,
+        MenuInput {
+            button_adjust: AdjustDir::Up,
+            ..parked(20)
+        },
+    );
+    assert_eq!(p.personal_color_hue, 8);
+    assert_eq!(
+        hue_up.status,
+        MenuStatus::Open {
+            category: MenuCategory::PersonalColor,
+            preview: MenuPreview::PersonalColor(8),
+        }
+    );
+    let _ = m.update(&mut p, parked(20));
     let _ = m.update(
         &mut p,
         MenuInput {
-            click: true,
-            ..parked()
+            button_adjust: AdjustDir::Down,
+            ..parked(20)
         },
     );
-    // Holding right pad across 12 ticks must only change HeadlightPreset ONCE (on rising edge).
+    assert_eq!(p.personal_color_hue, 0);
+    let _ = m.update(&mut p, parked(20));
+    let _ = m.update(
+        &mut p,
+        MenuInput {
+            button_adjust: AdjustDir::Down,
+            ..parked(20)
+        },
+    );
+    assert_eq!(p.personal_color_hue, 248);
+
+    // EnableBeep and EnableStatusLeds toggle cleanly with Toggle preview.
+    let _ = step_to(&mut m, &mut p, MenuCategory::EnableBeep);
+    let _ = m.update(&mut p, parked(20));
+    let beep = m.update(
+        &mut p,
+        MenuInput {
+            button_adjust: AdjustDir::Up,
+            ..parked(20)
+        },
+    );
+    assert!(!p.enable_beep);
+    assert_eq!(
+        beep.status,
+        MenuStatus::Open {
+            category: MenuCategory::EnableBeep,
+            preview: MenuPreview::Toggle(false),
+        }
+    );
+
+    let _ = step_to(&mut m, &mut p, MenuCategory::EnableStatusLeds);
+    let _ = m.update(&mut p, parked(20));
+    let leds = m.update(
+        &mut p,
+        MenuInput {
+            button_adjust: AdjustDir::Down,
+            ..parked(20)
+        },
+    );
+    assert!(!p.enable_status_leds);
+    assert_eq!(
+        leds.status,
+        MenuStatus::Open {
+            category: MenuCategory::EnableStatusLeds,
+            preview: MenuPreview::Toggle(false),
+        }
+    );
+}
+
+#[test]
+fn footpad_editing_and_both_pads_behavior() {
+    let mut m = SettingsMenu::new();
+    let mut p = Preferences::defaults();
+    let _ = open_menu(&mut m, &mut p);
+    let _ = step_to(&mut m, &mut p, MenuCategory::StatusBrightness);
+
+    let right = m.update(
+        &mut p,
+        MenuInput {
+            stationary_pads: Some(FootpadState::Right),
+            dt_ms: 20,
+            ..MenuInput::default()
+        },
+    );
+    assert!(right.dirty);
+    assert_eq!(p.status_brightness.get(), 25);
+
+    let both = m.update(
+        &mut p,
+        MenuInput {
+            stationary_pads: Some(FootpadState::Both),
+            dt_ms: 20,
+            ..MenuInput::default()
+        },
+    );
+    assert!(!both.dirty);
+    assert_eq!(p.status_brightness.get(), 25);
+
+    let left = m.update(
+        &mut p,
+        MenuInput {
+            stationary_pads: Some(FootpadState::Left),
+            dt_ms: 20,
+            ..MenuInput::default()
+        },
+    );
+    assert!(left.dirty);
+    assert_eq!(p.status_brightness.get(), 20);
+}
+
+#[test]
+fn preview_flash_expires_after_400_ms() {
+    let mut m = SettingsMenu::new();
+    let mut p = Preferences::defaults();
+    let _ = open_menu(&mut m, &mut p);
+    let _ = step_to(&mut m, &mut p, MenuCategory::BootAnim);
+
+    let during = m.update(&mut p, parked(CATEGORY_FLASH_MS - 1));
+    assert_eq!(
+        during.status,
+        MenuStatus::Open {
+            category: MenuCategory::BootAnim,
+            preview: MenuPreview::CategoryFlash {
+                category: MenuCategory::BootAnim,
+            },
+        }
+    );
+
+    let after = m.update(&mut p, parked(1));
+    assert_eq!(
+        after.status,
+        MenuStatus::Open {
+            category: MenuCategory::BootAnim,
+            preview: MenuPreview::Animation(Effect::Battery),
+        }
+    );
+}
+
+#[test]
+fn anim_repeats_every_600_ms_and_booleans_never_spam_toggle() {
+    let mut m = SettingsMenu::new();
+    let mut p = Preferences::defaults();
+    let _ = open_menu(&mut m, &mut p);
+
+    // DutyAlerts (boolean): holding must only toggle once.
+    let _ = step_to(&mut m, &mut p, MenuCategory::DutyAlerts);
     let mut dirty_count = 0u8;
-    for _ in 0..12 {
+    for _ in 0..20 {
         if m.update(
             &mut p,
             MenuInput {
                 stationary_pads: Some(FootpadState::Right),
-                ..parked()
+                dt_ms: 76,
+                ..MenuInput::default()
             },
         )
         .dirty
@@ -160,36 +390,96 @@ fn held_pad_does_not_spam_boolean_toggles_and_rate_limits_continuous_values() {
     }
     assert_eq!(dirty_count, 1);
 
-    // Advance to StatusBrightness (continuous, repeats every PAD_REPEAT_TICKS).
+    // ShutdownAnim (animation): repeats every 600 ms while held.
+    let _ = m.update(&mut p, parked(20)); // release
+    let _ = step_to(&mut m, &mut p, MenuCategory::ShutdownAnim);
+    p.set_animation(AnimSlot::Shutdown, Effect::Off);
     let _ = m.update(
         &mut p,
         MenuInput {
-            click: true,
-            ..parked()
+            button_adjust: AdjustDir::Up,
+            ..parked(76)
         },
     );
-    let initial = p.status_brightness.get();
-    let mut cont_dirty = 0u8;
-    for _ in 0..(PAD_REPEAT_TICKS + 1) {
+    assert_eq!(p.animation(AnimSlot::Shutdown), Effect::Solid);
+
+    let mut anim_dirty = 0u8;
+    // 8 ticks * 76 ms = 608 ms >= 600 ms -> 1 repeat.
+    for _ in 0..8 {
         if m.update(
             &mut p,
             MenuInput {
-                stationary_pads: Some(FootpadState::Right),
-                ..parked()
+                button_adjust: AdjustDir::Up,
+                ..parked(76)
             },
         )
         .dirty
         {
-            cont_dirty += 1;
+            anim_dirty += 1;
         }
     }
-    // 1 initial edge + 1 repeat after PAD_REPEAT_TICKS ticks.
-    assert_eq!(cont_dirty, 2);
-    assert_eq!(p.status_brightness.get(), initial + 40);
+    assert_eq!(anim_dirty, 1);
+    assert_eq!(p.animation(AnimSlot::Shutdown), Effect::Battery);
 }
 
 #[test]
-fn exact_menu_thresholds_are_preserved() {
-    assert_eq!(MENU_TIMEOUT_TICKS, 197);
-    assert_eq!(PAD_REPEAT_TICKS, 8);
+fn exit_request_unsafe_motion_and_15s_timeout_close_menu() {
+    let mut m = SettingsMenu::new();
+    let mut p = Preferences::defaults();
+
+    // Explicit exit request.
+    let _ = open_menu(&mut m, &mut p);
+    let exit = m.update(
+        &mut p,
+        MenuInput {
+            exit_requested: true,
+            ..parked(20)
+        },
+    );
+    assert_eq!(exit.status, MenuStatus::Closed);
+    assert_eq!(exit.feedback, Some(MenuFeedback::Exit));
+
+    // Unsafe motion / missing stationary pads.
+    let _ = open_menu(&mut m, &mut p);
+    let unsafe_out = m.update(
+        &mut p,
+        MenuInput {
+            stationary_pads: None,
+            dt_ms: 20,
+            ..MenuInput::default()
+        },
+    );
+    assert_eq!(unsafe_out.status, MenuStatus::Closed);
+    assert_eq!(unsafe_out.feedback, Some(MenuFeedback::Exit));
+
+    // 15 s inactivity timeout across 76 ms frames.
+    let _ = open_menu(&mut m, &mut p);
+    let mut out = MenuOutcome::default();
+    let mut elapsed = 0u16;
+    while elapsed < MENU_TIMEOUT_MS {
+        out = m.update(&mut p, parked(76));
+        elapsed = elapsed.saturating_add(76);
+        if out.status == MenuStatus::Closed {
+            break;
+        }
+    }
+    assert_eq!(out.status, MenuStatus::Closed);
+    assert_eq!(out.feedback, Some(MenuFeedback::Exit));
+    assert!(elapsed >= MENU_TIMEOUT_MS);
+}
+
+#[test]
+fn preset_and_effect_cycles_wrap_cleanly() {
+    let mut p = Preferences::defaults();
+    p.headlight_preset = HeadlightPreset::Dim;
+    assert!(adjust(&mut p, MenuCategory::HeadlightPreset, true));
+    assert_eq!(p.headlight_preset, HeadlightPreset::Full);
+    assert!(adjust(&mut p, MenuCategory::HeadlightPreset, false));
+    assert_eq!(p.headlight_preset, HeadlightPreset::Dim);
+
+    p.set_animation(AnimSlot::Shutdown, Effect::PersonalScan);
+    assert!(adjust(&mut p, MenuCategory::ShutdownAnim, true));
+    assert_eq!(p.animation(AnimSlot::Shutdown), Effect::Off);
+    assert!(adjust(&mut p, MenuCategory::ShutdownAnim, false));
+    assert_eq!(p.animation(AnimSlot::Shutdown), Effect::PersonalScan);
 }

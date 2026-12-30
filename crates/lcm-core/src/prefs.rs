@@ -16,6 +16,27 @@ const FLAG_DUTY_ALERTS: u8 = 1 << 3;
 const FLAG_IDLE_TIMEOUT: u8 = 1 << 4;
 const RESERVED_FLAGS_MASK: u8 =
     !(FLAG_BEEP | FLAG_HEADLIGHTS | FLAG_STATUS_LEDS | FLAG_DUTY_ALERTS | FLAG_IDLE_TIMEOUT);
+/// Step size used for continuous config-mode brightness adjustment.
+const BRIGHTNESS_STEP_PCT: u8 = 5;
+
+#[inline(always)]
+const fn step_percent(current: Percent, increment: bool) -> Percent {
+    let raw = current.get();
+    let next = if increment {
+        let sum = raw.saturating_add(BRIGHTNESS_STEP_PCT);
+        if sum > Percent::MAX.get() {
+            Percent::MAX.get()
+        } else {
+            sum
+        }
+    } else {
+        raw.saturating_sub(BRIGHTNESS_STEP_PCT)
+    };
+    match Percent::try_new(next) {
+        Some(percent) => percent,
+        None => current,
+    }
+}
 
 wire_enum! {
     /// Headlight brightness presets in EEPROM order.
@@ -172,6 +193,16 @@ impl Preferences {
         self.animations[usize::from(slot.id())] = effect;
     }
 
+    /// Step manual headlight brightness by 5% within `0..=100%`.
+    pub fn step_headlight_brightness(&mut self, increment: bool) {
+        self.headlight_brightness = step_percent(self.headlight_brightness, increment);
+    }
+
+    /// Step status-bar brightness by 5% within `0..=100%`.
+    pub fn step_status_brightness(&mut self, increment: bool) {
+        self.status_brightness = step_percent(self.status_brightness, increment);
+    }
+
     /// Encode this record into the fixed-size EEPROM wire representation.
     #[must_use]
     pub fn encode(&self) -> [u8; PREFS_BYTES] {
@@ -287,7 +318,7 @@ mod tests {
         let b = p.encode();
         assert_eq!(Preferences::decode(&b), Some(p));
         assert_eq!(Effect::Off.next(), Effect::Solid);
-        assert_eq!(Effect::Classic.next(), Effect::Off);
+        assert_eq!(Effect::PersonalScan.next(), Effect::Off);
     }
 
     #[test]
@@ -316,5 +347,38 @@ mod tests {
         }
         assert_eq!(HeadlightPreset::Full.percent().get(), 100);
         assert_eq!(HeadlightPreset::Full.next().prev(), HeadlightPreset::Full);
+    }
+
+    #[test]
+    fn step_brightness_helpers_move_by_5_and_clamp() {
+        let mut p = Preferences::defaults();
+        assert_eq!(p.headlight_brightness.get(), 100);
+        p.step_headlight_brightness(true);
+        assert_eq!(p.headlight_brightness.get(), 100);
+        p.step_headlight_brightness(false);
+        assert_eq!(p.headlight_brightness.get(), 95);
+        p.headlight_brightness = Percent::try_new(3).unwrap();
+        p.step_headlight_brightness(false);
+        assert_eq!(p.headlight_brightness.get(), 0);
+        p.step_headlight_brightness(false);
+        assert_eq!(p.headlight_brightness.get(), 0);
+        p.headlight_brightness = Percent::try_new(97).unwrap();
+        p.step_headlight_brightness(true);
+        assert_eq!(p.headlight_brightness.get(), 100);
+
+        assert_eq!(p.status_brightness.get(), 20);
+        p.step_status_brightness(true);
+        assert_eq!(p.status_brightness.get(), 25);
+        p.step_status_brightness(false);
+        assert_eq!(p.status_brightness.get(), 20);
+        p.status_brightness = Percent::try_new(2).unwrap();
+        p.step_status_brightness(false);
+        assert_eq!(p.status_brightness.get(), 0);
+        p.status_brightness = Percent::try_new(98).unwrap();
+        p.step_status_brightness(true);
+        assert_eq!(p.status_brightness.get(), 100);
+
+        assert_eq!(PREFS_BYTES, 16);
+        assert_eq!(Preferences::decode(&p.encode()), Some(p));
     }
 }

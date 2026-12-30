@@ -1,7 +1,8 @@
 //! HK32F030M RCC reset-cause inspection and HSI 32 MHz clock initialization.
 
+use super::adc::Adc1;
 use super::mmio::{modify, read, write};
-use super::tim1::Pwm100Hz;
+use super::tim1::{Pwm100Hz, Pwm977Hz};
 use super::time::{self, MillisecondTick};
 use super::usart::Uart1Ready;
 use crate::memory::HSI_TRIM_ADDR;
@@ -71,6 +72,28 @@ impl BootPeripherals {
     pub fn start_pwm(&self) -> Pwm100Hz {
         enable_clocks(AhbClocks::empty(), Apb2Clocks::TIM1);
         Pwm100Hz::init_100hz()
+    }
+
+    /// Enable `TIM1` and initialize app 976.5625 Hz inverted PWM
+    /// (`32 MHz / 32 / 1024`, `PSC = 31`, `ARR = 1023`).
+    ///
+    /// The bootloader already configured 32 MHz HSI. This method only enables
+    /// `TIM1EN` and initializes `TIM1` without touching RCC clock setup.
+    #[must_use]
+    pub fn start_pwm_977hz(&self) -> Pwm977Hz {
+        enable_clocks(AhbClocks::empty(), Apb2Clocks::TIM1);
+        Pwm977Hz::init_977hz()
+    }
+
+    /// Enable `ADC1`, calibrate it at synchronous `PCLK / 4` (8 MHz), and
+    /// return an enabled [`Adc1`] handle.
+    ///
+    /// The bootloader already configured 32 MHz HSI. This method only enables
+    /// `ADCEN` and initializes `ADC1` without touching RCC clock setup.
+    #[must_use]
+    pub fn start_adc1(&self) -> Adc1 {
+        enable_clocks(AhbClocks::empty(), Apb2Clocks::ADC1);
+        Adc1::init()
     }
 }
 

@@ -319,6 +319,39 @@ fn unicorn_bootloader_interrupted_update_every_erase_program_and_manifest_bounda
 }
 
 #[test]
+fn unicorn_adv2_cold_boot_wakes_without_button_press() {
+    let (bootloader, app) = build_adv2_firmware();
+    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package v1");
+    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &app).expect("package v2");
+    let flash = build_flash_image(&bootloader, &app_v1);
+
+    // Production ADV2 (non-bench-ota) cold boot with button released from reset wakes into app.
+    let mut cfg_wake = EmuConfig::adv2_cold_boot();
+    cfg_wake.reset_csr = 0;
+    cfg_wake.hold_ms = 0;
+    let res = run_unicorn(&flash, cfg_wake);
+    assert_app_running_cleanly(&res);
+    assert_eq!(res.erase_count, 0, "cold boot must not erase flash");
+    assert_eq!(res.halfword_writes, 0, "cold boot must not program flash");
+    assert_eq!(res.recovery_requests, 0);
+    assert_eq!(res.ignored_recovery_polls, 0);
+
+    // Holding the button for 4,000 ms from cold boot still enters bootloader OTA recovery.
+    let mut cfg_hold = EmuConfig::adv2_cold_boot();
+    cfg_hold.reset_csr = 0;
+    cfg_hold.hold_ms = 4_000;
+    cfg_hold.allow_flash_writes = true;
+    cfg_hold.sender_image = Some(app_v2);
+    let hold_res = run_unicorn(&flash, cfg_hold);
+    assert_app_running_cleanly(&hold_res);
+    assert_eq!(hold_res.confirms, vec![2, 2, 2]);
+    assert_eq!(
+        verify_app(hold_res.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
+        Some(ImageVersion::try_new(2).unwrap())
+    );
+}
+
+#[test]
 fn unicorn_bootloader_adv2_bench_ota_blank_flash_and_re_ota_without_refloat() {
     let (bootloader, app) = build_adv2_bench_firmware();
     let flash = build_flash_image(&bootloader, &[0xff; APP_SLOT_SIZE]);
@@ -402,7 +435,7 @@ fn unicorn_click_persists_both_preferences_and_reboot_only_programs_changes() {
 
     // Exact v1 records, including the big-endian CRC, independent of the encoder.
     let mut expected = [0xff; EEPROM_BYTES];
-    for (flags, crc, writes) in [(0x1d, [0x44, 0xe5], 32), (0x1f, [0xe4, 0x56], 6)] {
+    for (flags, crc, writes) in [(0x19, [0x15, 0xa2], 32), (0x1f, [0xe4, 0x56], 6)] {
         let result = run_unicorn(
             &flash,
             EmuConfig {

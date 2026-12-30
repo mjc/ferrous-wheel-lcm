@@ -10,7 +10,7 @@ use refloat_protocol::{
     LCM_POLL_HEADER, LcmExtension, LcmPollReply, LcmSample, Relay, encode_lcm_poll_reply,
 };
 use vesc_protocol::comm::COMM_GET_VALUES;
-use vesc_protocol::telemetry::{VALUES_REQUEST_FRAME, encode_imu_roll_pitch};
+use vesc_protocol::telemetry::encode_imu_roll_pitch;
 
 use super::{
     IMU_STALE_MISSES, ImuTracker, TELEMETRY_STALE_MISSES, TelemetryAccess, TelemetryTracker,
@@ -332,9 +332,9 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     assert!(!tracker.allows_enter_ota::<false>());
     assert!(tracker.allows_enter_ota::<true>());
 
-    // Next request switches straight to VESC GET_VALUES.
+    // Next request switches straight to VESC GET_VALUES_SETUP_SELECTIVE.
     let tx = tracker.request(Board::PintV);
-    assert_eq!(tx, VALUES_REQUEST_FRAME);
+    assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     let vesc_ok = vesc_values_payload(3, 0, 0);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
@@ -457,7 +457,7 @@ fn sticky_bench_guard_persists_across_expiry_disabled_errors_and_vesc_until_park
 
     // VESC fallback sample allows manual shutdown when stationary, but never clears bench OTA guard.
     let tx = tracker.request(Board::PintV);
-    assert_eq!(tx, VALUES_REQUEST_FRAME);
+    assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
         ShutdownEvidence::Missing
@@ -468,7 +468,7 @@ fn sticky_bench_guard_persists_across_expiry_disabled_errors_and_vesc_until_park
     // Moving VESC sample (above Motion::Parked threshold) blocks manual shutdown and bench OTA.
     let vesc_moving = vesc_values_payload(0, 150, 0);
     let tx = tracker.request(Board::PintV);
-    assert_eq!(tx, VALUES_REQUEST_FRAME);
+    assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_moving)),
         ShutdownEvidence::Unsafe
@@ -524,7 +524,7 @@ fn sticky_bench_guard_persists_across_expiry_disabled_errors_and_vesc_until_park
     // Entering VESC fallback and receiving a parked VESC sample sets ManualShutdownOnly.
     enter_vesc_fallback(&mut tracker);
     let tx = tracker.request(Board::PintV);
-    assert_eq!(tx, VALUES_REQUEST_FRAME);
+    assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
         ShutdownEvidence::Missing

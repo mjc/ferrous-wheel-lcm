@@ -124,6 +124,12 @@ impl IdleTimer {
         self.ticks
     }
 
+    /// Reset and cancel any running idle countdown while the settings menu is open.
+    #[inline(always)]
+    pub fn pause_for_config(&mut self) {
+        self.ticks = 0;
+    }
+
     /// Advance the idle timer on a scheduled non-telemetry slot (e.g. IMU poll)
     /// using button state and whether the last telemetry poll was fresh and parked.
     ///
@@ -257,6 +263,177 @@ impl Shutdown {
             pressed,
             t.is_some_and(Telemetry::is_safe_parked_for_shutdown),
         )
+    }
+
+    /// Allow an immediate shutdown on a fresh button press while a fault is active.
+    ///
+    /// A button that has not been observed released since boot (or since the hold was
+    /// disarmed) never triggers an immediate kill.
+    pub fn immediate_fault_kill(&mut self, pressed: bool, fault_active: bool) -> bool {
+        if !pressed {
+            self.hold = ShutdownHold::Armed { held_samples: 0 };
+            return false;
+        }
+        if !fault_active {
+            return false;
+        }
+        match self.hold {
+            ShutdownHold::Armed { .. } => true,
+            ShutdownHold::Disarmed => false,
+        }
+    }
+}
+
+/// BMS-wait window after an ADV2 external shutdown request (`LCM_COMMAND_ID = 202`).
+pub const EXTERNAL_SHUTDOWN_WAIT_MS: u16 = 4_000;
+
+/// State of the ADV2 external shutdown animation/recovery window (`Power_Flag = 5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExternalShutdown {
+    /// Normal running state.
+    #[default]
+    Idle,
+    /// Waiting up to [`EXTERNAL_SHUTDOWN_WAIT_MS`] for the BMS to cut power without dropping `PA2`.
+    Waiting {
+        /// Elapsed milliseconds since entering the BMS-wait window.
+        elapsed_ms: u16,
+    },
+}
+
+impl ExternalShutdown {
+    /// Create a fresh tracker in [`ExternalShutdown::Idle`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::Idle
+    }
+
+    /// Enter the BMS-wait shutdown window when ADV2 receives `[36, 202, 0, 1]`.
+    ///
+    /// Idempotent while already waiting so repeated frames cannot prevent recovery.
+    pub fn trigger(&mut self) {
+        if let Self::Idle = self {
+            *self = Self::Waiting { elapsed_ms: 0 };
+        }
+    }
+
+    /// Whether the external shutdown animation/chirp window is active.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Waiting { .. } => true,
+        }
+    }
+
+    /// Elapsed milliseconds in the current BMS-wait window, or `0` when idle.
+    #[inline(always)]
+    #[must_use]
+    pub const fn elapsed_ms(self) -> u16 {
+        match self {
+            Self::Idle => 0,
+            Self::Waiting { elapsed_ms } => elapsed_ms,
+        }
+    }
+
+    /// Cancel an active wait window immediately and return to [`ExternalShutdown::Idle`].
+    #[inline(always)]
+    pub fn cancel(&mut self) {
+        *self = Self::Idle;
+    }
+
+    /// Advance the BMS-wait window by `dt_ms` without dropping `PA2`.
+    ///
+    /// Returns `true` while still waiting (render shutdown animation/chirp), or `false`
+    /// when idle or after recovering back to normal running state at [`EXTERNAL_SHUTDOWN_WAIT_MS`].
+    pub fn tick_ms(&mut self, dt_ms: u16) -> bool {
+        match *self {
+            Self::Idle => false,
+            Self::Waiting { elapsed_ms } => {
+                let next = elapsed_ms.saturating_add(dt_ms);
+                if next >= EXTERNAL_SHUTDOWN_WAIT_MS {
+                    *self = Self::Idle;
+                    false
+                } else {
+                    *self = Self::Waiting { elapsed_ms: next };
+                    true
+                }
+            }
+        }
+    }
+}
+
+/// Consecutive missed polls after the VESC has been alive before raising a comm-timeout fault.
+pub const COMM_TIMEOUT_MISSES: u8 = 5;
+
+/// Tracks VESC communication health for ALCM comm-timeout faults and dead-VESC boot silence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommHealth {
+    vesc_ever_alive: bool,
+    consecutive_misses: u8,
+    silent_since_boot_ms: u32,
+}
+
+impl CommHealth {
+    /// Create a fresh tracker before any valid VESC reply has been received.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            vesc_ever_alive: false,
+            consecutive_misses: 0,
+            silent_since_boot_ms: 0,
+        }
+    }
+
+    /// Record a valid VESC reply, marking the VESC alive and clearing any comm-timeout fault.
+    #[inline(always)]
+    pub fn record_reply(&mut self) {
+        self.vesc_ever_alive = true;
+        self.consecutive_misses = 0;
+    }
+
+    /// Record a missed VESC poll, saturating at `u8::MAX`.
+    #[inline(always)]
+    pub fn record_miss(&mut self) {
+        self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+    }
+
+    /// Advance boot-silence time by `dt_ms` while no valid VESC reply has ever arrived.
+    #[inline(always)]
+    pub fn tick_ms(&mut self, dt_ms: u32) {
+        if !self.vesc_ever_alive {
+            self.silent_since_boot_ms = self.silent_since_boot_ms.saturating_add(dt_ms);
+        }
+    }
+
+    /// Whether at least one valid VESC reply has been observed since boot.
+    #[inline(always)]
+    #[must_use]
+    pub const fn vesc_ever_alive(self) -> bool {
+        self.vesc_ever_alive
+    }
+
+    /// Consecutive missed polls since the last valid reply (or boot).
+    #[inline(always)]
+    #[must_use]
+    pub const fn consecutive_misses(self) -> u8 {
+        self.consecutive_misses
+    }
+
+    /// Milliseconds elapsed since boot with no valid VESC reply (freezes once alive).
+    #[inline(always)]
+    #[must_use]
+    pub const fn silent_since_boot_ms(self) -> u32 {
+        self.silent_since_boot_ms
+    }
+
+    /// Whether a VESC comm-timeout fault is active (`vesc_ever_alive` and `>= 5` misses).
+    #[inline(always)]
+    #[must_use]
+    pub const fn comm_timeout_fault(self) -> bool {
+        self.vesc_ever_alive && self.consecutive_misses >= COMM_TIMEOUT_MISSES
     }
 }
 

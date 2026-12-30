@@ -1,11 +1,13 @@
 //! Wire fixtures use the stock Refloat poll layout and independent CRC-16/XMODEM values.
 use lcm_core::{
-    Board, Error, FootpadState, LcmBrightness, Link, MAX_FRAME, Motion, Reply, Source, decode,
-    encode_charge,
+    Board, Error, FootpadState, LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS, LCM_COMMAND_ID,
+    LcmBrightness, Link, MAX_FRAME, Motion, Percent, RefloatState, Reply, Source,
+    VALUES_SETUP_SELECTIVE_MASK, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, decode,
+    decode_values_selective, encode_charge, is_external_shutdown_payload,
 };
 use refloat_protocol::{LCM_POLL_HEADER, encode_lcm_poll_frame};
 use std::num::NonZeroU8;
-use vesc_protocol::comm::COMM_GET_VALUES;
+use vesc_protocol::comm::{COMM_CUSTOM_APP_DATA, COMM_GET_VALUES, COMM_GET_VALUES_SETUP_SELECTIVE};
 use vesc_protocol::telemetry::{IMU_ROLL_PITCH_REQUEST_FRAME, VALUES_REQUEST_FRAME};
 
 const RUN: [u8; 20] = [
@@ -96,6 +98,7 @@ fn all_profiles_poll_with_their_exact_identity_without_a_tx_buffer() {
         (Board::AdvP42a, "ADV"),
         (Board::AdvDg40, "ADV"),
         (Board::Adv2, "ADV2"),
+        (Board::Atom, "Atom"),
     ] {
         let mut link = Link::default();
         let mut payload = LCM_POLL_HEADER.to_vec();
@@ -117,7 +120,10 @@ fn detect_external_mode_and_reprobe_after_fallback() {
     link.receive(&RUN).unwrap().unwrap();
     assert_eq!(link.request(Board::PintV), DISABLED);
     assert_eq!(link.receive(&DISABLED), Ok(None));
-    assert_eq!(link.request(Board::PintV), VALUES_REQUEST_FRAME);
+    assert_eq!(
+        link.request(Board::PintV),
+        VALUES_SETUP_SELECTIVE_REQUEST_FRAME
+    );
     assert!(link.receive(&RUN).is_err());
     assert!((0..50).any(|_| link.request(Board::PintV) == id));
     assert!(link.receive(&RUN).unwrap().is_some());
@@ -128,7 +134,7 @@ fn detect_external_mode_and_reprobe_after_fallback() {
 fn no_reply_eventually_polls_vesc_and_rejects_late_replies() {
     let mut link = Link::default();
     assert!(link.receive(&RUN).is_err());
-    assert!((0..10).any(|_| link.request(Board::PintV) == VALUES_REQUEST_FRAME));
+    assert!((0..10).any(|_| link.request(Board::PintV) == VALUES_SETUP_SELECTIVE_REQUEST_FRAME));
     let mut p = [0; 74];
     p[0] = COMM_GET_VALUES;
     p[9..13].copy_from_slice(&(-230i32).to_be_bytes());
@@ -138,6 +144,7 @@ fn no_reply_eventually_polls_vesc_and_rejects_late_replies() {
     p[53] = 8;
     assert!(decode(&frame(&p[..28])).is_err());
     let t = link.receive(&frame(&p)).unwrap().unwrap();
+    assert_eq!(link.last_vesc_battery_pct(), None);
     assert_eq!(t.source, Source::Vesc);
     assert_eq!(
         t.motion,
@@ -170,6 +177,10 @@ fn charge_notification_uses_magic_and_tenths() {
 fn sdk_request_frames_match_golden_bytes() {
     assert_eq!(VALUES_REQUEST_FRAME, [2, 1, 4, 64, 132, 3]);
     assert_eq!(
+        VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
+        [2, 5, 51, 0, 1, 1, 184, 192, 238, 3]
+    );
+    assert_eq!(
         IMU_ROLL_PITCH_REQUEST_FRAME,
         [2, 3, 65, 0, 3, 0x1a, 0xfe, 3]
     );
@@ -178,6 +189,12 @@ fn sdk_request_frames_match_golden_bytes() {
         encode_lcm_poll_frame::<20>(b"PintV_0_1_0\0"),
         [
             2, 15, 36, 101, 24, 80, 105, 110, 116, 86, 95, 48, 95, 49, 95, 48, 0, 73, 242, 3,
+        ]
+    );
+    assert_eq!(
+        encode_lcm_poll_frame::<19>(b"Atom_0_1_0\0"),
+        [
+            2, 14, 36, 101, 24, 65, 116, 111, 109, 95, 48, 95, 49, 95, 48, 0, 60, 111, 3,
         ]
     );
 }
@@ -191,12 +208,15 @@ fn boards_use_distinct_pack_curves() {
         (Board::AdvP42a, 600, 840),
         (Board::AdvDg40, 600, 840),
         (Board::Adv2, 600, 840),
+        (Board::Atom, 594, 924),
     ] {
         assert_eq!(board.battery(empty), 0);
         assert_eq!(board.battery(full), 100);
-        assert!((0..900).all(|v| board.battery(v) <= board.battery(v + 1)));
+        assert!((0..950).all(|v| board.battery(v) <= board.battery(v + 1)));
     }
     assert_ne!(Board::AdvP42a.battery(700), Board::AdvDg40.battery(700));
+    assert_eq!(Board::Atom.battery(660), 10);
+    assert!(Board::Atom.battery(665) > 10);
 }
 
 #[test]
@@ -212,6 +232,9 @@ fn battery_curves_match_reference_division_exactly() {
     ];
     const S50S: [u32; 11] = [
         3000, 3160, 3375, 3520, 3640, 3735, 3820, 3900, 4040, 4075, 4200,
+    ];
+    const RS50: [u32; 11] = [
+        2700, 2989, 3198, 3388, 3532, 3672, 3790, 3888, 4002, 4055, 4200,
     ];
     let reference = |series: u32, curve: &[u32; 11], decivolts: u16| -> u8 {
         let mv = u32::from(decivolts) * 100 / series;
@@ -230,6 +253,7 @@ fn battery_curves_match_reference_division_exactly() {
         (Board::AdvP42a, 20, &P42A),
         (Board::AdvDg40, 20, &DG40),
         (Board::Adv2, 20, &S50S),
+        (Board::Atom, 22, &RS50),
     ] {
         for dv in 0..=1000 {
             assert_eq!(
@@ -237,8 +261,27 @@ fn battery_curves_match_reference_division_exactly() {
                 reference(series, curve, dv),
                 "mismatch for {board:?} at {dv} dV"
             );
+            assert_eq!(
+                board.battery_curve().percent(dv),
+                reference(series, curve, dv),
+                "curve mismatch for {board:?} at {dv} dV"
+            );
+            assert_eq!(
+                board.cell_mv(dv),
+                u32::from(dv) * 100 / series,
+                "cell_mv mismatch for {board:?} at {dv} dV"
+            );
         }
         assert_eq!(board.battery(u16::MAX), 100);
+    }
+    for dv in 0..=u16::MAX {
+        let expected = u32::from(dv) * 100 / 22;
+        assert_eq!(Board::Atom.cell_mv(dv), expected, "22S mismatch at {dv} dV");
+        assert_eq!(
+            Board::Atom.battery_curve().cell_mv(dv),
+            expected,
+            "22S curve mismatch at {dv} dV"
+        );
     }
 }
 
@@ -419,7 +462,7 @@ fn receive_parked_matches_full_receive_validation_and_fallback() {
 fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
     let mut link = Link::default();
     let identity = link.request(Board::PintV);
-    assert_ne!(identity, &VALUES_REQUEST_FRAME);
+    assert_ne!(identity, &VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_ne!(identity, &DISABLED);
     for _ in 0..2 {
         assert_eq!(link.request(Board::PintV), identity);
@@ -432,7 +475,7 @@ fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
     for slot in 0..49 {
         assert_eq!(
             link.request(Board::PintV),
-            VALUES_REQUEST_FRAME,
+            VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
             "fallback slot {slot}"
         );
         // A late disabled reply must not consume the VESC request or restart fallback.
@@ -451,7 +494,177 @@ fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
     for _ in 0..3 {
         assert_eq!(link.request(Board::PintV), DISABLED);
     }
-    assert_eq!(link.request(Board::PintV), VALUES_REQUEST_FRAME);
+    assert_eq!(
+        link.request(Board::PintV),
+        VALUES_SETUP_SELECTIVE_REQUEST_FRAME
+    );
+}
+
+#[test]
+fn values_setup_selective_roundtrip_and_link_battery_pct() {
+    let make = |mask: u32, curr_in: i32, duty: i16, erpm: i32, dv: i16, batt: i16, fault: u8| {
+        let mut p = [0u8; 20];
+        p[0] = COMM_GET_VALUES_SETUP_SELECTIVE;
+        p[1..5].copy_from_slice(&mask.to_be_bytes());
+        p[5..9].copy_from_slice(&curr_in.to_be_bytes());
+        p[9..11].copy_from_slice(&duty.to_be_bytes());
+        p[11..15].copy_from_slice(&erpm.to_be_bytes());
+        p[15..17].copy_from_slice(&dv.to_be_bytes());
+        p[17..19].copy_from_slice(&batt.to_be_bytes());
+        p[19] = fault;
+        p
+    };
+
+    let riding = make(
+        VALUES_SETUP_SELECTIVE_MASK,
+        -230,
+        -875,
+        -72_000,
+        621,
+        735,
+        8,
+    );
+    let (sample, pct) = decode_values_selective(&riding).unwrap();
+    assert_eq!(sample.source, Source::Vesc);
+    assert_eq!(
+        sample.motion,
+        Motion::Riding {
+            duty: 87,
+            inverted: false
+        }
+    );
+    assert_eq!(
+        (
+            sample.erpm,
+            sample.input_current.as_centiamps(),
+            sample.decivolts.get(),
+            sample.fault
+        ),
+        (-72_000, -230, 621, NonZeroU8::new(8))
+    );
+    assert_eq!(pct, Percent::try_new(73));
+    assert_eq!(decode(&frame(&riding)), Ok(Reply::Sample(sample)));
+
+    // Trailing extension bytes (e.g. optional controller ID) are ignored.
+    let mut with_tail = riding.to_vec();
+    with_tail.push(42);
+    assert_eq!(decode_values_selective(&with_tail), Ok((sample, pct)));
+
+    // Reject invalid command, mask, length, duty, and voltage.
+    assert_eq!(decode_values_selective(&riding[..19]), Err(Error::Payload));
+    let mut wrong_cmd = riding;
+    wrong_cmd[0] = COMM_GET_VALUES;
+    assert_eq!(decode_values_selective(&wrong_cmd), Err(Error::Payload));
+    assert_eq!(
+        decode_values_selective(&make(0x0000_01b8, 0, 0, 0, 600, 500, 0)),
+        Err(Error::Payload)
+    );
+    assert_eq!(
+        decode_values_selective(&make(VALUES_SETUP_SELECTIVE_MASK, 0, 1001, 0, 600, 500, 0)),
+        Err(Error::Payload)
+    );
+    assert_eq!(
+        decode_values_selective(&make(VALUES_SETUP_SELECTIVE_MASK, 0, -1001, 0, 600, 500, 0)),
+        Err(Error::Payload)
+    );
+    assert_eq!(
+        decode_values_selective(&make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 0, 500, 0)),
+        Err(Error::Payload)
+    );
+    assert_eq!(
+        decode_values_selective(&make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, -1, 500, 0)),
+        Err(Error::Payload)
+    );
+
+    // Out-of-range battery_level yields None without rejecting telemetry.
+    assert_eq!(
+        decode_values_selective(&make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 600, -1, 0))
+            .unwrap()
+            .1,
+        None
+    );
+    assert_eq!(
+        decode_values_selective(&make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 600, 1001, 0))
+            .unwrap()
+            .1,
+        None
+    );
+
+    // Link tracks last_vesc_battery_pct across selective, cmd 4, and Refloat replies.
+    let mut link = Link::default();
+    assert_eq!(link.last_vesc_battery_pct(), None);
+    for _ in 0..4 {
+        let _ = link.request(Board::Atom);
+    }
+    assert!(link.receive(&frame(&riding)).unwrap().is_some());
+    assert_eq!(link.last_vesc_battery_pct(), Percent::try_new(73));
+
+    // Unexpected reply leaves cached battery percentage untouched.
+    assert_eq!(link.receive(&frame(&riding)), Err(Error::Unexpected));
+    assert_eq!(link.last_vesc_battery_pct(), Percent::try_new(73));
+
+    assert_eq!(
+        link.request(Board::Atom),
+        VALUES_SETUP_SELECTIVE_REQUEST_FRAME
+    );
+    let zero_pct = make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 600, 0, 0);
+    let parked = link.receive(&frame(&zero_pct)).unwrap().unwrap();
+    assert!(parked.is_stationary_vesc_for_shutdown());
+    assert_eq!(link.last_vesc_battery_pct(), Percent::try_new(0));
+
+    assert_eq!(
+        link.request(Board::Atom),
+        VALUES_SETUP_SELECTIVE_REQUEST_FRAME
+    );
+    let full_pct = make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 840, 1000, 0);
+    assert!(link.receive(&frame(&full_pct)).unwrap().is_some());
+    assert_eq!(link.last_vesc_battery_pct(), Some(Percent::MAX));
+
+    assert_eq!(
+        link.request(Board::Atom),
+        VALUES_SETUP_SELECTIVE_REQUEST_FRAME
+    );
+    let bad_pct = make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 840, 1001, 0);
+    assert!(link.receive(&frame(&bad_pct)).unwrap().is_some());
+    assert_eq!(link.last_vesc_battery_pct(), None);
+}
+
+#[test]
+fn external_shutdown_payload_and_flywheel_flag() {
+    assert!(is_external_shutdown_payload(&[36, 202, 0, 1]));
+    assert!(is_external_shutdown_payload(&[
+        COMM_CUSTOM_APP_DATA,
+        LCM_COMMAND_ID,
+        LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS,
+        1
+    ]));
+    for bad in [
+        &[][..],
+        &[36, 202, 0],
+        &[36, 202, 0, 0],
+        &[36, 202, 1, 1],
+        &[36, 201, 0, 1],
+        &[35, 202, 0, 1],
+        &[36, 202, 0, 1, 0],
+    ] {
+        assert!(
+            !is_external_shutdown_payload(bad),
+            "unexpected match: {bad:?}"
+        );
+    }
+
+    let mut flywheel_body = RUN[2..17].to_vec();
+    flywheel_body[3] = RefloatState::RunningFlywheel.as_u8();
+    let Ok(Reply::Sample(flywheel)) = decode(&frame(&flywheel_body)) else {
+        panic!("expected flywheel telemetry");
+    };
+    assert!(flywheel.is_flywheel());
+    assert!(!flywheel.is_safe_parked_for_shutdown());
+
+    let Ok(Reply::Sample(running)) = decode(&RUN) else {
+        panic!("expected running telemetry");
+    };
+    assert!(!running.is_flywheel());
 }
 
 #[test]

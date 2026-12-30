@@ -45,6 +45,8 @@ mod target {
 
     const MAINTENANCE_POLLS: u32 = 600;
     const BENCH_POLLS: u32 = 20;
+    #[cfg(all(feature = "adv2", not(feature = "bench-ota")))]
+    const COLD_BOOT_WAIT_MS: u32 = 500;
     const HOLD_MS: u32 = 4_000;
     const RELEASE_WAIT_MS: u32 = 10_000;
     const CLOCK_WAIT_LIMIT: u32 = 100_000;
@@ -943,6 +945,16 @@ mod target {
 
         #[cfg(not(feature = "bench-ota"))]
         if reset_flags.is_cold_boot() {
+            // ADV2 wakes unconditionally on BMS/charger power after a 500 ms settle window;
+            // non-ADV2 profiles wait for a button press before latching PA2.
+            #[cfg(feature = "adv2")]
+            {
+                let mut wait = 0u32;
+                while !button_pressed() && wait < COLD_BOOT_WAIT_MS {
+                    wait += u32::from(periph.tick.tick());
+                }
+            }
+            #[cfg(not(feature = "adv2"))]
             while !button_pressed() {}
         }
 

@@ -35,6 +35,8 @@ mod target {
         Board::AdvDg40,
         #[cfg(feature = "adv2")]
         Board::Adv2,
+        #[cfg(feature = "atom")]
+        Board::Atom,
     ];
     const BOARD: Board = match SELECTED {
         &[board] => board,

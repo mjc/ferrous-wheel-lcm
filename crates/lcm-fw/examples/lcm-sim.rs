@@ -397,7 +397,8 @@ Commands:
             self.last_link_note = None;
             let req_body = parse_short_frame(request)?;
             let is_refloat_poll = req_body.starts_with(&LCM_POLL_HEADER);
-            let is_vesc_values = request == VALUES_REQUEST_FRAME;
+            let is_vesc_values = request == VALUES_REQUEST_FRAME
+                || request == lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME;
 
             match self.source {
                 TelemetrySource::Standby => None,
@@ -844,6 +845,7 @@ Commands:
             Board::PintV | Board::Xrv => 610,
             Board::Gtv => 740,
             Board::AdvP42a | Board::AdvDg40 | Board::Adv2 => 820,
+            Board::Atom => 900,
         }
     }
 
@@ -878,6 +880,16 @@ Commands:
                 (680, 13),
                 (655, 7),
                 (615, 3),
+            ],
+            Board::Atom => &[
+                (920, 100),
+                (885, 85),
+                (850, 66),
+                (815, 46),
+                (780, 25),
+                (745, 13),
+                (710, 7),
+                (650, 3),
             ],
         }
     }

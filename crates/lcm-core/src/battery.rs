@@ -32,7 +32,7 @@ pub struct BatteryEstimator {
     filtered_dv: Option<u16>,
 }
 
-const MAX_SAG_CURRENT_CA: u32 = 5_000;
+const MAX_SAG_CURRENT_CA: u32 = 20_000;
 const R_180_MOHM: MilliohmResistance = MilliohmResistance::from_milliohms(180);
 const R_220_MOHM: MilliohmResistance = MilliohmResistance::from_milliohms(220);
 const R_240_MOHM: MilliohmResistance = MilliohmResistance::from_milliohms(240);
@@ -47,7 +47,7 @@ const fn u16_to_u32(v: u16) -> u32 {
 #[must_use]
 pub const fn pack_resistance(board: Board) -> MilliohmResistance {
     match board {
-        Board::PintV | Board::Xrv | Board::Adv2 => R_180_MOHM,
+        Board::PintV | Board::Xrv | Board::Adv2 | Board::Atom => R_180_MOHM,
         Board::Gtv => R_220_MOHM,
         Board::AdvP42a => R_240_MOHM,
         Board::AdvDg40 => R_260_MOHM,
@@ -57,9 +57,9 @@ pub const fn pack_resistance(board: Board) -> MilliohmResistance {
 #[inline]
 const fn sag_drop_dv(board: Board, current: CentiampCurrent) -> DecivoltVoltage {
     // Compile-time reduced ratios (`9/500`, `11/500`, `3/125`, `13/500`) stay
-    // well below 150 dV at 50 A while avoiding the general `u32 / 10_000` path.
+    // well below 520 dV at 200 A while avoiding the general `u32 / 10_000` path.
     match board {
-        Board::PintV | Board::Xrv | Board::Adv2 => current
+        Board::PintV | Board::Xrv | Board::Adv2 | Board::Atom => current
             .voltage_drop_floor::<{ u16_to_u32(R_180_MOHM.as_milliohms()) }, MAX_SAG_CURRENT_CA>(),
         Board::Gtv => current
             .voltage_drop_floor::<{ u16_to_u32(R_220_MOHM.as_milliohms()) }, MAX_SAG_CURRENT_CA>(),
@@ -96,6 +96,23 @@ impl BatteryEstimator {
         decivolts: Decivolts,
         input_current: CentiampCurrent,
     ) -> BatteryEstimate {
+        self.update_with_fallback(board, decivolts, input_current, None)
+    }
+
+    /// Update from terminal pack voltage, signed battery current (centiamps),
+    /// and an optional VESC-reported battery percentage (`COMM_GET_VALUES_SETUP_SELECTIVE`).
+    ///
+    /// Always advances the EMA-filtered compensated voltage so fallback
+    /// transitions stay smooth. When `vesc_pct` is `Some`, uses it for the
+    /// returned percentage and alert state; otherwise falls back to `board`'s
+    /// voltage curve.
+    pub fn update_with_fallback(
+        &mut self,
+        board: Board,
+        decivolts: Decivolts,
+        input_current: CentiampCurrent,
+        vesc_pct: Option<Percent>,
+    ) -> BatteryEstimate {
         let drop = sag_drop_dv(board, input_current);
         let compensated = decivolts
             .as_decivolt_voltage()
@@ -108,16 +125,19 @@ impl BatteryEstimator {
             Some(prev) => ema_step(prev, compensated),
         };
         self.filtered_dv = Some(filtered_dv);
-        let pct = board.battery(filtered_dv);
-        let alert = if pct <= 5 {
+        let percent = match vesc_pct {
+            Some(pct) => pct,
+            None => Percent::try_new(board.battery(filtered_dv)).unwrap_or(Percent::MAX),
+        };
+        let alert = if percent.get() <= 5 {
             BatteryAlert::Critical
-        } else if pct <= 20 {
+        } else if percent.get() <= 20 {
             BatteryAlert::Low
         } else {
             BatteryAlert::Normal
         };
         BatteryEstimate {
-            percent: Percent::try_new(pct).unwrap_or(Percent::MAX),
+            percent,
             filtered_dv,
             alert,
         }
@@ -149,26 +169,56 @@ mod tests {
         assert_eq!(pack_resistance(Board::AdvP42a).as_milliohms(), 240);
         assert_eq!(pack_resistance(Board::AdvDg40).as_milliohms(), 260);
         assert_eq!(pack_resistance(Board::Adv2).as_milliohms(), 180);
+        assert_eq!(pack_resistance(Board::Atom).as_milliohms(), 180);
 
         let discharge_50a = BatteryEstimator::default()
             .update(Board::AdvDg40, dv(600), ca(5_000))
+            .filtered_dv;
+        let discharge_200a = BatteryEstimator::default()
+            .update(Board::AdvDg40, dv(600), ca(20_000))
             .filtered_dv;
         let discharge_clamped = BatteryEstimator::default()
             .update(Board::AdvDg40, dv(600), ca(i32::MAX))
             .filtered_dv;
         assert_eq!(discharge_50a, 730);
-        assert_eq!(discharge_clamped, 730);
+        assert_eq!(discharge_200a, 1_120);
+        assert_eq!(discharge_clamped, 1_120);
 
         let regen_clamped = BatteryEstimator::default()
             .update(Board::AdvDg40, dv(600), ca(i32::MIN))
             .filtered_dv;
-        assert_eq!(regen_clamped, 470);
+        assert_eq!(regen_clamped, 80);
         assert_eq!(
             BatteryEstimator::default()
                 .update(Board::AdvDg40, dv(10), ca(i32::MIN))
                 .filtered_dv,
             0
         );
+    }
+
+    #[test]
+    fn update_with_fallback_prefers_vesc_percent_and_keeps_filtering() {
+        let mut with_vesc = BatteryEstimator::default();
+        let mut curve_only = BatteryEstimator::default();
+        let pct_15 = Percent::try_new(15).unwrap();
+
+        let est = with_vesc.update_with_fallback(Board::PintV, dv(600), ca(1_000), Some(pct_15));
+        let expected_curve = curve_only.update(Board::PintV, dv(600), ca(1_000));
+        assert_eq!(est.percent, pct_15);
+        assert_eq!(est.alert, BatteryAlert::Low);
+        assert_eq!(est.filtered_dv, expected_curve.filtered_dv);
+
+        let back_to_curve = with_vesc.update_with_fallback(Board::PintV, dv(600), ca(1_000), None);
+        let expected_next = curve_only.update(Board::PintV, dv(600), ca(1_000));
+        assert_eq!(back_to_curve, expected_next);
+
+        let critical = with_vesc.update_with_fallback(
+            Board::PintV,
+            dv(600),
+            CentiampCurrent::ZERO,
+            Some(Percent::try_new(5).unwrap()),
+        );
+        assert_eq!(critical.alert, BatteryAlert::Critical);
     }
     #[test]
     fn alert_thresholds_follow_filtered_state_of_charge() {

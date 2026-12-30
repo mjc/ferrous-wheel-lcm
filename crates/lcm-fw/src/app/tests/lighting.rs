@@ -170,7 +170,7 @@ fn status_bar_uses_battery_estimator_instead_of_raw_voltage() {
     let mut ride_prefs = prefs;
     ride_prefs.set_animation(AnimSlot::Ride, Effect::Battery);
     let mut sag_lighting = super::super::lighting::Lighting::new();
-    sag_lighting.observe_sample(Board::PintV, sagged);
+    sag_lighting.observe_sample(Board::PintV, sagged, None);
     sag_lighting.render(
         &mut p,
         super::super::lighting::LightingInput {
@@ -178,10 +178,15 @@ fn status_bar_uses_battery_estimator_instead_of_raw_voltage() {
             prefs: &ride_prefs,
             mode: IdleMode::Active,
             menu_status: MenuStatus::Closed,
+            charge_state: super::super::trackers::ChargeState::None,
+            external_shutdown: false,
+            comm_timeout_fault: false,
             safe: false,
             imu_lifted: false,
             imu_rolled_on_side: false,
-            tick: 2,
+            roll_negative: false,
+            phase: 2,
+            dt_ms: 76,
         },
     );
     let compensated = lcm_core::battery::BatteryEstimator::default()
@@ -285,6 +290,6 @@ fn expired_headlights_restart_from_dark_in_either_direction() {
                 break;
             }
         }
-        assert_eq!(p.lights.signed_percent(), if erpm < 0 { -8 } else { 8 });
+        assert_eq!(p.lights.signed_percent(), if erpm < 0 { -2 } else { 2 });
     }
 }

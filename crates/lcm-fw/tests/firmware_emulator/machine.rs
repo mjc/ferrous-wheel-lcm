@@ -63,11 +63,11 @@ impl EmuConfig {
             cut: None,
             stop_after_refloat_polls: Some(8),
             inject_enter_ota_at_poll: None,
-            adc_charge_raw: 0,
-            adc_batt_raw: 3_200,
+            adc_charge_raw: 4_095,
+            adc_batt_raw: 0,
             iwdg_already_armed: false,
             stop_on_iwdg_expire: false,
-            max_insns: 40_000_000,
+            max_insns: 80_000_000,
         }
     }
 
@@ -92,6 +92,9 @@ struct EmuState {
     grb: Vec<u8>,
     bit_count: usize,
     ticks: u32,
+    sim_ms: u32,
+    last_poll_ms: Option<u32>,
+    poll_periods_ms: Vec<u32>,
     in_app: bool,
     bootloader_min_sp: u64,
     app_min_sp: u64,
@@ -122,6 +125,7 @@ struct EmuState {
     headlight_cleared: bool,
     headlight_enables: usize,
     ws2812_writes: usize,
+    ws2812_during_uart: usize,
     app_led_on_writes: usize,
     power_latched: bool,
     power_off_seen: bool,
@@ -213,6 +217,7 @@ pub(super) struct EmuResult {
     pub(super) iwdg_initial_reload_seen: bool,
     pub(super) app_iwdg_pets: usize,
     pub(super) periods_ms: Vec<u32>,
+    pub(super) poll_periods_ms: Vec<u32>,
     pub(super) power_off_iwdg_pets: usize,
     pub(super) power_latched: bool,
     pub(super) power_off_seen: bool,
@@ -226,6 +231,7 @@ pub(super) struct EmuResult {
     pub(super) tim1_ccr2_values: Vec<u32>,
     pub(super) headlight_enables: usize,
     pub(super) ws2812_writes: usize,
+    pub(super) ws2812_during_uart: usize,
     pub(super) grb: Vec<u8>,
     pub(super) app_led_on_writes: usize,
     pub(super) adc_reads: usize,
@@ -290,6 +296,9 @@ fn wrpr_allows_page(wrpr: u32, addr: u64) -> bool {
 fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState>, countflag: bool) -> bool {
     let st = uc.get_data_mut();
     st.ticks += 1;
+    if countflag {
+        st.sim_ms += 1;
+    }
     if countflag && st.iwdg_enabled {
         if st.iwdg_ticks_remaining == 0 {
             if st.stop_on_iwdg_expire {
@@ -333,6 +342,9 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         grb: Vec::new(),
         bit_count: 0,
         ticks: 0,
+        sim_ms: 0,
+        last_poll_ms: None,
+        poll_periods_ms: Vec::new(),
         in_app: false,
         bootloader_min_sp: u64::from(sp),
         app_min_sp: u64::from(INITIAL_MSP),
@@ -361,6 +373,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         headlight_cleared: false,
         headlight_enables: 0,
         ws2812_writes: 0,
+        ws2812_during_uart: 0,
         app_led_on_writes: 0,
         power_latched: false,
         power_off_seen: false,
@@ -835,6 +848,9 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             }
                         } else if port == GPIOD_BASE && in_app && set_mask & PD4_BIT != 0 {
                             let st = uc.get_data_mut();
+                            if st.rdr.is_some() || !st.rx.is_empty() || !st.tx.is_empty() {
+                                st.ws2812_during_uart += 1;
+                            }
                             st.high_writes += 1;
                             st.ws2812_writes += 1;
                         }
@@ -1374,6 +1390,9 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             format!("Refloat poll sent outside app: pc={pc_now:#x}"),
                         );
                     }
+                    if let Some(prev) = st.last_poll_ms.replace(st.sim_ms) {
+                        st.poll_periods_ms.push(st.sim_ms - prev);
+                    }
                     st.refloat_polls += 1;
                     if st.inject_enter_ota_at_poll == Some(st.refloat_polls) {
                         st.queue_rx_bytes(&ENTER_OTA_FRAME);
@@ -1421,6 +1440,9 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                     }
                 } else {
                     // Valid app VESC frames (charging report, IMU poll).
+                    if in_app && let Some(prev) = st.last_poll_ms.replace(st.sim_ms) {
+                        st.poll_periods_ms.push(st.sim_ms - prev);
+                    }
                     st.other_vesc_frames += 1;
                 }
             }
@@ -1500,6 +1522,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         iwdg_initial_reload_seen: st.iwdg_initial_reload_seen,
         app_iwdg_pets: st.app_iwdg_pets,
         periods_ms: st.periods_ms.clone(),
+        poll_periods_ms: st.poll_periods_ms.clone(),
         power_off_iwdg_pets: st.power_off_iwdg_pets,
         power_latched: st.power_latched,
         power_off_seen: st.power_off_seen,
@@ -1513,6 +1536,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         tim1_ccr2_values: st.tim1_ccr2_values.clone(),
         headlight_enables: st.headlight_enables,
         ws2812_writes: st.ws2812_writes,
+        ws2812_during_uart: st.ws2812_during_uart,
         grb: st.grb.clone(),
         app_led_on_writes: st.app_led_on_writes,
         adc_reads: st.adc_reads,
@@ -1559,13 +1583,16 @@ pub(super) fn assert_app_running_cleanly(res: &EmuResult) {
         res.rcc_apb2enr & rcc::APB2ENR_TIM1 == rcc::APB2ENR_TIM1,
         "app must enable TIM1 clock in RCC_APB2ENR"
     );
+    assert!(
+        res.rcc_apb2enr & rcc::APB2ENR_ADC1 == rcc::APB2ENR_ADC1,
+        "app must enable ADC1 clock in RCC_APB2ENR"
+    );
+    assert!(res.adc_reads > 0, "app must sample ADC1");
     assert!(res.tim1_enabled, "app did not enable TIM1");
     assert_eq!(res.tim1_psc, Some(tim1::PSC_DIV_32));
-    assert_eq!(res.tim1_arr, Some(tim1::PERIOD_100HZ));
+    assert_eq!(res.tim1_arr, Some(1023));
     assert!(
-        res.tim1_ccr2_values
-            .iter()
-            .any(|&ccr2| ccr2 < tim1::PERIOD_100HZ),
+        res.tim1_ccr2_values.iter().any(|&ccr2| ccr2 < 1024),
         "app did not drive active headlight PWM via TIM1_CCR2: {:?}",
         res.tim1_ccr2_values
     );
@@ -1576,6 +1603,10 @@ pub(super) fn assert_app_running_cleanly(res: &EmuResult) {
     assert!(
         res.ws2812_writes > 0,
         "app did not bitbang WS2812 status bar on PD4"
+    );
+    assert_eq!(
+        res.ws2812_during_uart, 0,
+        "WS2812 bitbang must never overlap active UART TX/RX"
     );
     assert!(
         res.app_led_on_writes > 0,

@@ -53,10 +53,16 @@ pub struct ImuOrientation<const SIDE_THRESHOLD_DEG: u16 = 65, const SIDE_REQUIRE
 }
 
 impl ImuOrientation {
-    /// Return true for the ALCM lift pitch band (76 through 105 degrees).
+    /// Return true for the ALCM lift pitch band (76 through 104 degrees).
     #[must_use]
     pub const fn is_lifted(sample: ImuSample) -> bool {
-        sample.pitch_deg >= 76 && sample.pitch_deg <= 105
+        sample.pitch_deg >= 76 && sample.pitch_deg < 105
+    }
+
+    /// Return true when roll is negative (used to flip ALCM gradient direction).
+    #[must_use]
+    pub const fn is_roll_negative(sample: ImuSample) -> bool {
+        sample.roll_deg < 0
     }
 }
 
@@ -129,6 +135,27 @@ mod tests {
         let mut t = ImuOrientation::<60, 3>::new();
         let s = ImuSample::try_new(90, 70).unwrap();
         assert!(ImuOrientation::is_lifted(s));
+        assert!(!ImuOrientation::is_lifted(
+            ImuSample::try_new(75, 0).unwrap()
+        ));
+        assert!(ImuOrientation::is_lifted(
+            ImuSample::try_new(76, 0).unwrap()
+        ));
+        assert!(ImuOrientation::is_lifted(
+            ImuSample::try_new(104, 0).unwrap()
+        ));
+        assert!(!ImuOrientation::is_lifted(
+            ImuSample::try_new(105, 0).unwrap()
+        ));
+        assert!(ImuOrientation::is_roll_negative(
+            ImuSample::try_new(0, -1).unwrap()
+        ));
+        assert!(!ImuOrientation::is_roll_negative(
+            ImuSample::try_new(0, 0).unwrap()
+        ));
+        assert!(!ImuOrientation::is_roll_negative(
+            ImuSample::try_new(0, 1).unwrap()
+        ));
         assert!(!t.is_rolled_on_side(s));
         assert!(!t.is_rolled_on_side(s));
         assert!(t.is_rolled_on_side(s));

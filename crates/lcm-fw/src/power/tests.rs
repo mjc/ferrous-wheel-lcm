@@ -468,3 +468,150 @@ fn exact_idle_thresholds_are_preserved() {
     assert_eq!(IDLE_OFF_AT, 7_950);
     assert_eq!(SHUTDOWN_HOLD_SAMPLES, 31);
 }
+
+#[test]
+fn idle_timer_pause_for_config_resets_from_every_tier() {
+    for target in [
+        0,
+        IDLE_PARKED_AT,
+        IDLE_DOZING_AT,
+        IDLE_SHUTDOWN_AT,
+        IDLE_OFF_AT - 1,
+        IDLE_OFF_AT,
+    ] {
+        let mut timer = IdleTimer::new();
+        for _ in 0..target {
+            timer.update(false, ShutdownEvidence::Parked);
+        }
+        timer.pause_for_config();
+        assert_eq!(timer.mode(), IdleMode::Active);
+        assert_eq!(timer.ticks(), 0);
+    }
+}
+
+#[test]
+fn immediate_fault_kill_requires_release_and_active_fault() {
+    // Boot-held button never triggers immediate fault kill even when fault is active.
+    let mut boot_held = Shutdown::default();
+    for _ in 0..10 {
+        assert!(!boot_held.immediate_fault_kill(true, true));
+    }
+    // Releasing arms the guard; a fresh press with fault active triggers immediately.
+    assert!(!boot_held.immediate_fault_kill(false, true));
+    assert!(boot_held.immediate_fault_kill(true, true));
+
+    // Armed guard does not kill when fault_active is false.
+    let mut no_fault = Shutdown::default();
+    assert!(!no_fault.immediate_fault_kill(false, false));
+    assert!(!no_fault.immediate_fault_kill(true, false));
+    // If a fault becomes active during a press made after prior release, it kills immediately.
+    assert!(no_fault.immediate_fault_kill(true, true));
+
+    // Unsafe cancel disarms the guard until the button is released again.
+    let mut canceled = Shutdown::default();
+    assert!(!canceled.update(false, ShutdownEvidence::Parked));
+    assert!(!canceled.update(true, ShutdownEvidence::Unsafe));
+    assert!(!canceled.immediate_fault_kill(true, true));
+    assert!(!canceled.immediate_fault_kill(false, true));
+    assert!(canceled.immediate_fault_kill(true, true));
+}
+
+#[test]
+fn external_shutdown_waits_four_seconds_then_recovers() {
+    assert_eq!(EXTERNAL_SHUTDOWN_WAIT_MS, 4_000);
+
+    let mut ext = ExternalShutdown::new();
+    assert_eq!(ext, ExternalShutdown::Idle);
+    assert!(!ext.is_active());
+    assert_eq!(ext.elapsed_ms(), 0);
+    assert!(!ext.tick_ms(100));
+
+    ext.trigger();
+    assert!(ext.is_active());
+    assert_eq!(ext.elapsed_ms(), 0);
+
+    assert!(ext.tick_ms(1_500));
+    assert_eq!(ext.elapsed_ms(), 1_500);
+    // Repeated trigger while already waiting does not reset the recovery deadline.
+    ext.trigger();
+    assert_eq!(ext.elapsed_ms(), 1_500);
+
+    assert!(ext.tick_ms(2_499));
+    assert!(ext.is_active());
+    assert_eq!(ext.elapsed_ms(), 3_999);
+
+    // At 4,000 ms, false-positive external shutdown recovers cleanly to Idle.
+    assert!(!ext.tick_ms(1));
+    assert_eq!(ext, ExternalShutdown::Idle);
+    assert!(!ext.is_active());
+    assert_eq!(ext.elapsed_ms(), 0);
+
+    // Can re-trigger, cancel early, and saturate on large dt_ms.
+    ext.trigger();
+    assert!(ext.tick_ms(500));
+    ext.cancel();
+    assert_eq!(ext, ExternalShutdown::Idle);
+    ext.trigger();
+    assert!(!ext.tick_ms(u16::MAX));
+    assert_eq!(ext, ExternalShutdown::Idle);
+}
+
+#[test]
+fn comm_health_faults_only_after_alive_and_five_misses() {
+    assert_eq!(COMM_TIMEOUT_MISSES, 5);
+
+    let mut health = CommHealth::new();
+    assert!(!health.vesc_ever_alive());
+    assert_eq!(health.consecutive_misses(), 0);
+    assert_eq!(health.silent_since_boot_ms(), 0);
+    assert!(!health.comm_timeout_fault());
+
+    // Never raises comm-timeout fault before the VESC has ever replied.
+    for _ in 0..10 {
+        health.record_miss();
+    }
+    assert_eq!(health.consecutive_misses(), 10);
+    assert!(!health.comm_timeout_fault());
+
+    // Tracks boot silence beyond 30 s and saturates cleanly.
+    health.tick_ms(30_000);
+    assert_eq!(health.silent_since_boot_ms(), 30_000);
+    health.tick_ms(1);
+    assert_eq!(health.silent_since_boot_ms(), 30_001);
+
+    // First valid reply latches alive, clears misses, and freezes silent_since_boot_ms.
+    health.record_reply();
+    assert!(health.vesc_ever_alive());
+    assert_eq!(health.consecutive_misses(), 0);
+    assert!(!health.comm_timeout_fault());
+    health.tick_ms(5_000);
+    assert_eq!(health.silent_since_boot_ms(), 30_001);
+
+    // Fault raises only on the 5th consecutive miss.
+    for expected in 1..COMM_TIMEOUT_MISSES {
+        health.record_miss();
+        assert_eq!(health.consecutive_misses(), expected);
+        assert!(!health.comm_timeout_fault());
+    }
+    health.record_miss();
+    assert_eq!(health.consecutive_misses(), COMM_TIMEOUT_MISSES);
+    assert!(health.comm_timeout_fault());
+
+    // Miss counter saturates at u8::MAX without wrapping the fault off.
+    for _ in 0..300 {
+        health.record_miss();
+    }
+    assert_eq!(health.consecutive_misses(), u8::MAX);
+    assert!(health.comm_timeout_fault());
+
+    // Any valid reply clears the fault immediately.
+    health.record_reply();
+    assert_eq!(health.consecutive_misses(), 0);
+    assert!(!health.comm_timeout_fault());
+
+    // Boot-silence counter saturates cleanly on u32::MAX.
+    let mut silent = CommHealth::new();
+    silent.tick_ms(u32::MAX - 10);
+    silent.tick_ms(50);
+    assert_eq!(silent.silent_since_boot_ms(), u32::MAX);
+}

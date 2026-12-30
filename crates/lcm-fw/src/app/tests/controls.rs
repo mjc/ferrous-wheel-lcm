@@ -97,22 +97,19 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
 
     click_sequence(&mut app, &mut p, 1);
     assert!(!app.store.prefs.enable_headlights);
+    assert!(!app.store.prefs.enable_status_leds);
     assert_eq!(p.writes.len(), 2);
 
     let initial_preset = app.store.prefs.headlight_preset;
     click_sequence(&mut app, &mut p, 2);
     assert_eq!(app.store.prefs.headlight_preset, initial_preset.next());
     assert_eq!(
-        app.lighting.brightness(),
-        Some(LcmBrightness::new(
-            app.store.prefs.headlight_preset.percent(),
-            app.store.prefs.headlight_preset.percent(),
-            app.store.prefs.headlight_preset.percent(),
-        ))
+        app.lighting.effective_headlight(Percent::MAX, true),
+        app.store.prefs.headlight_preset.percent(),
     );
 
     click_sequence(&mut app, &mut p, 3);
-    assert!(app.muted);
+    assert!(!app.store.prefs.enable_beep);
 
     click_sequence(&mut app, &mut p, 4);
     assert!(app.menu.is_active());
@@ -312,4 +309,155 @@ fn parked_control_requires_an_exact_frame_including_checksum() {
         platform.reply = Some(corrupted);
         assert_eq!(app.step(&mut platform, &mut rx), AppAction::Continue);
     }
+}
+
+#[test]
+fn adv2_external_shutdown_waits_4s_without_dropping_latch_and_recovers() {
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::<lcm_core::Adv2, false>::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+
+    // ADV2 receives `[36, 202, 0, 1]` external shutdown status frame.
+    let ext = frame(&[36, lcm_core::LCM_COMMAND_ID, 0, 1]);
+    p.reply = Some(ext);
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    assert!(app.external_shutdown.is_active());
+
+    // Never returns Shutdown during the 4,000 ms BMS wait window, and recovers after 4,000 ms.
+    p.reply = None;
+    for _ in 0..60 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert!(!app.external_shutdown.is_active());
+}
+
+#[test]
+fn comm_timeout_fault_after_5_misses_and_immediate_fault_kill() {
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    // Establish VESC alive and arm shutdown hold with released button.
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    assert!(!app.telemetry.comm_timeout_fault());
+
+    // Five consecutive missed telemetry polls raise comm_timeout_fault.
+    p.reply = None;
+    for _ in 0..5 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert!(app.telemetry.comm_timeout_fault());
+
+    // A fresh button press during an active fault triggers immediate kill.
+    p.button = true;
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Shutdown);
+}
+
+#[test]
+fn flywheel_suppresses_headlights_and_duty_buzzer_unless_pads_pressed() {
+    let mut p = Mock {
+        reply: Some(refloat_frame(
+            lcm_core::RefloatState::RunningFlywheel,
+            FootpadState::None,
+            95,
+            600,
+            None,
+            &[],
+        )),
+        ..Mock::default()
+    };
+    let mut app = App::<lcm_core::PintV, false>::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    for _ in 0..4 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert_eq!(p.lights, Headlight::OFF);
+    assert!(!p.buzz_seen, "flywheel must suppress duty buzzer");
+    assert!(
+        p.pixels.iter().any(|px| *px != [0, 0, 0]),
+        "flywheel must drive status bar"
+    );
+
+    // Pressing a footpad during flywheel allows headlights.
+    p.reply = Some(refloat_frame(
+        lcm_core::RefloatState::RunningFlywheel,
+        FootpadState::Left,
+        95,
+        600,
+        None,
+        &[],
+    ));
+    for _ in 0..10 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert_ne!(p.lights, Headlight::OFF);
+}
+
+#[test]
+fn adv2_pd2_charge_sense_transitions_to_full_after_2s_at_83v() {
+    let mut p = Mock {
+        reply: Some(refloat_frame(
+            lcm_core::RefloatState::FaultStartup,
+            FootpadState::None,
+            0,
+            835,
+            None,
+            &[],
+        )),
+        ..Mock::default()
+    };
+    let mut app = App::<lcm_core::Adv2, false>::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    app.observe_adc(AdcInputs {
+        footpad1_mv: 0,
+        footpad2_mv: 0,
+        charge_mv: 1_200, // < 3,000 mV -> charger plugged
+    });
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    assert_eq!(
+        app.charge.state(),
+        super::super::trackers::ChargeState::Charging
+    );
+
+    for _ in 0..30 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert_eq!(
+        app.charge.state(),
+        super::super::trackers::ChargeState::Full
+    );
+}
+
+#[test]
+fn cooperative_1khz_gates_ws2812_on_uart_idle_and_supports_button_menu() {
+    let mut p = Mock::default();
+    let mut app = App::<lcm_core::Adv2, false>::new(&mut p);
+    let parked = parked_frame();
+    let len = usize::from(parked[1]) + 5;
+    let (_, kind) = app.next_poll_request();
+    assert_eq!(
+        app.observe_frame(kind, Some(&parked[..len]), &mut p),
+        AppAction::Continue
+    );
+
+    // While UART is busy, 25 ms WS2812 renders must defer until uart_idle == true.
+    p.pixels = [[0; 3]; 10];
+    for _ in 0..30 {
+        assert_eq!(app.tick_1ms(&mut p, false), AppAction::Continue);
+    }
+    assert_eq!(
+        p.pixels, [[0; 3]; 10],
+        "WS2812 must stay deferred while UART busy"
+    );
+    assert_eq!(app.tick_1ms(&mut p, true), AppAction::Continue);
+    assert!(
+        p.pixels.iter().any(|px| *px != [0, 0, 0]),
+        "WS2812 must flush immediately once UART returns idle"
+    );
 }

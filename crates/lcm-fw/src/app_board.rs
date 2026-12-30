@@ -1,30 +1,30 @@
-//! Physical board adapter for the application.
+//! Physical board adapter for the 1 kHz cooperative application.
 //!
-//! Reuses the shared pin newtypes, UART framing, headlight PWM, and WS2812
-//! helpers from [`crate::board`] rather than duplicating hardware definitions.
+//! Reuses the shared pin newtypes, 976.6 Hz headlight PWM, `ADC1` sampling,
+//! nonblocking UART session, and WS2812 helpers from [`crate::board`].
 #![cfg(target_os = "none")]
 
 use embedded_hal::delay::DelayNs;
 use hk32f030m::EepromRegion;
 use hk32f030m::hal::{
-    clock::BootPeripherals, eeprom, iwdg::Watchdog, system, tim1::Pwm100Hz, usart::Uart1Ready,
+    clock::BootPeripherals, eeprom, iwdg::Watchdog, system, tim1::Pwm977Hz, time::MillisecondTick,
 };
 use lcm_core::Headlight;
 
-use crate::app::{App, AppAction, Platform};
+use crate::app::{AdcInputs, App, AppAction, Platform};
 use crate::board::{
-    Buzzer, FrameClock, PowerButton, PowerLatch, SelectedBoard, StatusLed, TX_TIMEOUT_MS, drain_rx,
-    receive_short_frame, set_headlights, show_pixels, write_bytes_timeout,
+    Buzzer, PowerButton, PowerLatch, SelectedBoard, StatusLed, Uart1Port, read_adc, set_headlights,
+    show_pixels,
 };
 use crate::signal::{ActiveInput, ActiveOutput};
+use crate::uart::{ExchangeOutcome, UartSession};
 
-const RX_TIMEOUT_MS: u32 = 30;
-const _: () = assert!(RX_TIMEOUT_MS + TX_TIMEOUT_MS < crate::power::IDLE_TICK_MS);
+const POLL_PERIOD_MS: u8 = 76;
+const ADC_PERIOD_MS: u8 = 100;
 
 struct BoardPlatform {
-    uart: Uart1Ready,
-    clock: FrameClock,
-    pwm: Pwm100Hz,
+    tick: MillisecondTick,
+    pwm: Pwm977Hz,
 }
 
 impl Platform for BoardPlatform {
@@ -32,12 +32,8 @@ impl Platform for BoardPlatform {
         Watchdog::pet();
     }
 
-    fn exchange_uart_frame(&mut self, tx: &[u8], rx: &mut [u8]) -> Option<usize> {
-        drain_rx(&self.uart);
-        if !write_bytes_timeout(&self.uart, &mut self.clock, tx, TX_TIMEOUT_MS) {
-            return None;
-        }
-        receive_short_frame(&self.uart, &mut self.clock, rx, RX_TIMEOUT_MS)
+    fn exchange_uart_frame(&mut self, _tx: &[u8], _rx: &mut [u8]) -> Option<usize> {
+        None
     }
 
     fn set_headlights(&mut self, level: Headlight) {
@@ -52,12 +48,8 @@ impl Platform for BoardPlatform {
         StatusLed::default().set_active(on);
     }
 
-    fn finish_frame(&mut self) {
-        self.clock.finish();
-    }
-
     fn delay_ms(&mut self, ms: u32) {
-        self.clock.tick.delay_ms(ms);
+        self.tick.delay_ms(ms);
     }
 
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]) {
@@ -83,7 +75,7 @@ impl Platform for BoardPlatform {
     }
 
     fn enter_ota(&mut self) {
-        self.clock.tick.delay_ms(2);
+        self.tick.delay_ms(2);
         system::sys_reset()
     }
 
@@ -106,20 +98,64 @@ impl Platform for BoardPlatform {
     }
 }
 
-/// Start the app peripherals and run until a guarded shutdown.
+/// Start the app peripherals (`976.6 Hz` PWM, `ADC1`, inherited `USART1`/`SysTick`)
+/// and run the 1 kHz cooperative control loop until a guarded shutdown or OTA reset.
 pub fn run_app() -> ! {
     #[expect(unsafe_code, reason = "claim bootloader initialized tick and UART")]
     let inherited = unsafe { BootPeripherals::from_bootloader() };
-    let pwm = inherited.start_pwm();
+    let pwm = inherited.start_pwm_977hz();
+    let adc = inherited.start_adc1();
+    let mut port = Uart1Port(inherited.uart1);
     let mut platform = BoardPlatform {
-        uart: inherited.uart1,
-        clock: FrameClock::new(inherited.tick),
+        tick: inherited.tick,
         pwm,
     };
     let mut app = App::<SelectedBoard, { cfg!(feature = "bench-ota") }>::new(&mut platform);
-    let mut frame = [0; lcm_core::MAX_FRAME];
+    let mut uart = UartSession::new();
+    let mut frame = [0u8; lcm_core::MAX_FRAME];
+    let mut now_ms: u8 = 0;
+    // Trigger the first poll and ADC sample immediately on the first millisecond tick.
+    let mut poll_elapsed: u8 = POLL_PERIOD_MS - 1;
+    let mut adc_elapsed: u8 = ADC_PERIOD_MS - 1;
+
     loop {
-        match app.step(&mut platform, &mut frame) {
+        let mut action = AppAction::Continue;
+        // Service UART bytes on every tight-loop iteration so 115200 baud never overruns.
+        match uart.poll(&mut port, &mut frame, now_ms) {
+            ExchangeOutcome::Pending => {}
+            ExchangeOutcome::Frame { kind, len } => {
+                action = app.observe_frame(kind, frame.get(..usize::from(len)), &mut platform);
+            }
+            ExchangeOutcome::Timeout { kind } => {
+                action = app.observe_frame(kind, None, &mut platform);
+            }
+        }
+
+        if action == AppAction::Continue && platform.tick.tick() {
+            now_ms = now_ms.wrapping_add(1);
+
+            adc_elapsed += 1;
+            if adc_elapsed >= ADC_PERIOD_MS {
+                adc_elapsed = 0;
+                let sample = read_adc(&adc);
+                app.observe_adc(AdcInputs {
+                    footpad1_mv: sample.footpad1_mv,
+                    footpad2_mv: sample.footpad2_mv,
+                    charge_mv: sample.charge_mv,
+                });
+            }
+
+            poll_elapsed += 1;
+            if poll_elapsed >= POLL_PERIOD_MS && uart.is_idle() {
+                poll_elapsed = 0;
+                let (tx, kind) = app.next_poll_request();
+                uart.start(&mut port, tx, kind, now_ms);
+            }
+
+            action = app.tick_1ms(&mut platform, uart.is_idle());
+        }
+
+        match action {
             AppAction::Continue => {}
             AppAction::Shutdown => platform.power_off(),
             AppAction::EnterOta => platform.enter_ota(),

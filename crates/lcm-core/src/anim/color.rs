@@ -45,8 +45,10 @@ pub(crate) fn div_by_10(value: u8) -> u8 {
     vesc_math::div_const_u8::<10>(value)
 }
 
+/// Compute `value % 10` without linking software division on Thumb-1.
 #[inline(always)]
-pub(super) fn rem_by_10(value: u8) -> u8 {
+#[must_use]
+pub fn rem_by_10(value: u8) -> u8 {
     vesc_math::rem_const_u8::<10>(value)
 }
 

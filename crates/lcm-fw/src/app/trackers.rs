@@ -1,22 +1,150 @@
-//! Freshness-tracked telemetry and IMU orientation state for [`super::App`].
+//! Freshness-tracked telemetry, ADC fallback, charging, and IMU orientation state for [`super::App`].
 
 use core::num::NonZeroU8;
 
 use lcm_core::{
-    Board, FootpadState, Link, Source, Telemetry,
+    Board, FootpadState, Link, Percent, RefloatState, Source, Telemetry,
     imu::{ImuOrientation, ImuSample},
 };
 
+use crate::power::{CommHealth, ShutdownEvidence};
+
 // Count failed requests of each kind, independently of the frame cadence.
 const TELEMETRY_STALE_MISSES: u8 = 20;
-use crate::power::ShutdownEvidence;
 
 pub(super) const IMU_STALE_MISSES: u8 = 4;
+
+/// Local analog footpad activation threshold in millivolts (~2.5 V, matching ALCM).
+const ADC_FOOTPAD_THRESHOLD_MV: u16 = 2_500;
+/// ADV2 BMS `PD2` (`SENS_Charge`) active-low charger-present threshold (< 3.0 V).
+const ADV2_CHARGE_SENSE_MV: u16 = 3_000;
+/// ADV2 full-charge voltage threshold (`83.0 V` in decivolts).
+const ADV2_FULL_CHARGE_DV: u16 = 830;
+/// Dwell time at or above full-charge voltage before transitioning to [`ChargeState::Full`].
+const FULL_CHARGE_DWELL_MS: u16 = 2_000;
 
 const _: () = {
     assert!(TELEMETRY_STALE_MISSES >= 2);
     assert!(IMU_STALE_MISSES >= 2);
 };
+
+/// Sampled analog inputs from `ADC1` (`PC4`, `PD3`, `PD2`) in millivolts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdcInputs {
+    /// Left / sensor 1 footpad voltage (`PC4` / `AIN2`), mV.
+    pub footpad1_mv: u16,
+    /// Right / sensor 2 footpad voltage (`PD3` / `AIN3`), mV.
+    pub footpad2_mv: u16,
+    /// Charge-sense voltage (`PD2` / `AIN4`), mV (defaults to 3300 mV = unplugged).
+    pub charge_mv: u16,
+}
+
+impl Default for AdcInputs {
+    fn default() -> Self {
+        Self {
+            footpad1_mv: 0,
+            footpad2_mv: 0,
+            charge_mv: 3_300,
+        }
+    }
+}
+
+impl AdcInputs {
+    /// Decode local analog footpad contact state using the 2.5 V threshold.
+    #[must_use]
+    pub const fn footpads(self) -> FootpadState {
+        let left = self.footpad1_mv >= ADC_FOOTPAD_THRESHOLD_MV;
+        let right = self.footpad2_mv >= ADC_FOOTPAD_THRESHOLD_MV;
+        match (left, right) {
+            (false, false) => FootpadState::None,
+            (true, false) => FootpadState::Left,
+            (false, true) => FootpadState::Right,
+            (true, true) => FootpadState::Both,
+        }
+    }
+}
+
+/// Hardware + Refloat charging display state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ChargeState {
+    /// Not charging.
+    #[default]
+    None,
+    /// Actively charging (Refloat `Charging` or ADV2 `PD2 < 3.0 V`).
+    Charging,
+    /// Charging complete (`>= 83.0 V` for `> 2 s` on ADV2).
+    Full,
+}
+
+/// Tracks hardware (`PD2`) + Refloat charging state and full-charge dwell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ChargeTracker {
+    full_dwell_ms: u16,
+    state: ChargeState,
+}
+
+impl ChargeTracker {
+    pub(super) const fn new() -> Self {
+        Self {
+            full_dwell_ms: 0,
+            state: ChargeState::None,
+        }
+    }
+
+    pub(super) const fn state(self) -> ChargeState {
+        self.state
+    }
+
+    pub(super) fn update(
+        &mut self,
+        board: Board,
+        telemetry: Option<Telemetry>,
+        charge_mv: u16,
+        dt_ms: u16,
+    ) -> ChargeState {
+        let refloat_charging = match telemetry {
+            Some(t) => match t.source {
+                Source::Refloat {
+                    state: RefloatState::Charging,
+                    ..
+                } => true,
+                Source::Refloat { .. } | Source::Vesc => false,
+            },
+            None => false,
+        };
+        let hw_charging = match board {
+            Board::Adv2 => charge_mv < ADV2_CHARGE_SENSE_MV,
+            Board::PintV
+            | Board::Xrv
+            | Board::Gtv
+            | Board::AdvP42a
+            | Board::AdvDg40
+            | Board::Atom => false,
+        };
+        if !refloat_charging && !hw_charging {
+            self.full_dwell_ms = 0;
+            self.state = ChargeState::None;
+            return self.state;
+        }
+        let at_full_voltage = match (board, telemetry) {
+            (Board::Adv2, Some(t)) => t.decivolts.get() >= ADV2_FULL_CHARGE_DV,
+            _ => false,
+        };
+        if at_full_voltage {
+            self.full_dwell_ms = self.full_dwell_ms.saturating_add(dt_ms);
+            if self.full_dwell_ms >= FULL_CHARGE_DWELL_MS {
+                self.state = ChargeState::Full;
+                return self.state;
+            }
+        } else {
+            self.full_dwell_ms = 0;
+        }
+        if self.state != ChargeState::Full {
+            self.state = ChargeState::Charging;
+        }
+        self.state
+    }
+}
 
 /// Fresh telemetry legality for parked shortcuts, idle display, and menu navigation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,11 +249,6 @@ impl StaleMisses {
 }
 
 /// Mutually exclusive freshness state paired with [`TelemetryTracker::current`].
-///
-/// Keeping `current: Option<Telemetry>` separate from this tag avoids adding an
-/// extra discriminant around `Telemetry` (which increased Cortex-M0 code size
-/// in our measurements) while still encoding unavailable, cached-with-bounded-
-/// misses, and fresh-with-precomputed-access explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SampleFreshness {
     /// No telemetry available (initial state, Refloat disabled, or expired).
@@ -142,19 +265,16 @@ pub(super) struct FreshInput {
     pub(super) access: TelemetryAccess,
     pub(super) locked: bool,
     pub(super) fault: bool,
+    pub(super) pads: FootpadState,
 }
 
-/// Freshness-tracked Refloat/VESC telemetry with sticky riding guard.
-///
-/// Module-private invariants maintained by [`Self::observe_poll`]:
-/// - `current.is_some()` iff `freshness` is [`SampleFreshness::Fresh`] or
-///   [`SampleFreshness::Cached`].
-/// - Whenever `freshness` is `Fresh(access)`, `guard` reflects that sample.
+/// Freshness-tracked Refloat/VESC telemetry with sticky riding guard and comm health.
 pub(super) struct TelemetryTracker {
     link: Link,
     current: Option<Telemetry>,
     freshness: SampleFreshness,
     guard: SafetyGuard,
+    comm: CommHealth,
 }
 
 impl TelemetryTracker {
@@ -164,6 +284,7 @@ impl TelemetryTracker {
             current: None,
             freshness: SampleFreshness::Unavailable,
             guard: SafetyGuard::Clear,
+            comm: CommHealth::new(),
         }
     }
 
@@ -182,18 +303,39 @@ impl TelemetryTracker {
         }
     }
 
+    pub(super) const fn last_vesc_battery_pct(&self) -> Option<Percent> {
+        self.link.last_vesc_battery_pct()
+    }
+
+    pub(super) const fn is_flywheel(&self) -> bool {
+        match self.current {
+            Some(t) => t.is_flywheel(),
+            None => false,
+        }
+    }
+
+    pub(super) const fn comm_timeout_fault(&self) -> bool {
+        self.comm.comm_timeout_fault()
+    }
+
+    pub(super) fn tick_comm_ms(&mut self, dt_ms: u32) {
+        self.comm.tick_ms(dt_ms);
+    }
+
     pub(super) fn fresh_input(&self) -> FreshInput {
         match (self.freshness, self.current) {
             (SampleFreshness::Fresh(access), Some(t)) => FreshInput {
                 access,
                 locked: is_disabled_refloat(t),
                 fault: t.fault.is_some(),
+                pads: t.pads,
             },
             (SampleFreshness::Fresh(_), None)
             | (SampleFreshness::Cached(_) | SampleFreshness::Unavailable, _) => FreshInput {
                 access: TelemetryAccess::Unsafe,
                 locked: false,
-                fault: false,
+                fault: self.comm.comm_timeout_fault(),
+                pads: FootpadState::None,
             },
         }
     }
@@ -217,12 +359,22 @@ impl TelemetryTracker {
         }
     }
 
-    /// Ingest one non-IMU poll payload, returning shutdown evidence.
-    pub(super) fn observe_poll(&mut self, payload: Option<&[u8]>) -> ShutdownEvidence {
+    /// Ingest one non-IMU poll payload (with local ADC footpad fallback for
+    /// generic VESC replies), returning shutdown evidence.
+    pub(super) fn observe_poll_with_adc(
+        &mut self,
+        payload: Option<&[u8]>,
+        adc_pads: FootpadState,
+    ) -> ShutdownEvidence {
         match payload.map(|p| self.link.receive_body(p)) {
-            Some(Ok(Some(telemetry))) => {
+            Some(Ok(Some(mut telemetry))) => {
+                if telemetry.source == Source::Vesc && telemetry.pads.is_clear() {
+                    telemetry.pads = adc_pads;
+                }
+                self.comm.record_reply();
                 let access = TelemetryAccess::classify(telemetry);
-                let vesc_parked = telemetry.is_stationary_vesc_for_shutdown();
+                let vesc_parked =
+                    telemetry.is_stationary_vesc_for_shutdown() && telemetry.pads.is_clear();
                 let evidence = if vesc_parked {
                     ShutdownEvidence::Missing
                 } else {
@@ -234,11 +386,13 @@ impl TelemetryTracker {
                 evidence
             }
             Some(Ok(None)) => {
+                self.comm.record_reply();
                 self.current = None;
                 self.freshness = SampleFreshness::Unavailable;
                 self.missing_evidence()
             }
             Some(Err(_)) | None => {
+                self.comm.record_miss();
                 match self.freshness {
                     SampleFreshness::Fresh(_) => {
                         self.freshness = SampleFreshness::Cached(StaleMisses::ONE);
@@ -256,6 +410,11 @@ impl TelemetryTracker {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn observe_poll(&mut self, payload: Option<&[u8]>) -> ShutdownEvidence {
+        self.observe_poll_with_adc(payload, FootpadState::None)
+    }
 }
 
 /// Active vs expired IMU orientation state.
@@ -268,10 +427,11 @@ enum ImuState {
         misses: u8,
         lifted: bool,
         rolled_on_side: bool,
+        roll_negative: bool,
     },
 }
 
-/// Freshness-tracked IMU lift and side-roll detector.
+/// Freshness-tracked IMU lift, side-roll, and roll-sign detector.
 pub(super) struct ImuTracker {
     state: ImuState,
 }
@@ -297,6 +457,13 @@ impl ImuTracker {
         }
     }
 
+    pub(super) const fn roll_negative(&self) -> bool {
+        match self.state {
+            ImuState::Active { roll_negative, .. } => roll_negative,
+            ImuState::Unavailable => false,
+        }
+    }
+
     #[inline(never)]
     pub(super) fn observe(&mut self, payload: Option<&[u8]>) {
         if let Some(sample) = payload.and_then(ImuSample::decode_payload) {
@@ -306,11 +473,13 @@ impl ImuTracker {
             };
             let lifted = ImuOrientation::is_lifted(sample);
             let rolled_on_side = orientation.is_rolled_on_side(sample);
+            let roll_negative = ImuOrientation::is_roll_negative(sample);
             self.state = ImuState::Active {
                 orientation,
                 misses: 0,
                 lifted,
                 rolled_on_side,
+                roll_negative,
             };
         } else if let ImuState::Active { misses, .. } = &mut self.state {
             let next = *misses + 1;

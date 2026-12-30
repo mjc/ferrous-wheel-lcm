@@ -20,10 +20,32 @@
 
 pub mod app;
 /// app physical board adapter reusing [`board`] peripherals and pin guards.
-#[cfg(all(target_os = "none", any(feature = "pintv", feature = "adv2")))]
+#[cfg(all(
+    target_os = "none",
+    any(
+        feature = "pintv",
+        feature = "xrv",
+        feature = "gtv",
+        feature = "adv-p42a",
+        feature = "adv-dg40",
+        feature = "adv2",
+        feature = "atom"
+    )
+))]
 pub mod app_board;
-/// Bare-metal PintV / ADV2 LCM board support package (HK32F030MF4P6).
-#[cfg(all(target_os = "none", any(feature = "pintv", feature = "adv2")))]
+/// Bare-metal HK32F030MF4P6 LCM board support package.
+#[cfg(all(
+    target_os = "none",
+    any(
+        feature = "pintv",
+        feature = "xrv",
+        feature = "gtv",
+        feature = "adv-p42a",
+        feature = "adv-dg40",
+        feature = "adv2",
+        feature = "atom"
+    )
+))]
 pub mod board;
 pub mod buzzer;
 pub mod input;
@@ -34,6 +56,8 @@ pub mod module;
 pub mod power;
 /// Zero-sized electrical polarity wrappers (`ActiveLow` / `ActiveHigh`).
 pub mod signal;
+/// Nonblocking cooperative UART frame session.
+pub mod uart;
 
 pub use module::Module;
 
