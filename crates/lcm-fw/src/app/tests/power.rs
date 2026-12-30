@@ -64,10 +64,21 @@ fn stale_parked_telemetry_never_triggers_idle_shutdown_and_expires_display() {
     assert!(app.idle.mode() < IdleMode::ShuttingDown);
 }
 
+fn parked_at_dv(dv: u16) -> [u8; 24] {
+    refloat_frame(
+        lcm_core::RefloatState::FaultStartup,
+        FootpadState::None,
+        0,
+        dv,
+        None,
+        &[],
+    )
+}
+
 #[test]
 fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
     let mut p = Mock {
-        reply: Some(parked_frame()),
+        reply: Some(parked_at_dv(580)),
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
@@ -77,6 +88,9 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
     let mut saw_shutdown = false;
     let max_ticks = usize::from(crate::power::IDLE_OFF_AT) * 2;
     for _ in 0..max_ticks {
+        if app.idle.mode() >= IdleMode::Dozing {
+            p.reply = Some(parked_at_dv(578));
+        }
         let step = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         match app.idle.mode() {
             IdleMode::Active => {}
@@ -147,13 +161,16 @@ proptest! {
 #[test]
 fn parked_idle_timer_reaches_off_and_returns_shutdown() {
     let mut p = Mock {
-        reply: Some(parked_frame()),
+        reply: Some(parked_at_dv(580)),
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
     let mut shutdown_step = None;
     let max_ticks = usize::from(crate::power::IDLE_OFF_AT) * 2;
     for step_idx in 0..max_ticks {
+        if app.idle.mode() >= IdleMode::Dozing {
+            p.reply = Some(parked_at_dv(578));
+        }
         if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
             shutdown_step = Some(step_idx);
             break;
@@ -163,9 +180,56 @@ fn parked_idle_timer_reaches_off_and_returns_shutdown() {
 }
 
 #[test]
+fn flat_voltage_holds_dozing_without_charge_sense_pin() {
+    // PintV on a charger has no PD2 pull-up (active_low_charge_sense = false) and
+    // bridge sends FaultStartup: pack voltage holds steady with switching ripple.
+    let mut p = Mock {
+        reply: Some(parked_at_dv(626)),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    app.boot_batt_announced = true;
+    app.observe_adc(AdcState {
+        footpads: FootpadState::None,
+        pd2_high: false,
+    });
+    for tick in 0..usize::from(crate::power::IDLE_OFF_AT) * 2 {
+        // Alternate 62.5..62.9 V ripple + slow rise, never dropping below start.
+        let dv = match tick & 3 {
+            0 => 625,
+            1 => 626,
+            2 => 629,
+            _ => 627,
+        };
+        p.reply = Some(parked_at_dv(dv));
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            AppAction::Continue
+        );
+        assert!(app.idle.mode() <= IdleMode::Dozing);
+    }
+    assert_eq!(app.idle.mode(), IdleMode::Dozing);
+    assert!(
+        !p.buzz_seen,
+        "flat/rising voltage must never chirp shutdown"
+    );
+
+    // Once unplugged and pack voltage drops 0.2 V below doze reference, it shuts down cleanly.
+    p.reply = Some(parked_at_dv(624));
+    let mut shutdown = false;
+    for _ in 0..200 {
+        if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
+            shutdown = true;
+            break;
+        }
+    }
+    assert!(shutdown);
+}
+
+#[test]
 fn charging_inhibits_idle_shutdown_even_with_parked_telemetry() {
     let mut p = Mock {
-        reply: Some(parked_frame()),
+        reply: Some(parked_at_dv(580)),
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
@@ -192,6 +256,9 @@ fn charging_inhibits_idle_shutdown_even_with_parked_telemetry() {
     });
     let mut shutdown = false;
     for _ in 0..usize::from(crate::power::IDLE_OFF_AT) * 2 {
+        if app.idle.mode() >= IdleMode::Dozing {
+            p.reply = Some(parked_at_dv(578));
+        }
         if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
             shutdown = true;
             break;
@@ -296,8 +363,11 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
     // Pressing the button ON an IMU tick during ShuttingDown must immediately cancel idle shutdown.
     let mut idle_app = App::new(&mut p);
     p.button = false;
-    p.reply = Some(parked_frame());
+    p.reply = Some(parked_at_dv(580));
     while idle_app.idle.mode() != IdleMode::ShuttingDown {
+        if idle_app.idle.mode() >= IdleMode::Dozing {
+            p.reply = Some(parked_at_dv(578));
+        }
         let _ = idle_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
     idle_app.tick = 7;

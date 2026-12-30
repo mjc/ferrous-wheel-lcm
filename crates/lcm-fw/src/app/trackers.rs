@@ -17,6 +17,44 @@ pub(super) const IMU_STALE_MISSES: u8 = 4;
 const FULL_CHARGE_DWELL_MS: u16 = 2_000;
 /// Interval between single-pip reminders while staying plugged in at full charge (1 hour).
 pub(super) const FULL_CHARGE_REMINDER_MS: u32 = 3_600_000;
+/// Minimum smoothed pack-voltage drop (`1/64 dV`) from entering `Dozing` before
+/// permitting idle auto-shutdown (`64` requires a sustained `>= 0.2 V` drop with
+/// rounded integer EMA, rejecting `0.1 V` ADC jitter and charger ripple).
+const VOLTAGE_DROP_THRESHOLD_Q6: u32 = 64;
+
+/// Universal pack-voltage drop gate preventing idle auto-shutdown while a charger
+/// holds or raises pack voltage (works on PintV, XRV, GTV, ADV2, and custom packs
+/// without requiring a dedicated hardware charge-sense pin).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct VoltageDropWatch {
+    avg_q6: u32,
+    doze_ref_q6: u32,
+}
+
+impl VoltageDropWatch {
+    pub(super) const fn new() -> Self {
+        Self {
+            avg_q6: 0,
+            doze_ref_q6: 0,
+        }
+    }
+
+    pub(super) fn observe(&mut self, decivolts: u16, dozing: bool) {
+        let dv = u32::from(decivolts);
+        if self.avg_q6 == 0 {
+            self.avg_q6 = dv << 6;
+        } else {
+            self.avg_q6 = self.avg_q6 - ((self.avg_q6 + 32) >> 6) + dv;
+        }
+        if !dozing || self.doze_ref_q6 == 0 {
+            self.doze_ref_q6 = self.avg_q6;
+        }
+    }
+
+    pub(super) const fn has_dropped(&self) -> bool {
+        self.doze_ref_q6 != 0 && self.avg_q6 + VOLTAGE_DROP_THRESHOLD_Q6 < self.doze_ref_q6
+    }
+}
 
 const _: () = {
     assert!(TELEMETRY_STALE_MISSES >= 2);

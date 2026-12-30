@@ -25,7 +25,9 @@ use self::bms::BmsState;
 use self::eeprom_prefs::PrefsStore;
 use self::lighting::{LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_SAFE, Lighting, LightingInput};
 pub use self::trackers::AdcState;
-use self::trackers::{ChargeState, ChargeTracker, FreshInput, ImuTracker, TelemetryTracker};
+use self::trackers::{
+    ChargeState, ChargeTracker, FreshInput, ImuTracker, TelemetryTracker, VoltageDropWatch,
+};
 use crate::{
     buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
     divider::Divider,
@@ -199,6 +201,7 @@ pub struct App {
     idle: IdleTimer,
     bms: BmsState,
     charge: ChargeTracker,
+    voltage_watch: VoltageDropWatch,
     shutdown: Shutdown,
     button: Button,
     menu: SlotEditor,
@@ -231,6 +234,7 @@ impl App {
             shutdown: Shutdown::default(),
             bms: BmsState::new(),
             charge: ChargeTracker::new(),
+            voltage_watch: VoltageDropWatch::new(),
             buzzer: BuzzerEngine::new(),
             adc: AdcState::default(),
             pending_tone: None,
@@ -357,6 +361,8 @@ impl App {
                 if let Some(sample) = self.telemetry.fresh_current() {
                     self.lighting
                         .observe_sample(sample, self.telemetry.last_vesc_battery_pct());
+                    self.voltage_watch
+                        .observe(sample.decivolts.get(), self.idle.mode() >= IdleMode::Dozing);
                 }
                 if self.shutdown.update(pressed, ev) {
                     return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
@@ -379,8 +385,10 @@ impl App {
                 let _ = self.idle.observe_imu_slot(pressed, safe);
             }
             Some(ev) => {
-                if self.idle.update(pressed, ev) == IdleMode::Off && ev == ShutdownEvidence::Parked
-                {
+                let mode = self.idle.update(pressed, ev);
+                if mode >= IdleMode::ShuttingDown && !self.voltage_watch.has_dropped() {
+                    self.idle.hold_dozing();
+                } else if mode == IdleMode::Off && ev == ShutdownEvidence::Parked {
                     return self.shutdown_outputs(platform, 80);
                 }
             }

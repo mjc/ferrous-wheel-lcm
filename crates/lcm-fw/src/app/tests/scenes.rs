@@ -374,8 +374,25 @@ fn display_scene_precedence_and_override_state_advancement() {
     // ShutdownFlash beats Menu when tick & 4 == 0, and Menu wins again when tick & 4 != 0.
     let mut s_app = App::new(&mut p);
     s_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
-    p.reply = Some(parked_frame());
+    p.reply = Some(refloat_frame(
+        lcm_core::RefloatState::FaultStartup,
+        FootpadState::None,
+        0,
+        580,
+        None,
+        &[],
+    ));
     while s_app.idle.mode() != IdleMode::ShuttingDown {
+        if s_app.idle.mode() >= IdleMode::Dozing {
+            p.reply = Some(refloat_frame(
+                lcm_core::RefloatState::FaultStartup,
+                FootpadState::None,
+                0,
+                578,
+                None,
+                &[],
+            ));
+        }
         let _ = s_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
     s_app.tick = 3; // next tick is 4 (4 & 4 == 4 != 0)

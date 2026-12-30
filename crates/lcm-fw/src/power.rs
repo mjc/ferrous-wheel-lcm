@@ -125,6 +125,14 @@ impl IdleTimer {
         self.ticks = 0;
     }
 
+    /// Hold in [`IdleMode::Dozing`] without entering [`IdleMode::ShuttingDown`].
+    #[inline(always)]
+    pub fn hold_dozing(&mut self) {
+        if self.ticks >= IDLE_SHUTDOWN_AT {
+            self.ticks = IDLE_SHUTDOWN_AT - 1;
+        }
+    }
+
     /// Advance the idle timer on a scheduled non-telemetry slot (e.g. IMU poll)
     /// using button state and whether the last telemetry poll was fresh and parked.
     ///
