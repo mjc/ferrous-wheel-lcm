@@ -157,12 +157,12 @@ impl UartPort for Uart1Port {
 
 /// Local analog footpad activation threshold (~2.5 V) in 12-bit ADC counts.
 const FOOTPAD_THRESHOLD_COUNTS: u16 = mv_to_counts(2_500);
-/// ADV2 BMS `PD2` (`CHG_IN`) unplugged pull-up threshold (>= 3.0 V) in 12-bit ADC counts.
+/// ADV2 BMS `PD2` (`CHG_IN`) unplugged pull-up threshold (>= 2.5 V) in 12-bit ADC counts.
 ///
-/// Boards with an active-low BMS pull-up on `PD2` read `>= 3.0 V` unplugged and
-/// `< 3.0 V` while a charger is plugged in. Boards without that pull-up sit
+/// Boards with an active-low BMS pull-up on `PD2` read `>= 2.5 V` unplugged and
+/// `< 2.5 V` while a charger is plugged in. Boards without that pull-up sit
 /// near `0 V` unplugged and never self-latch active-low charge detection.
-const PD2_HIGH_COUNTS: u16 = mv_to_counts(3_000);
+const PD2_HIGH_COUNTS: u16 = FOOTPAD_THRESHOLD_COUNTS;
 
 /// Decoded analog input readings from `ADC1` (`PC4`, `PD3`, `PD2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
