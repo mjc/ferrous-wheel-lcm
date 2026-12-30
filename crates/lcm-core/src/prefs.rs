@@ -8,7 +8,7 @@ use crate::anim::Effect;
 /// Serialized preference record size (including trailing CRC-16/XMODEM).
 pub const PREFS_BYTES: usize = 16;
 const MAGIC: [u8; 2] = *b"LP";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const DEFAULT_FLAGS: u8 = Preferences::FLAG_BEEP
     | Preferences::FLAG_HEADLIGHTS
     | Preferences::FLAG_STATUS_LEDS
@@ -72,6 +72,26 @@ impl HeadlightPreset {
         }
     }
 
+    /// Step brightness one stop without wrapping (`Dim=15%` <-> `Full=100%`).
+    ///
+    /// Returns `None` when already at the requested end stop.
+    #[must_use]
+    pub const fn step_clamped(self, brighter: bool) -> Option<Self> {
+        let id = self.id();
+        let next = if brighter {
+            if id == 0 {
+                return None;
+            }
+            id - 1
+        } else {
+            if id >= 3 {
+                return None;
+            }
+            id + 1
+        };
+        Self::from_wire_id(next)
+    }
+
     /// Return this preset's brightness.
     #[must_use]
     pub const fn percent(self) -> Percent {
@@ -89,8 +109,10 @@ impl HeadlightPreset {
 pub struct DutyAlertThreshold(u8);
 
 impl DutyAlertThreshold {
-    /// Default threshold (90 percent).
-    pub const DEFAULT: Self = Self(90);
+    /// Configurable on-board duty alarm stops (`70%`, `80%`, `90%`, `95%`).
+    pub const STOPS: [u8; 4] = [70, 80, 90, 95];
+    /// Default threshold (70 percent).
+    pub const DEFAULT: Self = Self(70);
 
     /// Construct a threshold from 70 through 95 percent.
     #[must_use]
@@ -106,6 +128,41 @@ impl DutyAlertThreshold {
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0
+    }
+
+    /// Map this threshold onto the nearest `0..=3` stop index (`70/80/90/95%`).
+    #[must_use]
+    pub const fn stop_index(self) -> u8 {
+        if self.0 < 80 {
+            0
+        } else if self.0 < 90 {
+            1
+        } else if self.0 < 95 {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Step to the next clamped stop (`70 <-> 80 <-> 90 <-> 95%`), returning the
+    /// updated threshold and `1..=4` pip count, or `None` when already at the limit.
+    #[must_use]
+    pub const fn step_clamped(self, higher: bool) -> Option<(Self, u8)> {
+        let idx = self.stop_index();
+        let next = if higher {
+            if idx >= 3 {
+                return None;
+            }
+            idx + 1
+        } else {
+            if idx == 0 {
+                return None;
+            }
+            idx - 1
+        };
+        let mut bytes = [0u8; core::mem::size_of::<usize>()];
+        bytes[0] = next;
+        Some((Self(Self::STOPS[usize::from_le_bytes(bytes)]), next + 1))
     }
 }
 
@@ -185,7 +242,7 @@ impl Preferences {
         }
     }
 
-    /// Valid minimal placeholder (`duty_alert_pct = 90`, all other bytes `0`)
+    /// Valid minimal placeholder (`duty_alert_pct = 70`, all other bytes `0`)
     /// so `App::new` can zero-init storage before `PrefsStore::load_into`.
     #[must_use]
     pub const fn blank() -> Self {

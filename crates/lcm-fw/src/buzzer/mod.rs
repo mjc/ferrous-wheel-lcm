@@ -15,7 +15,7 @@ const PRESET_PERIOD_TICKS: u8 = 20;
 const MENU_TICK_IDX: u8 = 5;
 const MENU_CONFIRM_IDX: u8 = 6;
 const FIRST_CRITICAL_IDX: u8 = 7;
-const FAULT_IDX: u8 = 8;
+const FAULT_IDX: u8 = 7;
 
 const TONE_TICKS_16_BIT: u8 = 32;
 
@@ -23,7 +23,7 @@ const MODE_IDLE: u8 = 0;
 const MODE_PRESET: u8 = 1;
 const MODE_FIRST_TONE: u8 = 2;
 const MODE_FIRST_CRITICAL: u8 = MODE_FIRST_TONE + FIRST_CRITICAL_IDX;
-const MODE_FAULT_LOOP: u8 = 12;
+const MODE_FAULT_LOOP: u8 = 11;
 
 const DUTY_SOLID_PCT: u8 = 98;
 const DUTY_MAX_SPAN: u8 = 28;
@@ -47,17 +47,15 @@ pub enum ToneId {
     MenuTick = 5,
     /// Menu selection confirmation (`0xCC00`, 8 bits).
     MenuConfirm = 6,
-    /// Critical factory reset warning melody (`0xF3CF`).
-    FactoryReset = 7,
     /// Critical repeating fault warning (`0xAAAF`).
-    Fault = 8,
+    Fault = 7,
     /// Critical shutdown warning melody (`0xF0F0`).
-    Shutdown = 9,
+    Shutdown = 8,
 }
 
 // Stored bit-reversed (LSB-first) so playback shifts right without an `0x8000`
 // mask. Order must match `tone_index`.
-const PATTERN_BITS_LSB: [u16; 10] = [
+const PATTERN_BITS_LSB: [u16; 9] = [
     0xC000_u16.reverse_bits(), // Ack
     0xCC00_u16.reverse_bits(), // Nack
     0xF000_u16.reverse_bits(), // MuteOn
@@ -65,7 +63,6 @@ const PATTERN_BITS_LSB: [u16; 10] = [
     0xAA00_u16.reverse_bits(), // LockInhibited
     0x8000_u16.reverse_bits(), // MenuTick
     0xCC00_u16.reverse_bits(), // MenuConfirm
-    0xF3CF_u16.reverse_bits(), // FactoryReset
     0xAAAF_u16.reverse_bits(), // Fault
     0xF0F0_u16.reverse_bits(), // Shutdown
 ];
@@ -79,9 +76,8 @@ const fn tone_index(id: ToneId) -> u8 {
         ToneId::LockInhibited => 4,
         ToneId::MenuTick => 5,
         ToneId::MenuConfirm => 6,
-        ToneId::FactoryReset => 7,
-        ToneId::Fault => 8,
-        ToneId::Shutdown => 9,
+        ToneId::Fault => 7,
+        ToneId::Shutdown => 8,
     }
 }
 
@@ -253,7 +249,10 @@ impl BuzzerEngine {
         if active_critical {
             return active_on;
         }
-        !(input.muted && !input.force_unmuted) && (active_on || duty_on)
+        if duty_on {
+            return true;
+        }
+        !(input.muted && !input.force_unmuted) && active_on
     }
 
     /// Legacy wrapper forwarding to [`Self::step_10ms`] until callers migrate.

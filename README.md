@@ -11,6 +11,24 @@ Ferrous Wheel is experimental firmware. It runs the lights and power button on t
 > [!CAUTION]
 > The Update Bridge replaces Refloat on the motor controller. Reinstall Refloat before riding. The first installation needs an ST-Link and a verified backup of the original LCM firmware. A failed write can leave the board unable to turn on.
 
+## Controls
+
+All button shortcuts act immediately on release (no multi-click wait) and only run while the board is parked.
+
+| Action | Beeper cue | What it does |
+| --- | --- | --- |
+| **1× click** | Chirp (or 1–4 battery pips on off) | Toggle front/rear lights and status bar on or off. |
+| **2× click** | 2 beeps | **Headlight brightness**: Left = dimmer, Right = brighter (`15 / 40 / 70 / 100%`). |
+| **3× click** | Mute chirp | Toggle UI beep mute. High-duty, fault, lock, and shutdown alarms always stay on. |
+| **4× click** | 3 beeps | **Top bar look**: Left / Right cycles all 21 effects live (hold pad to step continuously). |
+| **5× click** | 4 beeps | **LCM duty alarm**: Left / Right sets threshold (`70%` default, `80%`, `90%`, `95%`). |
+| **6× click** | 5 beeps | **Idle auto-shutoff**: Left = off, Right = on. |
+| **Slow 1× while a slot is open** | Next slot's beeps | Step through remaining slots (`Brightness → Bar look → Duty alarm → Idle shutoff → Exit`). |
+| **Long hold (~2.3 s)** | Accelerating ticks | Guarded power off (release cancels). |
+| **4 s hold at boot** | Status LED solid | Enter bootloader OTA recovery. |
+
+While a slot is open, press both footpads, move the wheel, or wait 8 s to exit. Rest the board on its tail when tapping footpads if single-zone start is enabled in Refloat. On boards without a top status bar (such as stock XRV), the LCM plays 1–4 battery pips on boot (one per 25% quartile) and again when you turn the lights off.
+
 ## Build the firmware
 
 In this checkout's devenv, `cargo build -p lcm-fw` builds the universal bootloader and app as Cortex-M0 release ELFs.

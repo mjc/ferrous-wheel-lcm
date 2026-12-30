@@ -224,25 +224,9 @@ fn display_scene_precedence_and_override_state_advancement() {
     ref_anim.render_lock_breathe(96, &mut expected);
     assert_eq!(p.pixels, expected, "Lock must beat footpads and status-off");
 
-    // Verify PresetPreview beats Lock.
-    app.store
-        .prefs
-        .set_flag(Preferences::FLAG_STATUS_LEDS, true);
-    app.lighting.set_preview_ms(900);
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    ref_anim = Animator::new();
-    let expected_intensity = vesc_math::scale_ratio_floor::<255, 900, 900>(824).to_le_bytes()[0];
-    ref_anim.render_preset_preview(
-        app.store.prefs.headlight_preset,
-        expected_intensity,
-        &mut expected,
-    );
-    assert_eq!(p.pixels, expected, "PresetPreview must beat Lock");
-
-    // Verify CriticalBattery beats PresetPreview and renders non-black pulse.
+    // Verify CriticalBattery renders non-black pulse when parked.
     let mut crit_app = App::new(&mut p);
     crit_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
-    crit_app.lighting.set_preview_ms(500);
     let crit_pct = Percent::try_new(3).unwrap();
     crit_app.lighting.observe_battery(crit_pct);
     p.reply = Some(parked_frame());
@@ -254,7 +238,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     );
     assert_eq!(
         p.pixels, expected,
-        "CriticalBattery must beat PresetPreview"
+        "CriticalBattery must render non-black pulse"
     );
 
     // Verify Charging beats CriticalBattery.
@@ -271,20 +255,14 @@ fn display_scene_precedence_and_override_state_advancement() {
         "Charging progress bar at low SOC must beat CriticalBattery pulse"
     );
 
-    // Verify Fault beats Charging, PresetPreview still decrements under Fault, and Handtest beats Fault.
+    // Verify Fault beats Charging, and Handtest beats Fault.
     let mut f_app = App::new(&mut p);
     f_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
-    f_app.lighting.set_preview_ms(500);
     p.reply = Some(fault_frame(3));
     let _ = f_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    assert_eq!(
-        f_app.lighting.preview_ms(),
-        500 - 76,
-        "Fault overlay must still decrement PresetPreview"
-    );
     ref_anim = Animator::new();
     ref_anim.render_fault_bar(NonZeroU8::new(3).unwrap(), f_app.tick, 255, &mut expected);
-    assert_eq!(p.pixels, expected, "Fault must beat PresetPreview");
+    assert_eq!(p.pixels, expected, "Fault must render fault bar");
 
     // Handtest beats Fault (Surfdado pulsing amber + outer blue pads).
     let mut ht_payload = [0u8; 12];
@@ -308,13 +286,14 @@ fn display_scene_precedence_and_override_state_advancement() {
     );
     assert_eq!(p.pixels, expected, "Handtest must beat Fault");
 
-    // Handtest closes the menu via App::step's parked guard, then shows handtest.
+    // Handtest closes the slot via App::step's parked guard, then shows handtest.
     let mut m_app = App::new(&mut p);
     m_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     p.reply = Some(parked_frame());
     click_sequence(&mut m_app, &mut p, 4);
     assert!(m_app.menu.is_active());
     p.reply = Some(handtest_frame(FootpadState::Right));
+    let _ = m_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     let _ = m_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert!(!m_app.menu.is_active());
     ref_anim.render_handtest_idle(
@@ -325,7 +304,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     );
     assert_eq!(p.pixels, expected, "Handtest must close menu and render");
 
-    // Verify Lighting's direct overlay precedence: ShutdownFlash > Menu > Handtest > Fault.
+    // Verify Lighting's direct overlay precedence: ShutdownFlash > Slot > Handtest > Fault.
     let mut direct_lighting = Lighting::new();
     let mut ht_fault_sample = safe_telemetry();
     ht_fault_sample.source = Source::Refloat {
@@ -335,10 +314,6 @@ fn display_scene_precedence_and_override_state_advancement() {
     };
     ht_fault_sample.pads = FootpadState::Right;
     ht_fault_sample.fault = NonZeroU8::new(3);
-    let menu_open = MenuStatus::Open {
-        category: MenuCategory::StatusBrightness,
-        preview: crate::menu::MenuPreview::StatusBrightness(Percent::try_new(60).unwrap()),
-    };
     let direct_prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     direct_lighting.observe_sample(&ht_fault_sample, None);
     direct_lighting.render(
@@ -347,7 +322,7 @@ fn display_scene_precedence_and_override_state_advancement() {
             telemetry: Some(&ht_fault_sample),
             prefs: &direct_prefs,
             mode: IdleMode::Active,
-            menu_status: menu_open,
+            active_slot: Some(SettingSlot::DutyAlarm),
             charge_state: super::super::trackers::ChargeState::None,
             flags: super::super::lighting::LIGHT_SAFE,
             phase: 2,
@@ -355,10 +330,11 @@ fn display_scene_precedence_and_override_state_advancement() {
         },
     );
     assert_eq!(
-        p.pixels,
-        [[scale_percent(60); 3]; BAR_PIXELS],
-        "Menu must beat Handtest and Fault"
+        p.pixels[..7],
+        [[255, 0, 0]; 7],
+        "DutyAlarm slot preview (70% = 7 red LEDs) must beat Handtest and Fault"
     );
+    assert_eq!(p.pixels[7..], [[0; 3]; 3]);
 
     direct_lighting.render(
         &mut p,
@@ -366,7 +342,7 @@ fn display_scene_precedence_and_override_state_advancement() {
             telemetry: Some(&ht_fault_sample),
             prefs: &direct_prefs,
             mode: IdleMode::ShuttingDown,
-            menu_status: menu_open,
+            active_slot: Some(SettingSlot::DutyAlarm),
             charge_state: super::super::trackers::ChargeState::None,
             flags: super::super::lighting::LIGHT_SAFE,
             phase: 8,
@@ -376,7 +352,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     assert_eq!(
         p.pixels,
         [[255, 0, 0]; BAR_PIXELS],
-        "ShutdownFlash must beat Menu, Handtest, and Fault when tick & 4 == 0"
+        "ShutdownFlash must beat Slot, Handtest, and Fault when tick & 4 == 0"
     );
 
     // Verify Fault overlay over Rainbow still advances animator phase.
@@ -425,7 +401,7 @@ fn display_scene_precedence_and_override_state_advancement() {
         Percent::MAX,
         &pad_sample,
         255,
-        true,
+        70,
         None,
         false,
         &mut expected,

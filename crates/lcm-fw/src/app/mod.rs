@@ -11,7 +11,7 @@ mod trackers;
 use hk32f030m::EepromRegion;
 
 use lcm_core::{
-    Headlight, Motion, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, imu::COMM_GET_IMU_DATA_FRAME,
+    Headlight, Motion, Percent, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, imu::COMM_GET_IMU_DATA_FRAME,
     is_external_shutdown_payload, prefs::Preferences,
 };
 use lcm_protocol::update::ENTER_OTA_FRAME;
@@ -25,8 +25,8 @@ use self::trackers::{ChargeTracker, FreshInput, ImuTracker, TelemetryTracker};
 use crate::{
     buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
     divider::Divider,
-    input::{GestureEvent, GestureRecognizer, GestureSample},
-    menu::{AdjustDir, MenuCategory, MenuFeedback, MenuInput, SettingsMenu},
+    input::{Button, ButtonSample},
+    menu::{SettingSlot, SlotEditor},
     power::{IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
     uart::UartIdle,
 };
@@ -38,6 +38,58 @@ const _: () = assert!(SLOW_SLOT_PERIOD.is_power_of_two());
 
 const HEADLIGHT_PERIOD_MS: u8 = 20;
 const WS2812_PERIOD_MS: u8 = 25;
+
+/// Compile-time accelerating countdown tick mask indexed by [`Shutdown::hold_step`] (`4..=30`).
+///
+/// Spacing tightens from 5 frames down to every frame near the 2.3 s power-off threshold,
+/// compiling to a single Thumb-1 shift-and-test with zero runtime arithmetic.
+const SHUTDOWN_TICK_MASK: u32 = {
+    let mut mask: u32 = 0;
+    let mut step: u32 = 4;
+    while step <= 30 {
+        mask |= 1 << step;
+        let gap = if step < 14 {
+            5
+        } else if step < 21 {
+            4
+        } else if step < 26 {
+            3
+        } else if step < 28 {
+            2
+        } else {
+            1
+        };
+        step += gap;
+    }
+    mask
+};
+
+/// Map battery state of charge to `1..=4` audible pips (`0..=25`, `26..=50`, `51..=75`, `76..=100`).
+const fn battery_pips(pct: Percent) -> u8 {
+    let p = pct.get();
+    if p > 75 {
+        4
+    } else if p > 50 {
+        3
+    } else if p > 25 {
+        2
+    } else {
+        1
+    }
+}
+
+const _: () = {
+    assert!(battery_pips(Percent::try_new(0).unwrap()) == 1);
+    assert!(battery_pips(Percent::try_new(25).unwrap()) == 1);
+    assert!(battery_pips(Percent::try_new(26).unwrap()) == 2);
+    assert!(battery_pips(Percent::try_new(50).unwrap()) == 2);
+    assert!(battery_pips(Percent::try_new(51).unwrap()) == 3);
+    assert!(battery_pips(Percent::try_new(75).unwrap()) == 3);
+    assert!(battery_pips(Percent::try_new(76).unwrap()) == 4);
+    assert!(battery_pips(Percent::MAX) == 4);
+    assert!(SHUTDOWN_TICK_MASK & 0x0f == 0);
+    assert!((SHUTDOWN_TICK_MASK >> 30) & 1 == 1);
+};
 
 /// Typed UART poll request kind carried through [`crate::uart::UartSession`].
 #[repr(u8)]
@@ -134,14 +186,16 @@ pub struct App {
     buzzer: BuzzerEngine,
     phase: u8,
     pending_tone: Option<ToneId>,
+    boot_batt_announced: bool,
+    last_hold_step: u8,
     adc: AdcState,
     imu: ImuTracker,
     idle: IdleTimer,
     bms: BmsState,
     charge: ChargeTracker,
     shutdown: Shutdown,
-    gestures: GestureRecognizer,
-    menu: SettingsMenu,
+    button: Button,
+    menu: SlotEditor,
     store: PrefsStore,
     telemetry: TelemetryTracker,
     lighting: Lighting,
@@ -165,8 +219,8 @@ impl App {
             telemetry: TelemetryTracker::new(),
             imu: ImuTracker::new(),
             lighting: Lighting::new(),
-            gestures: GestureRecognizer::new(),
-            menu: SettingsMenu::new(),
+            button: Button::new(),
+            menu: SlotEditor::new(),
             idle: IdleTimer::new(),
             shutdown: Shutdown::default(),
             bms: BmsState::new(),
@@ -174,6 +228,8 @@ impl App {
             buzzer: BuzzerEngine::new(),
             adc: AdcState::default(),
             pending_tone: None,
+            boot_batt_announced: false,
+            last_hold_step: 0,
             tick: 0,
             phase: 0,
             buzz_div: Divider::fire_first(),
@@ -285,6 +341,9 @@ impl App {
                 Some(ev)
             }
         };
+        if !self.boot_batt_announced {
+            self.maybe_announce_boot_battery();
+        }
 
         if self.idle_inhibited() {
             self.idle.pause_for_config();
@@ -323,7 +382,7 @@ impl App {
         if !raw_pressed {
             self.shutdown.observe_button_without_poll(false);
         }
-        let sample = self.gestures.sample_ms(raw_pressed);
+        let sample = self.button.sample_ms(raw_pressed);
         let input = self.telemetry.fresh_input();
 
         if self
@@ -337,7 +396,7 @@ impl App {
         }
 
         let ext_active = self.bms.tick_external_shutdown_ms(1);
-        self.handle_gestures_and_menu(sample, input, 1);
+        self.handle_button_and_slots(sample, input, 1);
 
         let mode = self.current_idle_mode();
 
@@ -347,6 +406,7 @@ impl App {
 
         let do_headlights = self.headlight_div.tick();
         if do_headlights {
+            self.store.tick_debounce_20ms(1);
             let charger_present = self.store.prefs.active_low_charge_sense() && !self.adc.pd2_high;
             self.charge.update(
                 self.telemetry.current_ref(),
@@ -368,7 +428,7 @@ impl App {
                 telemetry: self.telemetry.current_ref(),
                 prefs: &self.store.prefs,
                 mode,
-                menu_status: self.menu.status(&self.store.prefs),
+                active_slot: self.menu.active_slot(),
                 charge_state: self.charge.state(),
                 flags,
                 phase: self.phase,
@@ -382,7 +442,7 @@ impl App {
             }
         }
         if idle_now {
-            self.store.flush(platform);
+            self.store.flush_debounced(platform);
         }
 
         self.bms.tick_heartbeat_ms(1);
@@ -410,16 +470,17 @@ impl App {
         let dt_ms = u16::try_from(crate::power::IDLE_TICK_MS).unwrap_or(76);
         self.telemetry.tick_comm_ms(crate::power::IDLE_TICK_MS);
         let pressed = platform.button_pressed();
-        let sample = self.gestures.sample(pressed);
+        let sample = self.button.sample(pressed);
         let input = self.telemetry.fresh_input();
 
         if self.shutdown.immediate_fault_kill(pressed, input.fault) {
             return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
         }
         let ext_active = self.bms.tick_external_shutdown_ms(dt_ms);
-        self.handle_gestures_and_menu(sample, input, dt_ms);
+        self.handle_button_and_slots(sample, input, dt_ms);
 
         let mode = self.current_idle_mode();
+        self.store.tick_debounce_20ms(4);
         let charger_present = self.store.prefs.active_low_charge_sense() && !self.adc.pd2_high;
         self.charge.update(
             self.telemetry.current_ref(),
@@ -434,7 +495,7 @@ impl App {
             telemetry: self.telemetry.current_ref(),
             prefs: &self.store.prefs,
             mode,
-            menu_status: self.menu.status(&self.store.prefs),
+            active_slot: self.menu.active_slot(),
             charge_state: self.charge.state(),
             flags,
             phase: self.phase,
@@ -452,9 +513,29 @@ impl App {
             ));
         }
 
-        self.store.flush(platform);
+        self.store.flush_debounced(platform);
         platform.finish_frame();
         AppAction::Continue
+    }
+
+    /// Announce initial battery quartile (`1..=4` pips) once after boot for bar-less boards.
+    fn maybe_announce_boot_battery(&mut self) {
+        if self.boot_batt_announced {
+            return;
+        }
+        let input = self.telemetry.fresh_input();
+        if input.control_pads.is_none() {
+            if self.telemetry.current_ref().is_some() {
+                self.boot_batt_announced = true;
+            }
+            return;
+        }
+        if let Some(pct) = self.lighting.battery_soc().percent() {
+            self.boot_batt_announced = true;
+            if !self.menu.is_active() && !input.locked && !input.fault {
+                self.buzzer.trigger_preset_beeps(battery_pips(pct));
+            }
+        }
     }
 
     #[inline(always)]
@@ -516,6 +597,13 @@ impl App {
             platform.set_buzzer(false);
             return;
         }
+        let hold_step = self.shutdown.hold_step();
+        if hold_step != self.last_hold_step {
+            self.last_hold_step = hold_step;
+            if hold_step >= 4 && ((SHUTDOWN_TICK_MASK >> hold_step) & 1 != 0) && tone.is_none() {
+                tone = Some(ToneId::MenuTick);
+            }
+        }
         let current = self.telemetry.current_ref();
         if (ext_active || (mode == IdleMode::ShuttingDown && current.is_some()))
             && self.phase.is_multiple_of(8)
@@ -530,13 +618,17 @@ impl App {
         } else {
             0
         };
+        let force_unmuted = self.menu.is_active()
+            || tone == Some(ToneId::MuteOn)
+            || tone == Some(ToneId::MuteOff)
+            || hold_step >= 4;
         let buzz = self.buzzer.step_10ms(BuzzerInput {
             duty,
             duty_alert_pct: self.store.prefs.duty_alert_pct,
             flywheel_active: self.telemetry.is_flywheel(),
             fault_active: input.fault,
             lock_alarm_active: input.locked && (pressed || !input.pads.is_clear()),
-            force_unmuted: self.menu.is_active(),
+            force_unmuted,
             muted: !self.store.prefs.enable_beep(),
             trigger: tone,
         });
@@ -554,150 +646,96 @@ impl App {
     }
 
     #[inline(never)]
-    fn handle_gestures_and_menu(&mut self, sample: GestureSample, input: FreshInput, dt_ms: u16) {
-        let gesture = sample.event;
-
+    fn handle_button_and_slots(&mut self, sample: ButtonSample, input: FreshInput, dt_ms: u16) {
         if input.locked {
-            if let Some(event) = gesture
-                && event.is_click()
-            {
+            if sample.click != 0 {
                 self.pending_tone = Some(ToneId::LockInhibited);
             }
-            if self.menu.is_active() {
+            self.menu.close();
+            return;
+        }
+
+        let click = sample.click;
+        if click != 0 {
+            let Some(pads) = input.control_pads else {
                 self.menu.close();
-            }
-            return;
-        }
-
-        if self.menu.is_active() {
-            let button_adjust = if sample.held {
-                match sample.held_clicks {
-                    1 => AdjustDir::Up,
-                    2 => AdjustDir::Down,
-                    _ => AdjustDir::None,
-                }
-            } else {
-                AdjustDir::None
+                return;
             };
-            let (dirty, feedback) = self.menu.update_compact(
-                &mut self.store.prefs,
-                MenuInput {
-                    next_category: gesture == Some(GestureEvent::SingleClick),
-                    prev_category: gesture == Some(GestureEvent::DoubleClick),
-                    exit_requested: gesture == Some(GestureEvent::QuadClick),
-                    button_adjust,
-                    stationary_pads: input.access.stationary_pads(),
-                    dt_ms,
-                },
-            );
-            if dirty {
-                self.store.mark_dirty();
-                match self.menu.category() {
-                    MenuCategory::HeadlightBrightness => {
-                        self.lighting
-                            .set_local_headlight(self.store.prefs.headlight_brightness);
-                    }
-                    MenuCategory::StatusBrightness => {
-                        self.lighting
-                            .set_local_status(self.store.prefs.status_brightness);
-                    }
-                    MenuCategory::BootAnim
-                    | MenuCategory::IdleAnim
-                    | MenuCategory::RideAnim
-                    | MenuCategory::DozeAnim
-                    | MenuCategory::ShutdownAnim
-                    | MenuCategory::PersonalColor
-                    | MenuCategory::DutyAlerts
-                    | MenuCategory::IdleTimeout
-                    | MenuCategory::EnableBeep
-                    | MenuCategory::EnableStatusLeds => {}
+            if self.menu.is_active() && click == 1 {
+                self.button.reset_chain();
+                match self.menu.step_next(pads) {
+                    Some(beeps) => self.buzzer.trigger_preset_beeps(beeps),
+                    None => self.pending_tone = Some(ToneId::Ack),
                 }
+                return;
             }
-            if let Some(fb) = feedback {
-                self.pending_tone = Some(match fb {
-                    MenuFeedback::Enter | MenuFeedback::Tick => ToneId::MenuTick,
-                    MenuFeedback::Confirm => ToneId::MenuConfirm,
-                    MenuFeedback::Exit => ToneId::Ack,
-                });
-            }
-            return;
-        }
-
-        let Some(event) = gesture else {
-            return;
-        };
-        if !event.is_click() {
-            return;
-        }
-        let safe = input.access.allows_parked_actions();
-        let tone = match event {
-            GestureEvent::SingleClick if safe => {
-                self.toggle_lights();
-                Some(ToneId::Ack)
-            }
-            GestureEvent::DoubleClick if safe => {
-                self.cycle_preset();
-                None
-            }
-            GestureEvent::TripleClick => {
-                let next = self.store.prefs.toggle_flag(Preferences::FLAG_BEEP);
-                self.store.mark_dirty();
-                Some(if next {
-                    ToneId::MuteOff
-                } else {
-                    ToneId::MuteOn
-                })
-            }
-            GestureEvent::QuadClick => {
-                if let Some(pads) = input.access.stationary_pads() {
-                    let _ = self.menu.open(pads);
-                    self.idle.pause_for_config();
-                    Some(ToneId::MenuTick)
-                } else {
-                    None
+            let slot = match click {
+                1 | 2 => {
+                    let on = self.store.prefs.toggle_flag(Preferences::FLAG_HEADLIGHTS);
+                    self.store.prefs.set_flag(Preferences::FLAG_STATUS_LEDS, on);
+                    self.store.mark_dirty();
+                    if click == 1 {
+                        self.lighting.trigger_toggle_flash(on);
+                        if !on && let Some(pct) = self.lighting.battery_soc().percent() {
+                            self.buzzer.trigger_preset_beeps(battery_pips(pct));
+                        } else {
+                            self.pending_tone = Some(ToneId::Ack);
+                        }
+                        return;
+                    }
+                    self.lighting.clear_toggle_flash();
+                    SettingSlot::Brightness
                 }
-            }
-            GestureEvent::PentaClick if safe => {
-                self.reset_preferences();
-                Some(ToneId::FactoryReset)
-            }
-            GestureEvent::UnknownClick => Some(ToneId::Nack),
-            GestureEvent::SingleClick
-            | GestureEvent::DoubleClick
-            | GestureEvent::PentaClick
-            | GestureEvent::Hold
-            | GestureEvent::ClickHold
-            | GestureEvent::DoubleClickHold => None,
-        };
-        if let Some(tone) = tone {
-            self.pending_tone = Some(tone);
+                3 | 4 => {
+                    let on = self.store.prefs.toggle_flag(Preferences::FLAG_BEEP);
+                    self.store.mark_dirty();
+                    if click == 3 {
+                        self.menu.close();
+                        self.pending_tone = Some(if on { ToneId::MuteOff } else { ToneId::MuteOn });
+                        return;
+                    }
+                    SettingSlot::BarLook
+                }
+                5 => SettingSlot::DutyAlarm,
+                6 => SettingSlot::IdleTimeout,
+                _ => {
+                    self.pending_tone = Some(ToneId::Nack);
+                    return;
+                }
+            };
+            let beeps = self.menu.open(slot, pads);
+            self.idle.pause_for_config();
+            self.buzzer.trigger_preset_beeps(beeps);
+            return;
         }
-    }
 
-    fn cycle_preset(&mut self) {
-        let preset = self.store.prefs.headlight_preset.next();
-        self.store.prefs.headlight_preset = preset;
-        let pct = preset.percent();
-        self.store.prefs.headlight_brightness = pct;
-        self.lighting.preview_preset(pct);
-        self.buzzer.trigger_preset_beeps(4 - preset.id());
-        self.store.mark_dirty();
-    }
-
-    fn toggle_lights(&mut self) {
-        let next = self.store.prefs.toggle_flag(Preferences::FLAG_HEADLIGHTS);
-        self.store
-            .prefs
-            .set_flag(Preferences::FLAG_STATUS_LEDS, next);
-        self.lighting.trigger_toggle_flash(next);
-        self.store.mark_dirty();
-    }
-
-    fn reset_preferences(&mut self) {
-        self.store
-            .prefs
-            .reset_to_defaults(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE);
-        self.store.mark_dirty();
+        if !self.menu.is_active() {
+            return;
+        }
+        let (dirty, cue) = self
+            .menu
+            .update(&mut self.store.prefs, input.control_pads, dt_ms);
+        if dirty {
+            self.store.mark_dirty();
+            if self.menu.active_slot() == Some(SettingSlot::Brightness) {
+                self.lighting
+                    .set_local_headlight(self.store.prefs.headlight_brightness);
+            }
+        }
+        let raw_cue = cue.raw();
+        if raw_cue != 0 {
+            const CUE_TONES: [ToneId; 4] = [
+                ToneId::MenuTick,
+                ToneId::MenuConfirm,
+                ToneId::Nack,
+                ToneId::Ack,
+            ];
+            if raw_cue <= 4 {
+                self.buzzer.trigger_preset_beeps(raw_cue);
+            } else {
+                self.pending_tone = CUE_TONES.get(usize::from(raw_cue - 5)).copied();
+            }
+        }
     }
 }
 

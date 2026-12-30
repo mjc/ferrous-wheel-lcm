@@ -52,7 +52,6 @@ fn all_tone_patterns_match_alcm_at_20ms_per_bit() {
         (ToneId::LockInhibited, 0xAA00, 16, false),
         (ToneId::MenuTick, 0x8000, 4, false),
         (ToneId::MenuConfirm, 0xCC00, 8, false),
-        (ToneId::FactoryReset, 0xF3CF, 16, true),
         (ToneId::Fault, 0xAAAF, 16, true),
         (ToneId::Shutdown, 0xF0F0, 16, true),
     ];
@@ -345,16 +344,19 @@ fn duty_ramp_periods_and_monotonic_speedup() {
 }
 
 #[test]
-fn duty_warning_obeys_mute_and_resets_phase_below_threshold() {
+fn duty_warning_bypasses_ui_mute_and_resets_phase_below_threshold() {
     let threshold = DutyAlertThreshold::try_new(85).unwrap();
     let mut b = BuzzerEngine::new();
     for _ in 0..40 {
-        assert!(!b.step_10ms(BuzzerInput {
-            duty: 100,
-            duty_alert_pct: threshold,
-            muted: true,
-            ..BuzzerInput::default()
-        }));
+        assert!(
+            b.step_10ms(BuzzerInput {
+                duty: 100,
+                duty_alert_pct: threshold,
+                muted: true,
+                ..BuzzerInput::default()
+            }),
+            "safety-critical duty alarm must bypass UI mute"
+        );
     }
 
     let mut b2 = BuzzerEngine::new();
@@ -431,6 +433,6 @@ fn legacy_step_wrapper_forwards_to_step_10ms() {
     assert!(b.step(0, threshold, false, false, Some(ToneId::Ack)));
     assert!(!b.step(0, threshold, false, true, Some(ToneId::Ack)));
     assert!(b.step(0, threshold, true, true, None));
-    assert!(!b.step(100, threshold, false, true, None));
+    assert!(b.step(100, threshold, false, true, None));
     assert!(b.step(99, threshold, false, false, None));
 }

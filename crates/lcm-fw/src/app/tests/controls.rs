@@ -83,33 +83,31 @@ fn parked_enter_ota_frame_is_accepted_and_riding_frame_is_rejected() {
 }
 
 #[test]
-fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
+fn multi_click_slots_toggle_brightness_mute_bar_duty_and_idle() {
     let mut p = Mock {
         reply: Some(parked_frame()),
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
 
-    click_sequence(&mut app, &mut p, 1);
+    // 1x toggles lights immediately on release (no 380 ms wait); EEPROM write is debounced 2 s.
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    p.button = true;
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    p.button = false;
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert!(!app.store.prefs.enable_headlights());
     assert!(!app.store.prefs.enable_status_leds());
+    assert_eq!(p.writes.len(), 0, "EEPROM flush must debounce for 2 s");
+    flush_debounce(&mut app, &mut p);
     assert_eq!(p.writes.len(), 2);
 
-    let initial_preset = app.store.prefs.headlight_preset;
+    // 2x self-cancels click 1's light flip and opens Brightness slot.
+    let lights_before = app.store.prefs.enable_headlights();
     click_sequence(&mut app, &mut p, 2);
-    assert_eq!(app.store.prefs.headlight_preset, initial_preset.next());
-    assert_eq!(
-        app.lighting.effective_headlight(Percent::MAX, true),
-        app.store.prefs.headlight_preset.percent(),
-    );
-
-    click_sequence(&mut app, &mut p, 3);
-    assert!(!app.store.prefs.enable_beep());
-
-    click_sequence(&mut app, &mut p, 4);
-    assert!(app.menu.is_active());
-    // Pressing left footpad while stationary must keep the menu open and edit headlight brightness.
-    let hl_before = app.store.prefs.headlight_brightness.get();
+    assert_eq!(app.store.prefs.enable_headlights(), lights_before);
+    assert_eq!(app.menu.active_slot(), Some(SettingSlot::Brightness));
+    // Left pad steps brightness down Full (100%) -> Bright (70%).
     p.reply = Some(refloat_frame(
         lcm_core::RefloatState::FaultStartup,
         FootpadState::Left,
@@ -119,21 +117,82 @@ fn multi_click_shortcuts_toggle_cycle_mute_menu_and_factory_reset() {
         &[],
     ));
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    assert!(app.menu.is_active());
-    assert_eq!(app.store.prefs.headlight_brightness.get(), hl_before - 5);
+    assert_eq!(
+        app.store.prefs.headlight_preset,
+        lcm_core::prefs::HeadlightPreset::Bright
+    );
+    assert_eq!(
+        app.lighting.effective_headlight(Percent::MAX, true),
+        lcm_core::prefs::HeadlightPreset::Bright.percent(),
+    );
+    // Both pads immediately exit any open slot.
+    p.reply = Some(refloat_frame(
+        lcm_core::RefloatState::FaultStartup,
+        FootpadState::Both,
+        0,
+        600,
+        None,
+        &[],
+    ));
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    assert!(!app.menu.is_active());
     p.reply = Some(parked_frame());
-    click_sequence(&mut app, &mut p, 4);
+
+    // 3x toggles UI mute immediately with lights unchanged.
+    let lights_before = app.store.prefs.enable_headlights();
+    click_sequence(&mut app, &mut p, 3);
+    assert_eq!(app.store.prefs.enable_headlights(), lights_before);
+    assert!(!app.store.prefs.enable_beep());
     assert!(!app.menu.is_active());
 
-    app.store.prefs.set_flag(Preferences::FLAG_BEEP, false);
-    app.store.prefs.personal_color_hue = 73;
-    click_sequence(&mut app, &mut p, 5);
-    assert_eq!(app.store.prefs, Preferences::defaults());
-    assert!(p.writes.len() >= 2);
-    let stored = p.storage.expect("factory defaults flushed");
+    // 4x self-cancels click 3's mute flip and opens BarLook slot.
+    let mute_before = app.store.prefs.enable_beep();
+    click_sequence(&mut app, &mut p, 4);
+    assert_eq!(app.store.prefs.enable_beep(), mute_before);
+    assert_eq!(app.menu.active_slot(), Some(SettingSlot::BarLook));
+
+    // Slow 1x while open steps BarLook -> DutyAlarm -> IdleTimeout -> Closed.
+    click_sequence(&mut app, &mut p, 1);
+    assert_eq!(app.menu.active_slot(), Some(SettingSlot::DutyAlarm));
+    // Right pad steps duty alarm 70% -> 80% (step twice in case the first lands on a slow poll slot).
+    p.reply = Some(refloat_frame(
+        lcm_core::RefloatState::FaultStartup,
+        FootpadState::Right,
+        0,
+        600,
+        None,
+        &[],
+    ));
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    assert_eq!(app.store.prefs.duty_alert_pct.get(), 80);
+    p.reply = Some(parked_frame());
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    click_sequence(&mut app, &mut p, 1);
+    assert_eq!(app.menu.active_slot(), Some(SettingSlot::IdleTimeout));
+    // Left pad turns idle timeout off explicitly.
+    p.reply = Some(refloat_frame(
+        lcm_core::RefloatState::FaultStartup,
+        FootpadState::Left,
+        0,
+        600,
+        None,
+        &[],
+    ));
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    assert!(!app.store.prefs.idle_timeout_enabled());
+    p.reply = Some(parked_frame());
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    click_sequence(&mut app, &mut p, 1);
+    assert!(!app.menu.is_active());
+
+    // Debounced flush writes both mirrored copies.
+    flush_debounce(&mut app, &mut p);
+    let stored = p.storage.expect("edited prefs flushed");
     for offset in [0, 64] {
         let record = stored[offset..offset + PREFS_BYTES].try_into().unwrap();
-        assert_eq!(Preferences::decode(record), Some(Preferences::defaults()));
+        assert_eq!(Preferences::decode(record), Some(app.store.prefs));
     }
 }
 
@@ -144,7 +203,18 @@ fn saved_headlight_preset_survives_reboot_without_remote_brightness() {
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
-    click_sequence(&mut app, &mut p, 2); // Full (100%) -> Bright (70%)
+    click_sequence(&mut app, &mut p, 2); // Open Brightness slot
+    p.reply = Some(refloat_frame(
+        lcm_core::RefloatState::FaultStartup,
+        FootpadState::Left,
+        0,
+        600,
+        None,
+        &[],
+    ));
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]); // Full (100%) -> Bright (70%)
+    p.reply = Some(parked_frame());
+    flush_debounce(&mut app, &mut p);
     assert_eq!(
         app.store.prefs.headlight_preset,
         lcm_core::prefs::HeadlightPreset::Bright
@@ -204,6 +274,23 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
     let mut app = App::new(&mut p);
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     click_sequence(&mut app, &mut p, 2);
+    p.reply = Some(refloat_frame(
+        lcm_core::RefloatState::FaultStartup,
+        FootpadState::Left,
+        0,
+        600,
+        Some(remote),
+        &[],
+    ));
+    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    p.reply = Some(refloat_frame(
+        lcm_core::RefloatState::FaultStartup,
+        FootpadState::None,
+        0,
+        600,
+        Some(remote),
+        &[],
+    ));
     let local = app.lighting.brightness();
     assert_ne!(local, Some(remote));
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
@@ -227,7 +314,7 @@ fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
 }
 
 #[test]
-fn local_gesture_toggles_headlights_and_opens_menu() {
+fn local_gesture_toggles_headlights_and_opens_slot() {
     let mut p = Mock {
         reply: Some(parked_frame()),
         ..Mock::default()
@@ -238,20 +325,17 @@ fn local_gesture_toggles_headlights_and_opens_menu() {
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     p.button = false;
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    for _ in 0..crate::input::INTER_CLICK_TICKS {
+    assert!(!app.store.prefs.enable_headlights());
+    for _ in 0..6 {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
-    assert!(!app.store.prefs.enable_headlights());
-    for _ in 0..4 {
+    for _ in 0..2 {
         p.button = true;
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         p.button = false;
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
-    for _ in 0..crate::input::INTER_CLICK_TICKS {
-        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-    }
-    assert!(app.menu.is_active());
+    assert_eq!(app.menu.active_slot(), Some(SettingSlot::Brightness));
 }
 
 #[test]
@@ -427,8 +511,10 @@ fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_re
     }
     assert!(app.lighting.battery_soc().is_full());
 
-    // Factory reset preserves the latched hardware capability flag.
-    app.reset_preferences();
+    // Resetting preferences preserves the latched hardware capability flag.
+    app.store
+        .prefs
+        .reset_to_defaults(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE);
     assert!(app.store.prefs.active_low_charge_sense());
 
     // Dropping PD2 < 3.0 V now enters Charging and reaches Full after 2,000 ms dwell.
@@ -480,4 +566,46 @@ fn cooperative_1khz_gates_ws2812_on_uart_idle_and_supports_button_menu() {
         p.pixels.iter().any(|px| *px != [0, 0, 0]),
         "WS2812 must flush immediately once UART returns idle"
     );
+}
+
+#[test]
+fn generic_vesc_stationary_supports_local_controls_without_loosening_ota() {
+    let mut p = Mock {
+        reply: None,
+        battery_permille: Some(720),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    // Trigger fallback to generic VESC selective telemetry (cmd 51), 0 ERPM / 0 A.
+    for _ in 0..8 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    let vesc_still = vesc_selective_frame(600, 720);
+    // Feed directly via observe_frame so the full 25-byte cmd 51 frame is parsed cleanly.
+    let (_, kind) = app.next_poll_request();
+    assert_eq!(kind, PollKind::Telemetry);
+    assert_eq!(
+        app.observe_frame(kind, Some(&vesc_still), &mut p),
+        AppAction::Continue
+    );
+    assert!(app.telemetry.fresh_input().control_pads.is_some());
+    assert!(
+        !app.telemetry.allows_enter_ota(),
+        "generic VESC must still block OTA entry"
+    );
+
+    // Clicking power button toggles lights in standalone VESC mode.
+    for _ in 0..5 {
+        let _ = app.tick_1ms(&mut p, None);
+    }
+    p.button = true;
+    for _ in 0..5 {
+        let _ = app.tick_1ms(&mut p, None);
+    }
+    p.button = false;
+    for _ in 0..5 {
+        let _ = app.tick_1ms(&mut p, None);
+    }
+    assert!(!app.store.prefs.enable_headlights());
 }

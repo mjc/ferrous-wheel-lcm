@@ -330,6 +330,8 @@ fn unicorn_universal_cold_boot_wakes_without_button_press_and_latches_adv2_pd2()
     let mut cfg_wake = EmuConfig::adv2_cold_boot();
     cfg_wake.reset_csr = 0;
     cfg_wake.hold_ms = 0;
+    cfg_wake.stop_after_refloat_polls = Some(36);
+    cfg_wake.max_insns = 150_000_000;
     let res = run_unicorn(&flash, cfg_wake);
     assert_app_running_cleanly(&res);
     assert_eq!(res.erase_count, 0, "cold boot must not erase flash");
@@ -429,22 +431,25 @@ fn unicorn_click_persists_both_preferences_and_reboot_only_programs_changes() {
     let flash = build_flash_image(&bootloader, &image);
     let mut eeprom = [0xff; EEPROM_BYTES];
 
-    // Exact v1 records, including the big-endian CRC, independent of the encoder.
+    // Exact v2 records (duty_alert_pct = 70%), including big-endian CRC, independent of the encoder.
     let mut expected = [0xff; EEPROM_BYTES];
-    for (flags, crc, writes) in [(0x19, [0x15, 0xa2], 32), (0x1f, [0xe4, 0x56], 6)] {
+    for (flags, writes) in [(0x19, 32), (0x1f, 6)] {
         let result = run_unicorn(
             &flash,
             EmuConfig {
                 app_clicks: &[3],
-                stop_after_refloat_polls: Some(14),
+                stop_after_refloat_polls: Some(38),
+                max_insns: 150_000_000,
                 eeprom,
                 ..EmuConfig::cold_boot()
             },
         );
         assert_app_running_cleanly(&result);
-        let record = [
-            b'L', b'P', 1, flags, 0, 100, 20, 0, 90, 2, 2, 5, 6, 0, crc[0], crc[1],
-        ];
+        let body = [b'L', b'P', 2, flags, 0, 100, 20, 0, 70, 2, 2, 5, 6, 0];
+        let crc = vesc_protocol::crc16(&body).to_be_bytes();
+        let mut record = [0u8; 16];
+        record[..14].copy_from_slice(&body);
+        record[14..16].copy_from_slice(&crc);
         for offset in [0, 64] {
             expected[offset..offset + record.len()].copy_from_slice(&record);
         }

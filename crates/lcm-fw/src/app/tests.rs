@@ -4,7 +4,7 @@ use super::eeprom_prefs::MAX_WRITE_ATTEMPTS;
 use super::lighting::scale_percent;
 use super::trackers::IMU_STALE_MISSES;
 use super::*;
-use crate::menu::MenuStatus;
+use crate::menu::SettingSlot;
 use core::num::NonZeroU8;
 use lcm_core::anim::{Animator, BAR_PIXELS, Effect};
 use lcm_core::prefs::{AnimSlot, PREFS_BYTES};
@@ -189,18 +189,20 @@ fn safe_telemetry() -> Telemetry {
 }
 fn click_sequence(app: &mut App, p: &mut Mock, count: usize) {
     let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
-    for click in 0..count {
+    for _ in 0..count {
         p.button = true;
         let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
         p.button = false;
         let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
-        if click + 1 < count {
-            for _ in 0..crate::input::INTER_CLICK_TICKS - 1 {
-                let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
-            }
-        }
     }
-    for _ in 0..crate::input::INTER_CLICK_TICKS {
+    // Wait > INTER_CLICK_MS (6 * 76 ms = 456 ms) so the next sequence starts fresh at click 1.
+    for _ in 0..6 {
+        let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
+    }
+}
+
+fn flush_debounce(app: &mut App, p: &mut Mock) {
+    for _ in 0..26 {
         let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
     }
 }

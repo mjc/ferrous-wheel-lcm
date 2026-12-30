@@ -113,6 +113,7 @@ pub(super) enum TelemetryAccess {
 }
 
 impl TelemetryAccess {
+    #[cfg(test)]
     pub(super) const fn stationary_pads(self) -> Option<FootpadState> {
         match self {
             Self::Stationary(pads) => Some(pads),
@@ -131,14 +132,17 @@ impl TelemetryAccess {
 /// Compact 1-byte freshness + access state paired with [`TelemetryTracker::current`]:
 /// - `0`: Unavailable
 /// - `1..TELEMETRY_STALE_MISSES` (`1..=19`): Cached with miss count
-/// - `20` (`FRESH_UNSAFE`): Fresh, non-stationary / VESC fallback
-/// - `21..=24` (`FRESH_STATIONARY_BASE + pads.id()`): Fresh, stationary Refloat
+/// - `20` (`FRESH_UNSAFE`): Fresh, non-stationary / loaded VESC
+/// - `21` (`FRESH_VESC_STILL`): Fresh, strict 0-ERPM / <=1 A generic VESC (local controls only)
+/// - `22..=25` (`FRESH_STATIONARY_BASE + pads.id()`): Fresh, stationary Refloat
 const FRESH_UNAVAILABLE: u8 = 0;
 const FRESH_UNSAFE: u8 = TELEMETRY_STALE_MISSES;
-const FRESH_STATIONARY_BASE: u8 = FRESH_UNSAFE + 1;
+const FRESH_VESC_STILL: u8 = FRESH_UNSAFE + 1;
+const FRESH_STATIONARY_BASE: u8 = FRESH_VESC_STILL + 1;
 
 const _: () = {
-    assert!(FRESH_STATIONARY_BASE == 21);
+    assert!(FRESH_VESC_STILL == 21);
+    assert!(FRESH_STATIONARY_BASE == 22);
     assert!(FootpadState::None.id() == 0);
 };
 
@@ -146,6 +150,8 @@ const _: () = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FreshInput {
     pub(super) access: TelemetryAccess,
+    /// Stationary pad state qualified for local lighting/slot controls (Refloat or strict 0-ERPM VESC).
+    pub(super) control_pads: Option<FootpadState>,
     pub(super) locked: bool,
     pub(super) fault: bool,
     pub(super) pads: FootpadState,
@@ -228,6 +234,7 @@ impl TelemetryTracker {
             };
             FreshInput {
                 access,
+                control_pads: (self.freshness >= FRESH_VESC_STILL).then_some(t.pads),
                 locked: is_disabled_refloat(t),
                 fault: t.fault.is_some(),
                 pads: t.pads,
@@ -235,6 +242,7 @@ impl TelemetryTracker {
         } else {
             FreshInput {
                 access: TelemetryAccess::Unsafe,
+                control_pads: None,
                 locked: false,
                 fault: self.comm.comm_timeout_fault(),
                 pads: FootpadState::None,
@@ -286,6 +294,11 @@ impl TelemetryTracker {
                 if let Some(telemetry) = self.current.as_mut() {
                     if let Source::Vesc = telemetry.source {
                         telemetry.pads = adc_pads;
+                        if telemetry.erpm == 0
+                            && telemetry.input_current.as_centiamps().unsigned_abs() <= 100
+                        {
+                            freshness = FRESH_VESC_STILL;
+                        }
                         if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
                             allow_missing = true;
                             evidence = ShutdownEvidence::Missing;

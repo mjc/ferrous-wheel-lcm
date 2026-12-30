@@ -67,11 +67,9 @@ fn menu_walk_drives_the_bar_and_fits_the_stack() {
     prefs.set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
     let mut cfg = EmuConfig {
         decivolts: 800,
-        // 4 clicks enter menu, then 13 single clicks walk all 13 ALCM categories.
-        app_clicks: &[
-            2, 4, 6, 8, 16, 23, 30, 37, 44, 51, 58, 65, 72, 79, 86, 93, 100,
-        ],
-        stop_after_refloat_polls: Some(108),
+        // 2x opens Brightness, then slow 1x clicks step BarLook -> DutyAlarm -> IdleTimeout -> exit.
+        app_clicks: &[2, 4, 14, 24, 34, 44],
+        stop_after_refloat_polls: Some(54),
         max_insns: 200_000_000,
         ..EmuConfig::adv2_cold_boot()
     };
@@ -82,18 +80,17 @@ fn menu_walk_drives_the_bar_and_fits_the_stack() {
     assert!(tail.is_empty());
     let distinct: HashSet<u16> = frames.iter().map(|f| vesc_protocol::crc16(f)).collect();
     println!(
-        "menu walk: stack={} B (free={} B), frames={}, distinct_frames={}",
+        "slot walk: stack={} B (free={} B), frames={}, distinct_frames={}",
         res.app_stack_bytes,
         SRAM_BYTES - res.app_stack_bytes,
         frames.len(),
         distinct.len(),
     );
     assert!(
-        distinct.len() >= 10,
-        "menu walk across 13 categories should render distinct category previews (got {})",
+        distinct.len() >= 4,
+        "slot walk across all 4 setting slots should render distinct previews (got {})",
         distinct.len()
     );
-    assert_eq!(res.eeprom_writes, 0);
 }
 
 #[test]

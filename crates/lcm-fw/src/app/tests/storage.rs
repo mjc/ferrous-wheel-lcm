@@ -9,7 +9,7 @@ fn failed_eeprom_write_stops_retrying_after_bound() {
     };
     let mut app = App::new(&mut p);
     click_sequence(&mut app, &mut p, 1);
-    for _ in 0..10 {
+    for _ in 0..35 {
         let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
     assert_eq!(p.writes.len(), usize::from(MAX_WRITE_ATTEMPTS));

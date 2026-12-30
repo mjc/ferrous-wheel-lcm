@@ -36,12 +36,6 @@ impl Frames {
     pub(crate) const fn count(self) -> u16 {
         self.0
     }
-
-    pub(crate) const fn short(self) -> u8 {
-        let [lo, hi] = self.0.to_le_bytes();
-        assert!(hi == 0, "frame count exceeds u8");
-        lo
-    }
 }
 
 /// Number of consecutive fresh parked samples required after button release.
@@ -207,6 +201,13 @@ pub struct Shutdown {
 const _: () = assert!(core::mem::size_of::<Shutdown>() == 1);
 
 impl Shutdown {
+    /// Return the current parked hold step (`0` when not holding, `1..=30` while holding).
+    #[inline(always)]
+    #[must_use]
+    pub const fn hold_step(&self) -> u8 {
+        self.state.saturating_sub(1)
+    }
+
     /// Process button state on a scheduled non-telemetry tick (e.g. IMU poll):
     /// releasing the button immediately cancels any in-progress hold, while
     /// keeping the button pressed pauses without advancing toward shutdown.

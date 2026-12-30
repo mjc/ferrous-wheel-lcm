@@ -156,9 +156,13 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
         inverted: false,
     };
     let mut expected_duty = [[0; 3]; BAR_PIXELS];
-    Display::status_bar_for_percent(
+    Display::status_bar_with_options(
         Percent::try_new(55).unwrap(),
         &high_duty,
+        scale_percent(app.store.prefs.status_brightness.get()),
+        app.store.prefs.duty_alert_pct.get(),
+        None,
+        true,
         &mut expected_duty,
     );
     p.reply = Some(riding_frame(85));
@@ -181,7 +185,7 @@ fn status_bar_uses_vesc_battery_soc_independent_of_pack_voltage() {
             telemetry: Some(&parked),
             prefs: &prefs,
             mode: IdleMode::Active,
-            menu_status: MenuStatus::Closed,
+            active_slot: None,
             charge_state: super::super::trackers::ChargeState::None,
             flags: super::super::lighting::LIGHT_SAFE,
             phase: 2,
