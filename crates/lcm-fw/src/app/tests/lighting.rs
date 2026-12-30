@@ -291,3 +291,115 @@ fn expired_headlights_restart_from_dark_in_either_direction() {
         assert_eq!(p.lights.signed_percent(), if erpm < 0 { -2 } else { 2 });
     }
 }
+
+#[test]
+fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
+    let mut prefs = Preferences::defaults();
+    prefs.status_brightness = Percent::MAX;
+    prefs.set_animation(AnimSlot::Ride, Effect::Flux);
+
+    let mut lighting = super::super::lighting::Lighting::new();
+    let mut p = Mock::default();
+
+    let mut riding = safe_telemetry();
+    riding.source = Source::Refloat {
+        state: lcm_core::RefloatState::Running,
+        handtest: false,
+        brightness: None,
+    };
+    riding.motion = Motion::Riding {
+        duty: 30,
+        inverted: false,
+    };
+    riding.pads = FootpadState::Both;
+    riding.erpm = 1000;
+
+    let mut expected_flux = [[0; 3]; BAR_PIXELS];
+    Animator::new().render_effect(Effect::Flux, 0, 255, &mut expected_flux);
+
+    lighting.observe_battery(Percent::try_new(80).unwrap());
+    lighting.observe_sample(&riding, None);
+    lighting.render(
+        &mut p,
+        super::super::lighting::LightingInput {
+            telemetry: Some(&riding),
+            prefs: &prefs,
+            mode: IdleMode::Active,
+            active_slot: None,
+            charge_state: super::super::trackers::ChargeState::None,
+            flags: 0,
+            phase: 0,
+            dt_ms: 25,
+        },
+    );
+    assert_eq!(
+        p.pixels, expected_flux,
+        "faded-out footpads (|erpm| >= 475) must not hide AnimSlot::Ride"
+    );
+
+    // Slow riding (|erpm| <= 250) still keeps visible footpad feedback over Ride.
+    riding.erpm = 200;
+    let mut expected_pads = [[0; 3]; BAR_PIXELS];
+    Display::status_bar_with_options(
+        Percent::try_new(80).unwrap(),
+        &riding,
+        255,
+        prefs.duty_alert_pct.get(),
+        None,
+        true,
+        &mut expected_pads,
+    );
+    lighting.observe_sample(&riding, None);
+    lighting.render(
+        &mut p,
+        super::super::lighting::LightingInput {
+            telemetry: Some(&riding),
+            prefs: &prefs,
+            mode: IdleMode::Active,
+            active_slot: None,
+            charge_state: super::super::trackers::ChargeState::None,
+            flags: 0,
+            phase: 1,
+            dt_ms: 25,
+        },
+    );
+    assert_eq!(
+        p.pixels, expected_pads,
+        "visible footpads (|erpm| <= 250) must still override AnimSlot::Ride"
+    );
+
+    // High duty (>= 70%) still overrides Ride even above 475 ERPM.
+    riding.erpm = 1000;
+    riding.motion = Motion::Riding {
+        duty: 85,
+        inverted: false,
+    };
+    let mut expected_duty = [[0; 3]; BAR_PIXELS];
+    Display::status_bar_with_options(
+        Percent::try_new(80).unwrap(),
+        &riding,
+        255,
+        prefs.duty_alert_pct.get(),
+        None,
+        true,
+        &mut expected_duty,
+    );
+    lighting.observe_sample(&riding, None);
+    lighting.render(
+        &mut p,
+        super::super::lighting::LightingInput {
+            telemetry: Some(&riding),
+            prefs: &prefs,
+            mode: IdleMode::Active,
+            active_slot: None,
+            charge_state: super::super::trackers::ChargeState::None,
+            flags: 0,
+            phase: 2,
+            dt_ms: 25,
+        },
+    );
+    assert_eq!(
+        p.pixels, expected_duty,
+        "high-duty gauge must still override AnimSlot::Ride"
+    );
+}

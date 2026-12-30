@@ -471,7 +471,17 @@ mod tests {
         assert!(p.active_low_charge_sense());
         assert_eq!(Preferences::decode(&p.encode()), Some(p));
         assert_eq!(Effect::Off.next(), Effect::Solid);
-        assert_eq!(Effect::PersonalScan.next(), Effect::Off);
+        assert_eq!(Effect::Weld.next(), Effect::Off);
+        // Retired legacy IDs remain valid in EEPROM records.
+        for retired in [3u8, 5, 8, 11, 14, 15, 18, 19] {
+            let mut b = p.encode();
+            b[11] = retired;
+            let sum = crc16(&b[..14]).to_be_bytes();
+            b[14] = sum[0];
+            b[15] = sum[1];
+            let decoded = Preferences::decode(&b).expect("retired ID must decode");
+            assert_eq!(decoded.animation(AnimSlot::Ride).id(), retired);
+        }
     }
 
     #[test]

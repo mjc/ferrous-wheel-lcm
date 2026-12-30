@@ -1,6 +1,7 @@
 //! Integer-only animation patterns for the ten-pixel light bar.
 
 mod color;
+mod originals;
 #[cfg(test)]
 mod tests;
 
@@ -60,24 +61,51 @@ vesc_protocol::wire_enum! {
         ComplementaryWave = 19,
         /// Bouncing scanner in the personal hue.
         PersonalScan = 20,
+        /// Ferrous Wheel signature: hot center pulses cooling outward.
+        Temper = 21,
+        /// Ferrous Wheel: slow drifting aurora waves.
+        Aurora = 22,
+        /// Ferrous Wheel: turquoise and violet beads merging at center.
+        Flux = 23,
+        /// Ferrous Wheel: two-wave constructive/destructive interference.
+        Interference = 24,
+        /// Ferrous Wheel: opposing magnetic trails with white-hot overlap.
+        EddyCurrent = 25,
+        /// Ferrous Wheel: moving white-hot arc throwing cooling sparks.
+        Weld = 26,
     }
 }
 
 impl Effect {
-    /// Number of stable effect identifiers.
-    pub const COUNT: u8 = 21;
+    /// Number of stable effect identifiers (21 legacy IDs + 6 originals).
+    pub const COUNT: u8 = 27;
 
-    /// Step forward or backward by one effect, wrapping at both ends.
+    /// Legacy wire IDs retired from pad/menu cycling while remaining valid in
+    /// saved preferences (`KnightRider`, `Rainbow`, `Implode`, `Police`,
+    /// `RainbowScan`, `RainbowMirror`, `Scroll120`, `ComplementaryWave`).
+    const HIDDEN_LEGACY_MASK: u32 =
+        (1 << 3) | (1 << 5) | (1 << 8) | (1 << 11) | (1 << 14) | (1 << 15) | (1 << 18) | (1 << 19);
+
+    /// Step forward or backward to the next visible effect, wrapping at both ends.
     #[must_use]
     pub const fn step(self, forward: bool) -> Self {
-        let id = self.id();
-        let next_id = if forward {
-            if id + 1 >= Self::COUNT { 0 } else { id + 1 }
-        } else if id == 0 {
-            Self::COUNT - 1
-        } else {
-            id - 1
-        };
+        let mut next_id = self.id();
+        loop {
+            next_id = if forward {
+                if next_id + 1 >= Self::COUNT {
+                    0
+                } else {
+                    next_id + 1
+                }
+            } else if next_id == 0 {
+                Self::COUNT - 1
+            } else {
+                next_id - 1
+            };
+            if Self::HIDDEN_LEGACY_MASK & (1u32 << next_id) == 0 {
+                break;
+            }
+        }
         match Self::from_wire_id(next_id) {
             Some(effect) => effect,
             None => Self::Off,
@@ -102,6 +130,7 @@ impl Effect {
 pub struct Animator {
     phase: u8,
     random: u16,
+    subphase: u16,
 }
 
 const BAR_LEN: u8 = BAR_PIXELS.to_le_bytes()[0];
@@ -180,38 +209,39 @@ pub fn fade_pixels(pixels: &mut [[u8; 3]; BAR_PIXELS], scale: u8) {
     }
 }
 
-/// Evaluate one pixel's `(hue, value)` with all parameters passed in `r0..=r3`
-/// (`packed = [phase, random, intensity, flip_bar]`) outside the 10-pixel loop
-/// so LLVM's LICM does not hoist all 21 effect arms onto a large Thumb-1 stack frame.
+/// Evaluate one pixel's `(hue, value)` for the deduplicated legacy effects
+/// with all parameters passed in `r0..=r3` (`packed = [phase, random, intensity, flip_bar]`)
+/// outside the 10-pixel loop so LLVM's LICM does not hoist all arms onto a large
+/// Thumb-1 stack frame.
 #[inline(never)]
 fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) {
     const HUE_RED: u8 = 0;
     const HUE_FIRE: u8 = 12;
     const HUE_GREEN: u8 = 86;
     const HUE_BLUE: u8 = 172;
-    // Remap interleaved wire IDs (0..=20) to 9 dense math groups so LLVM emits
-    // a 9-entry jump table instead of a 21-entry table full of duplicates.
+    // Remap all 21 legacy wire IDs (0..=20) to 9 dense math groups so retired
+    // IDs alias cleanly to their retained visual behavior with zero jump bloat.
     const GROUP: [u8; 21] = [
         0, // 0: Off
         0, // 1: Solid
         1, // 2: Battery
-        3, // 3: KnightRider
+        3, // 3: KnightRider -> PersonalScan
         3, // 4: Fire
-        4, // 5: Rainbow
+        4, // 5: Rainbow -> RainbowBar
         0, // 6: Breathe
         5, // 7: Expand
-        5, // 8: Implode
+        5, // 8: Implode -> Expand
         6, // 9: Sparkle
         3, // 10: Comet
-        7, // 11: Police
+        7, // 11: Police -> TheFuzz
         8, // 12: Wave
         2, // 13: Classic
-        3, // 14: RainbowScan
-        4, // 15: RainbowMirror
+        3, // 14: RainbowScan -> PersonalScan
+        4, // 15: RainbowMirror -> RainbowBar
         4, // 16: RainbowBar
         7, // 17: TheFuzz
-        4, // 18: Scroll120
-        8, // 19: ComplementaryWave
+        4, // 18: Scroll120 -> RainbowBar
+        8, // 19: ComplementaryWave -> Wave
         3, // 20: PersonalScan
     ];
 
@@ -267,42 +297,17 @@ fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) 
                     let raw = if step >= 18 { step - 18 } else { step };
                     (if raw >= 10 { 18 - raw } else { raw }, 44, position)
                 };
-                let scan_hue = if effect == Effect::KnightRider {
-                    HUE_RED
-                } else if effect == Effect::RainbowScan {
-                    phase
-                } else {
-                    hue
-                };
                 let drop = i32::from(intensity) - i32::from(pos.abs_diff(head)) * fade;
-                (scan_hue, if drop > 0 { drop.to_le_bytes()[0] } else { 0 })
+                (hue, if drop > 0 { drop.to_le_bytes()[0] } else { 0 })
             }
         }
-        4 => {
-            let mirror = effect == Effect::RainbowMirror;
-            let flip = flip_bar && effect.id() >= Effect::RainbowBar.id();
-            let pos = if mirror {
-                center_dist(position)
-            } else {
-                bar_pos(position, flip)
-            };
-            let step = if mirror { 51 } else { 25 };
-            let local = phase.wrapping_add(pos.wrapping_mul(step));
-            let pixel_hue = if effect == Effect::Scroll120 {
-                hue.wrapping_add(scale_u8(85, tri_wave(local)))
-            } else {
-                local
-            };
-            (pixel_hue, intensity)
-        }
+        4 => (
+            phase.wrapping_add(bar_pos(position, flip_bar).wrapping_mul(25)),
+            intensity,
+        ),
         5 => {
             let radius = rem_by_6(phase >> 4);
-            let dist = center_dist(position);
-            let lit = if effect == Effect::Expand {
-                dist <= radius
-            } else {
-                dist >= radius
-            };
+            let lit = center_dist(position) <= radius;
             (hue, if lit { intensity } else { 0 })
         }
         6 => (
@@ -314,45 +319,20 @@ fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) 
             },
         ),
         7 => {
-            if effect == Effect::Police {
-                (
-                    if (position + (phase >> 4)) & 1 == 0 {
-                        HUE_RED
-                    } else {
-                        HUE_BLUE
-                    },
-                    intensity,
-                )
-            } else {
-                let slot = (phase >> 2) & 0x0f;
-                let right = slot >= 8;
-                (
-                    if right { HUE_BLUE } else { HUE_RED },
-                    if (slot & 1) == 0 && (position >= 5) == right {
-                        intensity
-                    } else {
-                        0
-                    },
-                )
-            }
+            let slot = (phase >> 2) & 0x0f;
+            let right = slot >= 8;
+            (
+                if right { HUE_BLUE } else { HUE_RED },
+                if (slot & 1) == 0 && (position >= 5) == right {
+                    intensity
+                } else {
+                    0
+                },
+            )
         }
         _ => {
-            let comp = effect == Effect::ComplementaryWave;
-            let second = comp && position >= 5;
-            let dist = if comp {
-                center_dist(position)
-            } else {
-                position
-            };
-            let step = if comp { 32 } else { 21 };
-            let local = phase.wrapping_add(dist.wrapping_mul(step));
-            let wave_phase = if second {
-                local.wrapping_add(128)
-            } else {
-                local
-            };
-            let pixel_hue = if second { hue.wrapping_add(128) } else { hue };
-            (pixel_hue, scale_u8(tri_wave(wave_phase), intensity))
+            let local = phase.wrapping_add(position.wrapping_mul(21));
+            (hue, scale_u8(tri_wave(local), intensity))
         }
     }
 }
@@ -366,6 +346,7 @@ impl Animator {
         Self {
             phase: 0,
             random: 0,
+            subphase: 0,
         }
     }
 
@@ -421,8 +402,21 @@ impl Animator {
         flip_bar: bool,
         pixels: Option<&mut [[u8; 3]; BAR_PIXELS]>,
     ) {
+        // Per-effect 16-bit phase increments for nominal 40 Hz ticks
+        // (`round(65536 / (40 * period_s))`):
+        // Temper 3.6s, Aurora 16s, Flux 4.8s, Interference 7.2s, EddyCurrent 4.8s, Weld 4.6s.
+        const ORIGINAL_SPEED: [u16; 6] = [455, 102, 341, 228, 341, 356];
+
         let phase = self.phase;
         self.phase = phase.wrapping_add(1);
+        let original_idx = effect.id().wrapping_sub(Effect::Temper.id());
+        let effect_phase = if let Some(&speed) = ORIGINAL_SPEED.get(usize::from(original_idx)) {
+            let now = self.subphase;
+            self.subphase = now.wrapping_add(speed);
+            now.to_le_bytes()[1]
+        } else {
+            phase
+        };
         if effect == Effect::Fire || effect == Effect::Sparkle {
             self.next_random();
         }
@@ -430,14 +424,19 @@ impl Animator {
             return;
         };
         let packed = u32::from_le_bytes([
-            phase,
+            effect_phase,
             (self.random ^ Self::RNG_SEED).to_le_bytes()[0],
             intensity,
             u8::from(flip_bar),
         ]);
+        let is_original = effect.id() >= Effect::Temper.id();
         for (position, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
-            let (pixel_hue, pixel_val) = effect_pixel(effect, position, hue, packed);
-            *pixel = hsv_to_rgb(pixel_hue, pixel_val);
+            *pixel = if is_original {
+                originals::original_pixel(effect, position, packed)
+            } else {
+                let (pixel_hue, pixel_val) = effect_pixel(effect, position, hue, packed);
+                hsv_to_rgb(pixel_hue, pixel_val)
+            };
         }
     }
 

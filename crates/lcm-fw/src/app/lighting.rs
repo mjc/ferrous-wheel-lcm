@@ -372,7 +372,7 @@ impl Lighting {
             let effect_params = if is_disabled_refloat(t) {
                 self.boot_ms_elapsed = BOOT_ANIM_MS;
                 Some((Effect::Breathe, 0, LOCK_BREATHE_INTENSITY, false))
-            } else if t.pads != FootpadState::None {
+            } else if t.pads != FootpadState::None && Display::footpad_visible(t.motion, t.erpm) {
                 self.boot_ms_elapsed = BOOT_ANIM_MS;
                 None
             } else if !input.prefs.enable_status_leds() {

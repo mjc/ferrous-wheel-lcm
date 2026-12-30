@@ -5,7 +5,7 @@ use core::num::NonZeroU8;
 
 #[test]
 fn every_effect_renders_and_advances_phase() {
-    assert_eq!(Effect::COUNT, 21);
+    assert_eq!(Effect::COUNT, 27);
     let mut animator = Animator::new();
     let mut pixels = [[255; 3]; BAR_PIXELS];
     for id in 0..Effect::COUNT {
@@ -92,28 +92,20 @@ fn hidden_effects_keep_the_visible_phase_and_random_sequence() {
 }
 
 #[test]
-fn knight_rider_bounces_red_within_bar_bounds() {
+fn knight_rider_aliases_personal_scan_in_supplied_hue() {
     let mut a = Animator::new();
-    let mut p = [[0; 3]; BAR_PIXELS];
-    let mut expected_heads = [0usize; 20];
-    for (i, head) in expected_heads.iter_mut().enumerate() {
-        let raw = i % 18;
-        *head = if raw >= 10 { 18 - raw } else { raw };
+    let mut b = Animator::new();
+    let mut pa = [[0; 3]; BAR_PIXELS];
+    let mut pb = [[0; 3]; BAR_PIXELS];
+    for _ in 0..160 {
+        a.render_effect(Effect::KnightRider, 120, 200, &mut pa);
+        b.render_effect(Effect::PersonalScan, 120, 200, &mut pb);
+        assert_eq!(pa, pb);
     }
-    for (step, &expected_head) in expected_heads.iter().enumerate() {
-        for _ in 0..8 {
-            a.render_effect(Effect::KnightRider, 120, 200, &mut p);
-            let peak = p
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, px)| px[0])
-                .map(|(idx, _)| idx)
-                .unwrap();
-            assert_eq!(peak, expected_head, "step {step}");
-            assert_eq!(p[peak], [200, 0, 0], "KnightRider stays red");
-            assert!(p.iter().all(|px| px[1] == 0 && px[2] == 0));
-        }
-    }
+    let mut r = Animator::new();
+    r.render_effect(Effect::PersonalScan, 0, 200, &mut pa);
+    assert_eq!(pa[0], [200, 0, 0]);
+    assert!(pa.iter().all(|px| px[1] == 0 && px[2] == 0));
 }
 
 #[test]
@@ -141,13 +133,13 @@ fn classic_progressively_fills_and_holds_full() {
 }
 
 #[test]
-fn alcm_effects_and_flip_bar_behave_as_specified() {
+fn deduplicated_classics_and_flip_bar_behave_as_specified() {
     let mut normal = Animator::new();
     let mut flipped = Animator::new();
     let mut p_norm = [[0; 3]; BAR_PIXELS];
     let mut p_flip = [[0; 3]; BAR_PIXELS];
 
-    for effect in [Effect::RainbowBar, Effect::Scroll120, Effect::Comet] {
+    for effect in [Effect::RainbowBar, Effect::Comet] {
         for _ in 0..24 {
             normal.render_effect_oriented(effect, 0, 200, false, &mut p_norm);
             flipped.render_effect_oriented(effect, 0, 200, true, &mut p_flip);
@@ -161,19 +153,31 @@ fn alcm_effects_and_flip_bar_behave_as_specified() {
         }
     }
 
-    let mut a = Animator::new();
-    let mut p = [[0; 3]; BAR_PIXELS];
-    // RainbowMirror is symmetric around center.
-    a.render_effect(Effect::RainbowMirror, 0, 200, &mut p);
-    for i in 0..5 {
-        assert_eq!(p[i], p[BAR_PIXELS - 1 - i]);
+    // Retired legacy IDs render identically to their retained counterpart.
+    let aliases = [
+        (Effect::KnightRider, Effect::PersonalScan),
+        (Effect::RainbowScan, Effect::PersonalScan),
+        (Effect::Rainbow, Effect::RainbowBar),
+        (Effect::RainbowMirror, Effect::RainbowBar),
+        (Effect::Scroll120, Effect::RainbowBar),
+        (Effect::Implode, Effect::Expand),
+        (Effect::Police, Effect::TheFuzz),
+        (Effect::ComplementaryWave, Effect::Wave),
+    ];
+    for (retired, kept) in aliases {
+        let mut a = Animator::new();
+        let mut b = Animator::new();
+        let mut pa = [[0; 3]; BAR_PIXELS];
+        let mut pb = [[0; 3]; BAR_PIXELS];
+        for _ in 0..32 {
+            a.render_effect(retired, 86, 200, &mut pa);
+            b.render_effect(kept, 86, 200, &mut pb);
+            assert_eq!(pa, pb, "{retired:?} must alias {kept:?}");
+        }
     }
-    // Scroll120 with hue 0 stays within 0..=85 (zero blue channel).
-    for _ in 0..64 {
-        a.render_effect(Effect::Scroll120, 0, 200, &mut p);
-        assert!(p.iter().all(|px| px[2] == 0));
-    }
+
     // TheFuzz flashes left red then right blue.
+    let mut p = [[0; 3]; BAR_PIXELS];
     let mut f = Animator::new();
     f.render_effect(Effect::TheFuzz, 0, 100, &mut p);
     assert!(p[..5].iter().all(|px| *px == [100, 0, 0]));
@@ -184,15 +188,98 @@ fn alcm_effects_and_flip_bar_behave_as_specified() {
     f.render_effect(Effect::TheFuzz, 0, 100, &mut p);
     assert!(p[..5].iter().all(|px| *px == [0; 3]));
     assert!(p[5..].iter().all(|px| *px == [0, 0, 100]));
-    // ComplementaryWave keeps opposite hues on left and right halves.
-    let mut c = Animator::new();
-    c.render_effect(Effect::ComplementaryWave, 0, 200, &mut p);
-    assert!(p[..5].iter().all(|px| px[1] == 0 && px[2] == 0));
-    assert!(p[5..].iter().all(|px| px[0] == 0));
+
     // PersonalScan uses the supplied hue and stays within bounds.
     let mut s = Animator::new();
     s.render_effect(Effect::PersonalScan, 86, 200, &mut p);
     assert_eq!(p[0], [0, 200, 0]);
+}
+
+#[test]
+fn effect_step_cycles_19_visible_looks_and_skips_retired_ids() {
+    let expected = [
+        Effect::Off,
+        Effect::Solid,
+        Effect::Battery,
+        Effect::Fire,
+        Effect::Breathe,
+        Effect::Expand,
+        Effect::Sparkle,
+        Effect::Comet,
+        Effect::Wave,
+        Effect::Classic,
+        Effect::RainbowBar,
+        Effect::TheFuzz,
+        Effect::PersonalScan,
+        Effect::Temper,
+        Effect::Aurora,
+        Effect::Flux,
+        Effect::Interference,
+        Effect::EddyCurrent,
+        Effect::Weld,
+    ];
+    let mut cur = Effect::Off;
+    for &exp in &expected {
+        assert_eq!(cur, exp);
+        cur = cur.next();
+    }
+    assert_eq!(cur, Effect::Off);
+    for &exp in expected.iter().rev() {
+        cur = cur.prev();
+        assert_eq!(cur, exp);
+    }
+    assert_eq!(cur, Effect::Off);
+
+    for retired in [
+        Effect::KnightRider,
+        Effect::Rainbow,
+        Effect::Implode,
+        Effect::Police,
+        Effect::RainbowScan,
+        Effect::RainbowMirror,
+        Effect::Scroll120,
+        Effect::ComplementaryWave,
+    ] {
+        assert!(expected.contains(&retired.next()), "{retired:?}.next()");
+        assert!(expected.contains(&retired.prev()), "{retired:?}.prev()");
+    }
+}
+
+#[test]
+fn six_originals_animate_within_intensity_bounds() {
+    let originals = [
+        Effect::Temper,
+        Effect::Aurora,
+        Effect::Flux,
+        Effect::Interference,
+        Effect::EddyCurrent,
+        Effect::Weld,
+    ];
+    for effect in originals {
+        let mut a = Animator::new();
+        let mut p = [[0; 3]; BAR_PIXELS];
+        let mut first = None;
+        let mut changed = false;
+        let mut max_channel = 0u8;
+        for _ in 0..64 {
+            a.render_effect(effect, 123, 200, &mut p);
+            for px in p {
+                for ch in px {
+                    assert!(ch <= 200, "{effect:?} exceeded intensity: {ch}");
+                    max_channel = max_channel.max(ch);
+                }
+            }
+            if let Some(prev) = first {
+                if prev != p {
+                    changed = true;
+                }
+            } else {
+                first = Some(p);
+            }
+        }
+        assert!(changed, "{effect:?} stayed static across 64 ticks");
+        assert!(max_channel > 40, "{effect:?} too dim: max={max_channel}");
+    }
 }
 
 #[test]

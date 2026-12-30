@@ -12,7 +12,7 @@ use lcm_core::{
 
 /// Inactivity timeout (ms) before an open setting slot automatically closes.
 pub const SLOT_TIMEOUT_MS: u16 = 8_000;
-/// Hold-repeat interval (ms) when stepping through the 21 top-bar looks.
+/// Hold-repeat interval (ms) when stepping through the visible top-bar looks.
 pub const BAR_LOOK_REPEAT_MS: u16 = 400;
 
 /// On-board setting slots selected by direct multi-click or slow single-click stepping.
@@ -23,7 +23,7 @@ pub const BAR_LOOK_REPEAT_MS: u16 = 400;
 pub enum SettingSlot {
     /// `2x` (2 beeps): Headlight brightness (`15 / 40 / 70 / 100%`, clamped).
     Brightness = 0,
-    /// `4x` (3 beeps): Top status bar look (cycles all 21 effects live).
+    /// `4x` (3 beeps): Top status bar look (cycles visible effects live).
     BarLook = 1,
     /// `5x` (4 beeps): LCM high-duty alarm threshold (`70 / 80 / 90 / 95%`, clamped).
     DutyAlarm = 2,
