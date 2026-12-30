@@ -9,7 +9,7 @@ fn poll(app: &mut App, board: &mut Mock, reply: Option<&[u8]>) {
 }
 
 #[test]
-fn lost_link_warns_immediately_but_sounds_only_after_a_minute() {
+fn lost_link_warns_visually_without_sounding_buzzer() {
     let mut board = Mock::default();
     let mut app = App::new(&mut board);
     app.boot_batt_announced = true;
@@ -25,14 +25,10 @@ fn lost_link_warns_immediately_but_sounds_only_after_a_minute() {
     }
     assert!(app.telemetry.comm_timeout_fault());
     assert!(app.telemetry.fresh_input().fault());
-    for _ in 0..59_999 {
+    for _ in 0..120_000 {
         assert_eq!(app.tick_1ms(&mut board, None), AppAction::Continue);
     }
-    assert!(!board.buzz_seen, "early communication alarm");
-    for _ in 0..10 {
-        app.tick_1ms(&mut board, None);
-    }
-    assert!(board.buzz_seen);
+    assert!(!board.buzz_seen, "comm loss must never sound the buzzer");
 
     let reply = vesc_selective_frame(600, 700);
     poll(&mut app, &mut board, Some(&reply));
@@ -42,16 +38,8 @@ fn lost_link_warns_immediately_but_sounds_only_after_a_minute() {
     }
     assert!(!board.buzz);
 
-    // A second outage gets its own grace period.
+    // A live motor fault must still sound immediately.
     board.buzz_seen = false;
-    for _ in 0..5 {
-        poll(&mut app, &mut board, None);
-    }
-    for _ in 0..20 {
-        app.tick_1ms(&mut board, None);
-    }
-    assert!(!board.buzz_seen);
-    // A motor fault must override the quiet period immediately.
     let mut fault = reply;
     fault[21] = 1;
     assert!(seal_short_frame(&mut fault));

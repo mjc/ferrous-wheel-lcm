@@ -401,7 +401,6 @@ impl App {
     ) -> AppAction {
         platform.pet_watchdog();
 
-        self.telemetry.tick_comm_ms(1);
         let raw_pressed = platform.button_pressed();
         if !raw_pressed {
             self.shutdown.observe_button_without_poll(false);

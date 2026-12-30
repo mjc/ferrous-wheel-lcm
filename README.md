@@ -45,7 +45,7 @@ Brightness steps through 15%, 40%, 70%, and 100%. The duty alarm starts at 70% b
 
 Click once after idle shutoff to exit. You can also press both zones together or leave the controls alone for eight seconds. The menu closes if the board starts moving or loses stationary telemetry. Changes take effect immediately and save automatically.
 
-If the controller stops replying after a working connection, the bar warns you after five missed polls. The buzzer waits until a minute has passed since the last valid telemetry reply. A reply resets the timer. Motor faults still sound immediately.
+If the controller stops replying after a working connection, the bar warns you after five missed polls without sounding the buzzer. Motor faults still sound immediately.
 
 With sound enabled, the buzzer reports battery level in 1–4 pips at startup and when you turn off the lights. This also works on boards without a top bar, such as a stock XRV.
 

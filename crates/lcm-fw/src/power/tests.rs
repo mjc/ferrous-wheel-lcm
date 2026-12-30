@@ -732,14 +732,12 @@ proptest! {
         let mut ever_alive = false;
         let mut misses = 0u8;
         let mut silent_ms = 0u32;
-        let mut since_reply = None;
 
         for op in ops {
             match op {
                 CommOp::Reply => {
                     health.record_reply();
                     ever_alive = true;
-                    since_reply = Some(0u64);
                     misses = 0;
                 }
                 CommOp::Miss => {
@@ -747,14 +745,12 @@ proptest! {
                     misses = misses.saturating_add(1);
                 }
                 CommOp::TickMs(dt_ms) => {
-                    since_reply = since_reply.map(|ms| ms + u64::from(dt_ms));
                     health.tick_ms(dt_ms);
                     if !ever_alive {
                         silent_ms = silent_ms.saturating_add(dt_ms);
                     }
                 }
             }
-            prop_assert_eq!(health.alarm_due(), since_reply.is_some_and(|ms| ms >= 60_000));
             prop_assert_eq!(health.vesc_ever_alive(), ever_alive);
             prop_assert_eq!(health.consecutive_misses(), misses);
             prop_assert_eq!(health.silent_since_boot_ms(), silent_ms);
