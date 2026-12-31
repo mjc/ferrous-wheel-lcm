@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use core::num::NonZeroU16;
+use core::num::{NonZeroU8, NonZeroU16};
 use core::time::Duration;
 
 /// Target foreground period, including time spent waiting for UART replies.
@@ -227,7 +227,7 @@ pub enum ShutdownEvidence {
 /// `1..=SHUTDOWN_HOLD_SAMPLES` = armed with `state - 1` consecutive parked-and-pressed samples.
 #[derive(Default)]
 pub struct Shutdown {
-    state: u8,
+    state: Option<NonZeroU8>,
 }
 
 const _: () = assert!(core::mem::size_of::<Shutdown>() == 1);
@@ -237,7 +237,10 @@ impl Shutdown {
     #[inline(always)]
     #[must_use]
     pub const fn hold_step(&self) -> u8 {
-        self.state.saturating_sub(1)
+        match self.state {
+            Some(state) => state.get().saturating_sub(1),
+            None => 0,
+        }
     }
 
     /// Process button state on a scheduled non-telemetry tick (e.g. IMU poll):
@@ -245,7 +248,7 @@ impl Shutdown {
     /// keeping the button pressed pauses without advancing toward shutdown.
     pub fn observe_button_without_poll(&mut self, pressed: bool) {
         if !pressed {
-            self.state = 1;
+            self.state = NonZeroU8::new(1);
         }
     }
 
@@ -256,21 +259,21 @@ impl Shutdown {
     /// active riding guard) qualify for deliberate manual shutdown.
     pub fn update(&mut self, pressed: bool, evidence: ShutdownEvidence) -> bool {
         if !pressed {
-            self.state = 1;
+            self.state = NonZeroU8::new(1);
             return false;
         }
         if evidence == ShutdownEvidence::Unsafe {
-            self.state = 0;
+            self.state = None;
             return false;
         }
-        if self.state == 0 {
-            return false;
+        match self.state {
+            None => false,
+            Some(state) if state.get() >= SHUTDOWN_HOLD_SAMPLES => true,
+            Some(state) => {
+                self.state = NonZeroU8::new(state.get() + 1);
+                false
+            }
         }
-        if self.state >= SHUTDOWN_HOLD_SAMPLES {
-            return true;
-        }
-        self.state += 1;
-        false
     }
 
     /// Allow an immediate shutdown on a fresh button press while a fault is active.
@@ -279,10 +282,10 @@ impl Shutdown {
     /// disarmed) never triggers an immediate kill.
     pub fn immediate_fault_kill(&mut self, pressed: bool, fault_active: bool) -> bool {
         if !pressed {
-            self.state = 1;
+            self.state = NonZeroU8::new(1);
             return false;
         }
-        fault_active && self.state != 0
+        fault_active && self.state.is_some()
     }
 }
 
