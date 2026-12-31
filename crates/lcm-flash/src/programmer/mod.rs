@@ -62,8 +62,7 @@ pub fn digest(bytes: &[u8]) -> String {
 ///
 /// Returns an error if `bytes` is not [`FLASH_SIZE`] bytes, I/O fails, readback
 /// differs, or `path` already exists.
-pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
-    ensure!(bytes.len() == FLASH_SIZE, "expected a full 16 KiB image");
+pub fn save(path: &Path, bytes: &[u8; FLASH_SIZE]) -> Result<()> {
     save_new_file(path, bytes)
 }
 
@@ -95,6 +94,9 @@ pub fn backup(device: &mut impl FlashDevice, path: &Path) -> Result<()> {
         device.read_flash()? == bytes,
         "unstable flash reads, backup cancelled"
     );
+    let bytes: [u8; FLASH_SIZE] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("device returned a non-16 KiB main flash image"))?;
     save(path, &bytes)?;
     println!("Saved 16 KiB of main flash. SHA-256 {}", digest(&bytes));
     Ok(())
@@ -105,8 +107,7 @@ pub fn backup(device: &mut impl FlashDevice, path: &Path) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if `expected` is not [`FLASH_SIZE`] bytes or flash differs.
-pub fn verify(device: &mut impl FlashDevice, expected: &[u8]) -> Result<()> {
-    ensure!(expected.len() == FLASH_SIZE, "expected a 16 KiB image");
+pub fn verify(device: &mut impl FlashDevice, expected: &[u8; FLASH_SIZE]) -> Result<()> {
     ensure!(
         device.read_flash()? == expected,
         "main flash differs from the supplied image"
@@ -121,7 +122,11 @@ pub fn verify(device: &mut impl FlashDevice, expected: &[u8]) -> Result<()> {
 ///
 /// Returns an error if any size, Option Byte, protection, pre-erase match,
 /// programming, readback, post-write Option Byte stability, or reset check fails.
-pub fn write_flash(device: &mut impl FlashDevice, expected: &[u8], new: &[u8]) -> Result<()> {
+pub fn write_flash(
+    device: &mut impl FlashDevice,
+    expected: &[u8; FLASH_SIZE],
+    new: &[u8; FLASH_SIZE],
+) -> Result<()> {
     replace_checked(device, Some(expected), new)
 }
 
@@ -133,22 +138,15 @@ pub fn write_flash(device: &mut impl FlashDevice, expected: &[u8], new: &[u8]) -
 ///
 /// Returns an error if any size, Option Byte, protection, programming, readback,
 /// post-write Option Byte stability, or reset check fails.
-pub fn recover_flash(device: &mut impl FlashDevice, new: &[u8]) -> Result<()> {
+pub fn recover_flash(device: &mut impl FlashDevice, new: &[u8; FLASH_SIZE]) -> Result<()> {
     replace_checked(device, None, new)
 }
 
 fn replace_checked(
     device: &mut impl FlashDevice,
-    expected: Option<&[u8]>,
-    new: &[u8],
+    expected: Option<&[u8; FLASH_SIZE]>,
+    new: &[u8; FLASH_SIZE],
 ) -> Result<()> {
-    ensure!(
-        new.len() == FLASH_SIZE,
-        "expected a full 16 KiB replacement"
-    );
-    if let Some(expected) = expected {
-        ensure!(expected.len() == FLASH_SIZE, "expected a 16 KiB backup");
-    }
     // Freeze firmware before the last comparison. No application code may
     // run between checking the saved bytes and starting the erase.
     device

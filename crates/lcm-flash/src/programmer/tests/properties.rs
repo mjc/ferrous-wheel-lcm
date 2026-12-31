@@ -65,12 +65,14 @@ fn option_bytes_strategy() -> impl Strategy<Value = OptionBytes> {
         })
 }
 
-fn make_image(pattern: u8, flip_at: Option<usize>) -> Vec<u8> {
-    let mut v = vec![pattern; FLASH_SIZE];
-    if let Some(idx) = flip_at {
-        v[idx] ^= 0x55;
-    }
-    v
+fn make_image(pattern: u8, flip_at: Option<usize>) -> [u8; FLASH_SIZE] {
+    std::array::from_fn(|idx| {
+        if flip_at == Some(idx) {
+            pattern ^ 0x55
+        } else {
+            pattern
+        }
+    })
 }
 
 struct ModelFake {
@@ -334,7 +336,6 @@ proptest! {
         cur_pat in any::<u8>(),
         exp_diff in prop_oneof![2 => Just(None), 1 => (0usize..FLASH_SIZE).prop_map(Some)],
         new_pat in any::<u8>(),
-        new_short in prop_oneof![4 => Just(false), 1 => Just(true)],
         protection in prop_oneof![
             3 => Just(u32::MAX),
             1 => Just(LOADER_PROTECTED),
@@ -348,14 +349,8 @@ proptest! {
         let current = make_image(cur_pat, None);
         let expected = make_image(cur_pat, exp_diff);
         let new_full = make_image(new_pat, None);
-        let new_slice = if new_short {
-            &new_full[..FLASH_SIZE - 1]
-        } else {
-            &new_full[..]
-        };
-
         let mut dev = ModelFake {
-            bytes: current.clone(),
+            bytes: current.to_vec(),
             protection,
             option_bytes: before_ob,
             mutate_ob_on_program: mutate_ob,
@@ -366,13 +361,12 @@ proptest! {
         };
 
         let result = if recover {
-            recover_flash(&mut dev, new_slice)
+            recover_flash(&mut dev, &new_full)
         } else {
-            write_flash(&mut dev, &expected, new_slice)
+            write_flash(&mut dev, &expected, &new_full)
         };
 
-        let expected_pre_ok = !new_short
-            && is_valid_ob(before_ob)
+        let expected_pre_ok = is_valid_ob(before_ob)
             && protection == u32::MAX
             && (recover || current == expected);
 
@@ -381,9 +375,7 @@ proptest! {
             prop_assert_eq!(dev.writes, 0);
             prop_assert_eq!(dev.resets, 0);
             prop_assert_eq!(&dev.bytes, &current);
-            if !new_short {
-                prop_assert!(dev.halted);
-            }
+            prop_assert!(dev.halted);
         } else if !recover && expected == new_full {
             prop_assert!(result.is_ok());
             prop_assert_eq!(dev.writes, 0);
@@ -416,7 +408,7 @@ proptest! {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("prop-backup.bin");
         let mut dev = Fake {
-            bytes: make_image(pattern, None),
+            bytes: make_image(pattern, None).to_vec(),
             corrupt_at: flip_at.map(|_| 2),
             ..Fake::default()
         };

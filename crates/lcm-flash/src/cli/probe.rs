@@ -1,7 +1,7 @@
 //! ST-Link SWD probe subcommands (`lcm-flash probe list|inspect|backup|verify|restore`).
 
 use super::{ReadProbeArgs, WriteArgs, read_full_flash};
-use crate::chip::{OptionBytes, WriteProtection, protection::split_complement_byte};
+use crate::chip::{FLASH_SIZE, OptionBytes, WriteProtection, protection::split_complement_byte};
 use crate::programmer::{self, FlashDevice, swd};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
@@ -233,7 +233,7 @@ pub(crate) fn write_main(
     probe: &str,
     mode: WriteMode<'_>,
     confirmed: bool,
-    bytes: &[u8],
+    bytes: &[u8; FLASH_SIZE],
 ) -> Result<()> {
     ensure!(
         confirmed,

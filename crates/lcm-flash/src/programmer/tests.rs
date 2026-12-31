@@ -112,17 +112,15 @@ fn backup_is_stable_private_and_never_clobbered() -> Result<()> {
 }
 
 #[test]
-fn refuses_changed_source_protection_and_short_inputs() {
+fn refuses_changed_source_and_write_protection() {
     let mut device = Fake::default();
-    let before = device.bytes.clone();
-    let after = vec![2; FLASH_SIZE];
+    let before = [0x45; FLASH_SIZE];
+    let after = [2; FLASH_SIZE];
     for wrp in [0, LOADER_PROTECTED, 0xffff_fffe] {
         device.protection = wrp;
         assert!(write_flash(&mut device, &before, &after).is_err());
     }
     device.protection = u32::MAX;
-    assert!(write_flash(&mut device, &before, &after[..FLASH_SIZE - 1]).is_err());
-    assert!(write_flash(&mut device, &before[..FLASH_SIZE - 1], &after).is_err());
     device.bytes[FLASH_SIZE - 1] ^= 1;
     assert!(write_flash(&mut device, &before, &after).is_err());
     assert_eq!(device.writes, 0);
@@ -131,8 +129,8 @@ fn refuses_changed_source_protection_and_short_inputs() {
 #[test]
 fn reads_the_whole_chip_back_and_rejects_a_mismatch() -> Result<()> {
     let mut device = Fake::default();
-    let before = device.bytes.clone();
-    let after = vec![2; FLASH_SIZE];
+    let before = [0x45; FLASH_SIZE];
+    let after = [2; FLASH_SIZE];
     write_flash(&mut device, &before, &after)?;
     assert_eq!(device.writes, 1);
     assert_eq!(device.resets, 1);
@@ -147,8 +145,8 @@ fn reads_the_whole_chip_back_and_rejects_a_mismatch() -> Result<()> {
 
 #[test]
 fn refuses_locked_or_corrupt_option_bytes_and_blocks_reset_on_mutation() {
-    let before = vec![0x45; FLASH_SIZE];
-    let after = vec![2; FLASH_SIZE];
+    let before = [0x45; FLASH_SIZE];
+    let after = [2; FLASH_SIZE];
     let bad_cases = [
         OptionBytes {
             obr: OBR_RDPRT1,

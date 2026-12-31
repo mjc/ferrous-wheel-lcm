@@ -7,7 +7,7 @@ pub mod update;
 use crate::chip::{FLASH_BASE, FLASH_SIZE};
 use crate::firmware::{self, audit};
 use crate::programmer::{self, swd};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use std::ffi::OsString;
 use std::fs;
@@ -168,6 +168,12 @@ fn run_audit(args: &AuditArgs) -> Result<()> {
 }
 
 fn run_flash(args: &FlashArgs) -> Result<()> {
+    let mode = match (args.dry_run, args.probe.as_deref()) {
+        (true, None) => FlashMode::DryRun,
+        (false, Some(probe)) => FlashMode::Write { probe },
+        (true, Some(_)) => bail!("--dry-run cannot be combined with --probe"),
+        (false, None) => bail!("pass --probe VID:PID:SERIAL to select an ST-Link"),
+    };
     let loaded = firmware::load_main_flash(&args.image)?;
     firmware::validate_standalone_vectors(&loaded.bytes)?;
     audit::verify_binary(
@@ -176,18 +182,17 @@ fn run_flash(args: &FlashArgs) -> Result<()> {
         &loaded.bytes[..loaded.used_len],
     )?;
     swd::plan(&loaded.bytes)?;
-    if args.dry_run {
+    let FlashMode::Write {
+        probe: probe_selector,
+    } = mode
+    else {
         println!(
             "HK32F030MF4P6 dry run passed: 128 pages at {FLASH_BASE:#010x} ({} bytes populated). SHA-256 {}\nOffline plan only. No device accessed.",
             loaded.used_len,
             programmer::digest(&loaded.bytes)
         );
         return Ok(());
-    }
-    let probe_selector = args
-        .probe
-        .as_deref()
-        .context("pass --probe VID:PID:SERIAL to select an ST-Link")?;
+    };
     probe::write_main(
         probe_selector,
         if args.recover {
@@ -202,6 +207,11 @@ fn run_flash(args: &FlashArgs) -> Result<()> {
         args.confirmed,
         &loaded.bytes,
     )
+}
+
+enum FlashMode<'a> {
+    DryRun,
+    Write { probe: &'a str },
 }
 
 pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>> {

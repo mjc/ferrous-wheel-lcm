@@ -1,7 +1,7 @@
 //! Firmware build orchestration exposed by `cargo vesc lcm build`.
 
 use crate::firmware::update;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use hk32f030m::{SRAM_BASE, SRAM_END};
 use lcm_protocol::update::{
@@ -58,10 +58,15 @@ pub struct BuildArgs {
 
 pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     let version = ImageVersion::try_new(args.version).context("image version must be non-zero")?;
-    if let Some(app) = args.app {
+    let mode = match (args.app, args.output) {
+        (Some(app), Some(output)) => BuildMode::Package { app, output },
+        (None, None) => BuildMode::Matrix,
+        (Some(_), None) => bail!("--output is required with --app"),
+        (None, Some(_)) => bail!("--app is required with --output"),
+    };
+    if let BuildMode::Package { app, output } = mode {
         let raw = fs::read(&app).with_context(|| format!("read {}", app.display()))?;
         let image = update::package_app(version, &raw)?;
-        let output = args.output.context("--output is required with --app")?;
         crate::programmer::save_new_file(&output, &image)?;
         println!(
             "Built {} bytes for {} at {}",
@@ -143,6 +148,11 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         println!("  {} ({len} B) sha256={digest}", path.display());
     }
     Ok(())
+}
+
+enum BuildMode {
+    Matrix,
+    Package { app: PathBuf, output: PathBuf },
 }
 
 pub(crate) fn run_size() -> Result<()> {
