@@ -5,7 +5,7 @@
 //! Stage-0 micro-shim (`lcm-shim`) uses a single verifier for both slots.
 
 use hk32f030m::PAGE_SIZE;
-use vesc_protocol::{LeReader, LeWriter};
+use vesc_protocol::LeWriter;
 
 use super::layout::{BL_HEADER_LEN, BL_SIZE, BL_SLOT_B_MAGIC};
 
@@ -43,13 +43,18 @@ impl BlHeader {
     /// Parse a 16-byte header without checking checksum or slot bounds.
     #[must_use]
     pub fn parse(bytes: &[u8; BL_HEADER_LEN]) -> Option<Self> {
-        let mut r = LeReader::new(bytes);
-        let magic = r.read_array::<4>().ok()?;
-        let entry_pc = r.read_u32().ok()?;
-        let body_len = r.read_u16().ok()?;
-        let bl_version = r.read_u8().ok()?;
-        let app_start_page = r.read_u8().ok()?;
-        let fnv32 = r.read_u32().ok()?;
+        let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        let entry_pc = u32::from(bytes[4])
+            | (u32::from(bytes[5]) << 8)
+            | (u32::from(bytes[6]) << 16)
+            | (u32::from(bytes[7]) << 24);
+        let body_len = u16::from(bytes[8]) | (u16::from(bytes[9]) << 8);
+        let bl_version = bytes[10];
+        let app_start_page = bytes[11];
+        let fnv32 = u32::from(bytes[12])
+            | (u32::from(bytes[13]) << 8)
+            | (u32::from(bytes[14]) << 16)
+            | (u32::from(bytes[15]) << 24);
         Some(Self {
             magic,
             entry_pc,
