@@ -295,5 +295,43 @@ fn special_surfdado_and_alcm_renderers_match_spec() {
     assert_eq!(p[9], [0, 0, 100]);
 }
 
+#[test]
+fn paced_render_holds_state_until_advance_is_true() {
+    for effect in [
+        Effect::RainbowBar,
+        Effect::Fire,
+        Effect::Sparkle,
+        Effect::Temper,
+    ] {
+        let mut paced = Animator::new();
+        let mut first = [[0; 3]; BAR_PIXELS];
+        let mut held = [[0; 3]; BAR_PIXELS];
+        let mut next = [[0; 3]; BAR_PIXELS];
+
+        paced.render_effect_paced(effect, 80, 200, false, &mut first);
+        for _ in 0..5 {
+            paced.render_effect_paced(effect, 80, 200, false, &mut held);
+            assert_eq!(held, first, "{effect:?} drifted while advance=false");
+        }
+        paced.render_effect_paced(effect, 80, 200, true, &mut next);
+        assert_eq!(paced.phase(), 1, "{effect:?} must advance phase once");
+        if effect != Effect::Sparkle {
+            assert_ne!(next, first, "{effect:?} did not advance when advance=true");
+        }
+    }
+
+    let mut fw = Animator::new();
+    let mut a = [[0; 3]; BAR_PIXELS];
+    let mut b = [[0; 3]; BAR_PIXELS];
+    fw.render_flywheel_paced(100, false, &mut a);
+    for _ in 0..5 {
+        fw.render_flywheel_paced(100, false, &mut b);
+        assert_eq!(b, a);
+    }
+    fw.render_flywheel_paced(100, true, &mut b);
+    assert_eq!(fw.phase(), 1);
+    assert_ne!(b, a);
+}
+
 #[cfg(not(target_arch = "arm"))]
 mod properties;

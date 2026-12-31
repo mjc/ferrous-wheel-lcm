@@ -61,6 +61,7 @@ pub(super) const LIGHT_SAFE: u8 = 1 << 3;
 pub(super) const LIGHT_EXT_SHUTDOWN: u8 = 1 << 4;
 pub(super) const LIGHT_COMM_FAULT: u8 = 1 << 5;
 pub(super) const LIGHT_MENU_MARKER: u8 = 1 << 6;
+pub(super) const LIGHT_ADVANCE_ANIM: u8 = 1 << 7;
 
 /// Per-frame inputs needed to update headlights and status-bar pixels.
 pub(super) struct LightingInput<'a> {
@@ -249,12 +250,28 @@ impl Lighting {
         platform.set_headlights(output);
     }
 
-    /// Render status bar pixels (call at 25 ms / 40 Hz when UART is idle).
+    /// Render status bar pixels (call at 4 ms / 250 Hz when UART is idle).
     #[inline(never)]
     pub(super) fn render_pixels<P: Platform>(
         &mut self,
         platform: &mut P,
         input: &LightingInput<'_>,
+    ) {
+        self.render_pixels_mode(platform, input, false);
+    }
+
+    /// Convenience combined update for host tests (`App::step`).
+    #[cfg(not(target_os = "none"))]
+    pub(super) fn render<P: Platform>(&mut self, platform: &mut P, input: LightingInput<'_>) {
+        self.update_headlights(platform, &input);
+        self.render_pixels_mode(platform, &input, true);
+    }
+
+    fn render_pixels_mode<P: Platform>(
+        &mut self,
+        platform: &mut P,
+        input: &LightingInput<'_>,
+        advance_after: bool,
     ) {
         self.toggle_flash_ms = self.toggle_flash_ms.saturating_sub(input.dt_ms);
 
@@ -282,7 +299,10 @@ impl Lighting {
                 overlay: self.classify_overlay(t, input),
                 intensity: status_intensity,
             };
-            (self.render_base_or_advance(t, input, style), style)
+            (
+                self.render_base_or_advance(t, input, style, advance_after),
+                style,
+            )
         } else {
             self.clear_previews();
             let kind = if input.flag(LIGHT_EXT_SHUTDOWN) {
@@ -306,7 +326,7 @@ impl Lighting {
             )
         };
         let span = if let Some(kind) = style.overlay {
-            self.render_overlay(kind, input, style.intensity)
+            self.render_overlay(kind, input, style.intensity, advance_after)
         } else {
             span
         };
@@ -314,13 +334,6 @@ impl Lighting {
             s.paint(&mut self.pixels);
         }
         platform.show_pixels(&self.pixels);
-    }
-
-    /// Convenience combined update for host tests (`App::step`).
-    #[cfg(not(target_os = "none"))]
-    pub(super) fn render<P: Platform>(&mut self, platform: &mut P, input: LightingInput<'_>) {
-        self.update_headlights(platform, &input);
-        self.render_pixels(platform, &input);
     }
 
     #[inline(always)]
@@ -358,6 +371,7 @@ impl Lighting {
         t: &DisplaySample,
         input: &LightingInput<'_>,
         style: BarStyle,
+        advance_after: bool,
     ) -> Option<Span> {
         let status_intensity = style.intensity;
         let overlay_active = style.overlay.is_some();
@@ -417,8 +431,18 @@ impl Lighting {
         }
         if t.is_flywheel() {
             if !overlay_active {
-                self.animator
-                    .render_flywheel(status_intensity.max(64), &mut self.pixels);
+                #[cfg(not(target_os = "none"))]
+                if advance_after {
+                    self.animator
+                        .render_flywheel(status_intensity.max(64), &mut self.pixels);
+                    return None;
+                }
+                let _ = advance_after;
+                self.animator.render_flywheel_paced(
+                    status_intensity.max(64),
+                    input.flag(LIGHT_ADVANCE_ANIM),
+                    &mut self.pixels,
+                );
             }
             return None;
         }
@@ -515,11 +539,30 @@ impl Lighting {
                 }
             };
             if let Some((effect, hue, intensity, flip)) = effect_params {
-                self.animator.render_or_advance_oriented(
+                #[cfg(not(target_os = "none"))]
+                if advance_after {
+                    self.animator.render_or_advance_oriented(
+                        effect,
+                        hue,
+                        intensity,
+                        flip,
+                        !overlay_active,
+                        &mut self.pixels,
+                    );
+                    return None;
+                }
+                let _ = advance_after;
+                let anim_flags = if flip { lcm_core::anim::ANIM_FLIP } else { 0 }
+                    | if input.flag(LIGHT_ADVANCE_ANIM) {
+                        lcm_core::anim::ANIM_ADVANCE_BEFORE
+                    } else {
+                        0
+                    };
+                self.animator.render_or_advance_paced(
                     effect,
                     hue,
                     intensity,
-                    flip,
+                    anim_flags,
                     !overlay_active,
                     &mut self.pixels,
                 );
@@ -557,6 +600,7 @@ impl Lighting {
         kind: OverlayKind,
         input: &LightingInput<'_>,
         status_intensity: u8,
+        advance_after: bool,
     ) -> Option<Span> {
         let t = input.telemetry;
         match kind {
@@ -592,10 +636,22 @@ impl Lighting {
                                 &mut self.pixels,
                             );
                         } else {
-                            self.animator.render_effect(
+                            #[cfg(not(target_os = "none"))]
+                            if advance_after {
+                                self.animator.render_effect(
+                                    effect,
+                                    input.prefs.personal_color_hue,
+                                    SLOT_INTENSITY,
+                                    &mut self.pixels,
+                                );
+                                return None;
+                            }
+                            let _ = advance_after;
+                            self.animator.render_effect_paced(
                                 effect,
                                 input.prefs.personal_color_hue,
                                 SLOT_INTENSITY,
+                                input.flag(LIGHT_ADVANCE_ANIM),
                                 &mut self.pixels,
                             );
                         }

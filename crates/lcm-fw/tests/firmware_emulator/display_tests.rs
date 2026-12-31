@@ -28,8 +28,8 @@ fn every_effect_drives_the_bar_and_fits_the_stack() {
         let (frames, tail) = res.grb.as_chunks::<30>();
         assert!(tail.is_empty(), "{effect:?} emitted partial WS2812 frame");
         assert!(
-            frames.len() >= 15,
-            "{effect:?} expected 40 Hz frames over ~600 ms (got {})",
+            frames.len() >= 100,
+            "{effect:?} expected ~250 Hz idle-gated frames over ~600 ms (got {})",
             frames.len()
         );
         if effect == Effect::Off {
@@ -121,5 +121,12 @@ fn uart_reply_and_imu_timeout_share_the_same_frame_period() {
         res.periods_ms.iter().all(|&dt| dt <= 1),
         "1 kHz IWDG pets must never stall across UART timeouts (max={:?})",
         res.periods_ms.iter().max()
+    );
+    let (frames, tail) = res.grb.as_chunks::<30>();
+    assert!(tail.is_empty(), "emitted partial WS2812 frame");
+    assert!(
+        frames.len() >= 100,
+        "expected ~250 Hz idle-gated WS2812 frames over 8 polls (got {})",
+        frames.len()
     );
 }
