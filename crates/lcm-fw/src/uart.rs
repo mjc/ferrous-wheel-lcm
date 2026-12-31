@@ -1,7 +1,7 @@
 //! Nonblocking UART exchange state machine for 1 kHz foreground loops.
 //!
 //! Callers poll [`UartSession::is_idle`] before timing-sensitive work such as
-//! WS2812 bitbanging or EEPROM flushes so active ESC replies never suffer RX
+//! ADC scans, WS2812 bitbanging or EEPROM flushes so active ESC replies never suffer RX
 //! overrun.
 #![forbid(unsafe_code)]
 
@@ -47,7 +47,7 @@ enum Phase {
 ///
 /// While this token is alive, Rust's borrow checker prevents starting or
 /// polling a UART exchange, guaranteeing that timing-sensitive operations
-/// (WS2812 bitbanging, EEPROM flushes) cannot overlap active 115,200-baud RX.
+/// (ADC scans, WS2812 bitbanging, EEPROM flushes) cannot overlap active 115,200-baud RX.
 #[derive(Debug)]
 pub struct UartIdle<'a, K: Copy = u8>(core::marker::PhantomData<&'a mut K>);
 
@@ -136,6 +136,21 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
     pub fn idle_window(&mut self) -> Option<UartIdle<'_, K>> {
         if self.is_idle() {
             Some(UartIdle(core::marker::PhantomData))
+        } else {
+            None
+        }
+    }
+
+    /// Tick a periodic task, keeping it due until the first idle millisecond.
+    #[inline]
+    #[must_use]
+    pub fn idle_when_due<const PERIOD: u8>(
+        &mut self,
+        divider: &mut crate::divider::Divider<PERIOD>,
+    ) -> Option<UartIdle<'_, K>> {
+        let idle = self.idle_window();
+        if divider.tick_when(idle.is_some()) {
+            idle
         } else {
             None
         }

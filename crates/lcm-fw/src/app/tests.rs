@@ -296,3 +296,4 @@ mod power;
 mod remote;
 mod scenes;
 mod storage;
+mod uart_timing;

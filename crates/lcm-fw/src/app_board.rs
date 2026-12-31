@@ -135,8 +135,10 @@ pub fn run_app() -> ! {
         if action == AppAction::Continue && platform.tick.tick() {
             now_ms = now_ms.wrapping_add(1);
 
-            if adc_div.tick() {
-                let sample = read_adc(&adc);
+            // Three polled conversions (~96 us) exceed one 115200 8N1 byte (~87 us).
+            // Finish a due scan before arming the next poll, never during a reply.
+            if let Some(idle) = uart.idle_when_due(&mut adc_div) {
+                let sample = read_adc(&adc, idle);
                 app.observe_adc(AdcState {
                     footpads: sample.footpads,
                     pd2_high: sample.pd2_high,

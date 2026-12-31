@@ -44,6 +44,8 @@ pub struct EmuConfig {
     pub(super) allow_slot_b_standalone: bool,
     pub(super) writable_flash_range: Range<u64>,
     pub(super) cut: Option<FlashCut>,
+    /// Delay RXNE on app replies to exercise scheduling across tick boundaries.
+    pub(super) app_reply_delay_ms: u32,
     pub(super) stop_after_refloat_polls: Option<usize>,
     pub(super) inject_enter_ota_at_poll: Option<usize>,
     pub(super) adc_charge_raw: u16,
@@ -71,6 +73,7 @@ impl EmuConfig {
             allow_slot_b_standalone: false,
             writable_flash_range: APP_ROM..ROM + FLASH_SIZE as u64,
             cut: None,
+            app_reply_delay_ms: 0,
             stop_after_refloat_polls: Some(8),
             inject_enter_ota_at_poll: None,
             adc_charge_raw: 0,
@@ -119,6 +122,7 @@ struct EmuState<'a> {
     ticks: u32,
     sim_ms: u32,
     last_poll_ms: Option<u32>,
+    app_reply_delay_ms: u32,
     poll_periods_ms: Vec<u32>,
     in_app: bool,
     app_instructions: Option<u64>,
@@ -408,6 +412,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         ticks: 0,
         sim_ms: 0,
         last_poll_ms: None,
+        app_reply_delay_ms: cfg.app_reply_delay_ms,
         poll_periods_ms: Vec::new(),
         in_app: false,
         app_instructions: count_app_instructions.then_some(0),
@@ -644,7 +649,11 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
             } else if addr == UART + u64::from(usart1::ISR) {
                 let sr = usart1::ISR_TXE
                     | usart1::ISR_TC
-                    | if st.rdr.is_some() {
+                    | if st.rdr.is_some()
+                        && st
+                            .last_poll_ms
+                            .is_none_or(|sent| st.sim_ms - sent >= st.app_reply_delay_ms)
+                    {
                         usart1::ISR_RXNE
                     } else {
                         0
@@ -665,6 +674,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 let cfgr2 = st.adc_cfgr2;
                 put_u32(uc, addr, cfgr2);
             } else if addr == ADC1 + u64::from(adc1::DR) {
+                if st.rdr.is_some() || !st.rx.is_empty() || !st.tx.is_empty() {
+                    return fail_hook(uc, "blocking ADC read during UART exchange".to_owned());
+                }
                 st.adc_reads += 1;
                 let sample = if st.adc_chselr & adc1::CHSEL_4 != 0 {
                     st.adc_charge_raw

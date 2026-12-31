@@ -818,3 +818,20 @@ fn wake_requires_stable_release_and_new_press_after_shutdown() {
         }
     }
 }
+
+#[test]
+fn delayed_uart_replies_defer_adc_without_losing_samples() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
+    // Reply to the 76 ms poll after the 100 ms ADC deadline, before RX timeout.
+    let res = run_unicorn(
+        &flash,
+        EmuConfig {
+            app_reply_delay_ms: 25,
+            ..EmuConfig::cold_boot()
+        },
+    );
+    assert_app_running_cleanly(&res);
+    assert_eq!(res.adc_reads, 7 * 3);
+}

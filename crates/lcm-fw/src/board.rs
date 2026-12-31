@@ -19,7 +19,7 @@
 #![forbid(unsafe_code)]
 
 use crate::signal::{ActiveHigh, ActiveInput, ActiveLow, ActiveOutput};
-use crate::uart::{RxByte, UartPort};
+use crate::uart::{RxByte, UartIdle, UartPort};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, OutputPin};
 use hk32f030m::hal::{
@@ -202,7 +202,7 @@ pub(crate) struct AdcReading {
 
 /// Sample all three analog board channels and decode thresholded states.
 #[inline(never)]
-pub(crate) fn read_adc(adc: &Adc1) -> AdcReading {
+pub(crate) fn read_adc(adc: &Adc1, _idle: UartIdle<'_, crate::app::PollKind>) -> AdcReading {
     const CHANNELS: [AdcChannel; 3] = [
         AdcChannel::Footpad1,
         AdcChannel::Footpad2,
