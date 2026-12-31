@@ -5,8 +5,6 @@ mod settings_session;
 mod tests;
 mod update_session;
 
-use core::num::NonZeroU8;
-
 use lcm_protocol::settings::{self, SettingsAction};
 use lcm_protocol::update::Message as UpdateMessage;
 
@@ -80,7 +78,6 @@ pub enum TxAction {
     EnterOta,
     SettingsRequest {
         seq: u8,
-        len: NonZeroU8,
     },
     ReplySelectiveValues,
     ReplyRefloatPoll,
@@ -103,6 +100,7 @@ pub struct StatusSnapshot<'a> {
     pub(crate) tx_bytes: u32,
     pub(crate) rx_frames: u32,
     pub(crate) last_frame: &'a [u8],
+    pub(crate) last_frame_len: u8,
 }
 
 /// Compact read-only snapshot encoded into `CMD_HELLO`.
@@ -185,8 +183,8 @@ impl BridgeState {
                     return TxAction::EnterOta;
                 }
                 if !self.is_update_busy() {
-                    if let Some((seq, len)) = self.settings.take_tx_into(ota_reply) {
-                        return TxAction::SettingsRequest { seq, len };
+                    if let Some(seq) = self.settings.take_tx_into(ota_reply) {
+                        return TxAction::SettingsRequest { seq };
                     }
                     self.settings.note_app_poll();
                 }
@@ -211,7 +209,11 @@ impl BridgeState {
     pub fn push_rx_byte(&mut self, byte: u8, ota_reply: &mut [u8; MAX_TX_CHUNK]) -> bool {
         match self.push_rx_byte_deferred(byte, ota_reply) {
             TxAction::SendPage { generation, page } => {
-                self.record_update_sent(generation, page, lcm_protocol::update::RESPONSE_LEN);
+                self.record_update_sent(
+                    generation,
+                    page,
+                    u16::try_from(lcm_protocol::update::RESPONSE_LEN).unwrap_or_default(),
+                );
                 true
             }
             TxAction::None
@@ -252,17 +254,15 @@ impl BridgeState {
         self.uart_status = status;
     }
 
-    pub(crate) fn record_tx_bytes(&mut self, written: usize) {
-        if let Ok(written_u32) = u32::try_from(written) {
-            self.tx_bytes = self.tx_bytes.wrapping_add(written_u32);
-        }
+    pub(crate) fn record_tx_bytes(&mut self, written: u16) {
+        self.tx_bytes = self.tx_bytes.wrapping_add(u32::from(written));
     }
 
     pub(crate) fn record_update_sent(
         &mut self,
         generation: SessionGen,
         page: lcm_protocol::update::PageIndex,
-        written: usize,
+        written: u16,
     ) {
         self.record_tx_bytes(written);
         self.update.record_sent(generation, page, written);
@@ -331,7 +331,7 @@ impl BridgeState {
         self.settings.cancel();
     }
 
-    pub(crate) fn record_settings_sent(&mut self, seq: u8, written: usize) {
+    pub(crate) fn record_settings_sent(&mut self, seq: u8, written: u16) {
         self.record_tx_bytes(written);
         self.settings.record_tx_sent(seq, written);
     }
@@ -365,6 +365,7 @@ impl BridgeState {
             tx_bytes: self.tx_bytes,
             rx_frames: self.rx_frames,
             last_frame: self.capture.as_slice(),
+            last_frame_len: self.capture.last_len,
         }
     }
 

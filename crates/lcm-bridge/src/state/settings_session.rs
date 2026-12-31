@@ -1,7 +1,5 @@
 //! Single-flight remote settings request/response session for [`super::BridgeState`].
 
-use core::num::NonZeroU8;
-
 use lcm_protocol::settings::{
     self, SettingsAction, SettingsRequest, SettingsResponse, SettingsSnapshot, SettingsStatus,
 };
@@ -127,30 +125,29 @@ impl SettingsSession {
         self.get_retries_left = 0;
     }
 
-    pub(super) fn take_tx_into(&self, out: &mut [u8; MAX_TX_CHUNK]) -> Option<(u8, NonZeroU8)> {
+    #[expect(
+        clippy::expect_used,
+        reason = "the fixed output array is larger than REQUEST_FRAME_LEN"
+    )]
+    pub(super) fn take_tx_into(&self, out: &mut [u8; MAX_TX_CHUNK]) -> Option<u8> {
         if self.phase != SettingsPhase::Queued {
             return None;
         }
-        let (frame, _) = out.split_first_chunk_mut::<{ settings::REQUEST_FRAME_LEN }>()?;
-        if !settings::encode_request_into(
+        let frame = &mut out[..settings::REQUEST_FRAME_LEN];
+        let _ = settings::encode_request_into(
             SettingsRequest {
                 seq: self.seq,
                 action: self.action,
             },
-            frame,
-        ) {
-            return None;
-        }
-        let len = u8::try_from(settings::REQUEST_FRAME_LEN)
-            .ok()
-            .and_then(NonZeroU8::new)?;
-        Some((self.seq, len))
+            frame.try_into().expect("fixed request frame slice"),
+        );
+        Some(self.seq)
     }
 
-    pub(super) fn record_tx_sent(&mut self, seq: u8, written: usize) {
+    pub(super) fn record_tx_sent(&mut self, seq: u8, written: u16) {
         if self.phase == SettingsPhase::Queued
             && self.seq == seq
-            && written == settings::REQUEST_FRAME_LEN
+            && usize::from(written) == settings::REQUEST_FRAME_LEN
         {
             self.phase = SettingsPhase::WaitingReply;
             self.polls_after_tx = 0;

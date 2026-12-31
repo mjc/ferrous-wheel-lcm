@@ -40,7 +40,7 @@ impl PageBitmap {
             && *slot & mask == 0
         {
             *slot |= mask;
-            self.count = self.count.saturating_add(1);
+            self.count = self.count.wrapping_add(1);
         }
     }
 
@@ -326,17 +326,16 @@ impl StagedImage {
         }
     }
 
-    /// Validate a bootloader payload against its decoded event, then handle it.
+    /// Decode and validate a bootloader payload, then handle the resulting event.
     pub fn handle_payload(
         &mut self,
         payload: &[u8],
-        event: update::Message,
         response: &mut [u8; update::RESPONSE_LEN],
     ) -> FrameStatus {
-        if update::decode_request_payload(payload) != Some(event) {
-            return FrameStatus::Ignored;
+        match update::decode_request_payload(payload) {
+            Some(event) => self.handle_event(event, response),
+            None => FrameStatus::Ignored,
         }
-        self.handle_event(event, response)
     }
 
     /// Record a completed UART page write only if its session generation is still current.

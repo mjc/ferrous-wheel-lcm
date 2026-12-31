@@ -13,6 +13,7 @@ fn encode_ack_and_status_enforces_bounds_without_panicking() {
         tx_bytes: 0x0506_0708,
         rx_frames: 0x090a_0b0c,
         last_frame: &[0x02, 0x01, 0xaa, 0xbb, 0xcc, 0x03],
+        last_frame_len: 6,
     };
     let mut tiny = [0xa5_u8; STATUS_HEADER_LEN + 5];
     assert_eq!(encode_status(&mut tiny, &status), None);

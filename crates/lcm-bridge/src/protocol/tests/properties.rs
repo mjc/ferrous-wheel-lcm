@@ -305,6 +305,7 @@ proptest! {
             tx_bytes,
             rx_frames,
             last_frame: &last_frame,
+            last_frame_len: u8::try_from(last_frame.len()).unwrap(),
         };
         let needed = STATUS_HEADER_LEN + last_frame.len();
         let mut buf = std::vec![0xa5_u8; buf_len];

@@ -81,12 +81,13 @@ impl Platform for Board {
                 rx.get_mut(..frame.len())?.copy_from_slice(frame);
                 return Some(frame.len());
             }
-            TxAction::SettingsRequest { seq, len } => {
+            TxAction::SettingsRequest { seq } => {
                 if tx[2..].starts_with(&refloat_protocol::LCM_POLL_HEADER) {
                     self.displaced_probes += 1;
                 }
-                let len = usize::from(len.get());
-                self.bridge.record_settings_sent(seq, len);
+                let len = lcm_protocol::settings::REQUEST_FRAME_LEN;
+                self.bridge
+                    .record_settings_sent(seq, u16::try_from(len).unwrap());
                 len
             }
             TxAction::ReplySelectiveValues => {

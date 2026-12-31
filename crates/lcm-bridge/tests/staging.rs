@@ -63,10 +63,7 @@ fn handle_frame(
     let Some(payload) = vesc_protocol::parse_short_frame(frame) else {
         return FrameStatus::Ignored;
     };
-    let Some(event) = update::decode_request_payload(payload) else {
-        return FrameStatus::Ignored;
-    };
-    bridge.handle_payload(payload, event, response)
+    bridge.handle_payload(payload, response)
 }
 
 fn request_page(

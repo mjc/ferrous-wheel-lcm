@@ -1,7 +1,7 @@
 //! Wire protocol types, BLE command parser, reply encoder, and UART recovery codec.
 
 use lcm_protocol::settings::SettingsAction;
-use vesc_protocol::{LeReader, LeWriter, wire_enum};
+use vesc_protocol::{LeReader, wire_enum};
 use vescpkg_rs::UartError;
 
 use crate::state::{
@@ -293,41 +293,67 @@ fn encode_ack(dst: &mut [u8; ACK_LEN], cmd: u8, status: u8) -> usize {
 }
 
 fn encode_status(reply: &mut [u8], status: &StatusSnapshot<'_>) -> Option<usize> {
-    let frame_len = u8::try_from(status.last_frame.len()).ok()?;
-    let total_len = STATUS_HEADER_LEN.checked_add(status.last_frame.len())?;
-    if reply.len() < total_len {
-        return None;
-    }
-    let mut writer = LeWriter::new(reply);
-    writer.write_u8(CMD_STATUS).ok()?;
-    writer.write_u8(status.uart_status.id()).ok()?;
-    writer.write_u32(status.rx_bytes).ok()?;
-    writer.write_u32(status.tx_bytes).ok()?;
-    writer.write_u32(status.rx_frames).ok()?;
-    writer.write_u8(frame_len).ok()?;
-    writer.write_bytes(status.last_frame).ok()?;
-    Some(writer.written())
+    let total_len = STATUS_HEADER_LEN + usize::from(status.last_frame_len);
+    let (header, last_frame) = reply
+        .get_mut(..total_len)?
+        .split_first_chunk_mut::<STATUS_HEADER_LEN>()?;
+    let rx_bytes = status.rx_bytes.to_le_bytes();
+    let tx_bytes = status.tx_bytes.to_le_bytes();
+    let rx_frames = status.rx_frames.to_le_bytes();
+    *header = [
+        CMD_STATUS,
+        status.uart_status.id(),
+        rx_bytes[0],
+        rx_bytes[1],
+        rx_bytes[2],
+        rx_bytes[3],
+        tx_bytes[0],
+        tx_bytes[1],
+        tx_bytes[2],
+        tx_bytes[3],
+        rx_frames[0],
+        rx_frames[1],
+        rx_frames[2],
+        rx_frames[3],
+        status.last_frame_len,
+    ];
+    last_frame.copy_from_slice(status.last_frame);
+    Some(total_len)
 }
 
 fn encode_update_status(reply: &mut [u8], status: UpdateSnapshot) -> Option<usize> {
     let (dst, _) = reply.split_first_chunk_mut::<UPDATE_STATUS_LEN>()?;
-    let mut writer = LeWriter::new(dst);
-    writer.write_u8(CMD_UPDATE_STATUS).ok()?;
-    writer.write_u8(status.state.id()).ok()?;
-    writer.write_u8(status.pages_sent).ok()?;
-    writer.write_u8(status.req_page).ok()?;
-    writer.write_u32(status.req_version).ok()?;
-    writer.write_u32(status.confirm_version).ok()?;
-    Some(writer.written())
+    let req_version = status.req_version.to_le_bytes();
+    let confirm_version = status.confirm_version.to_le_bytes();
+    *dst = [
+        CMD_UPDATE_STATUS,
+        status.state.id(),
+        status.pages_sent,
+        status.req_page,
+        req_version[0],
+        req_version[1],
+        req_version[2],
+        req_version[3],
+        confirm_version[0],
+        confirm_version[1],
+        confirm_version[2],
+        confirm_version[3],
+    ];
+    Some(UPDATE_STATUS_LEN)
 }
 
 fn encode_embedded_info(reply: &mut [u8], version: Option<u32>) -> Option<usize> {
     let (dst, _) = reply.split_first_chunk_mut::<EMBEDDED_INFO_LEN>()?;
-    let mut writer = LeWriter::new(dst);
-    writer.write_u8(CMD_UPDATE_EMBEDDED).ok()?;
-    writer.write_u8(u8::from(version.is_some())).ok()?;
-    writer.write_u32(version.unwrap_or(0)).ok()?;
-    Some(writer.written())
+    let version_bytes = version.unwrap_or(0).to_le_bytes();
+    *dst = [
+        CMD_UPDATE_EMBEDDED,
+        u8::from(version.is_some()),
+        version_bytes[0],
+        version_bytes[1],
+        version_bytes[2],
+        version_bytes[3],
+    ];
+    Some(EMBEDDED_INFO_LEN)
 }
 
 fn encode_settings_ack(dst: &mut [u8; SETTINGS_ACK_LEN], cmd: u8, status: u8, seq: u8) -> usize {
@@ -338,24 +364,61 @@ fn encode_settings_ack(dst: &mut [u8; SETTINGS_ACK_LEN], cmd: u8, status: u8, se
 fn encode_settings_poll(reply: &mut [u8], poll: SettingsPollSnapshot<'_>) -> Option<usize> {
     let (dst, _) = reply.split_first_chunk_mut::<SETTINGS_POLL_LEN>()?;
     let snap = poll.snapshot;
-    let mut writer = LeWriter::new(dst);
-    writer.write_u8(CMD_SETTINGS_POLL).ok()?;
-    writer.write_u8(poll.phase.id()).ok()?;
-    writer.write_u8(poll.seq).ok()?;
-    writer.write_u8(poll.op).ok()?;
-    writer.write_u8(u8::from(poll.has_snapshot)).ok()?;
-    writer.write_u8(poll.status.id()).ok()?;
-    writer.write_u8(snap.guard_flags()).ok()?;
-    writer.write_u8(snap.pref_flags()).ok()?;
-    writer.write_u8(snap.headlight_preset()).ok()?;
-    writer.write_u8(snap.headlight_brightness()).ok()?;
-    writer.write_u8(snap.idle_effect()).ok()?;
-    writer.write_u8(snap.ride_effect()).ok()?;
-    writer.write_u8(snap.duty_alert_pct()).ok()?;
-    writer.write_u8(snap.personal_color_hue()).ok()?;
-    Some(writer.written())
+    *dst = [
+        CMD_SETTINGS_POLL,
+        poll.phase.id(),
+        poll.seq,
+        poll.op,
+        u8::from(poll.has_snapshot),
+        poll.status.id(),
+        snap.guard_flags(),
+        snap.pref_flags(),
+        snap.headlight_preset(),
+        snap.headlight_brightness(),
+        snap.idle_effect(),
+        snap.ride_effect(),
+        snap.duty_alert_pct(),
+        snap.personal_color_hue(),
+    ];
+    Some(SETTINGS_POLL_LEN)
 }
 
+fn encode_hello_into(
+    dst: &mut [u8; HELLO_LEN],
+    hello: HelloSnapshot,
+    embedded_version: Option<u32>,
+    settings_ack_status: u8,
+    settings_seq: u8,
+    settings_phase: u8,
+) -> usize {
+    let rx_frames = hello.rx_frames.to_le_bytes();
+    let rx_age_ms = hello.rx_age_ms.to_le_bytes();
+    let has_embedded = embedded_version.is_some();
+    let embedded_version = embedded_version.unwrap_or(0).to_le_bytes();
+    *dst = [
+        CMD_HELLO,
+        hello.uart_status.id(),
+        rx_frames[0],
+        rx_frames[1],
+        rx_frames[2],
+        rx_frames[3],
+        rx_age_ms[0],
+        rx_age_ms[1],
+        hello.frame_kind.id(),
+        u8::from(has_embedded),
+        embedded_version[0],
+        embedded_version[1],
+        embedded_version[2],
+        embedded_version[3],
+        hello.ota_state.id(),
+        settings_ack_status,
+        settings_seq,
+        settings_phase,
+    ];
+    HELLO_LEN
+}
+
+#[cfg(test)]
 fn encode_hello(
     reply: &mut [u8],
     hello: HelloSnapshot,
@@ -365,19 +428,14 @@ fn encode_hello(
     settings_phase: u8,
 ) -> Option<usize> {
     let (dst, _) = reply.split_first_chunk_mut::<HELLO_LEN>()?;
-    let mut writer = LeWriter::new(dst);
-    writer.write_u8(CMD_HELLO).ok()?;
-    writer.write_u8(hello.uart_status.id()).ok()?;
-    writer.write_u32(hello.rx_frames).ok()?;
-    writer.write_u16(hello.rx_age_ms).ok()?;
-    writer.write_u8(hello.frame_kind.id()).ok()?;
-    writer.write_u8(u8::from(embedded_version.is_some())).ok()?;
-    writer.write_u32(embedded_version.unwrap_or(0)).ok()?;
-    writer.write_u8(hello.ota_state.id()).ok()?;
-    writer.write_u8(settings_ack_status).ok()?;
-    writer.write_u8(settings_seq).ok()?;
-    writer.write_u8(settings_phase).ok()?;
-    Some(writer.written())
+    Some(encode_hello_into(
+        dst,
+        hello,
+        embedded_version,
+        settings_ack_status,
+        settings_seq,
+        settings_phase,
+    ))
 }
 
 fn settings_preflight(state: &BridgeState) -> Option<(u8, u8)> {
@@ -412,25 +470,23 @@ pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) 
             encode_status(reply, &status)
         }
         Command::Hello { auto_read_settings } => {
-            if reply.len() < HELLO_LEN {
-                return None;
-            }
+            let (hello_reply, _) = reply.split_first_chunk_mut::<HELLO_LEN>()?;
             let (settings_ack, settings_seq) = if auto_read_settings && state.is_app_live() {
                 try_queue_settings_get(state)
             } else {
                 (SETTINGS_ACK_NOT_REQUESTED, state.settings_snapshot().seq)
             };
             let hello = state.hello_snapshot();
-            let embedded_version = crate::embedded::EMBEDDED_APP.map(|app| app.version);
+            let embedded_version = crate::embedded::EMBEDDED_APP.map(|app| app.version.get());
             let settings_phase = state.settings_snapshot().phase.id();
-            encode_hello(
-                reply,
+            Some(encode_hello_into(
+                hello_reply,
                 hello,
                 embedded_version,
                 settings_ack,
                 settings_seq,
                 settings_phase,
-            )
+            ))
         }
         Command::Update(command) => handle_update_command(state, command, reply),
         Command::Settings(command) => handle_settings_command(state, command, reply),
@@ -521,7 +577,7 @@ fn handle_update_command(
             Some(encode_ack(ack, CMD_UPDATE_RESET, 0))
         }
         UpdateCommand::EmbeddedInfo => {
-            let version = crate::embedded::EMBEDDED_APP.map(|app| app.version);
+            let version = crate::embedded::EMBEDDED_APP.map(|app| app.version.get());
             encode_embedded_info(reply, version)
         }
         UpdateCommand::ArmEmbedded => {

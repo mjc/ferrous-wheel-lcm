@@ -22,10 +22,7 @@ fn handle_frame(
     let Some(payload) = vesc_protocol::parse_short_frame(frame) else {
         return FrameStatus::Ignored;
     };
-    let Some(event) = update::decode_request_payload(payload) else {
-        return FrameStatus::Ignored;
-    };
-    transfer.handle_payload(payload, event, response)
+    transfer.handle_payload(payload, response)
 }
 
 fn request(page: u8, version: u32) -> [u8; update::REQUEST_LEN] {
@@ -71,20 +68,10 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
     let generation = transfer.generation();
     let mut response = [0_u8; update::RESPONSE_LEN];
 
-    // A decoded event from a different request must not select the data page.
+    // Payload decoding selects the response page once at the staging boundary.
     let first = request(0, 1);
-    let second = request(1, 1);
-    let event =
-        update::decode_request_payload(vesc_protocol::parse_short_frame(&second).unwrap()).unwrap();
-    assert_eq!(
-        transfer.handle_payload(
-            vesc_protocol::parse_short_frame(&first).unwrap(),
-            event,
-            &mut response
-        ),
-        FrameStatus::Ignored
-    );
-    assert_eq!(response, [0; update::RESPONSE_LEN]);
+    let status = handle_frame(&mut transfer, &first, &mut response);
+    assert!(matches!(status, FrameStatus::Response { page, .. } if page.as_u8() == 0));
 
     // Premature CONFIRM before all pages are served must be ignored.
     assert_eq!(

@@ -130,23 +130,15 @@ impl UpdateSession {
         // Any bootloader frame proves the LCM already left the app;
         // cancel any pending ENTER_OTA trigger so it cannot fire after flash.
         self.enter_gen = None;
-        if !self.is_armed() {
-            return TxAction::None;
-        }
-        let Some((update_reply, _)) = ota_reply.split_first_chunk_mut::<{ update::RESPONSE_LEN }>()
-        else {
-            return TxAction::None;
-        };
-        if let Message::Request {
-            page,
-            current_version,
-        } = event
-        {
-            self.req_page = page.as_u8();
-            self.req_version = current_version;
-        }
-        match self.staging.handle_event(event, update_reply) {
+        match self.staging.handle_event(event, ota_reply) {
             FrameStatus::Response { generation, page } => {
+                if let Message::Request {
+                    current_version, ..
+                } = event
+                {
+                    self.req_page = page.as_u8();
+                    self.req_version = current_version;
+                }
                 self.state = OtaState::Sending;
                 TxAction::SendPage { generation, page }
             }
@@ -162,8 +154,10 @@ impl UpdateSession {
         }
     }
 
-    pub(super) fn record_sent(&mut self, generation: SessionGen, page: PageIndex, written: usize) {
-        if written == update::RESPONSE_LEN && self.staging.record_response_sent(generation, page) {
+    pub(super) fn record_sent(&mut self, generation: SessionGen, page: PageIndex, written: u16) {
+        if usize::from(written) == update::RESPONSE_LEN
+            && self.staging.record_response_sent(generation, page)
+        {
             self.pages_sent = self.staging.served_count();
         }
     }

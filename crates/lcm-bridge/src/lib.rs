@@ -46,7 +46,7 @@ mod state;
 
 use core::time::Duration;
 
-use lcm_protocol::update;
+use lcm_protocol::{settings, update};
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::sync::PackageMutex;
 use vescpkg_rs::{
@@ -63,7 +63,15 @@ pub use state::BridgeState;
 use state::TxAction;
 
 const FOOTPAD_ACTIVE_VOLTS: f32 = 1.5_f32;
+const _: () = assert!(
+    vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN > 6
+        && vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN <= 260
+);
 
+#[expect(
+    clippy::expect_used,
+    reason = "MAX_TX_CHUNK is statically larger than the fixed telemetry frame"
+)]
 fn encode_selective_values_reply(
     telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     out: &mut [u8; MAX_TX_CHUNK],
@@ -78,14 +86,13 @@ fn encode_selective_values_reply(
         snap.fault_active,
         snap.fault_wire_code,
     )?;
-    let (frame, _) =
-        out.split_first_chunk_mut::<{ vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN }>()?;
+    let (frame, _) = out
+        .split_first_chunk_mut::<{ vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN }>()
+        .expect("fixed telemetry frame fits TX buffer");
     let (_, rest) = frame.split_at_mut(2);
     let (payload, _) = rest.split_at_mut(vesc_protocol::telemetry::VALUES_SETUP_LCM_PAYLOAD_LEN);
     payload.copy_from_slice(&sample.encode());
-    if !vesc_protocol::seal_short_frame(frame) {
-        return None;
-    }
+    let _ = vesc_protocol::seal_short_frame(frame);
     Some(vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN)
 }
 
@@ -126,6 +133,7 @@ fn encode_refloat_poll_reply(
 }
 
 const UART_BAUD_RATE: u32 = 115_200;
+const UART_BAUD: BaudRate = BaudRate::new(core::num::NonZeroU32::new(UART_BAUD_RATE).unwrap());
 const UART_RX_CHUNK_LEN: usize = 64;
 const WORKER_STACK_BYTES: usize = 2_048;
 const UNAVAILABLE_POLL_INTERVAL_MS: u16 = 50;
@@ -158,26 +166,20 @@ impl LcmBridgeWorker {
         count
     }
 
-    fn write_all_bounded(uart: &mut UartSession, bytes: &[u8]) -> usize {
+    fn write_all_bounded(uart: &mut UartSession, bytes: &[u8]) -> u16 {
         let mut total = 0_usize;
-        for _ in 0..bytes.len() {
+        while total < bytes.len() {
             let Some(remaining) = bytes.get(total..) else {
                 break;
             };
-            if remaining.is_empty() {
-                break;
-            }
             match uart.write(remaining) {
                 Ok(0) | Err(_) => break,
                 Ok(written) => {
                     total = total.saturating_add(written).min(bytes.len());
-                    if total >= bytes.len() {
-                        break;
-                    }
                 }
             }
         }
-        total
+        u16::try_from(total).unwrap_or_default()
     }
     fn dispatch_tx_action(
         uart: &mut UartSession,
@@ -187,37 +189,55 @@ impl LcmBridgeWorker {
         action: TxAction,
         tx_buf: &mut [u8; MAX_TX_CHUNK],
     ) {
-        let bytes = match action {
-            TxAction::SendPage { .. } => tx_buf.get(..update::RESPONSE_LEN),
-            TxAction::EnterOta => Some(update::ENTER_OTA_FRAME.as_slice()),
-            TxAction::SettingsRequest { len, .. } => tx_buf.get(..usize::from(len.get())),
+        enum Completion {
+            Page {
+                generation: crate::staging::SessionGen,
+                page: update::PageIndex,
+            },
+            Settings {
+                seq: u8,
+            },
+            CountBytes,
+        }
+        let (bytes, completion) = match action {
+            TxAction::SendPage { generation, page } => {
+                (tx_buf.as_slice(), Completion::Page { generation, page })
+            }
+            TxAction::EnterOta => (update::ENTER_OTA_FRAME.as_slice(), Completion::CountBytes),
+            TxAction::SettingsRequest { seq } => (
+                &tx_buf[..settings::REQUEST_FRAME_LEN],
+                Completion::Settings { seq },
+            ),
             TxAction::ReplySelectiveValues => {
-                encode_selective_values_reply(fw.telemetry(), tx_buf).and_then(|n| tx_buf.get(..n))
+                let Some(len) = encode_selective_values_reply(fw.telemetry(), tx_buf) else {
+                    return;
+                };
+                (tx_buf.get(..len).unwrap_or(&[]), Completion::CountBytes)
             }
             TxAction::ReplyRefloatPoll => {
-                encode_refloat_poll_reply(fw.telemetry(), sample_footpads(fw.gpio()), tx_buf)
-                    .and_then(|n| tx_buf.get(..n))
+                let Some(len) =
+                    encode_refloat_poll_reply(fw.telemetry(), sample_footpads(fw.gpio()), tx_buf)
+                else {
+                    return;
+                };
+                (tx_buf.get(..len).unwrap_or(&[]), Completion::CountBytes)
             }
-            TxAction::None => None,
-        };
-        let Some(bytes) = bytes else {
-            return;
+            TxAction::None => return,
         };
         let written = Self::write_all_bounded(uart, bytes);
         if written == 0 {
             return;
         }
-        shared.with_lock(io, |state| match action {
-            TxAction::SendPage { generation, page } => {
+        shared.with_lock(io, |state| match completion {
+            Completion::Page { generation, page } => {
                 state.record_update_sent(generation, page, written);
             }
-            TxAction::SettingsRequest { seq, .. } => {
+            Completion::Settings { seq } => {
                 state.record_settings_sent(seq, written);
             }
-            TxAction::EnterOta | TxAction::ReplySelectiveValues | TxAction::ReplyRefloatPoll => {
+            Completion::CountBytes => {
                 state.record_tx_bytes(written);
             }
-            TxAction::None => {}
         });
     }
 }
@@ -231,8 +251,7 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
         fw: &Firmware,
         io: &mut FirmwareEffects,
     ) -> Option<Self> {
-        let baud = BaudRate::try_new(UART_BAUD_RATE).ok()?;
-        let (uart, status) = match fw.uart().take_over(baud, UartDuplexMode::FullDuplex) {
+        let (uart, status) = match fw.uart().take_over(UART_BAUD, UartDuplexMode::FullDuplex) {
             Ok(session) => (Some(session), UartStatus::Ready),
             Err(err) => (None, UartStatus::from_error(err)),
         };
@@ -259,15 +278,15 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
             self.uart_retry_ticks = self.uart_retry_ticks.saturating_add(1);
             let new_status = if self.uart_retry_ticks >= UART_RETRY_POLLS {
                 self.uart_retry_ticks = 0;
-                BaudRate::try_new(UART_BAUD_RATE).ok().map(|baud| {
-                    match fw.uart().take_over(baud, UartDuplexMode::FullDuplex) {
+                Some(
+                    match fw.uart().take_over(UART_BAUD, UartDuplexMode::FullDuplex) {
                         Ok(session) => {
                             self.uart = Some(session);
                             UartStatus::Ready
                         }
                         Err(err) => UartStatus::from_error(err),
-                    }
-                })
+                    },
+                )
             } else {
                 None
             };
@@ -1087,14 +1106,13 @@ mod tests {
         assert_eq!(&reply[..2], &[CMD_UPDATE_BEGIN, 1]);
 
         let mut offset = 0;
-        let TxAction::SettingsRequest { seq: tx_seq, len } =
+        let TxAction::SettingsRequest { seq: tx_seq } =
             state.process_rx_until_action(&poll, &mut offset, &mut tx)
         else {
             panic!("expected SettingsRequest");
         };
         assert_eq!(tx_seq, seq);
-        assert_eq!(usize::from(len.get()), settings::REQUEST_FRAME_LEN);
-        state.record_settings_sent(tx_seq, settings::REQUEST_FRAME_LEN);
+        state.record_settings_sent(tx_seq, u16::try_from(settings::REQUEST_FRAME_LEN).unwrap());
 
         // Stale sequence reply is dropped while still answering cmd 51 telemetry.
         let mut resp = [0_u8; settings::RESPONSE_FRAME_LEN];
@@ -1158,7 +1176,7 @@ mod tests {
         let seq = reply[2];
         let mut offset = 0;
         let _ = state.process_rx_until_action(&poll, &mut offset, &mut tx);
-        state.record_settings_sent(seq, settings::REQUEST_FRAME_LEN);
+        state.record_settings_sent(seq, u16::try_from(settings::REQUEST_FRAME_LEN).unwrap());
         let mut resp = [0_u8; settings::RESPONSE_FRAME_LEN];
         assert!(settings::encode_response_into(
             settings::SettingsResponse {
@@ -1260,7 +1278,7 @@ mod tests {
         let old_seq = reply[2];
         let mut offset = 0;
         let _ = old_fw.process_rx_until_action(&poll, &mut offset, &mut tx);
-        old_fw.record_settings_sent(old_seq, settings::REQUEST_FRAME_LEN);
+        old_fw.record_settings_sent(old_seq, u16::try_from(settings::REQUEST_FRAME_LEN).unwrap());
         for _ in 0..6 {
             offset = 0;
             assert_eq!(
@@ -1277,14 +1295,16 @@ mod tests {
         assert_eq!(retry_seq, old_seq);
 
         offset = 0;
-        let TxAction::SettingsRequest { seq: tx_seq, len } =
+        let TxAction::SettingsRequest { seq: tx_seq } =
             old_fw.process_rx_until_action(&poll, &mut offset, &mut tx)
         else {
             panic!("expected retried SettingsRequest");
         };
         assert_eq!(tx_seq, retry_seq);
-        assert_eq!(usize::from(len.get()), settings::REQUEST_FRAME_LEN);
-        old_fw.record_settings_sent(retry_seq, settings::REQUEST_FRAME_LEN);
+        old_fw.record_settings_sent(
+            retry_seq,
+            u16::try_from(settings::REQUEST_FRAME_LEN).unwrap(),
+        );
         for _ in 0..6 {
             offset = 0;
             assert_eq!(
@@ -1308,7 +1328,7 @@ mod tests {
         let seq = reply[2];
         offset = 0;
         let _ = state.process_rx_until_action(&poll, &mut offset, &mut tx);
-        state.record_settings_sent(seq, settings::REQUEST_FRAME_LEN);
+        state.record_settings_sent(seq, u16::try_from(settings::REQUEST_FRAME_LEN).unwrap());
         let mut resp = [0_u8; settings::RESPONSE_FRAME_LEN];
         assert!(settings::encode_response_into(
             settings::SettingsResponse {
@@ -1328,7 +1348,10 @@ mod tests {
         let timeout_seq = reply[2];
         offset = 0;
         let _ = state.process_rx_until_action(&poll, &mut offset, &mut tx);
-        state.record_settings_sent(timeout_seq, settings::REQUEST_FRAME_LEN);
+        state.record_settings_sent(
+            timeout_seq,
+            u16::try_from(settings::REQUEST_FRAME_LEN).unwrap(),
+        );
         for _ in 0..600 {
             state.tick_settings();
         }

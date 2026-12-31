@@ -180,8 +180,8 @@ fn drain_with_chunks(
                 TxAction::EnterOta => {
                     events.push((action, update::ENTER_OTA_FRAME.to_vec()));
                 }
-                TxAction::SettingsRequest { len, .. } => {
-                    events.push((action, tx[..usize::from(len.get())].to_vec()));
+                TxAction::SettingsRequest { .. } => {
+                    events.push((action, tx[..settings::REQUEST_FRAME_LEN].to_vec()));
                 }
                 TxAction::ReplySelectiveValues | TxAction::ReplyRefloatPoll => {
                     events.push((action, std::vec::Vec::new()));
@@ -200,7 +200,7 @@ enum SessionOp {
     TakeTx,
     RecordSent {
         matching_seq: bool,
-        written: usize,
+        written: u16,
     },
     NoteAppPoll,
     Tick(u16),
@@ -216,7 +216,10 @@ fn session_op_strategy() -> impl Strategy<Value = SessionOp> {
         4 => valid_settings_action().prop_map(SessionOp::Queue),
         2 => Just(SessionOp::Cancel),
         4 => Just(SessionOp::TakeTx),
-        4 => (any::<bool>(), prop_oneof![Just(settings::REQUEST_FRAME_LEN), 0..=20_usize])
+        4 => (
+            any::<bool>(),
+            prop_oneof![Just(u16::try_from(settings::REQUEST_FRAME_LEN).unwrap()), 0..=20_u16],
+        )
             .prop_map(|(matching_seq, written)| SessionOp::RecordSent { matching_seq, written }),
         5 => Just(SessionOp::NoteAppPoll),
         3 => prop_oneof![Just(1_u16), Just(10), Just(599), Just(600)].prop_map(SessionOp::Tick),
@@ -419,9 +422,8 @@ proptest! {
                     let mut out = [0_u8; MAX_TX_CHUNK];
                     let got = session.take_tx_into(&mut out);
                     if phase == SettingsPhase::Queued {
-                        let (got_seq, len) = got.expect("queued session must encode request");
+                        let got_seq = got.expect("queued session must encode request");
                         prop_assert_eq!(got_seq, seq);
-                        prop_assert_eq!(usize::from(len.get()), settings::REQUEST_FRAME_LEN);
                         let payload = vesc_protocol::parse_short_frame(
                             &out[..settings::REQUEST_FRAME_LEN],
                         )
@@ -443,7 +445,7 @@ proptest! {
                     session.record_tx_sent(supplied_seq, written);
                     if phase == SettingsPhase::Queued
                         && supplied_seq == seq
-                        && written == settings::REQUEST_FRAME_LEN
+                        && usize::from(written) == settings::REQUEST_FRAME_LEN
                     {
                         phase = SettingsPhase::WaitingReply;
                         polls_after_tx = 0;
@@ -748,8 +750,11 @@ proptest! {
                 BridgeOp::PollSelective => {
                     let mut offset = 0;
                     let action = state.process_rx_until_action(&SELECTIVE_POLL_FRAME, &mut offset, &mut tx);
-                    if let TxAction::SettingsRequest { seq, len } = action {
-                        state.record_settings_sent(seq, usize::from(len.get()));
+                    if let TxAction::SettingsRequest { seq } = action {
+                        state.record_settings_sent(
+                            seq,
+                            u16::try_from(settings::REQUEST_FRAME_LEN).unwrap(),
+                        );
                     }
                 }
                 BridgeOp::SettingsReply { seq, status, snapshot } => {
@@ -763,7 +768,11 @@ proptest! {
                     if let TxAction::SendPage { generation, page } =
                         state.process_rx_until_action(&frame, &mut offset, &mut tx)
                     {
-                        state.record_update_sent(generation, page, update::RESPONSE_LEN);
+                        state.record_update_sent(
+                            generation,
+                            page,
+                            u16::try_from(update::RESPONSE_LEN).unwrap(),
+                        );
                     }
                 }
                 BridgeOp::TickSettings(count) => {

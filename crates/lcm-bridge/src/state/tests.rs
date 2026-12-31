@@ -118,7 +118,11 @@ fn armed_update_request_returns_a_144_byte_recovery_action() {
     // A partial UART write must not advance pages_sent.
     state.record_update_sent(generation, page, 12);
     assert_eq!(state.update_snapshot().pages_sent, 0);
-    state.record_update_sent(generation, page, lcm_protocol::update::RESPONSE_LEN);
+    state.record_update_sent(
+        generation,
+        page,
+        u16::try_from(lcm_protocol::update::RESPONSE_LEN).unwrap(),
+    );
     assert_eq!(state.update_snapshot().pages_sent, 1);
     assert!(state.is_ota_active());
 }
