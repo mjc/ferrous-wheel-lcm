@@ -655,13 +655,21 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
 
     // Case 3: Valid-but-older Slot A (locked GPIO handoff) launches Slot B `lcm-bl-updater`
     // and cleanly upgrades Slot A's bl_version from 0 -> 1 without touching locked GPIOA_MODER.
+    let read_slot_a_version = |slot_a: &[u8; BL_SIZE]| -> Option<u8> {
+        let _ = lcm_protocol::update::verify_bl_slot(slot_a, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)?;
+        let hdr_bytes: &[u8; lcm_protocol::update::BL_HEADER_LEN] = slot_a
+            [..lcm_protocol::update::BL_HEADER_LEN]
+            .try_into()
+            .ok()?;
+        Some(lcm_protocol::update::BlHeader::parse(hdr_bytes)?.bl_version)
+    };
     let mut older_bl = bins.bootloader.clone();
     older_bl[10] = 0; // bl_version byte (byte 12 is fnv32!)
     seal_bl_image(&mut older_bl, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).expect("seal older BL");
     let mut older_slot_a = [0xffu8; BL_SIZE];
     older_slot_a[..older_bl.len()].copy_from_slice(&older_bl);
     assert_eq!(
-        lcm_protocol::update::read_slot_a_version(&older_slot_a),
+        read_slot_a_version(&older_slot_a),
         Some(0),
         "older bootloader must seal with version 0"
     );
@@ -674,7 +682,7 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
         upgraded.erase_count
     );
     assert_eq!(
-        lcm_protocol::update::read_slot_a_version(
+        read_slot_a_version(
             upgraded.flash[SHIM_SIZE..SHIM_SIZE + BL_SIZE]
                 .try_into()
                 .unwrap()
