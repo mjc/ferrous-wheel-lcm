@@ -15,6 +15,8 @@ lcm-core = { path = "../lcm-core" }
 lcm-protocol = { path = "../lcm-protocol" }
 vesc-protocol = { workspace = true }
 vesc-math = { workspace = true }
+
+[target.'cfg(target_os = "none")'.dependencies]
 vesc-leds.workspace = true
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
@@ -22,6 +24,7 @@ unicorn-engine = { version = "2.1.5", default-features = false, features = ["arc
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 proptest.workspace = true
+vesc-leds.workspace = true
 refloat-protocol = { workspace = true }
 
 [features]
