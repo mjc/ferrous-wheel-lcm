@@ -370,8 +370,8 @@ impl Display {
     /// Paint footpads with a precomputed `fade_scale`, returning `false` when
     /// scaling collapsed the color to `[0; 3]` so the caller can fall through to
     /// the battery bar.
-    pub fn paint_footpad_bar(
-        t: &Telemetry,
+    pub fn paint_footpad_bar<I, V, B>(
+        t: &Telemetry<I, V, B>,
         fade_scale: u8,
         bar_intensity: u8,
         pad_color_rgb: Option<[u8; 3]>,
@@ -399,9 +399,9 @@ impl Display {
     }
 
     /// Paint the battery gauge (or clear while riding with healthy SoC).
-    pub fn paint_battery_bar(
+    pub fn paint_battery_bar<I, V, B>(
         percent: Percent,
-        t: &Telemetry,
+        t: &Telemetry<I, V, B>,
         bar_intensity: u8,
         slow_ride_battery: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],

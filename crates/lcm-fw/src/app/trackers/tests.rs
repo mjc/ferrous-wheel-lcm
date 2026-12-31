@@ -611,7 +611,7 @@ proptest! {
                         brightness: None,
                     },
                 };
-                telemetry_with(source, 600)
+                telemetry_with(source, 600).display_sample()
             });
             let refloat_charging = matches!(
                 tel_kind,

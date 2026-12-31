@@ -265,6 +265,8 @@ proptest! {
         ops in prop::collection::vec(arb_link_op(), 0..80),
     ) {
         let mut link = Link::default();
+        let mut stream = Link::streaming();
+        let mut stream_out = None;
         let mut pending: Option<PendingSource> = None;
         let mut phase = PHASE_REFLOAT_UNIDENTIFIED;
         let mut last_pct: Option<Percent> = None;
@@ -299,6 +301,7 @@ proptest! {
                     }
 
                     let req = link.request_universal();
+                    prop_assert_eq!(stream.request_universal_kind().frame(), req);
                     if expect_selective {
                         prop_assert_eq!(req, &VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
                     } else {
@@ -308,17 +311,22 @@ proptest! {
                 LinkOp::ExpectSettings => {
                     pending = Some(PendingSource::Vesc);
                     link.expect_settings_telemetry();
+                    stream.expect_settings_telemetry();
                 }
                 LinkOp::DeferReprobe => {
                     if phase == PHASE_VESC_FALLBACK_MIN {
                         phase = PHASE_VESC_FALLBACK_MIN + 1;
                     }
                     link.defer_refloat_reprobe();
+                    stream.defer_refloat_reprobe();
                 }
                 LinkOp::ReceiveRefloatSample => {
                     let body = valid_refloat_body();
                     let prev_out = slot_out;
                     let st = link.receive_body_into(&body, &mut slot_out);
+                    let (stream_status, battery) = stream.receive_sample(&body, &mut stream_out);
+                    prop_assert_eq!(stream_status, st);
+                    prop_assert_eq!(battery, if st == ReceiveStatus::Sample { link.last_vesc_battery_pct() } else { None });
                     if pending == Some(PendingSource::Refloat) {
                         pending = None;
                         phase = PHASE_REFLOAT_IDENTIFIED;
@@ -334,6 +342,9 @@ proptest! {
                     let body = [COMM_CUSTOM_APP_DATA, 101, 24];
                     let prev_out = slot_out;
                     let st = link.receive_body_into(&body, &mut slot_out);
+                    let (stream_status, battery) = stream.receive_sample(&body, &mut stream_out);
+                    prop_assert_eq!(stream_status, st);
+                    prop_assert_eq!(battery, if st == ReceiveStatus::Sample { link.last_vesc_battery_pct() } else { None });
                     if pending == Some(PendingSource::Refloat) {
                         pending = None;
                         phase = PHASE_VESC_FALLBACK_FULL;
@@ -360,6 +371,9 @@ proptest! {
                     );
                     let prev_out = slot_out;
                     let st = link.receive_body_into(&body, &mut slot_out);
+                    let (stream_status, battery) = stream.receive_sample(&body, &mut stream_out);
+                    prop_assert_eq!(stream_status, st);
+                    prop_assert_eq!(battery, if st == ReceiveStatus::Sample { link.last_vesc_battery_pct() } else { None });
                     if pending == Some(PendingSource::Vesc) {
                         pending = None;
                         last_pct = (batt <= 1000)
@@ -375,10 +389,13 @@ proptest! {
                     let body = [COMM_CUSTOM_APP_DATA, 99, 0];
                     let prev_out = slot_out;
                     prop_assert_eq!(link.receive_body_into(&body, &mut slot_out), ReceiveStatus::Error);
+                    prop_assert_eq!(stream.receive_sample(&body, &mut stream_out), (ReceiveStatus::Error, None));
                     prop_assert_eq!(slot_out, prev_out);
                 }
             }
 
+            prop_assert_eq!(stream_out, slot_out);
+            prop_assert_eq!(stream.in_vesc_fallback(), link.in_vesc_fallback());
             prop_assert_eq!(link.in_vesc_fallback(), phase >= PHASE_VESC_FALLBACK_MIN);
             prop_assert_eq!(link.last_vesc_battery_pct(), last_pct);
         }

@@ -326,7 +326,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     direct_lighting.render(
         &mut p,
         LightingInput {
-            telemetry: Some(&ht_fault_sample),
+            telemetry: Some(&ht_fault_sample.display_sample()),
             prefs: &direct_prefs,
             mode: IdleMode::Active,
             active_slot: Some(SettingSlot::DutyAlarm),
@@ -346,7 +346,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     direct_lighting.render(
         &mut p,
         LightingInput {
-            telemetry: Some(&ht_fault_sample),
+            telemetry: Some(&ht_fault_sample.display_sample()),
             prefs: &direct_prefs,
             mode: IdleMode::ShuttingDown,
             active_slot: Some(SettingSlot::DutyAlarm),
@@ -508,7 +508,7 @@ proptest! {
         lighting.render_pixels(
             &mut p,
             &LightingInput {
-                telemetry: has_telemetry.then_some(&t),
+                telemetry: has_telemetry.then_some(&t.display_sample()),
                 prefs: &prefs,
                 mode,
                 active_slot,

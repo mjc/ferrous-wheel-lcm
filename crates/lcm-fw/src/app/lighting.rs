@@ -3,7 +3,7 @@
 
 use core::num::NonZeroU32;
 use lcm_core::{
-    Display, Headlight, HeadlightDir, Motion, Percent, Source, Telemetry,
+    Display, DisplaySample, Headlight, HeadlightDir, Motion, Percent, Source, Telemetry,
     anim::{
         Animator, BAR_PIXELS, Effect, ceil_div_by_10, decay_pixels, fill_range, hsv_to_rgb,
         pulse_half, rem_by_10, scale_u8, tri_wave,
@@ -65,7 +65,7 @@ pub(super) const LIGHT_MENU_MARKER: u8 = 1 << 6;
 
 /// Per-frame inputs needed to update headlights and status-bar pixels.
 pub(super) struct LightingInput<'a> {
-    pub(super) telemetry: Option<&'a Telemetry>,
+    pub(super) telemetry: Option<&'a DisplaySample>,
     pub(super) prefs: &'a Preferences,
     pub(super) mode: IdleMode,
     pub(super) active_slot: Option<SettingSlot>,
@@ -336,7 +336,11 @@ impl Lighting {
     }
 
     #[inline(always)]
-    fn classify_overlay(&self, t: &Telemetry, input: &LightingInput<'_>) -> Option<OverlayKind> {
+    fn classify_overlay(
+        &self,
+        t: &DisplaySample,
+        input: &LightingInput<'_>,
+    ) -> Option<OverlayKind> {
         let handtest = match t.source {
             Source::Refloat { handtest, .. } => handtest,
             Source::Vesc => false,
@@ -360,10 +364,10 @@ impl Lighting {
         }
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn render_base_or_advance(
         &mut self,
-        t: &Telemetry,
+        t: &DisplaySample,
         input: &LightingInput<'_>,
         style: BarStyle,
     ) -> Option<PackedSpan> {

@@ -1,7 +1,7 @@
 //! Freshness-tracked telemetry, ADC fallback, charging, and IMU orientation state for [`super::App`].
 
 use lcm_core::{
-    FootpadState, Link, Percent, ReceiveStatus, RefloatState, Source, Telemetry,
+    DisplaySample, FootpadState, Link, Percent, ReceiveStatus, RefloatState, Source, Telemetry,
     decode_values_selective_battery,
     imu::{ImuFlags, decode_imu_flags},
 };
@@ -174,7 +174,7 @@ impl ChargeTracker {
     #[inline(never)]
     pub(super) fn update_20ms(
         &mut self,
-        telemetry: Option<&Telemetry>,
+        telemetry: Option<&DisplaySample>,
         charger_present: bool,
         is_full_soc: bool,
     ) -> ChargeState {
@@ -191,7 +191,7 @@ impl ChargeTracker {
     #[cfg(not(target_os = "none"))]
     pub(super) fn update(
         &mut self,
-        telemetry: Option<&Telemetry>,
+        telemetry: Option<&DisplaySample>,
         charger_present: bool,
         is_full_soc: bool,
         dt_ms: u16,
@@ -202,7 +202,7 @@ impl ChargeTracker {
     #[inline(always)]
     fn update_inner(
         &mut self,
-        telemetry: Option<&Telemetry>,
+        telemetry: Option<&DisplaySample>,
         charger_present: bool,
         is_full_soc: bool,
         dt_ms: u16,
@@ -393,8 +393,12 @@ impl FreshInput {
 
 /// Freshness-tracked Refloat/VESC telemetry with sticky riding guard and comm health.
 pub(super) struct TelemetryTracker {
-    link: Link,
-    current: Option<Telemetry>,
+    link: Link<()>,
+    current: Option<DisplaySample>,
+    // Property tests compare the derived access bits against the original
+    // values, which are deliberately unavailable to production consumers.
+    #[cfg(test)]
+    observed: Option<Telemetry>,
     freshness: Freshness,
     /// Sticky riding guard: `false` initially or after fresh parked/stationary telemetry;
     /// `true` after active riding, charging, footpads, handtest, or moving/loaded VESC.
@@ -405,8 +409,10 @@ pub(super) struct TelemetryTracker {
 impl TelemetryTracker {
     pub(super) fn new() -> Self {
         Self {
-            link: Link::default(),
+            link: Link::streaming(),
             current: None,
+            #[cfg(test)]
+            observed: None,
             freshness: Freshness::Unavailable,
             missing_shutdown_blocked: false,
             comm: CommHealth::new(),
@@ -425,24 +431,25 @@ impl TelemetryTracker {
     }
 
     #[cfg(test)]
-    pub(super) const fn current(&self) -> Option<Telemetry> {
-        self.current
+    pub(super) fn current(&self) -> Option<Telemetry> {
+        assert_eq!(
+            self.current,
+            self.observed.as_ref().map(Telemetry::display_sample)
+        );
+        self.observed
     }
 
-    pub(super) const fn current_ref(&self) -> Option<&Telemetry> {
+    pub(super) const fn current_ref(&self) -> Option<&DisplaySample> {
         self.current.as_ref()
     }
 
+    #[cfg(test)]
     pub(super) const fn fresh_current(&self) -> Option<&Telemetry> {
         if self.is_fresh() {
-            self.current.as_ref()
+            self.observed.as_ref()
         } else {
             None
         }
-    }
-
-    pub(super) const fn last_vesc_battery_pct(&self) -> Option<Percent> {
-        self.link.last_vesc_battery_pct()
     }
 
     pub(super) const fn comm_timeout_fault(&self) -> bool {
@@ -523,22 +530,40 @@ impl TelemetryTracker {
         pct
     }
 
-    /// Ingest one non-IMU poll payload (with local ADC footpad fallback for
-    /// generic VESC replies), returning shutdown evidence.
-    #[inline(never)]
+    fn clear_sample(&mut self) {
+        self.current = None;
+        #[cfg(test)]
+        {
+            self.observed = None;
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn observe_poll_with_adc(
         &mut self,
         payload: Option<&[u8]>,
         adc_pads: FootpadState,
     ) -> ShutdownEvidence {
-        let status = match payload {
-            Some(p) => self.link.receive_body_into(p, &mut self.current),
-            None => ReceiveStatus::Error,
+        self.ingest(payload, adc_pads, |_, _| {})
+    }
+
+    /// Deliver the current reply once, while the complete decoded fields are available.
+    #[inline(never)]
+    pub(super) fn ingest(
+        &mut self,
+        payload: Option<&[u8]>,
+        adc_pads: FootpadState,
+        on_sample: impl FnOnce(&Telemetry, Option<Percent>),
+    ) -> ShutdownEvidence {
+        let mut sample = None;
+        let (status, battery) = match payload {
+            Some(p) => self.link.receive_sample(p, &mut sample),
+            None => (ReceiveStatus::Error, None),
         };
         match status {
             ReceiveStatus::Sample => {
                 self.comm.record_reply();
-                let Some(telemetry) = self.current.as_mut() else {
+                let Some(telemetry) = sample.as_mut() else {
                     self.freshness = Freshness::Unavailable;
                     self.missing_shutdown_blocked = true;
                     return ShutdownEvidence::Unsafe;
@@ -573,10 +598,17 @@ impl TelemetryTracker {
                     is_disabled_refloat(telemetry),
                     telemetry.fault.is_some(),
                 ));
+                on_sample(telemetry, battery);
+                self.current = Some(telemetry.display_sample());
+                #[cfg(test)]
+                {
+                    self.observed = sample;
+                }
                 self.missing_shutdown_blocked = evidence == ShutdownEvidence::Unsafe;
                 evidence
             }
             ReceiveStatus::Disabled => {
+                self.clear_sample();
                 self.comm.record_reply();
                 self.freshness = Freshness::Unavailable;
                 self.missing_evidence()
@@ -590,7 +622,7 @@ impl TelemetryTracker {
                         if misses + 1 < TELEMETRY_STALE_MISSES {
                             Freshness::Cached(misses + 1)
                         } else {
-                            self.current = None;
+                            self.clear_sample();
                             Freshness::Unavailable
                         }
                     }
@@ -675,7 +707,7 @@ impl ImuTracker {
     }
 }
 
-pub(super) fn is_disabled_refloat(telemetry: &Telemetry) -> bool {
+pub(super) fn is_disabled_refloat<I, V, B>(telemetry: &Telemetry<I, V, B>) -> bool {
     match telemetry.source {
         Source::Refloat {
             state: lcm_core::RefloatState::Disabled,

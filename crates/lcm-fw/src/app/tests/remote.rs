@@ -734,7 +734,10 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
     p.writes.clear();
 
     let render_once = |app: &mut App, p: &mut Mock, telemetry_override: Option<Telemetry>| {
-        let fallback = telemetry_override.or_else(|| app.telemetry.current_ref().copied());
+        let fallback = telemetry_override
+            .as_ref()
+            .map(Telemetry::display_sample)
+            .or_else(|| app.telemetry.current_ref().copied());
         let input = LightingInput {
             telemetry: fallback.as_ref(),
             prefs: &app.store.prefs,

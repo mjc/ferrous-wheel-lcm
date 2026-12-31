@@ -113,7 +113,7 @@ const fn is_safe_parked_flags(
 
 /// Protocol-specific payload carried by a [`Telemetry`] sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
+pub enum Source<B = Option<LcmBrightness>> {
     /// External Refloat light-module poll.
     Refloat {
         /// Low four bits of Refloat state.
@@ -121,7 +121,7 @@ pub enum Source {
         /// Refloat handtest flag.
         handtest: bool,
         /// Validated riding, idle, and status-bar brightness percentages (`0..=100`).
-        brightness: Option<LcmBrightness>,
+        brightness: B,
     },
     /// Generic VESC `GET_VALUES` fallback.
     Vesc,
@@ -146,32 +146,80 @@ fn telemetry_from_refloat(sample: &refloat_protocol::LcmSample<'_>) -> Telemetry
     }
 }
 
-/// One complete sample. No pointers into the receive buffer survive decoding.
+/// One sample. No pointers into the receive buffer survive decoding.
+/// The default parameters describe a complete reply. [`DisplaySample`] drops
+/// the three fields consumed at receipt by substituting zero-sized units.
 ///
-/// Field layout (`#[repr(C, align(4))]`) keeps `erpm` (`0..4`), `input_current`
+/// Full sample layout (`#[repr(C, align(4))]`) keeps `erpm` (`0..4`), `input_current`
 /// (`4..8`), and the 4-byte payload tail of `source` (`12..16`, with its tag at
 /// `11`) on 4-byte boundaries so Cortex-M0 uses native `ldr`/`str` instead of
 /// `__aeabi_uread4`/`__aeabi_uwrite4`, while staying 20 bytes total.
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Telemetry {
+pub struct Telemetry<I = CentiampCurrent, V = Decivolts, B = Option<LcmBrightness>> {
     /// Electrical RPM.
     pub erpm: i32,
     /// Signed battery current in hundredths of an amp.
-    pub input_current: CentiampCurrent,
+    pub input_current: I,
     /// State used for display only.
     pub motion: Motion,
     /// Left and right footpad contact state.
     pub pads: FootpadState,
-    /// Wire format and protocol-specific fields (tag at 11, 4-byte payload at 12..16).
-    pub source: Source,
+    /// Wire format and protocol-specific fields.
+    pub source: Source<B>,
     /// Validated positive pack voltage in tenths of a volt (`1..=32767`).
-    pub decivolts: Decivolts,
+    pub decivolts: V,
     /// Non-zero motor fault code, or `None` when healthy.
     pub fault: Option<NonZeroU8>,
 }
 
+/// Display and buzzer history. Current, voltage and brightness have already
+/// been consumed by their owners. Unit fields occupy no bytes.
+pub type DisplaySample = Telemetry<(), (), ()>;
+
+const _: () = assert!(core::mem::size_of::<Option<DisplaySample>>() == 12);
+
+impl<I, V, B> Telemetry<I, V, B> {
+    /// Return `true` when this sample is an active Refloat reading in
+    /// [`RefloatState::RunningFlywheel`] mode.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_flywheel(&self) -> bool {
+        match self.source {
+            Source::Refloat {
+                state: RefloatState::RunningFlywheel,
+                ..
+            } => true,
+            Source::Refloat { .. } | Source::Vesc => false,
+        }
+    }
+}
+
 impl Telemetry {
+    /// Retain only data needed between polls. A display sample cannot authorize
+    /// a control operation or supply a stale voltage or brightness reading.
+    #[must_use]
+    pub const fn display_sample(&self) -> DisplaySample {
+        DisplaySample {
+            erpm: self.erpm,
+            motion: self.motion,
+            pads: self.pads,
+            fault: self.fault,
+            input_current: (),
+            decivolts: (),
+            source: match self.source {
+                Source::Vesc => Source::Vesc,
+                Source::Refloat {
+                    state, handtest, ..
+                } => Source::Refloat {
+                    state,
+                    handtest,
+                    brightness: (),
+                },
+            },
+        }
+    }
+
     /// Return the validated Refloat brightness percentages, if present.
     #[inline(always)]
     #[must_use]
@@ -203,20 +251,6 @@ impl Telemetry {
     #[must_use]
     pub const fn is_stationary_for_menu(&self) -> bool {
         self.is_stationary_refloat()
-    }
-
-    /// Return `true` when this sample is an active Refloat reading in
-    /// [`RefloatState::RunningFlywheel`] mode.
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_flywheel(&self) -> bool {
-        match self.source {
-            Source::Refloat {
-                state: RefloatState::RunningFlywheel,
-                ..
-            } => true,
-            Source::Refloat { .. } | Source::Vesc => false,
-        }
     }
 
     /// Return `true` when this sample is a fresh, stationary generic VESC
@@ -442,10 +476,12 @@ enum PendingSource {
 }
 
 /// Single outstanding request. Start a new slot only after a reply or timeout.
-pub struct Link {
+/// The default link remembers battery percentage. [`Link::streaming`] delegates
+/// that history to the consumer.
+pub struct Link<B = u8> {
     pending: Option<PendingSource>,
     phase: u8,
-    last_vesc_battery_pct: u8,
+    last_vesc_battery_pct: B,
 }
 
 impl Default for Link {
@@ -468,7 +504,36 @@ impl Link {
     pub const fn last_vesc_battery_pct(&self) -> Option<Percent> {
         decode_raw_pct(self.last_vesc_battery_pct)
     }
+}
 
+impl Link<()> {
+    /// Forward battery observations directly to the consumer, with no stored history.
+    #[must_use]
+    pub const fn streaming() -> Self {
+        Self {
+            pending: None,
+            phase: PHASE_REFLOAT_UNIDENTIFIED,
+            last_vesc_battery_pct: (),
+        }
+    }
+
+    /// The percentage belongs to this reply only. An invalid or non-VESC reply
+    /// cannot replay an old percentage.
+    #[inline(always)]
+    pub fn receive_sample(
+        &mut self,
+        body: &[u8],
+        out: &mut Option<Telemetry>,
+    ) -> (ReceiveStatus, Option<Percent>) {
+        let mut battery = NO_VESC_BATTERY_PCT;
+        let status = self.decode(body, out, &mut battery);
+        (status, decode_raw_pct(battery))
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Link<()>>() == 2);
+
+impl<B> Link<B> {
     /// Return `true` while the link is in generic VESC fallback mode (already
     /// polling `COMM_GET_VALUES_SETUP_SELECTIVE` on every telemetry slot).
     #[inline(always)]
@@ -540,9 +605,8 @@ impl Link {
         }
     }
 
-    fn accept_source(&mut self, source: PendingSource, disabled: bool, vesc_battery_pct: u8) {
+    fn accept_source(&mut self, source: PendingSource, disabled: bool) {
         self.pending = None;
-        self.last_vesc_battery_pct = vesc_battery_pct;
         if disabled {
             self.phase = PHASE_VESC_FALLBACK_FULL;
         } else if source == PendingSource::Refloat {
@@ -569,6 +633,23 @@ impl Link {
     /// 1-byte [`ReceiveStatus`] without copying [`Telemetry`] across the ABI boundary.
     #[inline(always)]
     pub fn receive_body_into(&mut self, body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
+        let mut battery = NO_VESC_BATTERY_PCT;
+        let status = self.decode(body, out, &mut battery);
+        if status != ReceiveStatus::Error {
+            self.last_vesc_battery_pct = battery;
+        }
+        status
+    }
+}
+
+impl<B> Link<B> {
+    #[inline(always)]
+    fn decode(
+        &mut self,
+        body: &[u8],
+        out: &mut Option<Telemetry>,
+        battery: &mut u8,
+    ) -> ReceiveStatus {
         match body.first() {
             #[cfg(not(target_os = "none"))]
             Some(&COMM_GET_VALUES) => {
@@ -579,7 +660,7 @@ impl Link {
                     return ReceiveStatus::Error;
                 };
                 *out = Some(sample);
-                self.accept_source(PendingSource::Vesc, false, NO_VESC_BATTERY_PCT);
+                self.accept_source(PendingSource::Vesc, false);
                 ReceiveStatus::Sample
             }
             Some(&COMM_GET_VALUES_SETUP_SELECTIVE) => {
@@ -589,7 +670,8 @@ impl Link {
                 let Some(raw_pct) = decode_values_selective_into(body, Some(out)) else {
                     return ReceiveStatus::Error;
                 };
-                self.accept_source(PendingSource::Vesc, false, raw_pct);
+                *battery = raw_pct;
+                self.accept_source(PendingSource::Vesc, false);
                 ReceiveStatus::Sample
             }
             _ => {
@@ -599,10 +681,10 @@ impl Link {
                 let status = decode_refloat_into(body, out);
                 match status {
                     ReceiveStatus::Sample => {
-                        self.accept_source(PendingSource::Refloat, false, NO_VESC_BATTERY_PCT);
+                        self.accept_source(PendingSource::Refloat, false);
                     }
                     ReceiveStatus::Disabled => {
-                        self.accept_source(PendingSource::Refloat, true, NO_VESC_BATTERY_PCT);
+                        self.accept_source(PendingSource::Refloat, true);
                     }
                     ReceiveStatus::Error => {}
                 }

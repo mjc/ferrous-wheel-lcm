@@ -249,7 +249,7 @@ proptest! {
         la.render(
             &mut p_a,
             super::super::lighting::LightingInput {
-                telemetry: Some(&parked_a),
+                telemetry: Some(&parked_a.display_sample()),
                 prefs: &prefs,
                 mode: IdleMode::Active,
                 active_slot: None,
@@ -264,7 +264,7 @@ proptest! {
         lb.render(
             &mut p_b,
             super::super::lighting::LightingInput {
-                telemetry: Some(&parked_b),
+                telemetry: Some(&parked_b.display_sample()),
                 prefs: &prefs,
                 mode: IdleMode::Active,
                 active_slot: None,
@@ -441,7 +441,7 @@ proptest! {
             lighting.update_headlights(
                 &mut p,
                 &super::super::lighting::LightingInput {
-                    telemetry: has_tel.then_some(&t),
+                    telemetry: has_tel.then_some(&t.display_sample()),
                     prefs: &prefs,
                     mode,
                     active_slot: preview.then_some(SettingSlot::Brightness),
@@ -491,7 +491,7 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
     lighting.render(
         &mut p,
         super::super::lighting::LightingInput {
-            telemetry: Some(&riding),
+            telemetry: Some(&riding.display_sample()),
             prefs: &prefs,
             mode: IdleMode::Active,
             active_slot: None,
@@ -522,7 +522,7 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
     lighting.render(
         &mut p,
         super::super::lighting::LightingInput {
-            telemetry: Some(&riding),
+            telemetry: Some(&riding.display_sample()),
             prefs: &prefs,
             mode: IdleMode::Active,
             active_slot: None,
@@ -557,7 +557,7 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
     lighting.render(
         &mut p,
         super::super::lighting::LightingInput {
-            telemetry: Some(&riding),
+            telemetry: Some(&riding.display_sample()),
             prefs: &prefs,
             mode: IdleMode::Active,
             active_slot: None,
@@ -584,7 +584,7 @@ fn charging_with_unknown_soc_pulses_white_not_red() {
     lighting.render(
         &mut p,
         super::super::lighting::LightingInput {
-            telemetry: Some(&parked),
+            telemetry: Some(&parked.display_sample()),
             prefs: &prefs,
             mode: IdleMode::Parked,
             active_slot: None,
@@ -604,7 +604,7 @@ fn charging_with_unknown_soc_pulses_white_not_red() {
     lighting.render(
         &mut p,
         super::super::lighting::LightingInput {
-            telemetry: Some(&parked),
+            telemetry: Some(&parked.display_sample()),
             prefs: &prefs,
             mode: IdleMode::Parked,
             active_slot: None,

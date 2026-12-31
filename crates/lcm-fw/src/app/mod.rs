@@ -423,13 +423,11 @@ impl App {
             PollKind::Telemetry | PollKind::SettingsReply => {
                 let ev = self
                     .telemetry
-                    .observe_poll_with_adc(payload, self.adc.footpads);
-                if let Some(sample) = self.telemetry.fresh_current() {
-                    self.lighting
-                        .observe_sample(sample, self.telemetry.last_vesc_battery_pct());
-                    self.voltage_watch
-                        .observe(sample.decivolts.get(), self.idle.mode() >= IdleMode::Dozing);
-                }
+                    .ingest(payload, self.adc.footpads, |sample, battery| {
+                        self.lighting.observe_sample(sample, battery);
+                        self.voltage_watch
+                            .observe(sample.decivolts.get(), self.idle.mode() >= IdleMode::Dozing);
+                    });
                 if self.shutdown.update(pressed, ev) {
                     return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
                 }
@@ -736,7 +734,7 @@ impl App {
         let buzz = self.buzzer.step_10ms(BuzzerInput {
             duty,
             duty_alert_pct: self.store.prefs.duty_alert_pct,
-            flywheel_active: current.is_some_and(lcm_core::Telemetry::is_flywheel),
+            flywheel_active: current.is_some_and(lcm_core::DisplaySample::is_flywheel),
             fault_active: self.telemetry.audible_fault(input),
             lock_alarm_active: input.locked() && (pressed || !input.pads().is_clear()),
             force_unmuted,
