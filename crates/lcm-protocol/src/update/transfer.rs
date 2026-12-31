@@ -1,7 +1,7 @@
 //! firmware update wire frame codecs and single-slot transfer state machine.
 
 use hk32f030m::PAGE_SIZE;
-use vesc_protocol::{LeReader, LeWriter, parse_short_frame, seal_short_frame};
+use vesc_protocol::{LeWriter, parse_short_frame, seal_short_frame};
 
 #[cfg(not(target_os = "none"))]
 use super::layout::CONFIRM_LEN;
@@ -242,12 +242,11 @@ pub fn decode_request_payload(payload: &[u8]) -> Option<Message> {
     if payload.len() != REQUEST_PAYLOAD_LEN {
         return None;
     }
-    let mut reader = LeReader::new(payload);
-    if reader.read_array::<5>().ok()? != FRAME_PREFIX || reader.read_u8().ok()? != 0 {
+    if payload[..5] != FRAME_PREFIX || payload[5] != 0 {
         return None;
     }
-    let page = reader.read_u8().ok()?;
-    let version = reader.read_u32().ok()?;
+    let page = payload[6];
+    let version = u32::from_le_bytes([payload[7], payload[8], payload[9], payload[10]]);
     if page == DONE_PAGE_INDEX {
         Some(Message::Confirm {
             version: ImageVersion::try_new(version)?,

@@ -38,7 +38,7 @@ pub(super) fn parse_manifest(page: &[u8; PAGE_SIZE]) -> Option<ParsedManifest> {
         return None;
     }
     let entry_pc = u32::from_le_bytes([fields[20], fields[21], fields[22], fields[23]]);
-    let size = u16::try_from(raw_size).ok()?;
+    let size = u16::try_from(raw_size).unwrap_or(u16::MAX);
     let crc = u16::from_be_bytes([page[CRC_OFFSET], page[CRC_OFFSET + 1]]);
     Some(ParsedManifest {
         version,
