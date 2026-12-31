@@ -317,10 +317,7 @@ impl StagedImage {
                 else {
                     return FrameStatus::Ignored;
                 };
-                if !update::encode_page_response_into(page, current_version, source_page, response)
-                {
-                    return FrameStatus::Ignored;
-                }
+                update::encode_page_response_into(page, current_version, source_page, response);
                 FrameStatus::Response {
                     generation: self.generation,
                     page,

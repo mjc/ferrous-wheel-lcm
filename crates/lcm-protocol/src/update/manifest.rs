@@ -2,7 +2,7 @@
 //! and Slot B (`FWB2`) bootloader updater images.
 
 use hk32f030m::PAGE_SIZE;
-use vesc_protocol::{BeReader, BeWriter, LeReader, LeWriter};
+use vesc_protocol::{BeWriter, LeWriter};
 
 use super::bootloader::{is_slot_b_header, verify_bl_slot};
 use super::layout::{
@@ -24,21 +24,22 @@ pub(super) struct ParsedManifest {
 
 #[inline(never)]
 pub(super) fn parse_manifest(page: &[u8; PAGE_SIZE]) -> Option<ParsedManifest> {
-    let (fields, _) = page.split_first_chunk::<FIELDS_LEN>()?;
-    let mut reader = LeReader::new(fields);
-    if reader.read_array::<8>().ok()? != *MANIFEST_MAGIC || reader.read_u32().ok()? != APP_BASE {
+    let fields = &page[..FIELDS_LEN];
+    if fields[..8] != *MANIFEST_MAGIC
+        || u32::from_le_bytes([fields[8], fields[9], fields[10], fields[11]]) != APP_BASE
+    {
         return None;
     }
-    let version = ImageVersion::try_new(reader.read_u32().ok()?)?;
-    let raw_size = reader.read_u32().ok()?;
+    let version = ImageVersion::try_new(u32::from_le_bytes([
+        fields[12], fields[13], fields[14], fields[15],
+    ]))?;
+    let raw_size = u32::from_le_bytes([fields[16], fields[17], fields[18], fields[19]]);
     if !(MIN_APP_LEN_U32..=APP_BODY_SIZE_U32).contains(&raw_size) {
         return None;
     }
-    let entry_pc = reader.read_u32().ok()?;
+    let entry_pc = u32::from_le_bytes([fields[20], fields[21], fields[22], fields[23]]);
     let size = u16::try_from(raw_size).ok()?;
-    let (_, crc_tail) = page.split_first_chunk::<CRC_OFFSET>()?;
-    let mut crc_reader = BeReader::new(crc_tail);
-    let crc = crc_reader.read_u16().ok()?;
+    let crc = u16::from_be_bytes([page[CRC_OFFSET], page[CRC_OFFSET + 1]]);
     Some(ParsedManifest {
         version,
         size,
@@ -58,9 +59,7 @@ pub(super) fn verify_components(
     let body_ok = if is_slot_b_header(body) {
         verify_bl_slot(body, BL_SLOT_B_MAGIC, SLOT_B_BASE, usize::from(size)) == Some(entry_pc)
     } else {
-        let Some((marker, _)) = body.split_first_chunk::<APP_MARKER_LEN>() else {
-            return false;
-        };
+        let marker = &body[..APP_MARKER_LEN];
         if marker != APP_MARKER {
             return false;
         }
@@ -95,10 +94,13 @@ pub(super) fn fill_manifest_page(scratch: &mut [u8; PAGE_SIZE], parsed: ParsedMa
 #[inline(never)]
 #[must_use]
 pub fn verify_app(slot: &[u8; APP_SLOT_SIZE]) -> Option<ImageVersion> {
-    let (body, manifest_page) = slot.split_first_chunk::<APP_BODY_SIZE>()?;
-    let (manifest, _) = manifest_page.split_first_chunk::<PAGE_SIZE>()?;
+    let (body_chunks, manifest_page) = slot.as_chunks::<APP_BODY_SIZE>();
+    let body = &body_chunks[0];
+    let (manifest_chunks, _) = manifest_page.as_chunks::<PAGE_SIZE>();
+    let manifest = &manifest_chunks[0];
     let parsed = parse_manifest(manifest)?;
-    let (fields, _) = manifest.split_first_chunk::<FIELDS_LEN>()?;
+    let (field_chunks, _) = manifest.as_chunks::<FIELDS_LEN>();
+    let fields = &field_chunks[0];
     verify_components(body, fields, parsed.crc, parsed.size, parsed.entry_pc)
         .then_some(parsed.version)
 }

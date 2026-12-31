@@ -143,7 +143,7 @@ proptest! {
             let expected = response(page, version, page_bytes);
             prop_assert_eq!(&resp, &expected);
             resp.fill(0xa5);
-            prop_assert!(encode_page_response_into(idx, version, page_bytes, &mut resp));
+            encode_page_response_into(idx, version, page_bytes, &mut resp);
             prop_assert_eq!(&resp, &expected);
         } else {
             prop_assert_eq!(decoded, None);

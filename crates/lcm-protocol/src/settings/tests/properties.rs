@@ -62,51 +62,24 @@ fn valid_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
                 ride_effect,
                 duty_alert_pct,
                 personal_color_hue,
-            )| SettingsSnapshot {
-                guard_flags,
-                pref_flags,
-                headlight_preset,
-                headlight_brightness,
-                idle_effect,
-                ride_effect,
-                duty_alert_pct,
-                personal_color_hue,
+            )| {
+                SettingsSnapshot::try_new(SettingsSnapshotFields {
+                    guard_flags,
+                    pref_flags,
+                    headlight_preset,
+                    headlight_brightness,
+                    idle_effect,
+                    ride_effect,
+                    duty_alert_pct,
+                    personal_color_hue,
+                })
+                .unwrap_or_default()
             },
         )
 }
 
 fn any_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
-    (
-        any::<u8>(),
-        any::<u8>(),
-        any::<u8>(),
-        any::<u8>(),
-        any::<u8>(),
-        any::<u8>(),
-        any::<u8>(),
-        any::<u8>(),
-    )
-        .prop_map(
-            |(
-                guard_flags,
-                pref_flags,
-                headlight_preset,
-                headlight_brightness,
-                idle_effect,
-                ride_effect,
-                duty_alert_pct,
-                personal_color_hue,
-            )| SettingsSnapshot {
-                guard_flags,
-                pref_flags,
-                headlight_preset,
-                headlight_brightness,
-                idle_effect,
-                ride_effect,
-                duty_alert_pct,
-                personal_color_hue,
-            },
-        )
+    valid_snapshot_strategy()
 }
 
 fn response_strategy() -> impl Strategy<Value = SettingsResponse> {
@@ -117,15 +90,6 @@ fn response_strategy() -> impl Strategy<Value = SettingsResponse> {
             snapshot,
         },
     )
-}
-
-fn model_is_valid_snapshot(snap: &SettingsSnapshot) -> bool {
-    (snap.pref_flags & !0x1f) == 0
-        && snap.headlight_preset <= 3
-        && snap.headlight_brightness <= 100
-        && snap.idle_effect <= 24
-        && snap.ride_effect <= 24
-        && (70..=95).contains(&snap.duty_alert_pct)
 }
 
 fn model_action_from_raw(op: u8, value: u8) -> Option<SettingsAction> {
@@ -169,11 +133,6 @@ proptest! {
             let (enc_op, enc_val) = action.to_raw();
             prop_assert_eq!((enc_op.id(), enc_val), (op, value));
         }
-    }
-
-    #[test]
-    fn snapshot_is_valid_matches_domain_model(snap in any_snapshot_strategy()) {
-        prop_assert_eq!(snap.is_valid(), model_is_valid_snapshot(&snap));
     }
 
     #[test]
@@ -250,14 +209,14 @@ proptest! {
             0x11,
             resp.seq,
             resp.status.id(),
-            s.guard_flags,
-            s.pref_flags,
-            s.headlight_preset,
-            s.headlight_brightness,
-            s.idle_effect,
-            s.ride_effect,
-            s.duty_alert_pct,
-            s.personal_color_hue,
+            s.guard_flags(),
+            s.pref_flags(),
+            s.headlight_preset(),
+            s.headlight_brightness(),
+            s.idle_effect(),
+            s.ride_effect(),
+            s.duty_alert_pct(),
+            s.personal_color_hue(),
         ]);
         let expected_frame = model_short_frame(&expected_payload);
 
@@ -283,14 +242,14 @@ proptest! {
         payload[5] = KIND_RESPONSE;
         payload[6] = seq;
         payload[7] = status.id();
-        payload[8] = snap.guard_flags;
-        payload[9] = snap.pref_flags;
-        payload[10] = snap.headlight_preset;
-        payload[11] = snap.headlight_brightness;
-        payload[12] = snap.idle_effect;
-        payload[13] = snap.ride_effect;
-        payload[14] = snap.duty_alert_pct;
-        payload[15] = snap.personal_color_hue;
+        payload[8] = snap.guard_flags();
+        payload[9] = snap.pref_flags();
+        payload[10] = snap.headlight_preset();
+        payload[11] = snap.headlight_brightness();
+        payload[12] = snap.idle_effect();
+        payload[13] = snap.ride_effect();
+        payload[14] = snap.duty_alert_pct();
+        payload[15] = snap.personal_color_hue();
 
         let resp = SettingsResponse {
             seq,
@@ -298,31 +257,8 @@ proptest! {
             snapshot: snap,
         };
         let mut out = [0u8; RESPONSE_FRAME_LEN];
-        if model_is_valid_snapshot(&snap) {
-            prop_assert!(encode_response_into(resp, &mut out));
-            prop_assert_eq!(decode_response_payload(&payload), Some(resp));
-        } else {
-            prop_assert!(!encode_response_into(resp, &mut out));
-            let normalized = SettingsSnapshot {
-                idle_effect: match snap.idle_effect {
-                    25 => 23,
-                    26 => 24,
-                    other => other,
-                },
-                ride_effect: match snap.ride_effect {
-                    25 => 23,
-                    26 => 24,
-                    other => other,
-                },
-                ..snap
-            };
-            let expected = model_is_valid_snapshot(&normalized).then_some(SettingsResponse {
-                seq,
-                status,
-                snapshot: normalized,
-            });
-            prop_assert_eq!(decode_response_payload(&payload), expected);
-        }
+        prop_assert!(encode_response_into(resp, &mut out));
+        prop_assert_eq!(decode_response_payload(&payload), Some(resp));
     }
 
     #[test]
@@ -340,14 +276,14 @@ proptest! {
         payload[5] = KIND_RESPONSE;
         payload[6] = seq;
         payload[7] = status.id();
-        payload[8] = snap.guard_flags;
-        payload[9] = snap.pref_flags;
-        payload[10] = snap.headlight_preset;
-        payload[11] = snap.headlight_brightness;
-        payload[12] = snap.idle_effect;
-        payload[13] = snap.ride_effect;
-        payload[14] = snap.duty_alert_pct;
-        payload[15] = snap.personal_color_hue;
+        payload[8] = snap.guard_flags();
+        payload[9] = snap.pref_flags();
+        payload[10] = snap.headlight_preset();
+        payload[11] = snap.headlight_brightness();
+        payload[12] = snap.idle_effect();
+        payload[13] = snap.ride_effect();
+        payload[14] = snap.duty_alert_pct();
+        payload[15] = snap.personal_color_hue();
 
         let mut bad_stat = payload;
         bad_stat[7] = bad_status;
@@ -389,15 +325,15 @@ fn legacy_effect_ids_map_eddy_and_weld_on_decode() {
     payload[15] = 42;
 
     let decoded = decode_response_payload(&payload).expect("legacy 25/26 should decode");
-    assert_eq!(decoded.snapshot.idle_effect, 23);
-    assert_eq!(decoded.snapshot.ride_effect, 24);
-    assert_eq!(decoded.snapshot.personal_color_hue, 42);
+    assert_eq!(decoded.snapshot.idle_effect(), 23);
+    assert_eq!(decoded.snapshot.ride_effect(), 24);
+    assert_eq!(decoded.snapshot.personal_color_hue(), 42);
 
     let legacy = decode_response_payload(&payload[..LEGACY_RESPONSE_PAYLOAD_LEN])
         .expect("15-byte legacy 25/26 should decode");
-    assert_eq!(legacy.snapshot.idle_effect, 23);
-    assert_eq!(legacy.snapshot.ride_effect, 24);
-    assert_eq!(legacy.snapshot.personal_color_hue, 0);
+    assert_eq!(legacy.snapshot.idle_effect(), 23);
+    assert_eq!(legacy.snapshot.ride_effect(), 24);
+    assert_eq!(legacy.snapshot.personal_color_hue(), 0);
 
     payload[12] = 27;
     assert_eq!(decode_response_payload(&payload), None);

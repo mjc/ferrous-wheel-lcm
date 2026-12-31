@@ -80,7 +80,7 @@ impl App {
 
     fn settings_snapshot(&self, guard_flags: u8) -> SettingsSnapshot {
         let prefs = &self.store.prefs;
-        SettingsSnapshot {
+        SettingsSnapshot::from_trusted_parts(settings::SettingsSnapshotFields {
             guard_flags,
             pref_flags: prefs.flags & settings::PREF_FLAGS_MASK,
             headlight_preset: prefs.headlight_preset.id(),
@@ -89,7 +89,7 @@ impl App {
             ride_effect: prefs.animation(AnimSlot::Ride).id(),
             duty_alert_pct: prefs.duty_alert_pct.get(),
             personal_color_hue: prefs.personal_color_hue,
-        }
+        })
     }
 
     #[inline(always)]

@@ -8,7 +8,7 @@
 //!     headlight_preset, headlight_brightness, idle_effect, ride_effect, duty_alert_pct,
 //!     personal_color_hue]`
 
-use vesc_protocol::{LeReader, LeWriter, comm::COMM_CUSTOM_APP_DATA, seal_short_frame, wire_enum};
+use vesc_protocol::{comm::COMM_CUSTOM_APP_DATA, seal_short_frame, wire_enum};
 
 /// Wire prefix distinguishing settings frames from bootloader (`0x03`) and `ENTER_OTA` (`0xfd`).
 pub const FRAME_PREFIX: [u8; 5] = [COMM_CUSTOM_APP_DATA, 0xf5, b'P', b'V', 0xfc];
@@ -262,6 +262,27 @@ pub struct SettingsRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettingsSnapshot {
     /// Live safety/state flags (`GUARD_*`).
+    guard_flags: u8,
+    /// User-facing boolean preference bits (`PREF_*`).
+    pref_flags: u8,
+    /// Headlight preset ID (`0..=3`).
+    headlight_preset: u8,
+    /// Manual headlight brightness (`0..=100`).
+    headlight_brightness: u8,
+    /// Idle status-bar effect ID (`0..=24`).
+    idle_effect: u8,
+    /// Ride status-bar effect ID (`0..=24`).
+    ride_effect: u8,
+    /// High-duty alert threshold (`70..=95`).
+    duty_alert_pct: u8,
+    /// Personal color HSV hue (`0..=255`, `0` = default red).
+    personal_color_hue: u8,
+}
+
+/// Raw settings fields supplied to [`SettingsSnapshot::try_new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsSnapshotFields {
+    /// Live safety/state flags (`GUARD_*`).
     pub guard_flags: u8,
     /// User-facing boolean preference bits (`PREF_*`).
     pub pref_flags: u8,
@@ -281,6 +302,14 @@ pub struct SettingsSnapshot {
 
 impl Default for SettingsSnapshot {
     fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl SettingsSnapshot {
+    /// Construct the all-off snapshot with the minimum valid duty threshold.
+    #[must_use]
+    pub const fn empty() -> Self {
         Self {
             guard_flags: 0,
             pref_flags: 0,
@@ -292,19 +321,81 @@ impl Default for SettingsSnapshot {
             personal_color_hue: 0,
         }
     }
-}
 
-impl SettingsSnapshot {
-    /// Validate every field domain inside this snapshot.
+    /// Construct a snapshot after checking every field domain.
     #[must_use]
-    pub const fn is_valid(&self) -> bool {
-        self.pref_flags & !PREF_FLAGS_MASK == 0
-            && self.headlight_preset < HEADLIGHT_PRESET_COUNT
-            && self.headlight_brightness <= 100
-            && self.idle_effect < EFFECT_COUNT
-            && self.ride_effect < EFFECT_COUNT
-            && self.duty_alert_pct >= DUTY_ALARM_MIN
-            && self.duty_alert_pct <= DUTY_ALARM_MAX
+    pub const fn try_new(fields: SettingsSnapshotFields) -> Option<Self> {
+        if fields.pref_flags & !PREF_FLAGS_MASK != 0
+            || fields.headlight_preset >= HEADLIGHT_PRESET_COUNT
+            || fields.headlight_brightness > 100
+            || fields.idle_effect >= EFFECT_COUNT
+            || fields.ride_effect >= EFFECT_COUNT
+            || fields.duty_alert_pct < DUTY_ALARM_MIN
+            || fields.duty_alert_pct > DUTY_ALARM_MAX
+        {
+            return None;
+        }
+        Some(Self::from_trusted_parts(fields))
+    }
+
+    /// Build from values whose domains were established by trusted application types.
+    ///
+    /// Callers must provide the same domains accepted by [`Self::try_new`]. This
+    /// avoids repeating checks when values already come from bounded enums and
+    /// preference types in the firmware.
+    #[must_use]
+    pub const fn from_trusted_parts(fields: SettingsSnapshotFields) -> Self {
+        Self {
+            guard_flags: fields.guard_flags,
+            pref_flags: fields.pref_flags,
+            headlight_preset: fields.headlight_preset,
+            headlight_brightness: fields.headlight_brightness,
+            idle_effect: fields.idle_effect,
+            ride_effect: fields.ride_effect,
+            duty_alert_pct: fields.duty_alert_pct,
+            personal_color_hue: fields.personal_color_hue,
+        }
+    }
+
+    /// Live safety/state flags (`GUARD_*`).
+    #[must_use]
+    pub const fn guard_flags(self) -> u8 {
+        self.guard_flags
+    }
+    /// User-facing boolean preference bits (`PREF_*`).
+    #[must_use]
+    pub const fn pref_flags(self) -> u8 {
+        self.pref_flags
+    }
+    /// Headlight preset ID (`0..=3`).
+    #[must_use]
+    pub const fn headlight_preset(self) -> u8 {
+        self.headlight_preset
+    }
+    /// Manual headlight brightness (`0..=100`).
+    #[must_use]
+    pub const fn headlight_brightness(self) -> u8 {
+        self.headlight_brightness
+    }
+    /// Idle status-bar effect ID (`0..=24`).
+    #[must_use]
+    pub const fn idle_effect(self) -> u8 {
+        self.idle_effect
+    }
+    /// Ride status-bar effect ID (`0..=24`).
+    #[must_use]
+    pub const fn ride_effect(self) -> u8 {
+        self.ride_effect
+    }
+    /// High-duty alert threshold (`70..=95`).
+    #[must_use]
+    pub const fn duty_alert_pct(self) -> u8 {
+        self.duty_alert_pct
+    }
+    /// Personal color HSV hue (`0..=255`, `0` = default red).
+    #[must_use]
+    pub const fn personal_color_hue(self) -> u8 {
+        self.personal_color_hue
     }
 }
 
@@ -323,15 +414,12 @@ pub struct SettingsResponse {
 #[must_use]
 pub fn encode_request_into(request: SettingsRequest, out: &mut [u8; REQUEST_FRAME_LEN]) -> bool {
     let (op, value) = request.action.to_raw();
-    let mut writer = LeWriter::new(&mut out[2..2 + REQUEST_PAYLOAD_LEN]);
-    if writer.write_bytes(&FRAME_PREFIX).is_err()
-        || writer.write_u8(KIND_REQUEST).is_err()
-        || writer.write_u8(request.seq).is_err()
-        || writer.write_u8(op.id()).is_err()
-        || writer.write_u8(value).is_err()
-    {
-        return false;
-    }
+    let payload = &mut out[2..2 + REQUEST_PAYLOAD_LEN];
+    payload[..FRAME_PREFIX.len()].copy_from_slice(&FRAME_PREFIX);
+    payload[5] = KIND_REQUEST;
+    payload[6] = request.seq;
+    payload[7] = op.id();
+    payload[8] = value;
     seal_short_frame(out)
 }
 
@@ -408,14 +496,14 @@ pub fn encode_response_fields_into(
     payload[5] = KIND_RESPONSE;
     payload[6] = seq;
     payload[7] = status.id();
-    payload[8] = snapshot.guard_flags;
-    payload[9] = snapshot.pref_flags;
-    payload[10] = snapshot.headlight_preset;
-    payload[11] = snapshot.headlight_brightness;
-    payload[12] = snapshot.idle_effect;
-    payload[13] = snapshot.ride_effect;
-    payload[14] = snapshot.duty_alert_pct;
-    payload[15] = snapshot.personal_color_hue;
+    payload[8] = snapshot.guard_flags();
+    payload[9] = snapshot.pref_flags();
+    payload[10] = snapshot.headlight_preset();
+    payload[11] = snapshot.headlight_brightness();
+    payload[12] = snapshot.idle_effect();
+    payload[13] = snapshot.ride_effect();
+    payload[14] = snapshot.duty_alert_pct();
+    payload[15] = snapshot.personal_color_hue();
     let _ = seal_short_frame(out);
 }
 
@@ -425,9 +513,6 @@ pub fn encode_response_into(
     response: SettingsResponse,
     out: &mut [u8; RESPONSE_FRAME_LEN],
 ) -> bool {
-    if !response.snapshot.is_valid() {
-        return false;
-    }
     encode_response_validated_into(response, out);
     true
 }
@@ -439,25 +524,24 @@ pub fn decode_response_payload(payload: &[u8]) -> Option<SettingsResponse> {
     if payload.len() != RESPONSE_PAYLOAD_LEN && payload.len() != LEGACY_RESPONSE_PAYLOAD_LEN {
         return None;
     }
-    let mut reader = LeReader::new(payload);
-    if reader.read_array::<5>().ok()? != FRAME_PREFIX || reader.read_u8().ok()? != KIND_RESPONSE {
+    if payload[..5] != FRAME_PREFIX || payload[5] != KIND_RESPONSE {
         return None;
     }
-    let seq = reader.read_u8().ok()?;
-    let status = SettingsStatus::from_wire_id(reader.read_u8().ok()?)?;
-    let guard_flags = reader.read_u8().ok()?;
-    let pref_flags = reader.read_u8().ok()?;
-    let headlight_preset = reader.read_u8().ok()?;
-    let headlight_brightness = reader.read_u8().ok()?;
-    let idle_effect = normalize_legacy_effect_id(reader.read_u8().ok()?);
-    let ride_effect = normalize_legacy_effect_id(reader.read_u8().ok()?);
-    let duty_alert_pct = reader.read_u8().ok()?;
+    let seq = payload[6];
+    let status = SettingsStatus::from_wire_id(payload[7])?;
+    let guard_flags = payload[8];
+    let pref_flags = payload[9];
+    let headlight_preset = payload[10];
+    let headlight_brightness = payload[11];
+    let idle_effect = normalize_legacy_effect_id(payload[12]);
+    let ride_effect = normalize_legacy_effect_id(payload[13]);
+    let duty_alert_pct = payload[14];
     let personal_color_hue = if payload.len() == RESPONSE_PAYLOAD_LEN {
-        reader.read_u8().ok()?
+        payload[15]
     } else {
         0
     };
-    let snapshot = SettingsSnapshot {
+    let snapshot = SettingsSnapshot::try_new(SettingsSnapshotFields {
         guard_flags,
         pref_flags,
         headlight_preset,
@@ -466,8 +550,8 @@ pub fn decode_response_payload(payload: &[u8]) -> Option<SettingsResponse> {
         ride_effect,
         duty_alert_pct,
         personal_color_hue,
-    };
-    snapshot.is_valid().then_some(SettingsResponse {
+    })?;
+    Some(SettingsResponse {
         seq,
         status,
         snapshot,
@@ -484,7 +568,7 @@ mod tests {
         let resp = SettingsResponse {
             seq: 42,
             status: SettingsStatus::Ok,
-            snapshot: SettingsSnapshot {
+            snapshot: SettingsSnapshot::try_new(SettingsSnapshotFields {
                 guard_flags: GUARD_CAN_WRITE
                     | GUARD_TELEMETRY_FRESH
                     | GUARD_STATIONARY
@@ -500,7 +584,8 @@ mod tests {
                 ride_effect: 5,
                 duty_alert_pct: 85, // custom EEPROM value remains readable
                 personal_color_hue: 142,
-            },
+            })
+            .unwrap_or_default(),
         };
         let mut frame = [0u8; RESPONSE_FRAME_LEN];
         assert!(encode_response_into(resp, &mut frame));
@@ -525,7 +610,17 @@ mod tests {
         // Legacy 15-byte response payload still decodes with hue defaulted to 0.
         let legacy_payload = &payload[..LEGACY_RESPONSE_PAYLOAD_LEN];
         let mut expected_legacy = resp;
-        expected_legacy.snapshot.personal_color_hue = 0;
+        expected_legacy.snapshot = SettingsSnapshot::try_new(SettingsSnapshotFields {
+            guard_flags: expected_legacy.snapshot.guard_flags(),
+            pref_flags: expected_legacy.snapshot.pref_flags(),
+            headlight_preset: expected_legacy.snapshot.headlight_preset(),
+            headlight_brightness: expected_legacy.snapshot.headlight_brightness(),
+            idle_effect: expected_legacy.snapshot.idle_effect(),
+            ride_effect: expected_legacy.snapshot.ride_effect(),
+            duty_alert_pct: expected_legacy.snapshot.duty_alert_pct(),
+            personal_color_hue: 0,
+        })
+        .unwrap_or_default();
         assert_eq!(
             decode_response_payload(legacy_payload),
             Some(expected_legacy)

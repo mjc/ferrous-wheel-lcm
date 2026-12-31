@@ -55,21 +55,21 @@ fn remote_settings_reads_edits_preserves_invariants_and_persists() {
     let get = send_settings_req(&mut app, &mut p, 1, SettingsAction::Get);
     assert_eq!(get.seq, 1);
     assert_eq!(get.status, SettingsStatus::Ok);
-    assert_ne!(get.snapshot.guard_flags & settings::GUARD_CAN_WRITE, 0);
-    assert_ne!(get.snapshot.guard_flags & settings::GUARD_PREFS_SAVED, 0);
-    assert_eq!(get.snapshot.headlight_preset, 0);
-    assert_eq!(get.snapshot.headlight_brightness, 100);
-    assert_eq!(get.snapshot.idle_effect, Effect::Battery.id());
-    assert_eq!(get.snapshot.ride_effect, Effect::Rainbow.id());
-    assert_eq!(get.snapshot.duty_alert_pct, 70);
-    assert_eq!(get.snapshot.personal_color_hue, 142);
+    assert_ne!(get.snapshot.guard_flags() & settings::GUARD_CAN_WRITE, 0);
+    assert_ne!(get.snapshot.guard_flags() & settings::GUARD_PREFS_SAVED, 0);
+    assert_eq!(get.snapshot.headlight_preset(), 0);
+    assert_eq!(get.snapshot.headlight_brightness(), 100);
+    assert_eq!(get.snapshot.idle_effect(), Effect::Battery.id());
+    assert_eq!(get.snapshot.ride_effect(), Effect::Rainbow.id());
+    assert_eq!(get.snapshot.duty_alert_pct(), 70);
+    assert_eq!(get.snapshot.personal_color_hue(), 142);
     assert!(p.writes.is_empty());
 
     // Brightness -> Medium (preset 2 = 40%).
     let r = send_settings_req(&mut app, &mut p, 2, SettingsAction::SetBrightness(2));
     assert_eq!(r.status, SettingsStatus::Ok);
-    assert_eq!(r.snapshot.headlight_preset, 2);
-    assert_eq!(r.snapshot.headlight_brightness, 40);
+    assert_eq!(r.snapshot.headlight_preset(), 2);
+    assert_eq!(r.snapshot.headlight_brightness(), 40);
     assert_eq!(
         app.lighting.effective_headlight(Percent::MAX, true),
         Percent::try_new(40).unwrap()
@@ -84,9 +84,9 @@ fn remote_settings_reads_edits_preserves_invariants_and_persists() {
         SettingsAction::SetBarEffect(Effect::Off.id()),
     );
     assert_eq!(r.status, SettingsStatus::Ok);
-    assert_eq!(r.snapshot.idle_effect, Effect::Off.id());
-    assert_eq!(r.snapshot.ride_effect, Effect::Off.id());
-    assert_eq!(r.snapshot.pref_flags & settings::PREF_STATUS_LEDS, 0);
+    assert_eq!(r.snapshot.idle_effect(), Effect::Off.id());
+    assert_eq!(r.snapshot.ride_effect(), Effect::Off.id());
+    assert_eq!(r.snapshot.pref_flags() & settings::PREF_STATUS_LEDS, 0);
     let r = send_settings_req(
         &mut app,
         &mut p,
@@ -94,31 +94,31 @@ fn remote_settings_reads_edits_preserves_invariants_and_persists() {
         SettingsAction::SetBarEffect(Effect::Battery.id()),
     );
     assert_eq!(r.status, SettingsStatus::Ok);
-    assert_eq!(r.snapshot.idle_effect, Effect::Battery.id());
-    assert_eq!(r.snapshot.ride_effect, Effect::Rainbow.id());
-    assert_ne!(r.snapshot.pref_flags & settings::PREF_STATUS_LEDS, 0);
+    assert_eq!(r.snapshot.idle_effect(), Effect::Battery.id());
+    assert_eq!(r.snapshot.ride_effect(), Effect::Rainbow.id());
+    assert_ne!(r.snapshot.pref_flags() & settings::PREF_STATUS_LEDS, 0);
 
     // Duty alarm -> 90% keeps duty alerts enabled.
     let r = send_settings_req(&mut app, &mut p, 5, SettingsAction::SetDutyAlarm(90));
     assert_eq!(r.status, SettingsStatus::Ok);
-    assert_eq!(r.snapshot.duty_alert_pct, 90);
-    assert_ne!(r.snapshot.pref_flags & settings::PREF_DUTY_ALERTS, 0);
+    assert_eq!(r.snapshot.duty_alert_pct(), 90);
+    assert_ne!(r.snapshot.pref_flags() & settings::PREF_DUTY_ALERTS, 0);
 
     // Idle shutoff -> Off.
     let r = send_settings_req(&mut app, &mut p, 6, SettingsAction::SetIdleTimeout(false));
     assert_eq!(r.status, SettingsStatus::Ok);
-    assert_eq!(r.snapshot.pref_flags & settings::PREF_IDLE_TIMEOUT, 0);
+    assert_eq!(r.snapshot.pref_flags() & settings::PREF_IDLE_TIMEOUT, 0);
 
     // Lights toggle -> Off clears both headlights and status LEDs.
     let r = send_settings_req(&mut app, &mut p, 7, SettingsAction::SetLights(false));
     assert_eq!(r.status, SettingsStatus::Ok);
-    assert_eq!(r.snapshot.pref_flags & settings::PREF_HEADLIGHTS, 0);
-    assert_eq!(r.snapshot.pref_flags & settings::PREF_STATUS_LEDS, 0);
+    assert_eq!(r.snapshot.pref_flags() & settings::PREF_HEADLIGHTS, 0);
+    assert_eq!(r.snapshot.pref_flags() & settings::PREF_STATUS_LEDS, 0);
 
     // Sound toggle -> Off.
     let r = send_settings_req(&mut app, &mut p, 8, SettingsAction::SetSound(false));
     assert_eq!(r.status, SettingsStatus::Ok);
-    assert_eq!(r.snapshot.pref_flags & settings::PREF_BEEP, 0);
+    assert_eq!(r.snapshot.pref_flags() & settings::PREF_BEEP, 0);
 
     // Verify unrelated prefs were completely preserved and mirrored in EEPROM.
     assert_eq!(app.store.prefs.status_brightness.get(), 35);
@@ -146,7 +146,7 @@ fn remote_settings_enforces_safety_gates_invalid_values_and_save_failure() {
     let mut app = App::new(&mut p);
     let r = send_settings_req(&mut app, &mut p, 1, SettingsAction::SetSound(false));
     assert_eq!(r.status, SettingsStatus::StaleTelemetry);
-    assert_eq!(r.snapshot.guard_flags & settings::GUARD_CAN_WRITE, 0);
+    assert_eq!(r.snapshot.guard_flags() & settings::GUARD_CAN_WRITE, 0);
     assert!(app.store.prefs.enable_beep());
 
     // 2. Riding rejects writes.
@@ -235,7 +235,7 @@ fn remote_settings_enforces_safety_gates_invalid_values_and_save_failure() {
     p.fail_eeprom_writes = true;
     let r = send_settings_req(&mut app, &mut p, 7, SettingsAction::SetBrightness(3));
     assert_eq!(r.status, SettingsStatus::SaveFailed);
-    assert_eq!(r.snapshot.guard_flags & settings::GUARD_PREFS_SAVED, 0);
+    assert_eq!(r.snapshot.guard_flags() & settings::GUARD_PREFS_SAVED, 0);
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn generic_vesc_settings_reply_refreshes_telemetry_on_cmd51_response() {
     // Receive GET settings request, send SettingsReply, receive cmd 51 reply.
     let r = send_settings_req(&mut app, &mut p, 9, SettingsAction::Get);
     assert_eq!(r.status, SettingsStatus::Ok);
-    assert_ne!(r.snapshot.guard_flags & settings::GUARD_CAN_WRITE, 0);
+    assert_ne!(r.snapshot.guard_flags() & settings::GUARD_CAN_WRITE, 0);
     assert_eq!(
         app.observe_frame(PollKind::SettingsReply, Some(&vesc_still), &mut p),
         AppAction::Continue
@@ -448,14 +448,14 @@ proptest! {
                     if expected_ok { SettingsStatus::Ok } else { SettingsStatus::SaveFailed }
                 );
                 if expected_ok {
-                    prop_assert_ne!(resp.snapshot.guard_flags & settings::GUARD_PREFS_SAVED, 0);
+                    prop_assert_ne!(resp.snapshot.guard_flags() & settings::GUARD_PREFS_SAVED, 0);
                     let stored = p.storage.expect("mirrored EEPROM written");
                     for offset in [0, 64] {
                         let rec = stored[offset..offset + PREFS_BYTES].try_into().unwrap();
                         prop_assert_eq!(Preferences::decode(rec), Some(model));
                     }
                 } else {
-                    prop_assert_eq!(resp.snapshot.guard_flags & settings::GUARD_PREFS_SAVED, 0);
+                    prop_assert_eq!(resp.snapshot.guard_flags() & settings::GUARD_PREFS_SAVED, 0);
                 }
                 if let SettingsAction::SetBrightness(_) = action {
                     prop_assert_eq!(
@@ -466,14 +466,13 @@ proptest! {
             }
 
             // Snapshot always mirrors live model and domain constraints.
-            prop_assert!(resp.snapshot.is_valid());
-            prop_assert_eq!(resp.snapshot.pref_flags, model.flags & settings::PREF_FLAGS_MASK);
-            prop_assert_eq!(resp.snapshot.headlight_preset, model.headlight_preset.id());
-            prop_assert_eq!(resp.snapshot.headlight_brightness, model.headlight_brightness.get());
-            prop_assert_eq!(resp.snapshot.idle_effect, model.animation(AnimSlot::Idle).id());
-            prop_assert_eq!(resp.snapshot.ride_effect, model.animation(AnimSlot::Ride).id());
-            prop_assert_eq!(resp.snapshot.duty_alert_pct, model.duty_alert_pct.get());
-            prop_assert_eq!(resp.snapshot.personal_color_hue, model.personal_color_hue);
+            prop_assert_eq!(resp.snapshot.pref_flags(), model.flags & settings::PREF_FLAGS_MASK);
+            prop_assert_eq!(resp.snapshot.headlight_preset(), model.headlight_preset.id());
+            prop_assert_eq!(resp.snapshot.headlight_brightness(), model.headlight_brightness.get());
+            prop_assert_eq!(resp.snapshot.idle_effect(), model.animation(AnimSlot::Idle).id());
+            prop_assert_eq!(resp.snapshot.ride_effect(), model.animation(AnimSlot::Ride).id());
+            prop_assert_eq!(resp.snapshot.duty_alert_pct(), model.duty_alert_pct.get());
+            prop_assert_eq!(resp.snapshot.personal_color_hue(), model.personal_color_hue);
 
             // Unrelated prefs are never modified by remote settings.
             prop_assert_eq!(app.store.prefs.status_brightness, initial.status_brightness);
@@ -588,7 +587,7 @@ proptest! {
         };
 
         prop_assert_eq!(resp.seq, seq);
-        let flags = resp.snapshot.guard_flags;
+        let flags = resp.snapshot.guard_flags();
         prop_assert_eq!(flags & settings::GUARD_PREFS_SAVED != 0, !app.store.is_dirty());
         prop_assert_eq!(flags & settings::GUARD_CAN_WRITE != 0, expected_denial.is_none());
         prop_assert_eq!(flags & settings::GUARD_MENU_ACTIVE != 0, menu_active);
@@ -760,7 +759,7 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
         SettingsAction::PreviewPersonalColor(85),
     );
     assert_eq!(r.status, SettingsStatus::Ok);
-    assert_eq!(r.snapshot.personal_color_hue, 0);
+    assert_eq!(r.snapshot.personal_color_hue(), 0);
     assert_eq!(app.store.prefs.personal_color_hue, 0);
     assert!(p.writes.is_empty());
     let green_pixels = render_once(&mut app, &mut p, None);
@@ -782,7 +781,7 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
     // SetPersonalColor persists hue to mirrored EEPROM and updates snapshot.
     let r = send_settings_req(&mut app, &mut p, 3, SettingsAction::SetPersonalColor(170));
     assert_eq!(r.status, SettingsStatus::Ok);
-    assert_eq!(r.snapshot.personal_color_hue, 170);
+    assert_eq!(r.snapshot.personal_color_hue(), 170);
     assert_eq!(app.store.prefs.personal_color_hue, 170);
     assert_eq!(p.writes.len(), 2);
     let stored = p.storage.expect("mirrored EEPROM written");
@@ -981,7 +980,7 @@ fn consecutive_settings_requests_age_freshness_raise_comm_fault_and_allow_shutdo
     );
     let r1 = take_reply(&mut app);
     assert_eq!(r1.status, SettingsStatus::Ok);
-    assert_ne!(r1.snapshot.guard_flags & settings::GUARD_CAN_WRITE, 0);
+    assert_ne!(r1.snapshot.guard_flags() & settings::GUARD_CAN_WRITE, 0);
     assert!(app.telemetry.is_fresh());
 
     // Consecutive request on PollKind::SettingsReply (no cmd 51) ages freshness and blocks writes.
@@ -992,7 +991,10 @@ fn consecutive_settings_requests_age_freshness_raise_comm_fault_and_allow_shutdo
     );
     let r2 = take_reply(&mut app);
     assert_eq!(r2.status, SettingsStatus::StaleTelemetry);
-    assert_eq!(r2.snapshot.guard_flags & settings::GUARD_TELEMETRY_FRESH, 0);
+    assert_eq!(
+        r2.snapshot.guard_flags() & settings::GUARD_TELEMETRY_FRESH,
+        0
+    );
     assert!(app.store.prefs.enable_beep());
     assert!(!app.telemetry.is_fresh());
     assert!(!app.telemetry.comm_timeout_fault());
@@ -1006,7 +1008,7 @@ fn consecutive_settings_requests_age_freshness_raise_comm_fault_and_allow_shutdo
         );
         let response = take_reply(&mut app);
         assert_eq!(
-            response.snapshot.guard_flags & settings::GUARD_FAULT_ACTIVE != 0,
+            response.snapshot.guard_flags() & settings::GUARD_FAULT_ACTIVE != 0,
             seq >= 6
         );
         assert_eq!(app.telemetry.comm_timeout_fault(), seq >= 6);

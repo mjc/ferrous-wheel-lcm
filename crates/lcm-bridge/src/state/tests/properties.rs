@@ -126,15 +126,18 @@ fn valid_settings_snapshot() -> impl Strategy<Value = SettingsSnapshot> {
                 ride_effect,
                 duty_alert_pct,
                 personal_color_hue,
-            )| SettingsSnapshot {
-                guard_flags,
-                pref_flags,
-                headlight_preset,
-                headlight_brightness,
-                idle_effect,
-                ride_effect,
-                duty_alert_pct,
-                personal_color_hue,
+            )| {
+                SettingsSnapshot::try_new(settings::SettingsSnapshotFields {
+                    guard_flags,
+                    pref_flags,
+                    headlight_preset,
+                    headlight_brightness,
+                    idle_effect,
+                    ride_effect,
+                    duty_alert_pct,
+                    personal_color_hue,
+                })
+                .unwrap_or_default()
             },
         )
 }
@@ -727,14 +730,14 @@ proptest! {
                     prop_assert_eq!(
                         &reply[6..14],
                         &[
-                            snap.snapshot.guard_flags,
-                            snap.snapshot.pref_flags,
-                            snap.snapshot.headlight_preset,
-                            snap.snapshot.headlight_brightness,
-                            snap.snapshot.idle_effect,
-                            snap.snapshot.ride_effect,
-                            snap.snapshot.duty_alert_pct,
-                            snap.snapshot.personal_color_hue,
+                            snap.snapshot.guard_flags(),
+                            snap.snapshot.pref_flags(),
+                            snap.snapshot.headlight_preset(),
+                            snap.snapshot.headlight_brightness(),
+                            snap.snapshot.idle_effect(),
+                            snap.snapshot.ride_effect(),
+                            snap.snapshot.duty_alert_pct(),
+                            snap.snapshot.personal_color_hue(),
                         ]
                     );
                 }

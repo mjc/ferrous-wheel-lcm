@@ -135,29 +135,21 @@ impl Installer {
         let Some(payload) = parse_short_frame(frame) else {
             return InstallStep::Retry;
         };
-        let mut reader = LeReader::new(payload);
-        let (Ok(prefix), Ok(0), Ok(page), Ok(rawver)) = (
-            reader.read_array::<5>(),
-            reader.read_u8(),
-            reader.read_u8(),
-            reader.read_u32(),
-        ) else {
-            return InstallStep::Retry;
-        };
-        if prefix != FRAME_PREFIX || reader.remaining() != PAGE_SIZE {
+        if payload.len() != RESPONSE_LEN - vesc_protocol::SHORT_FRAME_OVERHEAD {
             return InstallStep::Retry;
         }
+        if payload[..5] != FRAME_PREFIX || payload[5] != 0 {
+            return InstallStep::Retry;
+        }
+        let page = payload[6];
+        let rawver = u32::from_le_bytes([payload[7], payload[8], payload[9], payload[10]]);
+        let (data_chunks, _) = frame[DATA_OFFSET..].as_chunks::<PAGE_SIZE>();
+        let data = &data_chunks[0];
         match self.phase {
             Phase::AwaitManifest => {
                 if page != MANIFEST_PAGE_INDEX {
                     return InstallStep::Retry;
                 }
-                let Some((_, tail)) = frame.split_first_chunk::<DATA_OFFSET>() else {
-                    return InstallStep::Retry;
-                };
-                let Some((data, _)) = tail.split_first_chunk::<PAGE_SIZE>() else {
-                    return InstallStep::Retry;
-                };
                 let Some(parsed) = parse_manifest(data) else {
                     return InstallStep::Retry;
                 };
@@ -165,9 +157,8 @@ impl Installer {
                     parsed,
                     current: rawver,
                 };
-                let Some((scratch, _)) = frame.split_first_chunk_mut::<PAGE_SIZE>() else {
-                    return self.fail();
-                };
+                let (scratch_chunks, _) = frame.as_chunks_mut::<PAGE_SIZE>();
+                let scratch = &mut scratch_chunks[0];
                 scratch.fill(0xff);
                 if !flash.replace_page(PageIndex::MANIFEST, scratch) {
                     return self.fail();
@@ -185,12 +176,6 @@ impl Installer {
                 if page != expected.as_u8() || rawver != manifest.current {
                     return InstallStep::Retry;
                 }
-                let Some((_, tail)) = frame.split_first_chunk::<DATA_OFFSET>() else {
-                    return self.fail();
-                };
-                let Some((data, _)) = tail.split_first_chunk::<PAGE_SIZE>() else {
-                    return self.fail();
-                };
                 if !flash.replace_page(expected.as_page_index(), data) {
                     return self.fail();
                 }
@@ -201,17 +186,13 @@ impl Installer {
                     };
                     InstallStep::Request(next.as_page_index())
                 } else {
-                    let Some((scratch, _)) = frame.split_first_chunk_mut::<PAGE_SIZE>() else {
-                        return self.fail();
-                    };
+                    let (scratch_chunks, _) = frame.as_chunks_mut::<PAGE_SIZE>();
+                    let scratch = &mut scratch_chunks[0];
                     fill_manifest_page(scratch, manifest.parsed);
-                    let Some((fields, _)) = scratch.split_first_chunk::<FIELDS_LEN>() else {
-                        return self.fail();
-                    };
-                    let Some((body, _)) = flash.app_slot().split_first_chunk::<APP_BODY_SIZE>()
-                    else {
-                        return self.fail();
-                    };
+                    let (field_chunks, _) = scratch.as_chunks::<FIELDS_LEN>();
+                    let fields = &field_chunks[0];
+                    let (body_chunks, _) = flash.app_slot().as_chunks::<APP_BODY_SIZE>();
+                    let body = &body_chunks[0];
                     if !verify_components(
                         body,
                         fields,
@@ -292,7 +273,8 @@ pub fn encode_response_into(
     else {
         return false;
     };
-    encode_page_response_into(page, current_version, page_bytes, out)
+    encode_page_response_into(page, current_version, page_bytes, out);
+    true
 }
 
 /// Encode one bootloader page response from already-decoded request fields.
@@ -301,8 +283,8 @@ pub fn encode_page_response_into(
     current_version: u32,
     page_bytes: &[u8; PAGE_SIZE],
     out: &mut [u8; RESPONSE_LEN],
-) -> bool {
+) {
     write_control_fields(out, page.as_u8(), current_version);
     out[DATA_OFFSET..DATA_OFFSET + PAGE_SIZE].copy_from_slice(page_bytes);
-    seal_short_frame(out)
+    let _ = seal_short_frame(out);
 }

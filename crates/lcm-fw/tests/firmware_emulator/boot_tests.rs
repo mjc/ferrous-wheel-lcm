@@ -673,7 +673,7 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
             [..lcm_protocol::update::BL_HEADER_LEN]
             .try_into()
             .ok()?;
-        Some(lcm_protocol::update::BlHeader::parse(hdr_bytes)?.bl_version)
+        Some(lcm_protocol::update::BlHeader::parse(hdr_bytes).bl_version)
     };
     let mut older_bl = bins.bootloader.clone();
     older_bl[10] = 0; // bl_version byte (byte 12 is fnv32!)

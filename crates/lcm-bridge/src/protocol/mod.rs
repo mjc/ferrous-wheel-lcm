@@ -345,14 +345,14 @@ fn encode_settings_poll(reply: &mut [u8], poll: SettingsPollSnapshot<'_>) -> Opt
     writer.write_u8(poll.op).ok()?;
     writer.write_u8(u8::from(poll.has_snapshot)).ok()?;
     writer.write_u8(poll.status.id()).ok()?;
-    writer.write_u8(snap.guard_flags).ok()?;
-    writer.write_u8(snap.pref_flags).ok()?;
-    writer.write_u8(snap.headlight_preset).ok()?;
-    writer.write_u8(snap.headlight_brightness).ok()?;
-    writer.write_u8(snap.idle_effect).ok()?;
-    writer.write_u8(snap.ride_effect).ok()?;
-    writer.write_u8(snap.duty_alert_pct).ok()?;
-    writer.write_u8(snap.personal_color_hue).ok()?;
+    writer.write_u8(snap.guard_flags()).ok()?;
+    writer.write_u8(snap.pref_flags()).ok()?;
+    writer.write_u8(snap.headlight_preset()).ok()?;
+    writer.write_u8(snap.headlight_brightness()).ok()?;
+    writer.write_u8(snap.idle_effect()).ok()?;
+    writer.write_u8(snap.ride_effect()).ok()?;
+    writer.write_u8(snap.duty_alert_pct()).ok()?;
+    writer.write_u8(snap.personal_color_hue()).ok()?;
     Some(writer.written())
 }
 

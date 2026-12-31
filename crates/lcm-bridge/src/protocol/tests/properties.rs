@@ -112,15 +112,18 @@ fn settings_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
                 ride_effect,
                 duty_alert_pct,
                 personal_color_hue,
-            )| SettingsSnapshot {
-                guard_flags,
-                pref_flags,
-                headlight_preset,
-                headlight_brightness,
-                idle_effect,
-                ride_effect,
-                duty_alert_pct,
-                personal_color_hue,
+            )| {
+                SettingsSnapshot::try_new(lcm_protocol::settings::SettingsSnapshotFields {
+                    guard_flags,
+                    pref_flags,
+                    headlight_preset,
+                    headlight_brightness,
+                    idle_effect,
+                    ride_effect,
+                    duty_alert_pct,
+                    personal_color_hue,
+                })
+                .unwrap_or_default()
             },
         )
 }
@@ -489,14 +492,14 @@ proptest! {
             prop_assert_eq!(buf[3], op);
             prop_assert_eq!(buf[4], u8::from(has_snapshot));
             prop_assert_eq!(buf[5], status.id());
-            prop_assert_eq!(buf[6], snapshot.guard_flags);
-            prop_assert_eq!(buf[7], snapshot.pref_flags);
-            prop_assert_eq!(buf[8], snapshot.headlight_preset);
-            prop_assert_eq!(buf[9], snapshot.headlight_brightness);
-            prop_assert_eq!(buf[10], snapshot.idle_effect);
-            prop_assert_eq!(buf[11], snapshot.ride_effect);
-            prop_assert_eq!(buf[12], snapshot.duty_alert_pct);
-            prop_assert_eq!(buf[13], snapshot.personal_color_hue);
+            prop_assert_eq!(buf[6], snapshot.guard_flags());
+            prop_assert_eq!(buf[7], snapshot.pref_flags());
+            prop_assert_eq!(buf[8], snapshot.headlight_preset());
+            prop_assert_eq!(buf[9], snapshot.headlight_brightness());
+            prop_assert_eq!(buf[10], snapshot.idle_effect());
+            prop_assert_eq!(buf[11], snapshot.ride_effect());
+            prop_assert_eq!(buf[12], snapshot.duty_alert_pct());
+            prop_assert_eq!(buf[13], snapshot.personal_color_hue());
             prop_assert!(buf[SETTINGS_POLL_LEN..].iter().all(|&b| b == 0xa5));
         }
     }

@@ -42,7 +42,7 @@ pub struct BlHeader {
 impl BlHeader {
     /// Parse a 16-byte header without checking checksum or slot bounds.
     #[must_use]
-    pub fn parse(bytes: &[u8; BL_HEADER_LEN]) -> Option<Self> {
+    pub fn parse(bytes: &[u8; BL_HEADER_LEN]) -> Self {
         let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
         let entry_pc = u32::from(bytes[4])
             | (u32::from(bytes[5]) << 8)
@@ -55,14 +55,14 @@ impl BlHeader {
             | (u32::from(bytes[13]) << 8)
             | (u32::from(bytes[14]) << 16)
             | (u32::from(bytes[15]) << 24);
-        Some(Self {
+        Self {
             magic,
             entry_pc,
             body_len,
             bl_version,
             app_start_page,
             fnv32,
-        })
+        }
     }
 
     /// Encode this header into a 16-byte array.
@@ -120,8 +120,8 @@ pub const fn fnv1a_update(mut hash: u32, bytes: &[u8]) -> u32 {
 /// (skipping `fnv32` bytes `12..16`).
 #[must_use]
 pub fn bootloader_fnv1a(image: &[u8]) -> Option<u32> {
-    let prefix = image.get(..BL_FNV_OFFSET)?;
-    let suffix = image.get(BL_HEADER_LEN..)?;
+    let (prefix, rest) = image.split_at_checked(BL_FNV_OFFSET)?;
+    let (_, suffix) = rest.split_at_checked(BL_HEADER_LEN - BL_FNV_OFFSET)?;
     Some(fnv1a_update(
         fnv1a_update(FNV1A_OFFSET_BASIS, prefix),
         suffix,
@@ -136,14 +136,20 @@ pub fn verify_bl_slot(
     base: u32,
     max_len: usize,
 ) -> Option<u32> {
-    let hdr_bytes: &[u8; BL_HEADER_LEN] = image.get(..BL_HEADER_LEN)?.try_into().ok()?;
-    let hdr = BlHeader::parse(hdr_bytes)?;
-    let max_u32 = u32::try_from(max_len).ok()?;
+    if image.len() < BL_HEADER_LEN {
+        return None;
+    }
+    let (headers, _) = image.as_chunks::<BL_HEADER_LEN>();
+    let hdr = BlHeader::parse(&headers[0]);
+    let max_u32 = u32::try_from(max_len).unwrap_or(u32::MAX);
     if !hdr.validate_bounds(expected_magic, base, max_u32) {
         return None;
     }
-    let slice = image.get(..usize::from(hdr.body_len))?;
-    let hash = bootloader_fnv1a(slice)?;
+    let (slice, _) = image.split_at_checked(usize::from(hdr.body_len))?;
+    let hash = fnv1a_update(
+        fnv1a_update(FNV1A_OFFSET_BASIS, &slice[..BL_FNV_OFFSET]),
+        &slice[BL_HEADER_LEN..],
+    );
     (hash == hdr.fnv32).then_some(hdr.entry_pc)
 }
 
@@ -162,16 +168,19 @@ pub fn seal_bl_image(
         return None;
     }
     let len_u16 = u16::try_from(image.len()).ok()?;
-    let hdr_bytes: &[u8; BL_HEADER_LEN] = image.get(..BL_HEADER_LEN)?.try_into().ok()?;
-    let mut hdr = BlHeader::parse(hdr_bytes)?;
+    let (headers, _) = image.as_chunks::<BL_HEADER_LEN>();
+    let mut hdr = BlHeader::parse(&headers[0]);
     hdr.body_len = len_u16;
     hdr.fnv32 = 0;
-    let max_u32 = u32::try_from(max_len).ok()?;
+    let max_u32 = u32::try_from(max_len).unwrap_or(u32::MAX);
     if !hdr.validate_bounds(expected_magic, base, max_u32) {
         return None;
     }
     image[..BL_HEADER_LEN].copy_from_slice(&hdr.encode());
-    let hash = bootloader_fnv1a(image)?;
+    let hash = fnv1a_update(
+        fnv1a_update(FNV1A_OFFSET_BASIS, &image[..BL_FNV_OFFSET]),
+        &image[BL_HEADER_LEN..],
+    );
     hdr.fnv32 = hash;
     image[..BL_HEADER_LEN].copy_from_slice(&hdr.encode());
     Some(hdr)

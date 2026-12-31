@@ -5,12 +5,12 @@ use vesc_protocol::{BeWriter, LeWriter, parse_short_frame};
 
 use super::bootloader::{is_slot_b_header, verify_bl_slot};
 use super::layout::{
-    APP_BASE, APP_BODY_SIZE, APP_CODE_OFFSET_U32, APP_SLOT_SIZE, BL_SLOT_B_MAGIC, CRC_OFFSET,
-    FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN, REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN,
-    SLOT_B_BASE,
+    APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET_U32, APP_SLOT_SIZE,
+    BL_SLOT_B_MAGIC, CRC_OFFSET, FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN, REQUEST_LEN,
+    REQUEST_PAYLOAD_LEN, RESPONSE_LEN, SLOT_B_BASE,
 };
 use super::manifest::verify_app;
-use super::transfer::{Message, decode_request_payload, encode_response_into};
+use super::transfer::{Message, decode_request_payload, encode_page_response_into};
 use crate::ImageVersion;
 use crate::crc_from;
 
@@ -93,7 +93,7 @@ pub fn package_app_with_entry_into(
     }
     out[..app_body.len()].copy_from_slice(app_body);
     out[app_body.len()..].fill(0xff);
-    let size = u32::try_from(app_body.len()).map_err(|_| UpdateError::InvalidBodyLength)?;
+    let size = u32::try_from(app_body.len()).unwrap_or(APP_BODY_SIZE_U32);
     {
         let mut writer = LeWriter::new(&mut out[APP_BODY_SIZE..APP_BODY_SIZE + FIELDS_LEN]);
         let _ = writer.write_bytes(MANIFEST_MAGIC);
@@ -132,18 +132,16 @@ impl<'a> Sender<'a> {
             .try_into()
             .map_err(|_| UpdateError::InvalidRequest)?;
         let event = decode_request_payload(request_payload).ok_or(UpdateError::InvalidRequest)?;
-        let Message::Request { page: index, .. } = event else {
+        let Message::Request {
+            page: index,
+            current_version,
+        } = event
+        else {
             return Ok(false);
         };
-        let page_bytes: &[u8; PAGE_SIZE] = self
-            .image
-            .get(index.byte_range())
-            .ok_or(UpdateError::PageOutOfRange)?
-            .try_into()
-            .map_err(|_| UpdateError::PageOutOfRange)?;
-        if !encode_response_into(request_payload, page_bytes, response) {
-            return Err(UpdateError::InvalidRequest);
-        }
+        let (pages, _) = self.image.as_chunks::<PAGE_SIZE>();
+        let page_bytes = &pages[usize::from(index.as_u8())];
+        encode_page_response_into(index, current_version, page_bytes, response);
         Ok(true)
     }
 }

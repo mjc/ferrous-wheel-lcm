@@ -1024,7 +1024,7 @@ mod tests {
 
     fn default_settings_snapshot() -> lcm_protocol::settings::SettingsSnapshot {
         use lcm_protocol::settings;
-        settings::SettingsSnapshot {
+        settings::SettingsSnapshot::try_new(settings::SettingsSnapshotFields {
             guard_flags: settings::GUARD_CAN_WRITE
                 | settings::GUARD_TELEMETRY_FRESH
                 | settings::GUARD_STATIONARY
@@ -1040,7 +1040,8 @@ mod tests {
             ride_effect: 5,
             duty_alert_pct: 70,
             personal_color_hue: 142,
-        }
+        })
+        .unwrap_or_default()
     }
 
     #[test]
@@ -1207,11 +1208,17 @@ mod tests {
             settings::SettingsResponse {
                 seq: cancelled_seq,
                 status: settings::SettingsStatus::Ok,
-                snapshot: settings::SettingsSnapshot {
+                snapshot: settings::SettingsSnapshot::try_new(settings::SettingsSnapshotFields {
+                    guard_flags: snap.guard_flags(),
+                    pref_flags: snap.pref_flags(),
                     headlight_preset: 3,
                     headlight_brightness: 15,
-                    ..snap
-                },
+                    idle_effect: snap.idle_effect(),
+                    ride_effect: snap.ride_effect(),
+                    duty_alert_pct: snap.duty_alert_pct(),
+                    personal_color_hue: snap.personal_color_hue(),
+                },)
+                .unwrap_or_default(),
             },
             &mut resp
         ));
