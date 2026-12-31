@@ -1,4 +1,6 @@
-//! Only a new, deliberate hold while continuously parked can drop PA2.
+//! Automatic idle shutdown requires fresh parked telemetry. A deliberate button hold accepts
+//! parked or missing non-unsafe evidence and is cancelled by unsafe evidence; an active fault
+//! allows an immediate kill after a fresh button press.
 
 #![forbid(unsafe_code)]
 

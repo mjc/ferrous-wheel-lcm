@@ -5,7 +5,7 @@ use lcm_protocol::update;
 /// Compile-time bundled universal LCM application image.
 #[derive(Clone, Copy)]
 pub struct EmbeddedApp {
-    /// Complete 13,824-byte Rev 3 `.lcm` slot image in `.rodata`.
+    /// Complete 14,336-byte Rev 3 `.lcm` application-slot image in `.rodata`.
     pub(crate) bytes: &'static [u8; update::APP_SLOT_SIZE],
     /// Whole-slot CRC-16/XMODEM matching `StagedImage::arm_fallback`.
     pub(crate) crc16: u16,

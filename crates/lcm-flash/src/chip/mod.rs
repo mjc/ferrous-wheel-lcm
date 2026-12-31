@@ -28,9 +28,9 @@ pub use protection::{OptionBytes, WriteProtection};
 
 /// `PC5` pin left as a floating input by the bootloader and blocked from being driven by apps.
 ///
-/// The board and bootloader keep `PC5` unconfigured on every profile. On `ADV2`, the published
-/// schematic ties it to `PD2`/`CHG_IN`; leaving the pin floating also preserves the hardware reset
-/// Hi-Z state on V3.4/PintV boards.
+/// The bootloader configures `PC5` as an input with no pull on every profile. On `ADV2`, the
+/// published schematic ties it to `PD2`/`CHG_IN`; on V3.4/PintV boards the same configuration
+/// preserves the hardware reset Hi-Z state.
 pub const CHARGER_ENABLE_PIN: GpioPin = GpioPin::new(5);
 
 #[cfg(test)]

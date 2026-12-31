@@ -49,7 +49,7 @@ pub enum ToneId {
     MenuTick = 6,
     /// Menu selection confirmation (`0xCC00`, 8 bits).
     MenuConfirm = 7,
-    /// Critical repeating fault warning (`0xAAAF`).
+    /// Critical fault warning pattern, also used by the active fault loop (`0xAAAF`).
     Fault = 8,
     /// Critical shutdown warning melody (`0xF0F0`).
     Shutdown = 9,
@@ -122,8 +122,8 @@ impl Default for BuzzerInput {
 /// Stateful tone player, preset beeper, and smooth duty-warning cadence generator.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuzzerEngine {
-    /// Active playback mode: `0` idle, `1` preset beeps, `2..=11` one-shot tone,
-    /// `12` looping fault. Modes `>= 9` are critical and override mute and duty alerts.
+    /// Active playback mode: `0` idle, `1` preset beeps, `2..=10` one-shot tone,
+    /// `11` looping fault. Modes `>= 9` are critical and override mute and duty alerts.
     mode: u8,
     tick: u8,
     remaining: u8,
@@ -158,7 +158,7 @@ impl BuzzerEngine {
     /// Advance one 10 ms tick and return whether the active buzzer pin is high.
     ///
     /// Lock alarm sounds continuously while held and overrides mute. Critical tones
-    /// (`Fault`, `Shutdown`, `FactoryReset`) override mute and duty alerts. Setting
+    /// (`Fault`, `Shutdown`, and the looping fault alert) override mute and duty alerts. Setting
     /// `force_unmuted` overrides `muted` for all feedback. Flywheel mode suppresses
     /// the duty warning completely.
     #[inline(never)]

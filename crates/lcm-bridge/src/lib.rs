@@ -760,7 +760,7 @@ mod tests {
             None
         );
 
-        // Start loading validly, fill 108 pages, then verify OTA_PAGE & OTA_ARM preflight.
+        // Start loading validly, fill all 112 pages, then verify OTA_PAGE & OTA_ARM preflight.
         assert_eq!(
             handle_command(&mut state, &[CMD_UPDATE_BEGIN], &mut reply),
             Some(2)

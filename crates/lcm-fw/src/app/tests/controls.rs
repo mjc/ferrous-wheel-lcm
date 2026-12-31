@@ -871,7 +871,7 @@ fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_re
         super::super::trackers::ChargeState::None
     );
 
-    // Seeing PD2 >= 2.5 V physically proves an ADV2 active-low pull-up and persists it.
+    // A PD2 >= 2.5 V reading is treated as evidence of an ADV2 active-low pull-up and persists it.
     app.observe_adc(AdcState {
         footpads: FootpadState::None,
         pd2_high: true,

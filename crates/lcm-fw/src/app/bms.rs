@@ -1,8 +1,8 @@
 //! Universal external BMS shutdown window and 1 Hz `PA1` heartbeat state.
 //!
 //! External shutdown (`cmd 202`) is always armed and purely reactive to incoming
-//! frames; the 1 Hz `PA1` status LED heartbeat activates automatically when the
-//! board self-detects an active-low ADV2 `PD2` (`CHG_IN`) pull-up.
+//! frames. The 1 Hz `PA1` status LED heartbeat is selected when a high `PD2`
+//! reading has latched the active-low ADV2 `CHG_IN` charge-sense capability.
 #![forbid(unsafe_code)]
 
 use crate::power::ExternalShutdown;

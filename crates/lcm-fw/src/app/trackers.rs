@@ -128,7 +128,7 @@ const _: () = {
 pub struct AdcState {
     /// Decoded local footpad contact state (`>= 2.5 V` threshold).
     pub footpads: FootpadState,
-    /// Whether `PD2` (`ADC1 CH4`) reads at or above `2.5 V` (proving an ADV2 active-low pull-up).
+    /// Whether `PD2` (`ADC1 CH4`) reads at or above `2.5 V` (used as evidence of an ADV2 active-low pull-up).
     pub pd2_high: bool,
 }
 

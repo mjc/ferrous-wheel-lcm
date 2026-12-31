@@ -192,7 +192,8 @@ fn build_custom_app_and_update_bundle_are_offline_validated_and_never_overwrite(
     );
     assert!(dispatch(bundle_args()?.command).is_err());
 
-    // Audit --app rejects packaged 13,824-byte .lcm (must audit raw App body <= 13,696 B).
+    // Preserve a legacy 13,824-byte packaged .lcm fixture; --app audits raw App bodies only
+    // (currently up to APP_BODY_SIZE, 14,208 bytes).
     let audit_packaged = Cli::try_parse_from([
         PathBuf::from("lcm-flash"),
         "audit".into(),

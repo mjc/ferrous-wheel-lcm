@@ -321,8 +321,8 @@ impl App {
 
     /// Record the latest decoded `ADC1` footpad and `PD2` charge-sense state.
     ///
-    /// Seeing `PD2 >= 2.5 V` physically proves an active-low ADV2 `CHG_IN`
-    /// pull-up and latches `active_low_charge_sense` into persistent prefs.
+    /// A `PD2 >= 2.5 V` reading is treated as evidence of an active-low ADV2
+    /// `CHG_IN` pull-up and latches `active_low_charge_sense` into persistent prefs.
     pub fn observe_adc(&mut self, adc: AdcState) {
         self.adc = adc;
         if adc.pd2_high && !self.store.prefs.active_low_charge_sense() {
