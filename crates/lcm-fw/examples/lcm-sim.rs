@@ -32,9 +32,7 @@ fn main() -> std::process::ExitCode {
 mod sim {
     use core::fmt::Write as _;
     use hk32f030m::EepromRegion;
-    use lcm_core::{
-        Adv2, Board, BoardProfile, Headlight, HeadlightDrive, MAX_FRAME, PintV, RefloatState,
-    };
+    use lcm_core::{Headlight, HeadlightDrive, MAX_FRAME, RefloatState};
     use lcm_fw::app::{App, AppAction, Platform};
     use refloat_protocol::{
         Decivolts, FootpadState, LCM_POLL_HEADER, LcmBrightness, LcmExtension, LcmFlags,
@@ -756,8 +754,8 @@ Commands:
     }
 
     /// Simulation runner wrapping one real universal [`App`] instance.
-    pub(crate) struct Simulator<B: BoardProfile> {
-        _board: core::marker::PhantomData<B>,
+    pub(crate) struct Simulator {
+        board: SimBoard,
         app: App,
         platform: SimPlatform,
         frame_buf: [u8; MAX_FRAME],
@@ -776,11 +774,11 @@ Commands:
         pub(crate) watchdog_pets: usize,
     }
 
-    impl<B: BoardProfile> Simulator<B> {
-        pub(crate) fn new(ansi: bool, delay_ms: u64) -> Self {
+    impl Simulator {
+        pub(crate) fn new(board: SimBoard, ansi: bool, delay_ms: u64) -> Self {
             let mut platform = SimPlatform::default();
             Self {
-                _board: core::marker::PhantomData,
+                board,
                 app: App::new(&mut platform),
                 platform,
                 frame_buf: [0u8; MAX_FRAME],
@@ -840,18 +838,16 @@ Commands:
         }
     }
 
-    const fn nominal_pack_dv(board: Board) -> u16 {
+    const fn nominal_pack_dv(board: SimBoard) -> u16 {
         match board {
-            Board::PintV | Board::Xrv => 610,
-            Board::Gtv => 740,
-            Board::AdvP42a | Board::AdvDg40 | Board::Adv2 => 820,
-            Board::Atom => 900,
+            SimBoard::PintV => 610,
+            SimBoard::Adv2 => 820,
         }
     }
 
-    fn battery_sweep_points(board: Board) -> &'static [(u16, u8)] {
+    fn battery_sweep_points(board: SimBoard) -> &'static [(u16, u8)] {
         match board {
-            Board::PintV | Board::Xrv => &[
+            SimBoard::PintV => &[
                 (625, 100),
                 (598, 88),
                 (578, 72),
@@ -861,17 +857,7 @@ Commands:
                 (498, 11),
                 (465, 4),
             ],
-            Board::Gtv => &[
-                (750, 100),
-                (715, 86),
-                (690, 68),
-                (665, 48),
-                (640, 28),
-                (620, 15),
-                (605, 8),
-                (585, 3),
-            ],
-            Board::AdvP42a | Board::AdvDg40 | Board::Adv2 => &[
+            SimBoard::Adv2 => &[
                 (835, 100),
                 (802, 85),
                 (772, 66),
@@ -881,21 +867,11 @@ Commands:
                 (655, 7),
                 (615, 3),
             ],
-            Board::Atom => &[
-                (920, 100),
-                (885, 85),
-                (850, 66),
-                (815, 46),
-                (780, 25),
-                (745, 13),
-                (710, 7),
-                (650, 3),
-            ],
         }
     }
 
-    fn run_step_emit<B: BoardProfile, W: Write>(
-        sim: &mut Simulator<B>,
+    fn run_step_emit<W: Write>(
+        sim: &mut Simulator,
         out: &mut W,
         override_label: Option<&str>,
     ) -> io::Result<AppAction> {
@@ -906,11 +882,8 @@ Commands:
     }
 
     /// Run the scripted demo tour across all major LCM states, ending in guarded shutdown.
-    pub(crate) fn run_demo<B: BoardProfile, W: Write>(
-        sim: &mut Simulator<B>,
-        out: &mut W,
-    ) -> io::Result<SimSummary> {
-        let board = B::BOARD;
+    pub(crate) fn run_demo<W: Write>(sim: &mut Simulator, out: &mut W) -> io::Result<SimSummary> {
+        let board = sim.board;
         let full_dv = nominal_pack_dv(board);
 
         writeln!(
@@ -1086,13 +1059,13 @@ Commands:
     }
 
     /// Run an interactive command loop reading line commands from `input`.
-    pub(crate) fn run_interactive<B: BoardProfile, R: BufRead, W: Write>(
-        sim: &mut Simulator<B>,
+    pub(crate) fn run_interactive<R: BufRead, W: Write>(
+        sim: &mut Simulator,
         input: R,
         out: &mut W,
         prompt: bool,
     ) -> io::Result<SimSummary> {
-        let board = B::BOARD;
+        let board = sim.board;
         writeln!(
             out,
             "=== lcm-sim interactive | board={board:?} | {} (type 'help') ===",
@@ -1226,8 +1199,8 @@ Commands:
         Ok(summary)
     }
 
-    fn execute<B: BoardProfile>(config: CliConfig) -> io::Result<SimSummary> {
-        let mut sim = Simulator::<B>::new(config.ansi, config.delay_ms);
+    fn execute(config: CliConfig) -> io::Result<SimSummary> {
+        let mut sim = Simulator::new(config.board, config.ansi, config.delay_ms);
         let stdout = io::stdout();
         let mut out = stdout.lock();
         match config.mode {
@@ -1252,10 +1225,7 @@ Commands:
             println!("{}", cli_usage());
             return ExitCode::SUCCESS;
         }
-        let result = match config.board {
-            SimBoard::PintV => execute::<PintV>(config),
-            SimBoard::Adv2 => execute::<Adv2>(config),
-        };
+        let result = execute(config);
         match result {
             Ok(_) => ExitCode::SUCCESS,
             Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
@@ -1273,7 +1243,7 @@ mod tests {
         CliConfig, FrameSnapshot, RefloatSpec, SimBoard, SimCommand, SimMode, Simulator, VescSpec,
         format_frame, parse_args, parse_command, run_demo, run_interactive,
     };
-    use lcm_core::{Adv2, Headlight, PintV};
+    use lcm_core::Headlight;
     use lcm_fw::app::AppAction;
     use std::io::Cursor;
 
@@ -1441,13 +1411,13 @@ mod tests {
     fn demo_runs_to_guarded_shutdown_for_pintv_and_adv2() {
         for (name, res) in [
             ("pintv", {
-                let mut sim = Simulator::<PintV>::new(false, 0);
+                let mut sim = Simulator::new(SimBoard::PintV, false, 0);
                 let mut buf = Vec::new();
                 let summary = run_demo(&mut sim, &mut buf).expect("pintv demo");
                 (summary, String::from_utf8(buf).expect("utf8"))
             }),
             ("adv2", {
-                let mut sim = Simulator::<Adv2>::new(false, 0);
+                let mut sim = Simulator::new(SimBoard::Adv2, false, 0);
                 let mut buf = Vec::new();
                 let summary = run_demo(&mut sim, &mut buf).expect("adv2 demo");
                 (summary, String::from_utf8(buf).expect("utf8"))
@@ -1490,7 +1460,7 @@ park v=600 pads=0 pitch=0
 click
 hold 35
 ";
-        let mut sim = Simulator::<PintV>::new(false, 0);
+        let mut sim = Simulator::new(SimBoard::PintV, false, 0);
         let mut buf = Vec::new();
         let summary = run_interactive(&mut sim, Cursor::new(script), &mut buf, false)
             .expect("interactive session");
@@ -1504,7 +1474,7 @@ hold 35
 
         // Exercise VESC fallback path cleanly (2% per fader step reaches 100% in 50 steps).
         let vesc_script = "vesc v=600 erpm=1500 duty=45\nstep 52\nquit\n";
-        let mut vesc_sim = Simulator::<PintV>::new(false, 0);
+        let mut vesc_sim = Simulator::new(SimBoard::PintV, false, 0);
         let mut vesc_buf = Vec::new();
         let vesc_summary = run_interactive(
             &mut vesc_sim,

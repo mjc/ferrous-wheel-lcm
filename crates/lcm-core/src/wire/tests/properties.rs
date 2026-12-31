@@ -1,5 +1,4 @@
 use super::*;
-use crate::strategies::arb_board;
 extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -252,7 +251,6 @@ proptest! {
 
     #[test]
     fn link_state_machine_matches_reference_model(
-        board in arb_board(),
         ops in prop::collection::vec(arb_link_op(), 0..80),
     ) {
         let mut link = Link::default();
@@ -290,15 +288,8 @@ proptest! {
                         pending = Some(PendingSource::Refloat);
                     }
 
-                    let req = if matches!(op, LinkOp::RequestUniversal) {
-                        let r = link.request_universal();
-                        prop_assert_eq!(r, link_into.request_universal());
-                        r
-                    } else {
-                        let r = link.request(board);
-                        prop_assert_eq!(r, link_into.request(board));
-                        r
-                    };
+                    let req = link.request_universal();
+                    prop_assert_eq!(req, link_into.request_universal());
                     if expect_selective {
                         prop_assert_eq!(req, &VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
                     } else {

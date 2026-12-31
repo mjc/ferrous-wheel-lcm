@@ -3,7 +3,7 @@
 //! Refloat wire protocol definitions (`RefloatState`, `LcmFlags`, `LcmMotion`,
 //! `COMMAND_LCM_POLL`, `COMMAND_CHARGING_STATE`) live in [`refloat_protocol`].
 
-use crate::{Board, MAX_FRAME};
+use crate::MAX_FRAME;
 use core::num::NonZeroU8;
 pub use lcm_protocol::crc;
 pub use refloat_protocol::{
@@ -539,42 +539,9 @@ impl Link {
     }
 
     /// Return the next short packet for universal board-agnostic firmware.
+    /// After three missed polls or a disabled response, spend 49 slots on
+    /// `COMM_GET_VALUES_SETUP_SELECTIVE` before rechecking Refloat.
     pub fn request_universal(&mut self) -> &'static [u8] {
-        self.request_with(&UNIVERSAL_LCM_POLL_FRAME)
-    }
-
-    /// Return the next short packet. After three missed polls or a disabled
-    /// response, spend 49 slots on `COMM_GET_VALUES_SETUP_SELECTIVE` before
-    /// rechecking Refloat.
-    pub fn request(&mut self, board: Board) -> &'static [u8] {
-        let identify: &'static [u8] = match board {
-            Board::PintV => &const { encode_lcm_poll_frame::<20>(b"PintV_0_1_0\0") },
-            Board::Xrv => &const { encode_lcm_poll_frame::<18>(b"XRV_0_1_0\0") },
-            Board::Gtv => &const { encode_lcm_poll_frame::<18>(b"GTV_0_1_0\0") },
-            Board::AdvP42a | Board::AdvDg40 => {
-                &const { encode_lcm_poll_frame::<18>(b"ADV_0_1_0\0") }
-            }
-            Board::Adv2 => &const { encode_lcm_poll_frame::<19>(b"ADV2_0_1_0\0") },
-            Board::Atom => &const { encode_lcm_poll_frame::<19>(b"Atom_0_1_0\0") },
-        };
-        self.request_with(identify)
-    }
-
-    #[inline(always)]
-    fn account_for_unanswered_refloat(&mut self) {
-        if self.pending == Some(PendingSource::Refloat) {
-            self.phase = if self.phase == PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
-                || self.phase >= PHASE_REFLOAT_IDENTIFIED_MAX_MISS
-            {
-                PHASE_VESC_FALLBACK_FULL
-            } else {
-                self.phase + 1
-            };
-        }
-    }
-
-    #[inline(always)]
-    fn request_with(&mut self, identify_frame: &'static [u8]) -> &'static [u8] {
         self.account_for_unanswered_refloat();
         if self.phase >= PHASE_VESC_FALLBACK_MIN {
             self.phase = if self.phase > PHASE_VESC_FALLBACK_MIN {
@@ -589,8 +556,21 @@ impl Link {
             if self.phase >= PHASE_REFLOAT_IDENTIFIED {
                 &const { encode_lcm_poll_frame::<8>(b"") }
             } else {
-                identify_frame
+                &UNIVERSAL_LCM_POLL_FRAME
             }
+        }
+    }
+
+    #[inline(always)]
+    fn account_for_unanswered_refloat(&mut self) {
+        if self.pending == Some(PendingSource::Refloat) {
+            self.phase = if self.phase == PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
+                || self.phase >= PHASE_REFLOAT_IDENTIFIED_MAX_MISS
+            {
+                PHASE_VESC_FALLBACK_FULL
+            } else {
+                self.phase + 1
+            };
         }
     }
 

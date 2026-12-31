@@ -1,5 +1,5 @@
 //! Shared generators for the core domain types.
-use crate::{Board, FootpadState, LcmBrightness, Percent, anim::Effect, prefs::HeadlightPreset};
+use crate::{FootpadState, LcmBrightness, Percent, anim::Effect, prefs::HeadlightPreset};
 use proptest::prelude::*;
 
 pub(crate) fn arb_effect() -> impl Strategy<Value = Effect> {
@@ -21,18 +21,6 @@ pub(crate) fn arb_preset() -> impl Strategy<Value = HeadlightPreset> {
 
 pub(crate) fn arb_percent() -> impl Strategy<Value = Percent> {
     (0u8..=100).prop_map(|v| Percent::try_new(v).expect("valid percent"))
-}
-
-pub(crate) fn arb_board() -> impl Strategy<Value = Board> {
-    prop_oneof![
-        Just(Board::PintV),
-        Just(Board::Xrv),
-        Just(Board::Gtv),
-        Just(Board::AdvP42a),
-        Just(Board::AdvDg40),
-        Just(Board::Adv2),
-        Just(Board::Atom),
-    ]
 }
 
 pub(crate) fn arb_brightness() -> impl Strategy<Value = LcmBrightness> {

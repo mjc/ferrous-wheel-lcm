@@ -50,6 +50,20 @@ fn body() -> [u8; 208] {
     body
 }
 
+fn handle_frame(
+    bridge: &mut StagedImage,
+    frame: &[u8],
+    response: &mut [u8; update::RESPONSE_LEN],
+) -> FrameStatus {
+    let Some(payload) = vesc_protocol::parse_short_frame(frame) else {
+        return FrameStatus::Ignored;
+    };
+    let Some(event) = update::decode_request_payload(payload) else {
+        return FrameStatus::Ignored;
+    };
+    bridge.handle_payload(payload, event, response)
+}
+
 fn request_page(
     bridge: &mut StagedImage,
     transfer: &Installer,
@@ -57,7 +71,7 @@ fn request_page(
     let mut request = [0; REQUEST_LEN];
     transfer.request_into(&mut request);
     let mut response = [0; RESPONSE_LEN];
-    let FrameStatus::Response { generation, page } = bridge.handle_frame(&request, &mut response)
+    let FrameStatus::Response { generation, page } = handle_frame(bridge, &request, &mut response)
     else {
         panic!("expected bootloader response frame");
     };
@@ -74,7 +88,7 @@ fn install(bridge: &mut StagedImage, flash: &mut Flash, mut transfer: Installer)
                 let mut confirm = [0; update::CONFIRM_LEN];
                 assert!(transfer.confirmation_into(&mut confirm));
                 assert!(matches!(
-                    bridge.handle_frame(&confirm, &mut [0; update::RESPONSE_LEN]),
+                    handle_frame(bridge, &confirm, &mut [0; update::RESPONSE_LEN]),
                     FrameStatus::Confirmed { .. }
                 ));
                 return version;
@@ -348,7 +362,7 @@ mod prop_tests {
                 .and_then(update::decode_request_payload)
                 .is_none()
             {
-                prop_assert_eq!(staging.handle_frame(&bad_req, &mut response), FrameStatus::Ignored);
+                prop_assert_eq!(handle_frame(&mut staging, &bad_req, &mut response), FrameStatus::Ignored);
             }
 
             // Deliver all pages, withholding record_response_sent on the last page.
@@ -357,7 +371,7 @@ mod prop_tests {
                 let mut req = [0_u8; REQUEST_LEN];
                 transfer.request_into(&mut req);
                 let FrameStatus::Response { generation, page } =
-                    staging.handle_frame(&req, &mut response)
+                    handle_frame(&mut staging, &req, &mut response)
                 else {
                     prop_assert!(false, "expected Response frame");
                     unreachable!();
@@ -377,11 +391,11 @@ mod prop_tests {
 
             let mut confirm = [0_u8; update::CONFIRM_LEN];
             prop_assert!(transfer.confirmation_into(&mut confirm));
-            prop_assert_eq!(staging.handle_frame(&confirm, &mut response), FrameStatus::Ignored);
+            prop_assert_eq!(handle_frame(&mut staging, &confirm, &mut response), FrameStatus::Ignored);
             let (last_gen, last_page) = held.expect("must have withheld final page");
             prop_assert!(staging.record_response_sent(last_gen, last_page));
             let confirmed = matches!(
-                staging.handle_frame(&confirm, &mut response),
+                handle_frame(&mut staging, &confirm, &mut response),
                 FrameStatus::Confirmed { .. }
             );
             prop_assert!(confirmed, "expected Confirmed after final page recorded");

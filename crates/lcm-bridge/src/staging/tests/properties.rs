@@ -209,7 +209,7 @@ proptest! {
         for raw in 0..update::APP_PAGES_U8 {
             let page = page_idx(raw);
             prop_assert_eq!(
-                transfer.handle_frame(&request(raw, 1), &mut response),
+                handle_frame(&mut transfer, &request(raw, 1), &mut response),
                 FrameStatus::Response { generation, page }
             );
             let payload = vesc_protocol::parse_short_frame(&response).unwrap();
@@ -319,7 +319,7 @@ proptest! {
                     current_version,
                 } => {
                     let mut resp = [0_u8; update::RESPONSE_LEN];
-                    let status = staging.handle_frame(&request(page, current_version), &mut resp);
+                    let status = handle_frame(&mut staging, &request(page, current_version), &mut resp);
                     if let ModelPhase::Armed { image, .. } = &phase {
                         prop_assert_eq!(
                             status,
@@ -347,7 +347,7 @@ proptest! {
                         (ModelPhase::Armed { expected_version, .. }, true) => *expected_version,
                         _ => other_version,
                     };
-                    let status = staging.handle_frame(&confirm_frame(confirm_ver), &mut resp);
+                    let status = handle_frame(&mut staging, &confirm_frame(confirm_ver), &mut resp);
                     match &phase {
                         ModelPhase::Armed {
                             expected_version,
@@ -375,7 +375,7 @@ proptest! {
                         .and_then(update::decode_request_payload)
                         .is_none()
                     {
-                        prop_assert_eq!(staging.handle_frame(&bytes, &mut resp), FrameStatus::Ignored);
+                        prop_assert_eq!(handle_frame(&mut staging, &bytes, &mut resp), FrameStatus::Ignored);
                     }
                 }
                 Op::RecordSent { gen_pick, page } => {

@@ -280,27 +280,9 @@ impl StagedImage {
         self.phase = Phase::Idle;
     }
 
-    /// Accept a bootloader request/confirm wire frame and encode a page response.
-    ///
-    /// Rev 3 uses the 16-byte VESC short-frame request header. Page responses
-    /// echo that header and append exactly one 128-byte image page.
-    pub fn handle_frame(
-        &mut self,
-        frame: &[u8],
-        response: &mut [u8; update::RESPONSE_LEN],
-    ) -> FrameStatus {
-        let Some(payload) = vesc_protocol::parse_short_frame(frame) else {
-            return FrameStatus::Ignored;
-        };
-        let Some(event) = update::decode_request_payload(payload) else {
-            return FrameStatus::Ignored;
-        };
-        self.handle_payload(payload, event, response)
-    }
-
     /// Encode a page response or record completion from an already-parsed
     /// bootloader payload and decoded event.
-    pub(crate) fn handle_payload(
+    pub fn handle_payload(
         &mut self,
         payload: &[u8],
         event: update::Message,

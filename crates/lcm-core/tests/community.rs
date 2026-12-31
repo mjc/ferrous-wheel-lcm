@@ -1,7 +1,7 @@
 //! Wire fixtures use the stock Refloat poll layout and independent CRC-16/XMODEM values.
 use lcm_core::{
-    Board, Error, FootpadState, LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS, LCM_COMMAND_ID,
-    LcmBrightness, Link, MAX_FRAME, Motion, Percent, RefloatState, Reply, Source,
+    Error, FootpadState, LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS, LCM_COMMAND_ID, LcmBrightness, Link,
+    MAX_FRAME, Motion, Percent, RefloatState, Reply, Source, UNIVERSAL_LCM_POLL_FRAME,
     VALUES_SETUP_SELECTIVE_MASK, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, decode,
     decode_values_selective, is_external_shutdown_payload,
 };
@@ -106,51 +106,39 @@ fn reject_partial_corrupt_or_extra_bytes() {
 }
 
 #[test]
-fn all_profiles_poll_with_their_exact_identity_without_a_tx_buffer() {
-    for (board, name) in [
-        (Board::PintV, "PintV"),
-        (Board::Xrv, "XRV"),
-        (Board::Gtv, "GTV"),
-        (Board::AdvP42a, "ADV"),
-        (Board::AdvDg40, "ADV"),
-        (Board::Adv2, "ADV2"),
-        (Board::Atom, "Atom"),
-    ] {
-        let mut link = Link::default();
-        let mut payload = LCM_POLL_HEADER.to_vec();
-        payload.extend(format!("{name}_0_1_0\0").bytes());
-        assert_eq!(link.request(board), frame(&payload));
-        link.receive(&RUN).unwrap();
-        assert_eq!(link.request(board), DISABLED);
-    }
+fn universal_profile_polls_with_fwlcm_identity_without_a_tx_buffer() {
+    let mut link = Link::default();
+    let mut payload = LCM_POLL_HEADER.to_vec();
+    payload.extend(b"FWLCM_0_1_0\0");
+    assert_eq!(link.request_universal(), frame(&payload));
+    link.receive(&RUN).unwrap();
+    assert_eq!(link.request_universal(), DISABLED);
     assert!(size_of::<Link>() <= 4);
 }
 
 #[test]
 fn detect_external_mode_and_reprobe_after_fallback() {
     let mut link = Link::default();
-    let id = [
-        2, 15, 36, 101, 24, 80, 105, 110, 116, 86, 95, 48, 95, 49, 95, 48, 0, 73, 242, 3,
-    ];
-    assert_eq!(link.request(Board::PintV), id);
+    let id = UNIVERSAL_LCM_POLL_FRAME;
+    assert_eq!(link.request_universal(), id);
     link.receive(&RUN).unwrap().unwrap();
-    assert_eq!(link.request(Board::PintV), DISABLED);
+    assert_eq!(link.request_universal(), DISABLED);
     assert_eq!(link.receive(&DISABLED), Ok(None));
     assert_eq!(
-        link.request(Board::PintV),
+        link.request_universal(),
         VALUES_SETUP_SELECTIVE_REQUEST_FRAME
     );
     assert!(link.receive(&RUN).is_err());
-    assert!((0..50).any(|_| link.request(Board::PintV) == id));
+    assert!((0..50).any(|_| link.request_universal() == id));
     assert!(link.receive(&RUN).unwrap().is_some());
-    assert_eq!(link.request(Board::PintV), DISABLED);
+    assert_eq!(link.request_universal(), DISABLED);
 }
 
 #[test]
 fn no_reply_eventually_polls_vesc_and_rejects_late_replies() {
     let mut link = Link::default();
     assert!(link.receive(&RUN).is_err());
-    assert!((0..10).any(|_| link.request(Board::PintV) == VALUES_SETUP_SELECTIVE_REQUEST_FRAME));
+    assert!((0..10).any(|_| link.request_universal() == VALUES_SETUP_SELECTIVE_REQUEST_FRAME));
     let mut p = [0; 74];
     p[0] = COMM_GET_VALUES;
     p[9..13].copy_from_slice(&(-230i32).to_be_bytes());
@@ -327,11 +315,11 @@ fn low_pack_remains_visible_on_a_quiet_ride() {
 #[test]
 fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
     let mut link = Link::default();
-    let identity = link.request(Board::PintV);
+    let identity = link.request_universal();
     assert_ne!(identity, &VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_ne!(identity, &DISABLED);
     for _ in 0..2 {
-        assert_eq!(link.request(Board::PintV), identity);
+        assert_eq!(link.request_universal(), identity);
     }
 
     let mut values_payload = [0; 54];
@@ -340,7 +328,7 @@ fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
     let values_reply = frame(&values_payload);
     for slot in 0..49 {
         assert_eq!(
-            link.request(Board::PintV),
+            link.request_universal(),
             VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
             "fallback slot {slot}"
         );
@@ -350,7 +338,7 @@ fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
         assert_eq!(sample.source, Source::Vesc);
     }
 
-    assert_eq!(link.request(Board::PintV), identity);
+    assert_eq!(link.request_universal(), identity);
     let mut corrupt = RUN;
     corrupt[18] ^= 1;
     assert_eq!(link.receive(&corrupt), Err(Error::Frame));
@@ -358,10 +346,10 @@ fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
     assert_eq!(link.receive(&RUN), Err(Error::Unexpected));
 
     for _ in 0..3 {
-        assert_eq!(link.request(Board::PintV), DISABLED);
+        assert_eq!(link.request_universal(), DISABLED);
     }
     assert_eq!(
-        link.request(Board::PintV),
+        link.request_universal(),
         VALUES_SETUP_SELECTIVE_REQUEST_FRAME
     );
 }
@@ -460,7 +448,7 @@ fn values_setup_selective_roundtrip_and_link_battery_pct() {
     let mut link = Link::default();
     assert_eq!(link.last_vesc_battery_pct(), None);
     for _ in 0..4 {
-        let _ = link.request(Board::Atom);
+        let _ = link.request_universal();
     }
     assert!(link.receive(&frame(&riding)).unwrap().is_some());
     assert_eq!(link.last_vesc_battery_pct(), Percent::try_new(73));
@@ -470,7 +458,7 @@ fn values_setup_selective_roundtrip_and_link_battery_pct() {
     assert_eq!(link.last_vesc_battery_pct(), Percent::try_new(73));
 
     assert_eq!(
-        link.request(Board::Atom),
+        link.request_universal(),
         VALUES_SETUP_SELECTIVE_REQUEST_FRAME
     );
     let zero_pct = make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 600, 0, 0);
@@ -479,7 +467,7 @@ fn values_setup_selective_roundtrip_and_link_battery_pct() {
     assert_eq!(link.last_vesc_battery_pct(), Percent::try_new(0));
 
     assert_eq!(
-        link.request(Board::Atom),
+        link.request_universal(),
         VALUES_SETUP_SELECTIVE_REQUEST_FRAME
     );
     let full_pct = make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 840, 1000, 0);
@@ -487,7 +475,7 @@ fn values_setup_selective_roundtrip_and_link_battery_pct() {
     assert_eq!(link.last_vesc_battery_pct(), Some(Percent::MAX));
 
     assert_eq!(
-        link.request(Board::Atom),
+        link.request_universal(),
         VALUES_SETUP_SELECTIVE_REQUEST_FRAME
     );
     let bad_pct = make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 840, 1001, 0);
