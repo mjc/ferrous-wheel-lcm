@@ -847,7 +847,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 }
                 match offset {
                     GPIO_MODER => {
-                        let mask = swd_2bit_mask(port);
+                        let gpio_port = GpioPort::from_base(port).expect("decoded GPIO port");
+                        let mask = swd_2bit_mask(gpio_port);
                         if val32 & mask != expected_swd_moder(port) {
                             return fail_hook(
                                 uc,
@@ -870,7 +871,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         }
                     }
                     GPIO_OSPEEDR | GPIO_PUPDR => {
-                        if val32 & swd_2bit_mask(port) != 0 {
+                        let gpio_port = GpioPort::from_base(port).expect("decoded GPIO port");
+                        if val32 & swd_2bit_mask(gpio_port) != 0 {
                             return fail_hook(
                                 uc,
                                 format!(
@@ -885,7 +887,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         }
                     }
                     GPIO_OTYPER => {
-                        if val32 & swd_1bit_mask(port) != 0 {
+                        let gpio_port = GpioPort::from_base(port).expect("decoded GPIO port");
+                        if val32 & swd_1bit_mask(gpio_port) != 0 {
                             return fail_hook(
                                 uc,
                                 format!("SWD OTYPER field modified on port {port:#x}: {val32:#x}"),
@@ -896,7 +899,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         }
                     }
                     GPIO_AFRL => {
-                        if val32 & swd_afrl_mask(port) != 0 {
+                        let gpio_port = GpioPort::from_base(port).expect("decoded GPIO port");
+                        if val32 & swd_afrl_mask(gpio_port) != 0 {
                             return fail_hook(
                                 uc,
                                 format!("SWD AFRL field modified on port {port:#x}: {val32:#x}"),
@@ -904,7 +908,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         }
                     }
                     GPIO_AFRH => {
-                        if val32 & swd_afrh_mask(port) != 0 {
+                        let gpio_port = GpioPort::from_base(port).expect("decoded GPIO port");
+                        if val32 & swd_afrh_mask(gpio_port) != 0 {
                             return fail_hook(
                                 uc,
                                 format!("SWD AFRH field modified on port {port:#x}: {val32:#x}"),
@@ -914,8 +919,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     GPIO_BSRR => {
                         let set_mask = val32 & 0xffff;
                         let reset_mask = val32 >> 16;
-                        if set_mask & swd_1bit_mask(port) != 0
-                            || reset_mask & swd_1bit_mask(port) != 0
+                        let gpio_port = GpioPort::from_base(port).expect("decoded GPIO port");
+                        if set_mask & swd_1bit_mask(gpio_port) != 0
+                            || reset_mask & swd_1bit_mask(gpio_port) != 0
                         {
                             return fail_hook(
                                 uc,
@@ -1021,7 +1027,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         }
                     }
                     GPIO_BRR => {
-                        if val32 & swd_1bit_mask(port) != 0 {
+                        let gpio_port = GpioPort::from_base(port).expect("decoded GPIO port");
+                        if val32 & swd_1bit_mask(gpio_port) != 0 {
                             return fail_hook(
                                 uc,
                                 format!("SWD BRR modified on port {port:#x}: {val32:#x}"),

@@ -3,6 +3,7 @@
 use super::mmio::{read, write};
 pub use crate::regs::BaudDivider;
 use crate::regs::{USART1_BASE, usart1};
+use core::num::NonZeroU32;
 
 /// Result of a single non-blocking poll of `USART1_ISR`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,10 +93,8 @@ impl Uart1Ready {
         reason = "single-use bootloader helper avoids call overhead and keeps flash within budget"
     )]
     #[inline(always)]
-    pub fn drain_rx(&self, mut max_polls: u32) {
-        if max_polls == 0 {
-            return;
-        }
+    pub fn drain_rx(&self, max_polls: NonZeroU32) {
+        let mut max_polls = max_polls.get();
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
             reason = "atomic USART1 RX drain loop"

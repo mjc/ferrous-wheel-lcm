@@ -128,7 +128,11 @@ pub fn set_pins<const PORT: u32, const MASK: u32>() {
         assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
         assert!(MASK <= 0xffff, "BSRR set mask must only touch pins 0..=15");
         assert!(
-            crate::regs::is_swd_safe_1bit(PORT, MASK, 0),
+            match crate::regs::GpioPort::from_base(PORT) {
+                Some(port) =>
+                    crate::regs::is_swd_safe_1bit(port, crate::regs::RegisterUpdate::new(MASK, 0),),
+                None => false,
+            },
             "refusing to set protected SWD pin via GPIOx_BSRR"
         );
     }
@@ -143,7 +147,11 @@ pub fn reset_pins<const PORT: u32, const MASK: u32>() {
         assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
         assert!(MASK <= 0xffff, "BRR reset mask must only touch pins 0..=15");
         assert!(
-            crate::regs::is_swd_safe_1bit(PORT, MASK, 0),
+            match crate::regs::GpioPort::from_base(PORT) {
+                Some(port) =>
+                    crate::regs::is_swd_safe_1bit(port, crate::regs::RegisterUpdate::new(MASK, 0),),
+                None => false,
+            },
             "refusing to reset protected SWD pin via GPIOx_BRR"
         );
     }

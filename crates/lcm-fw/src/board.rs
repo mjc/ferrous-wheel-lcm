@@ -23,11 +23,11 @@ use crate::uart::{RxByte, UartIdle, UartPort};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, OutputPin};
 use hk32f030m::hal::{
-    adc::{Adc1, AdcChannel, mv_to_counts},
+    adc::{Adc1, AdcChannel, Millivolts, mv_to_counts},
     gpio::{self, Input, Output},
     iwdg::Watchdog,
     system,
-    tim1::Pwm977Hz,
+    tim1::{DutyPercent, Pwm977Hz},
     time::MillisecondTick,
     usart::{RxPoll, Uart1Ready},
 };
@@ -158,7 +158,7 @@ pub fn set_headlights(pwm: &Pwm977Hz, level: Headlight) {
     } else {
         0
     };
-    pwm.set_percent(duty);
+    pwm.set_percent(DutyPercent::clamped(duty));
 }
 
 /// The status bar uses the same guarded `PD4` output in the app and bootloader.
@@ -197,7 +197,7 @@ impl UartPort for Uart1Port {
 /// Also used for ADV2 BMS `PD2` (`CHG_IN`), which reads `>= 2.5 V` unplugged
 /// and `< 2.5 V` while charging; boards without that pull-up sit near `0 V`
 /// unplugged and never self-latch active-low charge detection.
-const FOOTPAD_THRESHOLD_COUNTS: u16 = mv_to_counts(2_500);
+const FOOTPAD_THRESHOLD_COUNTS: u16 = mv_to_counts(Millivolts::new(2_500));
 
 /// Decoded analog input readings from `ADC1` (`PC4`, `PD3`, `PD2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

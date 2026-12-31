@@ -1,4 +1,5 @@
 use super::*;
+use core::num::NonZeroU32;
 
 #[test]
 fn gpio_pin_builders_match_register_layout() {
@@ -116,33 +117,62 @@ fn register_bit_constants_match_datasheet() {
 
 #[test]
 fn swd_guards_reject_protected_pins_and_allow_all_others() {
-    for port in [GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE] {
-        assert!(is_valid_gpio_port(port));
+    for (base, port) in [
+        (GPIOA_BASE, GpioPort::A),
+        (GPIOB_BASE, GpioPort::B),
+        (GPIOC_BASE, GpioPort::C),
+        (GPIOD_BASE, GpioPort::D),
+    ] {
+        assert!(is_valid_gpio_port(base));
         for pin_idx in 0..16 {
             let pin = GpioPin::new(pin_idx);
             let is_swd = matches!(
-                (port, pin_idx),
+                (base, pin_idx),
                 (GPIOB_BASE | GPIOD_BASE, 5) | (GPIOA_BASE, 13 | 14)
             );
-            assert_eq!(is_swd_safe_2bit(port, pin.mode_mask(), 0), !is_swd);
             assert_eq!(
-                is_swd_safe_2bit(port, 0, pin.mode(PinMode::Output)),
+                is_swd_safe_2bit(port, RegisterUpdate::new(pin.mode_mask(), 0)),
                 !is_swd
             );
-            assert_eq!(is_swd_safe_1bit(port, pin.bit(), 0), !is_swd);
-            assert_eq!(is_swd_safe_1bit(port, 0, pin.bit()), !is_swd);
+            assert_eq!(
+                is_swd_safe_2bit(
+                    port,
+                    RegisterUpdate::new(pin.mode_mask(), pin.mode(PinMode::Output))
+                ),
+                !is_swd
+            );
+            assert_eq!(
+                is_swd_safe_1bit(port, RegisterUpdate::new(pin.bit(), 0)),
+                !is_swd
+            );
+            assert_eq!(
+                is_swd_safe_1bit(port, RegisterUpdate::new(pin.bit(), pin.bit())),
+                !is_swd
+            );
             assert_eq!(is_swd_safe_bsrr(port, pin.bit()), !is_swd);
             assert_eq!(is_swd_safe_bsrr(port, pin.bit() << 16), !is_swd);
             if pin_idx < 8 {
-                assert_eq!(is_swd_safe_afrl(port, pin.afr_mask(), 0), !is_swd);
                 assert_eq!(
-                    is_swd_safe_afrl(port, 0, pin.afr(AlternateFunction::Af1)),
+                    is_swd_safe_afrl(port, RegisterUpdate::new(pin.afr_mask(), 0)),
+                    !is_swd
+                );
+                assert_eq!(
+                    is_swd_safe_afrl(
+                        port,
+                        RegisterUpdate::new(pin.afr_mask(), pin.afr(AlternateFunction::Af1))
+                    ),
                     !is_swd
                 );
             } else {
-                assert_eq!(is_swd_safe_afrh(port, pin.afr_mask(), 0), !is_swd);
                 assert_eq!(
-                    is_swd_safe_afrh(port, 0, pin.afr(AlternateFunction::Af1)),
+                    is_swd_safe_afrh(port, RegisterUpdate::new(pin.afr_mask(), 0)),
+                    !is_swd
+                );
+                assert_eq!(
+                    is_swd_safe_afrh(
+                        port,
+                        RegisterUpdate::new(pin.afr_mask(), pin.afr(AlternateFunction::Af1))
+                    ),
                     !is_swd
                 );
             }
@@ -150,20 +180,15 @@ fn swd_guards_reject_protected_pins_and_allow_all_others() {
     }
     assert!(!is_valid_gpio_port(GPIO_END));
     for bad_port in [0, GPIO_END, GPIOA_BASE + 4, GPIOD_BASE + 0x400] {
-        assert!(!is_swd_safe_2bit(bad_port, 0, 0));
-        assert!(!is_swd_safe_1bit(bad_port, 0, 0));
-        assert!(!is_swd_safe_afrl(bad_port, 0, 0));
-        assert!(!is_swd_safe_afrh(bad_port, 0, 0));
-        assert!(!is_swd_safe_bsrr(bad_port, 0));
-        assert!(!is_swd_safe_bsrr(bad_port, 1));
+        assert!(GpioPort::from_base(bad_port).is_none());
     }
     // Combined set + reset halves must reject protected pins in either half.
-    assert!(!is_swd_safe_bsrr(GPIOB_BASE, 1 | (1 << 21)));
-    assert!(!is_swd_safe_bsrr(GPIOD_BASE, (1 << 4) | (1 << 21)));
-    assert!(!is_swd_safe_bsrr(GPIOA_BASE, 1 | (1 << 29)));
-    assert!(!is_swd_safe_bsrr(GPIOA_BASE, 1 | (1 << 30)));
-    assert!(is_swd_safe_bsrr(GPIOB_BASE, (1 << 4) | (1 << 20)));
-    assert!(is_swd_safe_bsrr(GPIOC_BASE, 0xffff_ffff));
+    assert!(!is_swd_safe_bsrr(GpioPort::B, 1 | (1 << 21)));
+    assert!(!is_swd_safe_bsrr(GpioPort::D, (1 << 4) | (1 << 21)));
+    assert!(!is_swd_safe_bsrr(GpioPort::A, 1 | (1 << 29)));
+    assert!(!is_swd_safe_bsrr(GpioPort::A, 1 | (1 << 30)));
+    assert!(is_swd_safe_bsrr(GpioPort::B, (1 << 4) | (1 << 20)));
+    assert!(is_swd_safe_bsrr(GpioPort::C, 0xffff_ffff));
 }
 
 #[test]
@@ -185,18 +210,26 @@ fn validated_peripheral_configs_match_hardware_equations() {
     assert_eq!(IwdgReload::try_new(0x0fff).map(IwdgReload::raw), Some(4095));
     assert_eq!(IwdgReload::try_new(0x1000), None);
 
-    assert_eq!(BaudDivider::from_pclk(32_000_000, 115_200).raw(), 278);
-    assert_eq!(BaudDivider::try_from_pclk(32_000_000, 0), None);
-    assert_eq!(BaudDivider::try_from_pclk(32_000_000, 3_000_000), None);
-    assert_eq!(BaudDivider::try_from_pclk(32_000_000, 100), None);
-
-    assert_eq!(SysTickReload::from_hz(32_000_000, 1_000).raw(), 31_999);
-    assert_eq!(SysTickReload::try_from_hz(32_000_000, 0), None);
-    assert_eq!(SysTickReload::try_from_hz(32_000_000, 32_000_000), None);
-    assert_eq!(SysTickReload::try_from_hz(32_000_000, 1), None);
-    assert_eq!(SysTickReload::try_from_hz(10, 3), None);
+    let baud = |value| NonZeroU32::new(value).unwrap();
+    assert_eq!(BaudDivider::from_pclk(32_000_000, baud(115_200)).raw(), 278);
     assert_eq!(
-        SysTickReload::try_from_hz(10, 2).map(SysTickReload::raw),
+        BaudDivider::try_from_pclk(32_000_000, baud(3_000_000)),
+        None
+    );
+    assert_eq!(BaudDivider::try_from_pclk(32_000_000, baud(100)), None);
+
+    assert_eq!(
+        SysTickReload::from_hz(32_000_000, baud(1_000)).raw(),
+        31_999
+    );
+    assert_eq!(
+        SysTickReload::try_from_hz(32_000_000, baud(32_000_000)),
+        None
+    );
+    assert_eq!(SysTickReload::try_from_hz(32_000_000, baud(1)), None);
+    assert_eq!(SysTickReload::try_from_hz(10, baud(3)), None);
+    assert_eq!(
+        SysTickReload::try_from_hz(10, baud(2)).map(SysTickReload::raw),
         Some(4)
     );
 }
@@ -226,12 +259,18 @@ fn register_update_enforces_field_bounds_and_disjoint_merges() {
     assert!(!first.is_empty());
     assert_eq!((first.clear(), first.set()), (0x00c0, 0x0040));
 
-    let merged = first.merge(0x0300, 0x0200);
+    let merged = first.merge(RegisterUpdate::new(0x0300, 0x0200));
     assert_eq!((merged.clear(), merged.set()), (0x03c0, 0x0240));
 
-    assert_eq!(first.try_merge(0x00c0, 0x0080), None);
-    assert_eq!(first.try_merge(0x0080, 0x0080), None);
-    assert_eq!(first.try_merge(0x0300, 0x0400), None);
+    assert_eq!(
+        first.try_merge(RegisterUpdate::try_new(0x00c0, 0x0080).unwrap()),
+        None
+    );
+    assert_eq!(
+        first.try_merge(RegisterUpdate::try_new(0x0080, 0x0080).unwrap()),
+        None
+    );
+    assert_eq!(RegisterUpdate::try_new(0x0300, 0x0400), None);
 }
 
 #[test]

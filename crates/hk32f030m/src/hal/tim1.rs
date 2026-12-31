@@ -82,6 +82,37 @@ impl<const PSC: u16, const ARR: u16> Pwm<PSC, ARR> {
     }
 }
 
+/// Validated PWM duty percentage (`0..=100`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DutyPercent(u8);
+
+impl DutyPercent {
+    /// Fully active duty percentage.
+    pub const MAX: Self = Self(100);
+
+    /// Construct a validated duty percentage.
+    #[must_use]
+    pub const fn try_new(value: u8) -> Option<Self> {
+        if value <= 100 {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    /// Clamp an external percentage at its input boundary.
+    #[must_use]
+    pub const fn clamped(value: u8) -> Self {
+        Self(if value <= 100 { value } else { 100 })
+    }
+
+    /// Raw validated percentage.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
 impl Pwm977Hz {
     /// Configure `TIM1_CH2N` (`PB4 AF3`) for 976.5625 Hz inverted PWM at
     /// 32 MHz `PCLK` with output fully inactive (`CCR2 = 1024`).
@@ -91,14 +122,14 @@ impl Pwm977Hz {
         Self::init()
     }
 
-    /// Write `TIM1_CCR2` for a `0..=100` percentage using division-free
-    /// inverted scaling (`0` -> `1024` off, `100` -> `0` full on, clamped).
+    /// Write `TIM1_CCR2` for a validated percentage using division-free
+    /// inverted scaling (`0` -> `1024` off, `100` -> `0` full on).
     ///
     /// Uses `(pct * 2622) >> 8`, which hits exact quartile points
     /// (`0`, `256`, `512`, `768`, `1024`).
     #[inline]
-    pub fn set_percent(&self, duty_pct: u8) {
-        let pct = duty_pct.min(100);
+    pub fn set_percent(&self, duty_pct: DutyPercent) {
+        let pct = duty_pct.get();
         let active = (widen_u8_to_u32(pct) * 2_622) >> 8;
         // SAFETY: `TIM1_CCR2` is a valid compare register permitted in apps.
         unsafe {

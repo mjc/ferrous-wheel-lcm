@@ -1,6 +1,8 @@
 //! HK32F030M `IWDG`, `TIM1`, `USART1`, and `SysTick` register definitions and
 //! validated configuration newtypes.
 
+use core::num::NonZeroU32;
+
 /// Base address of the ADC1 peripheral (`0x4001_2400`).
 pub const ADC1_BASE: u32 = 0x4001_2400;
 
@@ -272,24 +274,21 @@ impl BaudDivider {
     ///
     /// # Panics
     ///
-    /// Panics if `baud == 0` or the rounded divider falls outside `16..=65535`.
+    /// Panics if the rounded divider falls outside `16..=65535`.
     #[must_use]
     #[expect(
         clippy::expect_used,
         reason = "panicking const constructor complements fallible try_from_pclk"
     )]
-    pub const fn from_pclk(pclk_hz: u32, baud: u32) -> Self {
+    pub const fn from_pclk(pclk_hz: u32, baud: NonZeroU32) -> Self {
         Self::try_from_pclk(pclk_hz, baud).expect("USART baud divider out of 16..=65535 range")
     }
 
     /// Fallible rounded `USART1_BRR` calculation for `(pclk_hz, baud)`.
     #[must_use]
-    pub const fn try_from_pclk(pclk_hz: u32, baud: u32) -> Option<Self> {
-        if baud == 0 {
-            return None;
-        }
+    pub const fn try_from_pclk(pclk_hz: u32, baud: NonZeroU32) -> Option<Self> {
         let pclk = widen_u32_to_u64(pclk_hz);
-        let baud_u64 = widen_u32_to_u64(baud);
+        let baud_u64 = widen_u32_to_u64(baud.get());
         let rounded = (pclk + (baud_u64 / 2)) / baud_u64;
         if rounded < widen_u16_to_u64(Self::MIN) || rounded > widen_u16_to_u64(u16::MAX) {
             return None;
@@ -331,25 +330,26 @@ impl SysTickReload {
     ///
     /// # Panics
     ///
-    /// Panics if `tick_hz == 0`, `sysclk_hz` is not evenly divisible by
+    /// Panics if `sysclk_hz` is not evenly divisible by
     /// `tick_hz`, `sysclk_hz < 2 * tick_hz`, or the reload exceeds 24 bits.
     #[must_use]
     #[expect(
         clippy::expect_used,
         reason = "panicking const constructor complements fallible try_from_hz"
     )]
-    pub const fn from_hz(sysclk_hz: u32, tick_hz: u32) -> Self {
+    pub const fn from_hz(sysclk_hz: u32, tick_hz: NonZeroU32) -> Self {
         Self::try_from_hz(sysclk_hz, tick_hz)
             .expect("SysTick reload invalid (check non-zero exact divisor and 24-bit range)")
     }
 
     /// Fallible exact `SYST_RVR` calculation for `(sysclk_hz, tick_hz)`.
     ///
-    /// Returns `None` if `tick_hz == 0`, `sysclk_hz` is not evenly divisible
+    /// Returns `None` if `sysclk_hz` is not evenly divisible
     /// by `tick_hz`, `sysclk_hz / tick_hz < 2`, or the reload exceeds 24 bits.
     #[must_use]
-    pub const fn try_from_hz(sysclk_hz: u32, tick_hz: u32) -> Option<Self> {
-        if tick_hz == 0 || !sysclk_hz.is_multiple_of(tick_hz) {
+    pub const fn try_from_hz(sysclk_hz: u32, tick_hz: NonZeroU32) -> Option<Self> {
+        let tick_hz = tick_hz.get();
+        if !sysclk_hz.is_multiple_of(tick_hz) {
             return None;
         }
         let ticks = sysclk_hz / tick_hz;

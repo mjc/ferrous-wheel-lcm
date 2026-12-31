@@ -151,13 +151,91 @@ impl MainFlashPage {
     }
 }
 
+/// Validated non-empty half-open `u32` address range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NonEmptyRange32 {
+    start: u32,
+    end: u32,
+}
+
+impl NonEmptyRange32 {
+    /// Validate a non-empty half-open range.
+    #[must_use]
+    pub const fn try_new(start: u32, end: u32) -> Option<Self> {
+        if start < end {
+            Some(Self { start, end })
+        } else {
+            None
+        }
+    }
+
+    /// Whether two known non-empty ranges overlap.
+    #[inline]
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && self.end > other.start
+    }
+}
+
+/// Validated non-empty half-open `u64` address range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NonEmptyRange64 {
+    start: u64,
+    end: u64,
+}
+
+impl NonEmptyRange64 {
+    /// Validate a non-empty half-open range.
+    #[must_use]
+    pub const fn try_new(start: u64, end: u64) -> Option<Self> {
+        if start < end {
+            Some(Self { start, end })
+        } else {
+            None
+        }
+    }
+
+    /// Start of the half-open interval.
+    #[must_use]
+    pub const fn start(self) -> u64 {
+        self.start
+    }
+
+    /// Exclusive end of the half-open interval.
+    #[must_use]
+    pub const fn end(self) -> u64 {
+        self.end
+    }
+
+    /// Whether two known non-empty ranges overlap.
+    #[inline]
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && self.end > other.start
+    }
+}
+
+const fn fixed_range64(start: u32, end: u32) -> NonEmptyRange64 {
+    assert!(start < end);
+    NonEmptyRange64 {
+        start: widen_u32(start),
+        end: widen_u32(end),
+    }
+}
+
 /// Half-open interval overlap check for `u32` address ranges.
 ///
 /// Empty or reversed ranges (`start >= end`) never overlap any range.
 #[inline]
 #[must_use]
 pub const fn overlaps_u32(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
-    a_start < a_end && b_start < b_end && a_start < b_end && a_end > b_start
+    match (
+        NonEmptyRange32::try_new(a_start, a_end),
+        NonEmptyRange32::try_new(b_start, b_end),
+    ) {
+        (Some(a), Some(b)) => a.overlaps(b),
+        (None, _) | (_, None) => false,
+    }
 }
 
 /// Half-open interval overlap check for `u64` address ranges.
@@ -166,7 +244,13 @@ pub const fn overlaps_u32(a_start: u32, a_end: u32, b_start: u32, b_end: u32) ->
 #[inline]
 #[must_use]
 pub const fn overlaps_u64(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
-    a_start < a_end && b_start < b_end && a_start < b_end && a_end > b_start
+    match (
+        NonEmptyRange64::try_new(a_start, a_end),
+        NonEmptyRange64::try_new(b_start, b_end),
+    ) {
+        (Some(a), Some(b)) => a.overlaps(b),
+        (None, _) | (_, None) => false,
+    }
 }
 
 /// Coarse region classification for `HK32F030MF4P6` address ranges.
@@ -218,32 +302,22 @@ const fn widen_u32(value: u32) -> u64 {
 /// Empty or reversed ranges (`start >= end`) fail closed as [`MemoryArea::OutsideFlash`].
 #[must_use]
 pub const fn classify_range(start: u64, end: u64) -> MemoryArea {
-    if start >= end {
+    let Some(range) = NonEmptyRange64::try_new(start, end) else {
         return MemoryArea::OutsideFlash;
-    }
-    if overlaps_u64(
-        start,
-        end,
-        widen_u32(OPT_BYTES_BASE),
-        widen_u32(OPT_BYTES_WORD_END),
-    ) {
+    };
+    if range.overlaps(fixed_range64(OPT_BYTES_BASE, OPT_BYTES_WORD_END)) {
         return MemoryArea::OptionBytes;
     }
-    if overlaps_u64(
-        start,
-        end,
-        widen_u32(SYSTEM_MEM_START),
-        widen_u32(SYSTEM_MEM_END),
-    ) {
+    if range.overlaps(fixed_range64(SYSTEM_MEM_START, SYSTEM_MEM_END)) {
         return MemoryArea::SystemMemory;
     }
-    if overlaps_u64(start, end, widen_u32(EEPROM_START), widen_u32(EEPROM_END)) {
+    if range.overlaps(fixed_range64(EEPROM_START, EEPROM_END)) {
         return MemoryArea::Eeprom;
     }
-    if end > widen_u32(PERIPH_START) {
+    if range.end() > widen_u32(PERIPH_START) {
         return MemoryArea::Peripherals;
     }
-    if start >= widen_u32(FLASH_BASE) && end <= widen_u32(FLASH_END) {
+    if range.start() >= widen_u32(FLASH_BASE) && range.end() <= widen_u32(FLASH_END) {
         return MemoryArea::MainFlash;
     }
     MemoryArea::OutsideFlash

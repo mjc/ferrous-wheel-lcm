@@ -218,31 +218,36 @@ proptest! {
     ) {
         let valid = model_valid_port(port);
         prop_assert_eq!(is_valid_gpio_port(port), valid);
-        prop_assert_eq!(swd_2bit_mask(port), model_swd_2bit(port));
-        prop_assert_eq!(swd_1bit_mask(port), model_swd_1bit(port));
-        prop_assert_eq!(swd_afrl_mask(port), model_swd_afrl(port));
-        prop_assert_eq!(swd_afrh_mask(port), model_swd_afrh(port));
-
-        prop_assert_eq!(
-            is_swd_safe_2bit(port, clear, set),
-            valid && ((clear | set) & model_swd_2bit(port)) == 0
-        );
-        prop_assert_eq!(
-            is_swd_safe_1bit(port, clear, set),
-            valid && ((clear | set) & model_swd_1bit(port)) == 0
-        );
-        prop_assert_eq!(
-            is_swd_safe_afrl(port, clear, set),
-            valid && ((clear | set) & model_swd_afrl(port)) == 0
-        );
-        prop_assert_eq!(
-            is_swd_safe_afrh(port, clear, set),
-            valid && ((clear | set) & model_swd_afrh(port)) == 0
-        );
-        prop_assert_eq!(
-            is_swd_safe_bsrr(port, bsrr),
-            is_swd_safe_1bit(port, bsrr & 0xffff, bsrr >> 16)
-        );
+        let typed_port = GpioPort::from_base(port);
+        prop_assert_eq!(typed_port.is_some(), valid);
+        if let Some(typed_port) = typed_port {
+            prop_assert_eq!(swd_2bit_mask(typed_port), model_swd_2bit(port));
+            prop_assert_eq!(swd_1bit_mask(typed_port), model_swd_1bit(port));
+            prop_assert_eq!(swd_afrl_mask(typed_port), model_swd_afrl(port));
+            prop_assert_eq!(swd_afrh_mask(typed_port), model_swd_afrh(port));
+            if let Some(update) = RegisterUpdate::try_new(clear, set) {
+                prop_assert_eq!(
+                    is_swd_safe_2bit(typed_port, update),
+                    ((clear | set) & model_swd_2bit(port)) == 0
+                );
+                prop_assert_eq!(
+                    is_swd_safe_1bit(typed_port, update),
+                    ((clear | set) & model_swd_1bit(port)) == 0
+                );
+                prop_assert_eq!(
+                    is_swd_safe_afrl(typed_port, update),
+                    ((clear | set) & model_swd_afrl(port)) == 0
+                );
+                prop_assert_eq!(
+                    is_swd_safe_afrh(typed_port, update),
+                    ((clear | set) & model_swd_afrh(port)) == 0
+                );
+            }
+            prop_assert_eq!(
+                is_swd_safe_bsrr(typed_port, bsrr),
+                (((bsrr & 0xffff) | (bsrr >> 16)) & model_swd_1bit(port)) == 0
+            );
+        }
     }
 
     #[test]
@@ -258,10 +263,10 @@ proptest! {
         if let Some(u1) = maybe_u1 {
             prop_assert_eq!((u1.clear(), u1.set()), (c1, s1_raw));
             prop_assert_eq!(u1.is_empty(), c1 == 0 && s1_raw == 0);
-            prop_assert_eq!(
-                u1.try_merge(c2, s2_raw).is_some(),
-                s2_raw & !c2 == 0 && c1 & c2 == 0
-            );
+            let second = RegisterUpdate::try_new(c2, s2_raw);
+            if let Some(second) = second {
+                prop_assert_eq!(u1.try_merge(second).is_some(), c1 & c2 == 0);
+            }
         }
 
         let s1 = s1_raw & c1;
@@ -269,15 +274,15 @@ proptest! {
         let u1 = RegisterUpdate::new(c1, s1);
         let u2 = RegisterUpdate::new(c2, s2);
         if c1 & c2 == 0 {
-            let m12 = u1.try_merge(c2, s2).unwrap();
-            let m21 = u2.try_merge(c1, s1).unwrap();
+            let m12 = u1.try_merge(u2).unwrap();
+            let m21 = u2.try_merge(u1).unwrap();
             prop_assert_eq!(m12, m21);
             prop_assert_eq!(
                 apply_update(reg, m12.clear(), m12.set()),
                 apply_update(apply_update(reg, c1, s1), c2, s2)
             );
         } else {
-            prop_assert_eq!(u1.try_merge(c2, s2), None);
+            prop_assert_eq!(u1.try_merge(u2), None);
         }
     }
 
@@ -311,7 +316,9 @@ proptest! {
                 None
             }
         };
-        let actual = BaudDivider::try_from_pclk(pclk, baud).map(BaudDivider::raw);
+        let actual = core::num::NonZeroU32::new(baud)
+            .and_then(|baud| BaudDivider::try_from_pclk(pclk, baud))
+            .map(BaudDivider::raw);
         prop_assert_eq!(actual, expected);
         if let Some(div) = actual {
             prop_assert!((u32::from(BaudDivider::MIN)..=u32::from(u16::MAX)).contains(&div));
@@ -333,7 +340,9 @@ proptest! {
                 None
             }
         };
-        let actual = SysTickReload::try_from_hz(sysclk, tick).map(SysTickReload::raw);
+        let actual = core::num::NonZeroU32::new(tick)
+            .and_then(|tick| SysTickReload::try_from_hz(sysclk, tick))
+            .map(SysTickReload::raw);
         prop_assert_eq!(actual, expected);
         if let Some(r) = actual {
             prop_assert!((1..=SysTickReload::MAX).contains(&r));
@@ -347,6 +356,7 @@ proptest! {
             .prop_flat_map(|ticks| (Just(ticks), 1..=(u32::MAX / ticks))),
     ) {
         let sysclk_hz = ticks * tick_hz;
+        let tick_hz = core::num::NonZeroU32::new(tick_hz).unwrap();
         let reload = SysTickReload::try_from_hz(sysclk_hz, tick_hz)
             .expect("exact in-range multiple must be accepted");
         prop_assert_eq!(reload.raw(), ticks - 1);

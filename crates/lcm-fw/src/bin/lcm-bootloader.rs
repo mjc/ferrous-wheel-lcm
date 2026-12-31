@@ -30,8 +30,8 @@ mod target {
     use hk32f030m::regs::{
         AlternateFunction, BaudDivider, GPIO_AFRL, GPIO_LCKR, GPIO_LCKR_ALL_PINS,
         GPIO_LCKR_LOCK_KEY, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE,
-        GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, OutputSpeed, OutputType, Pin, PinMode, PortConfig,
-        Pull, RCC_BASE, RegisterUpdate, SysTickReload, USART1_BASE, is_swd_safe_1bit,
+        GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, GpioPort, OutputSpeed, OutputType, Pin, PinMode,
+        PortConfig, Pull, RCC_BASE, RegisterUpdate, SysTickReload, USART1_BASE, is_swd_safe_1bit,
         is_swd_safe_2bit, is_swd_safe_afrl, rcc, usart1,
     };
     use lcm_fw::board::{StatusLed, TX_TIMEOUT_MS, status_bar, wait_for_wake};
@@ -52,7 +52,7 @@ mod target {
     const RELEASE_WAIT_MS: u32 = 10 << 10;
     const CLOCK_WAIT_LIMIT: u32 = 1 << 16;
     const RX_TIMEOUT_MS: u32 = 150;
-    const MAX_DRAIN_POLLS: u32 = 64;
+    const MAX_DRAIN_POLLS: core::num::NonZeroU32 = nonzero_u32(64);
     const CONFIRM_COUNT: u32 = 3;
     // 12 ticks without pre-clearing SysTick COUNTFLAG guarantees >= 10 ms between confirmations.
     const CONFIRM_GAP_TICKS: u32 = 12;
@@ -61,6 +61,17 @@ mod target {
     const DATA_OFFSET: usize = 13;
     const APP_CODE_OFFSET_U32: u32 = 8;
     const MIN_APP_LEN_U32: u32 = APP_CODE_OFFSET_U32 + 2;
+
+    #[expect(
+        clippy::panic,
+        reason = "non-zero frequency constants are compile-time checked"
+    )]
+    const fn nonzero_u32(value: u32) -> core::num::NonZeroU32 {
+        match core::num::NonZeroU32::new(value) {
+            Some(value) => value,
+            None => panic!("frequency and poll-budget constants must be nonzero"),
+        }
+    }
     const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
     const AF1: AlternateFunction = AlternateFunction::Af1;
     const AF3: AlternateFunction = AlternateFunction::Af3;
@@ -113,8 +124,13 @@ mod target {
     /// - `meta[5:2]`: register offset (`0x00..=0x3c`, aligned to 4) -> `meta & 0x3c`
     /// - `meta[1:0]`: byte lane (`0..=3`) -> `shift = (meta & 3) << 3`
     const fn gpio_rmw_op(port_idx: u8, reg_off: u32, lane: u8, update: RegisterUpdate) -> [u8; 3] {
-        let port = GPIOA_BASE + (u32::from_le_bytes([port_idx, 0, 0, 0]) << 10);
-        assert!(port_idx < 4);
+        let port = match port_idx {
+            0 => GpioPort::A,
+            1 => GpioPort::B,
+            2 => GpioPort::C,
+            3 => GpioPort::D,
+            _ => panic!("invalid port index"),
+        };
         assert!(reg_off <= 0x3c && reg_off.is_multiple_of(4));
         assert!(lane < 4);
         let clear_bytes = update.clear().to_le_bytes();
@@ -131,14 +147,14 @@ mod target {
         let shift = u32::from_le_bytes([lane, 0, 0, 0]) << 3;
         let clear32 = u32::from_le_bytes([clear, 0, 0, 0]) << shift;
         let set32 = u32::from_le_bytes([set, 0, 0, 0]) << shift;
-        assert!(set32 & !clear32 == 0);
+        let lane_update = RegisterUpdate::new(clear32, set32);
         #[expect(clippy::panic, reason = "compile-time const table builder check")]
         match reg_off {
             GPIO_MODER | GPIO_OSPEEDR | GPIO_PUPDR => {
-                assert!(is_swd_safe_2bit(port, clear32, set32))
+                assert!(is_swd_safe_2bit(port, lane_update))
             }
-            GPIO_OTYPER => assert!(is_swd_safe_1bit(port, clear32, set32)),
-            GPIO_AFRL => assert!(is_swd_safe_afrl(port, clear32, set32)),
+            GPIO_OTYPER => assert!(is_swd_safe_1bit(port, lane_update)),
+            GPIO_AFRL => assert!(is_swd_safe_afrl(port, lane_update)),
             _ => panic!("unsupported GPIO RMW register offset"),
         }
         let reg_u8 = reg_off.to_le_bytes()[0];
@@ -956,8 +972,8 @@ mod target {
     const SYST_CSR: u32 = 0xe000_e010;
     const SYST_RVR: u32 = 0xe000_e014;
     const SYST_CVR: u32 = 0xe000_e018;
-    const SYST_RELOAD_1KHZ: u32 = SysTickReload::from_hz(32_000_000, 1_000).raw();
-    const USART1_BRR_115200: u32 = BaudDivider::from_pclk(32_000_000, 115_200).raw();
+    const SYST_RELOAD_1KHZ: u32 = SysTickReload::from_hz(32_000_000, nonzero_u32(1_000)).raw();
+    const USART1_BRR_115200: u32 = BaudDivider::from_pclk(32_000_000, nonzero_u32(115_200)).raw();
 
     #[inline(always)]
     fn lock_ports() -> bool {

@@ -35,8 +35,8 @@ use hk32f030m::regs::{
 use hk32f030m::regs::{GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE};
 
 use hk32f030m::regs::{
-    adc1, flash, iwdg, rcc, swd_1bit_mask, swd_2bit_mask, swd_afrh_mask, swd_afrl_mask, tim1,
-    usart1,
+    GpioPort, adc1, flash, iwdg, rcc, swd_1bit_mask, swd_2bit_mask, swd_afrh_mask, swd_afrl_mask,
+    tim1, usart1,
 };
 
 use lcm_protocol::ImageVersion;

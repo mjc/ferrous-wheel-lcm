@@ -433,80 +433,76 @@ pub const fn is_valid_gpio_port(port: u32) -> bool {
 
 /// Protected SWD 2-bit field mask (`MODER`/`OSPEEDR`/`PUPDR`) for `port`.
 #[must_use]
-pub const fn swd_2bit_mask(port: u32) -> u32 {
+pub const fn swd_2bit_mask(port: GpioPort) -> u32 {
     match port {
-        GPIOA_BASE => SWD_MOD_MASK,
-        GPIOB_BASE | GPIOD_BASE => HK32_SWD_MOD_MASK,
-        _ => 0,
+        GpioPort::A => SWD_MOD_MASK,
+        GpioPort::B | GpioPort::D => HK32_SWD_MOD_MASK,
+        GpioPort::C => 0,
     }
 }
 
 /// Protected SWD low-half 1-bit pin mask (`OTYPER`, `BRR`, and set-only half of `BSRR`).
 #[must_use]
-pub const fn swd_1bit_mask(port: u32) -> u32 {
+pub const fn swd_1bit_mask(port: GpioPort) -> u32 {
     match port {
-        GPIOA_BASE => SWD_OTYPE_MASK,
-        GPIOB_BASE | GPIOD_BASE => HK32_SWD_OTYPE_MASK,
-        _ => 0,
+        GpioPort::A => SWD_OTYPE_MASK,
+        GpioPort::B | GpioPort::D => HK32_SWD_OTYPE_MASK,
+        GpioPort::C => 0,
     }
 }
 
 /// Protected SWD 4-bit field mask in `AFRL` (`PB5`/`PD5`).
 #[must_use]
-pub const fn swd_afrl_mask(port: u32) -> u32 {
+pub const fn swd_afrl_mask(port: GpioPort) -> u32 {
     match port {
-        GPIOB_BASE | GPIOD_BASE => HK32_SWD_AFRL_MASK,
-        _ => 0,
+        GpioPort::B | GpioPort::D => HK32_SWD_AFRL_MASK,
+        GpioPort::A | GpioPort::C => 0,
     }
 }
 
 /// Protected SWD 4-bit field mask in `AFRH` (`PA13`/`PA14`).
 #[must_use]
-pub const fn swd_afrh_mask(port: u32) -> u32 {
+pub const fn swd_afrh_mask(port: GpioPort) -> u32 {
     match port {
-        GPIOA_BASE => SWD_AFRH_MASK,
-        _ => 0,
+        GpioPort::A => SWD_AFRH_MASK,
+        GpioPort::B | GpioPort::C | GpioPort::D => 0,
     }
 }
 
-/// Returns `true` if `port` is valid and `(clear, set)` leaves protected SWD pins untouched in a 2-bit GPIO register.
+/// Returns `true` if this validated update leaves protected SWD pins untouched in a 2-bit GPIO register.
 #[must_use]
-pub const fn is_swd_safe_2bit(port: u32, clear: u32, set: u32) -> bool {
-    is_valid_gpio_port(port) && ((clear | set) & swd_2bit_mask(port)) == 0
+pub const fn is_swd_safe_2bit(port: GpioPort, update: RegisterUpdate) -> bool {
+    ((update.clear() | update.set()) & swd_2bit_mask(port)) == 0
 }
 
-/// Returns `true` if `port` is valid and `(clear, set)` leaves protected SWD pins untouched in a
+/// Returns `true` if this validated update leaves protected SWD pins untouched in a
 /// low-half 1-bit GPIO register (`OTYPER`, `BRR`, or the `0..=15` set half of `BSRR`).
 ///
 /// For full 32-bit `GPIOx_BSRR` writes covering both set (`0..=15`) and reset
 /// (`16..=31`) halves, use [`is_swd_safe_bsrr`].
 #[must_use]
-pub const fn is_swd_safe_1bit(port: u32, clear: u32, set: u32) -> bool {
-    is_valid_gpio_port(port) && ((clear | set) & swd_1bit_mask(port)) == 0
+pub const fn is_swd_safe_1bit(port: GpioPort, update: RegisterUpdate) -> bool {
+    ((update.clear() | update.set()) & swd_1bit_mask(port)) == 0
 }
 
-/// Returns `true` if `port` is a valid HK32F030M GPIO base (`GPIOA..=GPIOD`)
-/// and a full 32-bit `GPIOx_BSRR` write leaves protected SWD pins untouched in
+/// Returns `true` if a full 32-bit `GPIOx_BSRR` write leaves protected SWD pins untouched in
 /// both the set half (`bits 0..=15`) and the reset half (`bits 16..=31`).
 #[must_use]
-pub const fn is_swd_safe_bsrr(port: u32, bsrr: u32) -> bool {
-    if !is_valid_gpio_port(port) {
-        return false;
-    }
+pub const fn is_swd_safe_bsrr(port: GpioPort, bsrr: u32) -> bool {
     let combined = (bsrr & 0xffff) | (bsrr >> 16);
     (combined & swd_1bit_mask(port)) == 0
 }
 
-/// Returns `true` if `port` is valid and `(clear, set)` leaves protected SWD pins untouched in `GPIOx_AFRL`.
+/// Returns `true` if this validated update leaves protected SWD pins untouched in `GPIOx_AFRL`.
 #[must_use]
-pub const fn is_swd_safe_afrl(port: u32, clear: u32, set: u32) -> bool {
-    is_valid_gpio_port(port) && ((clear | set) & swd_afrl_mask(port)) == 0
+pub const fn is_swd_safe_afrl(port: GpioPort, update: RegisterUpdate) -> bool {
+    ((update.clear() | update.set()) & swd_afrl_mask(port)) == 0
 }
 
-/// Returns `true` if `port` is valid and `(clear, set)` leaves protected SWD pins untouched in `GPIOx_AFRH`.
+/// Returns `true` if this validated update leaves protected SWD pins untouched in `GPIOx_AFRH`.
 #[must_use]
-pub const fn is_swd_safe_afrh(port: u32, clear: u32, set: u32) -> bool {
-    is_valid_gpio_port(port) && ((clear | set) & swd_afrh_mask(port)) == 0
+pub const fn is_swd_safe_afrh(port: GpioPort, update: RegisterUpdate) -> bool {
+    ((update.clear() | update.set()) & swd_afrh_mask(port)) == 0
 }
 
 /// Compile-time validated GPIO pin bound to a specific port base (`GPIOA..=GPIOD`)
@@ -572,7 +568,10 @@ impl<const PORT: u32, const N: u8> Pin<PORT, N> {
         assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
         assert!(N < 16, "GPIO pin index must be in 0..=15");
         assert!(
-            is_swd_safe_1bit(PORT, 1 << N, 0),
+            match GpioPort::from_base(PORT) {
+                Some(port) => is_swd_safe_1bit(port, RegisterUpdate::new(1 << N, 0)),
+                None => false,
+            },
             "refusing to configure protected SWD pin"
         );
     }
@@ -712,21 +711,16 @@ impl RegisterUpdate {
         self.clear == 0 && self.set == 0
     }
 
-    /// Merge a non-overlapping `(clear, set)` field update into `self`.
+    /// Merge a non-overlapping validated field update into `self`.
     ///
     /// # Panics
     ///
-    /// Panics if `set` contains bits outside `clear`, or if `clear` overlaps
-    /// bits already assigned in `self`.
+    /// Panics if the update overlaps bits already assigned in `self`.
     #[must_use]
-    pub const fn merge(self, clear: u32, set: u32) -> Self {
-        if let Some(merged) = self.try_merge(clear, set) {
+    pub const fn merge(self, update: Self) -> Self {
+        if let Some(merged) = self.try_merge(update) {
             return merged;
         }
-        assert!(
-            set & !clear == 0,
-            "set bits must be contained within field clear mask"
-        );
         #[expect(
             clippy::panic,
             reason = "panicking const merge complements fallible try_merge"
@@ -736,15 +730,15 @@ impl RegisterUpdate {
         }
     }
 
-    /// Fallible merge returning `None` if `set` escapes `clear` or conflicts with `self`.
+    /// Fallible merge returning `None` if the two validated updates overlap.
     #[must_use]
-    pub const fn try_merge(self, clear: u32, set: u32) -> Option<Self> {
-        if set & !clear != 0 || self.clear & clear != 0 {
+    pub const fn try_merge(self, update: Self) -> Option<Self> {
+        if self.clear & update.clear != 0 {
             return None;
         }
         Some(Self {
-            clear: self.clear | clear,
-            set: self.set | set,
+            clear: self.clear | update.clear,
+            set: self.set | update.set,
         })
     }
 }
@@ -822,7 +816,9 @@ impl<const PORT: u32> PortConfig<PORT> {
     #[must_use]
     pub const fn mode<const N: u8>(mut self, mode: PinMode) -> Self {
         let pin = Pin::<PORT, N>::new();
-        self.moder = self.moder.merge(pin.mode_mask(), pin.mode(mode));
+        self.moder = self
+            .moder
+            .merge(RegisterUpdate::new(pin.mode_mask(), pin.mode(mode)));
         self
     }
 
@@ -834,7 +830,9 @@ impl<const PORT: u32> PortConfig<PORT> {
     #[must_use]
     pub const fn otype<const N: u8>(mut self, otype: OutputType) -> Self {
         let pin = Pin::<PORT, N>::new();
-        self.otyper = self.otyper.merge(pin.bit(), pin.otype(otype));
+        self.otyper = self
+            .otyper
+            .merge(RegisterUpdate::new(pin.bit(), pin.otype(otype)));
         self
     }
 
@@ -846,7 +844,9 @@ impl<const PORT: u32> PortConfig<PORT> {
     #[must_use]
     pub const fn speed<const N: u8>(mut self, speed: OutputSpeed) -> Self {
         let pin = Pin::<PORT, N>::new();
-        self.ospeedr = self.ospeedr.merge(pin.mode_mask(), pin.speed(speed));
+        self.ospeedr = self
+            .ospeedr
+            .merge(RegisterUpdate::new(pin.mode_mask(), pin.speed(speed)));
         self
     }
 
@@ -858,7 +858,9 @@ impl<const PORT: u32> PortConfig<PORT> {
     #[must_use]
     pub const fn pull<const N: u8>(mut self, pull: Pull) -> Self {
         let pin = Pin::<PORT, N>::new();
-        self.pupdr = self.pupdr.merge(pin.mode_mask(), pin.pull(pull));
+        self.pupdr = self
+            .pupdr
+            .merge(RegisterUpdate::new(pin.mode_mask(), pin.pull(pull)));
         self
     }
 
@@ -872,9 +874,9 @@ impl<const PORT: u32> PortConfig<PORT> {
         let pin = Pin::<PORT, N>::new();
         let (clear, set) = (pin.afr_mask(), pin.afr(af));
         if pin.uses_afrl() {
-            self.afrl = self.afrl.merge(clear, set);
+            self.afrl = self.afrl.merge(RegisterUpdate::new(clear, set));
         } else {
-            self.afrh = self.afrh.merge(clear, set);
+            self.afrh = self.afrh.merge(RegisterUpdate::new(clear, set));
         }
         self
     }
