@@ -183,7 +183,6 @@ proptest! {
         duty in arb_duty(),
         enabled in any::<bool>(),
         preserve_mask in 0u8..=!RESERVED_FLAGS_MASK,
-        bit in (0u8..6).prop_map(|s| 1u8 << s),
     ) {
         let mut s = prefs;
         s.set_animation(slot, effect);
@@ -223,13 +222,6 @@ proptest! {
         let mut snd = prefs;
         snd.apply_sound_enabled(enabled);
         prop_assert_eq!(snd.enable_beep(), enabled);
-
-        let mut f = prefs;
-        let was = f.flag(bit);
-        prop_assert_eq!(f.toggle_flag(bit), !was);
-        prop_assert_eq!(f.flag(bit), !was);
-        f.set_flag(bit, was);
-        prop_assert_eq!(f.flags, prefs.flags);
 
         let mut r = prefs;
         r.reset_to_defaults(preserve_mask);

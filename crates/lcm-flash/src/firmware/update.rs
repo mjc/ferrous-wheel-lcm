@@ -197,7 +197,7 @@ fn trim_erased_tail(bytes: &[u8]) -> &[u8] {
     let end = bytes
         .iter()
         .rposition(|&byte| byte != 0xff)
-        .map_or(0, |idx| idx + 1);
+        .map_or(0, |idx| ((idx + 2) & !1).min(bytes.len()));
     &bytes[..end]
 }
 

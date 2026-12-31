@@ -180,64 +180,36 @@ impl LcmBridgeWorker {
         action: TxAction,
         tx_buf: &mut [u8; MAX_TX_CHUNK],
     ) {
-        match action {
-            TxAction::SendPage { generation, page } => {
-                if let Some(frame) = tx_buf.get(..update::RESPONSE_LEN) {
-                    let written = Self::write_all_bounded(uart, frame);
-                    if written > 0 {
-                        shared.with_lock(io, |state| {
-                            state.record_update_sent(generation, page, written);
-                        });
-                    }
-                }
+        let len = match action {
+            TxAction::SendPage { .. } => Some(update::RESPONSE_LEN),
+            TxAction::Raw { len } | TxAction::SettingsRequest { len, .. } => {
+                Some(usize::from(len.get()))
             }
-            TxAction::Raw { len } => {
-                if let Some(bytes) = tx_buf.get(..usize::from(len.get())) {
-                    let written = Self::write_all_bounded(uart, bytes);
-                    if written > 0 {
-                        shared.with_lock(io, |state| {
-                            state.record_tx_bytes(written);
-                        });
-                    }
-                }
-            }
-            TxAction::SettingsRequest { seq, len } => {
-                if let Some(bytes) = tx_buf.get(..usize::from(len.get())) {
-                    let written = Self::write_all_bounded(uart, bytes);
-                    if written > 0 {
-                        shared.with_lock(io, |state| {
-                            state.record_settings_sent(seq, written);
-                        });
-                    }
-                }
-            }
-            TxAction::ReplySelectiveValues => {
-                if let Some(len) = encode_selective_values_reply(fw.telemetry(), tx_buf)
-                    && let Some(bytes) = tx_buf.get(..len)
-                {
-                    let written = Self::write_all_bounded(uart, bytes);
-                    if written > 0 {
-                        shared.with_lock(io, |state| {
-                            state.record_tx_bytes(written);
-                        });
-                    }
-                }
-            }
+            TxAction::ReplySelectiveValues => encode_selective_values_reply(fw.telemetry(), tx_buf),
             TxAction::ReplyRefloatPoll => {
-                if let Some(len) =
-                    encode_refloat_poll_reply(fw.telemetry(), sample_footpads(fw.gpio()), tx_buf)
-                    && let Some(bytes) = tx_buf.get(..len)
-                {
-                    let written = Self::write_all_bounded(uart, bytes);
-                    if written > 0 {
-                        shared.with_lock(io, |state| {
-                            state.record_tx_bytes(written);
-                        });
-                    }
-                }
+                encode_refloat_poll_reply(fw.telemetry(), sample_footpads(fw.gpio()), tx_buf)
+            }
+            TxAction::None => None,
+        };
+        let Some(bytes) = len.and_then(|n| tx_buf.get(..n)) else {
+            return;
+        };
+        let written = Self::write_all_bounded(uart, bytes);
+        if written == 0 {
+            return;
+        }
+        shared.with_lock(io, |state| match action {
+            TxAction::SendPage { generation, page } => {
+                state.record_update_sent(generation, page, written);
+            }
+            TxAction::SettingsRequest { seq, .. } => {
+                state.record_settings_sent(seq, written);
+            }
+            TxAction::Raw { .. } | TxAction::ReplySelectiveValues | TxAction::ReplyRefloatPoll => {
+                state.record_tx_bytes(written);
             }
             TxAction::None => {}
-        }
+        });
     }
 }
 

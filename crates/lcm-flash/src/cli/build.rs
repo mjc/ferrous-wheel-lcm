@@ -73,41 +73,56 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     let release = target_dir.join(TARGET).join("release");
     let mut rows = Vec::new();
     let mut packages = Vec::new();
-    let mut compile_with = |bin: &str,
-                            region,
-                            extra_args: &[&str],
-                            env_kv: Option<(&str, &Path)>|
-     -> Result<(Vec<u8>, PathBuf)> {
-        build_binary(&root, &target_dir, bin, extra_args, env_kv)?;
-        let elf = release.join(bin);
-        let ramcode = elf::audit(&elf, region)?;
-        let path = release.join(format!("{bin}.bin"));
-        run(Command::new("arm-none-eabi-objcopy")
-            .args(["-O", "binary"])
-            .arg(&elf)
-            .arg(&path))?;
-        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
-        rows.push((bin.to_owned(), bytes.len(), ramcode, sram - ramcode));
-        Ok((bytes, path))
-    };
-
-    let (shim, _shim_path) = compile_with("lcm-shim", SHIM_BASE..BL_BASE, &[], None)?;
-    let (mut loader, loader_path) = compile_with("lcm-bootloader", BL_BASE..APP_BASE, &[], None)?;
-    update::seal_bootloader(&mut loader)?;
-    replace_file(&loader_path, &loader)?;
-    let (mut updater, _updater_path) = compile_with(
+    let shim = compile_and_audit(
+        &root,
+        &target_dir,
+        &release,
+        "lcm-shim",
+        SHIM_BASE..BL_BASE,
+        &[],
+        None,
+        None,
+    )?;
+    rows.push(shim.row);
+    let mut loader = compile_and_audit(
+        &root,
+        &target_dir,
+        &release,
+        "lcm-bootloader",
+        BL_BASE..APP_BASE,
+        &[],
+        None,
+        None,
+    )?;
+    rows.push(loader.row);
+    update::seal_bootloader(&mut loader.bytes)?;
+    replace_file(&loader.path, &loader.bytes)?;
+    let mut updater = compile_and_audit(
+        &root,
+        &target_dir,
+        &release,
         "lcm-bl-updater",
         SLOT_B_BASE..SLOT_B_BASE + APP_BODY_SIZE_U32,
         &["--features", "bl-updater"],
-        Some(("LCM_BL_IMAGE_PATH", &loader_path)),
+        Some(("LCM_BL_IMAGE_PATH", &loader.path)),
+        None,
     )?;
-    update::seal_bl_updater(&mut updater)?;
-    let (app, _app_path) =
-        compile_with("lcm-app", APP_BASE..APP_BASE + APP_BODY_SIZE_U32, &[], None)?;
+    rows.push(updater.row);
+    update::seal_bl_updater(&mut updater.bytes)?;
+    let app = compile_and_audit(
+        &root,
+        &target_dir,
+        &release,
+        "lcm-app",
+        APP_BASE..APP_BASE + APP_BODY_SIZE_U32,
+        &[],
+        None,
+        None,
+    )?;
+    rows.push(app.row);
     // create_bundle audits shim, bootloader, and app and verifies the packaged slot.
-    let factory = update::create_bundle(&shim, &loader, version, &app)?;
-    let bl_updater_slot = update::package_app(version, &updater)?;
+    let factory = update::create_bundle(&shim.bytes, &loader.bytes, version, &app.bytes)?;
+    let bl_updater_slot = update::package_app(version, &updater.bytes)?;
     let mut save = |name: String, bytes: &[u8]| -> Result<()> {
         let path = release.join(name);
         replace_file(&path, bytes)?;
@@ -130,7 +145,6 @@ pub(crate) fn run_size() -> Result<()> {
     let root = workspace_root()?;
     let target_dir = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref());
     let release = target_dir.join(TARGET).join("release");
-    let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
     let mut rows = Vec::new();
     for (bin, region, budget) in [
         ("lcm-shim", SHIM_BASE..BL_BASE, SHIM_SIZE),
@@ -141,35 +155,88 @@ pub(crate) fn run_size() -> Result<()> {
             usize::try_from(APP_BODY_SIZE_U32)?,
         ),
     ] {
-        build_binary(&root, &target_dir, bin, &[], None)?;
-        let elf = release.join(bin);
-        let ramcode = elf::audit(&elf, region)?;
-        let bin_path = release.join(format!(".{bin}.size.bin"));
-        run(Command::new("arm-none-eabi-objcopy")
-            .args(["-O", "binary"])
-            .arg(&elf)
-            .arg(&bin_path))?;
-        let flash = fs::metadata(&bin_path)
-            .with_context(|| format!("stat {}", bin_path.display()))?
-            .len();
-        let _ = fs::remove_file(&bin_path);
-        let flash = usize::try_from(flash)?;
-        ensure!(
-            flash <= budget,
-            "{bin} ({flash} B) exceeds flash budget ({budget} B)"
-        );
-        rows.push((
-            format!("{bin} (/ {budget} B)"),
-            flash,
-            ramcode,
-            sram - ramcode,
-        ));
+        let compiled = compile_and_audit(
+            &root,
+            &target_dir,
+            &release,
+            bin,
+            region,
+            &[],
+            None,
+            Some(budget),
+        )?;
+        rows.push(compiled.row);
         run(Command::new("arm-none-eabi-size")
             .current_dir(&root)
-            .arg(&elf))?;
+            .arg(release.join(bin)))?;
     }
     print_budget_table(&rows);
     Ok(())
+}
+
+struct BudgetRow {
+    label: String,
+    flash: usize,
+    ramcode: usize,
+    free_sram: usize,
+}
+
+struct CompiledBinary {
+    bytes: Vec<u8>,
+    path: PathBuf,
+    row: BudgetRow,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_and_audit(
+    root: &Path,
+    target_dir: &Path,
+    release: &Path,
+    bin: &str,
+    region: std::ops::Range<u32>,
+    extra_args: &[&str],
+    env_kv: Option<(&str, &Path)>,
+    budget: Option<usize>,
+) -> Result<CompiledBinary> {
+    build_binary(root, target_dir, bin, extra_args, env_kv)?;
+    let elf = release.join(bin);
+    let ramcode = elf::audit(&elf, region)?;
+    let path = release.join(if budget.is_some() {
+        format!(".{bin}.size.bin")
+    } else {
+        format!("{bin}.bin")
+    });
+    run(Command::new("arm-none-eabi-objcopy")
+        .args(["-O", "binary"])
+        .arg(&elf)
+        .arg(&path))?;
+    let (bytes, flash, label) = if let Some(max) = budget {
+        let len = fs::metadata(&path)
+            .with_context(|| format!("stat {}", path.display()))?
+            .len();
+        let _ = fs::remove_file(&path);
+        let flash = usize::try_from(len)?;
+        ensure!(
+            flash <= max,
+            "{bin} ({flash} B) exceeds flash budget ({max} B)"
+        );
+        (Vec::new(), flash, format!("{bin} (/ {max} B)"))
+    } else {
+        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let flash = bytes.len();
+        (bytes, flash, bin.to_owned())
+    };
+    let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
+    Ok(CompiledBinary {
+        bytes,
+        path,
+        row: BudgetRow {
+            label,
+            flash,
+            ramcode,
+            free_sram: sram - ramcode,
+        },
+    })
 }
 
 fn build_binary(
@@ -203,14 +270,17 @@ fn build_binary(
     run(&mut cmd)
 }
 
-fn print_budget_table(rows: &[(String, usize, usize, usize)]) {
+fn print_budget_table(rows: &[BudgetRow]) {
     println!(
         "Firmware memory budgets\n{:<38} {:>10} {:>12} {:>14}",
         "Image", "Flash", ".ramcode", "Free SRAM"
     );
     println!("{}", "-".repeat(78));
-    for (name, flash, ram, free) in rows {
-        println!("{name:<38} {flash:>8} B {ram:>10} B {free:>12} B");
+    for row in rows {
+        println!(
+            "{:<38} {:>8} B {:>10} B {:>12} B",
+            row.label, row.flash, row.ramcode, row.free_sram
+        );
     }
 }
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {

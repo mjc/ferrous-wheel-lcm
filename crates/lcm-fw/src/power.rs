@@ -301,22 +301,6 @@ impl ExternalShutdown {
         self.remaining_ms.is_some()
     }
 
-    /// Elapsed milliseconds in the current BMS-wait window, or `0` when idle.
-    #[inline(always)]
-    #[must_use]
-    pub const fn elapsed_ms(self) -> u16 {
-        match self.remaining_ms {
-            None => 0,
-            Some(rem) => EXTERNAL_SHUTDOWN_WAIT_MS - rem.get(),
-        }
-    }
-
-    /// Cancel an active wait window immediately and return to the idle state.
-    #[inline(always)]
-    pub fn cancel(&mut self) {
-        self.remaining_ms = None;
-    }
-
     /// Advance the BMS-wait window by `dt_ms` without dropping `PA2`.
     ///
     /// Returns `true` while still waiting (render shutdown animation/chirp), or `false`

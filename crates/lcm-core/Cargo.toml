@@ -17,4 +17,3 @@ vesc-units = { workspace = true }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 proptest.workspace = true
-vescpkg-client = { workspace = true }

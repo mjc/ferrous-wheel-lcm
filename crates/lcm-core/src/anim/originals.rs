@@ -43,7 +43,7 @@ fn s4_pos(x: u8, k: u8) -> u8 {
     c8_u16(v)
 }
 
-#[inline(always)]
+#[inline(never)]
 fn sq(x: u8) -> u8 {
     scale_u8(x, x)
 }

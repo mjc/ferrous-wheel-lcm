@@ -18,11 +18,8 @@ fn send_settings_req(
         AppAction::Continue
     );
     let mut resp_frame = [0u8; settings::RESPONSE_FRAME_LEN];
-    let len = app
-        .take_settings_reply_into(&mut resp_frame)
-        .expect("settings reply queued");
-    assert_eq!(len, settings::RESPONSE_FRAME_LEN);
-    let payload = parse_short_frame(&resp_frame[..len]).expect("valid reply frame");
+    assert!(app.take_settings_reply_into(&mut resp_frame));
+    let payload = parse_short_frame(&resp_frame).expect("valid reply frame");
     settings::decode_response_payload(payload).expect("valid settings response")
 }
 
@@ -229,11 +226,8 @@ fn remote_settings_enforces_safety_gates_invalid_values_and_save_failure() {
         AppAction::Continue
     );
     let mut resp_frame = [0u8; settings::RESPONSE_FRAME_LEN];
-    let len = app
-        .take_settings_reply_into(&mut resp_frame)
-        .expect("invalid value ack");
-    let resp =
-        settings::decode_response_payload(parse_short_frame(&resp_frame[..len]).unwrap()).unwrap();
+    assert!(app.take_settings_reply_into(&mut resp_frame));
+    let resp = settings::decode_response_payload(parse_short_frame(&resp_frame).unwrap()).unwrap();
     assert_eq!(resp.seq, 6);
     assert_eq!(resp.status, SettingsStatus::InvalidValue);
 
@@ -583,8 +577,8 @@ proptest! {
             let (_, kind) = app.next_poll_request();
             prop_assert_eq!(app.observe_frame(kind, Some(&bad), &mut p), AppAction::Continue);
             let mut resp_frame = [0u8; settings::RESPONSE_FRAME_LEN];
-            let len = app.take_settings_reply_into(&mut resp_frame).expect("invalid ack");
-            settings::decode_response_payload(parse_short_frame(&resp_frame[..len]).unwrap()).unwrap()
+            assert!(app.take_settings_reply_into(&mut resp_frame));
+            settings::decode_response_payload(parse_short_frame(&resp_frame).unwrap()).unwrap()
         } else {
             send_settings_req(&mut app, &mut p, seq, action)
         };
@@ -956,10 +950,8 @@ fn consecutive_settings_requests_age_freshness_raise_comm_fault_and_allow_shutdo
     };
     let take_reply = |app: &mut App| {
         let mut resp_frame = [0u8; settings::RESPONSE_FRAME_LEN];
-        let len = app
-            .take_settings_reply_into(&mut resp_frame)
-            .expect("settings reply queued");
-        settings::decode_response_payload(parse_short_frame(&resp_frame[..len]).unwrap()).unwrap()
+        assert!(app.take_settings_reply_into(&mut resp_frame));
+        settings::decode_response_payload(parse_short_frame(&resp_frame).unwrap()).unwrap()
     };
 
     // 1. Repeated valid settings requests displacing cmd 51 on PollKind::SettingsReply.

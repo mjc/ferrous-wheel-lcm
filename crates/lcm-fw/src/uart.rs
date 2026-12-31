@@ -117,7 +117,7 @@ impl<K: Copy> UartSession<K> {
         self.drain_and_arm(port, Some(tx), kind, now_ms);
     }
 
-    /// Begin transmitting a caller-buffered frame supplied on each [`Self::poll_frame_with_tx`].
+    /// Begin transmitting a caller-buffered frame supplied on each [`Self::poll_frame_shared`].
     pub fn start_buffered(&mut self, port: &mut impl UartPort, kind: K, now_ms: u8) {
         self.drain_and_arm(port, None, kind, now_ms);
     }
@@ -185,44 +185,6 @@ impl<K: Copy> UartSession<K> {
             return None;
         }
         self.poll_rx_into(port, buf, kind)
-    }
-
-    /// Advance the active TX or RX exchange using `tx_buf` when transmitting a
-    /// session started via [`Self::start_buffered`].
-    #[inline(never)]
-    pub fn poll_frame_with_tx(
-        &mut self,
-        port: &mut impl UartPort,
-        tx_buf: &[u8],
-        rx_buf: &mut [u8],
-        now_ms: u8,
-    ) -> Option<(K, u8)> {
-        let kind = self.kind?;
-        let is_tx = self.state == STATE_TX;
-        let limit = if is_tx { TX_TIMEOUT_MS } else { RX_TIMEOUT_MS };
-        if now_ms.wrapping_sub(self.started_ms) >= limit {
-            self.kind = None;
-            return Some((kind, 0));
-        }
-        if is_tx {
-            let mut pos = self.pos;
-            let tx = self.tx.unwrap_or(tx_buf);
-            while let Some(&byte) = tx.get(usize::from(pos)) {
-                if !port.try_write_byte(byte) {
-                    self.pos = pos;
-                    return None;
-                }
-                match pos.checked_add(1) {
-                    Some(next) => pos = next,
-                    None => break,
-                }
-            }
-            self.state = STATE_RX;
-            self.pos = 0;
-            self.started_ms = now_ms;
-            return None;
-        }
-        self.poll_rx_into(port, rx_buf, kind)
     }
 
     fn poll_rx_into(
@@ -353,43 +315,33 @@ mod tests {
         let reply = make_reply(&[
             36, 245, b'P', b'V', 252, 17, 9, 0, 135, 31, 0, 100, 2, 5, 70,
         ]);
+        let reply_len = reply.len();
+        rx[..reply_len].copy_from_slice(&reply);
         uart.start_buffered(&mut port, 1, 253);
         assert_eq!(
-            uart.poll_frame_with_tx(&mut port, &reply, &mut rx, 254),
+            uart.poll_frame_shared(&mut port, &mut rx, reply_len, 254),
             None
         );
         assert_eq!(port.tx_written, reply[..3]);
         port.tx_accept = 32;
-        assert_eq!(uart.poll_frame_with_tx(&mut port, &reply, &mut rx, 0), None);
-        assert_eq!(port.tx_written, reply);
-        port.rx_queue
-            .extend(REQ_FRAME.into_iter().map(RxByte::Byte));
         assert_eq!(
-            uart.poll_frame_with_tx(&mut port, &reply, &mut rx, 1),
-            Some((1, 6))
-        );
-        port.tx_written.clear();
-        uart.start(&mut port, &REQ_FRAME, 2, 2);
-        assert_eq!(uart.poll_frame_with_tx(&mut port, &reply, &mut rx, 3), None);
-        assert_eq!(port.tx_written, REQ_FRAME);
-
-        // Shared TX/RX buffer path reuses `rx` without aliasing across TX -> RX.
-        port.tx_written.clear();
-        port.tx_accept = 32;
-        let reply_len = reply.len();
-        rx[..reply_len].copy_from_slice(&reply);
-        uart.start_buffered(&mut port, 3, 4);
-        assert_eq!(
-            uart.poll_frame_shared(&mut port, &mut rx, reply_len, 5),
+            uart.poll_frame_shared(&mut port, &mut rx, reply_len, 0),
             None
         );
         assert_eq!(port.tx_written, reply);
         port.rx_queue
             .extend(REQ_FRAME.into_iter().map(RxByte::Byte));
         assert_eq!(
-            uart.poll_frame_shared(&mut port, &mut rx, reply_len, 6),
-            Some((3, 6))
+            uart.poll_frame_shared(&mut port, &mut rx, reply_len, 1),
+            Some((1, 6))
         );
+        port.tx_written.clear();
+        uart.start(&mut port, &REQ_FRAME, 2, 2);
+        assert_eq!(
+            uart.poll_frame_shared(&mut port, &mut rx, reply_len, 3),
+            None
+        );
+        assert_eq!(port.tx_written, REQ_FRAME);
     }
 
     #[test]
@@ -451,27 +403,28 @@ mod tests {
             let mut tx_port = MockPort::new(0);
             let mut tx_session = UartSession::new();
             if buffered {
+                rx_buf[..REQ_FRAME.len()].copy_from_slice(&REQ_FRAME);
                 tx_session.start_buffered(&mut tx_port, kind, start_ms);
                 prop_assert_eq!(
-                    tx_session.poll_frame_with_tx(&mut tx_port, &REQ_FRAME, &mut rx_buf, start_ms.wrapping_add(tx_pending_dt)),
+                    tx_session.poll_frame_shared(&mut tx_port, &mut rx_buf, REQ_FRAME.len(), start_ms.wrapping_add(tx_pending_dt)),
                     None
                 );
                 prop_assert!(!tx_session.is_idle());
                 prop_assert!(tx_session.idle_window().is_none());
                 prop_assert_eq!(
-                    tx_session.poll_frame_with_tx(&mut tx_port, &REQ_FRAME, &mut rx_buf, start_ms.wrapping_add(tx_timeout_dt)),
+                    tx_session.poll_frame_shared(&mut tx_port, &mut rx_buf, REQ_FRAME.len(), start_ms.wrapping_add(tx_timeout_dt)),
                     Some((kind, 0))
                 );
             } else {
                 tx_session.start(&mut tx_port, &REQ_FRAME, kind, start_ms);
                 prop_assert_eq!(
-                    tx_session.poll_frame_with_tx(&mut tx_port, &[], &mut rx_buf, start_ms.wrapping_add(tx_pending_dt)),
+                    tx_session.poll_frame_shared(&mut tx_port, &mut rx_buf, 0, start_ms.wrapping_add(tx_pending_dt)),
                     None
                 );
                 prop_assert!(!tx_session.is_idle());
                 prop_assert!(tx_session.idle_window().is_none());
                 prop_assert_eq!(
-                    tx_session.poll_frame_with_tx(&mut tx_port, &[], &mut rx_buf, start_ms.wrapping_add(tx_timeout_dt)),
+                    tx_session.poll_frame_shared(&mut tx_port, &mut rx_buf, 0, start_ms.wrapping_add(tx_timeout_dt)),
                     Some((kind, 0))
                 );
             }
@@ -483,35 +436,36 @@ mod tests {
             let mut rx_session = UartSession::new();
             let rx_started = start_ms.wrapping_add(rx_start_dt);
             if buffered {
+                rx_buf[..REQ_FRAME.len()].copy_from_slice(&REQ_FRAME);
                 rx_session.start_buffered(&mut rx_port, kind, start_ms);
                 prop_assert_eq!(
-                    rx_session.poll_frame_with_tx(&mut rx_port, &REQ_FRAME, &mut rx_buf, rx_started),
+                    rx_session.poll_frame_shared(&mut rx_port, &mut rx_buf, REQ_FRAME.len(), rx_started),
                     None
                 );
                 prop_assert_eq!(rx_port.tx_written.as_slice(), REQ_FRAME.as_slice());
                 prop_assert_eq!(
-                    rx_session.poll_frame_with_tx(&mut rx_port, &REQ_FRAME, &mut rx_buf, rx_started.wrapping_add(rx_pending_dt)),
+                    rx_session.poll_frame_shared(&mut rx_port, &mut rx_buf, REQ_FRAME.len(), rx_started.wrapping_add(rx_pending_dt)),
                     None
                 );
                 prop_assert!(rx_session.idle_window().is_none());
                 prop_assert_eq!(
-                    rx_session.poll_frame_with_tx(&mut rx_port, &REQ_FRAME, &mut rx_buf, rx_started.wrapping_add(rx_timeout_dt)),
+                    rx_session.poll_frame_shared(&mut rx_port, &mut rx_buf, REQ_FRAME.len(), rx_started.wrapping_add(rx_timeout_dt)),
                     Some((kind, 0))
                 );
             } else {
                 rx_session.start(&mut rx_port, &REQ_FRAME, kind, start_ms);
                 prop_assert_eq!(
-                    rx_session.poll_frame_with_tx(&mut rx_port, &[], &mut rx_buf, rx_started),
+                    rx_session.poll_frame_shared(&mut rx_port, &mut rx_buf, 0, rx_started),
                     None
                 );
                 prop_assert_eq!(rx_port.tx_written.as_slice(), REQ_FRAME.as_slice());
                 prop_assert_eq!(
-                    rx_session.poll_frame_with_tx(&mut rx_port, &[], &mut rx_buf, rx_started.wrapping_add(rx_pending_dt)),
+                    rx_session.poll_frame_shared(&mut rx_port, &mut rx_buf, 0, rx_started.wrapping_add(rx_pending_dt)),
                     None
                 );
                 prop_assert!(rx_session.idle_window().is_none());
                 prop_assert_eq!(
-                    rx_session.poll_frame_with_tx(&mut rx_port, &[], &mut rx_buf, rx_started.wrapping_add(rx_timeout_dt)),
+                    rx_session.poll_frame_shared(&mut rx_port, &mut rx_buf, 0, rx_started.wrapping_add(rx_timeout_dt)),
                     Some((kind, 0))
                 );
             }
@@ -545,7 +499,7 @@ mod tests {
             let mut tx_done = false;
             for &cap in tx_accept_steps.iter().cycle().take(20) {
                 port.tx_accept = cap;
-                let out = session.poll_frame_with_tx(&mut port, &[], &mut rx_buf, now);
+                let out = session.poll_frame_shared(&mut port, &mut rx_buf, 0, now);
                 prop_assert_eq!(out, None);
                 prop_assert!(session.idle_window().is_none());
                 if port.tx_written.len() == REQ_FRAME.len() {
@@ -556,7 +510,7 @@ mod tests {
             if !tx_done {
                 port.tx_accept = REQ_FRAME.len();
                 prop_assert_eq!(
-                    session.poll_frame_with_tx(&mut port, &[], &mut rx_buf, now),
+                    session.poll_frame_shared(&mut port, &mut rx_buf, 0, now),
                     None
                 );
             }
@@ -579,7 +533,7 @@ mod tests {
                 port.rx_queue.extend(stream[cursor..end].iter().copied());
                 cursor = end;
                 now = start_ms; // Keep within RX timeout while streaming chunks.
-                match session.poll_frame_with_tx(&mut port, &[], &mut rx_buf, now) {
+                match session.poll_frame_shared(&mut port, &mut rx_buf, 0, now) {
                     None => {
                         prop_assert!(session.idle_window().is_none());
                     }
@@ -616,6 +570,7 @@ mod tests {
                     }
                     SessionOp::StartBuffered { kind, dt_ms } => {
                         now = now.wrapping_add(dt_ms);
+                        rx_buf[..REQ_FRAME.len()].copy_from_slice(&REQ_FRAME);
                         session.start_buffered(&mut port, kind, now);
                         expected_kind = Some(kind);
                     }
@@ -626,7 +581,7 @@ mod tests {
                         now = now.wrapping_add(dt_ms);
                         port.tx_accept = tx_accept;
                         let polls_before = port.rx_polls;
-                        let outcome = session.poll_frame_with_tx(&mut port, &REQ_FRAME, &mut rx_buf, now);
+                        let outcome = session.poll_frame_shared(&mut port, &mut rx_buf, REQ_FRAME.len(), now);
                         let polls_used = port.rx_polls - polls_before;
                         prop_assert!(polls_used <= usize::from(MAX_DRAIN_POLLS));
 

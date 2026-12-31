@@ -327,7 +327,7 @@ fn full_charge_reminder_waits_when_pending_tone_is_occupied() {
 
     let ticks_per_hour = u32::from(crate::app::trackers::FULL_CHARGE_REMINDER_SECS) * 50;
     for _ in 0..100 + ticks_per_hour - 1 {
-        let _ = app.charge.update(None, true, true, 20);
+        let _ = app.charge.update_20ms(None, true, true);
     }
     assert_eq!(app.charge.state(), ChargeState::Full);
 

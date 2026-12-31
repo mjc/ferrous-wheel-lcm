@@ -156,13 +156,11 @@ impl UartPort for Uart1Port {
 }
 
 /// Local analog footpad activation threshold (~2.5 V) in 12-bit ADC counts.
-const FOOTPAD_THRESHOLD_COUNTS: u16 = mv_to_counts(2_500);
-/// ADV2 BMS `PD2` (`CHG_IN`) unplugged pull-up threshold (>= 2.5 V) in 12-bit ADC counts.
 ///
-/// Boards with an active-low BMS pull-up on `PD2` read `>= 2.5 V` unplugged and
-/// `< 2.5 V` while a charger is plugged in. Boards without that pull-up sit
-/// near `0 V` unplugged and never self-latch active-low charge detection.
-const PD2_HIGH_COUNTS: u16 = FOOTPAD_THRESHOLD_COUNTS;
+/// Also used for ADV2 BMS `PD2` (`CHG_IN`), which reads `>= 2.5 V` unplugged
+/// and `< 2.5 V` while charging; boards without that pull-up sit near `0 V`
+/// unplugged and never self-latch active-low charge detection.
+const FOOTPAD_THRESHOLD_COUNTS: u16 = mv_to_counts(2_500);
 
 /// Decoded analog input readings from `ADC1` (`PC4`, `PD3`, `PD2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -181,12 +179,10 @@ pub(crate) fn read_adc(adc: &Adc1) -> AdcReading {
     ];
     let mut bits: u8 = 0;
     for (i, &ch) in CHANNELS.iter().enumerate() {
-        let threshold = if i == 2 {
-            PD2_HIGH_COUNTS
-        } else {
-            FOOTPAD_THRESHOLD_COUNTS
-        };
-        if adc.read_raw(ch).is_some_and(|counts| counts >= threshold) {
+        if adc
+            .read_raw(ch)
+            .is_some_and(|counts| counts >= FOOTPAD_THRESHOLD_COUNTS)
+        {
             bits |= 1 << i;
         }
     }

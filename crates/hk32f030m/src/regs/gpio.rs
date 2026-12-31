@@ -742,8 +742,7 @@ impl RegisterUpdate {
 /// masks for a single HK32F030M port (`GPIOA..=GPIOD`).
 ///
 /// Final masks are exposed as `const` [`RegisterUpdate`] values so firmware
-/// keeps calling the existing const-generic `UnlockedGpio::configure_*`
-/// methods without runtime loops or dynamic tables.
+/// can apply them without runtime loops or dynamic tables.
 ///
 /// # Examples
 ///

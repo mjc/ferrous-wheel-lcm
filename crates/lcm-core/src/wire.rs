@@ -8,7 +8,7 @@ use core::num::NonZeroU8;
 pub use lcm_protocol::crc;
 pub use refloat_protocol::{
     Decivolts, FootpadState, LcmBrightness, LcmFlags as RefloatFlags, LcmMotion as Motion, Percent,
-    RefloatState, encode_charging_state_frame as encode_charge,
+    RefloatState,
 };
 use refloat_protocol::{LcmPollReply, decode_lcm_poll_payload, encode_lcm_poll_frame};
 use vesc_protocol::comm::{COMM_CUSTOM_APP_DATA, COMM_GET_VALUES, COMM_GET_VALUES_SETUP_SELECTIVE};
@@ -719,15 +719,6 @@ impl Link {
     #[inline(never)]
     pub fn receive(&mut self, frame: &[u8]) -> Result<Option<Telemetry>, Error> {
         self.receive_body(frame_body(frame)?)
-    }
-
-    /// Accept one matching reply and report whether it is a parked Refloat
-    /// sample that qualifies for guarded shutdown.
-    pub fn receive_parked(&mut self, frame: &[u8]) -> Result<bool, Error> {
-        Ok(self
-            .receive(frame)?
-            .as_ref()
-            .is_some_and(Telemetry::is_safe_parked_for_shutdown))
     }
 }
 

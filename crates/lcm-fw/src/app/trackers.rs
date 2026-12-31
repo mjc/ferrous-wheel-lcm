@@ -57,10 +57,15 @@ impl VoltageDropWatch {
         if !dozing || self.doze_ref_q6 == 0 {
             self.doze_ref_q6 = self.avg_q6;
             self.dropped = false;
-        } else if self.avg_q6 + VOLTAGE_DROP_THRESHOLD_Q6 < self.doze_ref_q6 {
-            self.dropped = true;
-        } else if self.avg_q6 + VOLTAGE_DROP_CLEAR_Q6 >= self.doze_ref_q6 {
-            self.dropped = false;
+        } else {
+            // Ratchet upward while dozing so charging up without PD2/Refloat::Charging
+            // tracks the new peak and shuts down promptly after unplugging.
+            self.doze_ref_q6 = self.doze_ref_q6.max(self.avg_q6);
+            if self.avg_q6 + VOLTAGE_DROP_THRESHOLD_Q6 < self.doze_ref_q6 {
+                self.dropped = true;
+            } else if self.avg_q6 + VOLTAGE_DROP_CLEAR_Q6 >= self.doze_ref_q6 {
+                self.dropped = false;
+            }
         }
     }
 
@@ -81,7 +86,7 @@ const _: () = {
 pub struct AdcState {
     /// Decoded local footpad contact state (`>= 2.5 V` threshold).
     pub footpads: FootpadState,
-    /// Whether `PD2` (`ADC1 CH4`) reads at or above `3.0 V` (proving an ADV2 active-low pull-up).
+    /// Whether `PD2` (`ADC1 CH4`) reads at or above `2.5 V` (proving an ADV2 active-low pull-up).
     pub pd2_high: bool,
 }
 
@@ -93,7 +98,7 @@ pub(super) enum ChargeState {
     /// Not charging.
     #[default]
     None,
-    /// Actively charging (Refloat `Charging` or ADV2 `PD2 < 3.0 V`).
+    /// Actively charging (Refloat `Charging` or ADV2 `PD2 < 2.5 V`).
     Charging,
     /// Charging complete (`>= 99%` VESC SoC for `>= 2 s` while charging).
     Full,
@@ -104,7 +109,6 @@ pub(super) enum ChargeState {
 pub(super) struct ChargeTracker {
     full_dwell_ms: u16,
     full_remind_secs: u16,
-    #[cfg(target_os = "none")]
     full_remind_ticks: u8,
     #[cfg(not(target_os = "none"))]
     full_remind_sub_ms: u16,
@@ -116,7 +120,6 @@ impl ChargeTracker {
         Self {
             full_dwell_ms: 0,
             full_remind_secs: 0,
-            #[cfg(target_os = "none")]
             full_remind_ticks: 0,
             #[cfg(not(target_os = "none"))]
             full_remind_sub_ms: 0,
@@ -129,10 +132,7 @@ impl ChargeTracker {
     }
 
     fn reset_reminder(&mut self) {
-        #[cfg(target_os = "none")]
-        {
-            self.full_remind_ticks = 0;
-        }
+        self.full_remind_ticks = 0;
         #[cfg(not(target_os = "none"))]
         {
             self.full_remind_sub_ms = 0;
@@ -140,27 +140,23 @@ impl ChargeTracker {
         self.full_remind_secs = 0;
     }
 
-    fn tick_reminder(&mut self, _dt_ms: u16) {
-        #[cfg(target_os = "none")]
-        {
-            let ticks = self.full_remind_ticks + 1;
-            if ticks >= FULL_REMIND_TICKS_20MS {
-                self.full_remind_ticks = 0;
-                self.full_remind_secs = self.full_remind_secs.saturating_add(1);
-            } else {
-                self.full_remind_ticks = ticks;
-            }
+    fn tick_reminder_20ms(&mut self) {
+        let ticks = self.full_remind_ticks + 1;
+        if ticks >= FULL_REMIND_TICKS_20MS {
+            self.full_remind_ticks = 0;
+            self.full_remind_secs = self.full_remind_secs.saturating_add(1);
+        } else {
+            self.full_remind_ticks = ticks;
         }
-        #[cfg(not(target_os = "none"))]
-        {
-            let sub = self.full_remind_sub_ms + _dt_ms;
-            if sub >= FULL_REMIND_SUB_MS {
-                self.full_remind_sub_ms = sub - FULL_REMIND_SUB_MS;
-                self.full_remind_secs = self.full_remind_secs.saturating_add(1);
-            } else {
-                self.full_remind_sub_ms = sub;
-            }
-        }
+    }
+
+    #[cfg(not(target_os = "none"))]
+    fn tick_reminder_ms(&mut self, dt_ms: u16) {
+        let sub = u32::from(self.full_remind_sub_ms) + u32::from(dt_ms);
+        let period = u32::from(FULL_REMIND_SUB_MS);
+        let secs = u16::try_from(sub / period).unwrap_or(u16::MAX);
+        self.full_remind_sub_ms = u16::try_from(sub % period).unwrap_or(0);
+        self.full_remind_secs = self.full_remind_secs.saturating_add(secs);
     }
 
     pub(super) fn take_full_reminder(&mut self) -> bool {
@@ -172,12 +168,35 @@ impl ChargeTracker {
         }
     }
 
+    #[inline(never)]
+    pub(super) fn update_20ms(
+        &mut self,
+        telemetry: Option<&Telemetry>,
+        charger_present: bool,
+        is_full_soc: bool,
+    ) -> ChargeState {
+        self.update_inner(telemetry, charger_present, is_full_soc, 20, None)
+    }
+
+    #[cfg(not(target_os = "none"))]
     pub(super) fn update(
         &mut self,
         telemetry: Option<&Telemetry>,
         charger_present: bool,
         is_full_soc: bool,
         dt_ms: u16,
+    ) -> ChargeState {
+        self.update_inner(telemetry, charger_present, is_full_soc, dt_ms, Some(dt_ms))
+    }
+
+    #[inline(always)]
+    fn update_inner(
+        &mut self,
+        telemetry: Option<&Telemetry>,
+        charger_present: bool,
+        is_full_soc: bool,
+        dt_ms: u16,
+        variable_ms: Option<u16>,
     ) -> ChargeState {
         let refloat_charging = match telemetry {
             Some(t) => match t.source {
@@ -198,7 +217,7 @@ impl ChargeTracker {
         let mut entered_full = false;
         if is_full_soc {
             if self.full_dwell_ms < FULL_CHARGE_DWELL_MS {
-                self.full_dwell_ms = self.full_dwell_ms.wrapping_add(dt_ms);
+                self.full_dwell_ms = self.full_dwell_ms.saturating_add(dt_ms);
             }
             if self.full_dwell_ms >= FULL_CHARGE_DWELL_MS {
                 entered_full = true;
@@ -207,7 +226,17 @@ impl ChargeTracker {
             self.full_dwell_ms = 0;
         }
         if self.state == ChargeState::Full {
-            self.tick_reminder(dt_ms);
+            #[cfg(not(target_os = "none"))]
+            if let Some(ms) = variable_ms {
+                self.tick_reminder_ms(ms);
+            } else {
+                self.tick_reminder_20ms();
+            }
+            #[cfg(target_os = "none")]
+            {
+                let _ = variable_ms;
+                self.tick_reminder_20ms();
+            }
         } else {
             self.reset_reminder();
             self.state = if entered_full {

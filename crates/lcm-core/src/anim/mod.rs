@@ -436,34 +436,4 @@ impl Animator {
             pixels[BAR_PIXELS - 1] = blue;
         }
     }
-
-    /// Render Surfdado handtest feedback, lighting the pressed half of the bar.
-    pub fn render_handtest(
-        &mut self,
-        pads: crate::FootpadState,
-        intensity: u8,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        let (start, end) = match pads {
-            crate::FootpadState::None => (0, 0),
-            crate::FootpadState::Left => (0, 5),
-            crate::FootpadState::Right => (5, BAR_LEN),
-            crate::FootpadState::Both => (0, BAR_LEN),
-        };
-        fill_range(pixels, start, end, [0, intensity, 0]);
-    }
-
-    /// Render a compact category/value marker for the local configuration menu.
-    pub fn render_menu_bar(
-        &mut self,
-        category: u8,
-        value: crate::Percent,
-        hue: u8,
-        intensity: u8,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        let count = ceil_div_by_10(value.get());
-        let color = hsv_to_rgb(hue.wrapping_add(category.wrapping_mul(32)), intensity);
-        fill_bar(pixels, count, color);
-    }
 }

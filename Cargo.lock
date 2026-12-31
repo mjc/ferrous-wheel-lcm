@@ -1156,7 +1156,6 @@ dependencies = [
  "vesc-math",
  "vesc-protocol",
  "vesc-units",
- "vescpkg-client",
 ]
 
 [[package]]

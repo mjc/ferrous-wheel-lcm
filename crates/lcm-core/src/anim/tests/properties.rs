@@ -1,5 +1,5 @@
 use super::*;
-use crate::strategies::{arb_effect, arb_footpad_state, arb_percent};
+use crate::strategies::{arb_effect, arb_footpad_state};
 use proptest::prelude::*;
 
 fn arb_pixels() -> impl Strategy<Value = [[u8; 3]; BAR_PIXELS]> {
@@ -232,23 +232,9 @@ proptest! {
         pads in arb_footpad_state(),
         phase in any::<u8>(),
         intensity in any::<u8>(),
-        percent in arb_percent(),
-        category in any::<u8>(),
-        hue in any::<u8>(),
     ) {
         let mut a = Animator::new();
         let mut p = [[77u8; 3]; BAR_PIXELS];
-
-        a.render_handtest(pads, intensity, &mut p);
-        let (lo, hi) = match pads {
-            FootpadState::None => (0, 0),
-            FootpadState::Left => (0, 5),
-            FootpadState::Right => (5, BAR_PIXELS),
-            FootpadState::Both => (0, BAR_PIXELS),
-        };
-        for (idx, px) in p.iter().enumerate() {
-            prop_assert_eq!(*px, if (lo..hi).contains(&idx) { [0, intensity, 0] } else { [0; 3] });
-        }
 
         a.render_handtest_idle(pads, phase, intensity, &mut p);
         let expected_pulse = pulse_half(intensity, phase);
@@ -259,13 +245,6 @@ proptest! {
         prop_assert_eq!(p[2], [0; 3]);
         prop_assert_eq!(p[7], [0; 3]);
         prop_assert_eq!(p[8], [0; 3]);
-
-        a.render_menu_bar(category, percent, hue, intensity, &mut p);
-        let menu_count = usize::from(percent.get().div_ceil(10));
-        let menu_rgb = hsv_to_rgb(hue.wrapping_add(category.wrapping_mul(32)), intensity);
-        for (idx, px) in p.iter().enumerate() {
-            prop_assert_eq!(*px, if idx < menu_count { menu_rgb } else { [0; 3] });
-        }
     }
 
     #[test]

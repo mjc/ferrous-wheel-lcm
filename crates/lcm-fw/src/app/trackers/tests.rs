@@ -933,3 +933,78 @@ fn charge_tracker_full_dwell_exact_boundary() {
     assert_eq!(tracker.update(None, true, true, 999), ChargeState::Charging);
     assert_eq!(tracker.update(None, true, true, 1), ChargeState::Full);
 }
+
+#[test]
+fn voltage_drop_watch_ratchets_up_while_dozing_and_triggers_after_unplug() {
+    let mut watch = super::VoltageDropWatch::new();
+    // Settle at 58.0 V and enter Dozing.
+    watch.observe(580, false);
+    watch.observe(580, true);
+    assert!(!watch.has_dropped());
+
+    // Plug in and charge up to 63.0 V while remaining in Dozing.
+    for _ in 0..400 {
+        watch.observe(630, true);
+        assert!(!watch.has_dropped());
+    }
+
+    // Unplug: settling 0.4 V below the charged 63.0 V peak must trip has_dropped()
+    // even though 62.6 V is still 4.6 V above the original 58.0 V doze entry voltage.
+    for _ in 0..400 {
+        watch.observe(626, true);
+    }
+    assert!(watch.has_dropped());
+}
+
+#[test]
+fn charge_tracker_20ms_path_reminds_exactly_at_one_hour() {
+    let mut tracker = ChargeTracker::new();
+    for _ in 0..99 {
+        assert_eq!(tracker.update_20ms(None, true, true), ChargeState::Charging);
+        assert!(!tracker.take_full_reminder());
+    }
+    assert_eq!(tracker.update_20ms(None, true, true), ChargeState::Full);
+    assert!(!tracker.take_full_reminder());
+
+    let ticks_per_hour = u32::from(super::FULL_CHARGE_REMINDER_SECS) * 50;
+    for _ in 0..ticks_per_hour - 1 {
+        assert_eq!(tracker.update_20ms(None, true, true), ChargeState::Full);
+        assert!(!tracker.take_full_reminder());
+    }
+    assert_eq!(tracker.update_20ms(None, true, true), ChargeState::Full);
+    assert!(tracker.take_full_reminder());
+    assert!(!tracker.take_full_reminder());
+}
+
+#[test]
+fn charge_tracker_host_update_handles_large_dt_ms_without_dropping_or_overflowing() {
+    // dt_ms = 2_000 must credit 2 seconds per tick (1,800 ticks = 3,600 s).
+    let mut two_sec = ChargeTracker::new();
+    assert_eq!(
+        two_sec.update(None, true, true, 1_000),
+        ChargeState::Charging
+    );
+    assert_eq!(two_sec.update(None, true, true, 2_000), ChargeState::Full);
+    for _ in 0..1_799 {
+        assert_eq!(two_sec.update(None, true, true, 2_000), ChargeState::Full);
+        assert!(!two_sec.take_full_reminder());
+    }
+    assert_eq!(two_sec.update(None, true, true, 2_000), ChargeState::Full);
+    assert!(two_sec.take_full_reminder());
+    assert!(!two_sec.take_full_reminder());
+
+    // dt_ms = u16::MAX must neither wrap full_dwell_ms nor overflow full_remind_sub_ms.
+    let mut max_dt = ChargeTracker::new();
+    assert_eq!(
+        max_dt.update(None, true, true, 1_000),
+        ChargeState::Charging
+    );
+    assert_eq!(max_dt.update(None, true, true, u16::MAX), ChargeState::Full);
+    // 55 * 65_535 = 3_604_425 ms >= 3_600_000 ms (first reminder fires on call 55).
+    for _ in 0..54 {
+        assert_eq!(max_dt.update(None, true, true, u16::MAX), ChargeState::Full);
+        assert!(!max_dt.take_full_reminder());
+    }
+    assert_eq!(max_dt.update(None, true, true, u16::MAX), ChargeState::Full);
+    assert!(max_dt.take_full_reminder());
+}

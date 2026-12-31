@@ -15,69 +15,6 @@
 /// Maximum Refloat poll response with all 64 optional bytes.
 pub const MAX_FRAME: usize = refloat_protocol::MAX_LCM_POLL_FRAME;
 
-/// Upper bounds (mV/cell) of each 10% interval starting at `STD_MIN_MV` (3000 mV)
-/// or `RS50_MIN_MV` (2700 mV), from `surfdado/floatwheel` `5e64fdc21` (`CheckPowerLevel`)
-/// and `atom` `4a3bb362a` (`RS50`).
-const STD_MIN_MV: u16 = 3000;
-const RS50_MIN_MV: u16 = 2700;
-const VTC6_CURVE: [u16; 10] = [3292, 3459, 3559, 3655, 3745, 3821, 3895, 4015, 4064, 4200];
-const P42A_CURVE: [u16; 10] = [3342, 3460, 3543, 3618, 3695, 3776, 3854, 3938, 4065, 4200];
-const DG40_CURVE: [u16; 10] = [3237, 3381, 3498, 3600, 3717, 3799, 3867, 3944, 4047, 4200];
-const S50S_CURVE: [u16; 10] = [3160, 3375, 3520, 3640, 3735, 3820, 3900, 4040, 4075, 4200];
-const RS50_CURVE: [u16; 10] = [2989, 3198, 3388, 3532, 3672, 3790, 3888, 4002, 4055, 4200];
-
-#[inline(always)]
-const fn widen_u16(value: u16) -> u32 {
-    let [lo, hi] = value.to_le_bytes();
-    u32::from_le_bytes([lo, hi, 0, 0])
-}
-
-/// Exact `decivolts * 100 / 22` (`decivolts * 50 / 11`) across all `u16`
-/// decivolts without linking `__aeabi_uidiv` or `__aeabi_lmul` on Cortex-M0.
-#[inline(always)]
-const fn cell_mv_22s(decivolts: u16) -> u32 {
-    vesc_math::scale_ratio_floor::<50, 11, { widen_u16(u16::MAX) }>(widen_u16(decivolts))
-}
-
-#[inline(always)]
-const fn cell_mv_for_series(series: u8, decivolts: u16) -> u32 {
-    let dv = widen_u16(decivolts);
-    match series {
-        15 => (dv * 6_827) >> 10,
-        18 => (dv * 5_689) >> 10,
-        22 => cell_mv_22s(decivolts),
-        _ => dv * 5,
-    }
-}
-
-/// Compute exact display-only battery percentage directly from a static curve
-/// reference so Cortex-M0 firmware never copies the 20-byte table to the stack.
-#[inline(never)]
-const fn percent_from_curve(series: u8, min_mv: u16, upper_mv: &[u16; 10], decivolts: u16) -> u8 {
-    let mv = cell_mv_for_series(series, decivolts);
-    let mut low = widen_u16(min_mv);
-    let mut pct = 0u8;
-    let mut i = 0usize;
-    while i < upper_mv.len() {
-        let high = widen_u16(upper_mv[i]);
-        if mv < high {
-            // Quotient is strictly in 0..=9; repeated subtraction avoids
-            // linking 32-bit division while staying bit-exact.
-            let mut num = mv.saturating_sub(low) * 10;
-            let span = high - low;
-            while num >= span {
-                num -= span;
-                pct += 1;
-            }
-            return pct;
-        }
-        low = high;
-        pct += 10;
-        i += 1;
-    }
-    100
-}
-
 /// A board and battery combination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Board {
@@ -187,43 +124,8 @@ pub use wire::{
     LCM_COMMAND_ID, LcmBrightness, Link, Motion, Percent, ReceiveStatus, RefloatFlags,
     RefloatState, Reply, Source, Telemetry, UNIVERSAL_LCM_POLL_FRAME, VALUES_SETUP_SELECTIVE_MASK,
     VALUES_SETUP_SELECTIVE_REQUEST_FRAME, crc, decode, decode_values_selective,
-    decode_values_selective_battery, encode_charge, is_external_shutdown_payload,
+    decode_values_selective_battery, is_external_shutdown_payload,
 };
-
-impl Board {
-    /// Compute the exact cell voltage in mV for a pack voltage in tenths of a volt.
-    ///
-    /// Uses fixed-point reciprocals matching `dv * 100 / series` without linking
-    /// 32-bit software division on Cortex-M0 (`20S` and `22S` are exact across all
-    /// `u16` decivolts; `15S` and `18S` are exact up to `100.0 V` and stay strictly
-    /// above `4200 mV` beyond that).
-    #[inline]
-    #[must_use]
-    pub const fn cell_mv(self, decivolts: u16) -> u32 {
-        let series = match self {
-            Self::PintV | Self::Xrv => 15,
-            Self::Gtv => 18,
-            Self::AdvP42a | Self::AdvDg40 | Self::Adv2 => 20,
-            Self::Atom => 22,
-        };
-        cell_mv_for_series(series, decivolts)
-    }
-
-    /// Display-only pack estimate from tenths of a volt. Never a charge cutoff.
-    #[inline(always)]
-    #[must_use]
-    pub fn battery(self, decivolts: u16) -> u8 {
-        let (series, min_mv, curve) = match self {
-            Self::PintV | Self::Xrv => (15, STD_MIN_MV, &VTC6_CURVE),
-            Self::Gtv => (18, STD_MIN_MV, &P42A_CURVE),
-            Self::AdvP42a => (20, STD_MIN_MV, &P42A_CURVE),
-            Self::AdvDg40 => (20, STD_MIN_MV, &DG40_CURVE),
-            Self::Adv2 => (20, STD_MIN_MV, &S50S_CURVE),
-            Self::Atom => (22, RS50_MIN_MV, &RS50_CURVE),
-        };
-        percent_from_curve(series, min_mv, curve, decivolts)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -257,7 +159,4 @@ mod tests {
             assert!(!Atom::HAS_ADV2_BMS);
         }
     }
-
-    #[cfg(not(target_arch = "arm"))]
-    mod properties;
 }

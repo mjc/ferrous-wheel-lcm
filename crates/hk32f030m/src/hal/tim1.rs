@@ -1,5 +1,4 @@
-//! `TIM1_CH2N` (`PB4 AF3`, complementary output) inverted PWM driver
-//! implementing `embedded-hal::pwm::SetDutyCycle`.
+//! `TIM1_CH2N` (`PB4 AF3`, complementary output) inverted PWM driver.
 //!
 //! - [`Pwm977Hz`] (`PSC = 31`, `ARR = 1023`): `32 MHz / 32 / 1024 = 976.5625 Hz`
 //!   (ALCM headlight/status frequency).
@@ -12,8 +11,6 @@
 
 use super::mmio::write;
 use crate::regs::{TIM1_BASE, tim1};
-use core::convert::Infallible;
-use embedded_hal::pwm::{ErrorType, SetDutyCycle};
 
 /// Prescaler (`31`) dividing 32 MHz `PCLK` to 1 MHz for 976.5625 Hz PWM.
 pub const TIM1_PSC_977HZ: u16 = 31;
@@ -104,29 +101,5 @@ impl Pwm977Hz {
         unsafe {
             write(TIM1_BASE + tim1::CCR2, TIM1_FULL_PERIOD_977HZ - active);
         }
-    }
-}
-
-impl ErrorType for Pwm977Hz {
-    type Error = Infallible;
-}
-
-impl SetDutyCycle for Pwm977Hz {
-    #[inline]
-    fn max_duty_cycle(&self) -> u16 {
-        1_024
-    }
-
-    #[inline]
-    fn set_duty_cycle(&mut self, duty: u16) -> Result<(), Self::Error> {
-        let clamped = duty.min(1_024);
-        // SAFETY: `TIM1_CCR2` is a valid compare register permitted in apps.
-        unsafe {
-            write(
-                TIM1_BASE + tim1::CCR2,
-                TIM1_FULL_PERIOD_977HZ - widen_u16_to_u32(clamped),
-            );
-        }
-        Ok(())
     }
 }

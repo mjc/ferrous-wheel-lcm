@@ -26,18 +26,18 @@ impl App {
     pub fn take_settings_reply_into(
         &mut self,
         out: &mut [u8; settings::RESPONSE_FRAME_LEN],
-    ) -> Option<usize> {
-        let pending = self.pending_settings.take()?;
+    ) -> bool {
+        let Some(pending) = self.pending_settings.take() else {
+            return false;
+        };
         let response = SettingsResponse {
             seq: pending.seq,
             status: pending.status,
             snapshot: self.settings_snapshot(pending.guard_flags),
         };
-        if !settings::encode_response_validated_into(response, out) {
-            return None;
-        }
+        settings::encode_response_validated_into(response, out);
         self.telemetry.prepare_settings_reply_poll();
-        Some(settings::RESPONSE_FRAME_LEN)
+        true
     }
 
     pub(super) fn queue_invalid_settings_reply(&mut self, seq: u8) {
@@ -141,17 +141,14 @@ impl App {
             self.lighting.clear_previews();
             return status;
         }
+        use lcm_core::prefs::Preferences;
         self.idle.pause_for_config();
-        match action {
+        let p = &mut self.store.prefs;
+        let changed = match action {
             SettingsAction::Get => return SettingsStatus::Ok,
             SettingsAction::PreviewBarEffect(opt) => {
-                match opt {
-                    Some(raw) => {
-                        let Some(effect) = Effect::from_wire_id(raw) else {
-                            return SettingsStatus::InvalidValue;
-                        };
-                        self.lighting.set_preview_effect(Some(effect));
-                    }
+                match opt.and_then(Effect::from_wire_id) {
+                    Some(effect) => self.lighting.set_preview_effect(Some(effect)),
                     None => self.lighting.clear_previews(),
                 }
                 return SettingsStatus::Ok;
@@ -160,61 +157,45 @@ impl App {
                 self.lighting.set_preview_hue(Some(hue));
                 return SettingsStatus::Ok;
             }
-            _ => {}
-        }
-        use lcm_core::prefs::Preferences;
-        let changed = match action {
-            SettingsAction::Get
-            | SettingsAction::PreviewBarEffect(_)
-            | SettingsAction::PreviewPersonalColor(_) => return SettingsStatus::Ok,
             SettingsAction::SetBrightness(raw) => {
-                let Some(preset) = HeadlightPreset::from_wire_id(raw) else {
-                    return SettingsStatus::InvalidValue;
-                };
-                let pct = preset.percent();
-                let p = &mut self.store.prefs;
-                let changed = p.headlight_preset != preset || p.headlight_brightness != pct;
-                p.headlight_preset = preset;
-                p.headlight_brightness = pct;
-                self.lighting.set_local_headlight(pct);
-                changed
+                if let Some(preset) = HeadlightPreset::from_wire_id(raw) {
+                    let pct = preset.percent();
+                    let diff = p.headlight_preset != preset || p.headlight_brightness != pct;
+                    p.apply_headlight_preset(preset);
+                    self.lighting.set_local_headlight(pct);
+                    diff
+                } else {
+                    false
+                }
             }
             SettingsAction::SetBarEffect(raw) => {
-                let Some(effect) = Effect::from_wire_id(raw) else {
-                    return SettingsStatus::InvalidValue;
-                };
-                let p = &mut self.store.prefs;
-                let ride = if effect == Effect::Battery {
-                    Effect::Rainbow
+                if let Some(effect) = Effect::from_wire_id(raw) {
+                    let old_idle = p.animations[1];
+                    let old_ride = p.animations[2];
+                    let old_flags = p.flags;
+                    p.apply_bar_effect(effect);
+                    self.lighting.set_preview_effect(None);
+                    p.animations[1] != old_idle
+                        || p.animations[2] != old_ride
+                        || p.flags != old_flags
                 } else {
-                    effect
-                };
-                let on = effect != Effect::Off;
-                let changed = p.animations[1] != effect
-                    || p.animations[2] != ride
-                    || p.enable_status_leds() != on;
-                p.animations[1] = effect;
-                p.animations[2] = ride;
-                p.set_flag(Preferences::FLAG_STATUS_LEDS, on);
-                self.lighting.set_preview_effect(None);
-                changed
+                    false
+                }
             }
             SettingsAction::SetDutyAlarm(pct) => {
-                let Some(threshold) = DutyAlertThreshold::try_new(pct) else {
-                    return SettingsStatus::InvalidValue;
-                };
-                let p = &mut self.store.prefs;
-                let changed = p.duty_alert_pct != threshold || !p.enable_duty_alerts();
-                p.duty_alert_pct = threshold;
-                p.set_flag(Preferences::FLAG_DUTY_ALERTS, true);
-                changed
+                if let Some(threshold) = DutyAlertThreshold::try_new(pct) {
+                    let diff = p.duty_alert_pct != threshold || !p.enable_duty_alerts();
+                    p.apply_duty_alarm(threshold);
+                    diff
+                } else {
+                    false
+                }
             }
             SettingsAction::SetPersonalColor(hue) => {
-                let p = &mut self.store.prefs;
-                let changed = p.personal_color_hue != hue;
+                let diff = p.personal_color_hue != hue;
                 p.personal_color_hue = hue;
                 self.lighting.set_preview_hue(None);
-                changed
+                diff
             }
             SettingsAction::SetIdleTimeout(on)
             | SettingsAction::SetLights(on)
@@ -227,11 +208,10 @@ impl App {
                     }
                     _ => Preferences::FLAG_BEEP,
                 };
-                let p = &mut self.store.prefs;
                 let next = if on { p.flags | mask } else { p.flags & !mask };
-                let changed = next != p.flags;
+                let diff = next != p.flags;
                 p.flags = next;
-                changed
+                diff
             }
         };
         if changed || self.store.is_dirty() {
