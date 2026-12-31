@@ -127,7 +127,7 @@ impl ChargeTracker {
         }
     }
 
-    pub(super) const fn state(self) -> ChargeState {
+    pub(super) const fn state(&self) -> ChargeState {
         self.state
     }
 
@@ -282,25 +282,14 @@ impl TelemetryAccess {
     }
 }
 
-/// Compact 1-byte freshness + access state paired with [`TelemetryTracker::current`]:
-/// - `0`: Unavailable
-/// - `1..TELEMETRY_STALE_MISSES` (`1..=19`): Cached with miss count
-/// - `20` (`FRESH_UNSAFE`): Fresh, non-stationary / loaded VESC
-/// - `21` (`FRESH_VESC_STILL`): Fresh, strict 0-ERPM / <=1 A generic VESC with pads pressed
-/// - `22` (`FRESH_VESC_OTA`): Fresh, strict 0-ERPM / <=1 A generic VESC with clear ADC pads
-/// - `23..=26` (`FRESH_STATIONARY_BASE + pads.id()`): Fresh, stationary Refloat
-const FRESH_UNAVAILABLE: u8 = 0;
-const FRESH_UNSAFE: u8 = TELEMETRY_STALE_MISSES;
-const FRESH_VESC_STILL: u8 = FRESH_UNSAFE + 1;
-const FRESH_VESC_OTA: u8 = FRESH_VESC_STILL + 1;
-const FRESH_STATIONARY_BASE: u8 = FRESH_VESC_OTA + 1;
-
-const _: () = {
-    assert!(FRESH_VESC_STILL == 21);
-    assert!(FRESH_VESC_OTA == 22);
-    assert!(FRESH_STATIONARY_BASE == 23);
-    assert!(FootpadState::None.id() == 0);
-};
+/// A fresh poll carries the control inputs computed from that sample. After
+/// the first miss, only the miss count remains, even while display data lives.
+#[derive(Clone, Copy)]
+enum Freshness {
+    Unavailable,
+    Cached(u8),
+    Fresh(FreshInput),
+}
 
 /// Bit-packed 1-byte view of fresh telemetry inputs consumed during one control tick.
 ///
@@ -391,7 +380,7 @@ impl FreshInput {
 pub(super) struct TelemetryTracker {
     link: Link,
     current: Option<Telemetry>,
-    freshness: u8,
+    freshness: Freshness,
     /// Sticky riding guard: `false` initially or after fresh parked/stationary telemetry;
     /// `true` after active riding, charging, footpads, handtest, or moving/loaded VESC.
     missing_shutdown_blocked: bool,
@@ -403,7 +392,7 @@ impl TelemetryTracker {
         Self {
             link: Link::default(),
             current: None,
-            freshness: FRESH_UNAVAILABLE,
+            freshness: Freshness::Unavailable,
             missing_shutdown_blocked: false,
             comm: CommHealth::new(),
         }
@@ -430,7 +419,7 @@ impl TelemetryTracker {
     }
 
     pub(super) const fn fresh_current(&self) -> Option<&Telemetry> {
-        if self.freshness >= FRESH_UNSAFE {
+        if self.is_fresh() {
             self.current.as_ref()
         } else {
             None
@@ -439,13 +428,6 @@ impl TelemetryTracker {
 
     pub(super) const fn last_vesc_battery_pct(&self) -> Option<Percent> {
         self.link.last_vesc_battery_pct()
-    }
-
-    pub(super) const fn is_flywheel(&self) -> bool {
-        match self.current {
-            Some(t) => t.is_flywheel(),
-            None => false,
-        }
     }
 
     pub(super) const fn comm_timeout_fault(&self) -> bool {
@@ -461,25 +443,16 @@ impl TelemetryTracker {
         self.comm.tick_ms(dt_ms);
     }
 
-    pub(super) fn fresh_input(&self) -> FreshInput {
-        if self.freshness >= FRESH_UNSAFE
-            && let Some(t) = self.current.as_ref()
-        {
-            FreshInput::new(
-                t.pads,
-                self.freshness >= FRESH_STATIONARY_BASE,
-                self.freshness >= FRESH_VESC_STILL,
-                is_disabled_refloat(t),
-                t.fault.is_some(),
-            )
-        } else {
-            FreshInput::new(
+    pub(super) const fn fresh_input(&self) -> FreshInput {
+        match self.freshness {
+            Freshness::Fresh(input) => input,
+            Freshness::Unavailable | Freshness::Cached(_) => FreshInput::new(
                 FootpadState::None,
                 false,
                 false,
                 false,
                 self.comm.comm_timeout_fault(),
-            )
+            ),
         }
     }
 
@@ -504,17 +477,20 @@ impl TelemetryTracker {
     /// stationary generic VESC telemetry (`0` ERPM, `<= 1 A`) with clear local
     /// ADC footpads.
     pub(super) fn allows_enter_ota(&self) -> bool {
-        self.freshness.wrapping_sub(FRESH_VESC_OTA) <= 1
+        self.fresh_input().control_pads() == Some(FootpadState::None)
     }
 
     #[inline(always)]
     pub(super) const fn is_fresh(&self) -> bool {
-        self.freshness >= FRESH_UNSAFE
+        match self.freshness {
+            Freshness::Fresh(_) => true,
+            Freshness::Unavailable | Freshness::Cached(_) => false,
+        }
     }
 
     #[inline(always)]
     pub(super) const fn is_stationary_for_settings(&self) -> bool {
-        self.freshness >= FRESH_VESC_STILL
+        self.fresh_input().control_pads().is_some()
     }
 
     #[inline(always)]
@@ -547,55 +523,63 @@ impl TelemetryTracker {
         match status {
             ReceiveStatus::Sample => {
                 self.comm.record_reply();
-                let mut freshness = FRESH_UNSAFE;
-                let mut allow_missing = false;
-                let mut evidence = ShutdownEvidence::Unsafe;
-                if let Some(telemetry) = self.current.as_mut() {
-                    if telemetry.source == Source::Vesc {
+                let Some(telemetry) = self.current.as_mut() else {
+                    self.freshness = Freshness::Unavailable;
+                    self.missing_shutdown_blocked = true;
+                    return ShutdownEvidence::Unsafe;
+                };
+                let (stationary, control_ok, evidence) = match telemetry.source {
+                    Source::Vesc => {
                         telemetry.pads = adc_pads;
-                        if telemetry.erpm == 0
-                            && telemetry.input_current.as_centiamps().unsigned_abs() <= 100
-                        {
-                            freshness = if adc_pads.is_clear() {
-                                FRESH_VESC_OTA
+                        let still = telemetry.erpm == 0
+                            && telemetry.input_current.as_centiamps().unsigned_abs() <= 100;
+                        let evidence =
+                            if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
+                                ShutdownEvidence::Missing
                             } else {
-                                FRESH_VESC_STILL
+                                ShutdownEvidence::Unsafe
                             };
-                        }
-                        if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
-                            allow_missing = true;
-                            evidence = ShutdownEvidence::Missing;
-                        }
-                    } else if telemetry.is_stationary_for_menu() {
-                        freshness = FRESH_STATIONARY_BASE + telemetry.pads.id();
-                        if telemetry.pads.is_clear() {
-                            allow_missing = true;
-                            evidence = ShutdownEvidence::Parked;
-                        }
+                        (false, still, evidence)
                     }
-                }
-                self.freshness = freshness;
-                self.missing_shutdown_blocked = !allow_missing;
+                    Source::Refloat { .. } => {
+                        let stationary = telemetry.is_stationary_for_menu();
+                        let evidence = if stationary && telemetry.pads.is_clear() {
+                            ShutdownEvidence::Parked
+                        } else {
+                            ShutdownEvidence::Unsafe
+                        };
+                        (stationary, stationary, evidence)
+                    }
+                };
+                self.freshness = Freshness::Fresh(FreshInput::new(
+                    telemetry.pads,
+                    stationary,
+                    control_ok,
+                    is_disabled_refloat(telemetry),
+                    telemetry.fault.is_some(),
+                ));
+                self.missing_shutdown_blocked = evidence == ShutdownEvidence::Unsafe;
                 evidence
             }
             ReceiveStatus::Disabled => {
                 self.comm.record_reply();
-                self.freshness = FRESH_UNAVAILABLE;
+                self.freshness = Freshness::Unavailable;
                 self.missing_evidence()
             }
             ReceiveStatus::Error => {
                 self.comm.record_miss();
-                if self.freshness >= FRESH_UNSAFE {
-                    self.freshness = 1;
-                } else if self.freshness != FRESH_UNAVAILABLE {
-                    let next = self.freshness + 1;
-                    if next < TELEMETRY_STALE_MISSES {
-                        self.freshness = next;
-                    } else {
-                        self.current = None;
-                        self.freshness = FRESH_UNAVAILABLE;
+                self.freshness = match self.freshness {
+                    Freshness::Fresh(_) => Freshness::Cached(1),
+                    Freshness::Unavailable => Freshness::Unavailable,
+                    Freshness::Cached(misses) => {
+                        if misses + 1 < TELEMETRY_STALE_MISSES {
+                            Freshness::Cached(misses + 1)
+                        } else {
+                            self.current = None;
+                            Freshness::Unavailable
+                        }
                     }
-                }
+                };
                 self.missing_evidence()
             }
         }

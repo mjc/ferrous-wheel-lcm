@@ -45,11 +45,6 @@ const _: () = assert!(SLOW_SLOT_PERIOD.is_power_of_two());
 const HEADLIGHT_PERIOD_MS: u8 = 20;
 const WS2812_PERIOD_MS: u8 = 25;
 
-const BUZZER_MODE_SHUTTING_DOWN: u8 = 1 << 0;
-const BUZZER_MODE_OFF: u8 = 1 << 1;
-const BUZZER_EXT_ACTIVE: u8 = 1 << 2;
-const BUZZER_PRESSED: u8 = 1 << 3;
-
 /// Compile-time accelerating countdown tick mask indexed by [`Shutdown::hold_step`] (`4..=30`).
 ///
 /// Spacing tightens from 5 frames down to every frame near the 2.3 s power-off threshold,
@@ -456,11 +451,7 @@ impl App {
         let mode = self.current_idle_mode();
 
         if self.buzz_div.tick() {
-            self.step_buzzer(
-                platform,
-                input,
-                Self::buzzer_mode_flags(mode, ext_active, sample.pressed),
-            );
+            self.step_buzzer(platform, input, mode, ext_active, sample.pressed);
         }
 
         let current = self.telemetry.current_ref();
@@ -574,11 +565,7 @@ impl App {
         self.lighting.render(platform, light_in);
 
         if mode != IdleMode::Off {
-            self.step_buzzer(
-                platform,
-                input,
-                Self::buzzer_mode_flags(mode, ext_active, pressed),
-            );
+            self.step_buzzer(platform, input, mode, ext_active, pressed);
             self.bms.tick_heartbeat_ms(dt_ms);
             platform.set_status_led(self.status_led_on(
                 mode,
@@ -608,22 +595,6 @@ impl App {
                 self.buzzer.trigger_preset_beeps(battery_pips(pct));
             }
         }
-    }
-
-    #[inline(always)]
-    fn buzzer_mode_flags(mode: IdleMode, ext_active: bool, pressed: bool) -> u8 {
-        let mut flags = match mode {
-            IdleMode::ShuttingDown => BUZZER_MODE_SHUTTING_DOWN,
-            IdleMode::Off => BUZZER_MODE_OFF,
-            IdleMode::Active | IdleMode::Parked | IdleMode::Dozing => 0,
-        };
-        if ext_active {
-            flags |= BUZZER_EXT_ACTIVE;
-        }
-        if pressed {
-            flags |= BUZZER_PRESSED;
-        }
-        flags
     }
 
     #[inline(always)]
@@ -676,9 +647,16 @@ impl App {
             .status_led_steady(self.store.prefs.active_low_charge_sense(), has_telemetry)
     }
 
-    fn step_buzzer<P: Platform>(&mut self, platform: &mut P, input: FreshInput, mode_flags: u8) {
+    fn step_buzzer<P: Platform>(
+        &mut self,
+        platform: &mut P,
+        input: FreshInput,
+        mode: IdleMode,
+        ext_active: bool,
+        pressed: bool,
+    ) {
         let mut tone = self.pending_tone.take();
-        if mode_flags & BUZZER_MODE_OFF != 0 {
+        if mode == IdleMode::Off {
             platform.set_buzzer(false);
             return;
         }
@@ -690,8 +668,7 @@ impl App {
             }
         }
         let current = self.telemetry.current_ref();
-        let ext_active = mode_flags & BUZZER_EXT_ACTIVE != 0;
-        let shutting_down = mode_flags & BUZZER_MODE_SHUTTING_DOWN != 0;
+        let shutting_down = mode == IdleMode::ShuttingDown;
         // Retrigger every 16 frames (400 ms) so the 320 ms `ToneId::Shutdown` finishes cleanly.
         if (ext_active || (shutting_down && current.is_some())) && self.phase.is_multiple_of(16) {
             tone = Some(ToneId::Shutdown);
@@ -711,10 +688,9 @@ impl App {
         let buzz = self.buzzer.step_10ms(BuzzerInput {
             duty,
             duty_alert_pct: self.store.prefs.duty_alert_pct,
-            flywheel_active: self.telemetry.is_flywheel(),
+            flywheel_active: current.is_some_and(lcm_core::Telemetry::is_flywheel),
             fault_active: self.telemetry.audible_fault(input),
-            lock_alarm_active: input.locked()
-                && (mode_flags & BUZZER_PRESSED != 0 || !input.pads().is_clear()),
+            lock_alarm_active: input.locked() && (pressed || !input.pads().is_clear()),
             force_unmuted,
             muted: !self.store.prefs.enable_beep(),
             trigger: tone,

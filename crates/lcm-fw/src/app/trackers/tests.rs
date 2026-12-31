@@ -501,7 +501,12 @@ proptest! {
             if consecutive_misses >= u16::from(TELEMETRY_STALE_MISSES) {
                 prop_assert_eq!(tracker.current(), None);
             }
+            let input = tracker.fresh_input();
             if let Some(s) = tracker.fresh_current() {
+                prop_assert_eq!(input.pads(), s.pads);
+                prop_assert_eq!(input.locked(), is_disabled_refloat(s));
+                prop_assert_eq!(input.fault(), s.fault.is_some());
+                prop_assert_eq!(input.control_pads(), tracker.is_stationary_for_settings().then_some(s.pads));
                 match s.source {
                     Source::Vesc => {
                         let strict_still = s.erpm == 0 && s.input_current.as_centiamps().unsigned_abs() <= 100;
@@ -517,6 +522,10 @@ proptest! {
                     }
                 }
             } else {
+                prop_assert_eq!(input.pads(), FootpadState::None);
+                prop_assert_eq!(input.control_pads(), None);
+                prop_assert!(!input.locked());
+                prop_assert_eq!(input.fault(), tracker.comm_timeout_fault());
                 prop_assert!(!tracker.allows_enter_ota());
                 prop_assert!(!tracker.is_stationary_for_settings());
             }
