@@ -297,7 +297,7 @@ enum Freshness {
 /// - bit `3`: Refloat disabled/locked, aligned with the settings locked guard
 /// - bit `4`: active footpads, aligned with the settings pads guard
 /// - bit `5`: fresh stationary Refloat access
-/// - bit `6`: active motor or comm-timeout fault, aligned with the settings fault guard
+/// - bit `6`: motor fault reported by a fresh sample, aligned with the settings fault guard
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FreshInput(u8);
 
@@ -450,10 +450,6 @@ impl TelemetryTracker {
         self.comm.comm_timeout_fault()
     }
 
-    pub(super) const fn audible_fault(&self, input: FreshInput) -> bool {
-        input.fault() && self.is_fresh()
-    }
-
     #[cfg(not(target_os = "none"))]
     pub(super) fn tick_comm_ms(&mut self, dt_ms: u32) {
         self.comm.tick_ms(dt_ms);
@@ -462,13 +458,8 @@ impl TelemetryTracker {
     pub(super) const fn fresh_input(&self) -> FreshInput {
         match self.freshness {
             Freshness::Fresh(input) => input,
-            Freshness::Unavailable | Freshness::Cached(_) => FreshInput::new(
-                FootpadState::None,
-                false,
-                false,
-                false,
-                self.comm.comm_timeout_fault(),
-            ),
+            // A missing reply cannot report a motor fault or authorize a one-tap shutdown.
+            Freshness::Unavailable | Freshness::Cached(_) => FreshInput(0),
         }
     }
 

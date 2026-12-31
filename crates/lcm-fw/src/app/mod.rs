@@ -769,7 +769,7 @@ impl App {
             duty,
             duty_alert_pct: self.store.prefs.duty_alert_pct,
             flywheel_active: current.is_some_and(lcm_core::DisplaySample::is_flywheel),
-            fault_active: self.telemetry.audible_fault(input),
+            fault_active: input.fault(),
             lock_alarm_active: input.locked() && (pressed || !input.pads().is_clear()),
             force_unmuted,
             muted: !self.store.prefs.enable_beep(),

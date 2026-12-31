@@ -49,6 +49,9 @@ impl App {
         let mut flags = self.telemetry.fresh_input().settings_guard_flags();
         if fresh {
             flags |= GUARD_TELEMETRY_FRESH;
+        } else if self.telemetry.comm_timeout_fault() {
+            // Preserve the bridge diagnostic without treating silence as a motor fault.
+            flags |= settings::GUARD_FAULT_ACTIVE;
         }
         if self.menu.is_active() {
             flags |= GUARD_MENU_ACTIVE;

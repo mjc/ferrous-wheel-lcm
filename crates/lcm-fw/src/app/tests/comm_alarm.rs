@@ -24,7 +24,12 @@ fn lost_link_warns_visually_without_sounding_buzzer() {
         poll(&mut app, &mut board, None);
     }
     assert!(app.telemetry.comm_timeout_fault());
-    assert!(app.telemetry.fresh_input().fault());
+    board.button = true;
+    for _ in 0..50 {
+        assert_eq!(app.tick_1ms(&mut board, None), AppAction::Continue);
+    }
+    board.button = false;
+    assert!(!app.telemetry.fresh_input().fault());
     for _ in 0..120_000 {
         assert_eq!(app.tick_1ms(&mut board, None), AppAction::Continue);
     }
@@ -49,4 +54,6 @@ fn lost_link_warns_visually_without_sounding_buzzer() {
         app.tick_1ms(&mut board, None);
     }
     assert!(board.buzz_seen);
+    board.button = true;
+    assert!((0..10).any(|_| app.tick_1ms(&mut board, None) == AppAction::Shutdown));
 }

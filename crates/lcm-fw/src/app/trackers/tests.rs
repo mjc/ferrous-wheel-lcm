@@ -525,7 +525,7 @@ proptest! {
                 prop_assert_eq!(input.pads(), FootpadState::None);
                 prop_assert_eq!(input.control_pads(), None);
                 prop_assert!(!input.locked());
-                prop_assert_eq!(input.fault(), tracker.comm_timeout_fault());
+                prop_assert!(!input.fault());
                 prop_assert!(!tracker.allows_enter_ota());
                 prop_assert!(!tracker.is_stationary_for_settings());
             }

@@ -755,7 +755,7 @@ fn adv2_external_shutdown_waits_4s_without_dropping_latch_and_recovers() {
 }
 
 #[test]
-fn comm_timeout_fault_after_5_misses_and_immediate_fault_kill() {
+fn comm_timeout_requires_a_deliberate_hold_after_a_parked_reply() {
     let mut p = Mock {
         reply: Some(parked_frame()),
         ..Mock::default()
@@ -773,9 +773,16 @@ fn comm_timeout_fault_after_5_misses_and_immediate_fault_kill() {
     }
     assert!(app.telemetry.comm_timeout_fault());
 
-    // A fresh button press during an active fault while parked triggers immediate kill.
+    // A tap in the magenta state must not cut power. A deliberate hold still works.
     p.button = true;
-    assert_eq!(app.step(&mut p, &mut rx), AppAction::Shutdown);
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    p.button = false;
+    assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    p.button = true;
+    for _ in 0..30 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    assert!((0..6).any(|_| app.step(&mut p, &mut rx) == AppAction::Shutdown));
 }
 
 #[test]

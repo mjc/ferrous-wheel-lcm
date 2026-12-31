@@ -1004,7 +1004,11 @@ fn consecutive_settings_requests_age_freshness_raise_comm_fault_and_allow_shutdo
             app.observe_frame(PollKind::SettingsReply, Some(&req), &mut p),
             AppAction::Continue
         );
-        let _ = take_reply(&mut app);
+        let response = take_reply(&mut app);
+        assert_eq!(
+            response.snapshot.guard_flags & settings::GUARD_FAULT_ACTIVE != 0,
+            seq >= 6
+        );
         assert_eq!(app.telemetry.comm_timeout_fault(), seq >= 6);
     }
     assert!(app.telemetry.current().is_none());
