@@ -3,6 +3,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use proptest::prelude::*;
+use vesc_protocol::parse_short_frame;
 
 use super::*;
 
@@ -186,8 +187,6 @@ proptest! {
         let mut frame = [0u8; REQUEST_FRAME_LEN];
         prop_assert!(encode_request_into(req, &mut frame));
         prop_assert_eq!(frame.as_slice(), expected_frame.as_slice());
-        prop_assert_eq!(decode_request_frame(&frame), Some(req));
-
         let payload = parse_short_frame(&frame).unwrap();
         prop_assert_eq!(decode_request_payload(payload), Some(req));
         // Cross-decoder isolation.
@@ -204,7 +203,7 @@ proptest! {
         let mut frame = [0u8; REQUEST_FRAME_LEN];
         prop_assert!(encode_request_into(req, &mut frame));
         frame[byte_idx] ^= 1u8 << bit;
-        prop_assert_eq!(decode_request_frame(&frame), None);
+        prop_assert_eq!(parse_short_frame(&frame).and_then(decode_request_payload), None);
     }
 
     #[test]
@@ -225,7 +224,7 @@ proptest! {
             p[8] = val;
             let frame = model_short_frame(&p);
             prop_assert_eq!(decode_request_payload(&p), None);
-            prop_assert_eq!(decode_request_frame(&frame), None);
+            prop_assert_eq!(parse_short_frame(&frame).and_then(decode_request_payload), None);
         }
 
         let mut wrong_kind = [0u8; REQUEST_PAYLOAD_LEN];
@@ -368,7 +367,7 @@ proptest! {
         bytes in proptest::collection::vec(any::<u8>(), 0..64),
     ) {
         let _ = decode_request_payload(&bytes);
-        let _ = decode_request_frame(&bytes);
+        let _ = parse_short_frame(&bytes).and_then(decode_request_payload);
         let _ = decode_response_payload(&bytes);
     }
 }

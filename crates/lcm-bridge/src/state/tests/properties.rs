@@ -416,10 +416,12 @@ proptest! {
                         let (got_seq, len) = got.expect("queued session must encode request");
                         prop_assert_eq!(got_seq, seq);
                         prop_assert_eq!(usize::from(len.get()), settings::REQUEST_FRAME_LEN);
-                        let decoded = settings::decode_request_frame(
+                        let payload = vesc_protocol::parse_short_frame(
                             &out[..settings::REQUEST_FRAME_LEN],
                         )
-                        .expect("encoded request must decode");
+                        .expect("encoded request must be a valid short frame");
+                        let decoded = settings::decode_request_payload(payload)
+                            .expect("encoded request must decode");
                         prop_assert_eq!(decoded.seq, seq);
                         prop_assert_eq!(decoded.action.to_raw().0.id(), op_code);
                         prop_assert_eq!(decoded.action.to_raw().1, value);

@@ -36,13 +36,6 @@ impl BatterySoc {
     /// Full-charge display threshold (`>= 99%`) valid across every cell count.
     pub const FULL_CHARGE_PCT: u8 = 99;
 
-    /// Construct a known state of charge from a validated percentage.
-    #[inline(always)]
-    #[must_use]
-    pub const fn from_percent(percent: Percent) -> Self {
-        Self(percent.get())
-    }
-
     /// Record a validated VESC `battery_level` percentage.
     #[inline(always)]
     pub fn observe(&mut self, percent: Percent) {
