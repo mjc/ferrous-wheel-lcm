@@ -57,6 +57,49 @@ impl<const N: usize> EepromRegion<N> {
         }
         Ok(())
     }
+
+    /// Replace a record whose first byte is its commit marker.
+    ///
+    /// Changed body bytes are programmed only while the marker is invalid. The
+    /// caller must reject any other marker, including an erased byte. Unchanged
+    /// records require no programming.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first controller or verification failure.
+    #[inline(never)]
+    pub fn write_header_last(self, bytes: &[u8; N]) -> Result<(), EepromError> {
+        if N == 0 {
+            return Ok(());
+        }
+
+        let session = Unlocked::acquire()?;
+        let start = self.range().start;
+        if self
+            .cells()
+            .zip(bytes)
+            .all(|(cell, &value)| cell.read() == value)
+        {
+            return Ok(());
+        }
+        // Visit the marker twice in the same programming loop. The first visit
+        // invalidates a previously committed record. The last commits the new
+        // body. For a 16-byte record the compiler reduces % N to a bit mask.
+        for step in 0..=N {
+            let i = step % N;
+            let cell = Cell::at_offset(start + i);
+            let expected = bytes[i];
+            let current = cell.read();
+            if step == 0 && current != expected {
+                continue;
+            }
+            let value = if step == 0 { !expected } else { expected };
+            if current != value {
+                session.program(cell, value)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Byte at an offset inside a checked region.
