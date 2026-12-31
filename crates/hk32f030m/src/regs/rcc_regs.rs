@@ -79,21 +79,6 @@ pub mod rcc {
     pub const APB2ENR_TIM1: u32 = 1 << 11;
     /// `RCC_APB2ENR.USART1EN` (bit 14).
     pub const APB2ENR_USART1: u32 = 1 << 14;
-
-    /// Return `true` when the factory HSI trim word (`0x1FFF_F820`) has a
-    /// non-zero 11-bit `HSITRIM` value (`CR_HSITRIM_VALUE_MASK = 0x7FF`) and no
-    /// overlapping set bits between its low and high halfwords
-    /// (`(trim & CR_HSITRIM_VALUE_MASK) != 0 && (trim & (trim >> 16)) == 0`).
-    ///
-    /// Rejects blank `0x0000_0000` words and words whose active `bits 10:0` are
-    /// zero (such as `0x07FF_F800`) so callers never wipe the reset default
-    /// `HSITRIM` bits to zero. Note: this checks non-overlapping halfwords only
-    /// rather than exact bitwise complement
-    /// (`(trim ^ (trim >> 16)) & 0xffff == 0xffff`).
-    #[must_use]
-    pub const fn has_non_overlapping_hsi_trim(trim: u32) -> bool {
-        (trim & CR_HSITRIM_VALUE_MASK) != 0 && (trim & (trim >> 16)) == 0
-    }
 }
 
 bitflags! {
@@ -123,69 +108,5 @@ bitflags! {
         const TIM1 = rcc::APB2ENR_TIM1;
         /// `USART1` clock gate (`USART1EN`, bit 14).
         const USART1 = rcc::APB2ENR_USART1;
-    }
-}
-
-/// Reset cause decoded from `RCC_CSR` before clearing reset flags (`RMVF`).
-///
-/// Encoding the cause as an enum prevents impossible combinations such as an
-/// independent watchdog reset that is not also a warm reset, while preserving
-/// window-watchdog (`WWDGRSTF`) and low-power (`LPWRRSTF`) reset flags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResetCause {
-    /// Cold power-on, external pin, or unflagged reset.
-    Cold,
-    /// Software reset (`RCC_CSR.SFTRSTF`).
-    Software,
-    /// Independent watchdog reset (`RCC_CSR.IWDGRSTF`).
-    Watchdog,
-    /// Window watchdog reset (`RCC_CSR.WWDGRSTF`).
-    WindowWatchdog,
-    /// Low-power management reset (`RCC_CSR.LPWRRSTF`).
-    LowPower,
-}
-
-impl ResetCause {
-    /// Decode `RCC_CSR` reset flags (precedence: `IWDG`, `WWDG`, `SFT`, `LPWR`).
-    #[must_use]
-    pub const fn from_csr(csr: u32) -> Self {
-        if csr & rcc::CSR_IWDGRSTF != 0 {
-            Self::Watchdog
-        } else if csr & rcc::CSR_WWDGRSTF != 0 {
-            Self::WindowWatchdog
-        } else if csr & rcc::CSR_SFTRSTF != 0 {
-            Self::Software
-        } else if csr & rcc::CSR_LPWRRSTF != 0 {
-            Self::LowPower
-        } else {
-            Self::Cold
-        }
-    }
-
-    /// Return `true` if the previous reset was triggered by `IWDG`.
-    #[must_use]
-    pub const fn is_watchdog(self) -> bool {
-        match self {
-            Self::Watchdog => true,
-            Self::Cold | Self::Software | Self::WindowWatchdog | Self::LowPower => false,
-        }
-    }
-
-    /// Return `true` if the previous reset was triggered by software.
-    #[must_use]
-    pub const fn is_soft_reset(self) -> bool {
-        match self {
-            Self::Software => true,
-            Self::Cold | Self::Watchdog | Self::WindowWatchdog | Self::LowPower => false,
-        }
-    }
-
-    /// Return `true` for loader warm resets (`Software` or `IWDG` `Watchdog`).
-    #[must_use]
-    pub const fn is_warm(self) -> bool {
-        match self {
-            Self::Software | Self::Watchdog => true,
-            Self::Cold | Self::WindowWatchdog | Self::LowPower => false,
-        }
     }
 }

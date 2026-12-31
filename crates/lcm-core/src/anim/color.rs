@@ -12,6 +12,7 @@ pub fn scale_u8(val: u8, scale: u8) -> u8 {
 }
 
 /// Triangle wave spanning `0..=255` over one 256-tick period.
+#[inline(never)]
 #[must_use]
 pub const fn tri_wave(phase: u8) -> u8 {
     if phase & 0x80 == 0 {
@@ -73,13 +74,6 @@ pub fn ceil_div_by_10(value: u8) -> u8 {
 #[inline(always)]
 pub(super) fn div_by_43(value: u8) -> u8 {
     (((u32::from(value) * 191) >> 13).to_le_bytes())[0]
-}
-
-#[cfg(test)]
-#[inline(always)]
-pub(super) fn rem_by_18(value: u8) -> u8 {
-    let q = ((u32::from(value) * 1_821) >> 15).to_le_bytes()[0];
-    value - q * 18
 }
 
 #[inline(never)]

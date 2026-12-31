@@ -188,14 +188,6 @@ impl Telemetry {
             && self.input_current.as_centiamps().unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
     }
 
-    /// Return `true` when this sample is a fresh, idle Refloat reading that
-    /// qualifies for guarded button-hold shutdown.
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_safe_parked_for_shutdown(&self) -> bool {
-        self.is_stationary_refloat() && self.pads.is_clear()
-    }
-
     /// Return `true` when this sample is a fresh, stationary Refloat reading
     /// suitable for footpad-driven settings menu navigation (allows footpad contact).
     #[inline(always)]
@@ -764,7 +756,10 @@ mod tests {
                                 ),
                                 decivolts: Decivolts::try_new(600).unwrap(),
                             };
-                            assert_eq!(expected, sample.is_safe_parked_for_shutdown());
+                            assert_eq!(
+                                expected,
+                                sample.is_stationary_for_menu() && sample.pads.is_clear()
+                            );
                         }
                     }
                 }
@@ -784,7 +779,7 @@ mod tests {
             decivolts: Decivolts::try_new(600).unwrap(),
         };
         assert!(parked.is_stationary_vesc_for_shutdown());
-        assert!(!parked.is_safe_parked_for_shutdown());
+        assert!(!parked.is_stationary_for_menu());
 
         let riding = Telemetry {
             motion: Motion::Riding {

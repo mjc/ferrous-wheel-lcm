@@ -40,5 +40,5 @@ pub use memory::{
 pub use regs::{
     AhbClocks, AlternateFunction, Apb2Clocks, BaudDivider, GpioPin, GpioPort, IOMUX_BASE,
     IOMUX_END, IwdgPrescaler, IwdgReload, OutputSpeed, OutputType, Pin, PinMode, PortConfig, Pull,
-    RegisterUpdate, ResetCause, SysTickReload,
+    RegisterUpdate, SysTickReload,
 };

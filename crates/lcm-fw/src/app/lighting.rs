@@ -90,7 +90,7 @@ impl PackedSpan {
         Self::bar(10, rgb)
     }
 
-    #[inline(always)]
+    #[inline(never)]
     const fn bar(end: u8, rgb: [u8; 3]) -> Option<Self> {
         let raw = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], end.wrapping_add(1)]);
         match NonZeroU32::new(raw) {
@@ -152,6 +152,7 @@ impl Lighting {
         self.preview_hue = hue;
     }
 
+    #[inline(never)]
     pub(super) fn clear_previews(&mut self) {
         self.preview_effect = None;
         self.preview_hue = None;
@@ -181,6 +182,7 @@ impl Lighting {
 
     /// Update remote per-channel brightness baselines, light direction history,
     /// and any VESC `battery_level` carried by fallback telemetry.
+    #[inline(never)]
     pub(super) fn observe_sample(&mut self, t: &Telemetry, vesc_battery_pct: Option<Percent>) {
         self.brightness.observe_remote(t.brightness());
         self.display_dir = Some(self.display.headlight_dir(t));
@@ -649,10 +651,5 @@ const fn toggle_span(enabled: bool, intensity: u8) -> Option<PackedSpan> {
 
 #[inline(always)]
 pub(super) fn scale_pct_to_u8(percent: u8) -> u8 {
-    lcm_core::anim::scale_pct_to_u8(percent)
-}
-
-#[cfg(test)]
-pub(super) const fn scale_percent(percent: u8) -> u8 {
     lcm_core::anim::scale_pct_to_u8(percent)
 }

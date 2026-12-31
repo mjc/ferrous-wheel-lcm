@@ -200,13 +200,6 @@ pub mod tim1 {
     /// `TIM1_BDTR` (`+0x44`): break and dead-time (`MOE`).
     pub const BDTR: u32 = 0x44;
 
-    /// Auto-reload value (`9999`) for a 100 Hz PWM period (`10_000` ticks at 1 MHz).
-    pub const PERIOD_100HZ: u32 = 9999;
-    /// Full cycle tick count (`PERIOD_100HZ + 1 = 10_000`).
-    ///
-    /// In PWM mode 2, setting `CCR2 = FULL_PERIOD_TICKS` keeps the output
-    /// inactive for every counter value `0..=9999` (true 0% duty).
-    pub const FULL_PERIOD_TICKS: u32 = PERIOD_100HZ + 1;
     /// `TIM1_PSC` value dividing 32 MHz `PCLK` down to a 1 MHz timer tick.
     pub const PSC_DIV_32: u32 = 31;
     /// `TIM1_CR1.CEN`: counter enable (bit 0).
@@ -230,37 +223,6 @@ pub mod tim1 {
     pub const CCER_CH2_ACTIVE_LOW: u32 = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7);
     /// `TIM1_BDTR.MOE`: main output enable (bit 15).
     pub const BDTR_MOE: u32 = 1 << 15;
-
-    #[inline]
-    const fn clamp_percent(duty_pct: u16) -> u32 {
-        let clamped = if duty_pct > 100 {
-            100
-        } else {
-            duty_pct.to_le_bytes()[0]
-        };
-        u32::from_le_bytes([clamped, 0, 0, 0])
-    }
-
-    /// Convert a `0..=100` percentage into a true full-range PWM-mode-2
-    /// `TIM1_CCR2` compare value (`10_000` = 0% active, `0` = 100% active).
-    #[inline]
-    #[must_use]
-    pub const fn duty_to_ccr2_full_range(duty_pct: u16) -> u32 {
-        FULL_PERIOD_TICKS - clamp_percent(duty_pct) * 100
-    }
-
-    /// Convert a `0..=100` headlight brightness percentage into Floatwheel's
-    /// legacy inverted `TIM1_CCR2` curve (`9999` = off, `99` = 100%).
-    ///
-    /// Note that `9999` and `99` leave switching intervals at both endpoints;
-    /// generic `embedded_hal::pwm::SetDutyCycle` callers should use
-    /// [`duty_to_ccr2_full_range`] instead. Board-specific Floatwheel curves
-    /// belong in board code (`lcm-fw`).
-    #[inline]
-    #[must_use]
-    pub const fn duty_to_ccr2(duty_pct: u16) -> u32 {
-        PERIOD_100HZ - clamp_percent(duty_pct) * 99
-    }
 }
 
 /// Base address of `USART1` (`0x4001_3800`).

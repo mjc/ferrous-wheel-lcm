@@ -212,7 +212,7 @@ fn unsafe_or_missing_sample_cancels_until_released() {
         }
         let ev = if bad
             .as_ref()
-            .is_some_and(Telemetry::is_safe_parked_for_shutdown)
+            .is_some_and(|t| t.is_stationary_for_menu() && t.pads.is_clear())
         {
             ShutdownEvidence::Parked
         } else {

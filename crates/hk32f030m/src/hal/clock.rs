@@ -7,7 +7,7 @@ use super::tim1::Pwm977Hz;
 use super::time::MillisecondTick;
 use super::usart::Uart1Ready;
 use crate::memory::HSI_TRIM_ADDR;
-pub use crate::regs::{AhbClocks, Apb2Clocks, ResetCause};
+pub use crate::regs::{AhbClocks, Apb2Clocks};
 use crate::regs::{FLASH_CTRL_BASE, RCC_BASE, flash as flash_regs, rcc};
 
 /// Configure `FLASH_ACR` to 2 wait states, apply factory `HSI_TRIM` when valid,

@@ -309,7 +309,7 @@ proptest! {
         prop_assert_eq!(t_plain.fresh_input().fault(), fault != 0);
         prop_assert_eq!(
             t_plain.allows_enter_ota(),
-            sample.is_safe_parked_for_shutdown()
+            sample.is_stationary_for_menu() && sample.pads.is_clear()
         );
         prop_assert_eq!(
             t_plain.is_stationary_for_settings(),
@@ -317,7 +317,7 @@ proptest! {
         );
         prop_assert_eq!(
             ev_plain,
-            if sample.is_safe_parked_for_shutdown() {
+            if sample.is_stationary_for_menu() && sample.pads.is_clear() {
                 ShutdownEvidence::Parked
             } else {
                 ShutdownEvidence::Unsafe
@@ -439,7 +439,7 @@ proptest! {
                     if tracker.is_fresh() {
                         consecutive_misses = 0;
                         let sample = tracker.fresh_current().unwrap();
-                        blocked = !sample.is_safe_parked_for_shutdown();
+                        blocked = !(sample.is_stationary_for_menu() && sample.pads.is_clear());
                         prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Parked });
                     } else {
                         consecutive_misses = consecutive_misses.saturating_add(1);
@@ -483,7 +483,9 @@ proptest! {
                         if let Some(s) = tracker.fresh_current() {
                             blocked = match s.source {
                                 Source::Vesc => !(s.is_stationary_vesc_for_shutdown() && s.pads.is_clear()),
-                                Source::Refloat { .. } => !s.is_safe_parked_for_shutdown(),
+                                Source::Refloat { .. } => {
+                                    !(s.is_stationary_for_menu() && s.pads.is_clear())
+                                }
                             };
                         }
                     }
@@ -508,7 +510,10 @@ proptest! {
                     }
                     Source::Refloat { .. } => {
                         prop_assert_eq!(tracker.is_stationary_for_settings(), s.is_stationary_for_menu());
-                        prop_assert_eq!(tracker.allows_enter_ota(), s.is_safe_parked_for_shutdown());
+                        prop_assert_eq!(
+                            tracker.allows_enter_ota(),
+                            s.is_stationary_for_menu() && s.pads.is_clear()
+                        );
                     }
                 }
             } else {
@@ -666,7 +671,7 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
     let evidence = poll_refloat(&mut tracker, &locked_payload);
     let sample = tracker.fresh_current().expect("active disabled sample");
     assert!(is_disabled_refloat(sample));
-    let expected_parked = sample.is_safe_parked_for_shutdown();
+    let expected_parked = sample.is_stationary_for_menu() && sample.pads.is_clear();
     assert_eq!(
         evidence,
         if expected_parked {

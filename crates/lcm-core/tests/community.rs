@@ -525,7 +525,7 @@ fn external_shutdown_payload_and_flywheel_flag() {
         panic!("expected flywheel telemetry");
     };
     assert!(flywheel.is_flywheel());
-    assert!(!flywheel.is_safe_parked_for_shutdown());
+    assert!(!(flywheel.is_stationary_for_menu() && flywheel.pads.is_clear()));
 
     let Ok(Reply::Sample(running)) = decode(&RUN) else {
         panic!("expected running telemetry");

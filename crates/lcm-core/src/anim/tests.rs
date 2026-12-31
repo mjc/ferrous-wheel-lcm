@@ -1,4 +1,4 @@
-use super::color::{div_by_10, div_by_43, rem_by_6, rem_by_10, rem_by_18};
+use super::color::{div_by_10, div_by_43, rem_by_6, rem_by_10};
 use super::*;
 use crate::FootpadState;
 
@@ -40,7 +40,6 @@ fn byte_division_reciprocals_and_remainders_are_exhaustive() {
         assert_eq!(div_by_10(value), value / 10);
         assert_eq!(rem_by_10(value), value % 10);
         assert_eq!(div_by_43(value), value / 43);
-        assert_eq!(rem_by_18(value), value % 18);
         assert_eq!(rem_by_6(value), value % 6);
     }
 }

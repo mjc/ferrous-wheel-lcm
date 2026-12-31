@@ -324,16 +324,6 @@ impl Display {
         footpad_fade_scale(motion, erpm)
     }
 
-    /// Return whether footpad indicators are currently visible for `(motion, erpm)`.
-    ///
-    /// Mirrors [`Self::status_bar_with_options`] (`Some` while parked or fading below
-    /// `475` ERPM, `None` once fully faded out while riding).
-    #[inline(always)]
-    #[must_use]
-    pub fn footpad_visible(motion: Motion, erpm: i32) -> bool {
-        footpad_fade_scale(motion, erpm).is_some()
-    }
-
     /// Track headlight direction only, without decoding or scaling brightness.
     pub fn headlight_dir(&mut self, t: &Telemetry) -> HeadlightDir {
         match t.motion {
