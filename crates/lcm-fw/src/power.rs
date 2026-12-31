@@ -79,10 +79,11 @@ pub enum IdleMode {
     Off,
 }
 
-/// Pure host-testable tiered idle auto-shutdown timer backed by a single `u16` tick counter.
+/// Cache the idle mode when the 76 ms counter changes so the 1 kHz loop only reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IdleTimer {
     ticks: u16,
+    mode: IdleMode,
 }
 
 impl IdleTimer {
@@ -90,13 +91,25 @@ impl IdleTimer {
     #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {
-        Self { ticks: 0 }
+        Self {
+            ticks: 0,
+            mode: IdleMode::Active,
+        }
     }
 
     /// Return the current [`IdleMode`] derived from the elapsed parked tick count.
-    #[inline(never)]
     #[must_use]
     pub const fn mode(self) -> IdleMode {
+        self.mode
+    }
+
+    #[inline(never)]
+    fn set_ticks(&mut self, ticks: u16) {
+        self.ticks = ticks;
+        self.mode = self.classify();
+    }
+
+    const fn classify(&self) -> IdleMode {
         if self.ticks < IDLE_PARKED_AT {
             IdleMode::Active
         } else if self.ticks < IDLE_DOZING_AT {
@@ -120,14 +133,14 @@ impl IdleTimer {
     /// Reset and cancel any running idle countdown while the settings menu is open.
     #[inline(always)]
     pub fn pause_for_config(&mut self) {
-        self.ticks = 0;
+        *self = Self::new();
     }
 
     /// Hold in [`IdleMode::Dozing`] without entering [`IdleMode::ShuttingDown`].
     #[inline(always)]
     pub fn hold_dozing(&mut self) {
         if self.ticks >= IDLE_SHUTDOWN_AT {
-            self.ticks = IDLE_SHUTDOWN_AT - 1;
+            self.set_ticks(IDLE_SHUTDOWN_AT - 1);
         }
     }
 
@@ -152,7 +165,7 @@ impl IdleTimer {
         } else {
             IDLE_OFF_AT - 1
         };
-        self.ticks = (self.ticks + 1).min(limit);
+        self.set_ticks((self.ticks + 1).min(limit));
         self.mode()
     }
 
@@ -166,14 +179,16 @@ impl IdleTimer {
     ///   non-Refloat telemetry can never finish an automatic shutdown.
     pub fn update(&mut self, pressed: bool, evidence: ShutdownEvidence) -> IdleMode {
         if pressed {
-            self.ticks = 0;
+            *self = Self::new();
         } else {
             match evidence {
-                ShutdownEvidence::Unsafe => self.ticks = 0,
-                ShutdownEvidence::Parked if self.ticks < IDLE_OFF_AT => self.ticks += 1,
+                ShutdownEvidence::Unsafe => *self = Self::new(),
+                ShutdownEvidence::Parked if self.ticks < IDLE_OFF_AT => {
+                    self.set_ticks(self.ticks + 1)
+                }
                 ShutdownEvidence::Parked => {}
                 ShutdownEvidence::Missing if self.ticks >= IDLE_SHUTDOWN_AT => {
-                    self.ticks = IDLE_SHUTDOWN_AT - 1;
+                    self.set_ticks(IDLE_SHUTDOWN_AT - 1);
                 }
                 ShutdownEvidence::Missing => {}
             }

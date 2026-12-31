@@ -21,6 +21,7 @@ pub use vesc_units::CentiampCurrent;
 
 /// Unified Refloat identification poll frame used by universal LCM firmware.
 pub const UNIVERSAL_LCM_POLL_FRAME: [u8; 20] = encode_lcm_poll_frame::<20>(b"FWLCM_0_1_0\0");
+const REFLOAT_LCM_POLL_FRAME: [u8; 8] = encode_lcm_poll_frame::<8>(b"");
 
 /// ALCM compact `COMM_GET_VALUES_SETUP_SELECTIVE` bitmask (20-byte reply):
 /// `curr_in` (3), `duty_now` (4), `rpm` (5), `v_in` (7), `battery_level` (8),
@@ -31,6 +32,31 @@ pub const VALUES_SETUP_SELECTIVE_MASK: u32 = vesc_protocol::telemetry::VALUES_SE
 /// with [`VALUES_SETUP_SELECTIVE_MASK`].
 pub const VALUES_SETUP_SELECTIVE_REQUEST_FRAME: [u8; 10] =
     vesc_protocol::telemetry::VALUES_SETUP_LCM_REQUEST_FRAME;
+
+/// Compact outbound request chosen by the universal Refloat/VESC link state machine.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UniversalRequest {
+    /// Ask an unidentified controller to identify itself as Refloat.
+    IdentifyRefloat = 1,
+    /// Poll an identified Refloat controller.
+    Refloat = 2,
+    /// Request selective telemetry from a VESC controller.
+    VescValues = 3,
+}
+
+impl UniversalRequest {
+    /// Return the pre-sealed short frame for this request.
+    #[inline(always)]
+    #[must_use]
+    pub const fn frame(self) -> &'static [u8] {
+        match self {
+            Self::IdentifyRefloat => &UNIVERSAL_LCM_POLL_FRAME,
+            Self::Refloat => &REFLOAT_LCM_POLL_FRAME,
+            Self::VescValues => &VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
+        }
+    }
+}
 
 /// Surfdado LCM custom app-data command ID (`COMM_CUSTOM_APP_DATA = 36`).
 pub const LCM_COMMAND_ID: u8 = 202;
@@ -476,6 +502,12 @@ impl Link {
     /// After three missed polls or a disabled response, spend 49 slots on
     /// `COMM_GET_VALUES_SETUP_SELECTIVE` before rechecking Refloat.
     pub fn request_universal(&mut self) -> &'static [u8] {
+        self.request_universal_kind().frame()
+    }
+
+    /// Advance universal link state and return a one-byte outbound request selector.
+    #[inline(never)]
+    pub fn request_universal_kind(&mut self) -> UniversalRequest {
         self.account_for_unanswered_refloat();
         if self.phase >= PHASE_VESC_FALLBACK_MIN {
             self.phase = if self.phase > PHASE_VESC_FALLBACK_MIN {
@@ -484,13 +516,13 @@ impl Link {
                 PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
             };
             self.pending = Some(PendingSource::Vesc);
-            &VALUES_SETUP_SELECTIVE_REQUEST_FRAME
+            UniversalRequest::VescValues
         } else {
             self.pending = Some(PendingSource::Refloat);
             if self.phase >= PHASE_REFLOAT_IDENTIFIED {
-                &const { encode_lcm_poll_frame::<8>(b"") }
+                UniversalRequest::Refloat
             } else {
-                &UNIVERSAL_LCM_POLL_FRAME
+                UniversalRequest::IdentifyRefloat
             }
         }
     }

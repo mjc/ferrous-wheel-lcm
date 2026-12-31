@@ -6,9 +6,8 @@ use lcm_core::{
     prefs::{AnimSlot, DutyAlertThreshold, HeadlightPreset},
 };
 use lcm_protocol::settings::{
-    self, GUARD_CAN_WRITE, GUARD_FAULT_ACTIVE, GUARD_LOCKED, GUARD_MENU_ACTIVE, GUARD_PADS_ACTIVE,
-    GUARD_PREFS_SAVED, GUARD_STATIONARY, GUARD_TELEMETRY_FRESH, SettingsAction, SettingsRequest,
-    SettingsSnapshot, SettingsStatus,
+    self, GUARD_CAN_WRITE, GUARD_MENU_ACTIVE, GUARD_PREFS_SAVED, GUARD_TELEMETRY_FRESH,
+    SettingsAction, SettingsRequest, SettingsSnapshot, SettingsStatus,
 };
 
 /// Queued remote settings response capturing the authoritative guard byte
@@ -47,45 +46,27 @@ impl App {
 
     fn settings_write_gate(&self) -> (u8, Option<SettingsStatus>) {
         let fresh = self.telemetry.is_fresh();
-        let stationary = self.telemetry.is_stationary_for_settings();
-        let input = self.telemetry.fresh_input();
-        let locked = input.locked();
-        let pads_active = input.pads() != lcm_core::FootpadState::None;
-        let menu_active = self.menu.is_active();
-        let fault_active = input.fault();
-        let mut flags = 0u8;
+        let mut flags = self.telemetry.fresh_input().settings_guard_flags();
         if fresh {
             flags |= GUARD_TELEMETRY_FRESH;
         }
-        if stationary {
-            flags |= GUARD_STATIONARY;
-        }
-        if locked {
-            flags |= GUARD_LOCKED;
-        }
-        if pads_active {
-            flags |= GUARD_PADS_ACTIVE;
-        }
-        if menu_active {
+        if self.menu.is_active() {
             flags |= GUARD_MENU_ACTIVE;
-        }
-        if fault_active {
-            flags |= GUARD_FAULT_ACTIVE;
         }
         if !self.store.is_dirty() {
             flags |= GUARD_PREFS_SAVED;
         }
         let denial = if !fresh {
             Some(SettingsStatus::StaleTelemetry)
-        } else if locked {
+        } else if flags & settings::GUARD_LOCKED != 0 {
             Some(SettingsStatus::Locked)
-        } else if fault_active {
+        } else if flags & settings::GUARD_FAULT_ACTIVE != 0 {
             Some(SettingsStatus::FaultActive)
-        } else if !stationary {
+        } else if flags & settings::GUARD_STATIONARY == 0 {
             Some(SettingsStatus::NotStationary)
-        } else if pads_active {
+        } else if flags & settings::GUARD_PADS_ACTIVE != 0 {
             Some(SettingsStatus::PadsActive)
-        } else if menu_active {
+        } else if flags & settings::GUARD_MENU_ACTIVE != 0 {
             Some(SettingsStatus::MenuActive)
         } else {
             flags |= GUARD_CAN_WRITE;
@@ -108,7 +89,7 @@ impl App {
         }
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub(super) fn handle_settings_request<P: Platform>(
         &mut self,
         req: SettingsRequest,
@@ -123,6 +104,7 @@ impl App {
         });
     }
 
+    #[inline(always)]
     fn apply_settings_action<P: Platform>(
         &mut self,
         action: SettingsAction,

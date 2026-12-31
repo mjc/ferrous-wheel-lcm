@@ -11,7 +11,7 @@ use hk32f030m::hal::{
 };
 use lcm_core::Headlight;
 
-use crate::app::{AdcState, App, AppAction, Platform, PollKind};
+use crate::app::{AdcState, App, AppAction, Platform, PollKind, PollRequest};
 use crate::board::{
     Buzzer, PowerButton, PowerLatch, StatusLed, Uart1Port, read_adc, set_headlights, show_pixels,
 };
@@ -118,7 +118,7 @@ pub fn run_app() -> ! {
     if let Some(prefs_buf) = frame.first_chunk_mut::<{ lcm_core::prefs::PREFS_BYTES }>() {
         app.load_prefs_with_buf(&mut platform, prefs_buf);
     }
-    let mut uart = UartSession::<PollKind>::new();
+    let mut uart = UartSession::<PollKind, Option<PollRequest>>::new();
     let mut now_ms: u8 = 0;
     let mut poll_div = Divider::<POLL_PERIOD_MS>::fire_first();
     let mut adc_div = Divider::<ADC_PERIOD_MS>::fire_first();
@@ -153,15 +153,15 @@ pub fn run_app() -> ! {
             }
 
             if poll_div.tick_when(uart.is_idle()) {
-                if let Some(reply_buf) =
+                let request = if let Some(reply_buf) =
                     frame.first_chunk_mut::<{ lcm_protocol::settings::RESPONSE_FRAME_LEN }>()
                     && app.take_settings_reply_into(reply_buf)
                 {
-                    uart.start_buffered(&mut port, PollKind::SettingsReply, now_ms);
+                    None
                 } else {
-                    let (tx, kind) = app.next_poll_request();
-                    uart.start(&mut port, tx, kind, now_ms);
-                }
+                    Some(app.next_poll_request())
+                };
+                uart.begin(&mut port, request, now_ms);
             }
 
             action = app.tick_1ms(&mut platform, uart.idle_window());

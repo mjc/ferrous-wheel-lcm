@@ -12,8 +12,8 @@ mod trackers;
 use hk32f030m::EepromRegion;
 
 use lcm_core::{
-    Headlight, Motion, Percent, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, imu::COMM_GET_IMU_DATA_FRAME,
-    is_external_shutdown_payload, prefs::Preferences,
+    Headlight, Motion, Percent, UniversalRequest, VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
+    imu::COMM_GET_IMU_DATA_FRAME, is_external_shutdown_payload, prefs::Preferences,
 };
 use lcm_protocol::{
     settings::{self, DecodedSettingsRequest},
@@ -105,6 +105,58 @@ pub enum PollKind {
     /// Out-of-band remote settings reply expecting a `cmd 51` telemetry response.
     SettingsReply = 4,
 }
+
+/// Compact outbound request selected by the adaptive scheduler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollRequest {
+    /// Main telemetry poll selected by the Refloat/VESC state machine.
+    Telemetry(UniversalRequest),
+    /// Query controller orientation.
+    Imu,
+    /// Query battery state of charge.
+    Battery,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<PollRequest>>() == 1);
+
+impl PollRequest {
+    /// Poll result tag stored by the UART session.
+    #[must_use]
+    pub const fn kind(self) -> PollKind {
+        match self {
+            Self::Telemetry(_) => PollKind::Telemetry,
+            Self::Imu => PollKind::Imu,
+            Self::Battery => PollKind::Battery,
+        }
+    }
+
+    /// Pre-sealed short request frame.
+    #[must_use]
+    pub const fn frame(self) -> &'static [u8] {
+        match self {
+            Self::Telemetry(request) => request.frame(),
+            Self::Imu => &COMM_GET_IMU_DATA_FRAME,
+            Self::Battery => &VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
+        }
+    }
+}
+
+// None is the buffered settings reply. The outer Option in UartSession
+// represents idle. Both tags fit in one byte, including the telemetry variant.
+impl crate::uart::UartRequest for Option<PollRequest> {
+    type Kind = PollKind;
+
+    fn frame(self) -> Option<&'static [u8]> {
+        self.map(PollRequest::frame)
+    }
+
+    fn kind(self) -> PollKind {
+        self.map_or(PollKind::SettingsReply, PollRequest::kind)
+    }
+}
+
+const _: () =
+    assert!(core::mem::size_of::<crate::uart::UartSession<PollKind, Option<PollRequest>>>() == 4);
 
 /// Actions the board loop must perform after one application tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -261,25 +313,22 @@ impl App {
         }
     }
 
-    /// Advance the adaptive poll schedule and return `(tx_frame, kind)`.
+    /// Advance the adaptive poll schedule and return a compact outbound request.
     ///
     /// Every 8th poll alternates `Battery` (`tick & 8 != 0`, starting at poll 8 /
     /// ~608 ms after boot) and `Imu` (`tick & 8 == 0`), skipping `Battery` in
     /// VESC fallback mode where every telemetry poll already fetches `cmd 51`.
     #[inline(never)]
-    pub fn next_poll_request(&mut self) -> (&'static [u8], PollKind) {
+    pub fn next_poll_request(&mut self) -> PollRequest {
         self.tick = self.tick.wrapping_add(1);
         if self.tick.is_multiple_of(SLOW_SLOT_PERIOD) {
             if (self.tick & SLOW_SLOT_PERIOD) != 0 && !self.telemetry.in_vesc_fallback() {
-                (&VALUES_SETUP_SELECTIVE_REQUEST_FRAME[..], PollKind::Battery)
+                PollRequest::Battery
             } else {
-                (&COMM_GET_IMU_DATA_FRAME[..], PollKind::Imu)
+                PollRequest::Imu
             }
         } else {
-            (
-                self.telemetry.request(self.menu.is_active()),
-                PollKind::Telemetry,
-            )
+            PollRequest::Telemetry(self.telemetry.request(self.menu.is_active()))
         }
     }
 
@@ -427,9 +476,6 @@ impl App {
         platform.pet_watchdog();
 
         let sample = self.button.sample_ms(platform.button_pressed());
-        if !sample.pressed {
-            self.shutdown.observe_button_without_poll(false);
-        }
         let input = self.telemetry.fresh_input();
 
         if self.shutdown.immediate_fault_kill(
@@ -513,7 +559,8 @@ impl App {
         let (tx, kind) = if self.take_settings_reply_into(&mut settings_tx) {
             (&settings_tx[..], PollKind::SettingsReply)
         } else {
-            self.next_poll_request()
+            let request = self.next_poll_request();
+            (request.frame(), request.kind())
         };
         let frame_len = platform.exchange_uart_frame(tx, rx);
         let frame = frame_len.and_then(|n| rx.get(..n));
@@ -622,6 +669,7 @@ impl App {
             || self.charge.state() != ChargeState::None
     }
 
+    #[inline(always)]
     fn current_idle_mode(&self) -> IdleMode {
         if self.idle_inhibited() {
             IdleMode::Active

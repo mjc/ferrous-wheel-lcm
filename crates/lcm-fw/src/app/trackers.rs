@@ -7,6 +7,9 @@ use lcm_core::{
 };
 
 use crate::power::{CommHealth, ShutdownEvidence};
+use lcm_protocol::settings::{
+    GUARD_FAULT_ACTIVE, GUARD_LOCKED, GUARD_PADS_ACTIVE, GUARD_STATIONARY,
+};
 
 // Count failed requests of each kind, independently of the frame cadence.
 const TELEMETRY_STALE_MISSES: u8 = 20;
@@ -295,19 +298,22 @@ enum Freshness {
 ///
 /// Replaces a 6-byte struct that forced `sret` stack returns on Cortex-M0:
 /// - bits `0..=1`: `FootpadState` (`0..=3`)
-/// - bit `2`: fresh stationary Refloat access
-/// - bit `3`: local control qualified (stationary Refloat or strict 0-ERPM VESC)
-/// - bit `4`: Refloat disabled/locked
-/// - bit `5`: active motor or comm-timeout fault
+/// - bit `2`: local control qualified (stationary Refloat or strict 0-ERPM VESC),
+///   aligned with the settings stationary guard
+/// - bit `3`: Refloat disabled/locked, aligned with the settings locked guard
+/// - bit `4`: active footpads, aligned with the settings pads guard
+/// - bit `5`: fresh stationary Refloat access
+/// - bit `6`: active motor or comm-timeout fault, aligned with the settings fault guard
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FreshInput(u8);
 
 const _: () = assert!(core::mem::size_of::<FreshInput>() == 1);
 
-const FI_STATIONARY: u8 = 1 << 2;
-const FI_CONTROL: u8 = 1 << 3;
-const FI_LOCKED: u8 = 1 << 4;
-const FI_FAULT: u8 = 1 << 5;
+const FI_STATIONARY: u8 = 1 << 5;
+const FI_CONTROL: u8 = GUARD_STATIONARY;
+const FI_LOCKED: u8 = GUARD_LOCKED;
+const FI_PADS_ACTIVE: u8 = GUARD_PADS_ACTIVE;
+const FI_FAULT: u8 = GUARD_FAULT_ACTIVE;
 
 impl FreshInput {
     #[inline(always)]
@@ -324,6 +330,9 @@ impl FreshInput {
         }
         if control_ok {
             bits |= FI_CONTROL;
+        }
+        if !pads.is_clear() {
+            bits |= FI_PADS_ACTIVE;
         }
         if locked {
             bits |= FI_LOCKED;
@@ -374,6 +383,12 @@ impl FreshInput {
     pub(super) const fn fault(self) -> bool {
         self.0 & FI_FAULT != 0
     }
+
+    /// Return settings guard bits already aligned with the wire representation.
+    #[inline(always)]
+    pub(super) const fn settings_guard_flags(self) -> u8 {
+        self.0 & (GUARD_STATIONARY | GUARD_LOCKED | GUARD_PADS_ACTIVE | GUARD_FAULT_ACTIVE)
+    }
 }
 
 /// Freshness-tracked Refloat/VESC telemetry with sticky riding guard and comm health.
@@ -398,11 +413,11 @@ impl TelemetryTracker {
         }
     }
 
-    pub(super) fn request(&mut self, defer_reprobe: bool) -> &'static [u8] {
+    pub(super) fn request(&mut self, defer_reprobe: bool) -> lcm_core::UniversalRequest {
         if defer_reprobe {
             self.link.defer_refloat_reprobe();
         }
-        self.link.request_universal()
+        self.link.request_universal_kind()
     }
 
     pub(super) const fn in_vesc_fallback(&self) -> bool {
@@ -488,7 +503,7 @@ impl TelemetryTracker {
         }
     }
 
-    #[inline(always)]
+    #[cfg(test)]
     pub(super) const fn is_stationary_for_settings(&self) -> bool {
         self.fresh_input().control_pads().is_some()
     }

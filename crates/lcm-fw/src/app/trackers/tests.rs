@@ -721,7 +721,7 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     assert!(!tracker.allows_enter_ota());
 
     // Next request switches straight to VESC GET_VALUES_SETUP_SELECTIVE.
-    let tx = tracker.request(false);
+    let tx = tracker.request(false).frame();
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     let vesc_ok = vesc_values_payload(3, 0, 0);
     assert_eq!(
@@ -797,7 +797,7 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
     assert!(!tracker.allows_enter_ota());
 
     // Stationary VESC fallback with clear ADC pads allows manual shutdown and OTA.
-    let tx = tracker.request(false);
+    let tx = tracker.request(false).frame();
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
@@ -807,7 +807,7 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
     assert!(tracker.allows_enter_ota());
 
     // Active local ADC footpad blocks OTA even with 0 ERPM / 0 A VESC telemetry.
-    let tx = tracker.request(false);
+    let tx = tracker.request(false).frame();
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll_with_adc(Some(&vesc_ok), FootpadState::Left),
@@ -817,7 +817,7 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
 
     // Moving VESC sample (above Motion::Parked threshold) blocks manual shutdown and OTA.
     let vesc_moving = vesc_values_payload(0, 150, 0);
-    let tx = tracker.request(false);
+    let tx = tracker.request(false).frame();
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_moving)),
@@ -839,7 +839,7 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
     let left_pad = pads_payload(FootpadState::Left);
     let mut cleared = false;
     for _ in 0..60 {
-        let tx = tracker.request(false);
+        let tx = tracker.request(false).frame();
         if tx.get(2..5) == Some(LCM_POLL_HEADER.as_slice()) {
             assert_eq!(
                 tracker.observe_poll(Some(&left_pad)),
@@ -871,7 +871,7 @@ fn sticky_riding_guard_persists_across_expiry_disabled_errors_and_vesc_until_par
     // Entering VESC fallback and receiving a 0-ERPM / <=1 A VESC sample with clear ADC pads
     // allows manual shutdown and OTA entry, while a subsequent miss blocks OTA again.
     enter_vesc_fallback(&mut tracker);
-    let tx = tracker.request(false);
+    let tx = tracker.request(false).frame();
     assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_eq!(
         tracker.observe_poll(Some(&vesc_ok)),
@@ -892,7 +892,7 @@ fn vesc_fallback_defers_refloat_reprobe_while_menu_open() {
 
     // Passing defer_reprobe = true (settings menu open) stays on VESC cmd 51 past 49 polls.
     for _ in 0..65 {
-        let tx = tracker.request(true);
+        let tx = tracker.request(true).frame();
         assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
         assert_eq!(
             tracker.observe_poll(Some(&vesc_ok)),
@@ -904,7 +904,7 @@ fn vesc_fallback_defers_refloat_reprobe_while_menu_open() {
     // Closing the menu resumes Refloat re-probe within two polls.
     let mut saw_refloat_probe = false;
     for _ in 0..3 {
-        let tx = tracker.request(false);
+        let tx = tracker.request(false).frame();
         if tx.get(2..5) == Some(LCM_POLL_HEADER.as_slice()) {
             saw_refloat_probe = true;
             break;

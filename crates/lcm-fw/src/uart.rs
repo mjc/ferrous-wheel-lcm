@@ -46,7 +46,7 @@ const STATE_RX: u8 = 2;
 /// polling a UART exchange, guaranteeing that timing-sensitive operations
 /// (WS2812 bitbanging, EEPROM flushes) cannot overlap active 115,200-baud RX.
 #[derive(Debug)]
-pub struct UartIdle<'a, K: Copy = u8>(core::marker::PhantomData<&'a mut UartSession<K>>);
+pub struct UartIdle<'a, K: Copy = u8>(core::marker::PhantomData<&'a mut K>);
 
 const _: () = assert!(core::mem::size_of::<UartIdle<'_>>() == 0);
 const _: () = assert!(core::mem::size_of::<Option<UartIdle<'_>>>() == 1);
@@ -60,32 +60,58 @@ impl<K: Copy> UartIdle<'static, K> {
     }
 }
 
+/// Resolve the outgoing bytes and the reply tag from one session value.
+/// A buffered request borrows the caller's shared TX/RX buffer during TX.
+pub trait UartRequest: Copy {
+    /// Response category delivered to the application.
+    type Kind: Copy;
+    /// Static TX bytes, or `None` for a caller-buffered transmission.
+    fn frame(self) -> Option<&'static [u8]>;
+    /// Tag returned on completion or timeout.
+    fn kind(self) -> Self::Kind;
+}
+
+/// General-purpose caller-supplied frame and response tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame<K> {
+    tx: Option<&'static [u8]>,
+    kind: K,
+}
+
+impl<K: Copy> UartRequest for Frame<K> {
+    type Kind = K;
+    fn frame(self) -> Option<&'static [u8]> {
+        self.tx
+    }
+    fn kind(self) -> K {
+        self.kind
+    }
+}
+
 /// Single-owner nonblocking request/response session using wrapping 8-bit millisecond ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UartSession<K: Copy = u8> {
-    tx: Option<&'static [u8]>,
+pub struct UartSession<K: Copy = u8, R: UartRequest<Kind = K> = Frame<K>> {
+    request: Option<R>,
     state: u8,
     pos: u8,
     started_ms: u8,
-    kind: Option<K>,
 }
 
-impl<K: Copy> Default for UartSession<K> {
+impl<K: Copy, R: UartRequest<Kind = K>> Default for UartSession<K, R> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K: Copy> UartSession<K> {
+impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
     /// Create an idle UART session.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            tx: None,
+            request: None,
             state: STATE_IDLE,
             pos: 0,
             started_ms: 0,
-            kind: None,
         }
     }
 
@@ -95,13 +121,13 @@ impl<K: Copy> UartSession<K> {
     /// this check to avoid UART RX overrun.
     #[must_use]
     pub const fn is_idle(&self) -> bool {
-        self.kind.is_none()
+        self.request.is_none()
     }
 
     /// Return a zero-sized borrow witness when no UART exchange is active.
     ///
     /// Holding the returned [`UartIdle`] exclusively borrows this session,
-    /// preventing [`Self::start`] or [`Self::poll_frame_shared`] until the idle window ends.
+    /// preventing [`Self::begin`] or [`Self::poll_frame_shared`] until the idle window ends.
     #[inline]
     #[must_use]
     pub fn idle_window(&mut self) -> Option<UartIdle<'_, K>> {
@@ -112,23 +138,8 @@ impl<K: Copy> UartSession<K> {
         }
     }
 
-    /// Drain up to [`MAX_DRAIN_POLLS`] stale RX bytes or errors and begin transmitting `tx`.
-    pub fn start(&mut self, port: &mut impl UartPort, tx: &'static [u8], kind: K, now_ms: u8) {
-        self.drain_and_arm(port, Some(tx), kind, now_ms);
-    }
-
-    /// Begin transmitting a caller-buffered frame supplied on each [`Self::poll_frame_shared`].
-    pub fn start_buffered(&mut self, port: &mut impl UartPort, kind: K, now_ms: u8) {
-        self.drain_and_arm(port, None, kind, now_ms);
-    }
-
-    fn drain_and_arm(
-        &mut self,
-        port: &mut impl UartPort,
-        tx: Option<&'static [u8]>,
-        kind: K,
-        now_ms: u8,
-    ) {
+    /// Drain up to [`MAX_DRAIN_POLLS`] stale RX bytes or errors and arm a request.
+    pub fn begin(&mut self, port: &mut impl UartPort, request: R, now_ms: u8) {
         let mut remaining = MAX_DRAIN_POLLS;
         while remaining != 0 {
             match port.poll_rx() {
@@ -136,11 +147,10 @@ impl<K: Copy> UartSession<K> {
                 RxByte::Byte(_) | RxByte::Error => remaining -= 1,
             }
         }
-        self.tx = tx;
         self.state = STATE_TX;
         self.pos = 0;
         self.started_ms = now_ms;
-        self.kind = Some(kind);
+        self.request = Some(request);
     }
 
     /// Advance the active TX or RX exchange using a single shared buffer for both
@@ -148,7 +158,7 @@ impl<K: Copy> UartSession<K> {
     ///
     /// Safe against aliasing because TX completes and transitions to `STATE_RX`
     /// before any byte is written into `buf`.
-    #[inline(never)]
+    #[inline(always)]
     pub fn poll_frame_shared(
         &mut self,
         port: &mut impl UartPort,
@@ -156,16 +166,28 @@ impl<K: Copy> UartSession<K> {
         buf_tx_len: usize,
         now_ms: u8,
     ) -> Option<(K, u8)> {
-        let kind = self.kind?;
+        let request = self.request?;
+        self.poll_active(port, buf, buf_tx_len, now_ms, request)
+    }
+
+    #[inline(never)]
+    fn poll_active(
+        &mut self,
+        port: &mut impl UartPort,
+        buf: &mut [u8],
+        buf_tx_len: usize,
+        now_ms: u8,
+        request: R,
+    ) -> Option<(K, u8)> {
         let is_tx = self.state == STATE_TX;
         let limit = if is_tx { TX_TIMEOUT_MS } else { RX_TIMEOUT_MS };
         if now_ms.wrapping_sub(self.started_ms) >= limit {
-            self.kind = None;
-            return Some((kind, 0));
+            self.request = None;
+            return Some((request.kind(), 0));
         }
         if is_tx {
             let mut pos = self.pos;
-            let tx = self.tx.unwrap_or_else(|| {
+            let tx = request.frame().unwrap_or_else(|| {
                 let end = buf_tx_len.min(buf.len());
                 &buf[..end]
             });
@@ -184,7 +206,7 @@ impl<K: Copy> UartSession<K> {
             self.started_ms = now_ms;
             return None;
         }
-        self.poll_rx_into(port, buf, kind)
+        self.poll_rx_into(port, buf, request.kind())
     }
 
     fn poll_rx_into(
@@ -208,7 +230,7 @@ impl<K: Copy> UartSession<K> {
             match push_short_frame_byte(rx_buf, &mut used_usize, byte, false) {
                 Ok(Some(len)) => match u8::try_from(len) {
                     Ok(frame_len) => {
-                        self.kind = None;
+                        self.request = None;
                         return Some((kind, frame_len));
                     }
                     Err(_) => used_usize = 0,
@@ -219,6 +241,18 @@ impl<K: Copy> UartSession<K> {
         }
         self.pos = u8::try_from(used_usize).unwrap_or_default();
         None
+    }
+}
+
+impl<K: Copy> UartSession<K> {
+    /// Start a static frame with a caller-supplied reply tag.
+    pub fn start(&mut self, port: &mut impl UartPort, tx: &'static [u8], kind: K, now_ms: u8) {
+        self.begin(port, Frame { tx: Some(tx), kind }, now_ms);
+    }
+
+    /// Start a frame stored in the shared TX/RX buffer.
+    pub fn start_buffered(&mut self, port: &mut impl UartPort, kind: K, now_ms: u8) {
+        self.begin(port, Frame { tx: None, kind }, now_ms);
     }
 }
 

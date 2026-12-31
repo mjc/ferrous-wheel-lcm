@@ -12,7 +12,7 @@ fn send_settings_req(
         settings::SettingsRequest { seq, action },
         &mut req_frame
     ));
-    let (_, kind) = app.next_poll_request();
+    let kind = app.next_poll_request().kind();
     assert_eq!(
         app.observe_frame(kind, Some(&req_frame), p),
         AppAction::Continue
@@ -164,7 +164,7 @@ fn remote_settings_enforces_safety_gates_invalid_values_and_save_failure() {
     let feed_telemetry = |app: &mut App, p: &mut Mock, raw: [u8; 24]| {
         let len = usize::from(raw[1]) + 5;
         let kind = loop {
-            let (_, k) = app.next_poll_request();
+            let k = app.next_poll_request().kind();
             if k == PollKind::Telemetry {
                 break k;
             }
@@ -220,7 +220,7 @@ fn remote_settings_enforces_safety_gates_invalid_values_and_save_failure() {
     bad[9] = settings::SettingsOp::SetDutyAlarm.id();
     bad[10] = 75;
     assert!(seal_short_frame(&mut bad));
-    let (_, kind) = app.next_poll_request();
+    let kind = app.next_poll_request().kind();
     assert_eq!(
         app.observe_frame(kind, Some(&bad), &mut p),
         AppAction::Continue
@@ -254,7 +254,7 @@ fn generic_vesc_settings_reply_refreshes_telemetry_on_cmd51_response() {
         assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     }
     let vesc_still = vesc_selective_frame(600, 720);
-    let (_, kind) = app.next_poll_request();
+    let kind = app.next_poll_request().kind();
     assert_eq!(
         app.observe_frame(kind, Some(&vesc_still), &mut p),
         AppAction::Continue
@@ -318,7 +318,7 @@ fn arb_invalid_settings_op_val() -> impl Strategy<Value = (u8, u8)> {
 fn feed_telemetry_frame(app: &mut App, p: &mut Mock, raw: [u8; 24]) {
     let len = usize::from(raw[1]) + 5;
     let kind = loop {
-        let (_, k) = app.next_poll_request();
+        let k = app.next_poll_request().kind();
         if k == PollKind::Telemetry {
             break k;
         }
@@ -578,7 +578,7 @@ proptest! {
             bad[9] = bad_pair.0;
             bad[10] = bad_pair.1;
             prop_assert!(seal_short_frame(&mut bad));
-            let (_, kind) = app.next_poll_request();
+            let kind = app.next_poll_request().kind();
             prop_assert_eq!(app.observe_frame(kind, Some(&bad), &mut p), AppAction::Continue);
             let mut resp_frame = [0u8; settings::RESPONSE_FRAME_LEN];
             assert!(app.take_settings_reply_into(&mut resp_frame));
@@ -935,7 +935,8 @@ fn consecutive_displaced_refloat_probes_do_not_enter_vesc_fallback() {
         assert!(!app.telemetry.in_vesc_fallback());
     }
 
-    let (next_tx, kind) = app.next_poll_request();
+    let request = app.next_poll_request();
+    let (next_tx, kind) = (request.frame(), request.kind());
     assert_eq!(kind, PollKind::Telemetry);
     assert_ne!(next_tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
 }
@@ -970,7 +971,7 @@ fn consecutive_settings_requests_age_freshness_raise_comm_fault_and_allow_shutdo
 
     // First settings request on PollKind::Telemetry preserves freshness for normal bridge cadence.
     let get1 = encode_req(1, SettingsAction::Get);
-    let (_, kind) = app.next_poll_request();
+    let kind = app.next_poll_request().kind();
     assert_eq!(
         app.observe_frame(kind, Some(&get1), &mut p),
         AppAction::Continue
@@ -1012,7 +1013,7 @@ fn consecutive_settings_requests_age_freshness_raise_comm_fault_and_allow_shutdo
     };
     let mut app2 = App::new(&mut p2);
     assert_eq!(app2.step(&mut p2, &mut rx), AppAction::Continue);
-    let (_, kind) = app2.next_poll_request();
+    let kind = app2.next_poll_request().kind();
     assert_eq!(
         app2.observe_frame(kind, Some(&get1), &mut p2),
         AppAction::Continue

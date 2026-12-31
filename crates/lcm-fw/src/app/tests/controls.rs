@@ -532,7 +532,7 @@ proptest! {
         let mut corrupted = [0u8; ENTER_OTA_FRAME.len()];
         corrupted.copy_from_slice(&ENTER_OTA_FRAME);
         corrupted[index] ^= mask;
-        let (_, kind) = app.next_poll_request();
+        let kind = app.next_poll_request().kind();
         prop_assert_eq!(
             app.observe_frame(kind, Some(&corrupted), &mut platform),
             AppAction::Continue
@@ -563,7 +563,7 @@ proptest! {
 
         for ev in events {
             let kind = loop {
-                let (_, k) = app.next_poll_request();
+                let k = app.next_poll_request().kind();
                 if k == PollKind::Telemetry {
                     break k;
                 }
@@ -849,7 +849,7 @@ fn cooperative_1khz_gates_ws2812_on_uart_idle_and_supports_button_menu() {
     let mut app = App::new(&mut p);
     let parked = parked_frame();
     let len = usize::from(parked[1]) + 5;
-    let (_, kind) = app.next_poll_request();
+    let kind = app.next_poll_request().kind();
     assert_eq!(
         app.observe_frame(kind, Some(&parked[..len]), &mut p),
         AppAction::Continue
@@ -890,7 +890,7 @@ fn generic_vesc_stationary_supports_local_controls_and_guarded_ota() {
     }
     let vesc_still = vesc_selective_frame(600, 720);
     // Feed directly via observe_frame so the full 25-byte cmd 51 frame is parsed cleanly.
-    let (_, kind) = app.next_poll_request();
+    let kind = app.next_poll_request().kind();
     assert_eq!(kind, PollKind::Telemetry);
     assert_eq!(
         app.observe_frame(kind, Some(&vesc_still), &mut p),
@@ -907,7 +907,7 @@ fn generic_vesc_stationary_supports_local_controls_and_guarded_ota() {
         footpads: FootpadState::Left,
         pd2_high: false,
     });
-    let (_, kind) = app.next_poll_request();
+    let kind = app.next_poll_request().kind();
     assert_eq!(kind, PollKind::Telemetry);
     assert_eq!(
         app.observe_frame(kind, Some(&vesc_still), &mut p),
