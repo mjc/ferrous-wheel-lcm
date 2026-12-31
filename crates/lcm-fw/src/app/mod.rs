@@ -23,7 +23,9 @@ use vesc_protocol::parse_short_frame;
 
 use self::bms::BmsState;
 use self::eeprom_prefs::PrefsStore;
-use self::lighting::{LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_SAFE, Lighting, LightingInput};
+use self::lighting::{
+    LIGHT_ADVANCE_ANIM, LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_SAFE, Lighting, LightingInput,
+};
 pub use self::trackers::AdcState;
 use self::trackers::{
     ChargeState, ChargeTracker, FreshInput, ImuTracker, TelemetryTracker, VoltageDropWatch,
@@ -43,7 +45,9 @@ const SLOW_SLOT_PERIOD: u8 = 8;
 const _: () = assert!(SLOW_SLOT_PERIOD.is_power_of_two());
 
 const HEADLIGHT_PERIOD_MS: u8 = 20;
-const WS2812_PERIOD_MS: u8 = 25;
+const WS2812_PERIOD_MS: u8 = 4;
+// Pace animation phase and blinks at 6 * 4 ms = 24 ms (~41.7 Hz), matching the 40 Hz tempos.
+const ANIM_DIV_FRAMES: u8 = 6;
 
 const BUZZER_MODE_SHUTTING_DOWN: u8 = 1 << 0;
 const BUZZER_MODE_OFF: u8 = 1 << 1;
@@ -178,6 +182,7 @@ pub struct App {
     buzz_div: Divider<BUZZER_TICK_MS>,
     headlight_div: Divider<HEADLIGHT_PERIOD_MS>,
     ws_div: Divider<WS2812_PERIOD_MS>,
+    anim_div: Divider<ANIM_DIV_FRAMES>,
     tick: u8,
     buzzer: BuzzerEngine,
     phase: u8,
@@ -235,6 +240,7 @@ impl App {
             buzz_div: Divider::fire_first(),
             headlight_div: Divider::fire_first(),
             ws_div: Divider::fire_first(),
+            anim_div: Divider::new(),
         }
     }
 
@@ -421,7 +427,7 @@ impl App {
     /// Run one 1 kHz (1 ms) cooperative control tick.
     ///
     /// Passing a borrow-checked [`UartIdle`] witness token guarantees that
-    /// timing-sensitive 40 Hz WS2812 bitbanging and blocking EEPROM flushes
+    /// timing-sensitive 250 Hz WS2812 bitbanging and blocking EEPROM flushes
     /// can only run while the UART session is exclusively borrowed as idle.
     #[inline(never)]
     pub fn tick_1ms<P: Platform>(
@@ -481,12 +487,14 @@ impl App {
 
         let idle_now = uart_idle.is_some();
         let do_pixels = self.ws_div.tick_when(idle_now);
-        if do_pixels {
+        let advance_anim = do_pixels && self.anim_div.tick();
+        if advance_anim {
             self.phase = self.phase.wrapping_add(1);
         }
 
         if do_headlights || do_pixels {
-            let flags = self.lighting_flags(ext_active, input);
+            let flags = self.lighting_flags(ext_active, input)
+                | if advance_anim { LIGHT_ADVANCE_ANIM } else { 0 };
             let light_in = LightingInput {
                 telemetry: current,
                 prefs: &self.store.prefs,
@@ -692,7 +700,7 @@ impl App {
         let current = self.telemetry.current_ref();
         let ext_active = mode_flags & BUZZER_EXT_ACTIVE != 0;
         let shutting_down = mode_flags & BUZZER_MODE_SHUTTING_DOWN != 0;
-        // Retrigger every 16 frames (400 ms) so the 320 ms `ToneId::Shutdown` finishes cleanly.
+        // Retrigger every 16 animation steps (~384 ms) so the 320 ms `ToneId::Shutdown` finishes cleanly.
         if (ext_active || (shutting_down && current.is_some())) && self.phase.is_multiple_of(16) {
             tone = Some(ToneId::Shutdown);
         }
