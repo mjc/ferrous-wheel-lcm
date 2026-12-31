@@ -280,6 +280,9 @@ fn exchange_ack<const N: usize>(
     payload: &[u8; N],
     expected: [u8; 2],
 ) -> Result<std::result::Result<(), AckMismatch>> {
+    const {
+        assert!(N > 0, "BLE app-data request payload must not be empty");
+    }
     let expected_opcode = payload[0];
     exchange_with(session, payload, |reply| {
         classify_ack_reply(expected_opcode, expected, reply)

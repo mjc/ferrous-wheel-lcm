@@ -317,7 +317,9 @@ fn encode_status(reply: &mut [u8], status: &StatusSnapshot<'_>) -> Option<usize>
         rx_frames[3],
         status.last_frame_len,
     ];
-    last_frame.copy_from_slice(status.last_frame);
+    for (dst, src) in last_frame.iter_mut().zip(status.last_frame) {
+        *dst = *src;
+    }
     Some(total_len)
 }
 

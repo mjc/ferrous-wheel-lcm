@@ -284,6 +284,27 @@ pub fn encode_page_response_into(
     out: &mut [u8; RESPONSE_LEN],
 ) {
     write_control_fields(out, page.as_u8(), current_version);
-    out[DATA_OFFSET..DATA_OFFSET + PAGE_SIZE].copy_from_slice(page_bytes);
+    let [
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        ref mut data @ ..,
+        _,
+        _,
+        _,
+    ] = *out;
+    for (dst, src) in data.iter_mut().zip(page_bytes) {
+        *dst = *src;
+    }
     let _ = seal_short_frame(out);
 }

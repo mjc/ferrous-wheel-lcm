@@ -414,12 +414,27 @@ pub struct SettingsResponse {
 #[must_use]
 pub fn encode_request_into(request: SettingsRequest, out: &mut [u8; REQUEST_FRAME_LEN]) -> bool {
     let (op, value) = request.action.to_raw();
-    let payload = &mut out[2..2 + REQUEST_PAYLOAD_LEN];
-    payload[..FRAME_PREFIX.len()].copy_from_slice(&FRAME_PREFIX);
-    payload[5] = KIND_REQUEST;
-    payload[6] = request.seq;
-    payload[7] = op.id();
-    payload[8] = value;
+    let [
+        _,
+        _,
+        ref mut p0,
+        ref mut p1,
+        ref mut p2,
+        ref mut p3,
+        ref mut p4,
+        ref mut kind,
+        ref mut seq,
+        ref mut op_slot,
+        ref mut val_slot,
+        _,
+        _,
+        _,
+    ] = *out;
+    [*p0, *p1, *p2, *p3, *p4] = FRAME_PREFIX;
+    *kind = KIND_REQUEST;
+    *seq = request.seq;
+    *op_slot = op.id();
+    *val_slot = value;
     seal_short_frame(out)
 }
 
