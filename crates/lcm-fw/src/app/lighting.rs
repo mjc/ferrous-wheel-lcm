@@ -1,7 +1,6 @@
-//! Lighting state, 4-factor headlight ramping, register-packed single-pass scene painter,
+//! Lighting state, 4-factor headlight ramping, single-pass scene painter,
 //! fade-to-black transitions, and startup/charging/flywheel/handtest policies.
 
-use core::num::NonZeroU32;
 use lcm_core::{
     Display, DisplaySample, Headlight, HeadlightDir, Motion, Percent, Source, Telemetry,
     anim::{
@@ -82,34 +81,23 @@ impl LightingInput<'_> {
     }
 }
 
-/// One-register (`NonZeroU32`) spanned bar fill: `[r, g, b, end + 1]`.
-///
-/// Using `NonZeroU32` lets `Option<PackedSpan>` return in a single ARM `r0`
-/// register with zero stack `sret` spills (`0` = scene already painted).
-#[derive(Clone, Copy)]
-struct PackedSpan(NonZeroU32);
+/// A uniform prefix of the bar. Other scenes draw directly into the pixels.
+struct Span {
+    end: u8,
+    color: [u8; 3],
+}
 
-const _: () = assert!(core::mem::size_of::<Option<PackedSpan>>() == 4);
-
-impl PackedSpan {
-    #[inline(always)]
-    const fn solid(rgb: [u8; 3]) -> Option<Self> {
-        Self::bar(10, rgb)
+impl Span {
+    const fn solid(color: [u8; 3]) -> Option<Self> {
+        Self::bar(10, color)
     }
 
-    #[inline(never)]
-    const fn bar(end: u8, rgb: [u8; 3]) -> Option<Self> {
-        let raw = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], end.wrapping_add(1)]);
-        match NonZeroU32::new(raw) {
-            Some(nz) => Some(Self(nz)),
-            None => None,
-        }
+    const fn bar(end: u8, color: [u8; 3]) -> Option<Self> {
+        Some(Self { end, color })
     }
 
-    #[inline(always)]
     fn paint(self, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-        let [r, g, b, end_plus_1] = self.0.get().to_le_bytes();
-        fill_range(pixels, 0, end_plus_1.wrapping_sub(1), [r, g, b]);
+        fill_range(pixels, 0, self.end, self.color);
     }
 }
 
@@ -305,7 +293,7 @@ impl Lighting {
                 None
             };
             let base = if kind.is_none() {
-                PackedSpan::bar(0, [0; 3])
+                Span::bar(0, [0; 3])
             } else {
                 None
             };
@@ -370,7 +358,7 @@ impl Lighting {
         t: &DisplaySample,
         input: &LightingInput<'_>,
         style: BarStyle,
-    ) -> Option<PackedSpan> {
+    ) -> Option<Span> {
         let status_intensity = style.intensity;
         let overlay_active = style.overlay.is_some();
         if match t.motion {
@@ -402,7 +390,7 @@ impl Lighting {
             }
             let intensity = status_intensity.max(128);
             return if input.charge_state == ChargeState::Full {
-                PackedSpan::solid([
+                Span::solid([
                     scale_u8(50, intensity),
                     scale_u8(150, intensity),
                     scale_u8(50, intensity),
@@ -424,7 +412,7 @@ impl Lighting {
                     // Unknown SoC (e.g. out-of-range VESC battery_level) must not fake <20% red.
                     None => (1, [pulse, pulse, pulse]),
                 };
-                PackedSpan::bar(count, rgb)
+                Span::bar(count, rgb)
             };
         }
         if t.is_flywheel() {
@@ -452,13 +440,13 @@ impl Lighting {
                 }
                 let intensity = status_intensity.max(CRITICAL_MIN_INTENSITY);
                 let pulse = scale_u8(intensity, 26 + scale_u8(229, tri_wave(input.phase)));
-                return PackedSpan::solid([pulse, 0, 0]);
+                return Span::solid([pulse, 0, 0]);
             }
             if self.low_batt_timer_ms >= LOW_BATT_FLASH_INTERVAL_MS {
                 return if overlay_active {
                     None
                 } else {
-                    PackedSpan::solid([255, 20, 20])
+                    Span::solid([255, 20, 20])
                 };
             }
             let effect_params = if is_disabled_refloat(t) {
@@ -560,7 +548,7 @@ impl Lighting {
             Display::paint_battery_bar(soc, t, status_intensity, true, &mut self.pixels);
             None
         } else {
-            PackedSpan::bar(0, [0; 3])
+            Span::bar(0, [0; 3])
         }
     }
 
@@ -569,13 +557,11 @@ impl Lighting {
         kind: OverlayKind,
         input: &LightingInput<'_>,
         status_intensity: u8,
-    ) -> Option<PackedSpan> {
+    ) -> Option<Span> {
         let t = input.telemetry;
         match kind {
-            OverlayKind::ExtShutdown => {
-                PackedSpan::bar(10 - rem_by_10(input.phase >> 3), [255, 0, 0])
-            }
-            OverlayKind::ShutdownFlash => PackedSpan::solid([255, 0, 0]),
+            OverlayKind::ExtShutdown => Span::bar(10 - rem_by_10(input.phase >> 3), [255, 0, 0]),
+            OverlayKind::ShutdownFlash => Span::solid([255, 0, 0]),
             OverlayKind::Menu => {
                 let slot = input.active_slot?;
                 if input.flag(LIGHT_MENU_MARKER) {
@@ -591,7 +577,7 @@ impl Lighting {
                 match slot {
                     SettingSlot::Brightness => {
                         let count = ceil_div_by_10(input.prefs.headlight_preset.percent().get());
-                        PackedSpan::bar(count, [SLOT_INTENSITY; 3])
+                        Span::bar(count, [SLOT_INTENSITY; 3])
                     }
                     SettingSlot::BarLook => {
                         let effect = input.prefs.animation(AnimSlot::Idle);
@@ -616,7 +602,7 @@ impl Lighting {
                         None
                     }
                     SettingSlot::DutyAlarm => {
-                        PackedSpan::bar(7 + input.prefs.duty_alert_pct.stop_index(), [255, 0, 0])
+                        Span::bar(7 + input.prefs.duty_alert_pct.stop_index(), [255, 0, 0])
                     }
                     SettingSlot::IdleTimeout => {
                         toggle_span(input.prefs.idle_timeout_enabled(), SLOT_INTENSITY)
@@ -643,12 +629,12 @@ impl Lighting {
             OverlayKind::CommFault => {
                 // Gentle slow breathing magenta (~0.16 Hz, never drops to black or strobes).
                 let level = 16 + scale_u8(64, tri_wave(input.phase));
-                PackedSpan::solid([level, 0, level])
+                Span::solid([level, 0, level])
             }
             OverlayKind::Fault => {
                 let code = t?.fault?;
                 let blink = (input.phase >> 5) & 1 == 0;
-                PackedSpan::bar(code.get().min(10), [if blink { 255 } else { 63 }, 0, 0])
+                Span::bar(code.get().min(10), [if blink { 255 } else { 63 }, 0, 0])
             }
         }
     }
@@ -669,8 +655,8 @@ impl Lighting {
     }
 }
 
-const fn toggle_span(enabled: bool, intensity: u8) -> Option<PackedSpan> {
-    PackedSpan::solid(if enabled {
+const fn toggle_span(enabled: bool, intensity: u8) -> Option<Span> {
+    Span::solid(if enabled {
         [0, intensity, 0]
     } else {
         [intensity, 0, 0]

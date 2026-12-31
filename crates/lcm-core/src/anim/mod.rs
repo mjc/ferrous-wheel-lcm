@@ -173,81 +173,89 @@ pub fn decay_pixels(pixels: &mut [[u8; 3]; BAR_PIXELS]) {
     }
 }
 
-/// Legacy wire aliases resolve once, before the ten-pixel loop.
-#[derive(Clone, Copy)]
-enum Pattern {
-    Classic,
-    Fire,
-    Scan,
-    Rainbow,
-    Expand,
-    Sparkle,
-    Police,
-    Wave,
+/// Inputs shared by every pixel of one animation tick.
+struct Frame {
+    effect: Effect,
+    phase: u8,
+    random: u8,
+    hue: u8,
+    intensity: u8,
+    flip: bool,
 }
 
-/// Keep the four inputs in Thumb argument registers. The first two bytes
-/// contain the pattern-specific phase and random sample or precomputed level.
-#[inline(never)]
-fn effect_pixel(pattern: Pattern, position: u8, hue: u8, packed: u32) -> (u8, u8) {
-    let [phase, extra, intensity, flip] = packed.to_le_bytes();
-    match pattern {
-        Pattern::Classic => (
-            hue,
-            if position < phase {
+impl Frame {
+    #[inline(never)]
+    fn pixel(&self, pos: u8) -> [u8; 3] {
+        let phase = self.phase;
+        let intensity = self.intensity;
+        let mut hue = self.hue;
+        let value = match self.effect {
+            // Each position has a 16-phase ramp. Expand its four bits to a full byte.
+            Effect::Classic => scale_u8(intensity, phase.saturating_sub(pos << 4).min(15) * 17),
+            Effect::Fire => {
+                hue = 12;
                 intensity
-            } else if position == phase {
-                extra
-            } else {
-                0
-            },
-        ),
-        Pattern::Fire => (
-            12,
-            intensity
-                .saturating_sub(position * 12)
-                .saturating_add(extra & 31)
-                .min(intensity),
-        ),
-        Pattern::Scan => (
-            hue,
-            intensity.saturating_sub(position.abs_diff(phase).saturating_mul(extra)),
-        ),
-        Pattern::Rainbow => (
-            phase.wrapping_add(bar_pos(position, flip != 0).wrapping_mul(25)),
-            intensity,
-        ),
-        Pattern::Expand => (
-            hue,
-            if center_dist(position) <= phase {
+                    .saturating_sub(pos * 12)
+                    .saturating_add(self.random & 31)
+                    .min(intensity)
+            }
+            Effect::KnightRider | Effect::RainbowScan | Effect::PersonalScan | Effect::Comet => {
+                let step = phase >> 3;
+                let (head, fade) = if self.effect == Effect::Comet {
+                    (bar_pos(rem_by_10(step), self.flip), 48)
+                } else {
+                    let step = if step >= 18 { step - 18 } else { step };
+                    (9 - step.abs_diff(9), 44)
+                };
+                intensity.saturating_sub(pos.abs_diff(head).saturating_mul(fade))
+            }
+            Effect::Rainbow | Effect::RainbowMirror | Effect::RainbowBar | Effect::Scroll120 => {
+                hue = phase.wrapping_add(bar_pos(pos, self.flip).wrapping_mul(25));
                 intensity
-            } else {
-                0
-            },
-        ),
-        Pattern::Sparkle => (
-            hue,
-            if extra.wrapping_add(position.wrapping_mul(29)) & 7 == 0 {
-                intensity
-            } else {
-                0
-            },
-        ),
-        Pattern::Police => (
-            hue,
-            if (position >= 5) == (phase >= 8) {
-                extra
-            } else {
-                0
-            },
-        ),
-        Pattern::Wave => (
-            hue,
-            scale_u8(
-                tri_wave(phase.wrapping_add(position.wrapping_mul(21))),
+            }
+            Effect::Expand | Effect::Implode => {
+                if center_dist(pos) <= rem_by_6(phase >> 4) {
+                    intensity
+                } else {
+                    0
+                }
+            }
+            Effect::Sparkle => {
+                if self.random.wrapping_add(pos.wrapping_mul(29)) & 7 == 0 {
+                    intensity
+                } else {
+                    0
+                }
+            }
+            Effect::Police | Effect::TheFuzz => {
+                let right = phase & 32 != 0;
+                hue = if right { 172 } else { 0 };
+                if phase & 4 == 0 && (pos >= 5) == right {
+                    intensity
+                } else {
+                    0
+                }
+            }
+            Effect::Wave | Effect::ComplementaryWave => scale_u8(
+                tri_wave(phase.wrapping_add(pos.wrapping_mul(21))),
                 intensity,
             ),
-        ),
+            Effect::Temper | Effect::Interference | Effect::EddyCurrent | Effect::Weld => {
+                return originals::original_pixel(self.effect, pos, phase, intensity);
+            }
+            Effect::Solid => intensity,
+            Effect::Battery => {
+                hue = 86;
+                intensity
+            }
+            Effect::Off => 0,
+            Effect::Breathe => scale_u8(tri_wave(phase), intensity),
+        };
+        if value == 0 {
+            [0; 3]
+        } else {
+            hsv_to_rgb(hue, value)
+        }
     }
 }
 
@@ -354,68 +362,16 @@ impl Animator {
         let Some(pixels) = pixels else {
             return;
         };
-        let mut extra = self.random.to_le_bytes()[0];
-        let mut hue = hue;
-        let mut phase = effect_phase;
-        let pattern = match effect {
-            Effect::Off => return solid_bar(pixels, [0; 3]),
-            Effect::Solid => return solid_bar(pixels, hsv_to_rgb(hue, intensity)),
-            Effect::Battery => return solid_bar(pixels, hsv_to_rgb(86, intensity)),
-            Effect::Breathe => {
-                return solid_bar(
-                    pixels,
-                    hsv_to_rgb(hue, scale_u8(tri_wave(phase), intensity)),
-                );
-            }
-            Effect::Classic => {
-                extra = scale_u8(intensity, (phase & 15) * 17);
-                phase >>= 4;
-                Pattern::Classic
-            }
-            Effect::Fire => Pattern::Fire,
-            Effect::Comet => {
-                phase = bar_pos(rem_by_10(phase >> 3), flip_bar);
-                extra = 48;
-                Pattern::Scan
-            }
-            Effect::KnightRider | Effect::RainbowScan | Effect::PersonalScan => {
-                extra = 44;
-                phase >>= 3;
-                if phase >= 18 {
-                    phase -= 18;
-                }
-                if phase >= 10 {
-                    phase = 18 - phase;
-                }
-                Pattern::Scan
-            }
-            Effect::Rainbow | Effect::RainbowMirror | Effect::RainbowBar | Effect::Scroll120 => {
-                Pattern::Rainbow
-            }
-            Effect::Expand | Effect::Implode => {
-                phase = rem_by_6(phase >> 4);
-                Pattern::Expand
-            }
-            Effect::Sparkle => Pattern::Sparkle,
-            Effect::Police | Effect::TheFuzz => {
-                phase = (phase >> 2) & 15;
-                hue = if phase >= 8 { 172 } else { 0 };
-                extra = if phase & 1 == 0 { intensity } else { 0 };
-                Pattern::Police
-            }
-            Effect::Wave | Effect::ComplementaryWave => Pattern::Wave,
-            Effect::Weld => return originals::render_weld(phase, intensity, pixels),
-            Effect::Temper | Effect::Interference | Effect::EddyCurrent => {
-                for (pos, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
-                    *pixel = originals::original_pixel(effect, pos, phase, intensity);
-                }
-                return;
-            }
+        let frame = Frame {
+            effect,
+            phase: effect_phase,
+            random: self.random.to_le_bytes()[0],
+            hue,
+            intensity,
+            flip: flip_bar,
         };
-        let packed = u32::from_le_bytes([phase, extra, intensity, u8::from(flip_bar)]);
-        for (position, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
-            let (h, v) = effect_pixel(pattern, position, hue, packed);
-            *pixel = hsv_to_rgb(h, v);
+        for (pos, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
+            *pixel = frame.pixel(pos);
         }
     }
 
