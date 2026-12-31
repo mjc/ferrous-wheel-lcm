@@ -66,11 +66,6 @@ pub mod rcc {
     pub const CSR_SFTRSTF: u32 = 1 << 28;
     /// `RCC_CSR.IWDGRSTF` (bit 29): independent watchdog reset flag.
     pub const CSR_IWDGRSTF: u32 = 1 << 29;
-    /// `RCC_CSR.WWDGRSTF` (bit 30): window watchdog reset flag.
-    pub const CSR_WWDGRSTF: u32 = 1 << 30;
-    /// `RCC_CSR.LPWRRSTF` (bit 31): low-power management reset flag.
-    pub const CSR_LPWRRSTF: u32 = 1 << 31;
-
     /// `RCC_AHBENR` mask enabling `GPIOA | GPIOB | GPIOC | GPIOD` clocks.
     pub const AHBENR_GPIOA_TO_D: u32 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
     /// `RCC_APB2ENR.ADCEN` (bit 9).

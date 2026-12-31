@@ -32,18 +32,12 @@ pub mod adc1 {
     pub const CR_ADSTART: u32 = 1 << 2;
     /// `ADC_CR.ADCAL` (bit 31): start calibration.
     pub const CR_ADCAL: u32 = 1 << 31;
-    /// `ADC_CFGR1.CONT` (bit 13): continuous conversion mode.
-    pub const CFGR1_CONT: u32 = 1 << 13;
     /// `ADC_CFGR2.CKMODE` field mask (`bits 31:30`).
     pub const CFGR2_CKMODE_MASK: u32 = 0b11 << 30;
     /// `ADC_CFGR2.CKMODE`: synchronous `PCLK / 4` (`0b10` at bits `31:30`, 8 MHz at 32 MHz `PCLK`).
     pub const CFGR2_CKMODE_PCLK_DIV4: u32 = 0b10 << 30;
     /// `ADC_SMPR.SMP` (bits 2:0): longest 239.5-cycle sample time.
     pub const SMPR_239_5_CYCLES: u32 = 0b111;
-    /// Channel selection bit for ADC channel 2 (`PC4` / `AIN2` on HK32F030MF4P6 TSSOP-20).
-    pub const CHSEL_2: u32 = 1 << 2;
-    /// Channel selection bit for ADC channel 3 (`PD3` / `AIN3` on HK32F030MF4P6 TSSOP-20).
-    pub const CHSEL_3: u32 = 1 << 3;
     /// Channel selection bit for ADC channel 4 (`PD2` / `AIN4` on HK32F030MF4P6 TSSOP-20).
     pub const CHSEL_4: u32 = 1 << 4;
 }

@@ -324,11 +324,13 @@ pub const COMM_TIMEOUT_MISSES: u8 = 5;
 /// Tracks VESC communication health for ALCM comm-timeout faults and dead-VESC boot silence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CommHealth {
-    vesc_ever_alive: bool,
-    consecutive_misses: u8,
+    state: u8,
     #[cfg(test)]
     silent_since_boot_ms: u32,
 }
+
+#[cfg(not(test))]
+const _: () = assert!(core::mem::size_of::<CommHealth>() == 1);
 
 impl CommHealth {
     /// Create a fresh tracker before any valid VESC reply has been received.
@@ -336,8 +338,7 @@ impl CommHealth {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            vesc_ever_alive: false,
-            consecutive_misses: 0,
+            state: 0,
             #[cfg(test)]
             silent_since_boot_ms: 0,
         }
@@ -346,21 +347,23 @@ impl CommHealth {
     /// Record a valid VESC reply, marking the VESC alive and clearing any comm-timeout fault.
     #[inline(always)]
     pub fn record_reply(&mut self) {
-        self.vesc_ever_alive = true;
-        self.consecutive_misses = 0;
+        self.state = 0x80;
     }
 
-    /// Record a missed VESC poll, saturating at `u8::MAX`.
+    /// Record a missed VESC poll, saturating at `0x7f`.
     #[inline(always)]
     pub fn record_miss(&mut self) {
-        self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+        if self.state & 0x7f < 0x7f {
+            self.state = self.state.wrapping_add(1);
+        }
     }
 
     /// Advance boot-silence time by `dt_ms` while no valid VESC reply has ever arrived.
     #[inline(always)]
+    #[cfg(not(target_os = "none"))]
     pub fn tick_ms(&mut self, dt_ms: u32) {
         #[cfg(test)]
-        if !self.vesc_ever_alive {
+        if self.state & 0x80 == 0 {
             self.silent_since_boot_ms = self.silent_since_boot_ms.saturating_add(dt_ms);
         }
         #[cfg(not(test))]
@@ -368,17 +371,19 @@ impl CommHealth {
     }
 
     /// Whether at least one valid VESC reply has been observed since boot.
+    #[cfg(test)]
     #[inline(always)]
     #[must_use]
     pub const fn vesc_ever_alive(self) -> bool {
-        self.vesc_ever_alive
+        self.state & 0x80 != 0
     }
 
     /// Consecutive missed polls since the last valid reply (or boot).
+    #[cfg(test)]
     #[inline(always)]
     #[must_use]
     pub const fn consecutive_misses(self) -> u8 {
-        self.consecutive_misses
+        self.state & 0x7f
     }
 
     /// Milliseconds elapsed since boot with no valid VESC reply (freezes once alive).
@@ -393,7 +398,7 @@ impl CommHealth {
     #[inline(always)]
     #[must_use]
     pub const fn comm_timeout_fault(self) -> bool {
-        self.vesc_ever_alive && self.consecutive_misses >= COMM_TIMEOUT_MISSES
+        self.state >= (0x80 | COMM_TIMEOUT_MISSES)
     }
 }
 

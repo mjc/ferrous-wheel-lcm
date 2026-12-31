@@ -152,6 +152,7 @@ impl PageIndex {
     }
 
     /// Byte offset of this page in the application slot.
+    #[cfg(test)]
     #[must_use]
     pub const fn offset(self) -> usize {
         widen_u8(self.0) * PAGE_SIZE

@@ -29,17 +29,13 @@ pub const SRAM_BASE: u32 = 0x2000_0000;
 pub const SRAM_END: u32 = 0x2000_0800;
 /// Initial main stack pointer at the top of the 2 KiB HK32F030M SRAM.
 pub const INITIAL_MSP: u32 = SRAM_END;
-/// Length in bytes of the full Cortex-M0 vector table (`u32`, 48 words: 16 core + 32 IRQs).
-pub const VECTORS_LEN_U32: u32 = 192;
 /// Length in bytes of the full Cortex-M0 vector table (48 words: 16 core + 32 IRQs).
 pub const VECTORS_LEN: usize = 192;
-/// Length in bytes of the Stage-0 shim core exception table (`u32`, 16 words: MSP..=SysTick).
-pub const SHIM_VECTORS_LEN_U32: u32 = 64;
 /// Length in bytes of the Stage-0 shim core exception table (16 words: MSP..=SysTick).
 pub const SHIM_VECTORS_LEN: usize = 64;
 
-const _: () = assert!(VECTORS_LEN == 192 && VECTORS_LEN_U32 == 192);
-const _: () = assert!(SHIM_VECTORS_LEN == 64 && SHIM_VECTORS_LEN_U32 == 64);
+const _: () = assert!(VECTORS_LEN == 192);
+const _: () = assert!(SHIM_VECTORS_LEN == 64);
 
 /// Start of on-chip EEPROM (`0x0C00_0000`).
 pub const EEPROM_START: u32 = 0x0c00_0000;
