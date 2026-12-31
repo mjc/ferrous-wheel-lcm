@@ -7,9 +7,9 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const APP_SLOT_SIZE: usize = 13_824;
-const MANIFEST_OFFSET: usize = 13_696;
-const APP_MARKER: &[u8; 8] = b"PVAPP003";
+const APP_SLOT_SIZE: usize = 14_336;
+const MANIFEST_OFFSET: usize = 14_208;
+const APP_MARKER: &[u8; 8] = b"PVAPP004";
 
 fn resolve_embedded_app_path() -> Option<PathBuf> {
     if let Some(raw) = env::var_os("LCM_EMBED_APP")
@@ -51,15 +51,15 @@ fn validate_lcm_file(path: &PathBuf) {
         bytes.len()
     );
     assert_eq!(
-        &bytes[192..200],
+        &bytes[..8],
         APP_MARKER,
-        "embedded LCM image {} is missing Rev 3 body marker",
+        "embedded LCM image {} is missing PVAPP004 body marker",
         path.display()
     );
     assert_eq!(
         &bytes[MANIFEST_OFFSET..MANIFEST_OFFSET + 8],
         APP_MARKER,
-        "embedded LCM image {} is missing Rev 3 manifest marker",
+        "embedded LCM image {} is missing PVAPP004 manifest marker",
         path.display()
     );
     let version = u32::from_le_bytes([

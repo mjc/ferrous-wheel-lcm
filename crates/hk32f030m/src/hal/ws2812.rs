@@ -5,12 +5,10 @@ use crate::regs::{GPIO_BRR, GPIO_BSRR, Pin};
 
 #[cfg(target_arch = "arm")]
 #[inline(never)]
-fn send_byte<const PORT: u32, const PIN: u8>(byte: u8) {
+fn send_bits<const PORT: u32, const PIN: u8>(shifted: u32, bits: u32) {
     const _: () = assert!(GPIO_BRR - GPIO_BSRR == 16);
     let bit: u32 = 1_u32 << PIN;
     let bsrr: u32 = PORT + GPIO_BSRR;
-    let shifted: u32 = u32::from(byte) << 24;
-    let bits: u32 = 8;
     // SAFETY: `bsrr` is `PORT + GPIO_BSRR` (`brr = bsrr + 16`) for the
     // caller-validated non-SWD pin. Using inline Thumb-1 assembly prevents LLVM
     // from hoisting common `BSRR` stores above the bit branch (which previously
@@ -55,15 +53,14 @@ fn send_byte<const PORT: u32, const PIN: u8>(byte: u8) {
 
 #[cfg(not(target_arch = "arm"))]
 #[inline(never)]
-fn send_byte<const PORT: u32, const PIN: u8>(mut byte: u8) {
+fn send_bits<const PORT: u32, const PIN: u8>(mut shifted: u32, mut bits: u32) {
     let bit = 1_u32 << PIN;
     let set_reg = PORT + GPIO_BSRR;
     let reset_reg = PORT + GPIO_BRR;
-    let mut bits = 8_u8;
     while bits != 0 {
         // SAFETY: host test stub; non-ARM targets do not execute MMIO bitbang.
         unsafe {
-            if byte & 0x80 != 0 {
+            if shifted & 0x8000_0000 != 0 {
                 for _ in 0..8 {
                     write(set_reg, bit);
                 }
@@ -74,7 +71,7 @@ fn send_byte<const PORT: u32, const PIN: u8>(mut byte: u8) {
             }
             write(reset_reg, bit);
         }
-        byte <<= 1;
+        shifted <<= 1;
         bits -= 1;
     }
 }
@@ -94,9 +91,8 @@ pub fn bitbang_10_grb<const PORT: u32, const PIN: u8>(pixels: &[[u8; 3]; 10]) {
             unsafe { write(brr, bit) };
         }
         for &[r, g, b] in pixels {
-            send_byte::<PORT, PIN>(g);
-            send_byte::<PORT, PIN>(r);
-            send_byte::<PORT, PIN>(b);
+            let grb_hi = (u32::from(g) << 24) | (u32::from(r) << 16) | (u32::from(b) << 8);
+            send_bits::<PORT, PIN>(grb_hi, 24);
         }
         // SAFETY: leave WS2812 line low between frames.
         unsafe { write(brr, bit) };
@@ -105,4 +101,29 @@ pub fn bitbang_10_grb<const PORT: u32, const PIN: u8>(pixels: &[[u8; 3]; 10]) {
     cortex_m::interrupt::free(|_| transmit());
     #[cfg(not(target_arch = "arm"))]
     transmit();
+}
+
+/// Fill all 10 RGB pixels with one packed GRB24 color (`(g << 24) | (r << 16) | (b << 8)`)
+/// onto non-SWD `(PORT, PIN)` at 32 MHz HSI.
+///
+/// # Safety
+/// Caller must have configured `(PORT, PIN)` as push-pull output and masked interrupts.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub unsafe fn fill_10_grb_masked<const PORT: u32, const PIN: u8>(grb_hi: u32) {
+    let bit = const { Pin::<PORT, PIN>::new().bit() };
+    let brr = PORT + GPIO_BRR;
+    let mut i = 512u32;
+    while i != 0 {
+        // SAFETY: holding WS2812 data line low for >80 us reset latch.
+        unsafe { write(brr, bit) };
+        i -= 1;
+    }
+    let mut px = 10u32;
+    while px != 0 {
+        send_bits::<PORT, PIN>(grb_hi, 24);
+        px -= 1;
+    }
+    // SAFETY: leave WS2812 line low between frames.
+    unsafe { write(brr, bit) };
 }

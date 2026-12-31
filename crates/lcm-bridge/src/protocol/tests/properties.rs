@@ -167,7 +167,11 @@ proptest! {
 
     #[test]
     fn update_page_parses_index_and_payload_length_precisely(
-        page_byte in prop_oneof![Just(107u8), Just(108u8), any::<u8>()],
+        page_byte in prop_oneof![
+            Just(lcm_protocol::update::MANIFEST_PAGE_INDEX),
+            Just(lcm_protocol::update::APP_PAGES_U8),
+            any::<u8>()
+        ],
         payload_len in prop_oneof![
             3 => Just(PAGE_SIZE),
             2 => Just(PAGE_SIZE - 1),

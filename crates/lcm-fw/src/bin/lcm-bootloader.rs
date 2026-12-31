@@ -16,55 +16,54 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod target {
+    use hk32f030m::PAGE_SIZE;
     use hk32f030m::hal::{
         clock::BootPeripherals,
         flash::{self, FlashProgramResult, RamcodeReady},
-        gpio::{self, UnlockedGpio},
+        gpio,
         iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
         mmio, system,
         time::MillisecondTick,
         usart::{RxPoll, Uart1Ready},
+        ws2812,
     };
     use hk32f030m::memory::HSI_TRIM_ADDR;
     use hk32f030m::regs::{
-        AlternateFunction, BaudDivider, FLASH_CTRL_BASE, GPIO_AFRL, GPIO_MODER, GPIO_OSPEEDR,
-        GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, IWDG_BASE,
-        IWDG_KEY_RELOAD, IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_KR, IWDG_SR_ADDR, OutputSpeed,
-        OutputType, Pin, PinMode, PortConfig, Pull, RCC_BASE, RegisterUpdate, SysTickReload,
-        USART1_BASE, flash as flash_regs, is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrl,
-        iwdg, rcc, usart1,
+        AlternateFunction, BaudDivider, FLASH_CTRL_BASE, GPIO_AFRL, GPIO_LCKR, GPIO_LCKR_ALL_PINS,
+        GPIO_LCKR_LOCK_KEY, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE,
+        GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, IWDG_BASE, IWDG_KEY_RELOAD, IWDG_KEY_START,
+        IWDG_KEY_UNLOCK, IWDG_KR, IWDG_SR_ADDR, OutputSpeed, OutputType, Pin, PinMode, PortConfig,
+        Pull, RCC_BASE, RegisterUpdate, SysTickReload, USART1_BASE, flash as flash_regs,
+        is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrl, iwdg, rcc, usart1,
     };
-    use hk32f030m::{INITIAL_MSP, MainFlashPage, PAGE_SIZE, VECTORS_LEN};
     use lcm_fw::board::{PowerButton, StatusLed, TX_TIMEOUT_MS};
     use lcm_fw::signal::{ActiveInput, ActiveOutput};
     use lcm_protocol::update::{
-        APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_WRITABLE_MASK, BOOTLOADER_MARKER,
-        DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX,
-        MIN_APP_LEN, PageIndex, REQUEST_LEN, RESPONSE_LEN,
+        APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET, APP_WRITABLE_MASK,
+        BL_SLOT_A_MAGIC, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8, DONE_PAGE_INDEX, FRAME_PREFIX,
+        ImageVersion, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX, MIN_APP_LEN, PageIndex, REQUEST_LEN,
+        RESPONSE_LEN,
     };
 
     const MAINTENANCE_POLLS: u32 = 600;
     const RECOVERY_POLLS: u32 = 20;
     const COLD_BOOT_WAIT_MS: u32 = 500;
     const HOLD_MS: u32 = 4_000;
-    const RELEASE_WAIT_MS: u32 = 10_000;
-    const CLOCK_WAIT_LIMIT: u32 = 100_000;
+    const RELEASE_WAIT_MS: u32 = 10 << 10;
+    const CLOCK_WAIT_LIMIT: u32 = 1 << 16;
     const RX_TIMEOUT_MS: u32 = 150;
     const MAX_DRAIN_POLLS: u32 = 64;
     const CONFIRM_COUNT: u32 = 3;
     // 12 ticks without pre-clearing SysTick COUNTFLAG guarantees >= 10 ms between confirmations.
     const CONFIRM_GAP_TICKS: u32 = 12;
-    const FIELDS_LEN: usize = 20;
+    const FIELDS_LEN: usize = 24;
     const CRC_OFFSET: usize = PAGE_SIZE - 2;
     const DATA_OFFSET: usize = 13;
-    const VECTORS_LEN_U32: u32 = 192;
-    const CODE_OFFSET_U32: u32 = VECTORS_LEN_U32 + 8;
-    const MIN_APP_LEN_U32: u32 = CODE_OFFSET_U32 + 2;
+    const APP_CODE_OFFSET_U32: u32 = 8;
+    const MIN_APP_LEN_U32: u32 = APP_CODE_OFFSET_U32 + 2;
     const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
-    const BOOT_PAGE: MainFlashPage = PageIndex::FIRST.flash_page();
     const AF1: AlternateFunction = AlternateFunction::Af1;
     const AF3: AlternateFunction = AlternateFunction::Af3;
-    const AF7: AlternateFunction = AlternateFunction::Af7;
     // Aligned 32-bit header words for `RxFrame` (`_pad: [u8; 3]` puts `buf[1..5]` at offset 4
     // and `buf[5..9]` at offset 8). `139 - 11 == 128`, so RX word 1 is `HDR_W1_TX + 128`.
     const HDR_W1_TX: u32 =
@@ -73,8 +72,8 @@ mod target {
     const HDR_W2_BASE: u32 = u32::from_le_bytes([FRAME_PREFIX[3], FRAME_PREFIX[4], 0, 0]);
 
     const _: () = {
-        assert!(VECTORS_LEN == 192);
-        assert!(MIN_APP_LEN == 202);
+        assert!(APP_CODE_OFFSET == 8);
+        assert!(MIN_APP_LEN == 10);
         assert!(11 + HDR_W1_RX_DELTA == 139);
     };
 
@@ -92,7 +91,6 @@ mod target {
     const PORT_C: PortConfig<GPIOC_BASE> = PortConfig::empty()
         .pull::<3>(Pull::Up)
         .mode::<3>(PinMode::Input)
-        .alternate::<4>(AF7)
         .mode::<4>(PinMode::Analog)
         .pull::<5>(Pull::None)
         .mode::<5>(PinMode::Input)
@@ -102,9 +100,7 @@ mod target {
         .alternate::<1>(AF1)
         .otype::<1>(OutputType::PushPull)
         .mode::<1>(PinMode::AlternateFunction)
-        .alternate::<2>(AF7)
         .mode::<2>(PinMode::Analog)
-        .alternate::<3>(AF7)
         .mode::<3>(PinMode::Analog)
         .speed::<4>(OutputSpeed::Medium)
         .mode::<4>(PinMode::Output)
@@ -170,12 +166,11 @@ mod target {
     const PRE_GPIO: &[[u8; 3]] = &[
         gpio_rmw_op(2, GPIO_PUPDR, 0, PORT_C.pupdr()),
         gpio_rmw_op(2, GPIO_PUPDR, 1, PORT_C.pupdr()),
-        gpio_rmw_op(2, GPIO_AFRL, 2, PORT_C.afrl()),
         gpio_rmw_op(2, GPIO_MODER, 0, PORT_C.moder()),
         gpio_rmw_op(2, GPIO_MODER, 1, PORT_C.moder()),
     ];
     const POST_GPIO_START: usize = PRE_GPIO_START + PRE_GPIO.len() * 3 + 1;
-    const REG_OPS_LEN: usize = POST_GPIO_START + 10 * 3 + 1;
+    const REG_OPS_LEN: usize = POST_GPIO_START + 9 * 3 + 1;
     const REG_OPS: [u8; REG_OPS_LEN] = {
         let rcc_ops: [[u8; 3]; 6] = [
             rcc_rmw_op(
@@ -195,12 +190,11 @@ mod target {
             ),
             rcc_rmw_op(rcc::APB2ENR, 1, rcc::APB2ENR_USART1, rcc::APB2ENR_USART1),
         ];
-        let post_ops: [[u8; 3]; 10] = [
+        let post_ops: [[u8; 3]; 9] = [
             gpio_rmw_op(0, GPIO_MODER, 0, PORT_A.moder()),
             gpio_rmw_op(1, GPIO_AFRL, 2, PORT_B.afrl()),
             gpio_rmw_op(1, GPIO_MODER, 1, PORT_B.moder()),
             gpio_rmw_op(3, GPIO_AFRL, 0, PORT_D.afrl()),
-            gpio_rmw_op(3, GPIO_AFRL, 1, PORT_D.afrl()),
             gpio_rmw_op(3, GPIO_AFRL, 3, PORT_D.afrl()),
             gpio_rmw_op(3, GPIO_OTYPER, 0, PORT_D.otyper()),
             gpio_rmw_op(3, GPIO_OSPEEDR, 1, PORT_D.ospeedr()),
@@ -314,13 +308,6 @@ mod target {
         verify_reg_ops(
             &REG_OPS,
             PRE_GPIO_START,
-            (2 << 6) | GPIO_AFRL.to_le_bytes()[0],
-            PORT_C.afrl().clear(),
-            PORT_C.afrl().set(),
-        );
-        verify_reg_ops(
-            &REG_OPS,
-            PRE_GPIO_START,
             (2 << 6) | GPIO_MODER.to_le_bytes()[0],
             PORT_C.moder().clear(),
             PORT_C.moder().set(),
@@ -408,15 +395,30 @@ mod target {
         }
     }
 
-    hk32f030m::boot_image!(marker = BOOTLOADER_MARKER, entry = bootloader_main);
+    hk32f030m::boot_bl_image!(
+        magic = BL_SLOT_A_MAGIC,
+        bl_version = BL_VERSION_CURRENT,
+        app_start_page = BOOTLOADER_PAGES_U8,
+        entry = bootloader_main,
+    );
     mod ramcode {
         hk32f030m::flash_ramcode!();
     }
 
     #[inline(never)]
-    fn replace_page(ramcode: &RamcodeReady, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
-        // SAFETY: PageIndex maps only to application pages; RAMcode is resident and IRQs are masked.
-        match unsafe { ramcode::program_and_verify_main_page(ramcode, page.flash_page(), data) } {
+    fn replace_page(ramcode: &RamcodeReady, page: PageIndex, data: &AlignedPage) -> bool {
+        const {
+            assert!(core::mem::align_of::<AlignedPage>() >= core::mem::align_of::<u16>());
+            assert!(
+                core::mem::size_of::<AlignedPage>() == core::mem::size_of::<[u16; PAGE_SIZE / 2]>()
+            );
+        }
+        // SAFETY: `AlignedPage` is 4-byte aligned plain bytes of `PAGE_SIZE`;
+        // `PageIndex` maps only to application pages; RAMcode is resident and IRQs are masked.
+        let halfwords = unsafe { &*data.0.as_ptr().cast::<[u16; PAGE_SIZE / 2]>() };
+        match unsafe {
+            ramcode::program_and_verify_main_page(ramcode, page.flash_page(), halfwords)
+        } {
             FlashProgramResult::Ok => true,
             FlashProgramResult::RefusedBeforeErase | FlashProgramResult::FailedAfterErase => false,
         }
@@ -427,9 +429,16 @@ mod target {
         PowerButton::default().is_active()
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn led(on: bool) {
+        // Steady dim cyan-blue (G=16, R=0, B=32) on the 10-LED WS2812 status bar + PA1 LED.
+        // Never strobe the full bar (photosensitive epilepsy safety).
+        const RECOVERY_GRB_HI: u32 = (16 << 24) | (32 << 8);
         StatusLed::default().set_active(on);
+        // SAFETY: `PD4` is configured push-pull output and interrupts are masked throughout bootloader.
+        unsafe {
+            ws2812::fill_10_grb_masked::<GPIOD_BASE, 4>(if on { RECOVERY_GRB_HI } else { 0 })
+        };
     }
 
     #[inline(always)]
@@ -544,59 +553,88 @@ mod target {
     fn init_work_ff(slot: &mut core::mem::MaybeUninit<WorkBuf>) -> &mut WorkBuf {
         let ptr = slot.as_mut_ptr().cast::<u32>();
         let mut i = 0usize;
-        while i < WORK_WORDS {
+        loop {
             // SAFETY: `WorkBuf` is 4-byte aligned plain-byte storage of `WORK_WORDS * 4` bytes;
             // volatile word stores initialize every byte to `0xff` without linking `__aeabi_memset*`.
             unsafe { ptr.add(i).write_volatile(u32::MAX) };
             i += 1;
+            if i == WORK_WORDS {
+                break;
+            }
         }
         // SAFETY: every byte of `WorkBuf` has been initialized to `0xff`.
         unsafe { slot.assume_init_mut() }
     }
 
+    /// Non-empty CRC-16/XMODEM helper returning a masked `u16` (saves the empty-slice
+    /// check and caller `uxth` compared to `vesc_protocol::crc16_update`).
     #[inline(never)]
-    fn verify_manifest(manifest: &AlignedPage, check_body: bool) -> Option<ImageVersion> {
+    fn crc16(mut crc: u32, bytes: &[u8]) -> u32 {
+        let mut ptr = bytes.as_ptr();
+        let end = ptr.wrapping_add(bytes.len());
+        loop {
+            // SAFETY: every caller passes a non-empty slice (`len >= 11`).
+            let b = u32::from(unsafe { *ptr });
+            let mut x = ((crc >> 8) ^ b) & 0xff;
+            x ^= x >> 4;
+            crc = ((crc << 8) ^ (x << 12) ^ (x << 5) ^ x) & 0xffff;
+            ptr = ptr.wrapping_add(1);
+            if ptr == end {
+                return crc;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn verify_manifest(manifest: &AlignedPage, check_body: bool) -> Option<(ImageVersion, u32)> {
         let page = &manifest.0;
         let (fields, _) = page.split_first_chunk::<FIELDS_LEN>()?;
-        let base = read_u32_le::<FIELDS_LEN, 8>(fields);
-        if read_u32_le::<FIELDS_LEN, 0>(fields) != MAGIC_LO
-            || read_u32_le::<FIELDS_LEN, 4>(fields) != MAGIC_HI
-            || base != APP_BASE
-        {
+        let base = APP_BASE;
+        let m0 = read_u32_le::<FIELDS_LEN, 0>(fields);
+        let m1 = read_u32_le::<FIELDS_LEN, 4>(fields);
+        if m0 != MAGIC_LO || m1 != MAGIC_HI || read_u32_le::<FIELDS_LEN, 8>(fields) != base {
             return None;
         }
         let size = read_u32_le::<FIELDS_LEN, 16>(fields);
         if !(MIN_APP_LEN_U32..=APP_BODY_SIZE_U32).contains(&size) {
             return None;
         }
+        let entry_pc = read_u32_le::<FIELDS_LEN, 20>(fields);
         if check_body {
             // SAFETY: `base == APP_BASE` points to the contiguous `APP_BODY_SIZE` flash body.
             let body = unsafe {
                 &*core::ptr::without_provenance::<[u8; APP_BODY_SIZE]>(mmio::addr_to_usize(base))
             };
-            if read_u32_le::<APP_BODY_SIZE, 0>(body) != INITIAL_MSP
-                || read_u32_le::<APP_BODY_SIZE, 192>(body) != MAGIC_LO
-                || read_u32_le::<APP_BODY_SIZE, 196>(body) != MAGIC_HI
+            // `PVAPP004` manifest CRC-16 below covers the entire body; `lcm-shim` verifies
+            // `FWB2`'s header FNV-1a on Slot B fallback, so only check header/entry bounds here.
+            let w0 = read_u32_le::<APP_BODY_SIZE, 0>(body);
+            let min_entry_off = if w0 == u32::from_le_bytes(*lcm_protocol::update::BL_SLOT_B_MAGIC)
             {
+                if read_u32_le::<APP_BODY_SIZE, 4>(body) != entry_pc {
+                    return None;
+                }
+                16u32
+            } else {
+                if w0 != m0 || read_u32_le::<APP_BODY_SIZE, 4>(body) != m1 {
+                    return None;
+                }
+                APP_CODE_OFFSET_U32
+            };
+            if (entry_pc & 1) == 0 || entry_pc <= base + min_entry_off || entry_pc >= base + size {
                 return None;
             }
-            let reset = read_u32_le::<APP_BODY_SIZE, 4>(body);
-            if reset & 1 == 0 || reset < APP_BASE + CODE_OFFSET_U32 + 1 || reset >= APP_BASE + size
-            {
-                return None;
-            }
-            let crc = vesc_protocol::crc16_update(vesc_protocol::crc16_update(0, fields), body);
+            let calc = crc16(crc16(0, fields), body);
             let (_, tail) = page.split_first_chunk::<CRC_OFFSET>()?;
             let (crc_bytes, _) = tail.split_first_chunk::<2>()?;
-            if crc != u16::from_be_bytes(*crc_bytes) {
+            if calc != u32::from(u16::from_be_bytes(*crc_bytes)) {
                 return None;
             }
         }
-        ImageVersion::try_new(read_u32_le::<FIELDS_LEN, 12>(fields))
+        ImageVersion::try_new(read_u32_le::<FIELDS_LEN, 12>(fields)).map(|v| (v, entry_pc))
     }
 
     #[inline(always)]
-    fn verify_flash_app() -> Option<ImageVersion> {
+    fn verify_flash_app() -> Option<(ImageVersion, u32)> {
         // SAFETY: `APP_BASE + APP_BODY_SIZE` (`0x0800_3f80`) is 128-byte aligned flash holding the manifest page.
         let manifest = unsafe {
             &*core::ptr::without_provenance::<AlignedPage>(mmio::addr_to_usize(
@@ -606,7 +644,7 @@ mod target {
         verify_manifest(manifest, true)
     }
 
-    #[repr(u8)]
+    #[repr(u32)]
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ExchangeOutcome {
         Exhausted = 0,
@@ -656,16 +694,15 @@ mod target {
         *remaining = rem - 1;
         // Write `version` while it is still live in `r2` to avoid a stack spill.
         frame.write_word::<12>(version);
-        led(rem & 1 == 0);
 
         let w2 = HDR_W2_BASE | (u32::from(page) << 24);
         frame.buf[0] = 2;
         frame.write_word::<4>(HDR_W1_TX);
         frame.write_word::<8>(w2);
         let rx = &mut frame.buf;
-        let crc = vesc_protocol::crc16_update(0, &rx[2..13]);
-        rx[13] = (crc >> 8).to_le_bytes()[0];
-        rx[14] = crc.to_le_bytes()[0];
+        let c = crc16(0, &rx[2..13]);
+        rx[13] = (c >> 8).to_le_bytes()[0];
+        rx[14] = c.to_le_bytes()[0];
         rx[15] = 3;
 
         // Bound the RX drain so a permanently faulted RX line cannot hang bootloader.
@@ -729,7 +766,7 @@ mod target {
         if frame.read_word::<4>() == HDR_W1_TX + HDR_W1_RX_DELTA
             && frame.read_word::<8>() == w2
             && frame.buf[RESPONSE_LEN - 1] == 3
-            && vesc_protocol::crc16_update(0, &frame.buf[2..143]) == 0
+            && crc16(0, &frame.buf[2..143]) == 0
         {
             ExchangeOutcome::Verified
         } else {
@@ -738,17 +775,30 @@ mod target {
     }
 
     /// Wait up to `limit` ms while active-low `PC3` button reads `want_high_bit`
-    /// (`0` = pressed, `1 << 3` = released).
+    /// (`0` = pressed, `1 << 3` = released). When waiting on a press (`0`),
+    /// tolerate up to `DEBOUNCE_MS` consecutive opposite samples so mechanical
+    /// switch bounce cannot abort a 4 s recovery hold or release wait.
     #[inline(never)]
     fn wait_button(tick: &MillisecondTick, want_high_bit: u32, limit: u32) -> u32 {
         const BUTTON_BIT: u32 = Pin::<GPIOC_BASE, 3>::new().bit();
+        const DEBOUNCE_MS: u32 = 50;
+        let miss_limit = if want_high_bit == 0 { DEBOUNCE_MS } else { 1 };
         let mut elapsed = 0u32;
-        // SAFETY: `GPIOC_IDR` is a readable GPIO input register initialized before entry.
-        while (unsafe { mmio::read(GPIOC_BASE + hk32f030m::regs::GPIO_IDR) } & BUTTON_BIT)
-            == want_high_bit
-            && elapsed < limit
-        {
-            elapsed += u32::from(tick.tick());
+        let mut miss = 0u32;
+        while elapsed < limit {
+            // SAFETY: `GPIOC_IDR` is a readable GPIO input register initialized before entry.
+            if (unsafe { mmio::read(GPIOC_BASE + hk32f030m::regs::GPIO_IDR) } & BUTTON_BIT)
+                == want_high_bit
+            {
+                miss = 0;
+                elapsed += 1;
+            } else {
+                miss += 1;
+                if miss >= miss_limit {
+                    break;
+                }
+            }
+            while !tick.tick() {}
         }
         elapsed
     }
@@ -759,7 +809,7 @@ mod target {
         uart: &Uart1Ready,
         tick: &MillisecondTick,
         reset_flags: ResetFlags,
-    ) -> bool {
+    ) -> Option<u32> {
         let mut remaining = if reset_flags.is_iwdg() || reset_flags.is_soft_reset() {
             RECOVERY_POLLS
         } else {
@@ -774,17 +824,20 @@ mod target {
         // Only refuse to boot (and power off on recovery timeout) when flash holds NO valid app.
         // On an IWDG reset with a valid app, offer a brief recovery window so an armed bridge can
         // recover a crash-looping app, then boot the valid app instead of dropping PA2.
-        let mut can_boot = initial.is_some();
+        let mut boot_entry = initial.map(|(_, entry)| entry);
         const {
-            assert!(APP_WRITABLE_MASK == !0x1f);
+            assert!(APP_WRITABLE_MASK == !0x0f);
         }
-        if (!flash::wrpr()) >> 5 == 0 {
-            if !can_boot {
+        if (!flash::wrpr()) >> 4 == 0 {
+            if boot_entry.is_none() {
                 remaining = MAINTENANCE_POLLS;
+            }
+            if remaining != 0 {
+                led(true);
             }
             let mut storage = core::mem::MaybeUninit::<WorkBuf>::uninit();
             let work = init_work_ff(&mut storage);
-            let mut ver = initial.map_or(0, ImageVersion::get);
+            let mut ver = initial.map_or(0, |(v, _)| v.get());
 
             // Phase 1: wait for a valid manifest page from the bridge.
             loop {
@@ -796,7 +849,7 @@ mod target {
                     ver,
                     &mut remaining,
                 ) {
-                    ExchangeOutcome::Exhausted => return can_boot,
+                    ExchangeOutcome::Exhausted => return boot_entry,
                     ExchangeOutcome::Retry => {}
                     ExchangeOutcome::Verified => {
                         if verify_manifest(work.rx0.data(), false).is_some() {
@@ -807,9 +860,9 @@ mod target {
             }
 
             // Phase 2: invalidate flash manifest page BEFORE programming body page 0.
-            // `work.rx1.data().0` is still all `0xff`; `work.rx0` keeps the manifest without copying.
-            if !replace_page(ramcode, PageIndex::MANIFEST, &work.rx1.data().0) {
-                return false;
+            // `work.rx1.data()` is still all `0xff`; `work.rx0` keeps the manifest without copying.
+            if !replace_page(ramcode, PageIndex::MANIFEST, work.rx1.data()) {
+                return None;
             }
             ver = work.rx0.rawver();
             remaining = MAINTENANCE_POLLS;
@@ -817,15 +870,13 @@ mod target {
             while page < u32::from(MANIFEST_PAGE_INDEX) {
                 let page_u8 = page.to_le_bytes()[0];
                 match exchange(uart, tick, &mut work.rx1, page_u8, ver, &mut remaining) {
-                    ExchangeOutcome::Exhausted => return false,
+                    ExchangeOutcome::Exhausted => return None,
                     ExchangeOutcome::Retry => {}
                     ExchangeOutcome::Verified => {
                         if work.rx1.rawver() == ver {
-                            let Some(idx) = PageIndex::try_new(page_u8) else {
-                                return false;
-                            };
-                            if !replace_page(ramcode, idx, &work.rx1.data().0) {
-                                return false;
+                            let idx = PageIndex::try_new(page_u8)?;
+                            if !replace_page(ramcode, idx, work.rx1.data()) {
+                                return None;
                             }
                             page += 1;
                         }
@@ -833,14 +884,13 @@ mod target {
                 }
             }
 
-            // Verify full body CRC-16 and vectors BEFORE committing manifest page.
+            // Verify full body CRC-16 and entry address BEFORE committing manifest page.
             let manifest = work.rx0.data();
-            let Some(installed) = verify_manifest(manifest, true) else {
-                return false;
-            };
-            if !replace_page(ramcode, PageIndex::MANIFEST, &manifest.0) {
-                return false;
+            let (installed, entry_pc) = verify_manifest(manifest, true)?;
+            if !replace_page(ramcode, PageIndex::MANIFEST, manifest) {
+                return None;
             }
+            boot_entry = Some(entry_pc);
 
             // Phase 3: transmit 3x CONFIRM frames spaced by >= 10 ms.
             remaining = CONFIRM_COUNT;
@@ -853,17 +903,18 @@ mod target {
                 &mut remaining,
             ) != ExchangeOutcome::Exhausted
             {}
-            can_boot = true;
+            return boot_entry;
         }
-        can_boot
+        boot_entry
     }
 
     #[inline(always)]
     fn power_off() -> ! {
-        // PA2 (power latch) + PA3 (buzzer) LOW; PA1 (status LED) HIGH (off);
-        // PC6/PC7 (headlights) LOW; PC5 remains a floating input on every board.
+        // Clear status bar + PA1 LED before dropping power latch;
+        // PA2 (power latch) + PA3 (buzzer) LOW; PC6/PC7 (headlights) LOW;
+        // PC5 remains a floating input on every board.
+        led(false);
         gpio::reset_pins::<GPIOA_BASE, 0x000c>();
-        gpio::set_pins::<GPIOA_BASE, 0x0002>();
         gpio::reset_pins::<GPIOC_BASE, GPIOC_RESET_MASK>();
         // If an external rail keeps VDD up after PA2 drops, allow a fresh button press to reboot.
         let mut released = false;
@@ -882,6 +933,31 @@ mod target {
     const SYST_CVR: u32 = 0xe000_e018;
     const SYST_RELOAD_1KHZ: u32 = SysTickReload::from_hz(32_000_000, 1_000).raw();
     const USART1_BRR_115200: u32 = BaudDivider::from_pclk(32_000_000, 115_200).raw();
+
+    #[inline(always)]
+    fn lock_ports() -> bool {
+        let locked_val = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
+        let mut lckr = GPIOA_BASE + GPIO_LCKR;
+        let mut idx = 0u32;
+        while idx < 4 {
+            // SAFETY: HK32F030M vendor `GPIO_PinLockConfig` sequence
+            // (LCKK=1, LCKK=0, LCKK=1, 2 reads; bits 7:0 only per UM §8.3.8).
+            // All four GPIO clocks were enabled by `RCC_OPS`.
+            let r2 = unsafe {
+                mmio::write(lckr, locked_val);
+                mmio::write(lckr, GPIO_LCKR_ALL_PINS);
+                mmio::write(lckr, locked_val);
+                let _ = mmio::read(lckr);
+                mmio::read(lckr)
+            };
+            if idx < 2 && (r2 & locked_val) != locked_val {
+                return false;
+            }
+            lckr += 0x0400;
+            idx += 1;
+        }
+        true
+    }
 
     #[inline(always)]
     fn bootloader_main() -> ! {
@@ -922,18 +998,14 @@ mod target {
                 }
                 wait -= 1;
             }
-            mmio::write(SYST_CSR, 0);
             mmio::write(SYST_RVR, SYST_RELOAD_1KHZ);
             mmio::write(SYST_CVR, 0);
             mmio::write(SYST_CSR, 5);
-            mmio::write(USART1_BASE + usart1::CR1, 0);
             mmio::write(USART1_BASE + usart1::BRR, USART1_BRR_115200);
             mmio::write(USART1_BASE + usart1::CR1, usart1::CR1_ENABLE_TX_RX);
 
             (reset_flags, BootPeripherals::from_bootloader())
         };
-        // SAFETY: reset entry precedes any GPIO lock.
-        let gpio = unsafe { UnlockedGpio::take() };
         gpio::reset_pins::<GPIOC_BASE, GPIOC_RESET_MASK>();
         // SAFETY: `PRE_GPIO_START` holds compile-time SWD-checked `PORT_C` ops.
         unsafe { apply_reg_ops(PRE_GPIO_START, GPIOA_BASE) };
@@ -956,23 +1028,24 @@ mod target {
 
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
-        let locked = if maintenance(&ramcode, &periph.uart1, &periph.tick, reset_flags) {
-            gpio.lock_all_ports().ok()
-        } else {
-            None
-        };
-        if let Some(locked) = locked {
+        if let Some(entry_pc) = maintenance(&ramcode, &periph.uart1, &periph.tick, reset_flags)
+            && lock_ports()
+        {
             // SAFETY: arm software IWDG (~3.0 s: Div256 + 1335) before booting app;
             // follows RM §§16.2.1/16.3.4 (start -> unlock -> PR/RLR -> wait SR -> reload).
             unsafe {
+                const {
+                    assert!(IWDG_KEY_UNLOCK == IWDG_KEY_RELOAD >> 1);
+                }
+                let reload = IWDG_KEY_RELOAD;
                 mmio::write(IWDG_KR, IWDG_KEY_START);
-                mmio::write(IWDG_KR, IWDG_KEY_UNLOCK);
+                mmio::write(IWDG_KR, reload >> 1);
                 mmio::write(IWDG_BASE + iwdg::PR, IwdgPrescaler::Div256.raw());
                 mmio::write(IWDG_BASE + iwdg::RLR, IWDG_RELOAD_3S.raw());
                 while mmio::read(IWDG_SR_ADDR) & (iwdg::SR_PVU | iwdg::SR_RVU) != 0 {}
-                mmio::write(IWDG_KR, IWDG_KEY_RELOAD);
-                // verify_flash_app validated the app vectors; GPIO is locked and IRQs remain disabled.
-                system::bootload(locked, BOOT_PAGE)
+                mmio::write(IWDG_KR, reload);
+                // verify_flash_app validated `entry_pc`; GPIO is locked and IRQs remain disabled.
+                system::jump_with_msp(hk32f030m::INITIAL_MSP, entry_pc)
             }
         }
         power_off();

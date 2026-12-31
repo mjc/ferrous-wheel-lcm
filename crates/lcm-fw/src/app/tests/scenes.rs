@@ -359,7 +359,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     assert_eq!(
         p.pixels,
         [[255, 0, 0]; BAR_PIXELS],
-        "ShutdownFlash must beat Slot, Handtest, and Fault when tick & 4 == 0"
+        "ShutdownFlash must beat Slot, Handtest, and Fault when tick & 16 == 0"
     );
 
     // Verify Fault overlay over Rainbow still advances animator phase.
@@ -378,7 +378,7 @@ fn display_scene_precedence_and_override_state_advancement() {
         "Rainbow animator phase must still advance while shadowed by Fault overlay"
     );
 
-    // ShutdownFlash beats Menu when tick & 4 == 0, and Menu wins again when tick & 4 != 0.
+    // ShutdownFlash beats Menu when tick & 16 == 0, and Menu wins again when tick & 16 != 0.
     let mut s_app = App::new(&mut p);
     s_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     p.reply = Some(refloat_frame(
@@ -395,17 +395,17 @@ fn display_scene_precedence_and_override_state_advancement() {
                 lcm_core::RefloatState::FaultStartup,
                 FootpadState::None,
                 0,
-                578,
+                576,
                 None,
                 &[],
             ));
         }
         let _ = s_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
-    s_app.tick = 3; // next tick is 4 (4 & 4 == 4 != 0)
+    s_app.tick = 15; // next tick is 16 (16 & 16 == 16 != 0)
     let _ = s_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert_ne!(p.pixels, [[255, 0, 0]; BAR_PIXELS]);
-    s_app.tick = 7; // next tick is 8 (8 & 4 == 0)
+    s_app.tick = 31; // next tick is 32 (32 & 16 == 0)
     let _ = s_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert_eq!(p.pixels, [[255, 0, 0]; BAR_PIXELS]);
 
@@ -524,8 +524,9 @@ proptest! {
                 let end = usize::from(10 - lcm_core::anim::rem_by_10(phase >> 3));
                 prop_assert_eq!(&p.pixels[..end], &[[255, 0, 0]; BAR_PIXELS][..end]);
                 prop_assert_eq!(&p.pixels[end..], &[[0; 3]; BAR_PIXELS][end..]);
-            } else if comm_fault && (phase >> 3) & 1 == 0 {
-                prop_assert_eq!(p.pixels, [[255, 0, 255]; BAR_PIXELS]);
+            } else if comm_fault {
+                let level = 16 + lcm_core::anim::scale_u8(64, lcm_core::anim::tri_wave(phase));
+                prop_assert_eq!(p.pixels, [[level, 0, level]; BAR_PIXELS]);
             } else {
                 prop_assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);
             }
@@ -536,7 +537,7 @@ proptest! {
             let end = usize::from(10 - lcm_core::anim::rem_by_10(phase >> 3));
             prop_assert_eq!(&p.pixels[..end], &[[255, 0, 0]; BAR_PIXELS][..end]);
             prop_assert_eq!(&p.pixels[end..], &[[0; 3]; BAR_PIXELS][end..]);
-        } else if mode == IdleMode::ShuttingDown && phase & 4 == 0 {
+        } else if mode == IdleMode::ShuttingDown && phase & 16 == 0 {
             prop_assert_eq!(p.pixels, [[255, 0, 0]; BAR_PIXELS]);
         } else if let Some(slot) = active_slot {
             if menu_marker {
@@ -579,8 +580,8 @@ proptest! {
             anim.render_handtest_idle(pads, phase, st_int, &mut expected);
             prop_assert_eq!(p.pixels, expected);
         } else if comm_fault {
-            let rgb = if (phase >> 3) & 1 == 0 { [255, 0, 255] } else { [0; 3] };
-            prop_assert_eq!(p.pixels, [rgb; BAR_PIXELS]);
+            let level = 16 + lcm_core::anim::scale_u8(64, lcm_core::anim::tri_wave(phase));
+            prop_assert_eq!(p.pixels, [[level, 0, level]; BAR_PIXELS]);
         } else if let Some(code) = fault_code {
             let count = usize::from(code.min(10));
             let blink = if (phase >> 5) & 1 == 0 { 255 } else { 63 };

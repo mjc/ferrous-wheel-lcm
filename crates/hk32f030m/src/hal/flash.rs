@@ -41,33 +41,29 @@ pub fn wrpr() -> u32 {
     unsafe { read(FLASH_WRPR_ADDR) }
 }
 
-/// Copy `.ramcode` from ROM into executable SRAM and synchronize instruction
-/// pipelines via `cortex_m::asm::{dsb, isb}`, returning [`RamcodeReady`].
+/// Copy `.ramcode` from ROM into executable SRAM (`SRAM_BASE`, 256 B max as asserted
+/// by the linker scripts) and synchronize instruction pipelines via `DSB` + `ISB`.
 ///
 /// # Safety
 ///
-/// Must be called once at reset when `lcm.ld` defines disjoint `ram_source`,
-/// `ram_start`, and `ram_end` symbols before invoking the `.ramcode` programmer.
+/// Must be called once at reset when the linker script defines `ram_source` and
+/// reserves the first 256 bytes of SRAM (`0x2000_0000..0x2000_0100`) for `.ramcode`.
 #[must_use]
 pub unsafe fn copy_ramcode() -> RamcodeReady {
     unsafe extern "C" {
-        static ram_source: u8;
-        static mut ram_start: u8;
-        static ram_end: u8;
+        static ram_source: u32;
     }
     let src_addr = (&raw const ram_source).addr();
-    let dst_addr = (&raw mut ram_start).addr();
-    let n = (&raw const ram_end).addr() - dst_addr;
-    // SAFETY: linker reserves disjoint ROM and SRAM regions of identical size;
-    // constructing integer-provenance pointers avoids UB from the 1-byte
-    // `extern "C"` linker symbols, and volatile byte accesses avoid calls into
-    // `__aeabi_memcpy`.
+    let dst_addr = super::mmio::addr_to_usize(crate::memory::SRAM_BASE);
+    // SAFETY: linker reserves 4-byte aligned `.ramcode` (<= 256 B) in ROM and at
+    // `SRAM_BASE`; 64 volatile word copies avoid `__aeabi_memcpy` and drop `ram_start`/
+    // `ram_end` literal pool entries.
     unsafe {
-        let mut i = 0;
-        while i < n {
-            let byte = core::ptr::without_provenance::<u8>(src_addr + i).read_volatile();
-            core::ptr::without_provenance_mut::<u8>(dst_addr + i).write_volatile(byte);
-            i += 1;
+        let mut i = 0usize;
+        while i < 256 {
+            let word = core::ptr::without_provenance::<u32>(src_addr + i).read_volatile();
+            core::ptr::without_provenance_mut::<u32>(dst_addr + i).write_volatile(word);
+            i += 4;
         }
     }
     cortex_m::asm::dsb();
@@ -97,6 +93,9 @@ macro_rules! flash_ramcode {
         /// Erase, program, and read-back verify one validated 128-byte main-flash page,
         /// distinguishing pre-erase refusal from post-erase failure.
         ///
+        /// Taking `&[u16; PAGE_SIZE / 2]` guarantees halfword alignment at compile time
+        /// so `.ramcode` uses a single `ldrh` instead of two byte loads and shifts.
+        ///
         /// # Safety
         ///
         /// - `page` proves physical alignment and main-flash bounds only; callers
@@ -106,7 +105,7 @@ macro_rules! flash_ramcode {
         pub(super) unsafe fn program_and_verify_main_page(
             ready: &RamcodeReady,
             page: MainFlashPage,
-            data: &[u8; PAGE_SIZE],
+            data: &[u16; PAGE_SIZE / 2],
         ) -> FlashProgramResult {
             // Nested so surrounding firmware code cannot call the SRAM routine directly.
             // SAFETY: copied into executable SRAM (`.ramcode`) before use. This function
@@ -116,7 +115,7 @@ macro_rules! flash_ramcode {
             #[unsafe(link_section = ".ramcode")]
             unsafe extern "C" fn __hk32_program_ramcode(
                 page: MainFlashPage,
-                data: &[u8; PAGE_SIZE],
+                data: &[u16; PAGE_SIZE / 2],
             ) -> FlashProgramResult {
                 const CR: u32 = FLASH_CTRL_BASE + flash::CR;
                 const SR: u32 = FLASH_CTRL_BASE + flash::SR;
@@ -137,16 +136,25 @@ macro_rules! flash_ramcode {
                 // cleanly into the intact bootloader. After erase starts, keep petting
                 // IWDG from SRAM so a wedged controller never resets into a torn page.
                 #[inline(always)]
-                unsafe fn wait_idle_pre_erase() {
-                    // SAFETY: polling `FLASH_SR.BSY` from SRAM while flash may be busy.
-                    while unsafe { read(SR) } & flash::SR_BSY != 0 {}
+                unsafe fn wait_idle_pre_erase() -> u32 {
+                    loop {
+                        // SAFETY: polling `FLASH_SR.BSY` from SRAM while flash may be busy.
+                        let sr = unsafe { read(SR) };
+                        if sr & flash::SR_BSY == 0 {
+                            return sr;
+                        }
+                    }
                 }
 
                 #[inline(always)]
-                unsafe fn wait_idle_post_erase() {
+                unsafe fn wait_idle_post_erase() -> u32 {
                     let mut polls: u32 = 0;
-                    // SAFETY: polling `FLASH_SR.BSY` and reloading `IWDG_KR` from SRAM.
-                    while unsafe { read(SR) } & flash::SR_BSY != 0 {
+                    loop {
+                        // SAFETY: polling `FLASH_SR.BSY` and reloading `IWDG_KR` from SRAM.
+                        let sr = unsafe { read(SR) };
+                        if sr & flash::SR_BSY == 0 {
+                            return sr;
+                        }
                         polls = polls.wrapping_add(1);
                         if polls & (BSY_PET_INTERVAL - 1) == 0 {
                             unsafe { write(IWDG_KR, IWDG_KEY_RELOAD) };
@@ -157,7 +165,7 @@ macro_rules! flash_ramcode {
                 let dest = page.address();
                 // SAFETY: accesses main-flash control registers and validated 128-byte page.
                 unsafe {
-                    wait_idle_pre_erase();
+                    let _ = wait_idle_pre_erase();
                     // Clear any stale sticky status flags before unlocking so a
                     // prior failed operation cannot brick subsequent attempts.
                     write(SR, flash::SR_CLEAR_ALL);
@@ -173,8 +181,7 @@ macro_rules! flash_ramcode {
                         write(CR, flash::CR_PER);
                         write(FLASH_CTRL_BASE + flash::AR, dest);
                         write(CR, flash::CR_PER | flash::CR_STRT);
-                        wait_idle_post_erase();
-                        let sr = read(SR);
+                        let sr = wait_idle_post_erase();
                         write(CR, 0);
                         if (sr & flash::SR_ERR_MASK) != 0 {
                             break 'flash FlashProgramResult::FailedAfterErase;
@@ -182,25 +189,24 @@ macro_rules! flash_ramcode {
                         const {
                             assert!(PAGE_SIZE.is_multiple_of(2));
                         }
-                        let mut offset = 0usize;
-                        while offset < PAGE_SIZE {
+                        let mut i = 0usize;
+                        while i < PAGE_SIZE / 2 {
                             write(CR, flash::CR_PG);
-                            // SAFETY: `PAGE_SIZE` is even and `offset` advances by 2
-                            // while `offset < PAGE_SIZE`, so `offset` and `offset + 1`
-                            // are in bounds inside verified SRAM.
-                            let p = data.as_ptr().add(offset);
-                            let word = u16::from_le_bytes([*p, *p.add(1)]);
+                            // SAFETY: `i < PAGE_SIZE / 2`, `data` is 2-byte aligned in SRAM,
+                            // and `dest` is 128-byte aligned main flash.
+                            let word = *data.as_ptr().add(i);
                             core::ptr::without_provenance_mut::<u16>(
-                                addr_to_usize(dest).wrapping_add(offset),
+                                addr_to_usize(dest).wrapping_add(i * 2),
                             )
                             .write_volatile(word);
-                            wait_idle_post_erase();
-                            let sr = read(SR);
+                            // Halfword programming takes ~50 µs vs ~84 ms for page erase,
+                            // so keep the SRAM IWDG pet in the erase wait only.
+                            let sr = wait_idle_pre_erase();
                             write(CR, 0);
                             if (sr & flash::SR_ERR_MASK) != 0 {
                                 break 'flash FlashProgramResult::FailedAfterErase;
                             }
-                            offset = offset.wrapping_add(2);
+                            i = i.wrapping_add(1);
                         }
                         FlashProgramResult::Ok
                     };
@@ -213,7 +219,7 @@ macro_rules! flash_ramcode {
             // Indirect `blx` avoids the 12 B `__Thumbv6MABSLongThunk` veneer for flash -> SRAM `bl`.
             let mut ram_fn: unsafe extern "C" fn(
                 MainFlashPage,
-                &[u8; PAGE_SIZE],
+                &[u16; PAGE_SIZE / 2],
             ) -> FlashProgramResult = __hk32_program_ramcode;
             // SAFETY: no-op barrier prevents LLVM from folding `blx` into a veneer-requiring `bl`.
             #[expect(
@@ -238,11 +244,11 @@ macro_rules! flash_ramcode {
                 FlashProgramResult::Ok => {}
             }
             let mut src = data.as_ptr();
-            let mut dst = core::ptr::without_provenance::<u8>(addr_to_usize(page.address()));
-            let end = src.wrapping_add(PAGE_SIZE);
+            let mut dst = core::ptr::without_provenance::<u16>(addr_to_usize(page.address()));
+            let end = src.wrapping_add(PAGE_SIZE / 2);
             while src != end {
-                // SAFETY: programming finished; `dst` spans the 128-byte target flash page
-                // and `src` spans `data: &[u8; PAGE_SIZE]`.
+                // SAFETY: programming finished; `dst` spans the 128-byte aligned target flash
+                // page and `src` spans `data: &[u16; PAGE_SIZE / 2]`.
                 if unsafe { dst.read_volatile() != *src } {
                     return FlashProgramResult::FailedAfterErase;
                 }

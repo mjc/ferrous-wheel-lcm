@@ -198,8 +198,13 @@ impl Installer {
                     else {
                         return self.fail();
                     };
-                    if !verify_components(body, fields, manifest.parsed.crc, manifest.parsed.size)
-                        || !flash.replace_page(PageIndex::MANIFEST, scratch)
+                    if !verify_components(
+                        body,
+                        fields,
+                        manifest.parsed.crc,
+                        manifest.parsed.size,
+                        manifest.parsed.entry_pc,
+                    ) || !flash.replace_page(PageIndex::MANIFEST, scratch)
                         || verify_app(flash.app_slot()) != Some(manifest.parsed.version)
                     {
                         return self.fail();

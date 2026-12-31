@@ -315,13 +315,17 @@ impl UnlockedGpio {
     /// port fails the second `GPIOx_LCKR` confirmation read for
     /// `LCKK | GPIO_LCKR_ALL_PINS`.
     pub fn lock_all_ports(self) -> Result<LockedGpio, GpioLockError> {
+        const AB_MASK: u32 = AhbClocks::GPIOA.bits() | AhbClocks::GPIOB.bits();
         // SAFETY: `RCC_AHBENR` is a read-only clock-gate query here.
         let ahbenr = unsafe { read(RCC_BASE + rcc::AHBENR) };
-        if ahbenr & AhbClocks::GPIOA.bits() == 0 {
-            return Err(GpioLockError::ClockDisabled(GpioPort::A));
-        }
-        if ahbenr & AhbClocks::GPIOB.bits() == 0 {
-            return Err(GpioLockError::ClockDisabled(GpioPort::B));
+        if (ahbenr & AB_MASK) != AB_MASK {
+            return Err(GpioLockError::ClockDisabled(
+                if ahbenr & AhbClocks::GPIOA.bits() == 0 {
+                    GpioPort::A
+                } else {
+                    GpioPort::B
+                },
+            ));
         }
         let locked_val = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
         let mut cd_confirmed = 0_u8;
@@ -340,16 +344,15 @@ impl UnlockedGpio {
                     read(lckr)
                 };
                 if (r2 & locked_val) != locked_val {
-                    if idx == 0 {
-                        return Err(GpioLockError::LockFailed(GpioPort::A));
+                    if idx < 2 {
+                        return Err(GpioLockError::LockFailed(if idx == 0 {
+                            GpioPort::A
+                        } else {
+                            GpioPort::B
+                        }));
                     }
-                    if idx == 1 {
-                        return Err(GpioLockError::LockFailed(GpioPort::B));
-                    }
-                } else if idx == 2 {
-                    cd_confirmed |= GPIOC_LOCKED_BIT;
-                } else if idx == 3 {
-                    cd_confirmed |= GPIOD_LOCKED_BIT;
+                } else if idx >= 2 {
+                    cd_confirmed |= 1 << (idx - 2);
                 }
             }
             lckr += 0x0400;

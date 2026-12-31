@@ -556,7 +556,7 @@ mod tests {
         assert_eq!(&reply[..2], &[CMD_UPDATE_PAGE, 0xfe]);
         let mut invalid_page = [0_u8; 130];
         invalid_page[0] = CMD_UPDATE_PAGE;
-        invalid_page[1] = 108;
+        invalid_page[1] = lcm_protocol::update::APP_PAGES_U8;
         assert_eq!(
             handle_command(&mut state, &invalid_page, &mut reply),
             Some(2)

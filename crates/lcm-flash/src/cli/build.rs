@@ -3,8 +3,11 @@
 use crate::firmware::update;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use hk32f030m::{FLASH_BASE, SRAM_BASE, SRAM_END};
-use lcm_protocol::update::{APP_BASE, APP_BODY_SIZE_U32, BOOTLOADER_SIZE, ImageVersion};
+use hk32f030m::{SRAM_BASE, SRAM_END};
+use lcm_protocol::update::{
+    APP_BASE, APP_BODY_SIZE_U32, BL_BASE, BL_SIZE, BOOTLOADER_SIZE, ImageVersion, SHIM_BASE,
+    SHIM_SIZE, SLOT_B_BASE,
+};
 use std::{
     env, fs,
     io::Write,
@@ -70,8 +73,12 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     let release = target_dir.join(TARGET).join("release");
     let mut rows = Vec::new();
     let mut packages = Vec::new();
-    let mut compile = |bin: &str, region| -> Result<Vec<u8>> {
-        build_binary(&root, &target_dir, bin)?;
+    let mut compile_with = |bin: &str,
+                            region,
+                            extra_args: &[&str],
+                            env_kv: Option<(&str, &Path)>|
+     -> Result<(Vec<u8>, PathBuf)> {
+        build_binary(&root, &target_dir, bin, extra_args, env_kv)?;
         let elf = release.join(bin);
         let ramcode = elf::audit(&elf, region)?;
         let path = release.join(format!("{bin}.bin"));
@@ -82,13 +89,25 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
         rows.push((bin.to_owned(), bytes.len(), ramcode, sram - ramcode));
-        Ok(bytes)
+        Ok((bytes, path))
     };
 
-    let loader = compile("lcm-bootloader", FLASH_BASE..APP_BASE)?;
-    let app = compile("lcm-app", APP_BASE..APP_BASE + APP_BODY_SIZE_U32)?;
-    // create_bundle audits both binaries and verifies the packaged slot.
-    let factory = update::create_bundle(&loader, version, &app)?;
+    let (shim, _shim_path) = compile_with("lcm-shim", SHIM_BASE..BL_BASE, &[], None)?;
+    let (mut loader, loader_path) = compile_with("lcm-bootloader", BL_BASE..APP_BASE, &[], None)?;
+    update::seal_bootloader(&mut loader)?;
+    replace_file(&loader_path, &loader)?;
+    let (mut updater, _updater_path) = compile_with(
+        "lcm-bl-updater",
+        SLOT_B_BASE..SLOT_B_BASE + APP_BODY_SIZE_U32,
+        &["--features", "bl-updater"],
+        Some(("LCM_BL_IMAGE_PATH", &loader_path)),
+    )?;
+    update::seal_bl_updater(&mut updater)?;
+    let (app, _app_path) =
+        compile_with("lcm-app", APP_BASE..APP_BASE + APP_BODY_SIZE_U32, &[], None)?;
+    // create_bundle audits shim, bootloader, and app and verifies the packaged slot.
+    let factory = update::create_bundle(&shim, &loader, version, &app)?;
+    let bl_updater_slot = update::package_app(version, &updater)?;
     let mut save = |name: String, bytes: &[u8]| -> Result<()> {
         let path = release.join(name);
         replace_file(&path, bytes)?;
@@ -97,6 +116,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     };
     let tag = image_tag(version);
     save(format!("lcm-app-{tag}.lcm"), &factory[BOOTLOADER_SIZE..])?;
+    save(format!("lcm-bl-updater-{tag}.lcm"), &bl_updater_slot)?;
     save(format!("lcm-factory-{tag}.bin"), &factory)?;
     print_budget_table(&rows);
     println!("\nBuilt firmware packages:");
@@ -113,17 +133,18 @@ pub(crate) fn run_size() -> Result<()> {
     let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
     let mut rows = Vec::new();
     for (bin, region, budget) in [
-        ("lcm-bootloader", FLASH_BASE..APP_BASE, BOOTLOADER_SIZE),
+        ("lcm-shim", SHIM_BASE..BL_BASE, SHIM_SIZE),
+        ("lcm-bootloader", BL_BASE..APP_BASE, BL_SIZE),
         (
             "lcm-app",
             APP_BASE..APP_BASE + APP_BODY_SIZE_U32,
             usize::try_from(APP_BODY_SIZE_U32)?,
         ),
     ] {
-        build_binary(&root, &target_dir, bin)?;
+        build_binary(&root, &target_dir, bin, &[], None)?;
         let elf = release.join(bin);
         let ramcode = elf::audit(&elf, region)?;
-        let bin_path = release.join(format!("{bin}.bin"));
+        let bin_path = release.join(format!(".{bin}.size.bin"));
         run(Command::new("arm-none-eabi-objcopy")
             .args(["-O", "binary"])
             .arg(&elf)
@@ -131,6 +152,7 @@ pub(crate) fn run_size() -> Result<()> {
         let flash = fs::metadata(&bin_path)
             .with_context(|| format!("stat {}", bin_path.display()))?
             .len();
+        let _ = fs::remove_file(&bin_path);
         let flash = usize::try_from(flash)?;
         ensure!(
             flash <= budget,
@@ -150,9 +172,15 @@ pub(crate) fn run_size() -> Result<()> {
     Ok(())
 }
 
-fn build_binary(root: &Path, target_dir: &Path, bin: &str) -> Result<()> {
-    run(Command::new(cargo_program())
-        .current_dir(root)
+fn build_binary(
+    root: &Path,
+    target_dir: &Path,
+    bin: &str,
+    extra_args: &[&str],
+    env_kv: Option<(&str, &Path)>,
+) -> Result<()> {
+    let mut cmd = Command::new(cargo_program());
+    cmd.current_dir(root)
         .args([
             "rustc",
             "--locked",
@@ -163,11 +191,16 @@ fn build_binary(root: &Path, target_dir: &Path, bin: &str) -> Result<()> {
             "--release",
             "--bin",
             bin,
-            "--target-dir",
         ])
+        .args(extra_args)
+        .arg("--target-dir")
         .arg(target_dir)
         .arg("--")
-        .args(firmware_llvm_args()))
+        .args(firmware_llvm_args());
+    if let Some((k, v)) = env_kv {
+        cmd.env(k, v);
+    }
+    run(&mut cmd)
 }
 
 fn print_budget_table(rows: &[(String, usize, usize, usize)]) {

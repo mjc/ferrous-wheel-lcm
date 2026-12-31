@@ -3,7 +3,7 @@ use crate::chip::{
     CHARGER_ENABLE_PIN, FLASH_BASE, GPIO_AFRL, GPIO_BRR, GPIO_MODER, GPIOA_BASE, GPIOB_BASE,
     GPIOC_BASE, GPIOD_BASE, INITIAL_MSP, OPT_KEY1, OPT_KEY2,
 };
-use crate::firmware::update::CODE_OFFSET;
+const CODE_OFFSET: usize = VECTORS_LEN + 8;
 use lcm_protocol::update::{APP_BASE, APP_MARKER, BOOTLOADER_MARKER};
 
 fn build_thumb_image(base: u32, marker: Option<&[u8; 8]>, insns: &[u16], pool: &[u32]) -> Vec<u8> {
@@ -927,6 +927,62 @@ fn bl_preserves_proven_callee_saved_constants_and_rejects_rogue_callees() {
         Err(AuditError::ForbiddenAppPeripheralWrite {
             peripheral: AppPeripheral::FlashCtrl,
             addr: FLASH_ECR,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn fwbl_helper_before_reset_and_shim_reset_in_vectors_are_audited() {
+    // 1. FWBL image whose `entry_pc` skips past a helper at offset 16 writing 0 to GPIOB_MODER.
+    //    `detect_code_start` must scan from offset 16 (right after the 16-byte header) and reject it.
+    let helper_off = 16usize;
+    let reset_off = 28usize; // after 4 insns (8 B) + 4 B literal pool
+    let bl_base = lcm_protocol::update::BL_BASE;
+    let mut bl_img = vec![0u8; 44];
+    bl_img[0..4].copy_from_slice(b"FWBL");
+    bl_img[4..8].copy_from_slice(&(bl_base + reset_off as u32 + 1).to_le_bytes());
+    let bl_len = bl_img.len() as u16;
+    bl_img[8..10].copy_from_slice(&bl_len.to_le_bytes());
+    bl_img[10] = 1;
+    bl_img[11] = 16;
+    // Helper at 16: ldr r0, [pc, #4] (24); movs r1, #0; str r1, [r0, #0]; bx lr
+    let pool_off = 24usize;
+    let helper: [u16; 4] = [ldr_lit(0, 1), movs_imm(1, 0), str_imm(1, 0, 0), 0x4770];
+    for (i, insn) in helper.iter().enumerate() {
+        bl_img[helper_off + i * 2..helper_off + i * 2 + 2].copy_from_slice(&insn.to_le_bytes());
+    }
+    bl_img[pool_off..pool_off + 4].copy_from_slice(&(GPIOB_BASE + GPIO_MODER).to_le_bytes());
+    // Reset at 28: bl helper; b .
+    let (bl1, bl2) = encode_bl(bl_base + reset_off as u32, bl_base + helper_off as u32);
+    bl_img[reset_off..reset_off + 2].copy_from_slice(&bl1.to_le_bytes());
+    bl_img[reset_off + 2..reset_off + 4].copy_from_slice(&bl2.to_le_bytes());
+    bl_img[reset_off + 4..reset_off + 6].copy_from_slice(&0xe7feu16.to_le_bytes());
+    assert!(matches!(
+        verify_binary(Policy::Standalone, bl_base, &bl_img),
+        Err(AuditError::ForbiddenSwdWrite {
+            pin_name: "PB5 (SWCLK)",
+            register: GpioRegister::Moder,
+            ..
+        })
+    ));
+
+    // 2. Shim-marked image whose reset vector points into the vector table before offset 72.
+    let mut shim_img = vec![0xffu8; 128];
+    shim_img[0..4].copy_from_slice(&0x2000_0800u32.to_le_bytes());
+    shim_img[4..8].copy_from_slice(&(FLASH_BASE + 8 + 1).to_le_bytes()); // target inside vectors
+    // Store GPIOB_MODER = 0 at offset 8 before the PVSHM004 marker at offset 64.
+    let evil: [u16; 4] = [ldr_lit(0, 1), movs_imm(1, 0), str_imm(1, 0, 0), 0xe7fe];
+    for (i, insn) in evil.iter().enumerate() {
+        shim_img[8 + i * 2..8 + i * 2 + 2].copy_from_slice(&insn.to_le_bytes());
+    }
+    shim_img[16..20].copy_from_slice(&(GPIOB_BASE + GPIO_MODER).to_le_bytes());
+    shim_img[64..72].copy_from_slice(lcm_protocol::update::SHIM_MARKER);
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &shim_img),
+        Err(AuditError::ForbiddenSwdWrite {
+            pin_name: "PB5 (SWCLK)",
+            register: GpioRegister::Moder,
             ..
         })
     ));

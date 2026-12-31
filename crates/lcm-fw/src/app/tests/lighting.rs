@@ -572,3 +572,49 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
         "high-duty gauge must still override AnimSlot::Ride"
     );
 }
+
+#[test]
+fn charging_with_unknown_soc_pulses_white_not_red() {
+    let mut lighting = super::super::lighting::Lighting::new();
+    let prefs = Preferences::defaults();
+    let mut p = Mock::default();
+    let parked = safe_telemetry();
+
+    lighting.observe_sample(&parked, None);
+    lighting.render(
+        &mut p,
+        super::super::lighting::LightingInput {
+            telemetry: Some(&parked),
+            prefs: &prefs,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            charge_state: super::super::trackers::ChargeState::Charging,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 0,
+            dt_ms: 25,
+        },
+    );
+    assert_eq!(p.pixels[0][0], p.pixels[0][1]);
+    assert_eq!(p.pixels[0][1], p.pixels[0][2]);
+    assert!(p.pixels[0][0] > 0, "unknown SoC charging LED must pulse");
+    assert_eq!(p.pixels[1..], [[0; 3]; BAR_PIXELS - 1]);
+
+    // Known <20% SoC still pulses red.
+    lighting.observe_battery(Percent::try_new(10).unwrap());
+    lighting.render(
+        &mut p,
+        super::super::lighting::LightingInput {
+            telemetry: Some(&parked),
+            prefs: &prefs,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            charge_state: super::super::trackers::ChargeState::Charging,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 0,
+            dt_ms: 25,
+        },
+    );
+    assert!(p.pixels[0][0] > 0);
+    assert_eq!(p.pixels[0][1], 0);
+    assert_eq!(p.pixels[0][2], 0);
+}

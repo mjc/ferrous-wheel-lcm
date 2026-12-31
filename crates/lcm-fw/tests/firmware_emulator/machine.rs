@@ -31,11 +31,13 @@ pub(super) struct EmuConfig {
     pub(super) reset_csr: u32,
     pub(super) wrpr: u32,
     pub(super) hold_ms: u32,
+    pub(super) hold_bounce_ranges: &'static [(u32, u32)],
     pub(super) app_clicks: &'static [usize],
     pub(super) decivolts: u16,
     pub(super) eeprom: [u8; EEPROM_BYTES],
     pub(super) sender_image: Option<[u8; APP_SLOT_SIZE]>,
     pub(super) allow_flash_writes: bool,
+    pub(super) allow_slot_b_standalone: bool,
     pub(super) writable_flash_range: Range<u64>,
     pub(super) cut: Option<FlashCut>,
     pub(super) stop_after_refloat_polls: Option<usize>,
@@ -43,6 +45,7 @@ pub(super) struct EmuConfig {
     pub(super) adc_charge_raw: u16,
     pub(super) adc_batt_raw: u16,
     pub(super) iwdg_already_armed: bool,
+    pub(super) legacy_handoff: bool,
     pub(super) stop_on_iwdg_expire: bool,
     pub(super) max_insns: usize,
 }
@@ -54,11 +57,13 @@ impl EmuConfig {
             reset_csr: 0,
             wrpr: BOOTLOADER_WRPR_PROTECTED,
             hold_ms: 1,
+            hold_bounce_ranges: &[],
             app_clicks: &[],
             decivolts: 600,
             eeprom: [0xff; EEPROM_BYTES],
             sender_image: None,
             allow_flash_writes: false,
+            allow_slot_b_standalone: false,
             writable_flash_range: APP_ROM..ROM + FLASH_SIZE as u64,
             cut: None,
             stop_after_refloat_polls: Some(8),
@@ -66,6 +71,7 @@ impl EmuConfig {
             adc_charge_raw: 0,
             adc_batt_raw: 0,
             iwdg_already_armed: false,
+            legacy_handoff: false,
             stop_on_iwdg_expire: false,
             max_insns: 80_000_000,
         }
@@ -83,16 +89,26 @@ impl EmuConfig {
 struct EmuState {
     wrpr: u32,
     allow_flash_writes: bool,
+    allow_slot_b_standalone: bool,
     writable_flash_range: Range<u64>,
     cut: Option<FlashCut>,
     cut_hit: bool,
     held_ticks: u32,
+    hold_bounce_ranges: &'static [(u32, u32)],
     app_clicks: &'static [usize],
     decivolts: u16,
     high_writes: u8,
     ws2812_last_high_pc: Option<u64>,
     grb: Vec<u8>,
     bit_count: usize,
+    bl_high_writes: u8,
+    bl_ws2812_last_high_pc: Option<u64>,
+    bl_grb: Vec<u8>,
+    bl_bit_count: usize,
+    ahb_gpioa_enabled_in_shim: bool,
+    ahb_synced_after_gpioa_enable: bool,
+    shim_pa2_moder_output: bool,
+    shim_pa2_latched_after_ahb_sync: bool,
     ticks: u32,
     sim_ms: u32,
     last_poll_ms: Option<u32>,
@@ -113,6 +129,7 @@ struct EmuState {
     iwdg_sr_busy_reads: u8,
     iwdg_sr_cleared_seen: bool,
     iwdg_initial_reload_seen: bool,
+    slot_b_iwdg_rearmed: bool,
     iwdg_ticks_remaining: u32,
     app_iwdg_pets: usize,
     periods_ms: Vec<u32>,
@@ -192,6 +209,21 @@ impl EmuState {
         self.bit_count += 1;
     }
 
+    fn finish_bl_pulse(&mut self) {
+        let bit = match std::mem::take(&mut self.bl_high_writes) {
+            0 => return,
+            3 => 0,
+            8 => 1,
+            n => panic!("unexpected bootloader WS2812 pulse length {n}"),
+        };
+        if self.bl_bit_count.is_multiple_of(8) {
+            self.bl_grb.push(0);
+        }
+        let byte = self.bl_grb.last_mut().unwrap();
+        *byte = (*byte << 1) | bit;
+        self.bl_bit_count += 1;
+    }
+
     fn queue_rx_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if self.rdr.is_none() {
@@ -235,6 +267,8 @@ pub(super) struct EmuResult {
     pub(super) ws2812_writes: usize,
     pub(super) ws2812_during_uart: usize,
     pub(super) grb: Vec<u8>,
+    pub(super) bl_grb: Vec<u8>,
+    pub(super) shim_pa2_latched_after_ahb_sync: bool,
     pub(super) app_led_on_writes: usize,
     pub(super) adc_reads: usize,
     pub(super) eeprom_reads: usize,
@@ -334,16 +368,26 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
     let state = EmuState {
         wrpr: cfg.wrpr,
         allow_flash_writes: cfg.allow_flash_writes,
+        allow_slot_b_standalone: cfg.allow_slot_b_standalone,
         writable_flash_range: cfg.writable_flash_range,
         cut: cfg.cut,
         cut_hit: false,
         held_ticks: cfg.hold_ms,
+        hold_bounce_ranges: cfg.hold_bounce_ranges,
         app_clicks: cfg.app_clicks,
         decivolts: cfg.decivolts,
         high_writes: 0,
         ws2812_last_high_pc: None,
         grb: Vec::new(),
         bit_count: 0,
+        bl_high_writes: 0,
+        bl_ws2812_last_high_pc: None,
+        bl_grb: Vec::new(),
+        bl_bit_count: 0,
+        ahb_gpioa_enabled_in_shim: false,
+        ahb_synced_after_gpioa_enable: false,
+        shim_pa2_moder_output: false,
+        shim_pa2_latched_after_ahb_sync: false,
         ticks: 0,
         sim_ms: 0,
         last_poll_ms: None,
@@ -352,7 +396,11 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         bootloader_min_sp: u64::from(sp),
         app_min_sp: u64::from(INITIAL_MSP),
         ramcode_max_offset: 0,
-        rcc_ahbenr: 0,
+        rcc_ahbenr: if cfg.legacy_handoff {
+            hk32f030m::regs::rcc::AHBENR_GPIOA_TO_D
+        } else {
+            0
+        },
         rcc_apb2enr: 0,
         csr_cleared: false,
         iwdg_enabled: cfg.iwdg_already_armed,
@@ -363,13 +411,21 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         iwdg_sr_busy_reads: 0,
         iwdg_sr_cleared_seen: false,
         iwdg_initial_reload_seen: false,
+        slot_b_iwdg_rearmed: false,
         iwdg_ticks_remaining: IWDG_SIM_RELOAD_TICKS,
         app_iwdg_pets: 0,
         periods_ms: Vec::new(),
         power_off_iwdg_pets: 0,
         lckr,
         lckr_reads: HashMap::new(),
-        locked_ports: HashMap::new(),
+        locked_ports: if cfg.legacy_handoff {
+            [GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE]
+                .into_iter()
+                .map(|p| (p, true))
+                .collect()
+        } else {
+            HashMap::new()
+        },
         pc5_policy: cfg.pc5_policy,
         pc5_reset_count: 0,
         gpioc_brr_count: 0,
@@ -378,7 +434,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         ws2812_writes: 0,
         ws2812_during_uart: 0,
         app_led_on_writes: 0,
-        power_latched: false,
+        power_latched: cfg.legacy_handoff,
         power_off_seen: false,
         tim1_psc: None,
         tim1_arr: None,
@@ -448,8 +504,18 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
     put_u32(&mut cpu, RCC_CR, rcc::CR_HSION | rcc::CR_HSIRDY);
     put_u32(&mut cpu, RCC_CSR, cfg.reset_csr);
     put_u32(&mut cpu, FLASH + u64::from(flash::WRPR), cfg.wrpr);
-    // Seed hardware reset SWD alternate-function MODER bits so every write is verified.
-    put_u32(&mut cpu, u64::from(GPIOA_BASE + GPIO_MODER), SWD_MODER_AF);
+    // Seed hardware reset MODER bits: HK32F030MF4P6 resets GPIOA_MODER[15:0] to 0xFFFC
+    // (PA1..PA7 analog `0b11`, verified on live PintV silicon), plus SWD AF bits.
+    let initial_gpioa_moder = if cfg.legacy_handoff {
+        SWD_MODER_AF | (0b01 << 2) | (0b01 << 4) | (0b01 << 6)
+    } else {
+        SWD_MODER_AF | 0x0000_fffc
+    };
+    put_u32(
+        &mut cpu,
+        u64::from(GPIOA_BASE + GPIO_MODER),
+        initial_gpioa_moder,
+    );
     put_u32(
         &mut cpu,
         u64::from(GPIOB_BASE + GPIO_MODER),
@@ -520,7 +586,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         |uc, _mem_type, addr, _size, _value| {
             let pc_now = uc.reg_read(RegisterARM::PC).expect("read PC");
             let st = uc.get_data_mut();
-            if (APP_ROM..ROM + FLASH_SIZE as u64).contains(&pc_now) {
+            if !st.allow_slot_b_standalone && (APP_ROM..ROM + FLASH_SIZE as u64).contains(&pc_now) {
                 if st.iwdg_enabled && !st.iwdg_initial_reload_seen {
                     return fail_hook(
                         uc,
@@ -537,11 +603,19 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                 };
                 put_u32(uc, addr, flag);
                 return advance_sim_tick(uc, flag & 0x1_0000 != 0);
+            } else if addr == RCC_AHBENR {
+                if st.ahb_gpioa_enabled_in_shim && pc_now < ROM + SHIM_SIZE as u64 {
+                    st.ahb_synced_after_gpioa_enable = true;
+                }
             } else if addr == u64::from(GPIOC_BASE + GPIO_IDR) {
                 let pressed = if st.in_app {
                     st.app_clicks.contains(&st.refloat_polls)
                 } else {
                     st.ticks < st.held_ticks
+                        && !st
+                            .hold_bounce_ranges
+                            .iter()
+                            .any(|&(lo, hi)| st.ticks >= lo && st.ticks < hi)
                 };
                 // PC3 is active-low (0 = pressed, bit 3 = released).
                 put_u32(uc, addr, if pressed { 0 } else { 1 << 3 });
@@ -627,7 +701,9 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
             let pc_now = uc.reg_read(RegisterARM::PC).expect("read PC");
             let sp_now = uc.reg_read(RegisterARM::SP).expect("read SP");
             let val32 = value as u32;
-            if (APP_ROM..ROM + FLASH_SIZE as u64).contains(&pc_now) {
+            if !uc.get_data().allow_slot_b_standalone
+                && (APP_ROM..ROM + FLASH_SIZE as u64).contains(&pc_now)
+            {
                 uc.get_data_mut().in_app = true;
             }
             let in_app = uc.get_data().in_app;
@@ -683,7 +759,13 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                     );
                 }
             } else if addr == RCC_AHBENR {
-                uc.get_data_mut().rcc_ahbenr = val32;
+                let st = uc.get_data_mut();
+                st.rcc_ahbenr = val32;
+                if pc_now < ROM + SHIM_SIZE as u64
+                    && (val32 & hk32f030m::regs::AhbClocks::GPIOA.bits()) != 0
+                {
+                    st.ahb_gpioa_enabled_in_shim = true;
+                }
             } else if addr == RCC_APB2ENR {
                 uc.get_data_mut().rcc_apb2enr = val32;
             }
@@ -733,6 +815,12 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                                 uc,
                                 format!("SWD MODER field modified on port {port:#x}: {val32:#x}"),
                             );
+                        }
+                        if port == GPIOA_BASE
+                            && pc_now < ROM + SHIM_SIZE as u64
+                            && uc.get_data().ahb_synced_after_gpioa_enable
+                        {
+                            uc.get_data_mut().shim_pa2_moder_output = ((val32 >> 4) & 0b11) == 0b01;
                         }
                         if port == GPIOC_BASE {
                             let mode = (val32 >> 10) & 3;
@@ -842,6 +930,12 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             let st = uc.get_data_mut();
                             if set_mask & PA2_BIT != 0 {
                                 st.power_latched = true;
+                                if pc_now < ROM + SHIM_SIZE as u64
+                                    && st.ahb_synced_after_gpioa_enable
+                                    && st.shim_pa2_moder_output
+                                {
+                                    st.shim_pa2_latched_after_ahb_sync = true;
+                                }
                             }
                             if reset_mask & PA2_BIT != 0 {
                                 st.power_off_seen = true;
@@ -849,6 +943,21 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             if in_app && reset_mask & PA1_BIT != 0 {
                                 st.app_led_on_writes += 1;
                             }
+                        } else if port == GPIOD_BASE && !in_app && set_mask & PD4_BIT != 0 {
+                            let pc_now = uc.reg_read(RegisterARM::PC).unwrap_or(0);
+                            let st = uc.get_data_mut();
+                            if let Some(prev_pc) = st.bl_ws2812_last_high_pc
+                                && pc_now != prev_pc + 2
+                            {
+                                return fail_hook(
+                                    uc,
+                                    format!(
+                                        "non-contiguous bootloader WS2812 BSRR write: prev={prev_pc:#x} now={pc_now:#x}"
+                                    ),
+                                );
+                            }
+                            st.bl_ws2812_last_high_pc = Some(pc_now);
+                            st.bl_high_writes += 1;
                         } else if port == GPIOD_BASE && in_app && set_mask & PD4_BIT != 0 {
                             let pc_now = uc.reg_read(RegisterARM::PC).unwrap_or(0);
                             let st = uc.get_data_mut();
@@ -902,6 +1011,20 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             if in_app && val32 & PA1_BIT != 0 {
                                 st.app_led_on_writes += 1;
                             }
+                        } else if port == GPIOD_BASE && !in_app && val32 & PD4_BIT != 0 {
+                            let pc_now = uc.reg_read(RegisterARM::PC).unwrap_or(0);
+                            let st = uc.get_data_mut();
+                            if let Some(prev_pc) = st.bl_ws2812_last_high_pc.take()
+                                && pc_now != prev_pc + 2
+                            {
+                                return fail_hook(
+                                    uc,
+                                    format!(
+                                        "instructions hoisted between bootloader WS2812 BSRR and BRR: prev={prev_pc:#x} now={pc_now:#x}"
+                                    ),
+                                );
+                            }
+                            st.finish_bl_pulse();
                         } else if port == GPIOD_BASE && in_app && val32 & PD4_BIT != 0 {
                             let pc_now = uc.reg_read(RegisterARM::PC).unwrap_or(0);
                             let st = uc.get_data_mut();
@@ -964,7 +1087,21 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
             if addr == IWDG {
                 let st = uc.get_data_mut();
                 if !in_app && val32 == IWDG_KEY_START {
-                    if st.iwdg_unlocked
+                    if st.allow_slot_b_standalone
+                        && (APP_ROM..ROM + FLASH_SIZE as u64).contains(&pc_now)
+                        && st.iwdg_initial_reload_seen
+                        && !st.slot_b_iwdg_rearmed
+                    {
+                        // Slot A (`lcm-bootloader`) already armed IWDG before jumping to
+                        // Slot B (`lcm-bl-updater`). Allow the updater to re-run the full
+                        // start -> unlock -> PR/RLR -> SR -> reload sequence once on entry.
+                        st.slot_b_iwdg_rearmed = true;
+                        st.iwdg_unlocked = false;
+                        st.iwdg_prescaler = None;
+                        st.iwdg_reload = None;
+                        st.iwdg_sr_cleared_seen = false;
+                        st.iwdg_initial_reload_seen = false;
+                    } else if st.iwdg_unlocked
                         || st.iwdg_prescaler.is_some()
                         || st.iwdg_reload.is_some()
                     {
@@ -1054,7 +1191,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
 
             // SCB_AIRCR soft reset.
             if addr == SCB_AIRCR {
-                if in_app
+                if (in_app || uc.get_data().allow_slot_b_standalone)
                     && val32 == SCB_AIRCR_SYSRESETREQ
                 {
                     uc.get_data_mut().stop_reason = Some(StopReason::SysResetReq);
@@ -1579,6 +1716,8 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         ws2812_writes: st.ws2812_writes,
         ws2812_during_uart: st.ws2812_during_uart,
         grb: st.grb.clone(),
+        bl_grb: st.bl_grb.clone(),
+        shim_pa2_latched_after_ahb_sync: st.shim_pa2_latched_after_ahb_sync,
         app_led_on_writes: st.app_led_on_writes,
         adc_reads: st.adc_reads,
         eeprom_reads: st.eeprom_reads,

@@ -2,13 +2,9 @@ use super::*;
 use proptest::prelude::*;
 
 fn image_for_version(version: u32) -> (update::ImageVersion, [u8; update::APP_SLOT_SIZE]) {
-    let mut body = vec![0xff; VECTORS_LEN + 16];
-    body[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
-    body[4..8].copy_from_slice(
-        &(update::APP_BASE + u32::try_from(VECTORS_LEN + 8 + 1).unwrap()).to_le_bytes(),
-    );
-    body[VECTORS_LEN..VECTORS_LEN + 8].copy_from_slice(update::APP_MARKER);
-    body[VECTORS_LEN + 8..VECTORS_LEN + 10].copy_from_slice(&[0xfe, 0xe7]);
+    let mut body = vec![0xff; update::APP_CODE_OFFSET + 16];
+    body[..update::APP_MARKER_LEN].copy_from_slice(update::APP_MARKER);
+    body[update::APP_CODE_OFFSET..update::APP_CODE_OFFSET + 2].copy_from_slice(&[0xfe, 0xe7]);
     let v = update::ImageVersion::try_new(version).unwrap();
     let image = update::package_app(v, &body).unwrap();
     (v, image)

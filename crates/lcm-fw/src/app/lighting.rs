@@ -291,7 +291,7 @@ impl Lighting {
             Source::Vesc => false,
         };
         input.flag(LIGHT_EXT_SHUTDOWN)
-            || (input.mode == IdleMode::ShuttingDown && input.phase & 4 == 0)
+            || (input.mode == IdleMode::ShuttingDown && input.phase & 16 == 0)
             || input.active_slot.is_some()
             || self.toggle_flash_ms != 0
             || handtest
@@ -342,20 +342,23 @@ impl Lighting {
                     scale_u8(50, intensity),
                 ])
             } else {
-                let bounded = self
-                    .battery
-                    .percent()
-                    .unwrap_or(const { Percent::try_new(10).unwrap() })
-                    .get();
                 let pulse = pulse_half(intensity, input.phase);
-                let rgb = if bounded < 20 {
-                    [pulse, 0, 0]
-                } else if bounded < 50 {
-                    [pulse, pulse >> 1, 0]
-                } else {
-                    [0, pulse, 0]
+                let (count, rgb) = match self.battery.percent() {
+                    Some(pct) => {
+                        let bounded = pct.get();
+                        let rgb = if bounded < 20 {
+                            [pulse, 0, 0]
+                        } else if bounded < 50 {
+                            [pulse, pulse >> 1, 0]
+                        } else {
+                            [0, pulse, 0]
+                        };
+                        (ceil_div_by_10(bounded), rgb)
+                    }
+                    // Unknown SoC (e.g. out-of-range VESC battery_level) must not fake <20% red.
+                    None => (1, [pulse, pulse, pulse]),
                 };
-                PackedSpan::bar(ceil_div_by_10(bounded), rgb)
+                PackedSpan::bar(count, rgb)
             };
         }
         if t.is_flywheel() {
@@ -506,7 +509,7 @@ impl Lighting {
     ) -> Option<PackedSpan> {
         if input.flag(LIGHT_EXT_SHUTDOWN) {
             ext_shutdown_span(input.phase)
-        } else if input.mode == IdleMode::ShuttingDown && input.phase & 4 == 0 {
+        } else if input.mode == IdleMode::ShuttingDown && input.phase & 16 == 0 {
             PackedSpan::solid([255, 0, 0])
         } else if let Some(slot) = input.active_slot {
             if input.flag(LIGHT_MENU_MARKER) {
@@ -607,9 +610,11 @@ fn ext_shutdown_span(phase: u8) -> Option<PackedSpan> {
     PackedSpan::bar(10 - rem_by_10(phase >> 3), [255, 0, 0])
 }
 
-const fn comm_or_off_span(comm_fault: bool, phase: u8) -> Option<PackedSpan> {
-    PackedSpan::solid(if comm_fault && (phase >> 3) & 1 == 0 {
-        [255, 0, 255]
+fn comm_or_off_span(comm_fault: bool, phase: u8) -> Option<PackedSpan> {
+    PackedSpan::solid(if comm_fault {
+        // Gentle slow breathing magenta (~0.16 Hz, never drops to black or strobes).
+        let level = 16 + scale_u8(64, tri_wave(phase));
+        [level, 0, level]
     } else {
         [0; 3]
     })

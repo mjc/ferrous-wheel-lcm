@@ -3,9 +3,11 @@
 use hk32f030m::PAGE_SIZE;
 use vesc_protocol::{BeWriter, LeWriter, parse_short_frame};
 
+use super::bootloader::{is_slot_b_header, verify_bl_slot};
 use super::layout::{
-    APP_BASE, APP_BODY_SIZE, APP_SLOT_SIZE, CRC_OFFSET, FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN,
-    REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN,
+    APP_BASE, APP_BODY_SIZE, APP_CODE_OFFSET_U32, APP_SLOT_SIZE, BL_SLOT_B_MAGIC, CRC_OFFSET,
+    FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN, REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN,
+    SLOT_B_BASE,
 };
 use super::manifest::verify_app;
 use super::transfer::{Message, decode_request_payload, encode_response_into};
@@ -17,7 +19,7 @@ use crate::crc_from;
 pub enum UpdateError {
     /// Application body length is outside the supported bounds.
     InvalidBodyLength,
-    /// Application image fails its manifest, vector or checksum validation.
+    /// Application image fails its manifest, entry address or checksum validation.
     InvalidImage,
     /// Request framing or checksum is invalid.
     InvalidRequest,
@@ -38,10 +40,29 @@ impl core::fmt::Display for UpdateError {
 
 impl core::error::Error for UpdateError {}
 
-/// Build a padded single-slot application with a committed manifest.
+/// Build a padded single-slot application with a committed `PVAPP004` manifest.
+///
+/// For `FWB2` Slot B bootloader updater images, `entry_pc` is extracted from
+/// the validated 16-byte header. For normal `PVAPP004` apps, `entry_pc` defaults
+/// to `APP_BASE + APP_CODE_OFFSET + 1`.
 pub fn package_app(
     version: ImageVersion,
     app_body: &[u8],
+) -> Result<[u8; APP_SLOT_SIZE], UpdateError> {
+    let entry_pc = if is_slot_b_header(app_body) {
+        verify_bl_slot(app_body, BL_SLOT_B_MAGIC, SLOT_B_BASE, APP_BODY_SIZE)
+            .ok_or(UpdateError::InvalidImage)?
+    } else {
+        APP_BASE + APP_CODE_OFFSET_U32 + 1
+    };
+    package_app_with_entry(version, app_body, entry_pc)
+}
+
+/// Build a padded single-slot application with an explicit Thumb `entry_pc`.
+pub fn package_app_with_entry(
+    version: ImageVersion,
+    app_body: &[u8],
+    entry_pc: u32,
 ) -> Result<[u8; APP_SLOT_SIZE], UpdateError> {
     if !(MIN_APP_LEN..=APP_BODY_SIZE).contains(&app_body.len()) {
         return Err(UpdateError::InvalidBodyLength);
@@ -55,6 +76,7 @@ pub fn package_app(
         let _ = writer.write_u32(APP_BASE);
         let _ = writer.write_u32(version.get());
         let _ = writer.write_u32(size);
+        let _ = writer.write_u32(entry_pc);
     }
     let (body, manifest) = slot.split_at_mut(APP_BODY_SIZE);
     let crc = crc_from(crc_from(0, &manifest[..FIELDS_LEN]), body);

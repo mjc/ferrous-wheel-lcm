@@ -1,7 +1,7 @@
 use super::probe::select_single_probe;
 use super::*;
 use crate::chip::FLASH_BASE;
-use crate::firmware::update::test_image;
+use crate::firmware::update::{test_app_image, test_bl_image, test_shim_image};
 use lcm_protocol::update::ImageVersion;
 
 #[test]
@@ -105,6 +105,7 @@ fn update_commands_parse() {
             "lcm-flash",
             "update",
             "bundle",
+            "shim.bin",
             "loader.bin",
             "7",
             "app.bin",
@@ -139,17 +140,14 @@ fn update_commands_parse() {
 #[test]
 fn build_custom_app_and_update_bundle_are_offline_validated_and_never_overwrite() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let app = test_image(
-        lcm_protocol::update::APP_BASE,
-        *lcm_protocol::update::APP_MARKER,
-        256,
-    );
-    let mut loader = test_image(FLASH_BASE, *lcm_protocol::update::BOOTLOADER_MARKER, 512);
-    loader[hk32f030m::VECTORS_LEN..hk32f030m::VECTORS_LEN + 8]
-        .copy_from_slice(lcm_protocol::update::BOOTLOADER_MARKER);
+    let app = test_app_image(256);
+    let shim = test_shim_image(256);
+    let loader = test_bl_image(512);
     let app_path = dir.path().join("app.bin");
-    let loader_path = dir.path().join("update.bin");
+    let shim_path = dir.path().join("shim.bin");
+    let loader_path = dir.path().join("bl.bin");
     fs::write(&app_path, &app)?;
+    fs::write(&shim_path, &shim)?;
     fs::write(&loader_path, &loader)?;
     let export_path = dir.path().join("app.lcm");
     let build_args = || {
@@ -175,6 +173,7 @@ fn build_custom_app_and_update_bundle_are_offline_validated_and_never_overwrite(
             PathBuf::from("lcm-flash"),
             "update".into(),
             "bundle".into(),
+            shim_path.clone(),
             loader_path.clone(),
             "7".into(),
             app_path.clone(),
@@ -200,7 +199,8 @@ fn build_custom_app_and_update_bundle_are_offline_validated_and_never_overwrite(
     assert!(dispatch(audit_packaged.command).is_err());
 
     for index in [
-        hk32f030m::VECTORS_LEN,
+        hk32f030m::SHIM_VECTORS_LEN,
+        usize::try_from(lcm_protocol::update::BL_BASE - FLASH_BASE)?,
         lcm_protocol::update::BOOTLOADER_SIZE,
         FLASH_SIZE - 1,
     ] {

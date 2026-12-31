@@ -34,6 +34,49 @@ pub fn halt() -> ! {
     }
 }
 
+/// Set `MSP` to `INITIAL_MSP` and branch directly to a Thumb `entry_pc`.
+///
+/// Only call from privileged Thread mode using `MSP` (`CONTROL.SPSEL == 0`),
+/// which holds from hardware reset throughout `lcm-shim` and `lcm-bootloader`.
+///
+/// # Safety
+///
+/// - `entry_pc` must be a valid odd Thumb address inside main flash.
+/// - Interrupts must be masked and `CONTROL.SPSEL` must be `0`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub unsafe fn jump_with_msp(msp: u32, entry_pc: u32) -> ! {
+    // SAFETY: caller guarantees `CONTROL.SPSEL == 0`, interrupts masked, and a
+    // valid odd Thumb `entry_pc`. Skips `cortex_m::asm::bootstrap`'s redundant
+    // `mrs/bics/msr CONTROL` sequence (saves 14 bytes in both shim and bootloader).
+    unsafe {
+        core::arch::asm!(
+            "msr MSP, {msp}",
+            "isb",
+            "bx {pc}",
+            msp = in(reg) msp,
+            pc = in(reg) entry_pc,
+            options(noreturn),
+        )
+    }
+}
+
+/// Reset MSP to `INITIAL_MSP` and branch directly to a verified Thumb `entry_pc`.
+///
+/// Consumes [`LockedGpio`] to prove `GPIOA` and `GPIOB` have been frozen before
+/// transferring control to a vector-less application slot.
+///
+/// # Safety
+///
+/// - `entry_pc` must be a valid odd Thumb address inside main flash.
+/// - Interrupts must be masked before jumping.
+#[inline]
+pub unsafe fn bootload_entry(_locked: LockedGpio, entry_pc: u32) -> ! {
+    // SAFETY: caller verified `entry_pc` is a valid Thumb entry inside main flash,
+    // masked interrupts, locked GPIO ports, and runs on MSP from reset.
+    unsafe { jump_with_msp(crate::INITIAL_MSP, entry_pc) }
+}
+
 /// Reset MSP from `vector_table[0]` and branch to `vector_table[1]`.
 ///
 /// Consumes [`LockedGpio`] to prove `GPIOA` and `GPIOB` have been frozen and

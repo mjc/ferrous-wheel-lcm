@@ -422,9 +422,33 @@ impl<'a> Image<'a> {
         thumb::decode(self.offset_to_addr(off), slice)
     }
 
-    /// Yield the Thumb entry addresses (with bit 0 cleared) from vector slots `1..`.
-    fn exception_targets(&self) -> impl Iterator<Item = u32> + '_ {
-        exception_targets(self.bytes)
+    /// Yield the Thumb entry addresses (with bit 0 cleared) from vector slots `1..`
+    /// or the single header `entry_pc` for `FWBL`/`FWB2` and `PVAPP004` images.
+    fn exception_targets(&self) -> Vec<u32> {
+        if self.bytes.starts_with(lcm_protocol::update::APP_MARKER) {
+            return vec![self.base + 8];
+        }
+        if self
+            .bytes
+            .starts_with(lcm_protocol::update::BL_SLOT_A_MAGIC)
+            || self
+                .bytes
+                .starts_with(lcm_protocol::update::BL_SLOT_B_MAGIC)
+        {
+            return self
+                .read_u32_le(4)
+                .filter(|&v| v & 1 == 1)
+                .map(|v| v & !1)
+                .into_iter()
+                .collect();
+        }
+        let shim_vlen = hk32f030m::SHIM_VECTORS_LEN;
+        if self.bytes.get(shim_vlen..shim_vlen + 8)
+            == Some(lcm_protocol::update::SHIM_MARKER.as_slice())
+        {
+            return exception_targets(&self.bytes[..shim_vlen]).collect();
+        }
+        exception_targets(self.bytes).collect()
     }
 }
 
@@ -440,8 +464,27 @@ fn exception_targets(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
         .map(|vec| vec & !1)
 }
 
-/// Locate the earliest code offset referenced by the Cortex-M0 vector table.
+/// Locate the earliest code offset for vectored, `PVAPP004`, or `FWBL`/`FWB2` images.
 fn detect_code_start(base: u32, end: u32, bytes: &[u8]) -> usize {
+    if bytes.starts_with(lcm_protocol::update::APP_MARKER) {
+        return lcm_protocol::update::APP_CODE_OFFSET;
+    }
+    if bytes.starts_with(lcm_protocol::update::BL_SLOT_A_MAGIC)
+        || bytes.starts_with(lcm_protocol::update::BL_SLOT_B_MAGIC)
+    {
+        return lcm_protocol::update::BL_HEADER_LEN;
+    }
+    let shim_vlen = hk32f030m::SHIM_VECTORS_LEN;
+    if bytes.get(shim_vlen..shim_vlen + 8) == Some(lcm_protocol::update::SHIM_MARKER.as_slice()) {
+        let earliest = exception_targets(&bytes[..shim_vlen])
+            .filter(|&target| target >= base + 8 && target < end)
+            .filter_map(|target| usize::try_from(target - base).ok())
+            .min();
+        return match earliest {
+            Some(off) if off < shim_vlen + 8 => off & !1,
+            _ => shim_vlen + 8,
+        };
+    }
     let earliest = exception_targets(bytes)
         .filter(|&target| target >= base + 8 && target < end)
         .filter_map(|target| usize::try_from(target - base).ok())

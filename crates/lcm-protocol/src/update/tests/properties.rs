@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use hk32f030m::{FLASH_END, PAGE_SIZE};
 use proptest::prelude::*;
 
-use super::super::layout::{CODE_OFFSET_U32, FIELDS_LEN};
+use super::super::layout::{APP_CODE_OFFSET_U32, FIELDS_LEN};
 use super::*;
 
 fn ref_crc16_xmodem(bytes: &[u8]) -> u16 {
@@ -39,13 +39,8 @@ fn build_valid_body(len: usize, reset_offset_half: u32, seed: u8) -> Vec<u8> {
     let mut b: Vec<u8> = (0..len)
         .map(|i| seed.wrapping_add(u8::try_from(i % 251).unwrap()))
         .collect();
-    b[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
-    let max_offset = u32::try_from(len).unwrap() - 2;
-    let span_halves = (max_offset - CODE_OFFSET_U32) / 2 + 1;
-    let reset_offset = CODE_OFFSET_U32 + (reset_offset_half % span_halves) * 2;
-    let reset_addr = APP_BASE + reset_offset + 1;
-    b[4..8].copy_from_slice(&reset_addr.to_le_bytes());
-    b[VECTORS_LEN..VECTORS_LEN + 8].copy_from_slice(APP_MARKER);
+    b[..APP_MARKER_LEN].copy_from_slice(APP_MARKER);
+    let _ = reset_offset_half;
     b
 }
 
@@ -184,6 +179,10 @@ proptest! {
         prop_assert_eq!(&manifest[8..12], &APP_BASE.to_le_bytes());
         prop_assert_eq!(&manifest[12..16], &raw_ver.to_le_bytes());
         prop_assert_eq!(&manifest[16..20], &u32::try_from(len).unwrap().to_le_bytes());
+        prop_assert_eq!(
+            &manifest[20..24],
+            &(APP_BASE + APP_CODE_OFFSET_U32 + 1).to_le_bytes()
+        );
         prop_assert!(manifest[FIELDS_LEN..CRC_OFFSET].iter().all(|&x| x == 0xff));
         prop_assert_eq!(&manifest[CRC_OFFSET..], &ref_slot_crc(&slot).to_be_bytes());
 
@@ -221,28 +220,24 @@ proptest! {
         let ver = ImageVersion::try_new(raw_ver).unwrap();
         let mut slot = package_app(ver, &build_valid_body(len, reset_half, seed)).unwrap();
         match mutation {
-            // Wrong MSP.
-            0 => {
-                let bad_msp = INITIAL_MSP ^ xor_mask;
-                slot[..4].copy_from_slice(&bad_msp.to_le_bytes());
-            }
             // Wrong marker.
-            1 => {
-                slot[VECTORS_LEN] ^= u8::try_from(xor_mask & 0xff).unwrap().max(1);
+            0 | 1 => {
+                slot[0] ^= u8::try_from(xor_mask & 0xff).unwrap().max(1);
             }
-            // Even (non-Thumb) reset vector.
+            // Even (non-Thumb) entry_pc.
             2 => {
-                slot[4] &= !1;
+                slot[APP_BODY_SIZE + 20] &= !1;
             }
-            // Reset vector pointing before code section.
+            // entry_pc pointing before code section.
             3 => {
-                let below = APP_BASE + ((xor_mask % CODE_OFFSET_U32) & !1) + 1;
-                slot[4..8].copy_from_slice(&below.to_le_bytes());
+                let below = APP_BASE + ((xor_mask % APP_CODE_OFFSET_U32) & !1) + 1;
+                slot[APP_BODY_SIZE + 20..APP_BODY_SIZE + 24].copy_from_slice(&below.to_le_bytes());
             }
-            // Reset vector pointing past size - 2.
+            // entry_pc pointing past size - 2.
             4 => {
                 let past_end = APP_BASE + (u32::try_from(len).unwrap() & !1) + 1;
-                slot[4..8].copy_from_slice(&past_end.to_le_bytes());
+                slot[APP_BODY_SIZE + 20..APP_BODY_SIZE + 24]
+                    .copy_from_slice(&past_end.to_le_bytes());
             }
             // Wrong manifest magic.
             5 => {

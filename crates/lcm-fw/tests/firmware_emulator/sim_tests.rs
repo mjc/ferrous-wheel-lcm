@@ -1,11 +1,12 @@
 use super::*;
 
 fn body(seed: u8) -> Vec<u8> {
-    let mut b = vec![0xff; VECTORS_LEN + 96];
-    b[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
-    b[4..8].copy_from_slice(&((APP_BASE + VECTORS_LEN as u32 + 8 + 1) | 1).to_le_bytes());
-    b[VECTORS_LEN..VECTORS_LEN + 8].copy_from_slice(lcm_protocol::update::APP_MARKER);
-    for (i, x) in b[VECTORS_LEN + 8..].iter_mut().enumerate() {
+    let mut b = vec![0xff; lcm_protocol::update::APP_CODE_OFFSET + 96];
+    b[..lcm_protocol::update::APP_MARKER_LEN].copy_from_slice(lcm_protocol::update::APP_MARKER);
+    for (i, x) in b[lcm_protocol::update::APP_CODE_OFFSET..]
+        .iter_mut()
+        .enumerate()
+    {
         *x = seed.wrapping_add(i as u8);
     }
     b
@@ -114,10 +115,11 @@ fn interrupted(
 
 #[test]
 fn cold_boot_boots_app_and_verifies_safety() {
-    let (bootloader, app) = build_firmware();
+    let bins = build_firmware();
+    let app = &bins.app;
     assert!(
-        bootloader.len() <= BOOTLOADER_SIZE,
-        "bootloader exceeds its protected region"
+        bins.shim.len() <= SHIM_SIZE && bins.bootloader.len() <= BL_SIZE,
+        "shim or bootloader exceeds its protected region"
     );
     let app = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package app");
     assert_eq!(verify_app(&app).unwrap().get(), 1);
@@ -141,7 +143,8 @@ fn bootloader_watchdog_crash_enters_recovery_and_allows_downgrade() {
 
 #[test]
 fn bootloader_physical_hold_and_soft_reset_ota_upgrade() {
-    let (_, app) = build_firmware();
+    let bins = build_firmware();
+    let app = &bins.app;
     let v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
     let v2 = image(2, 2);
     let mut flash = SimFlash::new(v1, None);
@@ -242,8 +245,9 @@ fn bootloader_interrupted_update_every_erase_program_and_manifest_boundary() {
 
 #[test]
 fn bootloader_replaces_linked_app() {
-    let (bootloader, app) = build_firmware();
-    assert!(bootloader.len() <= BOOTLOADER_SIZE);
+    let bins = build_firmware();
+    let app = &bins.app;
+    assert!(bins.bootloader.len() <= BL_SIZE);
 
     let initial = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
     let mut flash = SimFlash::new(initial, None);

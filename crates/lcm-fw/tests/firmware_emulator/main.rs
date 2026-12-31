@@ -17,7 +17,6 @@ use std::{
 
 use hk32f030m::memory::{
     EEPROM_END, EEPROM_START, FLASH_BASE, FLASH_SIZE, INITIAL_MSP, PAGE_SIZE, SRAM_BASE,
-    VECTORS_LEN,
 };
 use hk32f030m::regs::{
     ADC1_BASE, FLASH_CR_FORBIDDEN_MASK, FLASH_CTRL_BASE, FLASH_CTRL_END, FLASH_OPTKEYR, GPIO_AFRH,
@@ -36,8 +35,10 @@ use hk32f030m::regs::{
 
 use lcm_protocol::ImageVersion;
 use lcm_protocol::update::{
-    APP_BASE, APP_BODY_SIZE, APP_SLOT_SIZE, APP_WRITABLE_MASK, BOOTLOADER_SIZE, CONFIRM_LEN,
-    DONE_PAGE_INDEX, ENTER_OTA_FRAME, FRAME_PREFIX, MANIFEST_PAGE_INDEX, REQUEST_LEN, RESPONSE_LEN,
+    APP_BASE, APP_BODY_SIZE, APP_SLOT_SIZE, APP_WRITABLE_MASK, BL_BASE, BL_SIZE, BL_SLOT_A_MAGIC,
+    BL_SLOT_B_MAGIC, BOOTLOADER_SIZE, CONFIRM_LEN, DONE_PAGE_INDEX, ENTER_OTA_FRAME, FRAME_PREFIX,
+    MANIFEST_PAGE_INDEX, REQUEST_LEN, RESPONSE_LEN, SHIM_SIZE, SLOT_B_BASE, seal_bl_image,
+    verify_bl_slot,
 };
 
 use lcm_protocol::update::{InstallStep, Installer, Message, PageIndex, Sender, Storage};
@@ -121,12 +122,16 @@ fn target_dir(root: &Path, configured: Option<&OsStr>) -> PathBuf {
     root.join("target")
 }
 
-type FirmwareBinaries = (Vec<u8>, Vec<u8>);
+struct FirmwareBinaries {
+    shim: Vec<u8>,
+    bootloader: Vec<u8>,
+    updater: Vec<u8>,
+    app: Vec<u8>,
+}
 
-fn build_firmware() -> FirmwareBinaries {
+fn build_firmware() -> &'static FirmwareBinaries {
     static BINS: OnceLock<FirmwareBinaries> = OnceLock::new();
-    BINS.get_or_init(|| compile_firmware("lcm-bootloader-emu-universal-cache"))
-        .clone()
+    BINS.get_or_init(|| compile_firmware("lcm-shim-emu-cache"))
 }
 
 const FIRMWARE_LLVM_ARGS: &str = include_str!("../../firmware-llvm-args.txt");
@@ -138,51 +143,140 @@ fn firmware_llvm_args() -> impl Iterator<Item = &'static str> {
         .filter(|line| !line.is_empty())
 }
 
+fn compile_one(
+    root: &Path,
+    cache: &Path,
+    name: &str,
+    extra: &[&str],
+    env_kv: Option<(&str, &Path)>,
+) -> PathBuf {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .args([
+            "rustc",
+            "--locked",
+            "-p",
+            "lcm-fw",
+            "--target",
+            "thumbv6m-none-eabi",
+            "--release",
+            "--bin",
+            name,
+        ])
+        .args(extra)
+        .arg("--target-dir")
+        .arg(cache)
+        .arg("--")
+        .args(firmware_llvm_args());
+    if let Some((k, v)) = env_kv {
+        cmd.env(k, v);
+    }
+    let status = cmd.status().expect("run cargo rustc for firmware");
+    assert!(status.success(), "failed to build {name}");
+    let release = cache.join("thumbv6m-none-eabi/release");
+    let elf = release.join(name);
+    let bin = release.join(format!("{name}.bin"));
+    let status = Command::new("arm-none-eabi-objcopy")
+        .args(["-O", "binary"])
+        .arg(&elf)
+        .arg(&bin)
+        .status()
+        .expect("run arm-none-eabi-objcopy");
+    assert!(status.success(), "objcopy failed for {name}");
+    bin
+}
+
+fn build_migrator_legacy_slot(bins: &FirmwareBinaries) -> [u8; 13_824] {
+    let root = target_root();
+    let cache =
+        target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref()).join("lcm-shim-emu-cache");
+    let release = cache.join("thumbv6m-none-eabi/release");
+    fs::create_dir_all(&release).expect("create migrator release dir");
+    let shim_path = release.join("lcm-shim.bin");
+    let bl_path = release.join("lcm-bootloader.bin");
+    fs::write(&shim_path, &bins.shim).expect("write shim for migrator");
+    fs::write(&bl_path, &bins.bootloader).expect("write bootloader for migrator");
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(&root)
+        .args([
+            "rustc",
+            "--locked",
+            "-p",
+            "lcm-fw",
+            "--target",
+            "thumbv6m-none-eabi",
+            "--release",
+            "--bin",
+            "lcm-shim-migrator",
+            "--features",
+            "shim-migrator",
+            "--target-dir",
+        ])
+        .arg(&cache)
+        .arg("--")
+        .args(firmware_llvm_args())
+        .env("LCM_SHIM_IMAGE_PATH", &shim_path)
+        .env("LCM_BL_IMAGE_PATH", &bl_path);
+    let status = cmd.status().expect("build lcm-shim-migrator");
+    assert!(status.success(), "failed to build lcm-shim-migrator");
+    let elf = release.join("lcm-shim-migrator");
+    let bin = release.join("lcm-shim-migrator.bin");
+    let status = Command::new("arm-none-eabi-objcopy")
+        .args(["-O", "binary"])
+        .arg(&elf)
+        .arg(&bin)
+        .status()
+        .expect("objcopy lcm-shim-migrator");
+    assert!(status.success(), "objcopy failed for lcm-shim-migrator");
+    let raw = fs::read(&bin).expect("read migrator bin");
+    assert!(
+        raw.len() <= 13_696,
+        "migrator ({} B) exceeds legacy 13,696 B body",
+        raw.len()
+    );
+    let mut slot = [0xffu8; 13_824];
+    slot[..raw.len()].copy_from_slice(&raw);
+    slot
+}
+
 fn compile_firmware(cache_name: &str) -> FirmwareBinaries {
     let root = target_root();
     let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref()).join(cache_name);
-    for name in ["lcm-bootloader", "lcm-app"] {
-        let status = Command::new("cargo")
-            .current_dir(&root)
-            .args([
-                "rustc",
-                "--locked",
-                "-p",
-                "lcm-fw",
-                "--target",
-                "thumbv6m-none-eabi",
-                "--release",
-                "--bin",
-                name,
-                "--target-dir",
-            ])
-            .arg(&cache)
-            .arg("--")
-            .args(firmware_llvm_args())
-            .status()
-            .expect("run cargo rustc for bootloader firmware");
-        assert!(status.success(), "failed to build {name}");
-    }
-    let release = cache.join("thumbv6m-none-eabi/release");
-    for name in ["lcm-bootloader", "lcm-app"] {
-        let elf = release.join(name);
-        let bin = release.join(format!("{name}.bin"));
-        let status = Command::new("arm-none-eabi-objcopy")
-            .args(["-O", "binary"])
-            .arg(&elf)
-            .arg(&bin)
-            .status()
-            .expect("run arm-none-eabi-objcopy");
-        assert!(status.success(), "objcopy failed for {name}");
-    }
-    let bootloader = fs::read(release.join("lcm-bootloader.bin")).expect("read bootloader binary");
-    let app = fs::read(release.join("lcm-app.bin")).expect("read app binary");
+    let shim_path = compile_one(&root, &cache, "lcm-shim", &[], None);
+    let bl_path = compile_one(&root, &cache, "lcm-bootloader", &[], None);
+    let mut bootloader = fs::read(&bl_path).expect("read bootloader binary");
+    seal_bl_image(&mut bootloader, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)
+        .expect("seal FWBL bootloader");
+    fs::write(&bl_path, &bootloader).expect("write sealed bootloader");
+    let updater_path = compile_one(
+        &root,
+        &cache,
+        "lcm-bl-updater",
+        &["--features", "bl-updater"],
+        Some(("LCM_BL_IMAGE_PATH", &bl_path)),
+    );
+    let mut updater = fs::read(&updater_path).expect("read updater binary");
+    seal_bl_image(&mut updater, BL_SLOT_B_MAGIC, SLOT_B_BASE, APP_BODY_SIZE)
+        .expect("seal FWB2 updater");
+    let app_path = compile_one(&root, &cache, "lcm-app", &[], None);
+    let shim = fs::read(&shim_path).expect("read shim binary");
+    let app = fs::read(&app_path).expect("read app binary");
     assert!(
-        bootloader.len() <= BOOTLOADER_SIZE,
-        "lcm-bootloader.bin ({} B) exceeds BOOTLOADER_SIZE ({BOOTLOADER_SIZE} B)",
+        shim.len() <= SHIM_SIZE,
+        "lcm-shim.bin ({} B) exceeds SHIM_SIZE ({SHIM_SIZE} B)",
+        shim.len()
+    );
+    assert!(
+        bootloader.len() <= BL_SIZE,
+        "lcm-bootloader.bin ({} B) exceeds BL_SIZE ({BL_SIZE} B)",
         bootloader.len()
     );
-    (bootloader, app)
+    FirmwareBinaries {
+        shim,
+        bootloader,
+        updater,
+        app,
+    }
 }
 
 fn vesc_packet(payload: &[u8]) -> Vec<u8> {
@@ -219,9 +313,14 @@ fn parked_refloat_reply(voltage: u16) -> Vec<u8> {
     out
 }
 
-fn build_flash_image(bootloader: &[u8], app_slot: &[u8; APP_SLOT_SIZE]) -> [u8; FLASH_SIZE] {
+fn build_flash_image(
+    shim: &[u8],
+    bootloader: &[u8],
+    app_slot: &[u8; APP_SLOT_SIZE],
+) -> [u8; FLASH_SIZE] {
     let mut flash = [0xffu8; FLASH_SIZE];
-    flash[..bootloader.len()].copy_from_slice(bootloader);
+    flash[..shim.len()].copy_from_slice(shim);
+    flash[SHIM_SIZE..SHIM_SIZE + bootloader.len()].copy_from_slice(bootloader);
     flash[BOOTLOADER_SIZE..BOOTLOADER_SIZE + APP_SLOT_SIZE].copy_from_slice(app_slot);
     flash
 }
