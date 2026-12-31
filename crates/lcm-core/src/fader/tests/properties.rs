@@ -36,8 +36,7 @@ fn check_slew_and_bounds<const STEP: u8>(
     let mut fader = HeadlightFader::<STEP>::new(init);
     for &(target, mode) in ops {
         let prev_cur = fader.current().signed_percent();
-        fader.set_target(target);
-        let out = fader.tick_mode(mode);
+        let out = fader.tick_mode(target, mode);
         let cur = fader.current().signed_percent();
 
         if mode != HeadlightMode::Off {
@@ -108,16 +107,15 @@ proptest! {
         target in arb_headlight(),
     ) {
         let mut fader = HeadlightFader::<8>::new(init);
-        fader.set_target(target);
         let mut last = init;
         for _ in 0..32 {
-            last = fader.tick_mode(HeadlightMode::Active);
+            last = fader.tick_mode(target, HeadlightMode::Active);
         }
         prop_assert_eq!(fader.current(), target);
         prop_assert_eq!(last, target);
 
         for _ in 0..26 {
-            last = fader.tick_mode(HeadlightMode::Off);
+            last = fader.tick_mode(target, HeadlightMode::Off);
         }
         prop_assert_eq!(last, Headlight::OFF);
         prop_assert_eq!(fader.current(), Headlight::OFF);

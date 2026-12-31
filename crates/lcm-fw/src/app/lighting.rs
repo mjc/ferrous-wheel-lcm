@@ -47,6 +47,13 @@ enum OverlayKind {
 
 const _: () = assert!(core::mem::size_of::<Option<OverlayKind>>() == 1);
 
+/// Per-frame decisions passed together in one Thumb argument register.
+#[derive(Clone, Copy)]
+struct BarStyle {
+    intensity: u8,
+    overlay: Option<OverlayKind>,
+}
+
 /// Bitmask flags carried inside [`LightingInput::flags`].
 pub(super) const LIGHT_IMU_LIFTED: u8 = lcm_core::imu::ImuFlags::LIFTED;
 pub(super) const LIGHT_IMU_ROLLED: u8 = lcm_core::imu::ImuFlags::SIDE_ROLL;
@@ -114,7 +121,6 @@ pub(super) struct Lighting {
     toggle_flash_ms: u16,
     low_batt_timer_ms: u16,
     battery: BatterySoc,
-    display_dir: Option<HeadlightDir>,
     toggle_flash_enabled: bool,
     preview_effect: Option<Effect>,
     preview_hue: Option<u8>,
@@ -122,6 +128,8 @@ pub(super) struct Lighting {
     display: Display,
     animator: Animator,
     fader: HeadlightFader<HEADLIGHT_RAMP_STEP>,
+    #[cfg(test)]
+    fader_target: Headlight,
     pixels: [[u8; 3]; BAR_PIXELS],
 }
 
@@ -133,13 +141,14 @@ impl Lighting {
             animator: Animator::new(),
             brightness: BrightnessTracker::new(),
             battery: BatterySoc::UNKNOWN,
-            display_dir: None,
             boot_ms_elapsed: 0,
             toggle_flash_ms: 0,
             low_batt_timer_ms: 0,
             toggle_flash_enabled: false,
             preview_effect: None,
             preview_hue: None,
+            #[cfg(test)]
+            fader_target: Headlight::OFF,
             pixels: Default::default(),
         }
     }
@@ -185,7 +194,7 @@ impl Lighting {
     #[inline(never)]
     pub(super) fn observe_sample(&mut self, t: &Telemetry, vesc_battery_pct: Option<Percent>) {
         self.brightness.observe_remote(t.brightness());
-        self.display_dir = Some(self.display.headlight_dir(t));
+        let _ = self.display.headlight_dir(t);
         if let Some(pct) = vesc_battery_pct {
             self.battery.observe(pct);
         }
@@ -198,50 +207,57 @@ impl Lighting {
         platform: &mut P,
         input: &LightingInput<'_>,
     ) {
-        let output = if let (Some(t), Some(display_dir)) = (input.telemetry, self.display_dir) {
-            let preview_hl = input.active_slot == Some(SettingSlot::Brightness);
-            let enabled = input.prefs.enable_headlights();
-            let safe = input.flag(LIGHT_SAFE);
-            let mode = input.mode;
-            let percent = self
-                .brightness
-                .effective_headlight(input.prefs.headlight_brightness, safe);
+        let output =
+            if let (Some(t), Some(display_dir)) = (input.telemetry, self.display.direction()) {
+                let preview_hl = input.active_slot == Some(SettingSlot::Brightness);
+                let enabled = input.prefs.enable_headlights();
+                let safe = input.flag(LIGHT_SAFE);
+                let mode = input.mode;
+                let percent = self
+                    .brightness
+                    .effective_headlight(input.prefs.headlight_brightness, safe);
 
-            let headlight = if preview_hl {
-                Headlight::forward(percent)
-            } else if !enabled
-                || (safe && input.flag(LIGHT_IMU_LIFTED))
-                || (t.is_flywheel() && t.pads.is_clear())
-            {
-                Headlight::OFF
-            } else {
-                match display_dir {
-                    HeadlightDir::Off => Headlight::OFF,
-                    HeadlightDir::Forward => Headlight::forward(percent),
-                    HeadlightDir::Reverse => Headlight::reverse(percent),
+                let headlight = if preview_hl {
+                    Headlight::forward(percent)
+                } else if !enabled
+                    || (safe && input.flag(LIGHT_IMU_LIFTED))
+                    || (t.is_flywheel() && t.pads.is_clear())
+                {
+                    Headlight::OFF
+                } else {
+                    match display_dir {
+                        HeadlightDir::Off => Headlight::OFF,
+                        HeadlightDir::Forward => Headlight::forward(percent),
+                        HeadlightDir::Reverse => Headlight::reverse(percent),
+                    }
+                };
+
+                #[cfg(test)]
+                {
+                    self.fader_target = headlight;
                 }
-            };
-
-            self.fader.set_target(headlight);
-            let hl_mode = if input.flag(LIGHT_EXT_SHUTDOWN) || mode == IdleMode::ShuttingDown {
-                HeadlightMode::ShuttingDown
-            } else if preview_hl {
-                HeadlightMode::Active
-            } else if !enabled {
-                HeadlightMode::Off
-            } else if mode == IdleMode::Dozing || (safe && input.flag(LIGHT_IMU_ROLLED)) {
-                HeadlightMode::Dozing
-            } else if safe && mode == IdleMode::Parked {
-                HeadlightMode::IdleDim
+                let hl_mode = if input.flag(LIGHT_EXT_SHUTDOWN) || mode == IdleMode::ShuttingDown {
+                    HeadlightMode::ShuttingDown
+                } else if preview_hl {
+                    HeadlightMode::Active
+                } else if !enabled {
+                    HeadlightMode::Off
+                } else if mode == IdleMode::Dozing || (safe && input.flag(LIGHT_IMU_ROLLED)) {
+                    HeadlightMode::Dozing
+                } else if safe && mode == IdleMode::Parked {
+                    HeadlightMode::IdleDim
+                } else {
+                    HeadlightMode::Active
+                };
+                self.fader.tick_mode(headlight, hl_mode)
             } else {
-                HeadlightMode::Active
+                self.fader = HeadlightFader::new(Headlight::OFF);
+                #[cfg(test)]
+                {
+                    self.fader_target = Headlight::OFF;
+                }
+                Headlight::OFF
             };
-            self.fader.tick_mode(hl_mode)
-        } else {
-            self.fader = HeadlightFader::new(Headlight::OFF);
-            self.display_dir = None;
-            Headlight::OFF
-        };
         platform.set_headlights(output);
     }
 
@@ -254,48 +270,55 @@ impl Lighting {
     ) {
         self.toggle_flash_ms = self.toggle_flash_ms.saturating_sub(input.dt_ms);
 
-        let (span, overlay_kind, overlay_t, overlay_intensity) =
-            if let (Some(t), Some(_)) = (input.telemetry, self.display_dir) {
-                let status_pct = self
-                    .brightness
-                    .effective_status(input.prefs.status_brightness);
-                let status_intensity = scale_pct_to_u8(status_pct.get());
+        let (span, style) = if let (Some(t), Some(_)) = (input.telemetry, self.display.direction())
+        {
+            let status_pct = self
+                .brightness
+                .effective_status(input.prefs.status_brightness);
+            let status_intensity = scale_pct_to_u8(status_pct.get());
 
-                let is_low_batt = self.battery.percent().is_some_and(|p| p.get() < 10);
-                if input.flag(LIGHT_SAFE) && is_low_batt {
-                    let next = self.low_batt_timer_ms.wrapping_add(input.dt_ms);
-                    self.low_batt_timer_ms =
-                        if next >= LOW_BATT_FLASH_INTERVAL_MS + LOW_BATT_FLASH_WIDTH_MS {
-                            0
-                        } else {
-                            next
-                        };
-                } else {
-                    self.low_batt_timer_ms = 0;
-                }
-
-                let overlay = self.classify_overlay(t, input);
-                let base_span =
-                    self.render_base_or_advance(t, input, status_intensity, overlay.is_some());
-                (base_span, overlay, Some(t), status_intensity)
+            let is_low_batt = self.battery.percent().is_some_and(|p| p.get() < 10);
+            if input.flag(LIGHT_SAFE) && is_low_batt {
+                let next = self.low_batt_timer_ms.wrapping_add(input.dt_ms);
+                self.low_batt_timer_ms =
+                    if next >= LOW_BATT_FLASH_INTERVAL_MS + LOW_BATT_FLASH_WIDTH_MS {
+                        0
+                    } else {
+                        next
+                    };
             } else {
-                self.clear_previews();
-                let kind = if input.flag(LIGHT_EXT_SHUTDOWN) {
-                    Some(OverlayKind::ExtShutdown)
-                } else if input.flag(LIGHT_COMM_FAULT) {
-                    Some(OverlayKind::CommFault)
-                } else {
-                    None
-                };
-                let base = if kind.is_none() {
-                    PackedSpan::bar(0, [0; 3])
-                } else {
-                    None
-                };
-                (base, kind, None, 0)
+                self.low_batt_timer_ms = 0;
+            }
+
+            let style = BarStyle {
+                overlay: self.classify_overlay(t, input),
+                intensity: status_intensity,
             };
-        let span = if let Some(kind) = overlay_kind {
-            self.render_overlay(kind, overlay_t, input, overlay_intensity)
+            (self.render_base_or_advance(t, input, style), style)
+        } else {
+            self.clear_previews();
+            let kind = if input.flag(LIGHT_EXT_SHUTDOWN) {
+                Some(OverlayKind::ExtShutdown)
+            } else if input.flag(LIGHT_COMM_FAULT) {
+                Some(OverlayKind::CommFault)
+            } else {
+                None
+            };
+            let base = if kind.is_none() {
+                PackedSpan::bar(0, [0; 3])
+            } else {
+                None
+            };
+            (
+                base,
+                BarStyle {
+                    overlay: kind,
+                    intensity: 0,
+                },
+            )
+        };
+        let span = if let Some(kind) = style.overlay {
+            self.render_overlay(kind, input, style.intensity)
         } else {
             span
         };
@@ -342,9 +365,10 @@ impl Lighting {
         &mut self,
         t: &Telemetry,
         input: &LightingInput<'_>,
-        status_intensity: u8,
-        overlay_active: bool,
+        style: BarStyle,
     ) -> Option<PackedSpan> {
+        let status_intensity = style.intensity;
+        let overlay_active = style.overlay.is_some();
         if match t.motion {
             Motion::Riding { .. } => true,
             Motion::Parked { .. } => false,
@@ -539,10 +563,10 @@ impl Lighting {
     fn render_overlay(
         &mut self,
         kind: OverlayKind,
-        t: Option<&Telemetry>,
         input: &LightingInput<'_>,
         status_intensity: u8,
     ) -> Option<PackedSpan> {
+        let t = input.telemetry;
         match kind {
             OverlayKind::ExtShutdown => {
                 PackedSpan::bar(10 - rem_by_10(input.phase >> 3), [255, 0, 0])
@@ -637,7 +661,7 @@ impl Lighting {
 
     #[cfg(test)]
     pub(super) const fn fader_target(&self) -> Headlight {
-        self.fader.target()
+        self.fader_target
     }
 }
 

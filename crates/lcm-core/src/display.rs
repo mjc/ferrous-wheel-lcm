@@ -296,7 +296,7 @@ const fn is_slow_riding(motion: Motion, erpm: i32) -> bool {
 /// History for light direction.
 #[derive(Default)]
 pub struct Display {
-    reverse: bool,
+    direction: Option<HeadlightDir>,
 }
 
 impl Display {
@@ -326,26 +326,30 @@ impl Display {
 
     /// Track headlight direction only, without decoding or scaling brightness.
     pub fn headlight_dir(&mut self, t: &Telemetry) -> HeadlightDir {
-        match t.motion {
+        let direction = match t.motion {
             Motion::Riding { inverted, .. } => {
-                if t.erpm.unsigned_abs() > DIRECTION_ERPM_DEADBAND {
-                    self.reverse = (t.erpm < 0) ^ inverted;
-                }
-                if self.reverse {
+                let reverse = if t.erpm.unsigned_abs() > DIRECTION_ERPM_DEADBAND {
+                    (t.erpm < 0) ^ inverted
+                } else {
+                    self.direction == Some(HeadlightDir::Reverse)
+                };
+                if reverse {
                     HeadlightDir::Reverse
                 } else {
                     HeadlightDir::Forward
                 }
             }
-            Motion::Parked { pitch } => {
-                self.reverse = false;
-                if LIFT_HIDE_PITCH_RANGE.contains(&pitch) {
-                    HeadlightDir::Off
-                } else {
-                    HeadlightDir::Forward
-                }
-            }
-        }
+            Motion::Parked { pitch } if LIFT_HIDE_PITCH_RANGE.contains(&pitch) => HeadlightDir::Off,
+            Motion::Parked { .. } => HeadlightDir::Forward,
+        };
+        self.direction = Some(direction);
+        direction
+    }
+
+    /// Last observed direction. A parked sample resets the reverse latch even when lifted.
+    #[must_use]
+    pub const fn direction(&self) -> Option<HeadlightDir> {
+        self.direction
     }
 
     /// Paint the riding high-duty gauge directly onto `pixels`.
@@ -697,6 +701,27 @@ mod tests {
             inverted: true,
         };
         t.erpm = -500;
+        assert_eq!(display.headlight_dir(&t), HeadlightDir::Forward);
+    }
+
+    #[test]
+    fn parked_lift_hides_headlight_and_resets_reverse_history() {
+        let mut display = Display::default();
+        let mut t = sample(Motion::Riding {
+            duty: 30,
+            inverted: false,
+        });
+        t.erpm = -500;
+        assert_eq!(display.headlight_dir(&t), HeadlightDir::Reverse);
+
+        t.motion = Motion::Parked { pitch: 90 };
+        assert_eq!(display.headlight_dir(&t), HeadlightDir::Off);
+
+        t.motion = Motion::Riding {
+            duty: 30,
+            inverted: false,
+        };
+        t.erpm = 100;
         assert_eq!(display.headlight_dir(&t), HeadlightDir::Forward);
     }
 

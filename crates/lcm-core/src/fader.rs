@@ -54,7 +54,6 @@ pub enum HeadlightMode {
 pub struct HeadlightFader<const STEP_RATE: u8 = 8> {
     phase: u16,
     current: Headlight,
-    target: Headlight,
     enable_att: u8,
     idle_att: u8,
     last_mode: HeadlightMode,
@@ -69,17 +68,11 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
         }
         Self {
             current: initial,
-            target: initial,
             enable_att: 0,
             idle_att: 0,
             phase: 0,
             last_mode: HeadlightMode::Active,
         }
-    }
-
-    /// Set the requested signed headlight level.
-    pub fn set_target(&mut self, target: Headlight) {
-        self.target = target;
     }
 
     /// Return the currently ramped signed headlight level before mode scaling.
@@ -88,15 +81,9 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
         self.current
     }
 
-    /// Return the current requested signed headlight level.
-    #[must_use]
-    pub const fn target(&self) -> Headlight {
-        self.target
-    }
-
-    /// Advance one 20 ms tick using the explicit ALCM headlight mode.
+    /// Advance one 20 ms tick toward `target` using the explicit ALCM headlight mode.
     #[inline(never)]
-    pub fn tick_mode(&mut self, mode: HeadlightMode) -> Headlight {
+    pub fn tick_mode(&mut self, target: Headlight, mode: HeadlightMode) -> Headlight {
         if self.last_mode != mode {
             self.last_mode = mode;
             self.phase = 0;
@@ -110,7 +97,7 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
             return self.scaled_output(u8::MAX - self.idle_att);
         }
 
-        self.slew_current();
+        self.slew_current(target);
         if mode == HeadlightMode::ShuttingDown {
             self.enable_att = 0;
             let flash = tri_wave(self.phase.to_le_bytes()[1]);
@@ -144,9 +131,9 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
         self.scaled_output(effective_idle)
     }
 
-    fn slew_current(&mut self) {
+    fn slew_current(&mut self, target: Headlight) {
         let current = self.current.signed_percent();
-        let target = self.target.signed_percent();
+        let target = target.signed_percent();
         let target = if current != 0 && target != 0 && (current < 0) != (target < 0) {
             0
         } else {
@@ -283,19 +270,47 @@ mod tests {
     #[test]
     fn ramps_smoothly_to_target() {
         let mut fader = HeadlightFader::<15>::new(Headlight::OFF);
-        fader.set_target(Headlight::forward(pct(40)));
-        assert_eq!(fader.tick_mode(HeadlightMode::Active).signed_percent(), 15);
-        assert_eq!(fader.tick_mode(HeadlightMode::Active).signed_percent(), 30);
-        assert_eq!(fader.tick_mode(HeadlightMode::Active).signed_percent(), 40);
+        let target = Headlight::forward(pct(40));
+        assert_eq!(
+            fader
+                .tick_mode(target, HeadlightMode::Active)
+                .signed_percent(),
+            15
+        );
+        assert_eq!(
+            fader
+                .tick_mode(target, HeadlightMode::Active)
+                .signed_percent(),
+            30
+        );
+        assert_eq!(
+            fader
+                .tick_mode(target, HeadlightMode::Active)
+                .signed_percent(),
+            40
+        );
     }
 
     #[test]
     fn direction_crossfade_visits_off_before_reverse() {
         let mut fader = HeadlightFader::<10>::new(Headlight::forward(pct(20)));
-        fader.set_target(Headlight::reverse(pct(20)));
-        assert_eq!(fader.tick_mode(HeadlightMode::Active).signed_percent(), 10);
-        assert_eq!(fader.tick_mode(HeadlightMode::Active), Headlight::OFF);
-        assert_eq!(fader.tick_mode(HeadlightMode::Active).signed_percent(), -10);
+        let target = Headlight::reverse(pct(20));
+        assert_eq!(
+            fader
+                .tick_mode(target, HeadlightMode::Active)
+                .signed_percent(),
+            10
+        );
+        assert_eq!(
+            fader.tick_mode(target, HeadlightMode::Active),
+            Headlight::OFF
+        );
+        assert_eq!(
+            fader
+                .tick_mode(target, HeadlightMode::Active)
+                .signed_percent(),
+            -10
+        );
     }
 
     #[test]
@@ -305,7 +320,7 @@ mod tests {
         let mut high = 0;
         for _ in 0..128 {
             let level = fader
-                .tick_mode(HeadlightMode::Dozing)
+                .tick_mode(Headlight::forward(pct(100)), HeadlightMode::Dozing)
                 .signed_percent()
                 .cast_unsigned();
             low = low.min(level);
@@ -320,13 +335,13 @@ mod tests {
         let mut fader = HeadlightFader::<8>::new(Headlight::forward(pct(100)));
         // Settle into IdleDim first (~500 ms).
         for _ in 0..30 {
-            let _ = fader.tick_mode(HeadlightMode::IdleDim);
+            let _ = fader.tick_mode(Headlight::forward(pct(100)), HeadlightMode::IdleDim);
         }
         let mut low = u8::MAX;
         let mut high = 0;
         for _ in 0..DOZE_PERIOD_TICKS {
             let level = fader
-                .tick_mode(HeadlightMode::Dozing)
+                .tick_mode(Headlight::forward(pct(100)), HeadlightMode::Dozing)
                 .signed_percent()
                 .cast_unsigned();
             low = low.min(level);
@@ -340,31 +355,47 @@ mod tests {
     fn active_idle_dim_and_off_fade_smoothly_in_500ms() {
         let mut fader = HeadlightFader::<8>::new(Headlight::forward(pct(100)));
         // Active stays at full target.
-        assert_eq!(fader.tick_mode(HeadlightMode::Active).signed_percent(), 100);
+        assert_eq!(
+            fader
+                .tick_mode(Headlight::forward(pct(100)), HeadlightMode::Active)
+                .signed_percent(),
+            100
+        );
 
         // IdleDim fades smoothly down to 20% over ~26 ticks (520 ms).
-        let first_dim = fader.tick_mode(HeadlightMode::IdleDim).signed_percent();
+        let first_dim = fader
+            .tick_mode(Headlight::forward(pct(100)), HeadlightMode::IdleDim)
+            .signed_percent();
         assert!(first_dim > 20 && first_dim < 100);
         let mut last = first_dim;
         for _ in 0..25 {
-            last = fader.tick_mode(HeadlightMode::IdleDim).signed_percent();
+            last = fader
+                .tick_mode(Headlight::forward(pct(100)), HeadlightMode::IdleDim)
+                .signed_percent();
         }
         assert_eq!(last, 20);
 
         // Active fades smoothly back up to 100%.
-        let first_up = fader.tick_mode(HeadlightMode::Active).signed_percent();
+        let first_up = fader
+            .tick_mode(Headlight::forward(pct(100)), HeadlightMode::Active)
+            .signed_percent();
         assert!(first_up > 20 && first_up < 100);
         for _ in 0..25 {
-            last = fader.tick_mode(HeadlightMode::Active).signed_percent();
+            last = fader
+                .tick_mode(Headlight::forward(pct(100)), HeadlightMode::Active)
+                .signed_percent();
         }
         assert_eq!(last, 100);
 
         // Off fades smoothly to 0% over 26 ticks instead of hard cutting.
-        fader.set_target(Headlight::OFF);
-        let first_off = fader.tick_mode(HeadlightMode::Off).signed_percent();
+        let first_off = fader
+            .tick_mode(Headlight::OFF, HeadlightMode::Off)
+            .signed_percent();
         assert!(first_off > 0 && first_off < 100);
         for _ in 0..25 {
-            last = fader.tick_mode(HeadlightMode::Off).signed_percent();
+            last = fader
+                .tick_mode(Headlight::OFF, HeadlightMode::Off)
+                .signed_percent();
         }
         assert_eq!(last, 0);
         assert_eq!(fader.current(), Headlight::OFF);
@@ -377,7 +408,7 @@ mod tests {
         let mut high = 0;
         for _ in 0..SHUTDOWN_PERIOD_TICKS {
             let level = fader
-                .tick_mode(HeadlightMode::ShuttingDown)
+                .tick_mode(Headlight::forward(pct(100)), HeadlightMode::ShuttingDown)
                 .signed_percent()
                 .cast_unsigned();
             low = low.min(level);
@@ -390,7 +421,11 @@ mod tests {
         let mut rev = HeadlightFader::<8>::new(Headlight::reverse(pct(50)));
         let mut saw_negative = false;
         for _ in 0..SHUTDOWN_PERIOD_TICKS {
-            if rev.tick_mode(HeadlightMode::ShuttingDown).signed_percent() < 0 {
+            if rev
+                .tick_mode(Headlight::reverse(pct(100)), HeadlightMode::ShuttingDown)
+                .signed_percent()
+                < 0
+            {
                 saw_negative = true;
             }
         }
