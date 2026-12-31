@@ -1,5 +1,21 @@
 use super::*;
 
+#[test]
+fn selective_polls_share_bytes_but_keep_distinct_reply_tags() {
+    use crate::uart::UartRequest;
+    let fallback = Exchange::Poll(PollRequest::Telemetry(UniversalRequest::VescValues));
+    let battery = Exchange::Poll(PollRequest::Battery);
+    assert_eq!(
+        fallback.frame(),
+        Some(&VALUES_SETUP_SELECTIVE_REQUEST_FRAME[..])
+    );
+    assert_eq!(fallback.frame(), battery.frame());
+    assert_eq!(fallback.kind(), PollKind::Telemetry);
+    assert_eq!(battery.kind(), PollKind::Battery);
+    assert_eq!(Exchange::SettingsReply.frame(), None);
+    assert_eq!(Exchange::SettingsReply.kind(), PollKind::SettingsReply);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 

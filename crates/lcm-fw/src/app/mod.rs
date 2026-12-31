@@ -141,22 +141,32 @@ impl PollRequest {
     }
 }
 
-// None is the buffered settings reply. The outer Option in UartSession
-// represents idle. Both tags fit in one byte, including the telemetry variant.
-impl crate::uart::UartRequest for Option<PollRequest> {
+/// A buffered settings reply and a static poll share one transport slot.
+#[derive(Clone, Copy)]
+pub(crate) enum Exchange {
+    Poll(PollRequest),
+    SettingsReply,
+}
+
+impl crate::uart::UartRequest for Exchange {
     type Kind = PollKind;
 
     fn frame(self) -> Option<&'static [u8]> {
-        self.map(PollRequest::frame)
+        match self {
+            Self::Poll(request) => Some(request.frame()),
+            Self::SettingsReply => None,
+        }
     }
 
     fn kind(self) -> PollKind {
-        self.map_or(PollKind::SettingsReply, PollRequest::kind)
+        match self {
+            Self::Poll(request) => request.kind(),
+            Self::SettingsReply => PollKind::SettingsReply,
+        }
     }
 }
 
-const _: () =
-    assert!(core::mem::size_of::<crate::uart::UartSession<PollKind, Option<PollRequest>>>() == 4);
+const _: () = assert!(core::mem::size_of::<crate::uart::UartSession<PollKind, Exchange>>() == 4);
 
 /// Actions the board loop must perform after one application tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -310,6 +320,17 @@ impl App {
                 .prefs
                 .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
             self.store.mark_dirty();
+        }
+    }
+
+    /// A queued settings reply takes this slot without advancing the poll schedule.
+    pub(crate) fn next_exchange(&mut self, frame: &mut [u8]) -> Exchange {
+        if let Some(reply) = frame.first_chunk_mut::<{ settings::RESPONSE_FRAME_LEN }>()
+            && self.take_settings_reply_into(reply)
+        {
+            Exchange::SettingsReply
+        } else {
+            Exchange::Poll(self.next_poll_request())
         }
     }
 
@@ -554,12 +575,10 @@ impl App {
     pub fn step<P: Platform>(&mut self, platform: &mut P, rx: &mut [u8]) -> AppAction {
         platform.pet_watchdog();
         let mut settings_tx = [0u8; settings::RESPONSE_FRAME_LEN];
-        let (tx, kind) = if self.take_settings_reply_into(&mut settings_tx) {
-            (&settings_tx[..], PollKind::SettingsReply)
-        } else {
-            let request = self.next_poll_request();
-            (request.frame(), request.kind())
-        };
+        use crate::uart::UartRequest;
+        let request = self.next_exchange(&mut settings_tx);
+        let tx = request.frame().unwrap_or(&settings_tx);
+        let kind = request.kind();
         let frame_len = platform.exchange_uart_frame(tx, rx);
         let frame = frame_len.and_then(|n| rx.get(..n));
         let action = self.observe_frame(kind, frame, platform);
