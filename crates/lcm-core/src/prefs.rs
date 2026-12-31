@@ -414,10 +414,12 @@ impl Preferences {
         let Some(duty_alert_pct) = DutyAlertThreshold::try_new(raw[8]) else {
             return false;
         };
-        for &wire_id in &raw[9..14] {
-            if Effect::from_wire_id(wire_id).is_none() {
+        let mut animations = [Effect::Off; 5];
+        for (slot, &wire_id) in animations.iter_mut().zip(&raw[9..14]) {
+            let Some(effect) = Effect::from_wire_id(wire_id) else {
                 return false;
-            }
+            };
+            *slot = effect;
         }
         self.flags = raw[3];
         self.headlight_preset = headlight_preset;
@@ -425,11 +427,7 @@ impl Preferences {
         self.status_brightness = status_brightness;
         self.personal_color_hue = raw[7];
         self.duty_alert_pct = duty_alert_pct;
-        for (slot, &wire_id) in self.animations.iter_mut().zip(&raw[9..14]) {
-            if let Some(effect) = Effect::from_wire_id(wire_id) {
-                *slot = effect;
-            }
-        }
+        self.animations = animations;
         true
     }
 

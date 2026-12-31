@@ -252,39 +252,50 @@ impl Lighting {
     ) {
         self.toggle_flash_ms = self.toggle_flash_ms.saturating_sub(input.dt_ms);
 
-        let span = if let (Some(t), Some(_)) = (input.telemetry, self.display_dir) {
-            let status_pct = self
-                .brightness
-                .effective_status(input.prefs.status_brightness);
-            let status_intensity = scale_pct_to_u8(status_pct.get());
+        let (span, overlay_kind, overlay_t, overlay_intensity) =
+            if let (Some(t), Some(_)) = (input.telemetry, self.display_dir) {
+                let status_pct = self
+                    .brightness
+                    .effective_status(input.prefs.status_brightness);
+                let status_intensity = scale_pct_to_u8(status_pct.get());
 
-            let is_low_batt = self.battery.percent().is_some_and(|p| p.get() < 10);
-            if input.flag(LIGHT_SAFE) && is_low_batt {
-                let next = self.low_batt_timer_ms.wrapping_add(input.dt_ms);
-                self.low_batt_timer_ms =
-                    if next >= LOW_BATT_FLASH_INTERVAL_MS + LOW_BATT_FLASH_WIDTH_MS {
-                        0
-                    } else {
-                        next
-                    };
-            } else {
-                self.low_batt_timer_ms = 0;
-            }
+                let is_low_batt = self.battery.percent().is_some_and(|p| p.get() < 10);
+                if input.flag(LIGHT_SAFE) && is_low_batt {
+                    let next = self.low_batt_timer_ms.wrapping_add(input.dt_ms);
+                    self.low_batt_timer_ms =
+                        if next >= LOW_BATT_FLASH_INTERVAL_MS + LOW_BATT_FLASH_WIDTH_MS {
+                            0
+                        } else {
+                            next
+                        };
+                } else {
+                    self.low_batt_timer_ms = 0;
+                }
 
-            let overlay = self.classify_overlay(t, input);
-            let base_span =
-                self.render_base_or_advance(t, input, status_intensity, overlay.is_some());
-            if let Some(kind) = overlay {
-                self.render_overlay(kind, t, input, status_intensity)
+                let overlay = self.classify_overlay(t, input);
+                let base_span =
+                    self.render_base_or_advance(t, input, status_intensity, overlay.is_some());
+                (base_span, overlay, Some(t), status_intensity)
             } else {
-                base_span
-            }
-        } else if input.flag(LIGHT_EXT_SHUTDOWN) {
-            self.clear_previews();
-            ext_shutdown_span(input.phase)
+                self.clear_previews();
+                let kind = if input.flag(LIGHT_EXT_SHUTDOWN) {
+                    Some(OverlayKind::ExtShutdown)
+                } else if input.flag(LIGHT_COMM_FAULT) {
+                    Some(OverlayKind::CommFault)
+                } else {
+                    None
+                };
+                let base = if kind.is_none() {
+                    PackedSpan::bar(0, [0; 3])
+                } else {
+                    None
+                };
+                (base, kind, None, 0)
+            };
+        let span = if let Some(kind) = overlay_kind {
+            self.render_overlay(kind, overlay_t, input, overlay_intensity)
         } else {
-            self.clear_previews();
-            comm_or_off_span(input.flag(LIGHT_COMM_FAULT), input.phase)
+            span
         };
         if let Some(s) = span {
             s.paint(&mut self.pixels);
@@ -486,17 +497,14 @@ impl Lighting {
                 }
             };
             if let Some((effect, hue, intensity, flip)) = effect_params {
-                if overlay_active {
-                    self.animator.advance(effect);
-                } else {
-                    self.animator.render_effect_oriented(
-                        effect,
-                        hue,
-                        intensity,
-                        flip,
-                        &mut self.pixels,
-                    );
-                }
+                self.animator.render_or_advance_oriented(
+                    effect,
+                    hue,
+                    intensity,
+                    flip,
+                    !overlay_active,
+                    &mut self.pixels,
+                );
                 return None;
             }
         }
@@ -529,12 +537,14 @@ impl Lighting {
     fn render_overlay(
         &mut self,
         kind: OverlayKind,
-        t: &Telemetry,
+        t: Option<&Telemetry>,
         input: &LightingInput<'_>,
         status_intensity: u8,
     ) -> Option<PackedSpan> {
         match kind {
-            OverlayKind::ExtShutdown => ext_shutdown_span(input.phase),
+            OverlayKind::ExtShutdown => {
+                PackedSpan::bar(10 - rem_by_10(input.phase >> 3), [255, 0, 0])
+            }
             OverlayKind::ShutdownFlash => PackedSpan::solid([255, 0, 0]),
             OverlayKind::Menu => {
                 let slot = input.active_slot?;
@@ -556,7 +566,7 @@ impl Lighting {
                     SettingSlot::BarLook => {
                         let effect = input.prefs.animation(AnimSlot::Idle);
                         if effect == Effect::Battery
-                            && let Some(soc) = self.battery.percent()
+                            && let (Some(soc), Some(t)) = (self.battery.percent(), t)
                         {
                             Display::paint_battery_bar(
                                 soc,
@@ -591,6 +601,7 @@ impl Lighting {
                 toggle_span(self.toggle_flash_enabled, intensity)
             }
             OverlayKind::Handtest => {
+                let t = t?;
                 self.animator.render_handtest_idle(
                     t.pads,
                     input.phase,
@@ -599,9 +610,13 @@ impl Lighting {
                 );
                 None
             }
-            OverlayKind::CommFault => comm_or_off_span(true, input.phase),
+            OverlayKind::CommFault => {
+                // Gentle slow breathing magenta (~0.16 Hz, never drops to black or strobes).
+                let level = 16 + scale_u8(64, tri_wave(input.phase));
+                PackedSpan::solid([level, 0, level])
+            }
             OverlayKind::Fault => {
-                let code = t.fault?;
+                let code = t?.fault?;
                 let blink = (input.phase >> 5) & 1 == 0;
                 PackedSpan::bar(code.get().min(10), [if blink { 255 } else { 63 }, 0, 0])
             }
@@ -629,20 +644,6 @@ const fn toggle_span(enabled: bool, intensity: u8) -> Option<PackedSpan> {
         [0, intensity, 0]
     } else {
         [intensity, 0, 0]
-    })
-}
-
-fn ext_shutdown_span(phase: u8) -> Option<PackedSpan> {
-    PackedSpan::bar(10 - rem_by_10(phase >> 3), [255, 0, 0])
-}
-
-fn comm_or_off_span(comm_fault: bool, phase: u8) -> Option<PackedSpan> {
-    PackedSpan::solid(if comm_fault {
-        // Gentle slow breathing magenta (~0.16 Hz, never drops to black or strobes).
-        let level = 16 + scale_u8(64, tri_wave(phase));
-        [level, 0, level]
-    } else {
-        [0; 3]
     })
 }
 
