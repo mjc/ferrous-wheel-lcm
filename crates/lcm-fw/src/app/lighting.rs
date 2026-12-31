@@ -342,20 +342,23 @@ impl Lighting {
                     scale_u8(50, intensity),
                 ])
             } else {
-                let bounded = self
-                    .battery
-                    .percent()
-                    .unwrap_or(const { Percent::try_new(10).unwrap() })
-                    .get();
                 let pulse = pulse_half(intensity, input.phase);
-                let rgb = if bounded < 20 {
-                    [pulse, 0, 0]
-                } else if bounded < 50 {
-                    [pulse, pulse >> 1, 0]
-                } else {
-                    [0, pulse, 0]
+                let (count, rgb) = match self.battery.percent() {
+                    Some(pct) => {
+                        let bounded = pct.get();
+                        let rgb = if bounded < 20 {
+                            [pulse, 0, 0]
+                        } else if bounded < 50 {
+                            [pulse, pulse >> 1, 0]
+                        } else {
+                            [0, pulse, 0]
+                        };
+                        (ceil_div_by_10(bounded), rgb)
+                    }
+                    // Unknown SoC (e.g. out-of-range VESC battery_level) must not fake <20% red.
+                    None => (1, [pulse, pulse, pulse]),
                 };
-                PackedSpan::bar(ceil_div_by_10(bounded), rgb)
+                PackedSpan::bar(count, rgb)
             };
         }
         if t.is_flywheel() {
