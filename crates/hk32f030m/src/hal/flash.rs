@@ -217,22 +217,7 @@ macro_rules! flash_ramcode {
 
             let _ = ready;
             // Indirect `blx` avoids the 12 B `__Thumbv6MABSLongThunk` veneer for flash -> SRAM `bl`.
-            let mut ram_fn: unsafe extern "C" fn(
-                MainFlashPage,
-                &[u16; PAGE_SIZE / 2],
-            ) -> FlashProgramResult = __hk32_program_ramcode;
-            // SAFETY: no-op barrier prevents LLVM from folding `blx` into a veneer-requiring `bl`.
-            #[expect(
-                clippy::pointers_in_nomem_asm_block,
-                reason = "empty barrier does not dereference the function pointer"
-            )]
-            unsafe {
-                core::arch::asm!(
-                    "/* {0} */",
-                    inout(reg) ram_fn,
-                    options(nomem, nostack, preserves_flags),
-                );
-            }
+            let ram_fn = $crate::hal::system::opaque_fn2(__hk32_program_ramcode);
             // SAFETY: caller guarantees writable app region destination and SRAM input.
             match unsafe { ram_fn(page, data) } {
                 FlashProgramResult::RefusedBeforeErase => {

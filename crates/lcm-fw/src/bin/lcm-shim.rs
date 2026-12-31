@@ -13,7 +13,7 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod target {
-    use hk32f030m::hal::mmio;
+    use hk32f030m::hal::{mmio, system};
     use hk32f030m::regs::{AhbClocks, GPIO_BSRR, GPIO_MODER, GPIOA_BASE, RCC_BASE, rcc};
     use lcm_protocol::update::{
         APP_BODY_SIZE_U32, BL_BASE, BL_SIZE_U32, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC,
@@ -28,13 +28,11 @@ mod target {
 
     hk32f030m::boot_shim_image!(marker = SHIM_MARKER, entry = shim_main);
 
+    /// Latch `PA2` HIGH immediately on warm resets (`RCC_CSR` bits 28..31) before
+    /// running FNV-1a. Cold POR/PIN resets stay untouched and reset flags are kept
+    /// intact for Stage-1 `lcm-bootloader`.
     #[inline(always)]
-    fn shim_main() -> ! {
-        // Latch PA2 HIGH immediately on warm resets (SFTRSTF/IWDGRSTF/WWDGRSTF/LPWRRSTF,
-        // RCC_CSR bits 28..31; cold POR/PIN resets stay untouched). Do NOT clear RCC_CSR
-        // flags — Stage-1 `lcm-bootloader` inspects them. On HK32F030MF4P6 silicon,
-        // GPIOA_MODER resets to `0x0000_FFFC` (PA1..PA7 in `0b11` analog mode, not `0b00`),
-        // so we MUST clear PA2 MODER[5:4] before setting `0b01` output mode (leaving SWD untouched).
+    fn latch_pa2_on_warm_reset() {
         // SAFETY: RCC and GPIOA register addresses are valid at reset entry.
         unsafe {
             if (mmio::read(RCC_BASE + rcc::CSR) >> 28) != 0 {
@@ -52,6 +50,11 @@ mod target {
                 mmio::write(GPIOA_BASE + GPIO_BSRR, PA2_BIT);
             }
         }
+    }
+
+    #[inline(always)]
+    fn shim_main() -> ! {
+        latch_pa2_on_warm_reset();
         // Validate Slot A (`FWBL` at `BL_BASE`) first, then fallback Slot B (`FWB2` at
         // `SLOT_B_BASE = BL_BASE + BL_SIZE`). Running in a single loop inside `Reset`
         // keeps SP untouched at `INITIAL_MSP` (no `push`/`pop`/`bl`/`msr MSP`).
@@ -89,18 +92,11 @@ mod target {
                 if hash == unsafe { ptr.add(3).read() } {
                     // SAFETY: validated magic, length, odd Thumb `entry_pc`, and FNV-1a;
                     // `Reset` has no stack frame so `SP == INITIAL_MSP` and `SPSEL == 0`.
-                    unsafe {
-                        core::arch::asm!(
-                            "bx {pc}",
-                            pc = in(reg) entry,
-                            options(noreturn),
-                        )
-                    }
+                    unsafe { system::branch_entry(entry) }
                 }
             }
             if base != BL_BASE {
-                // SAFETY: `Halt` is the endless exception loop emitted by `boot_image!`.
-                unsafe { core::arch::asm!("b Halt", options(noreturn)) }
+                system::halt()
             }
             base = SLOT_B_BASE;
             max_len = APP_BODY_SIZE_U32;

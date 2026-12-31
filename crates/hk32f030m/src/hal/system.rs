@@ -32,6 +32,62 @@ pub fn halt() -> ! {
     }
 }
 
+/// Pass a 2-argument `extern "C"` function pointer through a no-op register
+/// barrier so LLVM keeps an indirect `blx` call instead of folding a
+/// flash-to-SRAM call into a Thumb-1 long-call veneer.
+#[cfg(target_arch = "arm")]
+#[allow(clippy::inline_always)]
+#[inline(always)]
+#[expect(
+    clippy::pointers_in_nomem_asm_block,
+    reason = "empty barrier does not dereference the function pointer"
+)]
+#[must_use]
+pub fn opaque_fn2<A, B, R>(
+    mut f: unsafe extern "C" fn(A, B) -> R,
+) -> unsafe extern "C" fn(A, B) -> R {
+    // SAFETY: empty barrier leaves `f` unchanged and touches no memory or stack.
+    unsafe {
+        core::arch::asm!(
+            "/* {0} */",
+            inout(reg) f,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    f
+}
+
+/// Host fallback for [`opaque_fn2`].
+#[cfg(not(target_arch = "arm"))]
+#[inline]
+#[must_use]
+pub fn opaque_fn2<A, B, R>(f: unsafe extern "C" fn(A, B) -> R) -> unsafe extern "C" fn(A, B) -> R {
+    f
+}
+
+/// Branch directly to a validated Thumb `entry_pc` without modifying `MSP`.
+///
+/// Intended for stackless reset shims (such as `lcm-shim`) whose `SP` is
+/// already at `INITIAL_MSP` and `CONTROL.SPSEL == 0`.
+///
+/// # Safety
+///
+/// - `entry_pc` must be a valid odd Thumb address inside main flash.
+/// - Interrupts must be masked and `SP` must already point to a valid stack.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub unsafe fn branch_entry(entry_pc: u32) -> ! {
+    // SAFETY: caller validated `entry_pc` as an odd Thumb address inside main
+    // flash with interrupts masked and a valid `MSP`.
+    unsafe {
+        core::arch::asm!(
+            "bx {pc}",
+            pc = in(reg) entry_pc,
+            options(noreturn),
+        )
+    }
+}
+
 /// Set `MSP` to `INITIAL_MSP` and branch directly to a Thumb `entry_pc`.
 ///
 /// Only call from privileged Thread mode using `MSP` (`CONTROL.SPSEL == 0`),
