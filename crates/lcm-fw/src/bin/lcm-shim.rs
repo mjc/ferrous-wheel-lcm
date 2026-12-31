@@ -14,10 +14,16 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod target {
     use hk32f030m::hal::{mmio, system};
+    use hk32f030m::memory::FLASH_END;
     use hk32f030m::regs::{AhbClocks, GPIO_BSRR, GPIO_MODER, GPIOA_BASE, RCC_BASE, rcc};
     use lcm_protocol::update::{
         APP_BODY_SIZE_U32, BL_BASE, BL_SIZE_U32, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC,
         FNV1A_OFFSET_BASIS, FNV1A_PRIME, SHIM_MARKER, SLOT_B_BASE,
+    };
+
+    const _: () = {
+        assert!(BL_BASE + BL_SIZE_U32 <= FLASH_END);
+        assert!(SLOT_B_BASE + APP_BODY_SIZE_U32 <= FLASH_END);
     };
 
     const MAGIC_A: u32 = u32::from_le_bytes(*BL_SLOT_A_MAGIC);
@@ -33,7 +39,8 @@ mod target {
     /// intact for Stage-1 `lcm-bootloader`.
     #[inline(always)]
     fn latch_pa2_on_warm_reset() {
-        // SAFETY: RCC and GPIOA register addresses are valid at reset entry.
+        // SAFETY: runs once at reset with no interrupts enabled; RCC and GPIOA
+        // register addresses are valid and only `PA2` (`MODER[5:4]`, `BSRR`) is touched.
         unsafe {
             if (mmio::read(RCC_BASE + rcc::CSR) >> 28) != 0 {
                 let ahb = RCC_BASE + rcc::AHBENR;

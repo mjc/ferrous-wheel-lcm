@@ -84,4 +84,27 @@ impl Uart1Ready {
             RxPoll::Byte(read(USART1_BASE + usart1::RDR).to_le_bytes()[0])
         }
     }
+
+    /// Drain pending RX bytes and clear sticky line errors up to `max_polls` iterations.
+    #[allow(clippy::inline_always, clippy::unused_self)] // typestate token proves USART1 init
+    #[inline(always)]
+    pub fn drain_rx(&self, mut max_polls: u32) {
+        if max_polls == 0 {
+            return;
+        }
+        // SAFETY: `self` proves `USART1` is clocked and enabled; `ICR` is write-1-to-clear.
+        unsafe {
+            loop {
+                if read(USART1_BASE + usart1::ISR) & (usart1::ISR_ERRORS | usart1::ISR_RXNE) == 0 {
+                    break;
+                }
+                write(USART1_BASE + usart1::ICR, usart1::ISR_ERRORS);
+                let _ = read(USART1_BASE + usart1::RDR);
+                max_polls -= 1;
+                if max_polls == 0 {
+                    break;
+                }
+            }
+        }
+    }
 }

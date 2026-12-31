@@ -16,10 +16,11 @@ fn main() {}
 mod target {
     use hk32f030m::hal::{
         flash::{self, FlashProgramResult, RamcodeReady},
+        gpio,
         iwdg::Watchdog,
-        mmio, system,
+        system,
     };
-    use hk32f030m::regs::{GPIO_BSRR, GPIOA_BASE, Pin};
+    use hk32f030m::regs::{GPIOA_BASE, Pin};
     use hk32f030m::{INITIAL_MSP, MainFlashPage, PAGE_SIZE, SHIM_VECTORS_LEN};
     use lcm_protocol::update::{
         BL_BASE, BL_SIZE, BL_SLOT_A_MAGIC, BOOTLOADER_PAGES_U8, PageIndex, SHIM_MARKER,
@@ -76,10 +77,7 @@ mod target {
 
     #[inline(never)]
     fn page_matches(page: MainFlashPage, expected: &[u8; PAGE_SIZE]) -> bool {
-        // SAFETY: `page` is a validated 128-byte-aligned main flash page.
-        let current = unsafe {
-            &*core::ptr::without_provenance::<[u8; PAGE_SIZE]>(mmio::addr_to_usize(page.address()))
-        };
+        let current = flash::page_bytes(page);
         let mut i = 0usize;
         while i < PAGE_SIZE {
             if current[i] != expected[i] {
@@ -114,16 +112,14 @@ mod target {
 
     #[inline(never)]
     fn slot_a_flash() -> &'static [u8; BL_SIZE] {
-        // SAFETY: `BL_BASE..BL_BASE + BL_SIZE` is contiguous main flash.
-        unsafe { &*core::ptr::without_provenance::<[u8; BL_SIZE]>(mmio::addr_to_usize(BL_BASE)) }
+        flash::main_flash::<BL_BASE, BL_SIZE>()
     }
 
     fn migrate_main() -> ! {
         system::disable_interrupts();
         Watchdog::pet();
         // Keep PA2 power latch asserted (BSRR works even when GPIOA is locked).
-        // SAFETY: GPIOA clock is enabled and PA2 is Output HIGH from PVSTG003.
-        unsafe { mmio::write(GPIOA_BASE + GPIO_BSRR, PA2_BIT) };
+        gpio::set_pins::<GPIOA_BASE, PA2_BIT>();
 
         // Abort safely BEFORE touching any flash if inputs or WRPR fail checks.
         if !verify_embedded_shim()

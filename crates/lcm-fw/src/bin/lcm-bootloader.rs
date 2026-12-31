@@ -31,10 +31,9 @@ mod target {
     use hk32f030m::regs::{
         AlternateFunction, BaudDivider, FLASH_CTRL_BASE, GPIO_AFRL, GPIO_LCKR, GPIO_LCKR_ALL_PINS,
         GPIO_LCKR_LOCK_KEY, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE,
-        GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, IWDG_BASE, IWDG_KEY_RELOAD, IWDG_KEY_START,
-        IWDG_KEY_UNLOCK, IWDG_KR, IWDG_SR_ADDR, OutputSpeed, OutputType, Pin, PinMode, PortConfig,
+        GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, OutputSpeed, OutputType, Pin, PinMode, PortConfig,
         Pull, RCC_BASE, RegisterUpdate, SysTickReload, USART1_BASE, flash as flash_regs,
-        is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrl, iwdg, rcc, usart1,
+        is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrl, rcc, usart1,
     };
     use lcm_fw::board::{PowerButton, StatusLed, TX_TIMEOUT_MS};
     use lcm_fw::signal::{ActiveInput, ActiveOutput};
@@ -505,7 +504,10 @@ mod target {
         fn read_word<const BYTE_OFF: usize>(&self) -> u32 {
             const {
                 assert!(BYTE_OFF.is_multiple_of(4));
-                assert!(BYTE_OFF >= 4 && BYTE_OFF + 4 <= core::mem::size_of::<Self>());
+                assert!(
+                    BYTE_OFF >= 4
+                        && BYTE_OFF + 4 <= core::mem::offset_of!(Self, buf) + RESPONSE_LEN
+                );
             }
             // SAFETY: `BYTE_OFF` is 4-byte aligned and within `Self`.
             unsafe {
@@ -522,7 +524,10 @@ mod target {
         fn write_word<const BYTE_OFF: usize>(&mut self, val: u32) {
             const {
                 assert!(BYTE_OFF.is_multiple_of(4));
-                assert!(BYTE_OFF >= 4 && BYTE_OFF + 4 <= core::mem::size_of::<Self>());
+                assert!(
+                    BYTE_OFF >= 4
+                        && BYTE_OFF + 4 <= core::mem::offset_of!(Self, buf) + RESPONSE_LEN
+                );
             }
             // SAFETY: `BYTE_OFF` is 4-byte aligned and within `Self`.
             unsafe {
@@ -601,10 +606,7 @@ mod target {
         }
         let entry_pc = read_u32_le::<FIELDS_LEN, 20>(fields);
         if check_body {
-            // SAFETY: `base == APP_BASE` points to the contiguous `APP_BODY_SIZE` flash body.
-            let body = unsafe {
-                &*core::ptr::without_provenance::<[u8; APP_BODY_SIZE]>(mmio::addr_to_usize(base))
-            };
+            let body = flash::main_flash::<APP_BASE, APP_BODY_SIZE>();
             // `PVAPP004` manifest CRC-16 below covers the entire body; `lcm-shim` verifies
             // `FWB2`'s header FNV-1a on Slot B fallback, so only check header/entry bounds here.
             let w0 = read_u32_le::<APP_BODY_SIZE, 0>(body);
@@ -706,23 +708,7 @@ mod target {
         rx[15] = 3;
 
         // Bound the RX drain so a permanently faulted RX line cannot hang bootloader.
-        let mut drain = MAX_DRAIN_POLLS;
-        // SAFETY: `uart` proves `USART1` is clocked and enabled; `ICR` is write-1-to-clear.
-        unsafe {
-            loop {
-                if (mmio::read(USART1_BASE + usart1::ISR) & (usart1::ISR_ERRORS | usart1::ISR_RXNE))
-                    == 0
-                {
-                    break;
-                }
-                mmio::write(USART1_BASE + usart1::ICR, usart1::ISR_ERRORS);
-                let _ = mmio::read(USART1_BASE + usart1::RDR);
-                drain -= 1;
-                if drain == 0 {
-                    break;
-                }
-            }
-        }
+        uart.drain_rx(MAX_DRAIN_POLLS);
 
         let mut timeout = TX_TIMEOUT_MS + 2;
         let mut tx = 0usize;
@@ -786,10 +772,7 @@ mod target {
         let mut elapsed = 0u32;
         let mut miss = 0u32;
         while elapsed < limit {
-            // SAFETY: `GPIOC_IDR` is a readable GPIO input register initialized before entry.
-            if (unsafe { mmio::read(GPIOC_BASE + hk32f030m::regs::GPIO_IDR) } & BUTTON_BIT)
-                == want_high_bit
-            {
+            if (gpio::read_idr::<GPIOC_BASE>() & BUTTON_BIT) == want_high_bit {
                 miss = 0;
                 elapsed += 1;
             } else {
@@ -950,6 +933,8 @@ mod target {
                 let _ = mmio::read(lckr);
                 mmio::read(lckr)
             };
+            // Only require confirmation on ports A and B; HK32F030M's vendor driver
+            // (`GPIO_PinLockConfig`) does not guarantee `GPIOx_LCKR` lock readback on C/D.
             if idx < 2 && (r2 & locked_val) != locked_val {
                 return false;
             }
@@ -1031,22 +1016,10 @@ mod target {
         if let Some(entry_pc) = maintenance(&ramcode, &periph.uart1, &periph.tick, reset_flags)
             && lock_ports()
         {
-            // SAFETY: arm software IWDG (~3.0 s: Div256 + 1335) before booting app;
-            // follows RM §§16.2.1/16.3.4 (start -> unlock -> PR/RLR -> wait SR -> reload).
-            unsafe {
-                const {
-                    assert!(IWDG_KEY_UNLOCK == IWDG_KEY_RELOAD >> 1);
-                }
-                let reload = IWDG_KEY_RELOAD;
-                mmio::write(IWDG_KR, IWDG_KEY_START);
-                mmio::write(IWDG_KR, reload >> 1);
-                mmio::write(IWDG_BASE + iwdg::PR, IwdgPrescaler::Div256.raw());
-                mmio::write(IWDG_BASE + iwdg::RLR, IWDG_RELOAD_3S.raw());
-                while mmio::read(IWDG_SR_ADDR) & (iwdg::SR_PVU | iwdg::SR_RVU) != 0 {}
-                mmio::write(IWDG_KR, reload);
-                // verify_flash_app validated `entry_pc`; GPIO is locked and IRQs remain disabled.
-                system::jump_with_msp(hk32f030m::INITIAL_MSP, entry_pc)
-            }
+            // Arm software IWDG (~3.0 s: Div256 + 1335) before booting app, then jump.
+            Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
+            // SAFETY: verify_flash_app validated `entry_pc`; GPIO is locked and IRQs remain disabled.
+            unsafe { system::jump_with_msp(hk32f030m::INITIAL_MSP, entry_pc) }
         }
         power_off();
     }

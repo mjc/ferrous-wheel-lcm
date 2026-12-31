@@ -1,7 +1,7 @@
 //! HK32F030M `embedded-hal` 1.0 GPIO pin types (`Input`, `Output`) and the
 //! bulk set and reset helpers, which guard against protected SWD pins.
 
-use super::mmio::write;
+use super::mmio::{read, write};
 use crate::regs::{GPIO_BRR, GPIO_BSRR, GPIO_IDR, Pin, is_valid_gpio_port};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
@@ -139,4 +139,16 @@ pub fn reset_pins<const PORT: u32, const MASK: u32>() {
     }
     // SAFETY: `PORT` and SWD safety are validated at compile time.
     unsafe { write(PORT + GPIO_BRR, MASK) };
+}
+
+/// Read the raw input data register (`GPIOx_IDR`) for a compile-time validated GPIO port.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+#[must_use]
+pub fn read_idr<const PORT: u32>() -> u32 {
+    const {
+        assert!(is_valid_gpio_port(PORT), "invalid HK32F030M GPIO port base");
+    }
+    // SAFETY: `PORT + GPIO_IDR` is a compile-time validated read-only GPIO register.
+    unsafe { read(PORT + GPIO_IDR) }
 }

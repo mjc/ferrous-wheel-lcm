@@ -73,7 +73,7 @@ pub fn opaque_fn2<A, B, R>(f: unsafe extern "C" fn(A, B) -> R) -> unsafe extern 
 /// # Safety
 ///
 /// - `entry_pc` must be a valid odd Thumb address inside main flash.
-/// - Interrupts must be masked and `SP` must already point to a valid stack.
+/// - No interrupts may be enabled and `SP` must already point to a valid stack.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 pub unsafe fn branch_entry(entry_pc: u32) -> ! {

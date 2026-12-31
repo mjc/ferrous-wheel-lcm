@@ -8,6 +8,10 @@
 //! apps never link `.ramcode` or `FLASH_CTRL` constants.
 
 use super::mmio::read;
+#[cfg(target_pointer_width = "32")]
+use crate::MainFlashPage;
+#[cfg(target_pointer_width = "32")]
+use crate::memory::{FLASH_BASE, FLASH_SIZE, PAGE_SIZE};
 use crate::regs::FLASH_WRPR_ADDR;
 
 /// Zero-sized proof that `.ramcode` has been copied from ROM into executable
@@ -41,6 +45,39 @@ pub fn wrpr() -> u32 {
     unsafe { read(FLASH_WRPR_ADDR) }
 }
 
+/// Borrow a validated 128-byte main-flash page as `&[u8; PAGE_SIZE]`.
+#[cfg(target_pointer_width = "32")]
+#[inline]
+#[must_use]
+pub fn page_bytes(page: MainFlashPage) -> &'static [u8; PAGE_SIZE] {
+    // SAFETY: `page` guarantees a 128-byte-aligned page inside contiguous main flash.
+    unsafe {
+        &*core::ptr::without_provenance::<[u8; PAGE_SIZE]>(super::mmio::addr_to_usize(
+            page.address(),
+        ))
+    }
+}
+
+/// Borrow a compile-time bounds-checked main-flash region `[BASE, BASE + N)` as `&[u8; N]`.
+#[cfg(target_pointer_width = "32")]
+#[allow(clippy::inline_always)]
+#[inline(always)]
+#[must_use]
+pub fn main_flash<const BASE: u32, const N: usize>() -> &'static [u8; N] {
+    const {
+        let flash_size_u32 = u32::from_ne_bytes(FLASH_SIZE.to_ne_bytes());
+        let n_u32 = u32::from_ne_bytes(N.to_ne_bytes());
+        assert!(BASE >= FLASH_BASE, "region starts before main flash");
+        assert!(N <= FLASH_SIZE, "region larger than main flash");
+        assert!(
+            BASE - FLASH_BASE <= flash_size_u32 - n_u32,
+            "region extends past main flash"
+        );
+    }
+    // SAFETY: `BASE..BASE + N` is verified at compile time to lie inside main flash.
+    unsafe { &*core::ptr::without_provenance::<[u8; N]>(super::mmio::addr_to_usize(BASE)) }
+}
+
 /// Copy `.ramcode` from ROM into executable SRAM (`SRAM_BASE`, 256 B max as asserted
 /// by the linker scripts) and synchronize instruction pipelines via `DSB` + `ISB`.
 ///
@@ -48,6 +85,9 @@ pub fn wrpr() -> u32 {
 ///
 /// Must be called once at reset when the linker script defines `ram_source` and
 /// reserves the first 256 bytes of SRAM (`0x2000_0000..0x2000_0100`) for `.ramcode`.
+/// Reads a fixed 256 bytes starting at `ram_source`, so the linker must also place
+/// at least 256 readable flash bytes at and after `ram_source` (true for every
+/// bootloader/updater/migrator image).
 #[must_use]
 pub unsafe fn copy_ramcode() -> RamcodeReady {
     unsafe extern "C" {
@@ -136,7 +176,7 @@ macro_rules! flash_ramcode {
                 // cleanly into the intact bootloader. After erase starts, keep petting
                 // IWDG from SRAM so a wedged controller never resets into a torn page.
                 #[inline(always)]
-                unsafe fn wait_idle_pre_erase() -> u32 {
+                fn wait_idle_pre_erase() -> u32 {
                     loop {
                         // SAFETY: polling `FLASH_SR.BSY` from SRAM while flash may be busy.
                         let sr = unsafe { read(SR) };
@@ -147,7 +187,7 @@ macro_rules! flash_ramcode {
                 }
 
                 #[inline(always)]
-                unsafe fn wait_idle_post_erase() -> u32 {
+                fn wait_idle_post_erase() -> u32 {
                     let mut polls: u32 = 0;
                     loop {
                         // SAFETY: polling `FLASH_SR.BSY` and reloading `IWDG_KR` from SRAM.

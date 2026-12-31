@@ -19,9 +19,8 @@ mod target {
     };
     use hk32f030m::memory::HSI_TRIM_ADDR;
     use hk32f030m::regs::{
-        AhbClocks, FLASH_CTRL_BASE, GPIO_BSRR, GPIO_MODER, GPIOA_BASE, IWDG_BASE, IWDG_KEY_RELOAD,
-        IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_KR, IWDG_SR_ADDR, Pin, PinMode, RCC_BASE,
-        flash as flash_regs, iwdg, rcc,
+        AhbClocks, FLASH_CTRL_BASE, GPIO_BSRR, GPIO_MODER, GPIOA_BASE, Pin, PinMode, RCC_BASE,
+        flash as flash_regs, rcc,
     };
     use hk32f030m::{MainFlashPage, PAGE_SIZE};
     use lcm_protocol::update::{
@@ -51,8 +50,7 @@ mod target {
 
     #[inline(never)]
     fn slot_a_flash() -> &'static [u8; BL_SIZE] {
-        // SAFETY: `BL_BASE..BL_BASE + BL_SIZE` is contiguous main flash (`0x0800_0100..0x0800_0800`).
-        unsafe { &*core::ptr::without_provenance::<[u8; BL_SIZE]>(mmio::addr_to_usize(BL_BASE)) }
+        flash::main_flash::<BL_BASE, BL_SIZE>()
     }
 
     #[inline(never)]
@@ -67,12 +65,7 @@ mod target {
 
     #[inline(never)]
     fn page_matches(flash_page: MainFlashPage, expected: &[u8; PAGE_SIZE]) -> bool {
-        // SAFETY: `flash_page` is a validated 128-byte-aligned main flash page.
-        let current = unsafe {
-            &*core::ptr::without_provenance::<[u8; PAGE_SIZE]>(mmio::addr_to_usize(
-                flash_page.address(),
-            ))
-        };
+        let current = flash::page_bytes(flash_page);
         let mut i = 0usize;
         while i < PAGE_SIZE {
             if current[i] != expected[i] {
@@ -156,12 +149,7 @@ mod target {
             }
             // Arm software IWDG (~3 s) on every updater boot (including warm resets
             // where `lcm-shim` already set PA2 to output) so halt() cannot wedge PA2 ON.
-            mmio::write(IWDG_KR, IWDG_KEY_START);
-            mmio::write(IWDG_KR, IWDG_KEY_UNLOCK);
-            mmio::write(IWDG_BASE + iwdg::PR, IwdgPrescaler::Div256.raw());
-            mmio::write(IWDG_BASE + iwdg::RLR, IWDG_RELOAD_3S.raw());
-            while mmio::read(IWDG_SR_ADDR) & (iwdg::SR_PVU | iwdg::SR_RVU) != 0 {}
-            mmio::write(IWDG_KR, IWDG_KEY_RELOAD);
+            Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
         }
     }
 
