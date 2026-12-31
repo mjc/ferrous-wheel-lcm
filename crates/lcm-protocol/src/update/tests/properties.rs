@@ -281,7 +281,7 @@ proptest! {
         let installed = installed_raw.map(|v| ImageVersion::try_new(v).unwrap());
         let new_ver = ImageVersion::try_new(new_raw).unwrap();
         let image = package_app(new_ver, &build_valid_body(len, reset_half, seed)).unwrap();
-        let sender = Sender::new(image).unwrap();
+        let sender = Sender::new(&image).unwrap();
         let mut flash = Flash {
             bytes: [0xff; APP_SLOT_SIZE],
             fail_at: None,
@@ -363,7 +363,7 @@ proptest! {
         let new_ver = ImageVersion::try_new(new_raw).unwrap();
         let old = package_app(old_ver, &build_valid_body(len, reset_half, seed)).unwrap();
         let new = package_app(new_ver, &build_valid_body(len, reset_half.wrapping_add(1), seed.wrapping_add(7))).unwrap();
-        let sender = Sender::new(new).unwrap();
+        let sender = Sender::new(&new).unwrap();
         let mut flash = Flash {
             bytes: old,
             fail_at: Some(fail_at),

@@ -9,6 +9,7 @@ use lcm_protocol::update::{
     SHIM_SIZE, SLOT_B_BASE,
 };
 use std::{
+    borrow::Cow,
     env, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -31,10 +32,10 @@ fn firmware_llvm_args() -> impl Iterator<Item = &'static str> {
 // separate display label, so existing custom image numbers stay unambiguous.
 const V0_0_2_IMAGE_ID: u32 = 2;
 
-pub(super) fn image_tag(version: ImageVersion) -> String {
+pub(super) fn image_tag(version: ImageVersion) -> Cow<'static, str> {
     match version.get() {
-        V0_0_2_IMAGE_ID => "v0.0.2".to_owned(),
-        id => format!("v{id}"),
+        V0_0_2_IMAGE_ID => Cow::Borrowed("v0.0.2"),
+        id => Cow::Owned(format!("v{id}")),
     }
 }
 

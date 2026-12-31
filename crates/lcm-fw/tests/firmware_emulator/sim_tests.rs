@@ -71,7 +71,7 @@ impl Storage for SimFlash {
     }
 }
 
-fn response(sender: &Sender, transfer: &Installer) -> [u8; 144] {
+fn response(sender: &Sender<'_>, transfer: &Installer) -> [u8; 144] {
     let mut req = [0; 16];
     transfer.request_into(&mut req);
     let mut r = [0; 144];
@@ -80,7 +80,7 @@ fn response(sender: &Sender, transfer: &Installer) -> [u8; 144] {
 }
 
 fn install(flash: &mut SimFlash, src: &[u8; APP_SLOT_SIZE]) -> InstallStep {
-    let sender = Sender::new(*src).unwrap();
+    let sender = Sender::new(src).unwrap();
     let mut transfer = Installer::new(verify_app(&flash.slot));
     let mut r = response(&sender, &transfer);
     let mut step = transfer.accept_in_place(flash, &mut r);

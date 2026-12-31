@@ -48,9 +48,7 @@ impl CapturedFrame {
         else {
             return false;
         };
-        for (slot, &byte) in dst.iter_mut().zip(frame) {
-            *slot = byte;
-        }
+        dst.copy_from_slice(frame);
         self.len = len_u8;
         true
     }
@@ -178,6 +176,8 @@ impl BridgeState {
             self.ms_since_frame_rx = 0;
             return TxAction::None;
         }
+        // Parse the recorded copy so `self.parser`'s mutable borrow ends before
+        // accessing `self.update` and `self.settings` below.
         let Some(payload) = vesc_protocol::parse_short_frame(self.last_frame.as_slice()) else {
             self.last_frame_kind = FrameKind::None;
             self.ms_since_frame_rx = 0;

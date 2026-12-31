@@ -22,7 +22,10 @@ pub use bootloader::{
     FNV1A_PRIME, bootloader_fnv1a, fnv1a_update, is_slot_b_header, seal_bl_image, verify_bl_slot,
 };
 #[cfg(not(target_os = "none"))]
-pub use host::{Sender, UpdateError, package_app, package_app_with_entry};
+pub use host::{
+    Sender, UpdateError, package_app, package_app_into, package_app_with_entry,
+    package_app_with_entry_into,
+};
 pub use layout::{
     APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET, APP_MARKER, APP_MARKER_LEN,
     APP_PAGES_U8, APP_SLOT_SIZE, APP_WRITABLE_MASK, BL_BASE, BL_HEADER_LEN, BL_PAGES_U8, BL_SIZE,

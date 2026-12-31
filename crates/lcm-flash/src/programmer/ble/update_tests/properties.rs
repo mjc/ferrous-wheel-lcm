@@ -76,15 +76,23 @@ proptest! {
     }
 
     #[test]
-    fn classify_app_data_reply_matches_opcode_prefix(
+    fn classify_ack_reply_matches_opcode_prefix(
         expected in any::<u8>(),
+        status in any::<u8>(),
         reply in proptest::collection::vec(any::<u8>(), 0..=64),
     ) {
-        let actual = classify_app_data_reply(expected, &reply);
-        if reply.first().copied() == Some(expected) {
-            prop_assert_eq!(actual, AppDataReply::Match(reply));
-        } else {
+        let expected_frame = [expected, status];
+        let actual = classify_ack_reply(expected, expected_frame, &reply);
+        if reply.first().copied() != Some(expected) {
             prop_assert_eq!(actual, AppDataReply::Ignore);
+        } else if reply.as_slice() == expected_frame {
+            prop_assert_eq!(actual, AppDataReply::Match(Ok(())));
+        } else {
+            let AppDataReply::Match(Err(mismatch)) = actual else {
+                prop_assert!(false, "matching opcode should retain rejected ACK bytes");
+                return Ok(());
+            };
+            prop_assert_eq!(mismatch.as_slice(), reply.as_slice());
         }
     }
 }

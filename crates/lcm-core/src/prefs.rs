@@ -368,28 +368,30 @@ impl Preferences {
     /// Encode this record into the fixed-size EEPROM wire representation.
     #[must_use]
     pub fn encode(&self) -> [u8; PREFS_BYTES] {
-        let mut record = [
-            MAGIC[0],
-            MAGIC[1],
-            VERSION,
-            self.flags,
-            self.headlight_preset.id(),
-            self.headlight_brightness.get(),
-            self.status_brightness.get(),
-            self.personal_color_hue,
-            self.duty_alert_pct.get(),
-            self.animations[0].id(),
-            self.animations[1].id(),
-            self.animations[2].id(),
-            self.animations[3].id(),
-            self.animations[4].id(),
-            0,
-            0,
-        ];
-        let [crc_hi, crc_lo] = crc16(&record[..PREFS_BYTES - 2]).to_be_bytes();
-        record[14] = crc_hi;
-        record[15] = crc_lo;
+        let mut record = [0u8; PREFS_BYTES];
+        self.encode_into(&mut record);
         record
+    }
+
+    /// Encode this record directly into the fixed-size EEPROM wire representation.
+    pub fn encode_into(&self, out: &mut [u8; PREFS_BYTES]) {
+        out[0] = MAGIC[0];
+        out[1] = MAGIC[1];
+        out[2] = VERSION;
+        out[3] = self.flags;
+        out[4] = self.headlight_preset.id();
+        out[5] = self.headlight_brightness.get();
+        out[6] = self.status_brightness.get();
+        out[7] = self.personal_color_hue;
+        out[8] = self.duty_alert_pct.get();
+        out[9] = self.animations[0].id();
+        out[10] = self.animations[1].id();
+        out[11] = self.animations[2].id();
+        out[12] = self.animations[3].id();
+        out[13] = self.animations[4].id();
+        let [crc_hi, crc_lo] = crc16(&out[..PREFS_BYTES - 2]).to_be_bytes();
+        out[14] = crc_hi;
+        out[15] = crc_lo;
     }
 
     /// Decode a record into `self`, leaving `self` untouched on failure.

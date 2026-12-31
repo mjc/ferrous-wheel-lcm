@@ -115,11 +115,14 @@ pub fn reset(target: &DeviceTarget) -> Result<()> {
     eprintln!("Connecting to VESC device {target:?}...");
     let mut session = open_vesc_session(target)
         .map_err(|err| anyhow::anyhow!("connect VESC device {target:?}: {err}"))?;
-    let ack = exchange(&mut session, &[CMD_UPDATE_RESET]).context("CMD_UPDATE_RESET")?;
-    ensure!(
-        ack == [CMD_UPDATE_RESET, 0],
-        "bridge rejected CMD_UPDATE_RESET: {ack:02x?}"
-    );
+    if let Err(mismatch) = exchange_ack(&mut session, &[CMD_UPDATE_RESET], [CMD_UPDATE_RESET, 0])
+        .context("CMD_UPDATE_RESET")?
+    {
+        bail!(
+            "bridge rejected CMD_UPDATE_RESET: {:02x?}",
+            mismatch.as_slice()
+        );
+    }
     Ok(())
 }
 
@@ -138,11 +141,14 @@ pub fn update(
     eprintln!("Connecting to VESC device {target:?}...");
     let mut session = open_vesc_session(target)
         .map_err(|err| anyhow::anyhow!("connect VESC device {target:?}: {err}"))?;
-    let ack = exchange(&mut session, &[CMD_UPDATE_BEGIN]).context("CMD_UPDATE_BEGIN")?;
-    ensure!(
-        ack == [CMD_UPDATE_BEGIN, 0],
-        "bridge rejected CMD_UPDATE_BEGIN: {ack:02x?}"
-    );
+    if let Err(mismatch) = exchange_ack(&mut session, &[CMD_UPDATE_BEGIN], [CMD_UPDATE_BEGIN, 0])
+        .context("CMD_UPDATE_BEGIN")?
+    {
+        bail!(
+            "bridge rejected CMD_UPDATE_BEGIN: {:02x?}",
+            mismatch.as_slice()
+        );
+    }
     let (pages, remainder) = image.as_chunks::<PAGE_SIZE>();
     ensure!(
         remainder.is_empty() && pages.len() == usize::from(update::APP_PAGES_U8),
@@ -154,26 +160,29 @@ pub fn update(
             .and_then(update::PageIndex::try_new)
             .context("bootloader page index out of range")?;
         let command = update_page_command(page_idx, bytes);
-        let ack =
-            exchange(&mut session, &command).with_context(|| format!("CMD_UPDATE_PAGE {page}"))?;
-        ensure!(
-            ack == [CMD_UPDATE_PAGE, command[1]],
-            "bridge rejected app page {page}: {ack:02x?}"
-        );
+        if let Err(mismatch) = exchange_ack(&mut session, &command, [CMD_UPDATE_PAGE, command[1]])
+            .with_context(|| format!("CMD_UPDATE_PAGE {page}"))?
+        {
+            bail!(
+                "bridge rejected app page {page}: {:02x?}",
+                mismatch.as_slice()
+            );
+        }
     }
     let arm = update_arm_command(image);
-    let ack = exchange(&mut session, &arm).context("CMD_UPDATE_ARM")?;
-    ensure!(
-        ack == [CMD_UPDATE_ARM, 0],
-        "bridge rejected CMD_UPDATE_ARM: {ack:02x?}"
-    );
+    if let Err(mismatch) =
+        exchange_ack(&mut session, &arm, [CMD_UPDATE_ARM, 0]).context("CMD_UPDATE_ARM")?
+    {
+        bail!(
+            "bridge rejected CMD_UPDATE_ARM: {:02x?}",
+            mismatch.as_slice()
+        );
+    }
     let mut reboot_attempts = 0u8;
     let mut last_enter_ota: Option<Instant> = None;
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
-        let status = BridgeStatus::parse(
-            &exchange(&mut session, &[CMD_UPDATE_STATUS]).context("CMD_UPDATE_STATUS")?,
-        )?;
+        let status = exchange_status(&mut session).context("CMD_UPDATE_STATUS")?;
         let enter_ready =
             last_enter_ota.is_none_or(|sent| sent.elapsed() >= Duration::from_millis(1_500));
         if trigger_reboot
@@ -182,15 +191,22 @@ pub fn update(
             && reboot_attempts < 6
             && enter_ready
         {
-            match exchange(&mut session, &[CMD_UPDATE_ENTER_OTA]) {
-                Ok(ack) if ack == [CMD_UPDATE_ENTER_OTA, 0] => {
+            match exchange_ack(
+                &mut session,
+                &[CMD_UPDATE_ENTER_OTA],
+                [CMD_UPDATE_ENTER_OTA, 0],
+            ) {
+                Ok(Ok(())) => {
                     eprintln!(
                         "Queued bootloader recovery trigger ({}/6)...",
                         reboot_attempts + 1
                     );
                 }
-                Ok(ack) => {
-                    eprintln!("Bridge rejected CMD_UPDATE_ENTER_OTA: {ack:02x?}");
+                Ok(Err(mismatch)) => {
+                    eprintln!(
+                        "Bridge rejected CMD_UPDATE_ENTER_OTA: {:02x?}",
+                        mismatch.as_slice()
+                    );
                 }
                 Err(err) => {
                     eprintln!("CMD_UPDATE_ENTER_OTA exchange failed: {err}");
@@ -227,28 +243,76 @@ pub fn update(
     bail!("timed out waiting for bootloader CONFIRM over BLE")
 }
 
-fn classify_app_data_reply(expected_opcode: u8, reply: &[u8]) -> AppDataReply<Vec<u8>, Infallible> {
-    if reply.first().copied() == Some(expected_opcode) {
-        AppDataReply::Match(reply.to_vec())
-    } else {
-        AppDataReply::Ignore
-    }
-}
-
-fn exchange(session: &mut VescSession, payload: &[u8]) -> Result<Vec<u8>> {
-    let expected_opcode = payload
-        .first()
-        .copied()
-        .context("BLE app-data request payload must not be empty")?;
-    match session.app_data_exchange_with(payload, Duration::from_secs(3), |reply| {
-        classify_app_data_reply(expected_opcode, reply)
-    }) {
-        Ok(bytes) => Ok(bytes),
+fn exchange_with<T>(
+    session: &mut VescSession,
+    payload: &[u8],
+    classify: impl FnMut(&[u8]) -> AppDataReply<T, Infallible>,
+) -> Result<T> {
+    match session.app_data_exchange_with(payload, Duration::from_secs(3), classify) {
+        Ok(reply) => Ok(reply),
         Err(AppDataExchangeError::Client(err)) => {
             Err(anyhow::anyhow!("BLE app-data exchange failed: {err}"))
         }
         Err(AppDataExchangeError::Rejected(never)) => match never {},
     }
+}
+
+const MAX_SHORT_APP_DATA_REPLY_LEN: usize = 255;
+
+#[derive(Debug, PartialEq, Eq)]
+struct AckMismatch {
+    len: usize,
+    bytes: [u8; MAX_SHORT_APP_DATA_REPLY_LEN],
+}
+
+impl AckMismatch {
+    fn from_reply(reply: &[u8]) -> Self {
+        let len = reply.len().min(MAX_SHORT_APP_DATA_REPLY_LEN);
+        let mut bytes = [0; MAX_SHORT_APP_DATA_REPLY_LEN];
+        bytes[..len].copy_from_slice(&reply[..len]);
+        Self { len, bytes }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+fn exchange_ack(
+    session: &mut VescSession,
+    payload: &[u8],
+    expected: [u8; 2],
+) -> Result<std::result::Result<(), AckMismatch>> {
+    let expected_opcode = payload
+        .first()
+        .copied()
+        .context("BLE app-data request payload must not be empty")?;
+    exchange_with(session, payload, |reply| {
+        classify_ack_reply(expected_opcode, expected, reply)
+    })
+}
+
+fn classify_ack_reply(
+    expected_opcode: u8,
+    expected: [u8; 2],
+    reply: &[u8],
+) -> AppDataReply<std::result::Result<(), AckMismatch>, Infallible> {
+    match reply.first().copied() {
+        Some(opcode) if opcode != expected_opcode => AppDataReply::Ignore,
+        None => AppDataReply::Ignore,
+        Some(_) if reply == expected => AppDataReply::Match(Ok(())),
+        Some(_) => AppDataReply::Match(Err(AckMismatch::from_reply(reply))),
+    }
+}
+
+fn exchange_status(session: &mut VescSession) -> Result<BridgeStatus> {
+    exchange_with(session, &[CMD_UPDATE_STATUS], |reply| {
+        if reply.first().copied() != Some(CMD_UPDATE_STATUS) {
+            AppDataReply::Ignore
+        } else {
+            AppDataReply::Match(BridgeStatus::parse(reply))
+        }
+    })?
 }
 
 #[cfg(test)]
@@ -294,21 +358,37 @@ mod update_tests {
     }
 
     #[test]
-    fn app_data_reply_classifier_ignores_unmatched_opcodes_and_empty_frames() {
+    fn ack_classifier_ignores_unmatched_frames_and_keeps_rejected_bytes() {
         assert_eq!(
-            classify_app_data_reply(CMD_UPDATE_STATUS, &[]),
+            classify_ack_reply(CMD_UPDATE_STATUS, [CMD_UPDATE_STATUS, 0], &[]),
             AppDataReply::Ignore
         );
         // Unrelated app-data traffic (e.g., Refloat notifications) with a different opcode byte.
         assert_eq!(
-            classify_app_data_reply(CMD_UPDATE_STATUS, &[0x65, 0x01, 0x02]),
+            classify_ack_reply(
+                CMD_UPDATE_STATUS,
+                [CMD_UPDATE_STATUS, 0],
+                &[0x65, 0x01, 0x02]
+            ),
             AppDataReply::Ignore
         );
-        let reply = [CMD_UPDATE_STATUS, 2, 17, 9];
-        assert_eq!(
-            classify_app_data_reply(CMD_UPDATE_STATUS, &reply),
-            AppDataReply::Match(reply.to_vec())
+        assert!(matches!(
+            classify_ack_reply(
+                CMD_UPDATE_STATUS,
+                [CMD_UPDATE_STATUS, 0],
+                &[CMD_UPDATE_STATUS, 0]
+            ),
+            AppDataReply::Match(Ok(()))
+        ));
+        let mismatch = classify_ack_reply(
+            CMD_UPDATE_STATUS,
+            [CMD_UPDATE_STATUS, 0],
+            &[CMD_UPDATE_STATUS, 2, 17, 9],
         );
+        let AppDataReply::Match(Err(mismatch)) = mismatch else {
+            panic!("matching opcode should retain rejected ACK bytes");
+        };
+        assert_eq!(mismatch.as_slice(), &[CMD_UPDATE_STATUS, 2, 17, 9]);
     }
 
     #[cfg(not(target_arch = "arm"))]

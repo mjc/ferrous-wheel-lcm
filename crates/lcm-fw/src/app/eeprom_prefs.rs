@@ -141,7 +141,8 @@ impl PrefsStore {
     }
 
     fn write_copies<P: Platform>(&mut self, platform: &mut P) -> Result<(), P::WriteError> {
-        let raw = self.prefs.encode();
+        let mut raw = [0u8; PREFS_BYTES];
+        self.prefs.encode_into(&mut raw);
         let (first, second) = if self.primary_first {
             (PRIMARY, BACKUP)
         } else {
