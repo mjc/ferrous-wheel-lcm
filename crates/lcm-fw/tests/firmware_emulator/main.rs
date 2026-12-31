@@ -186,6 +186,59 @@ fn compile_one(
     bin
 }
 
+fn build_migrator_legacy_slot(bins: &FirmwareBinaries) -> [u8; 13_824] {
+    let root = target_root();
+    let cache =
+        target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref()).join("lcm-shim-emu-cache");
+    let release = cache.join("thumbv6m-none-eabi/release");
+    fs::create_dir_all(&release).expect("create migrator release dir");
+    let shim_path = release.join("lcm-shim.bin");
+    let bl_path = release.join("lcm-bootloader.bin");
+    fs::write(&shim_path, &bins.shim).expect("write shim for migrator");
+    fs::write(&bl_path, &bins.bootloader).expect("write bootloader for migrator");
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(&root)
+        .args([
+            "rustc",
+            "--locked",
+            "-p",
+            "lcm-fw",
+            "--target",
+            "thumbv6m-none-eabi",
+            "--release",
+            "--bin",
+            "lcm-shim-migrator",
+            "--features",
+            "shim-migrator",
+            "--target-dir",
+        ])
+        .arg(&cache)
+        .arg("--")
+        .args(firmware_llvm_args())
+        .env("LCM_SHIM_IMAGE_PATH", &shim_path)
+        .env("LCM_BL_IMAGE_PATH", &bl_path);
+    let status = cmd.status().expect("build lcm-shim-migrator");
+    assert!(status.success(), "failed to build lcm-shim-migrator");
+    let elf = release.join("lcm-shim-migrator");
+    let bin = release.join("lcm-shim-migrator.bin");
+    let status = Command::new("arm-none-eabi-objcopy")
+        .args(["-O", "binary"])
+        .arg(&elf)
+        .arg(&bin)
+        .status()
+        .expect("objcopy lcm-shim-migrator");
+    assert!(status.success(), "objcopy failed for lcm-shim-migrator");
+    let raw = fs::read(&bin).expect("read migrator bin");
+    assert!(
+        raw.len() <= 13_696,
+        "migrator ({} B) exceeds legacy 13,696 B body",
+        raw.len()
+    );
+    let mut slot = [0xffu8; 13_824];
+    slot[..raw.len()].copy_from_slice(&raw);
+    slot
+}
+
 fn compile_firmware(cache_name: &str) -> FirmwareBinaries {
     let root = target_root();
     let cache = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref()).join(cache_name);

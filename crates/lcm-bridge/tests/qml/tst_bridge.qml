@@ -145,6 +145,47 @@ TestCase {
         verify(ui.writeConfirmed)
         compare(ui.lastCommit, "v19")
     }
+    function slotBImage(blLen, entryOff) {
+        var file = new Uint8Array(14336)
+        file.fill(0xff)
+        var view = new DataView(file.buffer)
+        var base = 0x08000800
+        var manifest = 14208
+        var magic = "FWB2"
+        for (var i = 0; i < 4; i++) file[i] = magic.charCodeAt(i)
+        var entry = base + entryOff + 1
+        view.setUint32(4, entry, true)
+        view.setUint16(8, blLen, true)
+        file[10] = 1
+        file[11] = 16
+        file[16] = 0xfe
+        file[17] = 0xe7
+        var h = 0x811c9dc5
+        for (var j = 0; j < blLen; j++) {
+            if (j === 12) j = 16
+            if (j >= blLen) break
+            h = Math.imul((h ^ file[j]) >>> 0, 0x01000193) >>> 0
+        }
+        view.setUint32(12, h, true)
+        var m = "PVAPP004"
+        for (var k = 0; k < 8; k++) file[manifest + k] = m.charCodeAt(k)
+        view.setUint32(manifest + 8, base, true)
+        view.setUint32(manifest + 12, 99, true)
+        view.setUint32(manifest + 16, 32, true)
+        view.setUint32(manifest + 20, entry, true)
+        var sum = ui.crc(file, manifest, manifest + 24, 0)
+        sum = ui.crc(file, 0, manifest, sum)
+        view.setUint16(14334, sum, false)
+        return file
+    }
+    function test_slotBEntryBoundedByBlLen() {
+        choose(slotBImage(18, 18))
+        compare(ui.image, null)
+        verify(ui.fileError.indexOf("Invalid") >= 0)
+        choose(slotBImage(18, 16))
+        verify(ui.image !== null)
+        compare(ui.version, 99)
+    }
     function test_updatePhysicalRecoveryFromReadyAndErrors() {
         // Invalid image missing PVAPP004 body marker must be rejected.
         var bad = firmware()

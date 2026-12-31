@@ -153,13 +153,14 @@ mod target {
                     (moder & !PA2_MODER_MASK) | PA2_MODER_OUT,
                 );
                 mmio::write(GPIOA_BASE + GPIO_BSRR, PA2_BIT);
-                // Direct shim-boot path: arm software IWDG (~3 s) so halt() cannot wedge PA2 ON.
-                mmio::write(IWDG_KR, IWDG_KEY_START);
-                mmio::write(IWDG_KR, IWDG_KEY_UNLOCK);
-                mmio::write(IWDG_BASE + iwdg::PR, IwdgPrescaler::Div256.raw());
-                mmio::write(IWDG_BASE + iwdg::RLR, IWDG_RELOAD_3S.raw());
-                while mmio::read(IWDG_SR_ADDR) & (iwdg::SR_PVU | iwdg::SR_RVU) != 0 {}
             }
+            // Arm software IWDG (~3 s) on every updater boot (including warm resets
+            // where `lcm-shim` already set PA2 to output) so halt() cannot wedge PA2 ON.
+            mmio::write(IWDG_KR, IWDG_KEY_START);
+            mmio::write(IWDG_KR, IWDG_KEY_UNLOCK);
+            mmio::write(IWDG_BASE + iwdg::PR, IwdgPrescaler::Div256.raw());
+            mmio::write(IWDG_BASE + iwdg::RLR, IWDG_RELOAD_3S.raw());
+            while mmio::read(IWDG_SR_ADDR) & (iwdg::SR_PVU | iwdg::SR_RVU) != 0 {}
             mmio::write(IWDG_KR, IWDG_KEY_RELOAD);
         }
     }

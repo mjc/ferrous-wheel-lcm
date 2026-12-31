@@ -45,6 +45,7 @@ pub(super) struct EmuConfig {
     pub(super) adc_charge_raw: u16,
     pub(super) adc_batt_raw: u16,
     pub(super) iwdg_already_armed: bool,
+    pub(super) legacy_handoff: bool,
     pub(super) stop_on_iwdg_expire: bool,
     pub(super) max_insns: usize,
 }
@@ -70,6 +71,7 @@ impl EmuConfig {
             adc_charge_raw: 0,
             adc_batt_raw: 0,
             iwdg_already_armed: false,
+            legacy_handoff: false,
             stop_on_iwdg_expire: false,
             max_insns: 80_000_000,
         }
@@ -127,6 +129,7 @@ struct EmuState {
     iwdg_sr_busy_reads: u8,
     iwdg_sr_cleared_seen: bool,
     iwdg_initial_reload_seen: bool,
+    slot_b_iwdg_rearmed: bool,
     iwdg_ticks_remaining: u32,
     app_iwdg_pets: usize,
     periods_ms: Vec<u32>,
@@ -393,7 +396,11 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         bootloader_min_sp: u64::from(sp),
         app_min_sp: u64::from(INITIAL_MSP),
         ramcode_max_offset: 0,
-        rcc_ahbenr: 0,
+        rcc_ahbenr: if cfg.legacy_handoff {
+            hk32f030m::regs::rcc::AHBENR_GPIOA_TO_D
+        } else {
+            0
+        },
         rcc_apb2enr: 0,
         csr_cleared: false,
         iwdg_enabled: cfg.iwdg_already_armed,
@@ -404,13 +411,21 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         iwdg_sr_busy_reads: 0,
         iwdg_sr_cleared_seen: false,
         iwdg_initial_reload_seen: false,
+        slot_b_iwdg_rearmed: false,
         iwdg_ticks_remaining: IWDG_SIM_RELOAD_TICKS,
         app_iwdg_pets: 0,
         periods_ms: Vec::new(),
         power_off_iwdg_pets: 0,
         lckr,
         lckr_reads: HashMap::new(),
-        locked_ports: HashMap::new(),
+        locked_ports: if cfg.legacy_handoff {
+            [GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE]
+                .into_iter()
+                .map(|p| (p, true))
+                .collect()
+        } else {
+            HashMap::new()
+        },
         pc5_policy: cfg.pc5_policy,
         pc5_reset_count: 0,
         gpioc_brr_count: 0,
@@ -419,7 +434,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         ws2812_writes: 0,
         ws2812_during_uart: 0,
         app_led_on_writes: 0,
-        power_latched: false,
+        power_latched: cfg.legacy_handoff,
         power_off_seen: false,
         tim1_psc: None,
         tim1_arr: None,
@@ -491,10 +506,15 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
     put_u32(&mut cpu, FLASH + u64::from(flash::WRPR), cfg.wrpr);
     // Seed hardware reset MODER bits: HK32F030MF4P6 resets GPIOA_MODER[15:0] to 0xFFFC
     // (PA1..PA7 analog `0b11`, verified on live PintV silicon), plus SWD AF bits.
+    let initial_gpioa_moder = if cfg.legacy_handoff {
+        SWD_MODER_AF | (0b01 << 2) | (0b01 << 4) | (0b01 << 6)
+    } else {
+        SWD_MODER_AF | 0x0000_fffc
+    };
     put_u32(
         &mut cpu,
         u64::from(GPIOA_BASE + GPIO_MODER),
-        SWD_MODER_AF | 0x0000_fffc,
+        initial_gpioa_moder,
     );
     put_u32(
         &mut cpu,
@@ -1067,7 +1087,21 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
             if addr == IWDG {
                 let st = uc.get_data_mut();
                 if !in_app && val32 == IWDG_KEY_START {
-                    if st.iwdg_unlocked
+                    if st.allow_slot_b_standalone
+                        && (APP_ROM..ROM + FLASH_SIZE as u64).contains(&pc_now)
+                        && st.iwdg_initial_reload_seen
+                        && !st.slot_b_iwdg_rearmed
+                    {
+                        // Slot A (`lcm-bootloader`) already armed IWDG before jumping to
+                        // Slot B (`lcm-bl-updater`). Allow the updater to re-run the full
+                        // start -> unlock -> PR/RLR -> SR -> reload sequence once on entry.
+                        st.slot_b_iwdg_rearmed = true;
+                        st.iwdg_unlocked = false;
+                        st.iwdg_prescaler = None;
+                        st.iwdg_reload = None;
+                        st.iwdg_sr_cleared_seen = false;
+                        st.iwdg_initial_reload_seen = false;
+                    } else if st.iwdg_unlocked
                         || st.iwdg_prescaler.is_some()
                         || st.iwdg_reload.is_some()
                     {

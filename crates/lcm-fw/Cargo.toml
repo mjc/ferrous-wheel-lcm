@@ -52,12 +52,14 @@ name = "lcm-bl-updater"
 path = "src/bin/lcm-bl-updater.rs"
 test = false
 bench = false
+required-features = ["bl-updater"]
 
 [[bin]]
 name = "lcm-shim-migrator"
 path = "src/bin/lcm-shim-migrator.rs"
 test = false
 bench = false
+required-features = ["shim-migrator"]
 
 [[test]]
 name = "firmware_emulator"

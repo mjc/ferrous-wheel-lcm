@@ -1,9 +1,9 @@
 //! Revision 4 immutable-shim + dual-slot bootloader recovery protocol.
 //!
 //! Flash layout (16 KiB = 128 x 128 B pages):
-//! - Pages `0..4` (`0x0800_0000..0x0800_0200`, 512 B): immutable Stage-0 micro-shim (`lcm-shim`).
-//! - Pages `4..20` (`0x0800_0200..0x0800_0A00`, 2,048 B): updatable Stage-1 bootloader Slot A (`FWBL`).
-//! - Pages `20..127` (`0x0800_0A00..0x0800_3F80`, 13,696 B): vector-less app body (`PVAPP004`)
+//! - Pages `0..2` (`0x0800_0000..0x0800_0100`, 256 B): immutable Stage-0 micro-shim (`lcm-shim`).
+//! - Pages `2..16` (`0x0800_0100..0x0800_0800`, 1,792 B): updatable Stage-1 bootloader Slot A (`FWBL`).
+//! - Pages `16..127` (`0x0800_0800..0x0800_3F80`, 14,208 B): vector-less app body (`PVAPP004`)
 //!   or temporary Slot B bootloader updater (`FWB2`).
 //! - Page `127` (`0x0800_3F80..0x0800_4000`, 128 B): app manifest page written last.
 

@@ -472,23 +472,18 @@ fn detect_code_start(base: u32, end: u32, bytes: &[u8]) -> usize {
     if bytes.starts_with(lcm_protocol::update::BL_SLOT_A_MAGIC)
         || bytes.starts_with(lcm_protocol::update::BL_SLOT_B_MAGIC)
     {
-        if let Some(entry) = bytes
-            .get(4..8)
-            .and_then(|s| <[u8; 4]>::try_from(s).ok())
-            .map(u32::from_le_bytes)
-            .filter(|&v| v & 1 == 1)
-        {
-            let target = entry & !1;
-            if target >= base.wrapping_add(16) && target < end {
-                return usize::try_from(target - base)
-                    .unwrap_or(lcm_protocol::update::BL_HEADER_LEN);
-            }
-        }
         return lcm_protocol::update::BL_HEADER_LEN;
     }
     let shim_vlen = hk32f030m::SHIM_VECTORS_LEN;
     if bytes.get(shim_vlen..shim_vlen + 8) == Some(lcm_protocol::update::SHIM_MARKER.as_slice()) {
-        return shim_vlen + 8;
+        let earliest = exception_targets(&bytes[..shim_vlen])
+            .filter(|&target| target >= base + 8 && target < end)
+            .filter_map(|target| usize::try_from(target - base).ok())
+            .min();
+        return match earliest {
+            Some(off) if off < shim_vlen + 8 => off & !1,
+            _ => shim_vlen + 8,
+        };
     }
     let earliest = exception_targets(bytes)
         .filter(|&target| target >= base + 8 && target < end)

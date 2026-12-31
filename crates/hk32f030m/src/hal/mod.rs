@@ -134,6 +134,7 @@ macro_rules! boot_app_image {
 
         #[doc(hidden)]
         #[unsafe(no_mangle)]
+        #[unsafe(link_section = ".text.Reset")]
         pub extern "C" fn Reset() -> ! {
             $entry()
         }

@@ -175,8 +175,14 @@ pub fn validate_bundle(bytes: &[u8]) -> Result<ImageVersion> {
     let shim = &bytes[..SHIM_SIZE];
     validate_shim(trim_erased_tail(shim))?;
     let bl_off = usize::try_from(BL_BASE - FLASH_BASE)?;
-    let bl = &bytes[bl_off..BOOTLOADER_SIZE];
-    validate_bootloader(trim_erased_tail(bl))?;
+    let bl_region = &bytes[bl_off..BOOTLOADER_SIZE];
+    let declared_len = bl_region
+        .get(8..10)
+        .and_then(|s| <[u8; 2]>::try_from(s).ok())
+        .map(|b| usize::from(u16::from_le_bytes(b)))
+        .filter(|&len| (BL_HEADER_LEN + 2..=BL_SIZE).contains(&len))
+        .unwrap_or(bl_region.len());
+    validate_bootloader(&bl_region[..declared_len])?;
     let slot: &[u8; APP_SLOT_SIZE] = bytes[BOOTLOADER_SIZE..]
         .try_into()
         .context("invalid app slot length")?;

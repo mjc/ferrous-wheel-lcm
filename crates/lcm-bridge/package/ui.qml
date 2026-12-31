@@ -422,21 +422,23 @@ Rectangle {
         appCrc = crc(bytes, 0, manifest, appCrc)
         var entryOff = (entryPc & ~1) - 0x08000800
         var isSlotB = tag(bytes, 0, "FWB2")
-        var bodyOk = isSlotB
-            ? (bodySize >= 18 && bodySize <= 14208 && (entryPc & 1) === 1
-               && entryOff >= 16 && entryOff <= bodySize - 2)
-            : (tag(bytes, 0, "PVAPP004") && bodySize >= 10 && bodySize <= 14208
-               && (entryPc & 1) === 1 && entryOff >= 8 && entryOff <= bodySize - 2)
-        if (isSlotB && bodyOk) {
+        var bodyOk = false
+        if (isSlotB) {
             var blLen = bytes[8] | (bytes[9] << 8)
-            var h = 0x811c9dc5
-            for (var i = 0; i < blLen; i++) {
-                if (i === 12) i = 16
-                if (i >= blLen) break
-                h = Math.imul((h ^ bytes[i]) >>> 0, 0x01000193) >>> 0
+            if (bodySize >= 18 && bodySize <= 14208 && blLen >= 18 && blLen <= bodySize
+                    && (entryPc & 1) === 1 && entryOff >= 16 && entryOff <= blLen - 2
+                    && entryPc === u32(bytes, 4)) {
+                var h = 0x811c9dc5
+                for (var i = 0; i < blLen; i++) {
+                    if (i === 12) i = 16
+                    if (i >= blLen) break
+                    h = Math.imul((h ^ bytes[i]) >>> 0, 0x01000193) >>> 0
+                }
+                bodyOk = u32(bytes, 12) === h
             }
-            bodyOk = blLen >= 18 && blLen <= bodySize && entryPc === u32(bytes, 4)
-                && u32(bytes, 12) === h
+        } else {
+            bodyOk = tag(bytes, 0, "PVAPP004") && bodySize >= 10 && bodySize <= 14208
+                && (entryPc & 1) === 1 && entryOff >= 8 && entryOff <= bodySize - 2
         }
         if (!bodyOk || !tag(bytes, manifest, "PVAPP004")
                 || u32(bytes, manifest + 8) !== 0x08000800

@@ -144,7 +144,7 @@ pub(crate) fn run_size() -> Result<()> {
         build_binary(&root, &target_dir, bin, &[], None)?;
         let elf = release.join(bin);
         let ramcode = elf::audit(&elf, region)?;
-        let bin_path = release.join(format!("{bin}.bin"));
+        let bin_path = release.join(format!(".{bin}.size.bin"));
         run(Command::new("arm-none-eabi-objcopy")
             .args(["-O", "binary"])
             .arg(&elf)
@@ -152,6 +152,7 @@ pub(crate) fn run_size() -> Result<()> {
         let flash = fs::metadata(&bin_path)
             .with_context(|| format!("stat {}", bin_path.display()))?
             .len();
+        let _ = fs::remove_file(&bin_path);
         let flash = usize::try_from(flash)?;
         ensure!(
             flash <= budget,

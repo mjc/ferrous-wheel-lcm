@@ -631,19 +631,56 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
                     bins.bootloader.as_slice(),
                     "Slot A must already be complete when shim skips Slot B after {cut:?}"
                 );
+                assert_eq!(
+                    resumed.stop_reason,
+                    Some(StopReason::PowerOff),
+                    "recovery after {cut:?} must finish cleanly with PowerOff, not exhaust max_insns"
+                );
+                assert_eq!(resumed.ignored_recovery_polls, 600);
             }
             cut_count += 1;
         }
     }
 
+    // Case 2b: Warm reset (`SFTRSTF`) into `lcm-bl-updater` with erased Slot A must still
+    // arm IWDG so any `halt()` cannot wedge PA2 ON forever.
+    let mut warm_updater_cfg = updater_cfg(None);
+    warm_updater_cfg.reset_csr = rcc::CSR_SFTRSTF;
+    let warm = run_unicorn(&erased_slot_a, warm_updater_cfg);
+    assert_eq!(warm.stop_reason, Some(StopReason::SysResetReq));
+    assert!(
+        warm.iwdg_enabled,
+        "lcm-bl-updater must arm IWDG on warm resets even when lcm-shim already set PA2 output"
+    );
+
     // Case 3: Valid-but-older Slot A (locked GPIO handoff) launches Slot B `lcm-bl-updater`
     // and cleanly upgrades Slot A's bl_version from 0 -> 1 without touching locked GPIOA_MODER.
     let mut older_bl = bins.bootloader.clone();
-    older_bl[12] = 0;
+    older_bl[10] = 0; // bl_version byte (byte 12 is fnv32!)
     seal_bl_image(&mut older_bl, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).expect("seal older BL");
+    let mut older_slot_a = [0xffu8; BL_SIZE];
+    older_slot_a[..older_bl.len()].copy_from_slice(&older_bl);
+    assert_eq!(
+        lcm_protocol::update::read_slot_a_version(&older_slot_a),
+        Some(0),
+        "older bootloader must seal with version 0"
+    );
     let older_flash = build_flash_image(&bins.shim, &older_bl, &updater_slot);
     let upgraded = run_unicorn(&older_flash, updater_cfg(None));
     assert_eq!(upgraded.stop_reason, Some(StopReason::SysResetReq));
+    assert!(
+        upgraded.erase_count >= 2,
+        "older Slot A must actually be reprogrammed (got {} erases)",
+        upgraded.erase_count
+    );
+    assert_eq!(
+        lcm_protocol::update::read_slot_a_version(
+            upgraded.flash[SHIM_SIZE..SHIM_SIZE + BL_SIZE]
+                .try_into()
+                .unwrap()
+        ),
+        Some(lcm_protocol::update::BL_VERSION_CURRENT)
+    );
     assert_eq!(
         &upgraded.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
         bins.bootloader.as_slice()
@@ -651,36 +688,24 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
     assert_eq!(&upgraded.flash[..bins.shim.len()], bins.shim.as_slice());
 
     println!(
-        "[unicorn_shim_zero_brick] verified {cut_count} power cuts across {total_replaces} flash replaces + locked-GPIO BL handoff — ZERO brick window!"
+        "[unicorn_shim_zero_brick] verified {cut_count} power cuts across {total_replaces} flash replaces + warm-reset IWDG + locked-GPIO BL handoff — ZERO brick window!"
     );
 }
 
 #[test]
 fn unicorn_legacy_shim_migrator_end_to_end() {
+    const LEGACY_BL_SIZE: usize = 2_560;
+    const LEGACY_APP_SLOT_SIZE: usize = 13_824;
+
     let bins = build_firmware();
-    let root = target_root();
-    let rel = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref())
-        .join("thumbv6m-none-eabi/release");
-    let migrator_slot_path = rel.join("lcm-shim-migrator-v100.lcm");
-    if !migrator_slot_path.exists() {
-        eprintln!(
-            "skipping migrator test: {} missing",
-            migrator_slot_path.display()
-        );
-        return;
-    }
-    let migrator_slot: [u8; APP_SLOT_SIZE] = fs::read(&migrator_slot_path)
-        .expect("read migrator")
-        .try_into()
-        .expect("13824 B migrator slot");
+    let migrator_slot = build_migrator_legacy_slot(&bins);
     let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package app");
 
-    // Simulate legacy PVSTG003 bootloader handoff: fake pages 0..20, locked GPIO,
-    // PA2 high, IWDG armed, WRPR unprotected, starting straight at migrator Reset.
+    // Simulate legacy PVSTG003 bootloader handoff: fake pages 0..20, locked GPIOA..D,
+    // PA2 output HIGH, IWDG armed, WRPR unprotected, starting straight at migrator Reset
+    // linked at legacy `0x0800_0A00` (`LEGACY_BL_SIZE = 2,560`).
     let mut flash = [0xa5u8; FLASH_SIZE];
-    flash[BOOTLOADER_SIZE..].copy_from_slice(&migrator_slot);
-    // Put a minimal valid reset vector at 0x0800_0000 pointing to migrator's Reset
-    // so run_unicorn enters migrator directly with locked-like conditions.
+    flash[LEGACY_BL_SIZE..LEGACY_BL_SIZE + LEGACY_APP_SLOT_SIZE].copy_from_slice(&migrator_slot);
     let mig_reset = u32::from_le_bytes(migrator_slot[4..8].try_into().unwrap());
     flash[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
     flash[4..8].copy_from_slice(&mig_reset.to_le_bytes());
@@ -694,6 +719,7 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
         writable_flash_range: ROM..ROM + FLASH_SIZE as u64,
         stop_after_refloat_polls: None,
         iwdg_already_armed: true,
+        legacy_handoff: true,
         max_insns: 80_000_000,
         ..EmuConfig::cold_boot()
     };
@@ -721,7 +747,7 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
     assert_app_running_cleanly(&booted);
     assert_eq!(booted.confirms, vec![1, 1, 1]);
     println!(
-        "[unicorn_legacy_shim_migrator] migrated 20 pages ({} erases, {} halfwords), erased page 127, rebooted into lcm-shim -> FWBL -> PVAPP004 app!",
+        "[unicorn_legacy_shim_migrator] migrated 16 pages ({} erases, {} halfwords), erased page 127, rebooted into lcm-shim -> FWBL -> PVAPP004 app!",
         migrated.erase_count, migrated.halfword_writes
     );
 }

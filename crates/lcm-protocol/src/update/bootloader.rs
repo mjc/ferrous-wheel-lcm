@@ -1,7 +1,7 @@
 //! Self-contained header format and verification for Stage-1 bootloader slots.
 //!
-//! Both Slot A (`b"FWBL"` at `BL_BASE = 0x0800_0200`) and Slot B (`b"FWB2"` at
-//! `SLOT_B_BASE = 0x0800_0A00`) share the same 16-byte header so the immutable
+//! Both Slot A (`b"FWBL"` at `BL_BASE = 0x0800_0100`) and Slot B (`b"FWB2"` at
+//! `SLOT_B_BASE = 0x0800_0800`) share the same 16-byte header so the immutable
 //! Stage-0 micro-shim (`lcm-shim`) uses a single verifier for both slots.
 
 use hk32f030m::PAGE_SIZE;
@@ -33,7 +33,7 @@ pub struct BlHeader {
     pub body_len: u16,
     /// Monotonic bootloader version reported to the host.
     pub bl_version: u8,
-    /// First writable app page index (currently `20` for `0x0800_0A00`).
+    /// First writable app page index (currently `16` for `0x0800_0800`).
     pub app_start_page: u8,
     /// Little-endian FNV-1a 32-bit checksum over `img[0..12]` then `img[16..body_len]`.
     pub fnv32: u32,
