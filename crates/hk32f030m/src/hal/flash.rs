@@ -92,7 +92,10 @@ pub fn page_bytes(page: MainFlashPage) -> &'static [u8; PAGE_SIZE] {
 
 /// Borrow a compile-time bounds-checked main-flash region `[BASE, BASE + N)` as `&[u8; N]`.
 #[cfg(target_pointer_width = "32")]
-#[allow(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "single-use bootloader helper avoids call overhead and keeps flash within budget"
+)]
 #[inline(always)]
 #[must_use]
 pub fn main_flash<const BASE: u32, const N: usize>() -> &'static [u8; N] {
@@ -112,7 +115,10 @@ pub fn main_flash<const BASE: u32, const N: usize>() -> &'static [u8; N] {
 
 /// Borrow a compile-time bounds- and alignment-checked main-flash page as `&FlashPage`.
 #[cfg(target_pointer_width = "32")]
-#[allow(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "single-use bootloader helper avoids call overhead and keeps flash within budget"
+)]
 #[inline(always)]
 #[must_use]
 pub fn main_flash_page<const BASE: u32>() -> &'static FlashPage {

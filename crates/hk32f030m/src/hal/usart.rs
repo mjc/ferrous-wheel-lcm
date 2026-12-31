@@ -86,7 +86,11 @@ impl Uart1Ready {
     }
 
     /// Drain pending RX bytes and clear sticky line errors up to `max_polls` iterations.
-    #[allow(clippy::inline_always, clippy::unused_self)] // typestate token proves USART1 init
+    #[expect(
+        clippy::inline_always,
+        reason = "single-use bootloader helper avoids call overhead and keeps flash within budget"
+    )]
+    #[allow(clippy::unused_self)] // typestate token proves USART1 init
     #[inline(always)]
     pub fn drain_rx(&self, mut max_polls: u32) {
         if max_polls == 0 {

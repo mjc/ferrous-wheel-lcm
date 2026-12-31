@@ -6,6 +6,7 @@
 //! Checks Stage-1 Slot A (`FWBL` at `0x0800_0100`) first; if Slot A is missing
 //! or fails FNV-1a, checks fallback Slot B (`FWB2` at `0x0800_0800`). Never
 //! erases or programs flash.
+#![deny(unsafe_code)]
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(not(target_os = "none"))]
@@ -39,6 +40,7 @@ mod target {
     /// intact for Stage-1 `lcm-bootloader`.
     #[inline(always)]
     fn latch_pa2_on_warm_reset() {
+        #[expect(unsafe_code, reason = "reset-entry RCC and PA2 latch MMIO")]
         // SAFETY: runs once at reset with no interrupts enabled; RCC and GPIOA
         // register addresses are valid and only `PA2` (`MODER[5:4]`, `BSRR`) is touched.
         unsafe {
@@ -72,6 +74,8 @@ mod target {
             // SAFETY: `base` (`0x0800_0100` or `0x0800_0800`) is 128-byte aligned flash,
             // so the first four `u32` words are aligned and always readable.
             let ptr = core::ptr::without_provenance::<u32>(mmio::addr_to_usize(base));
+            #[expect(unsafe_code, reason = "read aligned 12-byte slot header in main flash")]
+            // SAFETY: `base` is 128-byte aligned inside main flash (`FLASH_END` asserted above).
             let (slot_magic, entry, w2) =
                 unsafe { (ptr.read(), ptr.add(1).read(), ptr.add(2).read()) };
             let len = w2 & 0xffff;
@@ -90,16 +94,22 @@ mod target {
                     if i == 12 {
                         i = 16;
                     }
+                    #[expect(unsafe_code, reason = "read FNV-1a body bytes inside validated slot")]
                     // SAFETY: `len <= max_len` lies strictly inside read-only main flash.
                     let b = unsafe { bytes.add(mmio::addr_to_usize(i)).read() };
                     hash = (hash ^ u32::from(b)).wrapping_mul(FNV1A_PRIME);
                     i += 1;
                 }
-                // Read expected FNV-1a after the loop so LLVM keeps `Reset` stackless (`SP == INITIAL_MSP`).
-                if hash == unsafe { ptr.add(3).read() } {
+                #[expect(unsafe_code, reason = "read expected FNV-1a word in main flash")]
+                // SAFETY: `base + 12` lies inside the aligned 16-byte slot header in main flash.
+                let expected = unsafe { ptr.add(3).read() };
+                if hash == expected {
+                    #[expect(unsafe_code, reason = "jump to validated Stage-1 Thumb entry")]
                     // SAFETY: validated magic, length, odd Thumb `entry_pc`, and FNV-1a;
                     // `Reset` has no stack frame so `SP == INITIAL_MSP` and `SPSEL == 0`.
-                    unsafe { system::branch_entry(entry) }
+                    unsafe {
+                        system::branch_entry(entry)
+                    }
                 }
             }
             if base != BL_BASE {

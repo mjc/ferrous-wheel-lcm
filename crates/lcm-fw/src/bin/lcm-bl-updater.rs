@@ -5,6 +5,7 @@
 //! Replaces Slot A pages `2..16` (`0x0800_0100..0x0800_0800`) with the embedded
 //! `FWBL` image, keeping page 2 invalidated until all other pages verify so
 //! `lcm-shim` always falls back to Slot B across any power interruption.
+#![deny(unsafe_code)]
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(not(all(target_os = "none", feature = "bl-updater")))]
@@ -78,6 +79,7 @@ mod target {
     #[inline(never)]
     fn write_page(ramcode: &RamcodeReady, page: MainFlashPage, data: &FlashPage) -> bool {
         Watchdog::pet();
+        #[expect(unsafe_code, reason = "invoke .ramcode page writer with IRQs disabled")]
         // SAFETY: `page` is validated outside `lcm-shim` (pages 2..16, 16, or 127),
         // `data` is 4-byte aligned in SRAM, and interrupts remain masked.
         unsafe {
@@ -88,6 +90,7 @@ mod target {
 
     #[inline(never)]
     fn init_clocks_and_latch() {
+        #[expect(unsafe_code, reason = "reset-entry clock, PA2 latch, and IWDG init")]
         // SAFETY: runs at entry with interrupts disabled; leaves Option Bytes and SWD untouched.
         unsafe {
             clock::init_hsi_32mhz(CLOCK_WAIT_LIMIT);
@@ -140,6 +143,7 @@ mod target {
             system::halt();
         }
 
+        #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
         let mut buf = FlashPage::filled(0xff);

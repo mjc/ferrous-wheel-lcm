@@ -16,6 +16,7 @@
 //! - `PD2` / `PD3`: `ADC1` inputs (`AF7` analog, charge sense / footpad 2)
 //! - `PD4`: 10-LED WS2812 status bar (GRB order)
 //! - `PD5`: `SWDIO` (strictly preserved)
+#![forbid(unsafe_code)]
 
 use crate::signal::{ActiveHigh, ActiveLow, ActiveOutput};
 use crate::uart::{RxByte, UartPort};

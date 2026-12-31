@@ -111,7 +111,10 @@ pub fn bitbang_10_grb<const PORT: u32, const PIN: u8>(pixels: &[[u8; 3]; 10]) {
 ///
 /// # Safety
 /// Caller must have configured `(PORT, PIN)` as push-pull output.
-#[allow(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "single-use bootloader helper avoids call overhead and keeps flash within budget"
+)]
 #[inline(always)]
 pub unsafe fn fill_10_grb_masked<const PORT: u32, const PIN: u8>(
     grb_hi: u32,

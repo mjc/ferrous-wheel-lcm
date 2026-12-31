@@ -17,7 +17,10 @@ use crate::regs::{FLASH_CTRL_BASE, RCC_BASE, flash as flash_regs, rcc};
 ///
 /// Must be called once at loader entry with interrupts disabled before flash
 /// or peripheral clock dividers depend on 32 MHz HSI.
-#[allow(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "single-use loader init avoids call overhead and keeps flash within budget"
+)]
 #[inline(always)]
 pub unsafe fn init_hsi_32mhz(wait_limit: u32) {
     // SAFETY: caller guarantees reset entry with interrupts disabled.

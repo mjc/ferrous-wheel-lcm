@@ -1,4 +1,5 @@
 //! Single-slot recovery bootloader for HK32F030M.
+#![deny(unsafe_code)]
 #![cfg_attr(target_os = "none", no_std, no_main)]
 #![cfg_attr(
     not(test),
@@ -384,6 +385,10 @@ mod target {
     /// auditor's `write_reg(r0=addr, r1=val)` helper heuristic.
     /// For `GPIOA_BASE` (`0x4800_0000`), `(base >> 25) & 4 == 4` shifts `meta[7:6]` left by 4
     /// (`port << 10`); for `RCC_BASE` (`0x4002_1000`), `(base >> 25) & 4 == 0`.
+    #[expect(
+        unsafe_code,
+        reason = "applies compile-time checked RCC/GPIO RMW tables"
+    )]
     #[inline(never)]
     unsafe fn apply_reg_ops(section: RegOpSection, base: u32) {
         const {
@@ -423,6 +428,7 @@ mod target {
 
     #[inline(never)]
     fn replace_page(ramcode: &RamcodeReady, page: PageIndex, data: &FlashPage) -> bool {
+        #[expect(unsafe_code, reason = "invoke .ramcode page writer with IRQs disabled")]
         // SAFETY: `PageIndex` maps only to application pages; RAMcode is resident
         // and interrupts remain masked throughout the bootloader.
         match unsafe {
@@ -444,6 +450,10 @@ mod target {
         // Never strobe the full bar (photosensitive epilepsy safety).
         const RECOVERY_GRB_HI: u32 = (16 << 24) | (32 << 8);
         StatusLed::default().set_active(on);
+        #[expect(
+            unsafe_code,
+            reason = "WS2812 bitbang with interrupts masked from reset"
+        )]
         // SAFETY: `PD4` is configured push-pull output and interrupts are masked
         // from reset entry throughout the bootloader.
         unsafe {
@@ -518,6 +528,7 @@ mod target {
                         && BYTE_OFF + 4 <= core::mem::offset_of!(Self, buf) + RESPONSE_LEN
                 );
             }
+            #[expect(unsafe_code, reason = "aligned word load inside RxFrame")]
             // SAFETY: `BYTE_OFF` is 4-byte aligned and within `Self`.
             unsafe {
                 core::ptr::read(
@@ -538,6 +549,7 @@ mod target {
                         && BYTE_OFF + 4 <= core::mem::offset_of!(Self, buf) + RESPONSE_LEN
                 );
             }
+            #[expect(unsafe_code, reason = "aligned word store inside RxFrame")]
             // SAFETY: `BYTE_OFF` is 4-byte aligned and within `Self`.
             unsafe {
                 core::ptr::write(
@@ -557,9 +569,12 @@ mod target {
 
         #[inline(always)]
         fn data(&self) -> &FlashPage {
+            #[expect(unsafe_code, reason = "4-byte aligned FlashPage view of RxFrame data")]
             // SAFETY: `offset_of!(RxFrame, buf) + DATA_OFFSET == 16` is 4-byte aligned and
             // `DATA_OFFSET + PAGE_SIZE == 141 <= RESPONSE_LEN`.
-            unsafe { &*self.buf.as_ptr().add(DATA_OFFSET).cast::<FlashPage>() }
+            unsafe {
+                &*self.buf.as_ptr().add(DATA_OFFSET).cast::<FlashPage>()
+            }
         }
     }
 
@@ -568,16 +583,22 @@ mod target {
         let ptr = slot.as_mut_ptr().cast::<u32>();
         let mut i = 0usize;
         loop {
+            #[expect(unsafe_code, reason = "volatile word init avoids __aeabi_memset*")]
             // SAFETY: `WorkBuf` is 4-byte aligned plain-byte storage of `WORK_WORDS * 4` bytes;
             // volatile word stores initialize every byte to `0xff` without linking `__aeabi_memset*`.
-            unsafe { ptr.add(i).write_volatile(u32::MAX) };
+            unsafe {
+                ptr.add(i).write_volatile(u32::MAX)
+            };
             i += 1;
             if i == WORK_WORDS {
                 break;
             }
         }
+        #[expect(unsafe_code, reason = "all bytes of WorkBuf initialized above")]
         // SAFETY: every byte of `WorkBuf` has been initialized to `0xff`.
-        unsafe { slot.assume_init_mut() }
+        unsafe {
+            slot.assume_init_mut()
+        }
     }
 
     /// Non-empty CRC-16/XMODEM helper returning a masked `u16` (saves the empty-slice
@@ -587,6 +608,7 @@ mod target {
         let mut ptr = bytes.as_ptr();
         let end = ptr.wrapping_add(bytes.len());
         loop {
+            #[expect(unsafe_code, reason = "non-empty slice read avoids length check")]
             // SAFETY: every caller passes a non-empty slice (`len >= 11`).
             let b = u32::from(unsafe { *ptr });
             let mut x = ((crc >> 8) ^ b) & 0xff;
@@ -927,6 +949,7 @@ mod target {
         let mut lckr = GPIOA_BASE + GPIO_LCKR;
         let mut idx = 0u32;
         while idx < 4 {
+            #[expect(unsafe_code, reason = "GPIOx_LCKR lock sequence on ports A..D")]
             // SAFETY: HK32F030M vendor `GPIO_PinLockConfig` sequence
             // (LCKK=1, LCKK=0, LCKK=1, 2 reads; bits 7:0 only per UM §8.3.8).
             // All four GPIO clocks were enabled by `RCC_OPS`.
@@ -951,14 +974,22 @@ mod target {
     #[inline(always)]
     fn bootloader_main() -> ! {
         system::disable_interrupts();
+        #[expect(unsafe_code, reason = "reset-entry RCC_CSR read and clear")]
         // SAFETY: reset entry owns `RCC_CSR` and reads/clears reset cause flags once.
         let reset_flags = unsafe {
             let csr = mmio::read(RCC_BASE + rcc::CSR);
             mmio::write(RCC_BASE + rcc::CSR, csr | rcc::CSR_RMVF);
             ResetFlags((csr >> 28) & 7)
         };
+        #[expect(unsafe_code, reason = "reset-entry 32 MHz HSI and 2 WS flash init")]
         // SAFETY: interrupts are masked at reset entry before flash/clock dividers depend on HSI.
-        unsafe { clock::init_hsi_32mhz(CLOCK_WAIT_LIMIT) };
+        unsafe {
+            clock::init_hsi_32mhz(CLOCK_WAIT_LIMIT)
+        };
+        #[expect(
+            unsafe_code,
+            reason = "apply verified RCC divider and clock-gate table"
+        )]
         // SAFETY: `RegOpSection::Rcc` configures clock dividers and enables GPIO/USART1 clocks.
         unsafe {
             apply_reg_ops(RegOpSection::Rcc, RCC_BASE);
@@ -970,6 +1001,10 @@ mod target {
                 wait -= 1;
             }
         }
+        #[expect(
+            unsafe_code,
+            reason = "initialize SysTick and USART1 before claiming handles"
+        )]
         // SAFETY: `SysTick` and `USART1` are clocked by `RegOpSection::Rcc`; initialize
         // 1 ms tick and 115200 8N1 polling before claiming `BootPeripherals`.
         let periph = unsafe {
@@ -981,8 +1016,11 @@ mod target {
             BootPeripherals::from_bootloader()
         };
         gpio::reset_pins::<GPIOC_BASE, GPIOC_RESET_MASK>();
+        #[expect(unsafe_code, reason = "apply verified pre-boot PORT_C table")]
         // SAFETY: `RegOpSection::PreGpio` holds compile-time SWD-checked `PORT_C` ops.
-        unsafe { apply_reg_ops(RegOpSection::PreGpio, GPIOA_BASE) };
+        unsafe {
+            apply_reg_ops(RegOpSection::PreGpio, GPIOA_BASE)
+        };
 
         if reset_flags.is_cold_boot() {
             // Wake immediately on button press (preserving the 4 s recovery hold check),
@@ -997,9 +1035,13 @@ mod target {
         gpio::reset_pins::<GPIOA_BASE, 0x0008>();
         gpio::set_pins::<GPIOA_BASE, 0x0006>();
         gpio::reset_pins::<GPIOD_BASE, { 1 << 4 }>();
+        #[expect(unsafe_code, reason = "apply verified post-boot PORT_A/B/D table")]
         // SAFETY: `RegOpSection::PostGpio` holds compile-time SWD-checked `PORT_A/B/D` ops.
-        unsafe { apply_reg_ops(RegOpSection::PostGpio, GPIOA_BASE) };
+        unsafe {
+            apply_reg_ops(RegOpSection::PostGpio, GPIOA_BASE)
+        };
 
+        #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
         if let Some(entry_pc) = maintenance(&ramcode, &periph.uart1, &periph.tick, reset_flags)
@@ -1007,8 +1049,14 @@ mod target {
         {
             // Arm software IWDG (~3.0 s: Div256 + 1335) before booting app, then jump.
             Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
+            #[expect(
+                unsafe_code,
+                reason = "jump to verified app Thumb entry with locked GPIO"
+            )]
             // SAFETY: verify_flash_app validated `entry_pc`; GPIO is locked and IRQs remain disabled.
-            unsafe { system::jump_with_msp(hk32f030m::INITIAL_MSP, entry_pc) }
+            unsafe {
+                system::jump_with_msp(hk32f030m::INITIAL_MSP, entry_pc)
+            }
         }
         power_off();
     }

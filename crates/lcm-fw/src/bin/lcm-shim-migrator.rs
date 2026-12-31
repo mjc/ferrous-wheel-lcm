@@ -7,6 +7,7 @@
 //! After verifying all 16 pages byte-for-byte, erases page 127 (its own `PVAPP003`
 //! manifest) and triggers `SYSRESETREQ` so the new `lcm-bootloader` boots straight
 //! into recovery mode waiting for `lcm-app-v0.0.2.lcm` (`PVAPP004`).
+#![deny(unsafe_code)]
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(not(all(target_os = "none", feature = "shim-migrator")))]
@@ -94,6 +95,7 @@ mod target {
         while attempt < MAX_PAGE_RETRIES {
             attempt += 1;
             Watchdog::pet();
+            #[expect(unsafe_code, reason = "invoke .ramcode page writer with IRQs disabled")]
             // SAFETY: IRQs are disabled, `data` is 4-byte aligned in SRAM, and `page` is
             // strictly inside `0..16` (migrated bootloader area) or `127` (our own manifest).
             let res = unsafe {
@@ -126,6 +128,7 @@ mod target {
             system::halt();
         }
 
+        #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
         let mut buf = FlashPage::filled(0xff);

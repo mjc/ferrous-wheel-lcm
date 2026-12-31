@@ -18,7 +18,10 @@ impl Watchdog {
     ///
     /// Safe to call from both `lcm-bootloader` and `lcm-bl-updater`; never
     /// touches Option Bytes (`IWDG_SW` remains software-controlled).
-    #[allow(clippy::inline_always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "single-use loader helper avoids call overhead and keeps flash within budget"
+    )]
     #[inline(always)]
     pub fn start(prescaler: IwdgPrescaler, reload: IwdgReload) {
         const {

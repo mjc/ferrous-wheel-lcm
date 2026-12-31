@@ -142,7 +142,10 @@ pub fn reset_pins<const PORT: u32, const MASK: u32>() {
 }
 
 /// Read the raw input data register (`GPIOx_IDR`) for a compile-time validated GPIO port.
-#[allow(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "single-use bootloader helper avoids call overhead and keeps flash within budget"
+)]
 #[inline(always)]
 #[must_use]
 pub fn read_idr<const PORT: u32>() -> u32 {

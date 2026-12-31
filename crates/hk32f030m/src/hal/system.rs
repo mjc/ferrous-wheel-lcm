@@ -24,7 +24,10 @@ pub fn sys_reset() -> ! {
 }
 
 /// Halt the core in an infinite loop without emitting `yield` (Unicorn-safe).
-#[allow(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "keeps shim and loader halt paths free of call overhead"
+)]
 #[inline(always)]
 pub fn halt() -> ! {
     loop {
@@ -36,7 +39,10 @@ pub fn halt() -> ! {
 /// barrier so LLVM keeps an indirect `blx` call instead of folding a
 /// flash-to-SRAM call into a Thumb-1 long-call veneer.
 #[cfg(target_arch = "arm")]
-#[allow(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "inline no-op barrier avoids spilling callee-saved registers in flash_ramcode"
+)]
 #[inline(always)]
 #[expect(
     clippy::pointers_in_nomem_asm_block,
@@ -74,7 +80,10 @@ pub fn opaque_fn2<A, B, R>(f: unsafe extern "C" fn(A, B) -> R) -> unsafe extern 
 ///
 /// - `entry_pc` must be a valid odd Thumb address inside main flash.
 /// - No interrupts may be enabled and `SP` must already point to a valid stack.
-#[allow(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "stackless shim must branch directly without pushing a frame"
+)]
 #[inline(always)]
 pub unsafe fn branch_entry(entry_pc: u32) -> ! {
     // SAFETY: caller validated `entry_pc` as an odd Thumb address inside main
@@ -97,7 +106,10 @@ pub unsafe fn branch_entry(entry_pc: u32) -> ! {
 ///
 /// - `entry_pc` must be a valid odd Thumb address inside main flash.
 /// - Interrupts must be masked and `CONTROL.SPSEL` must be `0`.
-#[allow(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "saves 14 B in shim and bootloader by skipping CONTROL setup"
+)]
 #[inline(always)]
 pub unsafe fn jump_with_msp(msp: u32, entry_pc: u32) -> ! {
     // SAFETY: caller guarantees `CONTROL.SPSEL == 0`, interrupts masked, and a

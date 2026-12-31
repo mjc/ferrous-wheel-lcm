@@ -1,4 +1,5 @@
-//! Vector-less LCM application (`0x0800_0A00`, `PVAPP004`).
+//! Vector-less LCM application (`0x0800_0800`, `PVAPP004`).
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(not(target_os = "none"))]
