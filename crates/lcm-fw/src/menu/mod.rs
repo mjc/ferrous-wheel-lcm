@@ -53,39 +53,53 @@ impl SettingSlot {
     }
 }
 
-/// Compact 1-byte audible cue returned by [`SlotEditor::update`].
-///
-/// Encoding: `0` = silent, `1..=4` = buzzer pip count, `5..=8` = discrete tones
-/// (`Tick`, `Confirm`, `Limit`, `Exit`).
+/// Feedback from the slot editor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SlotCue(u8);
-
-const _: () = assert!(core::mem::size_of::<SlotCue>() == 1);
+pub enum SlotCue {
+    /// Leave any previously queued feedback alone.
+    #[default]
+    Silent,
+    /// Announce a preset or alarm stop.
+    Pips(u8),
+    /// Short detent tick.
+    Tick,
+    /// Double-blip confirmation.
+    Confirm,
+    /// Rejection at a clamped end stop.
+    Limit,
+    /// Slot closed.
+    Exit,
+}
 
 impl SlotCue {
     /// No audible cue.
-    pub const NONE: Self = Self(0);
-    /// Short detent tick (value changed).
-    pub const TICK: Self = Self(5);
-    /// Double-blip confirm (home look `Battery` or idle timeout enabled).
-    pub const CONFIRM: Self = Self(6);
-    /// Blunt rejection at a clamped end stop.
-    pub const LIMIT: Self = Self(7);
-    /// Slot closed due to timeout, both pads, or motion.
-    pub const EXIT: Self = Self(8);
+    pub const NONE: Self = Self::Silent;
+    /// Short detent tick.
+    pub const TICK: Self = Self::Tick;
+    /// Double-blip confirmation.
+    pub const CONFIRM: Self = Self::Confirm;
+    /// Rejection at a clamped end stop.
+    pub const LIMIT: Self = Self::Limit;
+    /// Slot closed.
+    pub const EXIT: Self = Self::Exit;
 
-    /// Construct a `1..=4` pip cue directly with zero branching.
-    #[inline(always)]
+    /// Announce a preset or alarm stop.
     #[must_use]
     pub const fn pips(count: u8) -> Self {
-        Self(count)
+        Self::Pips(count)
     }
 
-    /// Return the raw cue code (`0` = none, `1..=4` = pips, `5..=8` = tone index + 5).
-    #[inline(always)]
+    /// Original one-byte cue encoding for callers outside the editor.
     #[must_use]
     pub const fn raw(self) -> u8 {
-        self.0
+        match self {
+            Self::Silent => 0,
+            Self::Pips(count) => count,
+            Self::Tick => 5,
+            Self::Confirm => 6,
+            Self::Limit => 7,
+            Self::Exit => 8,
+        }
     }
 }
 
@@ -93,15 +107,12 @@ impl SlotCue {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SlotEditor {
     slot: Option<SettingSlot>,
-    last_pad: u8,
+    last_pad: FootpadState,
     elapsed_ms: u16,
     marker_ms: u16,
 }
 
 const _: () = assert!(core::mem::size_of::<SlotEditor>() <= 8);
-
-const PAD_NONE: u8 = FootpadState::None.id();
-const PAD_RIGHT: u8 = FootpadState::Right.id();
 
 impl SlotEditor {
     /// Create a closed slot editor.
@@ -109,7 +120,7 @@ impl SlotEditor {
     pub const fn new() -> Self {
         Self {
             slot: None,
-            last_pad: PAD_NONE,
+            last_pad: FootpadState::None,
             elapsed_ms: 0,
             marker_ms: 0,
         }
@@ -137,9 +148,9 @@ impl SlotEditor {
     pub fn open(&mut self, slot: SettingSlot, pads: FootpadState) -> u8 {
         self.slot = Some(slot);
         self.last_pad = if pads == FootpadState::Both {
-            PAD_NONE
+            FootpadState::None
         } else {
-            pads.id()
+            pads
         };
         self.elapsed_ms = 0;
         self.marker_ms = 1_000;
@@ -189,13 +200,11 @@ impl SlotEditor {
         };
 
         self.marker_ms = self.marker_ms.saturating_sub(dt_ms);
-        let dir = pads.id();
-        let prev = self.last_pad;
-        self.last_pad = dir;
-        if dir == PAD_NONE {
+        let prev = core::mem::replace(&mut self.last_pad, pads);
+        if pads == FootpadState::None {
             // Idle time and held-repeat time are mutually exclusive. Start a
             // fresh idle interval on release instead of carrying held time.
-            self.elapsed_ms = if prev == PAD_NONE {
+            self.elapsed_ms = if prev == FootpadState::None {
                 self.elapsed_ms.saturating_add(dt_ms)
             } else {
                 dt_ms
@@ -207,7 +216,7 @@ impl SlotEditor {
             return (false, SlotCue::NONE);
         }
 
-        let trigger = if dir != prev {
+        let trigger = if pads != prev {
             self.elapsed_ms = 0;
             true
         } else if slot == SettingSlot::BarLook {
@@ -227,7 +236,7 @@ impl SlotEditor {
         }
 
         self.marker_ms = 0;
-        apply_edit(prefs, slot, dir == PAD_RIGHT)
+        apply_edit(prefs, slot, pads == FootpadState::Right)
     }
 }
 

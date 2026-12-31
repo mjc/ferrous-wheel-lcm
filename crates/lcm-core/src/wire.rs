@@ -571,7 +571,7 @@ impl<B> Link<B> {
     }
 
     /// Advance universal link state and return a one-byte outbound request selector.
-    #[inline(never)]
+    #[inline(always)]
     pub fn request_universal_kind(&mut self) -> UniversalRequest {
         self.account_for_unanswered_refloat();
         if self.phase >= PHASE_VESC_FALLBACK_MIN {

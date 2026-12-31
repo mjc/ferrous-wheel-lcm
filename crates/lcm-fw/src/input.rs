@@ -69,6 +69,10 @@ impl Button {
         self.run = 0;
     }
 
+    pub(crate) const fn has_clicks(&self) -> bool {
+        self.run != 0
+    }
+
     /// Commit a shortcut only once a longer one is impossible. In the menu
     /// each release stands alone, even immediately after the entry click.
     pub(crate) fn take_action(&mut self, in_menu: bool) -> Option<ButtonAction> {

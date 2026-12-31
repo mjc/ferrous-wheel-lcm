@@ -32,7 +32,7 @@ use crate::{
     buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
     divider::Divider,
     input::{Button, ButtonAction, ButtonSample},
-    menu::{SettingSlot, SlotEditor},
+    menu::{SettingSlot, SlotCue, SlotEditor},
     power::{IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
     uart::UartIdle,
 };
@@ -508,12 +508,15 @@ impl App {
         }
 
         let ext_active = self.bms.tick_external_shutdown_ms(1);
-        #[cfg(target_os = "none")]
-        self.handle_button_and_slots(sample, input);
-        #[cfg(not(target_os = "none"))]
-        self.handle_button_and_slots(sample, input, 1);
+        if self.button.has_clicks() || self.menu.is_active() {
+            #[cfg(target_os = "none")]
+            self.handle_button_and_slots(sample, input);
+            #[cfg(not(target_os = "none"))]
+            self.handle_button_and_slots(sample, input, 1);
+        }
 
-        let mode = self.current_idle_mode();
+        // Inhibited timers reset above. Opening the menu also resets the timer.
+        let mode = self.idle.mode();
 
         if self.buzz_div.tick() {
             self.step_buzzer(platform, input, mode, ext_active, sample.pressed);
@@ -686,7 +689,7 @@ impl App {
             || self.charge.state() != ChargeState::None
     }
 
-    #[inline(always)]
+    #[cfg(not(target_os = "none"))]
     fn current_idle_mode(&self) -> IdleMode {
         if self.idle_inhibited() {
             IdleMode::Active
@@ -728,7 +731,7 @@ impl App {
         let hold_step = self.shutdown.hold_step();
         if hold_step != self.last_hold_step {
             self.last_hold_step = hold_step;
-            if hold_step >= 4 && ((SHUTDOWN_TICK_MASK >> hold_step) & 1 != 0) && tone.is_none() {
+            if ((SHUTDOWN_TICK_MASK >> hold_step) & 1 != 0) && tone.is_none() {
                 tone = Some(ToneId::MenuTick);
             }
         }
@@ -846,19 +849,13 @@ impl App {
                         .set_local_headlight(self.store.prefs.headlight_brightness);
                 }
             }
-            let raw_cue = cue.raw();
-            if raw_cue != 0 {
-                if raw_cue <= 4 {
-                    pips = raw_cue;
-                } else {
-                    self.pending_tone = match raw_cue {
-                        5 => Some(ToneId::MenuTick),
-                        6 => Some(ToneId::MenuConfirm),
-                        7 => Some(ToneId::Nack),
-                        8 => Some(ToneId::Ack),
-                        _ => None,
-                    };
-                }
+            match cue {
+                SlotCue::Silent => {}
+                SlotCue::Pips(count) => pips = count,
+                SlotCue::Tick => self.pending_tone = Some(ToneId::MenuTick),
+                SlotCue::Confirm => self.pending_tone = Some(ToneId::MenuConfirm),
+                SlotCue::Limit => self.pending_tone = Some(ToneId::Nack),
+                SlotCue::Exit => self.pending_tone = Some(ToneId::Ack),
             }
         }
 
