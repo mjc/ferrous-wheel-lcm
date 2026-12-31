@@ -12,7 +12,6 @@ use super::manifest::{
 };
 use crate::ImageVersion;
 
-#[inline(never)]
 fn encode_control_frame(frame: &mut [u8; REQUEST_LEN], page: u8, version: u32) {
     let mut writer = LeWriter::new(&mut frame[2..2 + REQUEST_PAYLOAD_LEN]);
     let _ = writer.write_bytes(&FRAME_PREFIX);
@@ -52,7 +51,10 @@ enum Phase {
     Failed,
 }
 
-/// Single-slot installer. A previous image is invalidated before body page zero.
+/// Host reference model for the single-slot bootloader transfer state machine.
+///
+/// A previous image is invalidated before body page zero. Bare-metal
+/// `lcm-bootloader` implements the compact target-side protocol directly.
 pub struct Installer {
     phase: Phase,
     current: Option<ImageVersion>,
@@ -107,7 +109,6 @@ impl Installer {
     }
 
     /// Validate and install a response, using its first 128 bytes as flash scratch.
-    #[inline(never)]
     pub fn accept_in_place(
         &mut self,
         flash: &mut impl Storage,

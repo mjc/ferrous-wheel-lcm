@@ -3,7 +3,7 @@ use lcm_core::{
     Board, Error, FootpadState, LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS, LCM_COMMAND_ID,
     LcmBrightness, Link, MAX_FRAME, Motion, Percent, RefloatState, Reply, Source,
     VALUES_SETUP_SELECTIVE_MASK, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, decode,
-    decode_values_selective, encode_charge, is_external_shutdown_payload,
+    decode_values_selective, is_external_shutdown_payload,
 };
 use refloat_protocol::{LCM_POLL_HEADER, encode_lcm_poll_frame};
 use std::num::NonZeroU8;
@@ -15,10 +15,26 @@ const RUN: [u8; 20] = [
 ];
 const DISABLED: [u8; 8] = [2, 3, 36, 101, 24, 61, 224, 3];
 
+/// Independent bitwise CRC-16/XMODEM (poly `0x1021`, init `0x0000`).
+fn crc16_xmodem(payload: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &byte in payload {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
 fn frame(payload: &[u8]) -> Vec<u8> {
     let mut out = vec![2, payload.len() as u8];
     out.extend(payload);
-    out.extend(vescpkg_client::crc16(payload).to_be_bytes());
+    out.extend(crc16_xmodem(payload).to_be_bytes());
     out.push(3);
     out
 }
@@ -166,14 +182,6 @@ fn no_reply_eventually_polls_vesc_and_rejects_late_replies() {
 }
 
 #[test]
-fn charge_notification_uses_magic_and_tenths() {
-    assert_eq!(
-        encode_charge(true, 820, 24),
-        [2, 9, 36, 101, 28, 151, 1, 3, 52, 0, 24, 38, 49, 3]
-    );
-}
-
-#[test]
 fn sdk_request_frames_match_golden_bytes() {
     assert_eq!(VALUES_REQUEST_FRAME, [2, 1, 4, 64, 132, 3]);
     assert_eq!(
@@ -197,82 +205,6 @@ fn sdk_request_frames_match_golden_bytes() {
             2, 14, 36, 101, 24, 65, 116, 111, 109, 95, 48, 95, 49, 95, 48, 0, 60, 111, 3,
         ]
     );
-}
-
-#[test]
-fn boards_use_distinct_pack_curves() {
-    for (board, empty, full) in [
-        (Board::PintV, 450, 630),
-        (Board::Xrv, 450, 630),
-        (Board::Gtv, 540, 756),
-        (Board::AdvP42a, 600, 840),
-        (Board::AdvDg40, 600, 840),
-        (Board::Adv2, 600, 840),
-        (Board::Atom, 594, 924),
-    ] {
-        assert_eq!(board.battery(empty), 0);
-        assert_eq!(board.battery(full), 100);
-        assert!((0..950).all(|v| board.battery(v) <= board.battery(v + 1)));
-    }
-    assert_ne!(Board::AdvP42a.battery(700), Board::AdvDg40.battery(700));
-    assert_eq!(Board::Atom.battery(660), 10);
-    assert!(Board::Atom.battery(665) > 10);
-}
-
-#[test]
-fn battery_curves_match_reference_division_exactly() {
-    const VTC6: [u32; 11] = [
-        3000, 3292, 3459, 3559, 3655, 3745, 3821, 3895, 4015, 4064, 4200,
-    ];
-    const P42A: [u32; 11] = [
-        3000, 3342, 3460, 3543, 3618, 3695, 3776, 3854, 3938, 4065, 4200,
-    ];
-    const DG40: [u32; 11] = [
-        3000, 3237, 3381, 3498, 3600, 3717, 3799, 3867, 3944, 4047, 4200,
-    ];
-    const S50S: [u32; 11] = [
-        3000, 3160, 3375, 3520, 3640, 3735, 3820, 3900, 4040, 4075, 4200,
-    ];
-    const RS50: [u32; 11] = [
-        2700, 2989, 3198, 3388, 3532, 3672, 3790, 3888, 4002, 4055, 4200,
-    ];
-    let reference = |series: u32, curve: &[u32; 11], decivolts: u16| -> u8 {
-        let mv = u32::from(decivolts) * 100 / series;
-        for i in 0..10 {
-            let (low, high) = (curve[i], curve[i + 1]);
-            if mv < high {
-                return (i as u8) * 10 + (mv.saturating_sub(low) * 10 / (high - low)) as u8;
-            }
-        }
-        100
-    };
-    for (board, series, curve) in [
-        (Board::PintV, 15, &VTC6),
-        (Board::Xrv, 15, &VTC6),
-        (Board::Gtv, 18, &P42A),
-        (Board::AdvP42a, 20, &P42A),
-        (Board::AdvDg40, 20, &DG40),
-        (Board::Adv2, 20, &S50S),
-        (Board::Atom, 22, &RS50),
-    ] {
-        for dv in 0..=1000 {
-            assert_eq!(
-                board.battery(dv),
-                reference(series, curve, dv),
-                "mismatch for {board:?} at {dv} dV"
-            );
-            assert_eq!(
-                board.cell_mv(dv),
-                u32::from(dv) * 100 / series,
-                "cell_mv mismatch for {board:?} at {dv} dV"
-            );
-        }
-        assert_eq!(board.battery(u16::MAX), 100);
-    }
-    for dv in 0..=u16::MAX {
-        let expected = u32::from(dv) * 100 / 22;
-        assert_eq!(Board::Atom.cell_mv(dv), expected, "22S mismatch at {dv} dV");
-    }
 }
 
 proptest::proptest! {
@@ -333,46 +265,6 @@ proptest::proptest! {
             proptest::prop_assert!(decode(&frame(&payload)).is_err());
         }
     }
-
-    #[test]
-    fn encode_charge_always_produces_valid_short_frame(
-        active in proptest::prelude::any::<bool>(),
-        decivolts in proptest::prelude::any::<i16>(),
-        deciamps in proptest::prelude::any::<i16>(),
-    ) {
-        let encoded = encode_charge(active, decivolts, deciamps);
-        let body = vesc_protocol::parse_short_frame(&encoded).expect("valid short frame");
-        proptest::prop_assert_eq!(body.len(), 9);
-        proptest::prop_assert_eq!(&body[..4], &[COMM_CUSTOM_APP_DATA, 101, 28, 151]);
-        proptest::prop_assert_eq!(body[4], u8::from(active));
-        proptest::prop_assert_eq!(&body[5..7], &decivolts.to_be_bytes());
-        proptest::prop_assert_eq!(&body[7..9], &deciamps.to_be_bytes());
-    }
-
-    #[test]
-    fn receive_parked_matches_full_receive_for_arbitrary_payloads(
-        enter_fallback in proptest::prelude::any::<bool>(),
-        body in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=80),
-    ) {
-        fn is_parked(t: Option<&lcm_core::Telemetry>) -> bool {
-            t.is_some_and(lcm_core::Telemetry::is_safe_parked_for_shutdown)
-        }
-
-        let wire = frame(&body);
-        let mut full = Link::default();
-        let mut fast = Link::default();
-        let slots = if enter_fallback { 4 } else { 1 };
-        for _ in 0..slots {
-            proptest::prop_assert_eq!(full.request(Board::PintV), fast.request(Board::PintV));
-        }
-
-        let r_full = full.receive(&wire).map(|t| is_parked(t.as_ref()));
-        let r_fast = fast.receive_parked(&wire);
-        proptest::prop_assert_eq!(r_full, r_fast);
-        for _ in 0..55 {
-            proptest::prop_assert_eq!(full.request(Board::PintV), fast.request(Board::PintV));
-        }
-    }
 }
 
 #[test]
@@ -386,7 +278,7 @@ fn reverse_duty_and_headlight_dir() {
             panic!()
         };
         assert_eq!(display.headlight_dir(&t), lcm_core::HeadlightDir::Reverse);
-        let pct = Percent::try_new(Board::PintV.battery(t.decivolts.get())).unwrap();
+        let pct = Percent::try_new(80).unwrap();
         lcm_core::Display::status_bar_with_options(pct, &t, 127, 90, None, false, &mut pixels);
         assert_eq!(pixels.iter().filter(|&&p| p != [0; 3]).count(), count);
     }
@@ -410,7 +302,7 @@ fn idle_lift_and_contacts() {
             panic!()
         };
         assert_eq!(display.headlight_dir(&t), dir);
-        let pct = Percent::try_new(Board::PintV.battery(t.decivolts.get())).unwrap();
+        let pct = Percent::try_new(80).unwrap();
         lcm_core::Display::status_bar_with_options(pct, &t, 127, 90, None, false, &mut pixels);
         assert_eq!(pixels[..5], [[0, 127, 127]; 5]);
         assert_eq!(pixels[5..], [[0; 3]; 5]);
@@ -426,111 +318,10 @@ fn low_pack_remains_visible_on_a_quiet_ride() {
         panic!()
     };
     let mut pixels = [[0u8; 3]; lcm_core::anim::BAR_PIXELS];
-    let pct = Percent::try_new(Board::PintV.battery(t.decivolts.get())).unwrap();
+    let pct = Percent::try_new(0).unwrap();
     lcm_core::Display::status_bar_with_options(pct, &t, 127, 90, None, false, &mut pixels);
     assert_eq!(pixels[0], [127, 0, 0]);
     assert_eq!(pixels[1..], [[0; 3]; 9]);
-}
-
-#[test]
-fn receive_parked_matches_full_receive_validation_and_fallback() {
-    fn is_parked(t: Option<&lcm_core::Telemetry>) -> bool {
-        t.is_some_and(|s| {
-            matches!(
-                s.source,
-                Source::Refloat {
-                    state,
-                    handtest: false,
-                    ..
-                } if matches!(state.as_u8(), 6..=13 | 15)
-            ) && matches!(s.motion, Motion::Parked { .. })
-                && s.pads.is_clear()
-                && s.erpm.unsigned_abs() <= 10
-                && s.input_current.as_centiamps().unsigned_abs() <= 100
-        })
-    }
-
-    let make_refloat = |flags: u8, level: u8, erpm: i16, amps: i16, mv10: i16, tail: &[u8]| {
-        let mut p = LCM_POLL_HEADER.to_vec();
-        p.extend([flags, 0, level]);
-        p.extend(erpm.to_be_bytes());
-        p.extend(amps.to_be_bytes());
-        p.extend(mv10.to_be_bytes());
-        p.extend(tail);
-        frame(&p)
-    };
-    let make_values = |permille: i16, mv10: i16, len: usize| {
-        let mut p = vec![0u8; len];
-        p[0] = COMM_GET_VALUES;
-        if len >= 29 {
-            p[21..23].copy_from_slice(&permille.to_be_bytes());
-            p[27..29].copy_from_slice(&mv10.to_be_bytes());
-        }
-        frame(&p)
-    };
-
-    let cases = [
-        // Qualifying parked states (6..=13, 15) and boundary erpm/amps
-        make_refloat(6, 0, 0, 0, 600, &[]),
-        make_refloat(11, 180, -10, -1, 1, &[0, 50, 100]),
-        make_refloat(13, 45, 10, 1, 600, &[10, 20, 30, 0xff]),
-        make_refloat(15, 0, 0, 0, 600, &[]),
-        // Non-parked valid Refloat states / flags / motion
-        make_refloat(0, 0, 0, 0, 600, &[]),
-        make_refloat(1, 50, 0, 0, 600, &[]),
-        make_refloat(4, 100, 0, 0, 600, &[]),
-        make_refloat(14, 0, 0, 0, 600, &[]),
-        make_refloat(0x1b, 0, 0, 0, 600, &[]),
-        make_refloat(0x8b, 0, 0, 0, 600, &[]),
-        make_refloat(11, 0, 11, 0, 600, &[]),
-        make_refloat(11, 0, -11, 0, 600, &[]),
-        make_refloat(11, 0, i16::MIN, 0, 600, &[]),
-        make_refloat(11, 0, 0, 2, 600, &[]),
-        make_refloat(11, 0, 0, -2, 600, &[]),
-        make_refloat(11, 0, 0, i16::MIN, 600, &[]),
-        // Invalid Refloat payloads
-        make_refloat(0x4b, 0, 0, 0, 600, &[]),
-        make_refloat(1, 101, 0, 0, 600, &[]),
-        make_refloat(11, 181, 0, 0, 600, &[]),
-        make_refloat(11, 0, 0, 0, 0, &[]),
-        make_refloat(11, 0, 0, 0, -1, &[]),
-        make_refloat(11, 0, 0, 0, 600, &[10]),
-        make_refloat(11, 0, 0, 0, 600, &[10, 20]),
-        make_refloat(11, 0, 0, 0, 600, &[10, 101, 20]),
-        // Disabled, valid/invalid GET_VALUES, and corrupt framing
-        DISABLED.to_vec(),
-        make_values(1000, 600, 54),
-        make_values(-1000, 600, 54),
-        make_values(1001, 600, 54),
-        make_values(-1001, 600, 54),
-        make_values(i16::MIN, 600, 54),
-        make_values(0, 0, 54),
-        make_values(0, 600, 53),
-        vec![2, 0, 0, 1, 3],
-        vec![2, 1, COMM_GET_VALUES, 0, 0, 3],
-    ];
-
-    // Check parity in both Refloat-pending and Vesc-pending states.
-    for case in &cases {
-        for enter_fallback in [false, true] {
-            let mut full = Link::default();
-            let mut fast = Link::default();
-            if enter_fallback {
-                for _ in 0..4 {
-                    assert_eq!(full.request(Board::PintV), fast.request(Board::PintV));
-                }
-            } else {
-                assert_eq!(full.request(Board::PintV), fast.request(Board::PintV));
-            }
-            let r_full = full.receive(case).map(|t| is_parked(t.as_ref()));
-            let r_fast = fast.receive_parked(case);
-            assert_eq!(r_full, r_fast, "mismatch on case {case:?}");
-            // Verify subsequent request sequence (including fallback & reprobe) matches.
-            for _ in 0..55 {
-                assert_eq!(full.request(Board::PintV), fast.request(Board::PintV));
-            }
-        }
-    }
 }
 
 #[test]
@@ -756,7 +547,7 @@ fn status_bar_erases_old_pixels_and_clears_direction_on_park() {
         display.headlight_dir(&sample),
         lcm_core::HeadlightDir::Forward
     );
-    let pct = Percent::try_new(Board::PintV.battery(sample.decivolts.get())).unwrap();
+    let pct = Percent::try_new(80).unwrap();
     lcm_core::Display::status_bar_with_options(pct, &sample, 127, 90, None, false, &mut pixels);
     assert_eq!(pixels[..5], [[0; 3]; 5]);
     assert_eq!(pixels[5..], [[0, 127, 127]; 5]);

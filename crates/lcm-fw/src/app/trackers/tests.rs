@@ -980,7 +980,10 @@ fn charge_tracker_20ms_path_reminds_exactly_at_one_hour() {
 fn charge_tracker_host_update_handles_large_dt_ms_without_dropping_or_overflowing() {
     // dt_ms = 2_000 must credit 2 seconds per tick (1,800 ticks = 3,600 s).
     let mut two_sec = ChargeTracker::new();
-    assert_eq!(two_sec.update(None, true, true, 1_000), ChargeState::Charging);
+    assert_eq!(
+        two_sec.update(None, true, true, 1_000),
+        ChargeState::Charging
+    );
     assert_eq!(two_sec.update(None, true, true, 2_000), ChargeState::Full);
     for _ in 0..1_799 {
         assert_eq!(two_sec.update(None, true, true, 2_000), ChargeState::Full);
@@ -992,7 +995,10 @@ fn charge_tracker_host_update_handles_large_dt_ms_without_dropping_or_overflowin
 
     // dt_ms = u16::MAX must neither wrap full_dwell_ms nor overflow full_remind_sub_ms.
     let mut max_dt = ChargeTracker::new();
-    assert_eq!(max_dt.update(None, true, true, 1_000), ChargeState::Charging);
+    assert_eq!(
+        max_dt.update(None, true, true, 1_000),
+        ChargeState::Charging
+    );
     assert_eq!(max_dt.update(None, true, true, u16::MAX), ChargeState::Full);
     // 55 * 65_535 = 3_604_425 ms >= 3_600_000 ms (first reminder fires on call 55).
     for _ in 0..54 {

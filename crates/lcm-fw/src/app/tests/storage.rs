@@ -117,10 +117,16 @@ fn every_interrupted_mirror_write_recovers_a_complete_record() {
     let mut a = Preferences::defaults();
     a.personal_color_hue = 0xff;
     let mut b = a;
-    b.toggle_flag(Preferences::FLAG_HEADLIGHTS);
+    b.set_flag(
+        Preferences::FLAG_HEADLIGHTS,
+        !b.flag(Preferences::FLAG_HEADLIGHTS),
+    );
     let mut c = b;
     c.personal_color_hue = 42;
-    c.toggle_flag(Preferences::FLAG_IDLE_TIMEOUT);
+    c.set_flag(
+        Preferences::FLAG_IDLE_TIMEOUT,
+        !c.flag(Preferences::FLAG_IDLE_TIMEOUT),
+    );
 
     let mut board = Mock::default();
     let mut store = PrefsStore::load(&mut board);

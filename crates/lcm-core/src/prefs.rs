@@ -251,13 +251,6 @@ impl Preferences {
         }
     }
 
-    /// Toggle a `FLAG_*` bit and return its new state.
-    #[inline(always)]
-    pub fn toggle_flag(&mut self, bit: u8) -> bool {
-        self.flags ^= bit;
-        self.flags & bit != 0
-    }
-
     /// Return whether audible buzzer feedback is enabled.
     #[inline(always)]
     #[must_use]

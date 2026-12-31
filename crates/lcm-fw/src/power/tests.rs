@@ -103,7 +103,6 @@ fn shutdown_op_strategy() -> impl Strategy<Value = ShutdownOp> {
 #[derive(Clone, Copy, Debug)]
 enum ExtOp {
     Trigger,
-    Cancel,
     Tick(u16),
 }
 
@@ -119,7 +118,6 @@ fn ext_dt_strategy() -> impl Strategy<Value = u16> {
 fn ext_op_strategy() -> impl Strategy<Value = ExtOp> {
     prop_oneof![
         2 => Just(ExtOp::Trigger),
-        1 => Just(ExtOp::Cancel),
         5 => ext_dt_strategy().prop_map(ExtOp::Tick),
     ]
 }
@@ -402,9 +400,8 @@ fn external_shutdown_waits_four_seconds_then_recovers() {
     ext.trigger();
     assert!(ext.tick_ms(1_500));
     ext.trigger();
-    assert_eq!(ext.elapsed_ms(), 1_500);
     assert!(ext.tick_ms(2_499));
-    assert_eq!(ext.elapsed_ms(), 3_999);
+    assert!(ext.is_active());
     assert!(!ext.tick_ms(1));
     assert_eq!(ext, ExternalShutdown::new());
 }
@@ -604,10 +601,6 @@ proptest! {
                         prop_assert_eq!(elapsed, before);
                     }
                 }
-                ExtOp::Cancel => {
-                    ext.cancel();
-                    elapsed = None;
-                }
                 ExtOp::Tick(dt_ms) => {
                     let expected = match elapsed {
                         None => false,
@@ -626,7 +619,6 @@ proptest! {
                 }
             }
             prop_assert_eq!(ext.is_active(), elapsed.is_some());
-            prop_assert_eq!(ext.elapsed_ms(), elapsed.unwrap_or(0));
             if let Some(e) = elapsed {
                 prop_assert!(e < EXTERNAL_SHUTDOWN_WAIT_MS);
             } else {

@@ -380,15 +380,22 @@ fn encode_hello(
     Some(writer.written())
 }
 
-fn try_queue_settings_get(state: &mut BridgeState) -> (u8, u8) {
+fn settings_preflight(state: &BridgeState) -> Option<(u8, u8)> {
     if state.is_update_busy() {
-        return (SETTINGS_ACK_BUSY_OTA, 0);
+        return Some((SETTINGS_ACK_BUSY_OTA, 0));
     }
     if state.is_settings_in_flight() {
-        return (SETTINGS_ACK_BUSY_REQUEST, state.settings_snapshot().seq);
+        return Some((SETTINGS_ACK_BUSY_REQUEST, state.settings_snapshot().seq));
     }
     if state.uart_status() != UartStatus::Ready {
-        return (SETTINGS_ACK_UART_UNAVAILABLE, 0);
+        return Some((SETTINGS_ACK_UART_UNAVAILABLE, 0));
+    }
+    None
+}
+
+fn try_queue_settings_get(state: &mut BridgeState) -> (u8, u8) {
+    if let Some(err) = settings_preflight(state) {
+        return err;
     }
     (
         SETTINGS_ACK_QUEUED,
@@ -443,61 +450,18 @@ fn handle_settings_command(
         }
         SettingsCommand::Set { op, value } => {
             let (ack, _) = reply.split_first_chunk_mut::<SETTINGS_ACK_LEN>()?;
-            if state.is_update_busy() {
-                return Some(encode_settings_ack(
-                    ack,
-                    CMD_SETTINGS_SET,
-                    SETTINGS_ACK_BUSY_OTA,
-                    0,
-                ));
-            }
-            if state.is_settings_in_flight() {
-                return Some(encode_settings_ack(
-                    ack,
-                    CMD_SETTINGS_SET,
-                    SETTINGS_ACK_BUSY_REQUEST,
-                    state.settings_snapshot().seq,
-                ));
-            }
-            if state.uart_status() != UartStatus::Ready {
-                return Some(encode_settings_ack(
-                    ack,
-                    CMD_SETTINGS_SET,
-                    SETTINGS_ACK_UART_UNAVAILABLE,
-                    0,
-                ));
-            }
-            if !state.has_settings_snapshot() {
-                return Some(encode_settings_ack(
-                    ack,
-                    CMD_SETTINGS_SET,
-                    SETTINGS_ACK_NOT_READ,
-                    0,
-                ));
-            }
-            let Some(action) = SettingsAction::from_raw(op, value) else {
-                return Some(encode_settings_ack(
-                    ack,
-                    CMD_SETTINGS_SET,
-                    SETTINGS_ACK_INVALID_VALUE,
-                    0,
-                ));
+            let (status, seq) = if let Some(err) = settings_preflight(state) {
+                err
+            } else if !state.has_settings_snapshot() {
+                (SETTINGS_ACK_NOT_READ, 0)
+            } else if let Some(action) =
+                SettingsAction::from_raw(op, value).filter(|&a| a != SettingsAction::Get)
+            {
+                (SETTINGS_ACK_QUEUED, state.queue_settings(action))
+            } else {
+                (SETTINGS_ACK_INVALID_VALUE, 0)
             };
-            if action == SettingsAction::Get {
-                return Some(encode_settings_ack(
-                    ack,
-                    CMD_SETTINGS_SET,
-                    SETTINGS_ACK_INVALID_VALUE,
-                    0,
-                ));
-            }
-            let seq = state.queue_settings(action);
-            Some(encode_settings_ack(
-                ack,
-                CMD_SETTINGS_SET,
-                SETTINGS_ACK_QUEUED,
-                seq,
-            ))
+            Some(encode_settings_ack(ack, CMD_SETTINGS_SET, status, seq))
         }
         SettingsCommand::Poll => encode_settings_poll(reply, state.settings_snapshot()),
         SettingsCommand::Cancel => {

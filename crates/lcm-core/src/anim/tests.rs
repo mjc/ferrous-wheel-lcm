@@ -27,23 +27,6 @@ fn zero_intensity_clears_every_pattern() {
 }
 
 #[test]
-fn special_patterns_clamp_and_respect_pixel_bounds() {
-    let mut a = Animator::new();
-    let mut p = [[0; 3]; BAR_PIXELS];
-    a.render_handtest(FootpadState::Left, 40, &mut p);
-    assert!(p[..5].iter().all(|v| *v == [0, 40, 0]));
-    assert!(p[5..].iter().all(|v| *v == [0; 3]));
-}
-
-#[test]
-fn remaining_overrides_render_the_requested_ranges() {
-    let mut a = Animator::new();
-    let mut p = [[0; 3]; BAR_PIXELS];
-    a.render_menu_bar(2, crate::Percent::MAX, 0, 100, &mut p);
-    assert!(p.iter().all(|pixel| *pixel != [0; 3]));
-}
-
-#[test]
 fn helpers_have_expected_endpoints() {
     assert_eq!(scale_u8(123, 255), 123);
     assert_eq!(tri_wave(0), 0);
