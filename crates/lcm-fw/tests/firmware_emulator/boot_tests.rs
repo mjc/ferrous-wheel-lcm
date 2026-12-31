@@ -384,7 +384,7 @@ fn unicorn_universal_cold_boot_wakes_without_button_press_and_latches_adv2_pd2()
     let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).expect("package v2");
     let flash = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
 
-    // Universal bootloader wakes after 500 ms settle without button press, and ADV2 PD2 >= 3.0 V
+    // Universal bootloader wakes after 500 ms settle without button press, and ADV2 PD2 >= 2.5 V
     // self-latches `active_low_charge_sense` into persistent EEPROM.
     let mut cfg_wake = EmuConfig::adv2_cold_boot();
     cfg_wake.reset_csr = 0;
@@ -402,7 +402,7 @@ fn unicorn_universal_cold_boot_wakes_without_button_press_and_latches_adv2_pd2()
     );
     assert_eq!(res.ignored_recovery_polls, 0);
     let saved = lcm_core::prefs::Preferences::decode(res.eeprom[..16].try_into().unwrap())
-        .expect("ADV2 PD2 >= 3.0 V must self-latch active_low_charge_sense to EEPROM");
+        .expect("ADV2 PD2 >= 2.5 V must self-latch active_low_charge_sense to EEPROM");
     assert!(saved.active_low_charge_sense());
 
     // Holding the button for 4,000 ms from cold boot still enters bootloader OTA recovery.
