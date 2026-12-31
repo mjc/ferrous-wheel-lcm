@@ -93,6 +93,47 @@ fn dist_h(pos: u8) -> u8 {
     if pos >= 5 { pos - 5 } else { 4 - pos }
 }
 
+/// Spark windows are 35 phases wide, 27 phases apart. The last window
+/// ends before wrap, so at most two sparks contribute to any frame.
+#[inline(never)]
+pub(super) fn render_weld(phase: u8, intensity: u8, pixels: &mut [[u8; 3]; super::BAR_PIXELS]) {
+    let xq = ((i32::from(phase) * 13) >> 4) - 24;
+    let mut sparks = [(0i32, 0u8); 2];
+    let mut active = 0;
+    for k in 0..7u8 {
+        let age = phase.wrapping_sub(28 + k * 27);
+        if age.wrapping_sub(1) < 35 {
+            let spread = (i32::from(age) * (150 + i32::from(k & 3) * 15)) >> 5;
+            let yq = if (0b1001001u8 >> k) & 1 != 0 {
+                xq - spread
+            } else {
+                xq + spread
+            };
+            let fade = scale_u8(255 - age * 7, 166);
+            if let Some(slot) = sparks.get_mut(active) {
+                *slot = (yq, fade);
+                active += 1;
+            }
+        }
+    }
+    for (pos, pixel) in (0..super::BAR_LEN).zip(pixels.iter_mut()) {
+        let iq = i32::from(pos) * 16;
+        let dq = xq - iq;
+        let mut acc = u32::from_le_bytes([PAL[0][0], PAL[0][1], PAL[0][2], 0]);
+        acc = ap(acc, 12, scale_u8(sq(255 - c8(dq << 2)), ramp16(dq)));
+        acc = ap(acc, 11, pk(-dq, 159));
+        for &(yq, fade) in sparks.iter().take(active) {
+            acc = ap(acc, 2, scale_u8(pk(iq - yq, 212), fade));
+        }
+        let [r, g, b, _] = acc.to_le_bytes();
+        *pixel = [
+            scale_u8(r, intensity),
+            scale_u8(g, intensity),
+            scale_u8(b, intensity),
+        ];
+    }
+}
+
 /// Render one pixel of a Ferrous Wheel original effect at `(pos, packed)`
 /// where `packed = [phase, unused, intensity, flip_bar]`.
 #[inline(never)]
@@ -149,27 +190,6 @@ pub(super) fn original_pixel(effect: Effect, pos: u8, packed: u32) -> [u8; 3] {
             acc = ap(acc, 9, u);
             acc = ap(acc, 10, t);
             acc = ap(acc, 11, s4_pos(u.min(t), 23));
-        }
-        Effect::Weld => {
-            let xq = ((i32::from(phase) * 13) >> 4) - 24;
-            let iq = i32::from(pos) * 16;
-            let dq = xq - iq;
-            acc = ap(acc, 12, scale_u8(sq(255 - c8(dq << 2)), ramp16(dq)));
-            acc = ap(acc, 11, pk(iq - xq, 159));
-            for k in 0..7u8 {
-                let age = phase.wrapping_sub(28 + k * 27);
-                if age.wrapping_sub(1) < 35 {
-                    let spread =
-                        ((u16::from(age) * (150 + u16::from(k & 3) * 15)) >> 5).to_le_bytes()[0];
-                    let yq = if (0b1001001u8 >> k) & 1 != 0 {
-                        xq - i32::from(spread)
-                    } else {
-                        xq + i32::from(spread)
-                    };
-                    let fade = scale_u8(255 - age.wrapping_mul(7), 166);
-                    acc = ap(acc, 2, scale_u8(pk(iq - yq, 212), fade));
-                }
-            }
         }
         _ => return [0; 3],
     }

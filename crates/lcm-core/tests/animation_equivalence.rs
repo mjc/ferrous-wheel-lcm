@@ -17,7 +17,10 @@ fn hash_frame(hash: &mut u64, pixels: &[[u8; 3]; BAR_PIXELS]) {
     }
 }
 
-#[expect(clippy::expect_used, reason = "a missing stable wire ID must fail this test")]
+#[expect(
+    clippy::expect_used,
+    reason = "a missing stable wire ID must fail this test"
+)]
 fn effect(id: u8) -> Effect {
     Effect::from_wire_id(id).expect("every stable effect ID is defined")
 }

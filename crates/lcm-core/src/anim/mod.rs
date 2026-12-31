@@ -173,126 +173,81 @@ pub fn decay_pixels(pixels: &mut [[u8; 3]; BAR_PIXELS]) {
     }
 }
 
-/// Evaluate one pixel's `(hue, value)` for the deduplicated legacy effects
-/// with all parameters passed in `r0..=r3` (`packed = [phase, random, intensity, flip_bar]`)
-/// outside the 10-pixel loop so LLVM's LICM does not hoist all arms onto a large
-/// Thumb-1 stack frame.
+/// Legacy wire aliases resolve once, before the ten-pixel loop.
+#[derive(Clone, Copy)]
+enum Pattern {
+    Classic,
+    Fire,
+    Scan,
+    Rainbow,
+    Expand,
+    Sparkle,
+    Police,
+    Wave,
+}
+
+/// Keep the four inputs in Thumb argument registers. The first two bytes
+/// contain the pattern-specific phase and random sample or precomputed level.
 #[inline(never)]
-fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) {
-    const HUE_RED: u8 = 0;
-    const HUE_FIRE: u8 = 12;
-    const HUE_GREEN: u8 = 86;
-    const HUE_BLUE: u8 = 172;
-    // Remap all 21 legacy wire IDs (0..=20) to 9 dense math groups so retired
-    // IDs alias cleanly to their retained visual behavior with zero jump bloat.
-    const GROUP: [u8; 21] = [
-        0, // 0: Off
-        0, // 1: Solid
-        1, // 2: Battery
-        3, // 3: KnightRider -> PersonalScan
-        3, // 4: Fire
-        4, // 5: Rainbow -> RainbowBar
-        0, // 6: Breathe
-        5, // 7: Expand
-        5, // 8: Implode -> Expand
-        6, // 9: Sparkle
-        3, // 10: Comet
-        7, // 11: Police -> TheFuzz
-        8, // 12: Wave
-        2, // 13: Classic
-        3, // 14: RainbowScan -> PersonalScan
-        4, // 15: RainbowMirror -> RainbowBar
-        4, // 16: RainbowBar
-        7, // 17: TheFuzz
-        4, // 18: Scroll120 -> RainbowBar
-        8, // 19: ComplementaryWave -> Wave
-        3, // 20: PersonalScan
-    ];
-
-    let [phase, random, intensity, flip_byte] = packed.to_le_bytes();
-    let flip_bar = flip_byte != 0;
-    let group = GROUP.get(usize::from(effect.id())).copied().unwrap_or(0);
-
-    match group {
-        0 => {
-            if effect == Effect::Off {
-                (HUE_RED, 0)
-            } else if effect == Effect::Breathe {
-                (hue, scale_u8(tri_wave(phase), intensity))
-            } else {
-                (hue, intensity)
-            }
-        }
-        // Render a uniform green preview when called without battery SoC; callers
-        // with a known SoC render Effect::Battery via Display::paint_battery_bar.
-        1 => (HUE_GREEN, intensity),
-        2 => {
-            let step = phase >> 4;
-            let sub = phase & 0x0f;
-            let val = if position < step {
+fn effect_pixel(pattern: Pattern, position: u8, hue: u8, packed: u32) -> (u8, u8) {
+    let [phase, extra, intensity, flip] = packed.to_le_bytes();
+    match pattern {
+        Pattern::Classic => (
+            hue,
+            if position < phase {
                 intensity
-            } else if position == step {
-                scale_u8(intensity, (sub << 4) | sub)
+            } else if position == phase {
+                extra
             } else {
                 0
-            };
-            (hue, val)
-        }
-        3 => {
-            if effect == Effect::Fire {
-                (
-                    HUE_FIRE,
-                    intensity
-                        .saturating_sub(position.wrapping_mul(12))
-                        .saturating_add(random & 31)
-                        .min(intensity),
-                )
-            } else {
-                let is_comet = effect == Effect::Comet;
-                let step = phase >> 3;
-                let (head, fade, pos) = if is_comet {
-                    (rem_by_10(step), 48, bar_pos(position, flip_bar))
-                } else {
-                    let raw = if step >= 18 { step - 18 } else { step };
-                    (if raw >= 10 { 18 - raw } else { raw }, 44, position)
-                };
-                let fade = pos.abs_diff(head).saturating_mul(fade);
-                (hue, intensity.saturating_sub(fade))
-            }
-        }
-        4 => (
-            phase.wrapping_add(bar_pos(position, flip_bar).wrapping_mul(25)),
+            },
+        ),
+        Pattern::Fire => (
+            12,
+            intensity
+                .saturating_sub(position * 12)
+                .saturating_add(extra & 31)
+                .min(intensity),
+        ),
+        Pattern::Scan => (
+            hue,
+            intensity.saturating_sub(position.abs_diff(phase).saturating_mul(extra)),
+        ),
+        Pattern::Rainbow => (
+            phase.wrapping_add(bar_pos(position, flip != 0).wrapping_mul(25)),
             intensity,
         ),
-        5 => {
-            let radius = rem_by_6(phase >> 4);
-            let lit = center_dist(position) <= radius;
-            (hue, if lit { intensity } else { 0 })
-        }
-        6 => (
+        Pattern::Expand => (
             hue,
-            if random.wrapping_add(position.wrapping_mul(29)) & 7 == 0 {
+            if center_dist(position) <= phase {
                 intensity
             } else {
                 0
             },
         ),
-        7 => {
-            let slot = (phase >> 2) & 0x0f;
-            let right = slot >= 8;
-            (
-                if right { HUE_BLUE } else { HUE_RED },
-                if (slot & 1) == 0 && (position >= 5) == right {
-                    intensity
-                } else {
-                    0
-                },
-            )
-        }
-        _ => {
-            let local = phase.wrapping_add(position.wrapping_mul(21));
-            (hue, scale_u8(tri_wave(local), intensity))
-        }
+        Pattern::Sparkle => (
+            hue,
+            if extra.wrapping_add(position.wrapping_mul(29)) & 7 == 0 {
+                intensity
+            } else {
+                0
+            },
+        ),
+        Pattern::Police => (
+            hue,
+            if (position >= 5) == (phase >= 8) {
+                extra
+            } else {
+                0
+            },
+        ),
+        Pattern::Wave => (
+            hue,
+            scale_u8(
+                tri_wave(phase.wrapping_add(position.wrapping_mul(21))),
+                intensity,
+            ),
+        ),
     }
 }
 
@@ -399,20 +354,69 @@ impl Animator {
         let Some(pixels) = pixels else {
             return;
         };
-        let packed = u32::from_le_bytes([
-            effect_phase,
-            self.random.to_le_bytes()[0],
-            intensity,
-            u8::from(flip_bar),
-        ]);
-        let is_original = effect.id() >= Effect::Temper.id();
+        let mut extra = self.random.to_le_bytes()[0];
+        let mut hue = hue;
+        let mut phase = effect_phase;
+        let pattern = match effect {
+            Effect::Off => return solid_bar(pixels, [0; 3]),
+            Effect::Solid => return solid_bar(pixels, hsv_to_rgb(hue, intensity)),
+            Effect::Battery => return solid_bar(pixels, hsv_to_rgb(86, intensity)),
+            Effect::Breathe => {
+                return solid_bar(
+                    pixels,
+                    hsv_to_rgb(hue, scale_u8(tri_wave(phase), intensity)),
+                );
+            }
+            Effect::Classic => {
+                extra = scale_u8(intensity, (phase & 15) * 17);
+                phase >>= 4;
+                Pattern::Classic
+            }
+            Effect::Fire => Pattern::Fire,
+            Effect::Comet => {
+                phase = bar_pos(rem_by_10(phase >> 3), flip_bar);
+                extra = 48;
+                Pattern::Scan
+            }
+            Effect::KnightRider | Effect::RainbowScan | Effect::PersonalScan => {
+                extra = 44;
+                phase >>= 3;
+                if phase >= 18 {
+                    phase -= 18;
+                }
+                if phase >= 10 {
+                    phase = 18 - phase;
+                }
+                Pattern::Scan
+            }
+            Effect::Rainbow | Effect::RainbowMirror | Effect::RainbowBar | Effect::Scroll120 => {
+                Pattern::Rainbow
+            }
+            Effect::Expand | Effect::Implode => {
+                phase = rem_by_6(phase >> 4);
+                Pattern::Expand
+            }
+            Effect::Sparkle => Pattern::Sparkle,
+            Effect::Police | Effect::TheFuzz => {
+                phase = (phase >> 2) & 15;
+                hue = if phase >= 8 { 172 } else { 0 };
+                extra = if phase & 1 == 0 { intensity } else { 0 };
+                Pattern::Police
+            }
+            Effect::Wave | Effect::ComplementaryWave => Pattern::Wave,
+            Effect::Weld => return originals::render_weld(phase, intensity, pixels),
+            Effect::Temper | Effect::Interference | Effect::EddyCurrent => {
+                let packed = u32::from_le_bytes([phase, 0, intensity, 0]);
+                for (pos, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
+                    *pixel = originals::original_pixel(effect, pos, packed);
+                }
+                return;
+            }
+        };
+        let packed = u32::from_le_bytes([phase, extra, intensity, u8::from(flip_bar)]);
         for (position, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
-            *pixel = if is_original {
-                originals::original_pixel(effect, position, packed)
-            } else {
-                let (pixel_hue, pixel_val) = effect_pixel(effect, position, hue, packed);
-                hsv_to_rgb(pixel_hue, pixel_val)
-            };
+            let (h, v) = effect_pixel(pattern, position, hue, packed);
+            *pixel = hsv_to_rgb(h, v);
         }
     }
 
