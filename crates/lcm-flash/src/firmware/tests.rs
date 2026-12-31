@@ -98,5 +98,20 @@ fn rejects_overlapping_bytes_missing_eof_and_record_after_eof() {
     );
 }
 
+#[test]
+fn validate_bundle_accepts_bootloader_ending_in_0xff_and_odd_shim_tail() -> Result<()> {
+    let mut shim = update::test_shim_image(80);
+    shim[78] = 0x00;
+    shim[79] = 0xff;
+    let mut bl = update::test_bl_image(64);
+    bl[63] = 0xff;
+    update::seal_bootloader(&mut bl)?;
+    let app = update::test_app_image(64);
+    let version = lcm_protocol::update::ImageVersion::try_new(7).unwrap();
+    let bundle = update::create_bundle(&shim, &bl, version, &app)?;
+    assert_eq!(update::validate_bundle(&bundle)?, version);
+    Ok(())
+}
+
 #[cfg(not(target_arch = "arm"))]
 mod properties;

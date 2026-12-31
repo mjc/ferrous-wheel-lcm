@@ -253,7 +253,7 @@ impl App {
 
     /// Record the latest decoded `ADC1` footpad and `PD2` charge-sense state.
     ///
-    /// Seeing `PD2 >= 3.0 V` physically proves an active-low ADV2 `CHG_IN`
+    /// Seeing `PD2 >= 2.5 V` physically proves an active-low ADV2 `CHG_IN`
     /// pull-up and latches `active_low_charge_sense` into persistent prefs.
     pub fn observe_adc(&mut self, adc: AdcState) {
         self.adc = adc;
@@ -467,11 +467,10 @@ impl App {
         if do_headlights {
             self.store.tick_debounce_20ms(1);
             let charger_present = self.store.prefs.active_low_charge_sense() && !self.adc.pd2_high;
-            self.charge.update(
+            self.charge.update_20ms(
                 current,
                 charger_present,
                 self.lighting.battery_soc().is_full(),
-                u16::from(HEADLIGHT_PERIOD_MS),
             );
             if self.pending_tone.is_none() && self.charge.take_full_reminder() {
                 self.pending_tone = Some(ToneId::Ack);

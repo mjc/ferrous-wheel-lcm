@@ -51,7 +51,7 @@ mod target {
 
     #[inline(never)]
     fn slot_a_flash() -> &'static [u8; BL_SIZE] {
-        // SAFETY: `BL_BASE..BL_BASE + BL_SIZE` is contiguous main flash (`0x0800_0200..0x0800_0A00`).
+        // SAFETY: `BL_BASE..BL_BASE + BL_SIZE` is contiguous main flash (`0x0800_0100..0x0800_0800`).
         unsafe { &*core::ptr::without_provenance::<[u8; BL_SIZE]>(mmio::addr_to_usize(BL_BASE)) }
     }
 
@@ -89,7 +89,7 @@ mod target {
     #[inline(never)]
     fn write_page(ramcode: &RamcodeReady, page: MainFlashPage, data: &AlignedBuf) -> bool {
         Watchdog::pet();
-        // SAFETY: `page` is validated outside `lcm-shim` (pages 4..20, 20, or 127),
+        // SAFETY: `page` is validated outside `lcm-shim` (pages 2..16, 16, or 127),
         // `data` is 2-byte aligned in SRAM, and interrupts remain masked.
         unsafe {
             let halfwords = &*data.0.as_ptr().cast::<[u16; PAGE_SIZE / 2]>();
@@ -203,12 +203,12 @@ mod target {
             let mut attempt = 0u8;
             while attempt < MAX_RETRIES {
                 attempt += 1;
-                // Step 1: Invalidate Slot A header (page 4) FIRST so any power cut
+                // Step 1: Invalidate Slot A header (page 2) FIRST so any power cut
                 // forces `lcm-shim` to fall back to Slot B (`FWB2`).
                 if !write_page(&ramcode, header_page, &erased) {
                     continue;
                 }
-                // Step 2: Program pages 5..20, skipping unchanged pages.
+                // Step 2: Program pages 3..16, skipping unchanged pages.
                 let mut ok = true;
                 let mut idx = 1u8;
                 while idx < BL_PAGES_U8 {
@@ -225,7 +225,7 @@ mod target {
                 if !ok {
                     continue;
                 }
-                // Step 3: Commit Slot A header (page 4) LAST.
+                // Step 3: Commit Slot A header (page 2) LAST.
                 fill_page(&mut buf.0, 0);
                 if !write_page(&ramcode, header_page, &buf) {
                     continue;
@@ -242,7 +242,7 @@ mod target {
             }
         }
 
-        // Cleanup: erase app manifest (page 127) first, then Slot B header (page 20).
+        // Cleanup: erase app manifest (page 127) first, then Slot B header (page 16).
         // Slot A is already valid and always wins over Slot B in `lcm-shim`.
         let _ = write_page(&ramcode, PageIndex::MANIFEST.flash_page(), &erased);
         let _ = write_page(&ramcode, PageIndex::FIRST.flash_page(), &erased);
