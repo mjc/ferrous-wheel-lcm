@@ -96,7 +96,7 @@ fn build_gcc_startup_fixture(extra_insns: &[u16], extra_pool: &[u32]) -> Vec<u8>
         movs_imm(2, 0xa0),
         orrs(1, 2),
         str_imm(1, 0, GPIO_MODER),
-        // GPIOC: output mode on PC5 (charging) and clear via BRR
+        // Adversarial fixture: configure PC5 as an output, then clear it via BRR.
         0, // ldr r0, =GPIOC_BASE
         movs_imm(1, 0x04),
         0x0209, // lsls r1, r1, #8 (0x0400 -> PC5 output)
@@ -219,7 +219,7 @@ fn app_rejects_gpioa_moder_via_literal_and_shift() {
 
 #[test]
 fn app_rejects_gpioc_bsrr_gpiod_afrl_and_flash_ctrl() {
-    // GPIOC_BSRR setting PC5 (0x20, charge MOSFET) must still be rejected:
+    // GPIOC_BSRR setting PC5 (0x20) must still be rejected:
     // ldr r0, [pc, #4]; movs r1, #0x20; str r1, [r0, #0x18]; b .
     let pc5 = build_thumb_image(
         APP_BASE,

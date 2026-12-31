@@ -12,7 +12,7 @@ pub enum StopReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlashCut {
     /// Cut power immediately after page erase `replace` completes (`0` = manifest invalidation,
-    /// `1..=107` = body pages `0..=106`, `108` = manifest commit).
+    /// `1..=111` = body pages `0..=110`, `112` = manifest commit).
     Erase { replace: usize },
     /// Cut power immediately after committing `halfwords` halfwords (`1..=64`) of page `replace`.
     Program { replace: usize, halfwords: usize },
@@ -20,9 +20,9 @@ pub enum FlashCut {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pc5Policy {
-    /// Non-ADV2 profiles (e.g. PintV): reset PC5 LOW before configuring push-pull output.
+    /// Legacy non-ADV2 behavior: reset PC5 LOW before configuring push-pull output.
     LowOutput,
-    /// ADV2: published schematic ties PC5 to PD2/CHG_IN; leave floating input with no bias.
+    /// Current behavior on every profile: leave PC5 as a floating input with no bias.
     FloatingInput,
 }
 
@@ -804,7 +804,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 uc.get_data_mut().rcc_apb2enr = val32;
             }
 
-            // Trap 3: GPIO SWD preservation, board-specific PC5 mode, and post-LCKR lock enforcement.
+            // Trap 3: GPIO SWD preservation, PC5 mode, and post-LCKR lock enforcement.
             if let Some(port) = gpio_port_for_addr(addr) {
                 let offset = (addr as u32) - port;
                 if offset == GPIO_ODR {

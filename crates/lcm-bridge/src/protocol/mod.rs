@@ -158,7 +158,7 @@ impl OtaState {
 /// Wire reply code returned by `CMD_UPDATE_PAGE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageStatus {
-    /// Page accepted into the app image buffer; echoes the page index (`0..108`).
+    /// Page accepted into the app image buffer; echoes the page index (`0..112`).
     Accepted(lcm_protocol::update::PageIndex),
     /// Payload length did not equal `PAGE_SIZE`.
     InvalidLength,

@@ -512,7 +512,7 @@ pub const fn is_swd_safe_afrh(port: u32, clear: u32, set: u32) -> bool {
 /// Compile-time validated GPIO pin bound to a specific port base (`GPIOA..=GPIOD`)
 /// and non-SWD pin index (`0..=15`).
 ///
-/// Board-specific pin policies (such as keeping `PC5` low) remain in the board
+/// Board-specific pin policies (such as reserving `PC5`) remain in the board
 /// layer; `Pin` enforces only HK32F030M port bounds, pin bounds, and SWD
 /// preservation (`PB5`, `PD5`, `PA13`, `PA14`).
 ///

@@ -26,12 +26,11 @@ pub use hk32f030m::regs::{
 pub use lcm_protocol::update::APP_WRITABLE_MASK as LOADER_PROTECTED;
 pub use protection::{OptionBytes, WriteProtection};
 
-/// `PC5` pin blocked from being driven HIGH by `Policy::App` and `BoardOutput` on every profile.
+/// `PC5` pin left as a floating input by the bootloader and blocked from being driven by apps.
 ///
-/// On V3.4 (ADV1-era) hardware `PC5` drives optocoupler `U11` / the charge relay coil (in parallel
-/// with `MBR20100DT` diodes); non-ADV2 profiles (including `PintV`, pending per-kit continuity
-/// verification) hold `PC5` LOW as an output. On `ADV2`, `ADV2_LCM_ESC_Core.PDF` ties `PC5` to
-/// `PD2`/`CHG_IN`, so the `adv2` bootloader leaves `PC5` a floating input (no output or bias).
+/// The board and bootloader keep `PC5` unconfigured on every profile. On `ADV2`, the published
+/// schematic ties it to `PD2`/`CHG_IN`; leaving the pin floating also preserves the hardware reset
+/// Hi-Z state on V3.4/PintV boards.
 pub const CHARGER_ENABLE_PIN: GpioPin = GpioPin::new(5);
 
 #[cfg(test)]

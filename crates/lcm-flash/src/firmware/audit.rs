@@ -34,13 +34,10 @@
 //!   loaders can lock those pins in place.)
 //!
 //! - **`PC5` protection (apps only):**
-//!   On V3.4 hardware `PC5` drives the charge optocoupler/relay coil; on `PintV`
-//!   it is held LOW until per-kit continuity is verified; on `ADV2` the published
-//!   schematic ties `PC5` to `PD2`/`CHG_IN` so the bootloader leaves it a floating
-//!   input. Applications share port C with the front and rear lights (`PC6`/`PC7`),
-//!   so [`Policy::App`] rejects `GPIOC_ODR` (which overwrites all 16 pins at
-//!   once) and allows `GPIOC_BSRR` only for known constant values whose `PC5`
-//!   set bit (`1 << 5`) is `0` on every profile.
+//!   The bootloader leaves `PC5` as a floating input on every profile. Applications
+//!   share port C with the front and rear lights (`PC6`/`PC7`), so [`Policy::App`]
+//!   rejects `GPIOC_ODR` (which overwrites all 16 pins at once) and permits
+//!   `GPIOC_BSRR` only when a known constant value does not set `PC5` (`1 << 5`).
 //!
 //! - **Independent Watchdog (`IWDG_KR = 0xAAAA`, apps only):**
 //!   Once enabled, the watchdog resets the chip unless software periodically
@@ -54,8 +51,9 @@
 //!   bootloader or regular C/ALCM firmware) that initialize clocks and pins
 //!   themselves. It enforces Option Byte and SWD-pin safety.
 //! - [`Policy::App`] allows EEPROM and clock gate access while blocking main flash writes,
-//!   any GPIO configuration register, `GPIOC_ODR`, `PC5` via `GPIOC_BSRR`, and
-//!   non-reload `IWDG` writes. `IOMUX` (`0x4001_7c00..0x4001_8000`) is
+//!   any GPIO configuration register, `GPIOC_ODR`, and `GPIOC_BSRR` values that
+//!   may set `PC5` HIGH, and non-reload `IWDG` writes. `IOMUX`
+//!   (`0x4001_7c00..0x4001_8000`) is
 //!   forbidden in both policies to close the `PB5`/`PD5` SWD pinmux gap.
 //!
 //! # How the analysis works

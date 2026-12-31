@@ -230,7 +230,7 @@ mod update_tests {
             request_count.load(Ordering::Relaxed),
             usize::from(update::APP_PAGES_U8) + 1
         );
-        // The Installer emits a manifest request, all 107 body requests, then CONFIRM.
+        // The Installer emits a manifest request, all 111 body requests, then CONFIRM.
     }
 
     #[test]
