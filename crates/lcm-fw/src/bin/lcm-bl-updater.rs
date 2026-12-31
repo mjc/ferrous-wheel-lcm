@@ -76,9 +76,18 @@ mod target {
     #[inline(never)]
     fn fill_page(dst: &mut [u8; PAGE_SIZE], page_idx: u8) {
         let start = usize::from(page_idx) * PAGE_SIZE;
+        let expected = if start < NEW_BL.len() {
+            &NEW_BL[start..]
+        } else {
+            &[]
+        };
         let mut i = 0usize;
         while i < PAGE_SIZE {
-            dst[i] = NEW_BL.get(start + i).copied().unwrap_or(0xff);
+            dst[i] = if i < expected.len() {
+                expected[i]
+            } else {
+                0xff
+            };
             i += 1;
         }
     }
@@ -87,7 +96,11 @@ mod target {
     fn page_matches(flash_page: MainFlashPage, page_idx: u8) -> bool {
         let current = flash::page_bytes(flash_page);
         let start = usize::from(page_idx) * PAGE_SIZE;
-        let expected = NEW_BL.get(start..).unwrap_or(&[]);
+        let expected = if start < NEW_BL.len() {
+            &NEW_BL[start..]
+        } else {
+            &[]
+        };
         let mut i = 0usize;
         while i < PAGE_SIZE {
             let byte = if i < expected.len() {

@@ -19,8 +19,6 @@ const SYST_CSR_COUNTFLAG: u32 = 1 << 16;
 ///   [`Self::wait_ms_at_least`]: `0` returns immediately, while any positive
 ///   duration drains stale `COUNTFLAG`, waits for a fresh rollover edge, and
 ///   then counts `ms` full 1 ms intervals (elapsed time in `[ms, ms + 1]` ms).
-/// - [`Self::wait_ms_ticks`] exposes the division-free rollover counter for
-///   callers that explicitly accept phase-dependent shorter delays.
 #[derive(Debug)]
 pub struct MillisecondTick {
     _private: (),
@@ -47,18 +45,6 @@ impl MillisecondTick {
     #[must_use]
     pub fn tick(&self) -> bool {
         tick()
-    }
-
-    /// Wait `ms` 1 ms `SysTick` `COUNTFLAG` transitions (division-free).
-    ///
-    /// Does **not** satisfy the strict `embedded-hal` minimum-delay contract:
-    /// a stale `COUNTFLAG` allows the first iteration to return immediately,
-    /// and starting near rollover can return up to ~1 ms early. Use
-    /// [`Self::wait_ms_at_least`] or [`DelayNs`] when a strict lower bound is
-    /// required.
-    #[inline]
-    pub fn wait_ms_ticks(&self, ms: u32) {
-        wait_ms_ticks(ms);
     }
 
     /// Block for at least `ms` complete 1 ms `SysTick` intervals.

@@ -366,6 +366,7 @@ impl Preferences {
     }
 
     /// Encode this record into the fixed-size EEPROM wire representation.
+    #[cfg(not(target_os = "none"))]
     #[must_use]
     pub fn encode(&self) -> [u8; PREFS_BYTES] {
         let mut record = [0u8; PREFS_BYTES];
@@ -434,6 +435,7 @@ impl Preferences {
     }
 
     /// Decode a record, rejecting unknown versions, invalid animation values, or bad CRC.
+    #[cfg(not(target_os = "none"))]
     #[must_use]
     pub fn decode(raw: &[u8; PREFS_BYTES]) -> Option<Self> {
         let mut prefs = Self::defaults();

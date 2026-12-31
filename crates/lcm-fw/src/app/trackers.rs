@@ -175,7 +175,14 @@ impl ChargeTracker {
         charger_present: bool,
         is_full_soc: bool,
     ) -> ChargeState {
-        self.update_inner(telemetry, charger_present, is_full_soc, 20, None)
+        #[cfg(target_os = "none")]
+        {
+            self.update_inner(telemetry, charger_present, is_full_soc, 20)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.update_inner(telemetry, charger_present, is_full_soc, 20, None)
+        }
     }
 
     #[cfg(not(target_os = "none"))]
@@ -196,7 +203,7 @@ impl ChargeTracker {
         charger_present: bool,
         is_full_soc: bool,
         dt_ms: u16,
-        variable_ms: Option<u16>,
+        #[cfg(not(target_os = "none"))] variable_ms: Option<u16>,
     ) -> ChargeState {
         let refloat_charging = match telemetry {
             Some(t) => match t.source {
@@ -234,7 +241,6 @@ impl ChargeTracker {
             }
             #[cfg(target_os = "none")]
             {
-                let _ = variable_ms;
                 self.tick_reminder_20ms();
             }
         } else {

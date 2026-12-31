@@ -112,6 +112,7 @@ impl Effect {
     }
 
     /// Return the previous effect, wrapping from the first to the last.
+    #[cfg(test)]
     #[must_use]
     pub const fn prev(self) -> Self {
         self.step(false)
@@ -311,6 +312,7 @@ impl Animator {
     }
 
     /// Return the current animation phase.
+    #[cfg(test)]
     #[must_use]
     pub const fn phase(&self) -> u8 {
         self.phase
@@ -326,6 +328,7 @@ impl Animator {
     }
 
     /// Advance the animation without drawing a bar hidden by a higher priority scene.
+    #[cfg(test)]
     pub fn advance(&mut self, effect: Effect) {
         self.step_effect_oriented(effect, 0, 0, false, None);
     }

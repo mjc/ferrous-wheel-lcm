@@ -40,14 +40,6 @@ impl<const N: usize> EepromRegion<N> {
         }
     }
 
-    /// Read exactly the bytes in this region.
-    #[must_use]
-    pub fn read(self) -> [u8; N] {
-        let mut out = [0u8; N];
-        self.read_into(&mut out);
-        out
-    }
-
     /// Program changed bytes only. An empty region never unlocks the controller.
     ///
     /// # Errors

@@ -51,6 +51,7 @@ impl<P, const ACTIVE_HIGH: bool> Signal<P, ACTIVE_HIGH> {
     }
 
     /// Borrow the wrapped raw pin.
+    #[cfg(test)]
     #[must_use]
     pub const fn inner(&self) -> &P {
         &self.0

@@ -20,6 +20,8 @@ const CMD_UPDATE_ARM: u8 = 0x32;
 const CMD_UPDATE_STATUS: u8 = 0x33;
 const CMD_UPDATE_ENTER_OTA: u8 = 0x34;
 const CMD_UPDATE_RESET: u8 = 0x35;
+const PAGE_MAX_ATTEMPTS: u8 = 3;
+const PAGE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 wire_enum! {
     /// Rev 3 bridge OTA state decoded from `CMD_UPDATE_STATUS`.
@@ -160,14 +162,9 @@ pub fn update(
             .and_then(update::PageIndex::try_new)
             .context("bootloader page index out of range")?;
         let command = update_page_command(page_idx, bytes);
-        if let Err(mismatch) = exchange_ack(&mut session, &command, [CMD_UPDATE_PAGE, command[1]])
-            .with_context(|| format!("CMD_UPDATE_PAGE {page}"))?
-        {
-            bail!(
-                "bridge rejected app page {page}: {:02x?}",
-                mismatch.as_slice()
-            );
-        }
+        send_page_with_retry(page, || {
+            exchange_ack(&mut session, &command, [CMD_UPDATE_PAGE, command[1]])
+        })?;
     }
     let arm = update_arm_command(image);
     if let Err(mismatch) =
@@ -292,6 +289,35 @@ fn exchange_ack(
     })
 }
 
+fn send_page_with_retry(
+    page: usize,
+    mut send: impl FnMut() -> Result<std::result::Result<(), AckMismatch>>,
+) -> Result<()> {
+    let mut attempt = 1;
+    loop {
+        match send() {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(mismatch)) => {
+                bail!(
+                    "bridge rejected app page {page}: {:02x?}",
+                    mismatch.as_slice()
+                );
+            }
+            Err(err) if attempt == PAGE_MAX_ATTEMPTS => {
+                return Err(err).with_context(|| format!("CMD_UPDATE_PAGE {page}"));
+            }
+            Err(err) => {
+                eprintln!(
+                    "Retrying app page {page} (attempt {}/{PAGE_MAX_ATTEMPTS}): {err}",
+                    attempt + 1
+                );
+                thread::sleep(PAGE_RETRY_BACKOFF);
+                attempt += 1;
+            }
+        }
+    }
+}
+
 fn classify_ack_reply(
     expected_opcode: u8,
     expected: [u8; 2],
@@ -355,6 +381,60 @@ mod update_tests {
         assert_eq!(command[0], CMD_UPDATE_PAGE);
         assert_eq!(command[1], last.as_u8());
         assert_eq!(&command[2..], &data);
+    }
+
+    #[test]
+    fn page_retry_succeeds_on_first_attempt() {
+        let mut attempts = 0;
+        send_page_with_retry(7, || {
+            attempts += 1;
+            Ok(Ok(()))
+        })
+        .unwrap();
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn page_retry_recovers_after_two_timeouts() {
+        let mut attempts = 0;
+        send_page_with_retry(81, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(anyhow::anyhow!("ReplyTimeout"))
+            } else {
+                Ok(Ok(()))
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn page_retry_stops_immediately_on_rejection_ack() {
+        let mut attempts = 0;
+        let result = send_page_with_retry(109, || {
+            attempts += 1;
+            Ok(Err(AckMismatch::from_reply(&[CMD_UPDATE_PAGE, 0xff])))
+        });
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "bridge rejected app page 109: [31, ff]"
+        );
+    }
+
+    #[test]
+    fn page_retry_returns_last_error_after_three_timeouts() {
+        let mut attempts = 0;
+        let result = send_page_with_retry(24, || {
+            attempts += 1;
+            Err(anyhow::anyhow!("ReplyTimeout {attempts}"))
+        });
+        assert_eq!(attempts, PAGE_MAX_ATTEMPTS);
+        let error = result.unwrap_err();
+        let context = format!("{error:#}");
+        assert!(context.contains("CMD_UPDATE_PAGE 24"));
+        assert!(context.contains("ReplyTimeout 3"));
     }
 
     #[test]

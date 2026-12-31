@@ -317,18 +317,17 @@ impl App {
             }
             match settings::classify_request_payload(body) {
                 DecodedSettingsRequest::NotSettings => {}
-                decoded => {
+                DecodedSettingsRequest::Valid(req) => {
                     let action = self.observe_settings_slot(kind, platform);
                     if action == AppAction::Continue {
-                        match decoded {
-                            DecodedSettingsRequest::Valid(req) => {
-                                self.handle_settings_request(req, platform);
-                            }
-                            DecodedSettingsRequest::InvalidValue { seq } => {
-                                self.queue_invalid_settings_reply(seq);
-                            }
-                            DecodedSettingsRequest::NotSettings => {}
-                        }
+                        self.handle_settings_request(req, platform);
+                    }
+                    return action;
+                }
+                DecodedSettingsRequest::InvalidValue { seq } => {
+                    let action = self.observe_settings_slot(kind, platform);
+                    if action == AppAction::Continue {
+                        self.queue_invalid_settings_reply(seq);
                     }
                     return action;
                 }

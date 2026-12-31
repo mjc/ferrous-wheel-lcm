@@ -3,8 +3,10 @@
 use hk32f030m::PAGE_SIZE;
 use vesc_protocol::{LeReader, LeWriter, parse_short_frame, seal_short_frame};
 
+#[cfg(not(target_os = "none"))]
+use super::layout::CONFIRM_LEN;
 use super::layout::{
-    APP_BODY_SIZE, BodyPage, CONFIRM_LEN, DATA_OFFSET, DONE_PAGE_INDEX, FIELDS_LEN, FRAME_PREFIX,
+    APP_BODY_SIZE, BodyPage, DATA_OFFSET, DONE_PAGE_INDEX, FIELDS_LEN, FRAME_PREFIX,
     MANIFEST_PAGE_INDEX, PageIndex, REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN, Storage,
 };
 use super::manifest::{
@@ -99,6 +101,7 @@ impl Installer {
     }
 
     /// Encode the completion confirmation after a successful manifest commit.
+    #[cfg(not(target_os = "none"))]
     #[must_use]
     pub fn confirmation_into(&self, frame: &mut [u8; CONFIRM_LEN]) -> bool {
         let Phase::Installed(version) = self.phase else {
