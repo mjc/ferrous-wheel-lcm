@@ -163,7 +163,8 @@ pub fn set_headlights(pwm: &Pwm977Hz, level: Headlight) {
 
 /// Bitbang 10 RGB pixels onto the `PD4` WS2812 status bar.
 pub fn show_pixels(pixels: &[[u8; 3]; 10]) {
-    ws2812::bitbang_10_grb::<GPIOD_BASE, 4>(pixels);
+    let pin = BoardOutput::<GPIOD_BASE, 4>::new();
+    let Ok(()) = crate::status_bar::write(&mut ws2812::Bitbang(pin.0), pixels);
 }
 
 /// Default timeout (`ms`) for transmitting one short recovery or poll frame.

@@ -37,5 +37,8 @@ pub mod signal;
 /// Nonblocking cooperative UART frame session.
 pub mod uart;
 
+#[cfg(any(test, target_os = "none"))]
+mod status_bar;
+
 #[cfg(test)]
 mod tests;

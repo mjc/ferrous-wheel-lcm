@@ -915,6 +915,7 @@ dependencies = [
  "cortex-m",
  "embedded-hal 1.0.0",
  "proptest",
+ "vesc-leds",
 ]
 
 [[package]]
@@ -1193,6 +1194,7 @@ dependencies = [
  "proptest",
  "refloat-protocol",
  "unicorn-engine",
+ "vesc-leds",
  "vesc-math",
  "vesc-protocol",
 ]
@@ -1675,7 +1677,7 @@ dependencies = [
 [[package]]
 name = "refloat-protocol"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948#ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948"
+source = "git+https://github.com/mjc/vesc-rust?rev=14391b1840d3a4c5af8019cb6764b609c8c7707c#14391b1840d3a4c5af8019cb6764b609c8c7707c"
 dependencies = [
  "bitflags 2.13.3",
  "vesc-math",
@@ -2240,14 +2242,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77439c1b53d2303b20d9459b1ade71a83c716e3f9c34f3228c00e6f185d6c002"
 
 [[package]]
+name = "vesc-leds"
+version = "0.1.0"
+source = "git+https://github.com/mjc/vesc-rust?rev=14391b1840d3a4c5af8019cb6764b609c8c7707c#14391b1840d3a4c5af8019cb6764b609c8c7707c"
+dependencies = [
+ "vesc-math",
+]
+
+[[package]]
 name = "vesc-math"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948#ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948"
+source = "git+https://github.com/mjc/vesc-rust?rev=14391b1840d3a4c5af8019cb6764b609c8c7707c#14391b1840d3a4c5af8019cb6764b609c8c7707c"
 
 [[package]]
 name = "vesc-protocol"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948#ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948"
+source = "git+https://github.com/mjc/vesc-rust?rev=14391b1840d3a4c5af8019cb6764b609c8c7707c#14391b1840d3a4c5af8019cb6764b609c8c7707c"
 dependencies = [
  "vesc-math",
  "vesc-units",
@@ -2256,7 +2266,7 @@ dependencies = [
 [[package]]
 name = "vesc-units"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948#ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948"
+source = "git+https://github.com/mjc/vesc-rust?rev=14391b1840d3a4c5af8019cb6764b609c8c7707c#14391b1840d3a4c5af8019cb6764b609c8c7707c"
 dependencies = [
  "vesc-math",
 ]
@@ -2264,12 +2274,12 @@ dependencies = [
 [[package]]
 name = "vescpkg-build-support"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948#ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948"
+source = "git+https://github.com/mjc/vesc-rust?rev=14391b1840d3a4c5af8019cb6764b609c8c7707c#14391b1840d3a4c5af8019cb6764b609c8c7707c"
 
 [[package]]
 name = "vescpkg-client"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948#ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948"
+source = "git+https://github.com/mjc/vesc-rust?rev=14391b1840d3a4c5af8019cb6764b609c8c7707c#14391b1840d3a4c5af8019cb6764b609c8c7707c"
 dependencies = [
  "btleplug",
  "clap",
@@ -2285,7 +2295,7 @@ dependencies = [
 [[package]]
 name = "vescpkg-derive"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948#ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948"
+source = "git+https://github.com/mjc/vesc-rust?rev=14391b1840d3a4c5af8019cb6764b609c8c7707c#14391b1840d3a4c5af8019cb6764b609c8c7707c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2295,9 +2305,10 @@ dependencies = [
 [[package]]
 name = "vescpkg-rs"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948#ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948"
+source = "git+https://github.com/mjc/vesc-rust?rev=14391b1840d3a4c5af8019cb6764b609c8c7707c#14391b1840d3a4c5af8019cb6764b609c8c7707c"
 dependencies = [
  "bitflags 2.13.3",
+ "vesc-leds",
  "vesc-math",
  "vesc-protocol",
  "vesc-units",
@@ -2308,7 +2319,7 @@ dependencies = [
 [[package]]
 name = "vescpkg-rs-sys"
 version = "0.1.0"
-source = "git+https://github.com/mjc/vesc-rust?rev=ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948#ba1f7dc96783d8cbd2bbacaf5ad5a122d9e2f948"
+source = "git+https://github.com/mjc/vesc-rust?rev=14391b1840d3a4c5af8019cb6764b609c8c7707c#14391b1840d3a4c5af8019cb6764b609c8c7707c"
 dependencies = [
  "bindgen 0.73.2",
  "quote",

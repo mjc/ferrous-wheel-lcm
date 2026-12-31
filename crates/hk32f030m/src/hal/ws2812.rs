@@ -1,6 +1,10 @@
-//! 32 MHz HSI bitbanged WS2812 driver (GRB wire order, interrupts masked).
+//! 32 MHz HSI bitbanged WS2812 driver (wire bytes, interrupts masked).
 
-use super::mmio::write;
+use core::convert::Infallible;
+use embedded_hal::digital::OutputPin;
+use vesc_leds::LedStrip;
+
+use super::{gpio::Output, mmio::write};
 use crate::regs::{GPIO_BRR, GPIO_BSRR, Pin};
 
 #[cfg(target_arch = "arm")]
@@ -76,31 +80,36 @@ fn send_bits<const PORT: u32, const PIN: u8>(mut shifted: u32, mut bits: u32) {
     }
 }
 
-/// Bitbang 10 RGB pixels (in GRB wire order) onto non-SWD `(PORT, PIN)` at 32 MHz HSI.
-///
-/// Caller must have configured the pin as push-pull output; interrupts are masked
-/// for the duration of the frame.
-#[inline(never)]
-pub fn bitbang_10_grb<const PORT: u32, const PIN: u8>(pixels: &[[u8; 3]; 10]) {
-    let bit = const { Pin::<PORT, PIN>::new().bit() };
-    let brr = PORT + GPIO_BRR;
-    let transmit = || {
-        // Reset pulse (>80 us low) before latching a new frame.
-        for _ in 0..512 {
-            // SAFETY: holding WS2812 data line low for reset latch.
-            unsafe { write(brr, bit) };
+/// WS2812 output on a push-pull pin at 32 MHz HSI with two flash wait states.
+/// Configure the pin before writing. Each nonempty write masks interrupts
+/// for the reset and the entire frame.
+pub struct Bitbang<const PORT: u32, const PIN: u8>(pub Output<PORT, PIN>);
+
+impl<const PORT: u32, const PIN: u8> LedStrip for Bitbang<PORT, PIN> {
+    type Error = Infallible;
+
+    #[inline]
+    fn write_bytes(&mut self, mut wire: &[u8]) -> Result<(), Self::Error> {
+        if wire.is_empty() {
+            return Ok(());
         }
-        for &[r, g, b] in pixels {
-            let grb_hi = (u32::from(g) << 24) | (u32::from(r) << 16) | (u32::from(b) << 8);
-            send_bits::<PORT, PIN>(grb_hi, 24);
-        }
-        // SAFETY: leave WS2812 line low between frames.
-        unsafe { write(brr, bit) };
-    };
-    #[cfg(target_arch = "arm")]
-    cortex_m::interrupt::free(|_| transmit());
-    #[cfg(not(target_arch = "arm"))]
-    transmit();
+        cortex_m::interrupt::free(|_| {
+            // Hold low for the reset interval before the first bit.
+            for _ in 0..512 {
+                self.0.set_low()?;
+            }
+            // Keep the 24-bit inner loop for RGB strips. A wire frame can
+            // also end in one or two bytes, for example on an RGBW strip.
+            while let Some((&[a, b, c], rest)) = wire.split_first_chunk::<3>() {
+                send_bits::<PORT, PIN>(u32::from_be_bytes([a, b, c, 0]), 24);
+                wire = rest;
+            }
+            for &byte in wire {
+                send_bits::<PORT, PIN>(u32::from(byte) << 24, 8);
+            }
+            self.0.set_low()
+        })
+    }
 }
 
 /// Fill all 10 RGB pixels with one packed GRB24 color (`(g << 24) | (r << 16) | (b << 8)`)
