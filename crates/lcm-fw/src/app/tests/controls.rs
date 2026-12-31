@@ -898,7 +898,7 @@ fn cooperative_1khz_refreshes_ws2812_at_250hz_and_paces_animation_phase() {
     app.store.prefs.animations = [lcm_core::anim::Effect::RainbowBar; 5];
     let parked = parked_frame();
     let len = usize::from(parked[1]) + 5;
-    let (_, kind) = app.next_poll_request();
+    let kind = app.next_poll_request().kind();
     assert_eq!(
         app.observe_frame(kind, Some(&parked[..len]), &mut p),
         AppAction::Continue
