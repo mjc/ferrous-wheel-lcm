@@ -315,9 +315,9 @@ impl UnlockedGpio {
     /// port fails the second `GPIOx_LCKR` confirmation read for
     /// `LCKK | GPIO_LCKR_ALL_PINS`.
     pub fn lock_all_ports(self) -> Result<LockedGpio, GpioLockError> {
+        const AB_MASK: u32 = AhbClocks::GPIOA.bits() | AhbClocks::GPIOB.bits();
         // SAFETY: `RCC_AHBENR` is a read-only clock-gate query here.
         let ahbenr = unsafe { read(RCC_BASE + rcc::AHBENR) };
-        const AB_MASK: u32 = AhbClocks::GPIOA.bits() | AhbClocks::GPIOB.bits();
         if (ahbenr & AB_MASK) != AB_MASK {
             return Err(GpioLockError::ClockDisabled(
                 if ahbenr & AhbClocks::GPIOA.bits() == 0 {

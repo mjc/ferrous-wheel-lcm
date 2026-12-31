@@ -160,8 +160,8 @@ impl PageIndex {
     /// Map to physical flash, past every bootloader page.
     #[must_use]
     pub const fn flash_page(self) -> MainFlashPage {
-        // `self.0 < APP_PAGES_U8` (108) and `BOOTLOADER_PAGES_U8` is 20, so the sum
-        // is always in `20..128`; masking with `0x7f` lets the compiler prove
+        // `self.0 < APP_PAGES_U8` (112) and `BOOTLOADER_PAGES_U8` is 16, so the sum
+        // is always in `16..128`; masking with `0x7f` lets the compiler prove
         // `from_index` cannot fail without pulling in panic machinery.
         match MainFlashPage::from_index(BOOTLOADER_PAGES_U8.wrapping_add(self.0) & 0x7f) {
             Some(p) => p,

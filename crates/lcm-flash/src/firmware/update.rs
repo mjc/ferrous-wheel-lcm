@@ -6,7 +6,7 @@ use crate::firmware::audit::{self, Policy};
 use anyhow::{Context, Result, ensure};
 use hk32f030m::{INITIAL_MSP, SHIM_VECTORS_LEN};
 use lcm_protocol::update::{
-    APP_BASE, APP_BODY_SIZE, APP_CODE_OFFSET, APP_MARKER, APP_SLOT_SIZE, BL_BASE, BL_HEADER_LEN,
+    APP_BASE, APP_BODY_SIZE, APP_CODE_OFFSET, APP_MARKER, APP_SLOT_SIZE, BL_BASE, BL_MIN_LEN,
     BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC, BOOTLOADER_SIZE, ImageVersion, SHIM_BASE,
     SHIM_MARKER, SHIM_SIZE, SLOT_B_BASE, is_slot_b_header, seal_bl_image, verify_app,
     verify_bl_slot,
@@ -64,19 +64,18 @@ fn validate_role_vectors(
     Ok(())
 }
 
-/// Validate an immutable Stage-0 micro-shim binary (`lcm-shim`, 512 B max).
+/// Validate an immutable Stage-0 micro-shim binary (`lcm-shim`, 256 B max).
 pub fn validate_shim(raw: &[u8]) -> Result<()> {
     validate_role_vectors(raw, SHIM_BASE, SHIM_SIZE, SHIM_MARKER, "shim")?;
     audit::verify_binary(Policy::Standalone, SHIM_BASE, raw)?;
     Ok(())
 }
 
-/// Validate a sealed Stage-1 Slot A bootloader binary (`FWBL` at `0x0800_0200`).
+/// Validate a sealed Stage-1 Slot A bootloader binary (`FWBL` at `0x0800_0100`).
 pub fn validate_bootloader(raw: &[u8]) -> Result<()> {
     ensure!(
-        (BL_HEADER_LEN + 2..=BL_SIZE).contains(&raw.len()),
-        "bootloader must contain {}..={BL_SIZE} bytes (got {})",
-        BL_HEADER_LEN + 2,
+        (BL_MIN_LEN..=BL_SIZE).contains(&raw.len()),
+        "bootloader must contain {BL_MIN_LEN}..={BL_SIZE} bytes (got {})",
         raw.len()
     );
     ensure!(
@@ -101,12 +100,11 @@ pub fn seal_bl_updater(raw: &mut [u8]) -> Result<()> {
     validate_bl_updater(raw)
 }
 
-/// Validate a sealed Slot B bootloader updater binary (`FWB2` at `0x0800_0A00`).
+/// Validate a sealed Slot B bootloader updater binary (`FWB2` at `0x0800_0800`).
 pub fn validate_bl_updater(raw: &[u8]) -> Result<()> {
     ensure!(
-        (BL_HEADER_LEN + 2..=APP_BODY_SIZE).contains(&raw.len()),
-        "bl-updater must contain {}..={APP_BODY_SIZE} bytes (got {})",
-        BL_HEADER_LEN + 2,
+        (BL_MIN_LEN..=APP_BODY_SIZE).contains(&raw.len()),
+        "bl-updater must contain {BL_MIN_LEN}..={APP_BODY_SIZE} bytes (got {})",
         raw.len()
     );
     ensure!(
@@ -135,7 +133,7 @@ pub fn validate_app(raw: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Audit and package an application (or `FWB2` updater) body into the 13,824-byte slot.
+/// Audit and package an application (or `FWB2` updater) body into the 14,336-byte slot.
 pub fn package_app(version: ImageVersion, raw_app: &[u8]) -> Result<[u8; APP_SLOT_SIZE]> {
     validate_app(raw_app)?;
     let slot =
@@ -180,7 +178,7 @@ pub fn validate_bundle(bytes: &[u8]) -> Result<ImageVersion> {
         .get(8..10)
         .and_then(|s| <[u8; 2]>::try_from(s).ok())
         .map(|b| usize::from(u16::from_le_bytes(b)))
-        .filter(|&len| (BL_HEADER_LEN + 2..=BL_SIZE).contains(&len))
+        .filter(|&len| (BL_MIN_LEN..=BL_SIZE).contains(&len))
         .unwrap_or(bl_region.len());
     validate_bootloader(&bl_region[..declared_len])?;
     let slot: &[u8; APP_SLOT_SIZE] = bytes[BOOTLOADER_SIZE..]
@@ -229,14 +227,14 @@ pub(crate) fn test_bl_image(len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
     let hdr = lcm_protocol::update::BlHeader {
         magic: *BL_SLOT_A_MAGIC,
-        entry_pc: BL_BASE + u32::try_from(BL_HEADER_LEN).unwrap() + 1,
+        entry_pc: BL_BASE + u32::try_from(lcm_protocol::update::BL_HEADER_LEN).unwrap() + 1,
         body_len: 0,
         bl_version: 1,
         app_start_page: lcm_protocol::update::BOOTLOADER_PAGES_U8,
         fnv32: 0,
     };
-    out[..BL_HEADER_LEN].copy_from_slice(&hdr.encode());
-    out[BL_HEADER_LEN..BL_HEADER_LEN + 2].copy_from_slice(&[0xfe, 0xe7]);
+    out[..lcm_protocol::update::BL_HEADER_LEN].copy_from_slice(&hdr.encode());
+    out[lcm_protocol::update::BL_HEADER_LEN..BL_MIN_LEN].copy_from_slice(&[0xfe, 0xe7]);
     seal_bootloader(&mut out).unwrap();
     out
 }

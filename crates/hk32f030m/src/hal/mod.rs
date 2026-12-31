@@ -251,7 +251,7 @@ macro_rules! boot_image {
 }
 
 /// Emit the 2-page Stage-0 shim image with the 16-word Cortex-M0 core exception table
-/// (`.vectors`, 64 bytes: MSP, Reset, NMI, HardFault, SVCall, PendSV, SysTick), 8-byte
+/// (`.vectors`, 64 bytes: MSP, Reset, NMI, `HardFault`, `SVCall`, `PendSV`, `SysTick`), 8-byte
 /// `.marker`, `Halt`, `Reset`, and compact EABI runtime.
 #[macro_export]
 macro_rules! boot_shim_image {

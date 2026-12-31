@@ -108,6 +108,7 @@ pub fn bitbang_10_grb<const PORT: u32, const PIN: u8>(pixels: &[[u8; 3]; 10]) {
 ///
 /// # Safety
 /// Caller must have configured `(PORT, PIN)` as push-pull output and masked interrupts.
+#[allow(clippy::inline_always)]
 #[inline(always)]
 pub unsafe fn fill_10_grb_masked<const PORT: u32, const PIN: u8>(grb_hi: u32) {
     let bit = const { Pin::<PORT, PIN>::new().bit() };

@@ -59,7 +59,7 @@ mod target {
         let mut max_len = BL_SIZE_U32;
         let mut magic = MAGIC_A;
         loop {
-            // SAFETY: `base` (`0x0800_0200` or `0x0800_0A00`) is 128-byte aligned flash,
+            // SAFETY: `base` (`0x0800_0100` or `0x0800_0800`) is 128-byte aligned flash,
             // so the first four `u32` words are aligned and always readable.
             let ptr = core::ptr::without_provenance::<u32>(mmio::addr_to_usize(base));
             let (slot_magic, entry, w2) =

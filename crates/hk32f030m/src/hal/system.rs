@@ -43,6 +43,7 @@ pub fn halt() -> ! {
 ///
 /// - `entry_pc` must be a valid odd Thumb address inside main flash.
 /// - Interrupts must be masked and `CONTROL.SPSEL` must be `0`.
+#[allow(clippy::inline_always)]
 #[inline(always)]
 pub unsafe fn jump_with_msp(msp: u32, entry_pc: u32) -> ! {
     // SAFETY: caller guarantees `CONTROL.SPSEL == 0`, interrupts masked, and a

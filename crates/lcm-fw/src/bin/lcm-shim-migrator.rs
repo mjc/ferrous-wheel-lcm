@@ -1,10 +1,10 @@
 //! One-shot `PVAPP003` migration app: replaces legacy `PVSTG003` bootloader
-//! (`0x0800_0000..0x0800_0A00`) with immutable Stage-0 `lcm-shim` (`0x0800_0000..0x0800_0200`)
-//! and Stage-1 Slot A `lcm-bootloader` (`0x0800_0200..0x0800_0A00`).
+//! (`0x0800_0000..0x0800_0A00`) with immutable Stage-0 `lcm-shim` (`0x0800_0000..0x0800_0100`)
+//! and Stage-1 Slot A `lcm-bootloader` (`0x0800_0100..0x0800_0800`).
 //!
 //! Runs with interrupts disabled inside the legacy `PVSTG003` handoff environment
 //! (`HSI32`, `2WS`, `PA2` latched HIGH, `IWDG` 3 s active, GPIO locked).
-//! After verifying all 20 pages byte-for-byte, erases page 127 (its own `PVAPP003`
+//! After verifying all 16 pages byte-for-byte, erases page 127 (its own `PVAPP003`
 //! manifest) and triggers `SYSRESETREQ` so the new `lcm-bootloader` boots straight
 //! into recovery mode waiting for `lcm-app-v0.0.2.lcm` (`PVAPP004`).
 #![cfg_attr(target_os = "none", no_std, no_main)]
@@ -100,7 +100,7 @@ mod target {
             attempt += 1;
             Watchdog::pet();
             // SAFETY: IRQs are disabled, `data` is 2-byte aligned in SRAM, and `page` is
-            // strictly inside `0..20` (migrated bootloader area) or `127` (our own manifest).
+            // strictly inside `0..16` (migrated bootloader area) or `127` (our own manifest).
             let res = unsafe {
                 let halfwords = &*data.0.as_ptr().cast::<[u16; PAGE_SIZE / 2]>();
                 ramcode::program_and_verify_main_page(ramcode, page, halfwords)
@@ -138,15 +138,15 @@ mod target {
         let ramcode = unsafe { flash::copy_ramcode() };
         let mut buf = AlignedBuf([0xffu8; PAGE_SIZE]);
 
-        // Program Stage-1 Slot A (pages 4..20) first, then Stage-0 shim (pages 3, 2, 1, 0).
-        // NOTE: While migrating off legacy PVSTG003 (which spans pages 0..15), the board
-        // cannot boot from power loss from the first page-4 erase until page 1 finishes
-        // (~18 page writes, ~1.5-3 s worst-case at 4 MHz flash clock). Page 0 is unchanged
+        // Program Stage-1 Slot A (pages 2..16) first, then Stage-0 shim (pages 1, 0).
+        // NOTE: While migrating off legacy PVSTG003 (which spans pages 0..20), the board
+        // cannot boot from power loss from the first page-2 erase until page 1 finishes
+        // (~16 page writes, ~1.5-3 s worst-case at 4 MHz flash clock). Page 0 is unchanged
         // on matching vector tables and is skipped by `page_matches`.
         loop {
             let mut all_ok = true;
 
-            // Phase 1: Slot A (pages 4..20).
+            // Phase 1: Slot A (pages 2..16).
             let mut phys = SHIM_PAGES_U8;
             while phys < BOOTLOADER_PAGES_U8 {
                 let Some(page) = MainFlashPage::from_index(phys) else {
@@ -159,7 +159,7 @@ mod target {
                 phys += 1;
             }
 
-            // Phase 2: Stage-0 shim (pages 3, 2, 1, then page 0 last).
+            // Phase 2: Stage-0 shim (page 1, then page 0 last).
             let mut s = SHIM_PAGES_U8;
             while s > 0 {
                 s -= 1;
@@ -172,7 +172,7 @@ mod target {
                 }
             }
 
-            // Phase 3: Full readback verify across all 20 pages + Slot A CRC-16.
+            // Phase 3: Full readback verify across all 16 pages + Slot A CRC-16.
             let mut check = 0u8;
             while check < BOOTLOADER_PAGES_U8 {
                 let Some(page) = MainFlashPage::from_index(check) else {
@@ -191,7 +191,7 @@ mod target {
             }
         }
 
-        // All 20 pages (0x0800_0000..0x0800_0A00) are verified!
+        // All 16 pages (0x0800_0000..0x0800_0800) are verified!
         // Erase our own PVAPP003 manifest (page 127) so the new bootloader boots
         // directly into its 90-second recovery window waiting for PVAPP004.
         let erased = AlignedBuf([0xffu8; PAGE_SIZE]);

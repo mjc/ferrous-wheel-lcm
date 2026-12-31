@@ -596,7 +596,7 @@ mod target {
             return None;
         }
         let size = read_u32_le::<FIELDS_LEN, 16>(fields);
-        if size < MIN_APP_LEN_U32 || size > APP_BODY_SIZE_U32 {
+        if !(MIN_APP_LEN_U32..=APP_BODY_SIZE_U32).contains(&size) {
             return None;
         }
         let entry_pc = read_u32_le::<FIELDS_LEN, 20>(fields);
@@ -874,9 +874,7 @@ mod target {
                     ExchangeOutcome::Retry => {}
                     ExchangeOutcome::Verified => {
                         if work.rx1.rawver() == ver {
-                            let Some(idx) = PageIndex::try_new(page_u8) else {
-                                return None;
-                            };
+                            let idx = PageIndex::try_new(page_u8)?;
                             if !replace_page(ramcode, idx, work.rx1.data()) {
                                 return None;
                             }
@@ -888,9 +886,7 @@ mod target {
 
             // Verify full body CRC-16 and entry address BEFORE committing manifest page.
             let manifest = work.rx0.data();
-            let Some((installed, entry_pc)) = verify_manifest(manifest, true) else {
-                return None;
-            };
+            let (installed, entry_pc) = verify_manifest(manifest, true)?;
             if !replace_page(ramcode, PageIndex::MANIFEST, manifest) {
                 return None;
             }

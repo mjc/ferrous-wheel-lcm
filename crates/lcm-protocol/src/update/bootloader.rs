@@ -172,13 +172,12 @@ pub fn seal_bl_image(
     Some(hdr)
 }
 
-/// Read the active Slot A `bl_version` from flash (returns `None` if Slot A magic doesn't match).
+/// Read the active Slot A `bl_version` from flash (returns `None` if Slot A is invalid).
 #[must_use]
 pub fn read_slot_a_version(slot_a: &[u8; BL_SIZE]) -> Option<u8> {
-    let hdr_bytes: &[u8; BL_HEADER_LEN] = slot_a.get(..BL_HEADER_LEN)?.try_into().ok()?;
-    let hdr = BlHeader::parse(hdr_bytes)?;
     let _ = verify_bl_slot(slot_a, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)?;
-    Some(hdr.bl_version)
+    let hdr_bytes: &[u8; BL_HEADER_LEN] = slot_a.get(..BL_HEADER_LEN)?.try_into().ok()?;
+    Some(BlHeader::parse(hdr_bytes)?.bl_version)
 }
 
 /// Helper to check whether a `PVAPP004` body slice is a Slot B (`FWB2`) updater image.

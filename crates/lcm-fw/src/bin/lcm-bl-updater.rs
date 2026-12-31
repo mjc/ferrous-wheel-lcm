@@ -1,9 +1,9 @@
-//! Self-contained Slot B bootloader updater (`FWB2` at `0x0800_0A00`).
+//! Self-contained Slot B bootloader updater (`FWB2` at `0x0800_0800`).
 //!
 //! Invoked either by Stage-1 Slot A (`lcm-bootloader`) via the `PVAPP004`
 //! manifest or directly by Stage-0 (`lcm-shim`) after a power cut mid-update.
-//! Replaces Slot A pages `4..20` (`0x0800_0200..0x0800_0A00`) with the embedded
-//! `FWBL` image, keeping page 4 invalidated until all other pages verify so
+//! Replaces Slot A pages `2..16` (`0x0800_0100..0x0800_0800`) with the embedded
+//! `FWBL` image, keeping page 2 invalidated until all other pages verify so
 //! `lcm-shim` always falls back to Slot B across any power interruption.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
@@ -23,12 +23,13 @@ mod target {
         IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_KR, IWDG_SR_ADDR, Pin, PinMode, RCC_BASE,
         flash as flash_regs, iwdg, rcc,
     };
-    const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
     use hk32f030m::{MainFlashPage, PAGE_SIZE};
     use lcm_protocol::update::{
         BL_BASE, BL_PAGES_U8, BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC, BL_VERSION_CURRENT,
         BOOTLOADER_PAGES_U8, PageIndex, SHIM_PAGES_U8, verify_bl_slot,
     };
+
+    const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
 
     mod ramcode {
         hk32f030m::flash_ramcode!();
@@ -128,8 +129,7 @@ mod target {
                 (mmio::read(fdiv) & !rcc::FLASH_CLK_DIV_MASK) | rcc::FLASH_CLK_DIV_8,
             );
             let cfgr = RCC_BASE + rcc::CFGR;
-            let cfgr_clear = (rcc::CFGR_HSI_PRESCALER_MASK as u32)
-                | ((rcc::CFGR_HSI_PRESCALER_MASK as u32) << 8);
+            let cfgr_clear = rcc::CFGR_HSI_PRESCALER_MASK | (rcc::CFGR_HSI_PRESCALER_MASK << 8);
             mmio::write(cfgr, mmio::read(cfgr) & !cfgr_clear);
             wait = CLOCK_WAIT_LIMIT;
             while mmio::read(cfgr) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI {
