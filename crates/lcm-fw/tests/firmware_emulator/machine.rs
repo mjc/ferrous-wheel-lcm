@@ -188,6 +188,7 @@ struct EmuState<'a> {
     eeprom_reads: usize,
     eeprom_erases: usize,
     eeprom_writes: usize,
+    eeprom_edits: Vec<(usize, u8)>,
     // UART & protocol state
     tx: Vec<u8>,
     rdr: Option<u8>,
@@ -288,6 +289,8 @@ pub struct EmuResult {
     pub(super) eeprom_reads: usize,
     pub(super) eeprom_erases: usize,
     pub(super) eeprom_writes: usize,
+    /// Byte values after each erase and program in the linked app, in order.
+    pub(super) eeprom_edits: Vec<(usize, u8)>,
     pub(super) flash_unlocked: bool,
     pub(super) flash_ecr: u32,
     pub(super) wrpr_reads: usize,
@@ -484,6 +487,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         eeprom_reads: 0,
         eeprom_erases: 0,
         eeprom_writes: 0,
+        eeprom_edits: Vec::new(),
         tx: Vec::new(),
         rdr: None,
         rx: VecDeque::new(),
@@ -1461,6 +1465,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                             uc.mem_write(u64::from(dest), &[0xff])
                                 .expect("erase EEPROM byte");
                             uc.get_data_mut().eeprom_erases += 1;
+                            let offset = usize::try_from(dest - EEPROM_START).unwrap();
+                            uc.get_data_mut().eeprom_edits.push((offset, 0xff));
                         }
                     }
                     _ => {}
@@ -1493,6 +1499,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     );
                 }
                 uc.get_data_mut().eeprom_writes += 1;
+                let offset = usize::try_from(addr - EEPROM).unwrap();
+                uc.get_data_mut().eeprom_edits.push((offset, val32.to_le_bytes()[0]));
                 return true;
             }
 
@@ -1781,6 +1789,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         eeprom_reads: st.eeprom_reads,
         eeprom_erases: st.eeprom_erases,
         eeprom_writes: st.eeprom_writes,
+        eeprom_edits: st.eeprom_edits.clone(),
         flash_unlocked: st.flash_unlocked,
         flash_ecr: st.flash_ecr,
         wrpr_reads: st.wrpr_reads,
@@ -1877,3 +1886,56 @@ pub fn assert_app_running_cleanly(res: &EmuResult) {
 // ============================================================================
 // Existing Fast Host Protocol Tests
 // ============================================================================
+
+#[test]
+fn linked_app_keeps_a_complete_record_at_each_eeprom_byte_boundary() {
+    use lcm_core::prefs::{PREFS_BYTES, Preferences};
+
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
+    let old = Preferences::defaults().encode();
+    let mut changed = Preferences::defaults();
+    changed.apply_lights_enabled(false);
+    let new = changed.encode();
+
+    // A valid primary selects the backup first. Corrupting the primary reverses the order.
+    for first in [64, 0] {
+        let mut eeprom = [0xff; EEPROM_BYTES];
+        for base in [0, 64] {
+            eeprom[base..base + PREFS_BYTES].copy_from_slice(&old);
+        }
+        if first == 0 {
+            eeprom[3] ^= 1;
+        }
+        let result = run_unicorn(
+            &flash,
+            EmuConfig {
+                app_clicks: &[3],
+                stop_after_refloat_polls: Some(38),
+                max_insns: 150_000_000,
+                eeprom,
+                ..EmuConfig::cold_boot()
+            },
+        );
+        assert_app_running_cleanly(&result);
+        assert_eq!(result.eeprom_edits.first(), Some(&(first, 0xff)));
+        for (offset, value) in result.eeprom_edits {
+            eeprom[offset] = value;
+            // Replay actual erase/program results. While either body changes, its
+            // marker must be invalid and the other copy must remain recoverable.
+            let base = if offset < 64 { 0 } else { 64 };
+            if offset != base {
+                assert_ne!(eeprom[base], old[0]);
+            }
+            let primary = &eeprom[..PREFS_BYTES];
+            let backup = &eeprom[64..64 + PREFS_BYTES];
+            assert!(primary == old || primary == new || backup == old || backup == new);
+        }
+        assert_eq!(eeprom, result.eeprom);
+        for base in [0, 64] {
+            assert_eq!(eeprom[base..base + PREFS_BYTES], new);
+        }
+        println!("EEPROM first={first}, stack={} B", result.app_stack_bytes);
+    }
+}
