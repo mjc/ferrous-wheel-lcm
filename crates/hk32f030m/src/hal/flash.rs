@@ -156,6 +156,10 @@ pub unsafe fn copy_ramcode() -> RamcodeReady {
     }
     let src_addr = (&raw const ram_source).addr();
     let dst_addr = super::mmio::addr_to_usize(crate::memory::SRAM_BASE);
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "paired volatile read/write copying .ramcode words into SRAM"
+    )]
     // SAFETY: linker reserves 4-byte aligned `.ramcode` (<= 256 B) in ROM and at
     // `SRAM_BASE`; 64 volatile word copies avoid `__aeabi_memcpy` and drop `ram_start`/
     // `ram_end` literal pool entries.

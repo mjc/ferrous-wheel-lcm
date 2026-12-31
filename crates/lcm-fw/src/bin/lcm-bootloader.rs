@@ -118,6 +118,7 @@ mod target {
         assert!(lane < 4);
         let clear_bytes = update.clear().to_le_bytes();
         let set_bytes = update.set().to_le_bytes();
+        #[expect(clippy::panic, reason = "compile-time const table builder check")]
         let (clear, set) = match lane {
             0 => (clear_bytes[0], set_bytes[0]),
             1 => (clear_bytes[1], set_bytes[1]),
@@ -130,6 +131,7 @@ mod target {
         let clear32 = u32::from_le_bytes([clear, 0, 0, 0]) << shift;
         let set32 = u32::from_le_bytes([set, 0, 0, 0]) << shift;
         assert!(set32 & !clear32 == 0);
+        #[expect(clippy::panic, reason = "compile-time const table builder check")]
         match reg_off {
             GPIO_MODER | GPIO_OSPEEDR | GPIO_PUPDR => {
                 assert!(is_swd_safe_2bit(port, clear32, set32))
@@ -148,6 +150,7 @@ mod target {
         assert!(set32 & !clear32 == 0);
         let clear_bytes = clear32.to_le_bytes();
         let set_bytes = set32.to_le_bytes();
+        #[expect(clippy::panic, reason = "compile-time const table builder check")]
         let (clear, set) = match lane {
             0 => (clear_bytes[0], set_bytes[0]),
             1 => (clear_bytes[1], set_bytes[1]),
@@ -387,6 +390,7 @@ mod target {
     /// (`port << 10`); for `RCC_BASE` (`0x4002_1000`), `(base >> 25) & 4 == 0`.
     #[expect(
         unsafe_code,
+        clippy::multiple_unsafe_ops_per_block,
         reason = "applies compile-time checked RCC/GPIO RMW tables"
     )]
     #[inline(never)]
@@ -452,6 +456,7 @@ mod target {
         StatusLed::default().set_active(on);
         #[expect(
             unsafe_code,
+            clippy::multiple_unsafe_ops_per_block,
             reason = "WS2812 bitbang with interrupts masked from reset"
         )]
         // SAFETY: `PD4` is configured push-pull output and interrupts are masked
@@ -467,9 +472,17 @@ mod target {
         const {
             assert!(OFFSET + 4 <= N);
         }
+        #[expect(
+            clippy::unreachable,
+            reason = "const assert guarantees OFFSET + 4 <= N"
+        )]
         let Some((_, rest)) = bytes.split_first_chunk::<OFFSET>() else {
             unreachable!()
         };
+        #[expect(
+            clippy::unreachable,
+            reason = "const assert guarantees OFFSET + 4 <= N"
+        )]
         let Some((word, _)) = rest.split_first_chunk::<4>() else {
             unreachable!()
         };
@@ -528,7 +541,11 @@ mod target {
                         && BYTE_OFF + 4 <= core::mem::offset_of!(Self, buf) + RESPONSE_LEN
                 );
             }
-            #[expect(unsafe_code, reason = "aligned word load inside RxFrame")]
+            #[expect(
+                unsafe_code,
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "aligned word load inside RxFrame"
+            )]
             // SAFETY: `BYTE_OFF` is 4-byte aligned and within `Self`.
             unsafe {
                 core::ptr::read(
@@ -549,7 +566,11 @@ mod target {
                         && BYTE_OFF + 4 <= core::mem::offset_of!(Self, buf) + RESPONSE_LEN
                 );
             }
-            #[expect(unsafe_code, reason = "aligned word store inside RxFrame")]
+            #[expect(
+                unsafe_code,
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "aligned word store inside RxFrame"
+            )]
             // SAFETY: `BYTE_OFF` is 4-byte aligned and within `Self`.
             unsafe {
                 core::ptr::write(
@@ -569,7 +590,11 @@ mod target {
 
         #[inline(always)]
         fn data(&self) -> &FlashPage {
-            #[expect(unsafe_code, reason = "4-byte aligned FlashPage view of RxFrame data")]
+            #[expect(
+                unsafe_code,
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "4-byte aligned FlashPage view of RxFrame data"
+            )]
             // SAFETY: `offset_of!(RxFrame, buf) + DATA_OFFSET == 16` is 4-byte aligned and
             // `DATA_OFFSET + PAGE_SIZE == 141 <= RESPONSE_LEN`.
             unsafe {
@@ -583,7 +608,11 @@ mod target {
         let ptr = slot.as_mut_ptr().cast::<u32>();
         let mut i = 0usize;
         loop {
-            #[expect(unsafe_code, reason = "volatile word init avoids __aeabi_memset*")]
+            #[expect(
+                unsafe_code,
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "volatile word init avoids __aeabi_memset*"
+            )]
             // SAFETY: `WorkBuf` is 4-byte aligned plain-byte storage of `WORK_WORDS * 4` bytes;
             // volatile word stores initialize every byte to `0xff` without linking `__aeabi_memset*`.
             unsafe {
@@ -949,7 +978,11 @@ mod target {
         let mut lckr = GPIOA_BASE + GPIO_LCKR;
         let mut idx = 0u32;
         while idx < 4 {
-            #[expect(unsafe_code, reason = "GPIOx_LCKR lock sequence on ports A..D")]
+            #[expect(
+                unsafe_code,
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "GPIOx_LCKR lock sequence on ports A..D"
+            )]
             // SAFETY: HK32F030M vendor `GPIO_PinLockConfig` sequence
             // (LCKK=1, LCKK=0, LCKK=1, 2 reads; bits 7:0 only per UM §8.3.8).
             // All four GPIO clocks were enabled by `RCC_OPS`.
@@ -974,7 +1007,11 @@ mod target {
     #[inline(always)]
     fn bootloader_main() -> ! {
         system::disable_interrupts();
-        #[expect(unsafe_code, reason = "reset-entry RCC_CSR read and clear")]
+        #[expect(
+            unsafe_code,
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "reset-entry RCC_CSR read and clear"
+        )]
         // SAFETY: reset entry owns `RCC_CSR` and reads/clears reset cause flags once.
         let reset_flags = unsafe {
             let csr = mmio::read(RCC_BASE + rcc::CSR);
@@ -988,6 +1025,7 @@ mod target {
         };
         #[expect(
             unsafe_code,
+            clippy::multiple_unsafe_ops_per_block,
             reason = "apply verified RCC divider and clock-gate table"
         )]
         // SAFETY: `RegOpSection::Rcc` configures clock dividers and enables GPIO/USART1 clocks.
@@ -1003,6 +1041,7 @@ mod target {
         }
         #[expect(
             unsafe_code,
+            clippy::multiple_unsafe_ops_per_block,
             reason = "initialize SysTick and USART1 before claiming handles"
         )]
         // SAFETY: `SysTick` and `USART1` are clocked by `RegOpSection::Rcc`; initialize

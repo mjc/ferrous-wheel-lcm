@@ -23,6 +23,10 @@ use crate::regs::{FLASH_CTRL_BASE, RCC_BASE, flash as flash_regs, rcc};
 )]
 #[inline(always)]
 pub unsafe fn init_hsi_32mhz(wait_limit: u32) {
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "atomic FLASH_ACR 2WS, HSI trim, and HSIRDY poll sequence"
+    )]
     // SAFETY: caller guarantees reset entry with interrupts disabled.
     unsafe {
         let flash_acr = FLASH_CTRL_BASE + flash_regs::ACR;
@@ -73,6 +77,10 @@ impl BootPeripherals {
     /// `USART1` for 8N1 polling. Callers must not alias these peripherals.
     #[must_use]
     pub const unsafe fn from_bootloader() -> Self {
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "claims both bootloader-initialized peripheral ZST tokens together"
+        )]
         // SAFETY: caller upholds the bootloader peripheral-init contract.
         unsafe {
             Self {
@@ -87,6 +95,10 @@ impl BootPeripherals {
     #[must_use]
     pub fn start_pwm_977hz_and_adc1(&self) -> (Pwm977Hz, Adc1) {
         let apb2enr = RCC_BASE + rcc::APB2ENR;
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "read-modify-write RCC_APB2ENR to enable TIM1EN and ADC1EN"
+        )]
         // SAFETY: enables `TIM1EN | ADC1EN` before initializing `TIM1` and `ADC1`.
         unsafe {
             write(

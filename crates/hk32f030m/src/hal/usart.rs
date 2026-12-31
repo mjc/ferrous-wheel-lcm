@@ -44,7 +44,6 @@ impl Uart1Ready {
     /// Return `true` if `USART1_ISR.TXE` (bit 7) is set (transmit buffer empty).
     #[inline]
     #[must_use]
-    #[allow(clippy::unused_self)] // typestate token proves USART1 init
     pub fn is_tx_empty(&self) -> bool {
         // SAFETY: reading read-only status register `USART1_ISR`.
         unsafe { read(USART1_BASE + usart1::ISR) & usart1::ISR_TXE != 0 }
@@ -55,7 +54,6 @@ impl Uart1Ready {
     /// Returns `true` if `TXE` was set and `byte` was written to `USART1_TDR`.
     #[inline]
     #[must_use]
-    #[allow(clippy::unused_self)] // typestate token proves USART1 init
     pub fn try_write_byte(&self, byte: u8) -> bool {
         if !self.is_tx_empty() {
             return false;
@@ -68,8 +66,11 @@ impl Uart1Ready {
     /// Poll `USART1_ISR` once without blocking.
     #[inline]
     #[must_use]
-    #[allow(clippy::unused_self)] // typestate token proves USART1 init
     pub fn poll_rx(&self) -> RxPoll {
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "atomic USART1 status poll, error clear, and RDR read"
+        )]
         // SAFETY: polling `USART1_ISR`, clearing line errors via `ICR`, reading `RDR`.
         unsafe {
             let status = read(USART1_BASE + usart1::ISR);
@@ -90,12 +91,15 @@ impl Uart1Ready {
         clippy::inline_always,
         reason = "single-use bootloader helper avoids call overhead and keeps flash within budget"
     )]
-    #[allow(clippy::unused_self)] // typestate token proves USART1 init
     #[inline(always)]
     pub fn drain_rx(&self, mut max_polls: u32) {
         if max_polls == 0 {
             return;
         }
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "atomic USART1 RX drain loop"
+        )]
         // SAFETY: `self` proves `USART1` is clocked and enabled; `ICR` is write-1-to-clear.
         unsafe {
             loop {

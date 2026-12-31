@@ -265,6 +265,10 @@ pub const EXTERNAL_SHUTDOWN_WAIT_MS: u16 = 4_000;
 
 const EXTERNAL_SHUTDOWN_WAIT: NonZeroU16 = match NonZeroU16::new(EXTERNAL_SHUTDOWN_WAIT_MS) {
     Some(v) => v,
+    #[expect(
+        clippy::unreachable,
+        reason = "EXTERNAL_SHUTDOWN_WAIT_MS (4_000) is statically non-zero"
+    )]
     None => unreachable!(),
 };
 

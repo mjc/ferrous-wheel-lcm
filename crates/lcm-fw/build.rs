@@ -8,6 +8,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LCM_SHIM_IMAGE_PATH");
     println!("cargo:rerun-if-env-changed=LCM_BL_IMAGE_PATH");
     if std::env::var("TARGET").as_deref() == Ok("thumbv6m-none-eabi") {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "Cargo always supplies CARGO_MANIFEST_DIR to build scripts"
+        )]
         let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         for (name, addr, size, script) in [
             ("lcm-shim", 0x0800_0000u32, 256u32, "lcm-shim.ld"),

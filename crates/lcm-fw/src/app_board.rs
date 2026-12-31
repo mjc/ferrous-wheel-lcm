@@ -33,7 +33,7 @@ impl BoardPlatform {
         system::sys_reset()
     }
 
-    fn power_off(&mut self) -> ! {
+    fn power_off(&self) -> ! {
         StatusLed::default().deactivate();
         Buzzer::default().deactivate();
         set_headlights(&self.pwm, Headlight::OFF);

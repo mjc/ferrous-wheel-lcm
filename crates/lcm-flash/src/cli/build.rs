@@ -187,7 +187,10 @@ struct CompiledBinary {
     row: BudgetRow,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by run_build and run_size"
+)]
 fn compile_and_audit(
     root: &Path,
     target_dir: &Path,

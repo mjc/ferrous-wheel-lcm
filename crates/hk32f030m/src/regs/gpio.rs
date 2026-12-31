@@ -579,7 +579,10 @@ impl<const PORT: u32, const N: u8> Pin<PORT, N> {
 
     /// Construct a compile-time validated non-SWD pin handle.
     #[must_use]
-    #[allow(clippy::new_without_default)]
+    #[expect(
+        clippy::new_without_default,
+        reason = "const pin handle constructed via Pin::new() in compile-time checks"
+    )]
     pub const fn new() -> Self {
         const {
             Self::assert_configurable();
@@ -589,7 +592,6 @@ impl<const PORT: u32, const N: u8> Pin<PORT, N> {
 
     /// Underlying [`GpioPin`] (single source of truth for field encoding).
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub const fn as_pin(self) -> GpioPin {
         GpioPin(N)
     }
@@ -620,7 +622,6 @@ impl<const PORT: u32, const N: u8> Pin<PORT, N> {
 
     /// Returns `true` when alternate-function muxing resides in `AFRL` (`0..=7`).
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub const fn uses_afrl(self) -> bool {
         N < 8
     }
@@ -676,6 +677,10 @@ impl RegisterUpdate {
     ///
     /// Panics if `set` contains bits outside `clear`.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "panicking const constructor complements fallible try_new"
+    )]
     pub const fn new(clear: u32, set: u32) -> Self {
         Self::try_new(clear, set).expect("set bits must be contained within field clear mask")
     }
@@ -722,7 +727,13 @@ impl RegisterUpdate {
             set & !clear == 0,
             "set bits must be contained within field clear mask"
         );
-        panic!("conflicting assignment to GPIO register field");
+        #[expect(
+            clippy::panic,
+            reason = "panicking const merge complements fallible try_merge"
+        )]
+        {
+            panic!("conflicting assignment to GPIO register field");
+        }
     }
 
     /// Fallible merge returning `None` if `set` escapes `clear` or conflicts with `self`.

@@ -58,6 +58,10 @@ impl<const PSC: u16, const ARR: u16> Pwm<PSC, ARR> {
         let psc = widen_u16_to_u32(PSC);
         let arr = widen_u16_to_u32(ARR);
         let off_ccr2 = arr + 1;
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "atomic TIM1 inverted-PWM initialization sequence"
+        )]
         // SAFETY: caller establishes the clock contract and `TIM1EN` gate.
         unsafe {
             write(TIM1_BASE + tim1::PSC, psc);
@@ -93,7 +97,6 @@ impl Pwm977Hz {
     /// Uses `(pct * 2622) >> 8`, which hits exact quartile points
     /// (`0`, `256`, `512`, `768`, `1024`).
     #[inline]
-    #[allow(clippy::unused_self)] // typestate token proves TIM1_CH2N init
     pub fn set_percent(&self, duty_pct: u8) {
         let pct = duty_pct.min(100);
         let active = (widen_u8_to_u32(pct) * 2_622) >> 8;

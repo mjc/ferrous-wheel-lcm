@@ -90,7 +90,11 @@ mod target {
 
     #[inline(never)]
     fn init_clocks_and_latch() {
-        #[expect(unsafe_code, reason = "reset-entry clock, PA2 latch, and IWDG init")]
+        #[expect(
+            unsafe_code,
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "reset-entry clock, PA2 latch, and IWDG init sequence"
+        )]
         // SAFETY: runs at entry with interrupts disabled; leaves Option Bytes and SWD untouched.
         unsafe {
             clock::init_hsi_32mhz(CLOCK_WAIT_LIMIT);

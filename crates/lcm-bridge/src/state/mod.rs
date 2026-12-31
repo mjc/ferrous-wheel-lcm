@@ -10,7 +10,7 @@ use core::num::NonZeroU8;
 use lcm_protocol::settings::{self, SettingsAction};
 use vesc_protocol::ShortFrameDecoder;
 
-pub(crate) use self::settings_session::SettingsPollSnapshot;
+pub use self::settings_session::SettingsPollSnapshot;
 use self::settings_session::SettingsSession;
 use self::update_session::UpdateSession;
 use crate::protocol::{
@@ -63,7 +63,7 @@ impl CapturedFrame {
 /// Compact TX action returned from a short worker state phase.
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-pub(crate) enum TxAction {
+pub enum TxAction {
     None,
     SendPage {
         generation: SessionGen,
@@ -81,7 +81,7 @@ pub(crate) enum TxAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UpdateSnapshot {
+pub struct UpdateSnapshot {
     pub(crate) state: OtaState,
     pub(crate) pages_sent: u8,
     pub(crate) req_page: u8,
@@ -91,7 +91,7 @@ pub(crate) struct UpdateSnapshot {
 
 /// Read-only snapshot of bridge status counters and latest captured frame for `CMD_STATUS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StatusSnapshot<'a> {
+pub struct StatusSnapshot<'a> {
     pub(crate) uart_status: UartStatus,
     pub(crate) rx_bytes: u32,
     pub(crate) tx_bytes: u32,
@@ -101,7 +101,7 @@ pub(crate) struct StatusSnapshot<'a> {
 
 /// Compact read-only snapshot encoded into `CMD_HELLO`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HelloSnapshot {
+pub struct HelloSnapshot {
     pub(crate) uart_status: UartStatus,
     pub(crate) rx_frames: u32,
     pub(crate) rx_age_ms: u16,

@@ -37,6 +37,10 @@ fn resolve_embedded_app_path() -> Option<PathBuf> {
 }
 
 fn validate_lcm_file(path: &PathBuf) {
+    #[expect(
+        clippy::panic,
+        reason = "build script fails fast when the embedded LCM image cannot be read"
+    )]
     let bytes = fs::read(path).unwrap_or_else(|err| {
         panic!(
             "failed to read embedded LCM image at {}: {err} (run `cargo vesc lcm build` first)",

@@ -27,6 +27,10 @@ impl Watchdog {
         const {
             assert!(IWDG_KEY_UNLOCK == IWDG_KEY_RELOAD >> 1);
         }
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "atomic RM §§16.2.1/16.3.4 IWDG start sequence"
+        )]
         // SAFETY: `IWDG` register sequence matches RM §§16.2.1/16.3.4. Deriving
         // `IWDG_KEY_UNLOCK` as `reload_key >> 1` avoids one literal-pool entry.
         unsafe {

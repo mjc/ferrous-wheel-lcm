@@ -56,7 +56,7 @@ impl<const N: usize> EepromRegion<N> {
     #[inline(never)]
     pub fn write(self, bytes: &[u8; N]) -> Result<(), EepromError> {
         if N != 0 {
-            let mut session = Unlocked::acquire()?;
+            let session = Unlocked::acquire()?;
             for (cell, &value) in self.cells().zip(bytes) {
                 if cell.read() != value {
                     session.program(cell, value)?;
@@ -118,6 +118,10 @@ impl Unlocked {
         // SAFETY: writing ones to FLASH_SR clears WRPRTERR | EOP.
         unsafe { write(SR_ADDR, flash::SR_CLEAR_ALL) };
         if cr & flash::CR_LOCK != 0 {
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "atomic KEY1/KEY2 flash unlock pair"
+            )]
             // SAFETY: these unlock the main flash controller; OPTKEYR is untouched.
             unsafe {
                 write(KEY_ADDR, flash::KEY1);
@@ -140,16 +144,20 @@ impl Unlocked {
         clippy::unused_self,
         reason = "only the unlock guard may end an EEPROM operation"
     )]
-    fn finish(&mut self) -> Result<(), EepromError> {
+    fn finish(&self) -> Result<(), EepromError> {
         let result = wait_ready();
         // SAFETY: the session exclusively controls EEPROM mode.
         unsafe { write(ECR_ADDR, 0) };
         result
     }
 
-    fn program(&mut self, cell: Cell, value: u8) -> Result<(), EepromError> {
+    fn program(&self, cell: Cell, value: u8) -> Result<(), EepromError> {
         // `acquire()` and `finish()` both end with `wait_ready()`, so the
         // controller is guaranteed idle entering both EEPROM phases.
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "atomic EEPROM erase trigger sequence"
+        )]
         // SAFETY: the session owns the controller. Only the EEPROM erase mode
         // and start bit are written, and Cell bounds the erase to data EEPROM.
         unsafe {
@@ -159,6 +167,10 @@ impl Unlocked {
         }
         self.finish()?;
 
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "atomic EEPROM byte-program sequence"
+        )]
         // SAFETY: the controller is idle and this is a byte in data EEPROM.
         unsafe {
             write(ECR_ADDR, flash::ECR_EEPROM_BPG);
@@ -175,6 +187,10 @@ impl Unlocked {
 
 impl Drop for Unlocked {
     fn drop(&mut self) {
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "atomic EEPROM exit and flash relock"
+        )]
         // SAFETY: leave EEPROM mode and lock without replaying control bits.
         unsafe {
             write(ECR_ADDR, 0);
