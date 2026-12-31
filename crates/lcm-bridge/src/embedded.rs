@@ -30,7 +30,7 @@ const _: () = assert!(EMBEDDED_VERSION != 0);
 
 /// Compile-time bundled `.lcm` image when built with `embed-app` or `LCM_EMBED_APP`.
 #[cfg(lcm_embedded_app)]
-pub(crate) const EMBEDDED_APP: Option<EmbeddedApp> = Some(EmbeddedApp {
+pub const EMBEDDED_APP: Option<EmbeddedApp> = Some(EmbeddedApp {
     bytes: EMBEDDED_BYTES,
     crc16: EMBEDDED_CRC16,
     version: EMBEDDED_VERSION,
