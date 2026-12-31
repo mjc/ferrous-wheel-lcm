@@ -622,7 +622,7 @@ impl App {
             return action;
         }
 
-        let dt_ms = u16::try_from(crate::power::IDLE_TICK_MS).unwrap_or(76);
+        let dt_ms = crate::power::IDLE_TICK_MS_U16;
         self.telemetry.tick_comm_ms(crate::power::IDLE_TICK_MS);
         let pressed = platform.button_pressed();
         let sample = self.button.sample(pressed);

@@ -14,6 +14,9 @@ pub const IDLE_TICK_MS: u32 = {
     assert!(FRAME.as_secs() == 0 && FRAME.subsec_millis() > 0);
     FRAME.subsec_millis()
 };
+#[cfg(not(target_os = "none"))]
+pub(crate) const IDLE_TICK_MS_U16: u16 = 76;
+const _: () = assert!(IDLE_TICK_MS == 76);
 
 /// Convert physical durations at compile time. Missed polls count samples separately.
 pub(crate) struct Frames(u16);
