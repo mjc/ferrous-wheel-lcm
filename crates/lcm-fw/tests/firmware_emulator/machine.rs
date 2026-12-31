@@ -86,7 +86,7 @@ impl EmuConfig {
     }
 }
 
-struct EmuState {
+struct EmuState<'a> {
     wrpr: u32,
     allow_flash_writes: bool,
     allow_slot_b_standalone: bool,
@@ -180,7 +180,7 @@ struct EmuState {
     tx: Vec<u8>,
     rdr: Option<u8>,
     rx: VecDeque<u8>,
-    sender: Option<Sender>,
+    sender: Option<Sender<'a>>,
     recovery_requests: usize,
     ignored_recovery_polls: usize,
     confirms: Vec<u32>,
@@ -192,7 +192,7 @@ struct EmuState {
     violation: Option<String>,
 }
 
-impl EmuState {
+impl EmuState<'_> {
     fn finish_pulse(&mut self) {
         // The driver emits 3 or 8 high writes per bit and holds low to latch.
         let bit = match std::mem::take(&mut self.high_writes) {
@@ -288,7 +288,7 @@ pub struct EmuResult {
     pub(super) rcc_apb2enr: u32,
 }
 
-fn fail_hook(uc: &mut Unicorn<'_, EmuState>, msg: String) -> bool {
+fn fail_hook(uc: &mut Unicorn<'_, EmuState<'_>>, msg: String) -> bool {
     let st = uc.get_data_mut();
     if st.violation.is_none() {
         st.violation = Some(msg);
@@ -315,7 +315,7 @@ fn expected_swd_moder(port: u32) -> u32 {
     }
 }
 
-fn put_u32(uc: &mut Unicorn<'_, EmuState>, addr: u64, value: u32) {
+fn put_u32(uc: &mut Unicorn<'_, EmuState<'_>>, addr: u64, value: u32) {
     uc.mem_write(addr, &value.to_le_bytes())
         .expect("write simulated register");
 }
@@ -329,7 +329,7 @@ fn wrpr_allows_page(wrpr: u32, addr: u64) -> bool {
     (wrpr & (1u32 << group_bit)) != 0
 }
 
-fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState>, countflag: bool) -> bool {
+fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState<'_>>, countflag: bool) -> bool {
     let st = uc.get_data_mut();
     st.ticks += 1;
     if countflag {
@@ -363,6 +363,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
 
     let sender = cfg
         .sender_image
+        .as_ref()
         .map(|img| Sender::new(img).expect("valid bootloader sender image"));
 
     let state = EmuState {

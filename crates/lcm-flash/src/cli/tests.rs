@@ -12,7 +12,10 @@ fn default_build_uses_the_v0_0_2_manifest_id() {
     };
     assert_eq!(args.version, 2);
     for (id, label) in [(1, "v1"), (2, "v0.0.2"), (19, "v19")] {
-        assert_eq!(build::image_tag(ImageVersion::try_new(id).unwrap()), label);
+        assert_eq!(
+            build::image_tag(ImageVersion::try_new(id).unwrap()).as_ref(),
+            label
+        );
     }
 }
 

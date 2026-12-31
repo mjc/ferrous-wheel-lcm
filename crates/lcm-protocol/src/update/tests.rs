@@ -293,7 +293,7 @@ fn bl_header_roundtrip_seal_and_slot_b_manifest() {
 #[test]
 fn sender_responds_to_valid_request() {
     let image = package_app(ImageVersion::try_new(3).unwrap(), &body()).unwrap();
-    let sender = Sender::new(image).unwrap();
+    let sender = Sender::new(&image).unwrap();
     let req = request(MANIFEST_PAGE_INDEX);
     let mut out = [0; RESPONSE_LEN];
     assert!(sender.respond(&req, &mut out).unwrap());

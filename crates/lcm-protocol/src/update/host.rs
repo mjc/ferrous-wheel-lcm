@@ -49,13 +49,24 @@ pub fn package_app(
     version: ImageVersion,
     app_body: &[u8],
 ) -> Result<[u8; APP_SLOT_SIZE], UpdateError> {
+    let mut slot = [0xff; APP_SLOT_SIZE];
+    package_app_into(version, app_body, &mut slot)?;
+    Ok(slot)
+}
+
+/// Build a padded single-slot application directly into the supplied buffer.
+pub fn package_app_into(
+    version: ImageVersion,
+    app_body: &[u8],
+    out: &mut [u8; APP_SLOT_SIZE],
+) -> Result<(), UpdateError> {
     let entry_pc = if is_slot_b_header(app_body) {
         verify_bl_slot(app_body, BL_SLOT_B_MAGIC, SLOT_B_BASE, APP_BODY_SIZE)
             .ok_or(UpdateError::InvalidImage)?
     } else {
         APP_BASE + APP_CODE_OFFSET_U32 + 1
     };
-    package_app_with_entry(version, app_body, entry_pc)
+    package_app_with_entry_into(version, app_body, entry_pc, out)
 }
 
 /// Build a padded single-slot application with an explicit Thumb `entry_pc`.
@@ -64,36 +75,49 @@ pub fn package_app_with_entry(
     app_body: &[u8],
     entry_pc: u32,
 ) -> Result<[u8; APP_SLOT_SIZE], UpdateError> {
+    let mut slot = [0xff; APP_SLOT_SIZE];
+    package_app_with_entry_into(version, app_body, entry_pc, &mut slot)?;
+    Ok(slot)
+}
+
+/// Build a padded single-slot application with an explicit Thumb `entry_pc`
+/// directly into the supplied buffer.
+pub fn package_app_with_entry_into(
+    version: ImageVersion,
+    app_body: &[u8],
+    entry_pc: u32,
+    out: &mut [u8; APP_SLOT_SIZE],
+) -> Result<(), UpdateError> {
     if !(MIN_APP_LEN..=APP_BODY_SIZE).contains(&app_body.len()) {
         return Err(UpdateError::InvalidBodyLength);
     }
-    let mut slot = [0xff; APP_SLOT_SIZE];
-    slot[..app_body.len()].copy_from_slice(app_body);
+    out[..app_body.len()].copy_from_slice(app_body);
+    out[app_body.len()..].fill(0xff);
     let size = u32::try_from(app_body.len()).map_err(|_| UpdateError::InvalidBodyLength)?;
     {
-        let mut writer = LeWriter::new(&mut slot[APP_BODY_SIZE..APP_BODY_SIZE + FIELDS_LEN]);
+        let mut writer = LeWriter::new(&mut out[APP_BODY_SIZE..APP_BODY_SIZE + FIELDS_LEN]);
         let _ = writer.write_bytes(MANIFEST_MAGIC);
         let _ = writer.write_u32(APP_BASE);
         let _ = writer.write_u32(version.get());
         let _ = writer.write_u32(size);
         let _ = writer.write_u32(entry_pc);
     }
-    let (body, manifest) = slot.split_at_mut(APP_BODY_SIZE);
+    let (body, manifest) = out.split_at_mut(APP_BODY_SIZE);
     let crc = crc_from(crc_from(0, &manifest[..FIELDS_LEN]), body);
     let mut crc_writer = BeWriter::new(&mut manifest[CRC_OFFSET..]);
     let _ = crc_writer.write_u16(crc);
-    Ok(slot)
+    Ok(())
 }
 
 /// Host-side responder for the bootloader request stream.
-pub struct Sender {
-    image: [u8; APP_SLOT_SIZE],
+pub struct Sender<'a> {
+    image: &'a [u8; APP_SLOT_SIZE],
 }
 
-impl Sender {
+impl<'a> Sender<'a> {
     /// Prepare one validated app image for transfer.
-    pub fn new(image: [u8; APP_SLOT_SIZE]) -> Result<Self, UpdateError> {
-        verify_app(&image).ok_or(UpdateError::InvalidImage)?;
+    pub fn new(image: &'a [u8; APP_SLOT_SIZE]) -> Result<Self, UpdateError> {
+        verify_app(image).ok_or(UpdateError::InvalidImage)?;
         Ok(Self { image })
     }
 

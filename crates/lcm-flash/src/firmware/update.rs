@@ -135,14 +135,24 @@ pub fn validate_app(raw: &[u8]) -> Result<()> {
 
 /// Audit and package an application (or `FWB2` updater) body into the 14,336-byte slot.
 pub fn package_app(version: ImageVersion, raw_app: &[u8]) -> Result<[u8; APP_SLOT_SIZE]> {
+    let mut slot = [0xff; APP_SLOT_SIZE];
+    package_app_into(version, raw_app, &mut slot)?;
+    Ok(slot)
+}
+
+/// Audit and package an application (or `FWB2` updater) into an existing slot buffer.
+pub fn package_app_into(
+    version: ImageVersion,
+    raw_app: &[u8],
+    out: &mut [u8; APP_SLOT_SIZE],
+) -> Result<()> {
     validate_app(raw_app)?;
-    let slot =
-        lcm_protocol::update::package_app(version, raw_app).context("package application")?;
+    lcm_protocol::update::package_app_into(version, raw_app, out).context("package application")?;
     ensure!(
-        verify_app(&slot) == Some(version),
+        verify_app(out) == Some(version),
         "packaged application failed verification"
     );
-    Ok(slot)
+    Ok(())
 }
 
 /// Build a padded 16 KiB factory image: `lcm-shim` + Slot A `lcm-bootloader` + `lcm-app`.
@@ -154,12 +164,14 @@ pub fn create_bundle(
 ) -> Result<Vec<u8>> {
     validate_shim(shim_bin)?;
     validate_bootloader(bootloader_bin)?;
-    let app = package_app(version, app_bin)?;
     let mut image = vec![0xff; FLASH_SIZE];
     image[..shim_bin.len()].copy_from_slice(shim_bin);
     let bl_off = usize::try_from(BL_BASE - FLASH_BASE)?;
     image[bl_off..bl_off + bootloader_bin.len()].copy_from_slice(bootloader_bin);
-    image[BOOTLOADER_SIZE..].copy_from_slice(&app);
+    let app_slot: &mut [u8; APP_SLOT_SIZE] = (&mut image[BOOTLOADER_SIZE..])
+        .try_into()
+        .context("invalid app slot length")?;
+    package_app_into(version, app_bin, app_slot)?;
     validate_bundle(&image)?;
     Ok(image)
 }

@@ -19,7 +19,7 @@ pub fn transfer(
     timeout: Duration,
 ) -> Result<()> {
     let version = update::verify_app(image).context("invalid application image")?;
-    let sender = Sender::new(*image).context("prepare application sender")?;
+    let sender = Sender::new(image).context("prepare application sender")?;
     let deadline = Instant::now() + timeout;
     let mut decoder = ShortFrameDecoder::<{ update::CONFIRM_LEN }>::new();
     let mut byte = [0u8; 1];

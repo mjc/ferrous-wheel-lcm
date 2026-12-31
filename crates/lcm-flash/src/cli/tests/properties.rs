@@ -19,7 +19,8 @@ proptest! {
         } else {
             format!("v{id}")
         };
-        prop_assert_eq!(build::image_tag(version), expected);
+        let tag = build::image_tag(version);
+        prop_assert_eq!(tag.as_ref(), expected);
     }
 
     #[test]
