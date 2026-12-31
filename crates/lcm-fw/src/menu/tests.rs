@@ -312,6 +312,106 @@ fn bar_look_home_effect_splits_ride_rainbow_and_repeats_on_hold() {
 }
 
 #[test]
+fn shared_elapsed_time_resets_at_idle_and_hold_transitions() {
+    let mut p = Preferences::defaults();
+    let mut e = SlotEditor::new();
+    e.open(SettingSlot::BarLook, FootpadState::None);
+
+    // Idle time before a press must not make a later release time out early.
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::None), SLOT_TIMEOUT_MS - 1),
+        (false, SlotCue::NONE)
+    );
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Right), 0),
+        (true, SlotCue::TICK)
+    );
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Right), BAR_LOOK_REPEAT_MS - 1),
+        (false, SlotCue::NONE)
+    );
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::None), 500),
+        (false, SlotCue::NONE)
+    );
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Right), 0),
+        (true, SlotCue::TICK)
+    );
+
+    // Held time from before release must not advance the new repeat interval.
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Right), BAR_LOOK_REPEAT_MS - 1),
+        (false, SlotCue::NONE)
+    );
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Right), 1),
+        (true, SlotCue::TICK)
+    );
+
+    // The release starts a fresh idle interval, measured from that transition.
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::None), SLOT_TIMEOUT_MS - 1),
+        (false, SlotCue::NONE)
+    );
+    assert!(e.is_active());
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::None), 1),
+        (false, SlotCue::EXIT)
+    );
+}
+
+#[test]
+fn bar_look_direction_change_at_zero_dt_edits_and_restarts_repeat_cadence() {
+    let mut p = Preferences::defaults();
+    let mut e = SlotEditor::new();
+    e.open(SettingSlot::BarLook, FootpadState::None);
+
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Right), 200),
+        (true, SlotCue::TICK)
+    );
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Right), 200),
+        (false, SlotCue::NONE)
+    );
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Left), 0),
+        (true, SlotCue::CONFIRM)
+    );
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Left), BAR_LOOK_REPEAT_MS - 1),
+        (false, SlotCue::NONE)
+    );
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Left), 1),
+        (true, SlotCue::TICK)
+    );
+}
+
+#[test]
+fn opening_bar_look_with_held_pad_preserves_repeat_cadence_without_initial_edit() {
+    let mut p = Preferences::defaults();
+    let mut e = SlotEditor::new();
+    e.open(SettingSlot::BarLook, FootpadState::Right);
+    let initial = p.animation(AnimSlot::Idle);
+
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Right), 0),
+        (false, SlotCue::NONE)
+    );
+    assert_eq!(p.animation(AnimSlot::Idle), initial);
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Right), BAR_LOOK_REPEAT_MS - 1),
+        (false, SlotCue::NONE)
+    );
+    assert_eq!(
+        e.update(&mut p, Some(FootpadState::Right), 1),
+        (true, SlotCue::TICK)
+    );
+}
+
+#[test]
 fn both_pads_unsafe_telemetry_and_timeout_close_immediately() {
     let mut p = Preferences::defaults();
     let mut e = SlotEditor::new();

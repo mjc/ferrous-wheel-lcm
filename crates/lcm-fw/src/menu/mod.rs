@@ -94,8 +94,7 @@ impl SlotCue {
 pub struct SlotEditor {
     slot: Option<SettingSlot>,
     last_pad: u8,
-    idle_ms: u16,
-    repeat_ms: u16,
+    elapsed_ms: u16,
     marker_ms: u16,
 }
 
@@ -111,8 +110,7 @@ impl SlotEditor {
         Self {
             slot: None,
             last_pad: PAD_NONE,
-            idle_ms: 0,
-            repeat_ms: 0,
+            elapsed_ms: 0,
             marker_ms: 0,
         }
     }
@@ -143,8 +141,7 @@ impl SlotEditor {
         } else {
             pads.id()
         };
-        self.idle_ms = 0;
-        self.repeat_ms = 0;
+        self.elapsed_ms = 0;
         self.marker_ms = 1_000;
         slot.number()
     }
@@ -196,28 +193,33 @@ impl SlotEditor {
         let prev = self.last_pad;
         self.last_pad = dir;
         if dir == PAD_NONE {
-            self.repeat_ms = 0;
-            self.idle_ms = self.idle_ms.saturating_add(dt_ms);
-            if self.idle_ms >= SLOT_TIMEOUT_MS {
+            // Idle time and held-repeat time are mutually exclusive. Start a
+            // fresh idle interval on release instead of carrying held time.
+            self.elapsed_ms = if prev == PAD_NONE {
+                self.elapsed_ms.saturating_add(dt_ms)
+            } else {
+                dt_ms
+            };
+            if self.elapsed_ms >= SLOT_TIMEOUT_MS {
                 self.close();
                 return (false, SlotCue::EXIT);
             }
             return (false, SlotCue::NONE);
         }
 
-        self.idle_ms = 0;
         let trigger = if dir != prev {
-            self.repeat_ms = 0;
+            self.elapsed_ms = 0;
             true
         } else if slot == SettingSlot::BarLook {
-            self.repeat_ms = self.repeat_ms.saturating_add(dt_ms);
-            if self.repeat_ms >= BAR_LOOK_REPEAT_MS {
-                self.repeat_ms = 0;
+            self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms);
+            if self.elapsed_ms >= BAR_LOOK_REPEAT_MS {
+                self.elapsed_ms = 0;
                 true
             } else {
                 false
             }
         } else {
+            self.elapsed_ms = 0;
             false
         };
         if !trigger {
