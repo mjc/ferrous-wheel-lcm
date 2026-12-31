@@ -124,6 +124,7 @@ mod target {
     /// - `meta[5:2]`: register offset (`0x00..=0x3c`, aligned to 4) -> `meta & 0x3c`
     /// - `meta[1:0]`: byte lane (`0..=3`) -> `shift = (meta & 3) << 3`
     const fn gpio_rmw_op(port_idx: u8, reg_off: u32, lane: u8, update: RegisterUpdate) -> [u8; 3] {
+        #[expect(clippy::panic, reason = "compile-time const table builder check")]
         let port = match port_idx {
             0 => GpioPort::A,
             1 => GpioPort::B,

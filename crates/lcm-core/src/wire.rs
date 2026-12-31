@@ -84,8 +84,13 @@ const fn encode_percent(percent: u8) -> EncodedPercent {
 
 #[inline(always)]
 const fn decode_percent(encoded: EncodedPercent) -> Option<Percent> {
-    match encoded {
-        Some(value) => Percent::try_new(value.get() - 1),
+    // Collapse the niche check and offset subtraction into one Thumb-1 compare.
+    let raw = match encoded {
+        Some(value) => value.get(),
+        None => 0,
+    };
+    match raw.checked_sub(1) {
+        Some(pct) => Percent::try_new(pct),
         None => None,
     }
 }
