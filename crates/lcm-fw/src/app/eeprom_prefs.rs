@@ -148,8 +148,8 @@ impl PrefsStore {
         } else {
             (BACKUP, PRIMARY)
         };
-        platform.write_eeprom_record(first, &raw)?;
+        platform.write_eeprom(first, &raw)?;
         self.primary_first = !self.primary_first;
-        platform.write_eeprom_record(second, &raw)
+        platform.write_eeprom(second, &raw)
     }
 }

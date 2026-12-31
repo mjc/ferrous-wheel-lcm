@@ -86,14 +86,6 @@ impl Platform for BoardPlatform {
         region: EepromRegion<N>,
         data: &[u8; N],
     ) -> Result<(), Self::WriteError> {
-        region.write(data)
-    }
-
-    fn write_eeprom_record(
-        &mut self,
-        region: EepromRegion<{ lcm_core::prefs::PREFS_BYTES }>,
-        data: &[u8; lcm_core::prefs::PREFS_BYTES],
-    ) -> Result<(), Self::WriteError> {
         region.write_header_last(data)
     }
 

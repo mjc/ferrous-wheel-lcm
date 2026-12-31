@@ -13,10 +13,8 @@ use hk32f030m::EepromRegion;
 
 use lcm_core::{
     FootpadState, Headlight, Motion, Percent, UniversalRequest,
-    VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
-    imu::COMM_GET_IMU_DATA_FRAME,
-    is_external_shutdown_payload,
-    prefs::{PREFS_BYTES, Preferences},
+    VALUES_SETUP_SELECTIVE_REQUEST_FRAME, imu::COMM_GET_IMU_DATA_FRAME,
+    is_external_shutdown_payload, prefs::Preferences,
 };
 use lcm_protocol::{
     settings::{self, DecodedSettingsRequest},
@@ -228,7 +226,9 @@ pub trait Platform {
         region: EepromRegion<N>,
         dst: &mut [u8; N],
     ) -> bool;
-    /// Store a complete image at its validated location.
+    /// Store one complete preference record at its validated location.
+    /// Byte-programmed storage must invalidate the first byte before changing
+    /// the body and restore it only after verification. An atomic copy also works.
     ///
     /// # Errors
     /// Returns the platform error if writing or verification fails.
@@ -237,27 +237,6 @@ pub trait Platform {
         region: EepromRegion<N>,
         data: &[u8; N],
     ) -> Result<(), Self::WriteError>;
-    /// Replace a preference record with its first byte as the final commit marker.
-    ///
-    /// The default uses three writes so host platforms model the same ordering.
-    /// Hardware can override this to keep the EEPROM controller in one session.
-    fn write_eeprom_record(
-        &mut self,
-        region: EepromRegion<PREFS_BYTES>,
-        data: &[u8; PREFS_BYTES],
-    ) -> Result<(), Self::WriteError> {
-        let mut current = [0u8; PREFS_BYTES];
-        if self.read_eeprom_into(region, &mut current) && current == *data {
-            return Ok(());
-        }
-        let start = region.range().start;
-        let header = EepromRegion::<1>::try_new(start).unwrap();
-        let body = EepromRegion::<{ PREFS_BYTES - 1 }>::try_new(start + 1).unwrap();
-        self.write_eeprom(header, &[!data[0]])?;
-        let body_data: [u8; PREFS_BYTES - 1] = data[1..].try_into().unwrap();
-        self.write_eeprom(body, &body_data)?;
-        self.write_eeprom(header, &[data[0]])
-    }
     /// Read normalized active-low button state.
     fn button_pressed(&self) -> bool;
 }

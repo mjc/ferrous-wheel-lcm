@@ -506,7 +506,9 @@ fn unicorn_click_persists_both_preferences_and_reboot_only_programs_changes() {
 
     // Exact v2 records (duty_alert_pct = 70%), including big-endian CRC, independent of the encoder.
     let mut expected = [0xff; EEPROM_BYTES];
-    for (flags, writes) in [(0x19, 32), (0x1f, 6)] {
+    // Erased slots need only the initial commit. Replacing both valid records
+    // changes three body bytes and programs the marker twice per slot.
+    for (flags, writes) in [(0x19, 32), (0x1f, 10)] {
         let result = run_unicorn(
             &flash,
             EmuConfig {

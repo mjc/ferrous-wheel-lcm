@@ -80,16 +80,66 @@ fn check_cuts(store: &mut PrefsStore, board: &mut Mock, next: Preferences) -> us
     store.mark_dirty();
     store.flush(board);
 
-    let mut changed = 0;
     for &(address, value) in &board.byte_ops {
-        changed += usize::from(value != 0xff);
         reboot.storage.get_or_insert([0xff; hk32f030m::EEPROM_SIZE])[address] = value;
         let saved = PrefsStore::load(&mut reboot).prefs;
         assert!([old, next].contains(&saved), "torn record at {address}");
     }
     assert_eq!(reboot.storage, board.storage);
     assert_eq!(PrefsStore::load(board).prefs, next);
-    changed
+    board.byte_ops.len() / 2
+}
+
+#[test]
+fn seed_71_interrupted_update_and_retry_preserve_complete_records() {
+    use lcm_core::prefs::{DutyAlertThreshold, HeadlightPreset};
+
+    // The original ascending writer accepted mixed settings after byte 11.
+    let old = Preferences {
+        flags: 43,
+        headlight_preset: HeadlightPreset::Dim,
+        headlight_brightness: Percent::try_new(52).unwrap(),
+        status_brightness: Percent::try_new(11).unwrap(),
+        personal_color_hue: 218,
+        animations: [
+            Effect::EddyCurrent,
+            Effect::EddyCurrent,
+            Effect::RainbowBar,
+            Effect::Off,
+            Effect::Off,
+        ],
+        ..Preferences::blank()
+    };
+    let next = Preferences {
+        flags: 20,
+        headlight_preset: HeadlightPreset::Medium,
+        headlight_brightness: Percent::try_new(41).unwrap(),
+        status_brightness: Percent::try_new(44).unwrap(),
+        personal_color_hue: 242,
+        duty_alert_pct: DutyAlertThreshold::try_new(82).unwrap(),
+        animations: [
+            Effect::Fire,
+            Effect::Off,
+            Effect::Temper,
+            Effect::Off,
+            Effect::Solid,
+        ],
+    };
+    let mut board = Mock::default();
+    let mut store = PrefsStore::load(&mut board);
+    check_cuts(&mut store, &mut board, Preferences::blank());
+    check_cuts(&mut store, &mut board, old);
+    let mut interrupted = board.storage.unwrap();
+    check_cuts(&mut store, &mut board, next);
+    for (address, value) in board.byte_ops {
+        interrupted[address] = value;
+        let mut retry = Mock {
+            storage: Some(interrupted),
+            ..Mock::default()
+        };
+        let mut reboot = PrefsStore::load(&mut retry);
+        check_cuts(&mut reboot, &mut retry, next);
+    }
 }
 
 #[test]

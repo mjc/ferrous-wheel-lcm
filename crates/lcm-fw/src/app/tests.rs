@@ -112,57 +112,30 @@ impl Platform for Mock {
         region: EepromRegion<N>,
         data: &[u8; N],
     ) -> Result<(), Self::WriteError> {
-        self.writes.push(region.range().start);
-        if self.fail_eeprom_writes || self.fail_write == Some(self.writes.len()) {
-            return Err(());
-        }
-        let storage = self.storage.get_or_insert([0xff; hk32f030m::EEPROM_SIZE]);
-        for (address, &value) in region.range().zip(data) {
-            if storage[address] != value {
-                // Match the HAL's observable erase then byte-program boundaries.
-                self.byte_ops.push((address, 0xff));
-                storage[address] = 0xff;
-                self.byte_ops.push((address, value));
-                storage[address] = value;
-            }
-        }
-        Ok(())
-    }
-    fn write_eeprom_record(
-        &mut self,
-        region: EepromRegion<{ lcm_core::prefs::PREFS_BYTES }>,
-        data: &[u8; lcm_core::prefs::PREFS_BYTES],
-    ) -> Result<(), Self::WriteError> {
         let start = region.range().start;
         self.writes.push(start);
         if self.fail_eeprom_writes || self.fail_write == Some(self.writes.len()) {
             return Err(());
         }
-
         let storage = self.storage.get_or_insert([0xff; hk32f030m::EEPROM_SIZE]);
-        let current = &storage[region.range()];
-        let body_changed = current[1..] != data[1..];
-        let header = start;
-        if body_changed && storage[header] == data[0] {
-            self.byte_ops.push((header, 0xff));
-            storage[header] = 0xff;
-            self.byte_ops.push((header, !data[0]));
-            storage[header] = !data[0];
-        }
-        for (offset, &value) in (start + 1..start + data.len()).zip(data.iter().skip(1)) {
-            if storage[offset] != value {
-                self.byte_ops.push((offset, 0xff));
-                storage[offset] = 0xff;
-                self.byte_ops.push((offset, value));
-                storage[offset] = value;
+        let Some((&marker, body)) = data.split_first() else {
+            return Ok(());
+        };
+        let invalidate = storage[start] == marker && storage[region.range()][1..] != *body;
+        let mut program = |address: usize, value| {
+            if storage[address] != value {
+                self.byte_ops.push((address, 0xff));
+                self.byte_ops.push((address, value));
+                storage[address] = value;
             }
+        };
+        if invalidate {
+            program(start, !marker);
         }
-        if storage[header] != data[0] {
-            self.byte_ops.push((header, 0xff));
-            storage[header] = 0xff;
-            self.byte_ops.push((header, data[0]));
-            storage[header] = data[0];
+        for (address, &value) in (start + 1..).zip(body) {
+            program(address, value);
         }
+        program(start, marker);
         Ok(())
     }
     fn button_pressed(&self) -> bool {
