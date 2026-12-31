@@ -46,8 +46,10 @@ const _: () = assert!(SLOW_SLOT_PERIOD.is_power_of_two());
 
 const HEADLIGHT_PERIOD_MS: u8 = 20;
 const WS2812_PERIOD_MS: u8 = 4;
-// Pace animation phase and blinks at 6 * 4 ms = 24 ms (~41.7 Hz), matching the 40 Hz tempos.
-const ANIM_DIV_FRAMES: u8 = 6;
+// Advance Animator at 2 * 4 ms = 8 ms (125 Hz) for smooth, responsive effects,
+// while pacing App::phase overlays/blinks every 3 * 8 ms = 24 ms (~41.7 Hz).
+const ANIM_DIV_FRAMES: u8 = 2;
+const PHASE_SUB_DIV: u8 = 3;
 
 /// Compile-time accelerating countdown tick mask indexed by [`Shutdown::hold_step`] (`4..=30`).
 ///
@@ -240,6 +242,7 @@ pub struct App {
     headlight_div: Divider<HEADLIGHT_PERIOD_MS>,
     ws_div: Divider<WS2812_PERIOD_MS>,
     anim_div: Divider<ANIM_DIV_FRAMES>,
+    phase_div: Divider<PHASE_SUB_DIV>,
     tick: u8,
     buzzer: BuzzerEngine,
     phase: u8,
@@ -298,6 +301,7 @@ impl App {
             headlight_div: Divider::fire_first(),
             ws_div: Divider::fire_first(),
             anim_div: Divider::new(),
+            phase_div: Divider::new(),
         }
     }
 
@@ -547,7 +551,7 @@ impl App {
         let idle_now = uart_idle.is_some();
         let do_pixels = self.ws_div.tick_when(idle_now);
         let advance_anim = do_pixels && self.anim_div.tick();
-        if advance_anim {
+        if advance_anim && self.phase_div.tick() {
             self.phase = self.phase.wrapping_add(1);
         }
 

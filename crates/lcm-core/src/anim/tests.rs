@@ -144,13 +144,13 @@ fn deduplicated_classics_and_flip_bar_behave_as_specified() {
         }
     }
 
-    // TheFuzz flashes left red then right blue.
+    // TheFuzz flashes left red then right blue (64 ticks per side at 125 Hz = 512 ms).
     let mut p = [[0; 3]; BAR_PIXELS];
     let mut f = Animator::new();
     f.render_effect(Effect::TheFuzz, 0, 100, &mut p);
     assert!(p[..5].iter().all(|px| *px == [100, 0, 0]));
     assert!(p[5..].iter().all(|px| *px == [0; 3]));
-    for _ in 1..32 {
+    for _ in 1..64 {
         f.render_effect(Effect::TheFuzz, 0, 100, &mut p);
     }
     f.render_effect(Effect::TheFuzz, 0, 100, &mut p);
@@ -296,6 +296,43 @@ fn special_surfdado_and_alcm_renderers_match_spec() {
 }
 
 #[test]
+fn fire_has_thermal_gradient_and_sparkle_fades_smoothly() {
+    let mut fire = Animator::new();
+    let mut p = [[0; 3]; BAR_PIXELS];
+    fire.render_effect_paced(Effect::Fire, 0, 200, false, &mut p);
+    // Base is hotter (brighter amber/yellow) than tips.
+    let base_luma = u16::from(p[0][0]) + u16::from(p[0][1]) + u16::from(p[0][2]);
+    let tip_luma = u16::from(p[9][0]) + u16::from(p[9][1]) + u16::from(p[9][2]);
+    assert!(
+        base_luma > tip_luma,
+        "base {p:?} should be brighter than tip"
+    );
+    // Fire uses warm red/orange/amber (no blue channel).
+    assert!(
+        p.iter().all(|px| px[2] == 0),
+        "unexpected blue in fire: {p:?}"
+    );
+
+    let mut sparkle = Animator::new();
+    let mut s0 = [[0; 3]; BAR_PIXELS];
+    let mut s1 = [[0; 3]; BAR_PIXELS];
+    sparkle.render_effect_paced(Effect::Sparkle, 40, 200, false, &mut s0);
+    sparkle.render_effect_paced(Effect::Sparkle, 40, 200, true, &mut s1);
+    let max0 = s0.iter().flat_map(|px| px.iter()).copied().max().unwrap();
+    let max1 = s1.iter().flat_map(|px| px.iter()).copied().max().unwrap();
+    assert!(
+        max1 < max0,
+        "sparkle should fade between retriggers: {max0} -> {max1}"
+    );
+    assert!(
+        s0.iter()
+            .zip(s1.iter())
+            .all(|(a, b)| (*a == [0; 3]) == (*b == [0; 3])),
+        "sparkle pixel mask must stay fixed during fade"
+    );
+}
+
+#[test]
 fn paced_render_holds_state_until_advance_is_true() {
     for effect in [
         Effect::RainbowBar,
@@ -315,7 +352,12 @@ fn paced_render_holds_state_until_advance_is_true() {
         }
         paced.render_effect_paced(effect, 80, 200, true, &mut next);
         assert_eq!(paced.phase(), 1, "{effect:?} must advance phase once");
-        if effect != Effect::Sparkle {
+        if effect == Effect::Temper {
+            // Temper's 125 Hz subphase step (218) rolls its high byte on tick 2.
+            paced.render_effect_paced(effect, 80, 200, true, &mut next);
+            assert_eq!(paced.phase(), 2);
+            assert_ne!(next, first, "{effect:?} did not advance across two ticks");
+        } else if effect != Effect::Sparkle {
             assert_ne!(next, first, "{effect:?} did not advance when advance=true");
         }
     }

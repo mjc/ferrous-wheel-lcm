@@ -909,7 +909,8 @@ fn cooperative_1khz_refreshes_ws2812_at_250hz_and_paces_animation_phase() {
 
     let mut refresh_ticks = Vec::new();
     let mut frames = Vec::new();
-    for ms in 0..48u32 {
+    let mut app_phases = Vec::new();
+    for ms in 0..28u32 {
         let before = p.pixel_writes;
         assert_eq!(
             app.tick_1ms(&mut p, Some(crate::uart::UartIdle::simulated())),
@@ -918,18 +919,19 @@ fn cooperative_1khz_refreshes_ws2812_at_250hz_and_paces_animation_phase() {
         if p.pixel_writes != before {
             refresh_ticks.push(ms);
             frames.push(p.pixels);
+            app_phases.push(app.phase);
         }
     }
-    assert_eq!(refresh_ticks, [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44]);
-    // Initial Divider<6>::new() holds phase 0 across calls 0..5, then advances every 6 refreshes (24 ms).
-    for frame in &frames[1..5] {
-        assert_eq!(frame, &frames[0]);
-    }
-    assert_ne!(frames[5], frames[0]);
-    for frame in &frames[6..11] {
-        assert_eq!(frame, &frames[5]);
-    }
-    assert_ne!(frames[11], frames[5]);
+    assert_eq!(refresh_ticks, [0, 4, 8, 12, 16, 20, 24]);
+    // Animator advances every 2 refreshes (8 ms / 125 Hz) on Divider<2>::new().
+    assert_ne!(frames[1], frames[0]);
+    assert_eq!(frames[2], frames[1]);
+    assert_ne!(frames[3], frames[2]);
+    assert_eq!(frames[4], frames[3]);
+    assert_ne!(frames[5], frames[4]);
+    assert_eq!(frames[6], frames[5]);
+    // App::phase overlays/blinks stay paced every 3 Animator steps (24 ms / ~41.7 Hz).
+    assert_eq!(app_phases, [0, 0, 0, 0, 0, 1, 1]);
 }
 
 #[test]

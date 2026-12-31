@@ -1,4 +1,4 @@
-//! Golden frame hashes recorded from ae6e77b before hoisting per-frame animation work.
+//! Golden frame hashes recorded independently from main at 87b1442 (125 Hz animations).
 use lcm_core::anim::{Animator, BAR_PIXELS, Effect};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -57,7 +57,7 @@ fn every_effect_matches_old_behavior_at_representative_phases() {
         }
     }
 
-    assert_eq!(hash, 0x0ece_4618_6192_9db9);
+    assert_eq!(hash, 0xa178_b8d5_1e39_e1db);
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn hidden_fire_and_sparkle_ticks_preserve_pixels_and_rng_behavior() {
         hash_frame(&mut hash, &pixels);
     }
 
-    assert_eq!(hash, 0x738d_f0e2_8571_282c);
+    assert_eq!(hash, 0xfade_11fc_6bc0_ac2c);
 }
 
 #[test]
@@ -108,5 +108,5 @@ fn mixed_visible_and_hidden_sequence_matches_old_behavior() {
         }
     }
 
-    assert_eq!(hash, 0x74ed_b6df_cd75_b88a);
+    assert_eq!(hash, 0x3ab3_2e84_6ca4_dda0);
 }

@@ -193,11 +193,17 @@ impl Frame {
             // Each position has a 16-phase ramp. Expand its four bits to a full byte.
             Effect::Classic => scale_u8(intensity, phase.saturating_sub(pos << 4).min(15) * 17),
             Effect::Fire => {
-                hue = 12;
-                intensity
-                    .saturating_sub(pos * 12)
-                    .saturating_add(self.random & 31)
-                    .min(intensity)
+                let pos = bar_pos(pos, self.flip);
+                // Two waves move heat along the bar, from red tips to an amber base.
+                let wave1 = tri_wave(phase.wrapping_sub(pos.wrapping_mul(31)));
+                let wave2 = tri_wave(phase.wrapping_mul(2).wrapping_add(pos.wrapping_mul(67)));
+                let flicker = u8::midpoint(wave1, wave2);
+                let base_heat = 235 - pos * 24;
+                let boost =
+                    ((u16::from(flicker) * (50 + u16::from(pos) * 14)) >> 8).to_le_bytes()[0];
+                let heat = base_heat.saturating_add(boost);
+                hue = heat >> 3;
+                scale_u8(heat, intensity)
             }
             Effect::KnightRider | Effect::RainbowScan | Effect::PersonalScan | Effect::Comet => {
                 let step = phase >> 3;
@@ -222,15 +228,15 @@ impl Frame {
             }
             Effect::Sparkle => {
                 if self.random.wrapping_add(pos.wrapping_mul(29)) & 7 == 0 {
-                    intensity
+                    scale_u8(intensity, (15 - (phase & 15)) * 17)
                 } else {
                     0
                 }
             }
             Effect::Police | Effect::TheFuzz => {
-                let right = phase & 32 != 0;
+                let right = phase & 64 != 0;
                 hue = if right { 172 } else { 0 };
-                if phase & 4 == 0 && (pos >= 5) == right {
+                if phase & 8 == 0 && (pos >= 5) == right {
                     intensity
                 } else {
                     0
@@ -263,7 +269,7 @@ pub(crate) use color::div_by_10;
 
 /// Step flags packed into a single `u8` register argument for Thumb-1.
 pub const ANIM_FLIP: u8 = 1 << 0;
-/// Advance animation state before rendering (for 250 Hz refresh loops pacing ~40 Hz steps).
+/// Advance animation state before rendering (for 250 Hz refresh loops pacing 125 Hz steps).
 pub const ANIM_ADVANCE_BEFORE: u8 = 1 << 1;
 const STEP_ADVANCE_AFTER: u8 = 1 << 2;
 
@@ -316,7 +322,7 @@ impl Animator {
     /// Render one animation frame, advancing state beforehand only when `advance` is `true`.
     ///
     /// Used by 250 Hz refresh loops so pixels can redraw at 4 ms intervals while
-    /// animations advance at their nominal ~40 Hz cadence without jumping early.
+    /// animations advance at their nominal 125 Hz cadence without jumping early.
     pub fn render_effect_paced(
         &mut self,
         effect: Effect,
@@ -358,7 +364,7 @@ impl Animator {
     }
 
     /// Render one frame when `draw` is `true`, using packed [`ANIM_FLIP`] /
-    /// [`ANIM_ADVANCE_BEFORE`] flags so 250 Hz refreshes keep nominal ~40 Hz animation speed.
+    /// [`ANIM_ADVANCE_BEFORE`] flags so 250 Hz refreshes keep nominal 125 Hz animation speed.
     pub fn render_or_advance_paced(
         &mut self,
         effect: Effect,
@@ -381,24 +387,25 @@ impl Animator {
         flags: u8,
         pixels: Option<&mut [[u8; 3]; BAR_PIXELS]>,
     ) {
-        // Per-effect 16-bit phase increments for nominal 40 Hz ticks
-        // (`round(65536 / (40 * period_s))`):
-        // Temper 3.6s, Interference 7.2s, EddyCurrent 4.8s, Weld 4.6s.
-        const ORIGINAL_SPEED: [u16; 4] = [455, 228, 341, 356];
+        // Per-effect 16-bit phase increments for nominal 125 Hz ticks
+        // (`round(65536 / (125 * period_s))`):
+        // Temper 2.4s, Interference 3.6s, EddyCurrent 2.8s, Weld 3.0s.
+        const ORIGINAL_SPEED: [u16; 4] = [218, 146, 187, 175];
 
         let flip_bar = flags & ANIM_FLIP != 0;
         let advance_before = flags & ANIM_ADVANCE_BEFORE != 0;
         let advance_after = flags & STEP_ADVANCE_AFTER != 0;
         let original_idx = effect.id().wrapping_sub(Effect::Temper.id());
         let speed = ORIGINAL_SPEED.get(usize::from(original_idx)).copied();
-        let is_rng_effect = effect == Effect::Fire || effect == Effect::Sparkle;
+        let is_sparkle = effect == Effect::Sparkle;
 
         if advance_before {
             self.phase = self.phase.wrapping_add(1);
             if let Some(speed) = speed {
                 self.subphase = self.subphase.wrapping_add(speed);
             }
-            if is_rng_effect {
+            // Retrigger Sparkle every 16 ticks (~128 ms / 7.8 Hz) so twinkles fade cleanly.
+            if is_sparkle && self.phase & 15 == 0 {
                 self.next_random();
             }
         }
@@ -412,7 +419,7 @@ impl Animator {
             if let Some(speed) = speed {
                 self.subphase = self.subphase.wrapping_add(speed);
             }
-            if is_rng_effect {
+            if is_sparkle {
                 self.next_random();
             }
         }
