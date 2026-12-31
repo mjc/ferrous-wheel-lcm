@@ -359,7 +359,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     assert_eq!(
         p.pixels,
         [[255, 0, 0]; BAR_PIXELS],
-        "ShutdownFlash must beat Slot, Handtest, and Fault when tick & 4 == 0"
+        "ShutdownFlash must beat Slot, Handtest, and Fault when tick & 16 == 0"
     );
 
     // Verify Fault overlay over Rainbow still advances animator phase.
@@ -378,7 +378,7 @@ fn display_scene_precedence_and_override_state_advancement() {
         "Rainbow animator phase must still advance while shadowed by Fault overlay"
     );
 
-    // ShutdownFlash beats Menu when tick & 4 == 0, and Menu wins again when tick & 4 != 0.
+    // ShutdownFlash beats Menu when tick & 16 == 0, and Menu wins again when tick & 16 != 0.
     let mut s_app = App::new(&mut p);
     s_app.store.prefs = boot_test_prefs(Effect::Rainbow, Effect::Rainbow, Effect::Rainbow);
     p.reply = Some(refloat_frame(
@@ -395,7 +395,7 @@ fn display_scene_precedence_and_override_state_advancement() {
                 lcm_core::RefloatState::FaultStartup,
                 FootpadState::None,
                 0,
-                578,
+                576,
                 None,
                 &[],
             ));
@@ -537,7 +537,7 @@ proptest! {
             let end = usize::from(10 - lcm_core::anim::rem_by_10(phase >> 3));
             prop_assert_eq!(&p.pixels[..end], &[[255, 0, 0]; BAR_PIXELS][..end]);
             prop_assert_eq!(&p.pixels[end..], &[[0; 3]; BAR_PIXELS][end..]);
-        } else if mode == IdleMode::ShuttingDown && phase & 4 == 0 {
+        } else if mode == IdleMode::ShuttingDown && phase & 16 == 0 {
             prop_assert_eq!(p.pixels, [[255, 0, 0]; BAR_PIXELS]);
         } else if let Some(slot) = active_slot {
             if menu_marker {

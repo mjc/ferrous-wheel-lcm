@@ -509,7 +509,7 @@ impl Lighting {
     ) -> Option<PackedSpan> {
         if input.flag(LIGHT_EXT_SHUTDOWN) {
             ext_shutdown_span(input.phase)
-        } else if input.mode == IdleMode::ShuttingDown && input.phase & 4 == 0 {
+        } else if input.mode == IdleMode::ShuttingDown && input.phase & 16 == 0 {
             PackedSpan::solid([255, 0, 0])
         } else if let Some(slot) = input.active_slot {
             if input.flag(LIGHT_MENU_MARKER) {

@@ -21,9 +21,12 @@ const FULL_REMIND_TICKS_20MS: u8 = 50;
 #[cfg(not(target_os = "none"))]
 const FULL_REMIND_SUB_MS: u16 = 1_000;
 /// Minimum smoothed pack-voltage drop (`1/64 dV`) from entering `Dozing` before
-/// permitting idle auto-shutdown (`64` requires a sustained `>= 0.2 V` drop with
-/// rounded integer EMA, rejecting `0.1 V` ADC jitter and charger ripple).
-const VOLTAGE_DROP_THRESHOLD_Q6: u32 = 64;
+/// permitting idle auto-shutdown (`192` = `3.0 dV` = `0.3 V`, rejecting live
+/// PintV charger ripple observed at `62.68 -> 62.52 V`).
+const VOLTAGE_DROP_THRESHOLD_Q6: u32 = 192;
+/// Hysteresis recovery threshold (`64` = `1.0 dV` = `0.1 V`): once shutdown is
+/// permitted, keep it armed until voltage recovers within `0.1 V` of `doze_ref`.
+const VOLTAGE_DROP_CLEAR_Q6: u32 = 64;
 
 /// Universal pack-voltage drop gate preventing idle auto-shutdown while a charger
 /// holds or raises pack voltage (works on PintV, XRV, GTV, ADV2, and custom packs
@@ -32,6 +35,7 @@ const VOLTAGE_DROP_THRESHOLD_Q6: u32 = 64;
 pub(super) struct VoltageDropWatch {
     avg_q6: u32,
     doze_ref_q6: u32,
+    dropped: bool,
 }
 
 impl VoltageDropWatch {
@@ -39,6 +43,7 @@ impl VoltageDropWatch {
         Self {
             avg_q6: 0,
             doze_ref_q6: 0,
+            dropped: false,
         }
     }
 
@@ -51,11 +56,16 @@ impl VoltageDropWatch {
         }
         if !dozing || self.doze_ref_q6 == 0 {
             self.doze_ref_q6 = self.avg_q6;
+            self.dropped = false;
+        } else if self.avg_q6 + VOLTAGE_DROP_THRESHOLD_Q6 < self.doze_ref_q6 {
+            self.dropped = true;
+        } else if self.avg_q6 + VOLTAGE_DROP_CLEAR_Q6 >= self.doze_ref_q6 {
+            self.dropped = false;
         }
     }
 
     pub(super) const fn has_dropped(&self) -> bool {
-        self.doze_ref_q6 != 0 && self.avg_q6 + VOLTAGE_DROP_THRESHOLD_Q6 < self.doze_ref_q6
+        self.dropped
     }
 }
 

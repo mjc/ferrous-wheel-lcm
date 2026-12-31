@@ -691,7 +691,8 @@ impl App {
         let current = self.telemetry.current_ref();
         let ext_active = mode_flags & BUZZER_EXT_ACTIVE != 0;
         let shutting_down = mode_flags & BUZZER_MODE_SHUTTING_DOWN != 0;
-        if (ext_active || (shutting_down && current.is_some())) && self.phase.is_multiple_of(8) {
+        // Retrigger every 16 frames (400 ms) so the 320 ms `ToneId::Shutdown` finishes cleanly.
+        if (ext_active || (shutting_down && current.is_some())) && self.phase.is_multiple_of(16) {
             tone = Some(ToneId::Shutdown);
         }
         let duty = if self.store.prefs.enable_duty_alerts() {

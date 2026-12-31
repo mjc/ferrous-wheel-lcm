@@ -89,7 +89,7 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
     let max_ticks = usize::from(crate::power::IDLE_OFF_AT) * 2;
     for _ in 0..max_ticks {
         if app.idle.mode() >= IdleMode::Dozing {
-            p.reply = Some(parked_at_dv(578));
+            p.reply = Some(parked_at_dv(576));
         }
         let step = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
         match app.idle.mode() {
@@ -169,7 +169,7 @@ fn parked_idle_timer_reaches_off_and_returns_shutdown() {
     let max_ticks = usize::from(crate::power::IDLE_OFF_AT) * 2;
     for step_idx in 0..max_ticks {
         if app.idle.mode() >= IdleMode::Dozing {
-            p.reply = Some(parked_at_dv(578));
+            p.reply = Some(parked_at_dv(576));
         }
         if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
             shutdown_step = Some(step_idx);
@@ -193,13 +193,15 @@ fn flat_voltage_holds_dozing_without_charge_sense_pin() {
         footpads: FootpadState::None,
         pd2_high: false,
     });
+    // Alternate 62.5..62.7 V ripple (matching live PintV charger CV behavior: 62.68 <-> 62.52 V)
+    // and verify Shutdown is never triggered.
     for tick in 0..usize::from(crate::power::IDLE_OFF_AT) * 2 {
-        // Alternate 62.5..62.9 V ripple + slow rise, never dropping below start.
-        let dv = match tick & 3 {
-            0 => 625,
-            1 => 626,
-            2 => 629,
-            _ => 627,
+        let dv = if tick < usize::from(crate::power::IDLE_DOZING_AT) + 20 {
+            627
+        } else if tick & 1 == 0 {
+            625
+        } else {
+            626
         };
         p.reply = Some(parked_at_dv(dv));
         assert_eq!(
@@ -211,11 +213,11 @@ fn flat_voltage_holds_dozing_without_charge_sense_pin() {
     assert_eq!(app.idle.mode(), IdleMode::Dozing);
     assert!(
         !p.buzz_seen,
-        "flat/rising voltage must never chirp shutdown"
+        "flat/rippling charger voltage must never chirp shutdown"
     );
 
-    // Once unplugged and pack voltage drops 0.2 V below doze reference, it shuts down cleanly.
-    p.reply = Some(parked_at_dv(624));
+    // Once unplugged and pack voltage drops >= 0.4 V below doze reference, it shuts down cleanly.
+    p.reply = Some(parked_at_dv(622));
     let mut shutdown = false;
     for _ in 0..200 {
         if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
@@ -257,7 +259,7 @@ fn charging_inhibits_idle_shutdown_even_with_parked_telemetry() {
     let mut shutdown = false;
     for _ in 0..usize::from(crate::power::IDLE_OFF_AT) * 2 {
         if app.idle.mode() >= IdleMode::Dozing {
-            p.reply = Some(parked_at_dv(578));
+            p.reply = Some(parked_at_dv(576));
         }
         if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
             shutdown = true;
@@ -503,7 +505,7 @@ fn scheduled_imu_tick_does_not_complete_button_shutdown_hold() {
     p.reply = Some(parked_at_dv(580));
     while idle_app.idle.mode() != IdleMode::ShuttingDown {
         if idle_app.idle.mode() >= IdleMode::Dozing {
-            p.reply = Some(parked_at_dv(578));
+            p.reply = Some(parked_at_dv(576));
         }
         let _ = idle_app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     }
