@@ -180,7 +180,6 @@ pub fn decay_pixels(pixels: &mut [[u8; 3]; BAR_PIXELS]) {
 #[inline(never)]
 fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) {
     const HUE_RED: u8 = 0;
-    const HUE_FIRE: u8 = 12;
     const HUE_GREEN: u8 = 86;
     const HUE_BLUE: u8 = 172;
     // Remap all 21 legacy wire IDs (0..=20) to 9 dense math groups so retired
@@ -240,13 +239,16 @@ fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) 
         }
         3 => {
             if effect == Effect::Fire {
-                (
-                    HUE_FIRE,
-                    intensity
-                        .saturating_sub(position.wrapping_mul(12))
-                        .saturating_add(random & 31)
-                        .min(intensity),
-                )
+                let pos = bar_pos(position, flip_bar);
+                // Smooth per-pixel rising flame tongues + blackbody hue shift
+                // (ember red -> orange -> warm amber/gold), zero raw white-noise blinking.
+                let wave1 = tri_wave(phase.wrapping_sub(pos.wrapping_mul(31)));
+                let wave2 = tri_wave(phase.wrapping_mul(2).wrapping_add(pos.wrapping_mul(67)));
+                let flicker = ((u16::from(wave1) + u16::from(wave2)) >> 1).to_le_bytes()[0];
+                let base_heat = 235u16.saturating_sub(u16::from(pos) * 24);
+                let boost = (u16::from(flicker) * (50 + u16::from(pos) * 14)) >> 8;
+                let heat = (base_heat + boost).min(255).to_le_bytes()[0];
+                (heat >> 3, scale_u8(heat, intensity))
             } else {
                 let is_comet = effect == Effect::Comet;
                 let step = phase >> 3;
@@ -269,16 +271,20 @@ fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) 
             let lit = center_dist(position) <= radius;
             (hue, if lit { intensity } else { 0 })
         }
-        6 => (
-            hue,
-            if random.wrapping_add(position.wrapping_mul(29)) & 7 == 0 {
-                intensity
-            } else {
-                0
-            },
-        ),
+        6 => {
+            let sub = 15 - (phase & 15);
+            let fade = (sub << 4) | sub;
+            (
+                hue,
+                if random.wrapping_add(position.wrapping_mul(29)) & 7 == 0 {
+                    scale_u8(intensity, fade)
+                } else {
+                    0
+                },
+            )
+        }
         7 => {
-            let slot = (phase >> 2) & 0x0f;
+            let slot = (phase >> 3) & 0x0f;
             let right = slot >= 8;
             (
                 if right { HUE_BLUE } else { HUE_RED },
@@ -418,24 +424,25 @@ impl Animator {
         flags: u8,
         pixels: Option<&mut [[u8; 3]; BAR_PIXELS]>,
     ) {
-        // Per-effect 16-bit phase increments for nominal 40 Hz ticks
-        // (`round(65536 / (40 * period_s))`):
-        // Temper 3.6s, Interference 7.2s, EddyCurrent 4.8s, Weld 4.6s.
-        const ORIGINAL_SPEED: [u16; 4] = [455, 228, 341, 356];
+        // Per-effect 16-bit phase increments for nominal 125 Hz ticks
+        // (`round(65536 / (125 * period_s))`):
+        // Temper 2.4s, Interference 3.6s, EddyCurrent 2.8s, Weld 3.0s.
+        const ORIGINAL_SPEED: [u16; 4] = [218, 146, 187, 175];
 
         let flip_bar = flags & ANIM_FLIP != 0;
         let advance_before = flags & ANIM_ADVANCE_BEFORE != 0;
         let advance_after = flags & STEP_ADVANCE_AFTER != 0;
         let original_idx = effect.id().wrapping_sub(Effect::Temper.id());
         let speed = ORIGINAL_SPEED.get(usize::from(original_idx)).copied();
-        let is_rng_effect = effect == Effect::Fire || effect == Effect::Sparkle;
+        let is_sparkle = effect == Effect::Sparkle;
 
         if advance_before {
             self.phase = self.phase.wrapping_add(1);
             if let Some(speed) = speed {
                 self.subphase = self.subphase.wrapping_add(speed);
             }
-            if is_rng_effect {
+            // Retrigger Sparkle every 16 ticks (~128 ms / 7.8 Hz) so twinkles fade cleanly.
+            if is_sparkle && self.phase & 15 == 0 {
                 self.next_random();
             }
         }
@@ -449,7 +456,7 @@ impl Animator {
             if let Some(speed) = speed {
                 self.subphase = self.subphase.wrapping_add(speed);
             }
-            if is_rng_effect {
+            if is_sparkle {
                 self.next_random();
             }
         }
