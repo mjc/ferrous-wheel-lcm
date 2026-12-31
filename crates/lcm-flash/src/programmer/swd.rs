@@ -611,13 +611,13 @@ pub(super) fn validate_staged_chunks(chunks: &[(u64, &[u8])], image: &[u8]) -> R
 
 #[cfg(test)]
 pub(super) mod test_consts {
-    pub(crate) const TARGET_NAME: &str = super::TARGET_NAME;
-    pub(crate) const CORE_NAME: &str = super::CORE_NAME;
-    pub(crate) const FLASH_NAME: &str = super::FLASH_NAME;
-    pub(crate) const FLASH_ALGO_NAME: &str = super::FLASH_ALGO_NAME;
-    pub(crate) const FLASH_BASE: u64 = super::FLASH_BASE;
-    pub(crate) const FLASH_END: u64 = super::FLASH_END;
-    pub(crate) const FLASH_LEN: usize = super::FLASH_LEN;
-    pub(crate) const SRAM_BASE: u64 = super::SRAM_BASE;
-    pub(crate) const OPT_BYTES_START: u64 = super::OPT_BYTES_START;
+    pub const TARGET_NAME: &str = super::TARGET_NAME;
+    pub const CORE_NAME: &str = super::CORE_NAME;
+    pub const FLASH_NAME: &str = super::FLASH_NAME;
+    pub const FLASH_ALGO_NAME: &str = super::FLASH_ALGO_NAME;
+    pub const FLASH_BASE: u64 = super::FLASH_BASE;
+    pub const FLASH_END: u64 = super::FLASH_END;
+    pub const FLASH_LEN: usize = super::FLASH_LEN;
+    pub const SRAM_BASE: u64 = super::SRAM_BASE;
+    pub const OPT_BYTES_START: u64 = super::OPT_BYTES_START;
 }

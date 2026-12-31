@@ -1,1 +1,1 @@
-pub(crate) mod strategies;
+pub mod strategies;

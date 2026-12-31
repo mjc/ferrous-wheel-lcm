@@ -312,7 +312,7 @@ fn apply_edit(
             let mask = [0x10, 0x06, 0x01][usize::from(op - 4)];
             *flags = (*flags & !mask) | (value * mask);
         }
-        _ => unreachable!(),
+        _ => panic!("unexpected settings op: {op}"),
     }
 }
 

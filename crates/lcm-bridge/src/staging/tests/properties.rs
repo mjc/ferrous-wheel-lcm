@@ -381,8 +381,14 @@ proptest! {
                 Op::RecordSent { gen_pick, page } => {
                     let chosen = match gen_pick {
                         0 => SessionGen(gen_num),
-                        1 => stale_gens.last().copied().unwrap_or(SessionGen(gen_num.wrapping_sub(1))),
-                        _ => stale_gens.first().copied().unwrap_or(SessionGen(gen_num.wrapping_add(7))),
+                        1 => stale_gens
+                            .last()
+                            .copied()
+                            .unwrap_or_else(|| SessionGen(gen_num.wrapping_sub(1))),
+                        _ => stale_gens
+                            .first()
+                            .copied()
+                            .unwrap_or_else(|| SessionGen(gen_num.wrapping_add(7))),
                     };
                     let ok = staging.record_response_sent(chosen, page_idx(page));
                     match &mut phase {

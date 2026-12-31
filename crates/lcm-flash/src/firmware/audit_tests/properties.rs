@@ -143,8 +143,7 @@ proptest! {
                 concrete_val &= mask;
             }
             let KnownValue::ModifiedRegister(rmw) = abstract_val else {
-                prop_assert!(false, "expected ModifiedRegister");
-                unreachable!();
+                return Err(TestCaseError::fail("expected ModifiedRegister"));
             };
             prop_assert_eq!(rmw.source_addr, source_addr);
             // modified_bits grows monotonically.

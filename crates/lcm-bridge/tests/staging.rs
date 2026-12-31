@@ -1,4 +1,9 @@
 //! Interoperability between the Update Bridge and the bootloader.
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "integration test harness"
+)]
 
 mod support;
 
@@ -373,8 +378,7 @@ mod prop_tests {
                 let FrameStatus::Response { generation, page } =
                     handle_frame(&mut staging, &req, &mut response)
                 else {
-                    prop_assert!(false, "expected Response frame");
-                    unreachable!();
+                    return Err(TestCaseError::fail("expected Response frame"));
                 };
                 if let Some((prev_gen, prev_page)) = held.replace((generation, page)) {
                     prop_assert!(staging.record_response_sent(prev_gen, prev_page));

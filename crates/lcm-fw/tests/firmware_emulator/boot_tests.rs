@@ -706,7 +706,7 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
     const LEGACY_APP_SLOT_SIZE: usize = 13_824;
 
     let bins = build_firmware();
-    let migrator_slot = build_migrator_legacy_slot(&bins);
+    let migrator_slot = build_migrator_legacy_slot(bins);
     let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package app");
 
     // Simulate legacy PVSTG003 bootloader handoff: fake pages 0..20, locked GPIOA..D,

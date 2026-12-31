@@ -315,8 +315,7 @@ proptest::proptest! {
 
         let sealed = frame(&payload);
         let Reply::Sample(t) = decode(&sealed).expect("valid poll") else {
-            proptest::prop_assert!(false, "expected sample");
-            unreachable!();
+            return Err(proptest::test_runner::TestCaseError::fail("expected sample"));
         };
         proptest::prop_assert_eq!(t.source, Source::Refloat { state, handtest, brightness: expected_brightness });
         proptest::prop_assert_eq!(t.motion, expected_motion);

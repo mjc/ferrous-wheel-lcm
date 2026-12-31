@@ -241,8 +241,7 @@ proptest! {
             command: update::UpdateCommand::Ble(ble_args),
         }) = cli.command
         else {
-            prop_assert!(false, "expected update ble");
-            unreachable!();
+            return Err(TestCaseError::fail("expected update ble"));
         };
         prop_assert_eq!(ble_args.no_reboot, no_reboot);
         prop_assert_eq!(ble_args.version, version);

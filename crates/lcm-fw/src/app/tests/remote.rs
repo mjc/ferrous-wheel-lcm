@@ -399,7 +399,11 @@ proptest! {
                 match action {
                     SettingsAction::Get
                     | SettingsAction::PreviewBarEffect(_)
-                    | SettingsAction::PreviewPersonalColor(_) => unreachable!(),
+                    | SettingsAction::PreviewPersonalColor(_) => {
+                        return Err(TestCaseError::fail(std::format!(
+                            "unexpected non-write action: {action:?}"
+                        )));
+                    }
                     SettingsAction::SetBrightness(raw) => {
                         let preset = lcm_core::prefs::HeadlightPreset::from_wire_id(raw).unwrap();
                         model.apply_headlight_preset(preset);
