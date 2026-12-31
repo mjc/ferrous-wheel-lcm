@@ -54,6 +54,26 @@ mod target {
     }
 
     #[inline(never)]
+    fn fill_erased(dst: &mut core::mem::MaybeUninit<FlashPage>) -> &mut FlashPage {
+        let words = dst.as_mut_ptr().cast::<u32>();
+        let mut i = 0usize;
+        #[expect(
+            unsafe_code,
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "volatile word init avoids __aeabi_memset*"
+        )]
+        // SAFETY: `FlashPage` is repr(C, align(4)) plain-byte storage of PAGE_SIZE bytes,
+        // so the pointer is aligned and PAGE_SIZE is a multiple of the written u32 size.
+        unsafe {
+            while i < PAGE_SIZE / core::mem::size_of::<u32>() {
+                words.add(i).write_volatile(u32::MAX);
+                i += 1;
+            }
+            &mut *dst.as_mut_ptr()
+        }
+    }
+
+    #[inline(never)]
     fn fill_page(dst: &mut [u8; PAGE_SIZE], page_idx: u8) {
         let start = usize::from(page_idx) * PAGE_SIZE;
         let mut i = 0usize;
@@ -64,11 +84,18 @@ mod target {
     }
 
     #[inline(never)]
-    fn page_matches(flash_page: MainFlashPage, expected: &[u8; PAGE_SIZE]) -> bool {
+    fn page_matches(flash_page: MainFlashPage, page_idx: u8) -> bool {
         let current = flash::page_bytes(flash_page);
+        let start = usize::from(page_idx) * PAGE_SIZE;
+        let expected = NEW_BL.get(start..).unwrap_or(&[]);
         let mut i = 0usize;
         while i < PAGE_SIZE {
-            if current[i] != expected[i] {
+            let byte = if i < expected.len() {
+                expected[i]
+            } else {
+                0xff
+            };
+            if current[i] != byte {
                 return false;
             }
             i += 1;
@@ -150,8 +177,7 @@ mod target {
         #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
-        let mut buf = FlashPage::filled(0xff);
-        let erased = FlashPage::filled(0xff);
+        let mut buf_slot = core::mem::MaybeUninit::<FlashPage>::uninit();
         let Some(header_page) = MainFlashPage::from_index(SHIM_PAGES_U8) else {
             system::halt();
         };
@@ -159,11 +185,10 @@ mod target {
         let mut all_match = true;
         let mut check_idx = 0u8;
         while check_idx < BL_PAGES_U8 {
-            fill_page(&mut buf.bytes, check_idx);
             let Some(page) = MainFlashPage::from_index(SHIM_PAGES_U8 + check_idx) else {
                 system::halt();
             };
-            if !page_matches(page, &buf.bytes) {
+            if !page_matches(page, check_idx) {
                 all_match = false;
                 break;
             }
@@ -177,20 +202,23 @@ mod target {
                 attempt += 1;
                 // Step 1: Invalidate Slot A header (page 2) FIRST so any power cut
                 // forces `lcm-shim` to fall back to Slot B (`FWB2`).
-                if !write_page(&ramcode, header_page, &erased) {
+                let buf = fill_erased(&mut buf_slot);
+                if !write_page(&ramcode, header_page, &buf) {
                     continue;
                 }
                 // Step 2: Program pages 3..16, skipping unchanged pages.
                 let mut ok = true;
                 let mut idx = 1u8;
                 while idx < BL_PAGES_U8 {
-                    fill_page(&mut buf.bytes, idx);
                     let Some(page) = MainFlashPage::from_index(SHIM_PAGES_U8 + idx) else {
                         system::halt();
                     };
-                    if !page_matches(page, &buf.bytes) && !write_page(&ramcode, page, &buf) {
-                        ok = false;
-                        break;
+                    if !page_matches(page, idx) {
+                        fill_page(&mut buf.bytes, idx);
+                        if !write_page(&ramcode, page, &buf) {
+                            ok = false;
+                            break;
+                        }
                     }
                     idx += 1;
                 }
@@ -202,7 +230,7 @@ mod target {
                 if !write_page(&ramcode, header_page, &buf) {
                     continue;
                 }
-                // Step 4: Verify full Slot A CRC-16 before touching Slot B or manifest.
+                // Step 4: Verify full Slot A FNV-1a before touching Slot B or manifest.
                 if verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_some() {
                     verified = true;
                     break;
@@ -216,8 +244,9 @@ mod target {
 
         // Cleanup: erase app manifest (page 127) first, then Slot B header (page 16).
         // Slot A is already valid and always wins over Slot B in `lcm-shim`.
-        let _ = write_page(&ramcode, PageIndex::MANIFEST.flash_page(), &erased);
-        let _ = write_page(&ramcode, PageIndex::FIRST.flash_page(), &erased);
+        let buf = fill_erased(&mut buf_slot);
+        let _ = write_page(&ramcode, PageIndex::MANIFEST.flash_page(), &buf);
+        let _ = write_page(&ramcode, PageIndex::FIRST.flash_page(), &buf);
         system::sys_reset()
     }
 }

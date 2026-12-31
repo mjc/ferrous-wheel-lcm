@@ -72,15 +72,20 @@ fn pk(d: i32, k: u8) -> u8 {
     }
 }
 
-/// Add palette entry `id` scaled by `s` onto RGB `dst`, saturating each channel.
+/// Add palette entry `id` scaled by `s` onto packed RGB `acc`, saturating each channel.
 #[inline(never)]
-fn ap(dst: &mut [u8; 3], id: u8, s: u8) {
+fn ap(acc: u32, id: u8, s: u8) -> u32 {
     let Some(rgb) = PAL.get(usize::from(id)) else {
-        return;
+        return acc;
     };
-    for (d, &ch) in dst.iter_mut().zip(rgb) {
-        *d = d.saturating_add(scale_u8(ch, s));
+    let mut out = 0u32;
+    let mut shift = 0u32;
+    for &p in rgb {
+        let ch = (acc >> shift).to_le_bytes()[0].saturating_add(scale_u8(p, s));
+        out |= u32::from(ch) << shift;
+        shift += 8;
     }
+    out
 }
 
 #[inline(always)]
@@ -93,7 +98,7 @@ fn dist_h(pos: u8) -> u8 {
 #[inline(never)]
 pub(super) fn original_pixel(effect: Effect, pos: u8, packed: u32) -> [u8; 3] {
     let [phase, _, intensity, _] = packed.to_le_bytes();
-    let mut c = PAL[0];
+    let mut acc = u32::from_le_bytes([PAL[0][0], PAL[0][1], PAL[0][2], 0]);
     match effect {
         Effect::Temper => {
             let d = dist_h(pos);
@@ -106,10 +111,10 @@ pub(super) fn original_pixel(effect: Effect, pos: u8, packed: u32) -> [u8; 3] {
             let uc = c8_u16(u);
             let seg = uc >> 6;
             let q = (uc & 63) << 2;
-            ap(&mut c, seg + 1, scale_u8(f, 255 - q));
-            ap(&mut c, (seg + 2).min(4), scale_u8(f, q));
-            ap(
-                &mut c,
+            acc = ap(acc, seg + 1, scale_u8(f, 255 - q));
+            acc = ap(acc, (seg + 2).min(4), scale_u8(f, q));
+            acc = ap(
+                acc,
                 5,
                 scale_u8(pk(i32::from(t) - (174 - i32::from(d) * 18), 147), 163),
             );
@@ -134,23 +139,23 @@ pub(super) fn original_pixel(effect: Effect, pos: u8, packed: u32) -> [u8; 3] {
             let m = (a + b) >> 1;
             let m2 = s4_pos(sq(m.unsigned_abs().to_le_bytes()[0]), 21);
             let ab = scale_u8(ma, mb);
-            ap(&mut c, if m < 0 { 6 } else { 7 }, m2);
-            ap(&mut c, 8, scale_u8(sq(sq(ab)), 189));
+            acc = ap(acc, if m < 0 { 6 } else { 7 }, m2);
+            acc = ap(acc, 8, scale_u8(sq(sq(ab)), 189));
         }
         Effect::EddyCurrent => {
             let off = pos.wrapping_mul(26);
             let u = sq(255 - s4_pos(phase.wrapping_sub(off), 31));
             let t = sq(255 - s4_pos(phase.wrapping_add(off).wrapping_add(51), 31));
-            ap(&mut c, 9, u);
-            ap(&mut c, 10, t);
-            ap(&mut c, 11, s4_pos(u.min(t), 23));
+            acc = ap(acc, 9, u);
+            acc = ap(acc, 10, t);
+            acc = ap(acc, 11, s4_pos(u.min(t), 23));
         }
         Effect::Weld => {
             let xq = ((i32::from(phase) * 13) >> 4) - 24;
             let iq = i32::from(pos) * 16;
             let dq = xq - iq;
-            ap(&mut c, 12, scale_u8(sq(255 - c8(dq << 2)), ramp16(dq)));
-            ap(&mut c, 11, pk(iq - xq, 159));
+            acc = ap(acc, 12, scale_u8(sq(255 - c8(dq << 2)), ramp16(dq)));
+            acc = ap(acc, 11, pk(iq - xq, 159));
             for k in 0..7u8 {
                 let age = phase.wrapping_sub(28 + k * 27);
                 if age.wrapping_sub(1) < 35 {
@@ -162,14 +167,16 @@ pub(super) fn original_pixel(effect: Effect, pos: u8, packed: u32) -> [u8; 3] {
                         xq + i32::from(spread)
                     };
                     let fade = scale_u8(255 - age.wrapping_mul(7), 166);
-                    ap(&mut c, 2, scale_u8(pk(iq - yq, 212), fade));
+                    acc = ap(acc, 2, scale_u8(pk(iq - yq, 212), fade));
                 }
             }
         }
         _ => return [0; 3],
     }
-    for ch in &mut c {
-        *ch = scale_u8(*ch, intensity);
-    }
-    c
+    let [r, g, b, _] = acc.to_le_bytes();
+    [
+        scale_u8(r, intensity),
+        scale_u8(g, intensity),
+        scale_u8(b, intensity),
+    ]
 }

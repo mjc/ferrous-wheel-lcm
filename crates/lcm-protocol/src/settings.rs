@@ -388,7 +388,17 @@ pub fn encode_response_validated_into(
     response: SettingsResponse,
     out: &mut [u8; RESPONSE_FRAME_LEN],
 ) {
-    let snap = response.snapshot;
+    encode_response_fields_into(response.seq, response.status, &response.snapshot, out);
+}
+
+/// Encode a validated response from its fields without staging a
+/// [`SettingsResponse`] value.
+pub fn encode_response_fields_into(
+    seq: u8,
+    status: SettingsStatus,
+    snapshot: &SettingsSnapshot,
+    out: &mut [u8; RESPONSE_FRAME_LEN],
+) {
     let payload = &mut out[2..2 + RESPONSE_PAYLOAD_LEN];
     payload[0] = FRAME_PREFIX[0];
     payload[1] = FRAME_PREFIX[1];
@@ -396,16 +406,16 @@ pub fn encode_response_validated_into(
     payload[3] = FRAME_PREFIX[3];
     payload[4] = FRAME_PREFIX[4];
     payload[5] = KIND_RESPONSE;
-    payload[6] = response.seq;
-    payload[7] = response.status.id();
-    payload[8] = snap.guard_flags;
-    payload[9] = snap.pref_flags;
-    payload[10] = snap.headlight_preset;
-    payload[11] = snap.headlight_brightness;
-    payload[12] = snap.idle_effect;
-    payload[13] = snap.ride_effect;
-    payload[14] = snap.duty_alert_pct;
-    payload[15] = snap.personal_color_hue;
+    payload[6] = seq;
+    payload[7] = status.id();
+    payload[8] = snapshot.guard_flags;
+    payload[9] = snapshot.pref_flags;
+    payload[10] = snapshot.headlight_preset;
+    payload[11] = snapshot.headlight_brightness;
+    payload[12] = snapshot.idle_effect;
+    payload[13] = snapshot.ride_effect;
+    payload[14] = snapshot.duty_alert_pct;
+    payload[15] = snapshot.personal_color_hue;
     let _ = seal_short_frame(out);
 }
 

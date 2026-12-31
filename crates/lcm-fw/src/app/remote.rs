@@ -8,7 +8,7 @@ use lcm_core::{
 use lcm_protocol::settings::{
     self, GUARD_CAN_WRITE, GUARD_FAULT_ACTIVE, GUARD_LOCKED, GUARD_MENU_ACTIVE, GUARD_PADS_ACTIVE,
     GUARD_PREFS_SAVED, GUARD_STATIONARY, GUARD_TELEMETRY_FRESH, SettingsAction, SettingsRequest,
-    SettingsResponse, SettingsSnapshot, SettingsStatus,
+    SettingsSnapshot, SettingsStatus,
 };
 
 /// Queued remote settings response capturing the authoritative guard byte
@@ -30,12 +30,8 @@ impl App {
         let Some(pending) = self.pending_settings.take() else {
             return false;
         };
-        let response = SettingsResponse {
-            seq: pending.seq,
-            status: pending.status,
-            snapshot: self.settings_snapshot(pending.guard_flags),
-        };
-        settings::encode_response_validated_into(response, out);
+        let snapshot = self.settings_snapshot(pending.guard_flags);
+        settings::encode_response_fields_into(pending.seq, pending.status, &snapshot, out);
         self.telemetry.prepare_settings_reply_poll();
         true
     }
