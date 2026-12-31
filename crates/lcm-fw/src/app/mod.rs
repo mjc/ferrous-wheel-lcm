@@ -452,15 +452,20 @@ impl App {
                 None
             }
             PollKind::Telemetry | PollKind::SettingsReply => {
+                let mut charger_rise = false;
                 let ev = self
                     .telemetry
                     .ingest(payload, self.adc.footpads, |sample, battery| {
                         self.lighting.observe_sample(sample, battery);
-                        self.voltage_watch
+                        charger_rise = self
+                            .voltage_watch
                             .observe(sample.decivolts.get(), self.idle.mode() >= IdleMode::Dozing);
                     });
                 if self.shutdown.update(pressed, ev) {
                     return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
+                }
+                if charger_rise {
+                    self.idle.reset_dozing();
                 }
                 Some(ev)
             }

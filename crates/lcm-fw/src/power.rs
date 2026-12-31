@@ -144,6 +144,15 @@ impl IdleTimer {
         }
     }
 
+    /// Reset an active dozing countdown back to the start of [`IdleMode::Dozing`]
+    /// (for example after a charger top-up pulse) without waking back to `Active`.
+    #[inline(always)]
+    pub fn reset_dozing(&mut self) {
+        if self.ticks > IDLE_DOZING_AT {
+            self.set_ticks(IDLE_DOZING_AT);
+        }
+    }
+
     /// Advance the idle timer on a scheduled non-telemetry slot (e.g. IMU poll)
     /// using button state and whether the last telemetry poll was fresh and parked.
     ///

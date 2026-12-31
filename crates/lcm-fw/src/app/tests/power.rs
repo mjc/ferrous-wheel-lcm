@@ -219,13 +219,76 @@ fn flat_voltage_holds_dozing_without_charge_sense_pin() {
     // Once unplugged and pack voltage drops >= 0.4 V below doze reference, it shuts down cleanly.
     p.reply = Some(parked_at_dv(622));
     let mut shutdown = false;
-    for _ in 0..200 {
+    for _ in 0..250 {
         if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
             shutdown = true;
             break;
         }
     }
     assert!(shutdown);
+}
+
+#[test]
+fn pintv_cv_to_5s_charger_pulses_stays_dozing_and_resets_countdown_until_unplugged() {
+    // Live PintV full-charger pattern: 63.0 V CV -> 5 s period pulses (62.5 V base,
+    // ~0.9 s at 62.9..63.0 V, ~0.6 s decay back to 62.5 V).
+    const PULSE_CYCLE_DV: [u16; 50] = [
+        629, 629, 629, 629, 629, 629, 630, 630, 629, 627, 627, 626, 626, 626, 626, 625, 625, 625,
+        625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625,
+        625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625, 625,
+    ];
+    let mut p = Mock {
+        reply: Some(parked_at_dv(630)),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    app.boot_batt_announced = true;
+    app.observe_adc(AdcState {
+        footpads: FootpadState::None,
+        pd2_high: false,
+    });
+
+    // Sit at 63.0 V CV past IDLE_SHUTDOWN_AT so the timer reaches IDLE_SHUTDOWN_AT - 1.
+    for _ in 0..usize::from(crate::power::IDLE_SHUTDOWN_AT) + 40 {
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            AppAction::Continue
+        );
+    }
+    assert_eq!(app.idle.mode(), IdleMode::Dozing);
+
+    // Transition directly from 63.0 V CV into the 5 s pulse cycle (starting in the
+    // 62.5 V trough): must stay Dozing, reset its dozing countdown, and never chirp.
+    for tick in 0..usize::from(crate::power::IDLE_OFF_AT) {
+        let dv = PULSE_CYCLE_DV[(tick + 15) % PULSE_CYCLE_DV.len()];
+        p.reply = Some(parked_at_dv(dv));
+        assert_eq!(
+            app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+            AppAction::Continue
+        );
+        assert_eq!(app.idle.mode(), IdleMode::Dozing);
+    }
+    assert!(
+        !p.buzz_seen,
+        "CV->pulse transition must never trigger shutdown chirps"
+    );
+    assert!(
+        app.idle.ticks() < crate::power::IDLE_DOZING_AT + 120,
+        "charger pulses must keep resetting the dozing countdown (ticks={})",
+        app.idle.ticks()
+    );
+
+    // Unplugging stops the pulses and drains past 0.3 V below the re-anchored ~62.6 V
+    // average: after one fresh dozing period, idle auto-shutdown completes cleanly.
+    p.reply = Some(parked_at_dv(622));
+    let mut shutdown = false;
+    for _ in 0..usize::from(crate::power::IDLE_OFF_AT) {
+        if app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]) == AppAction::Shutdown {
+            shutdown = true;
+            break;
+        }
+    }
+    assert!(shutdown, "unplugging after pulsing must still shut down");
 }
 
 #[test]
