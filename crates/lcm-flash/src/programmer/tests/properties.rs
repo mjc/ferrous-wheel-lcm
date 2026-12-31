@@ -202,7 +202,7 @@ proptest! {
         data in proptest::collection::vec(any::<u8>(), 0..=64),
         split_at in 1usize..FLASH_SIZE,
     ) {
-        let full = vec![0x33u8; test_consts::FLASH_LEN];
+        let full = [0x33u8; test_consts::FLASH_LEN];
 
         // Any partial chunk (len <= 64 < FLASH_SIZE) must be rejected.
         let res = validate_staged_chunks(&[(addr, &data)], &full);
@@ -232,7 +232,7 @@ proptest! {
         addr in chunk_addr_strategy(),
         len in 1usize..=64,
     ) {
-        let full = vec![0x5au8; test_consts::FLASH_LEN];
+        let full = [0x5au8; test_consts::FLASH_LEN];
         let data = vec![0xa5u8; len];
         let err = validate_staged_chunks(&[(addr, &data)], &full)
             .unwrap_err()

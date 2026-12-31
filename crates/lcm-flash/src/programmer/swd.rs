@@ -80,6 +80,9 @@ pub fn list() -> Vec<String> {
 /// Returns an error if `image` is not 16 KiB, target geometry fails checks, or
 /// staged writes escape main flash.
 pub fn plan(image: &[u8]) -> Result<()> {
+    let image: &[u8; FLASH_LEN] = image
+        .try_into()
+        .with_context(|| format!("firmware image must be exactly {FLASH_LEN} bytes"))?;
     prepare_plan(image).map(|_| ())
 }
 
@@ -131,9 +134,8 @@ impl StLink {
         }
 
         let target = load_and_validate_target()?;
-        let core_index = target
-            .core_index_by_name(CORE_NAME)
-            .with_context(|| format!("target {TARGET_NAME} missing core {CORE_NAME}"))?;
+        // load_and_validate_target proves the sole core has CORE_NAME.
+        let core_index = 0;
 
         match probe.get_target_voltage() {
             Ok(Some(v)) if v < 1.4 => {
@@ -225,9 +227,7 @@ impl super::FlashDevice for StLink {
             .read_word_32(u64::from(FLASH_OBR_ADDR))
             .with_context(|| format!("read FLASH_OBR at {FLASH_OBR_ADDR:#010x}"))?;
         let mut words = [0u32; 6];
-        for (i, word) in words.iter_mut().enumerate() {
-            let addr =
-                OPT_BYTES_START + u64::try_from(i).context("option byte index overflow")? * 4;
+        for (word, addr) in words.iter_mut().zip((OPT_BYTES_START..).step_by(4)) {
             *word = core
                 .read_word_32(addr)
                 .with_context(|| format!("read Option Bytes word at {addr:#010x}"))?;
@@ -236,6 +236,9 @@ impl super::FlashDevice for StLink {
     }
 
     fn program(&mut self, image: &[u8]) -> Result<()> {
+        let image: &[u8; FLASH_LEN] = image
+            .try_into()
+            .context("firmware image must be exactly 16 KiB")?;
         let (_target, _core_index, loader) = prepare_plan(image)?;
         validate_target(self.session.target())
             .context("verify attached session target geometry before programming")?;
@@ -291,7 +294,28 @@ pub(super) fn stlink_selectors(probes: &[DebugProbeInfo]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn parse_and_validate_selector(selector: &str) -> Result<DebugProbeSelector> {
+/// ST-Link selector whose VID/PID, interface, and serial were checked once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ValidatedStLinkSelector {
+    selector: DebugProbeSelector,
+    serial: String,
+}
+
+impl std::ops::Deref for ValidatedStLinkSelector {
+    type Target = DebugProbeSelector;
+
+    fn deref(&self) -> &Self::Target {
+        &self.selector
+    }
+}
+
+impl std::fmt::Display for ValidatedStLinkSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.selector.fmt(f)
+    }
+}
+
+pub(super) fn parse_and_validate_selector(selector: &str) -> Result<ValidatedStLinkSelector> {
     if selector.is_empty() || selector != selector.trim() {
         bail!("invalid ST-Link selector {selector:?}: must be nonempty with no outer whitespace");
     }
@@ -312,26 +336,23 @@ pub(super) fn parse_and_validate_selector(selector: &str) -> Result<DebugProbeSe
         bail!("ST-Link selector {selector:?} must not specify a USB interface");
     }
 
-    match parsed.serial_number.as_deref() {
-        Some(serial) if !serial.trim().is_empty() && serial == serial.trim() => Ok(parsed),
+    match parsed.serial_number.clone() {
+        Some(serial) if !serial.trim().is_empty() && serial == serial.trim() => {
+            Ok(ValidatedStLinkSelector {
+                selector: parsed,
+                serial: serial.to_owned(),
+            })
+        }
         Some(_) => bail!("ST-Link selector {selector:?} must have a nonempty trimmed serial"),
         None => bail!("ST-Link selector {selector:?} must include an explicit serial number"),
     }
 }
 
 pub(super) fn select_unique_stlink(
-    selector: &DebugProbeSelector,
+    selector: &ValidatedStLinkSelector,
     probes: &[ProbeListItem],
 ) -> Result<usize> {
-    let expected_serial = selector
-        .serial_number
-        .as_deref()
-        .filter(|s| !s.trim().is_empty() && *s == s.trim())
-        .context("ST-Link selector must include an explicit nonempty serial number")?;
-
-    if selector.interface.is_some() {
-        bail!("ST-Link selector must not specify a USB interface");
-    }
+    let expected_serial = selector.serial.as_str();
 
     let mut same_serial = probes.iter().enumerate().filter(|(_, item)| {
         item.info.is_probe_type::<StLinkFactory>()
@@ -357,18 +378,9 @@ pub(super) fn select_unique_stlink(
     Ok(index)
 }
 
-pub(super) fn prepare_plan(image: &[u8]) -> Result<(Target, usize, FlashLoader)> {
-    if image.len() != FLASH_LEN {
-        bail!(
-            "firmware image must be exactly {FLASH_LEN} bytes for {TARGET_NAME}, got {} bytes",
-            image.len()
-        );
-    }
-
+pub(super) fn prepare_plan(image: &[u8; FLASH_LEN]) -> Result<(Target, usize, FlashLoader)> {
     let target = load_and_validate_target()?;
-    let core_index = target
-        .core_index_by_name(CORE_NAME)
-        .with_context(|| format!("target {TARGET_NAME} missing core {CORE_NAME}"))?;
+    let core_index = 0;
 
     let mut loader = target.flash_loader();
     loader
@@ -580,12 +592,15 @@ fn validate_assembled_algorithm(assembled: &FlashAlgorithm) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_staged_loader(loader: &FlashLoader, image: &[u8]) -> Result<()> {
+pub(super) fn validate_staged_loader(loader: &FlashLoader, image: &[u8; FLASH_LEN]) -> Result<()> {
     let chunks: Vec<(u64, &[u8])> = loader.data().collect();
     validate_staged_chunks(&chunks, image)
 }
 
-pub(super) fn validate_staged_chunks(chunks: &[(u64, &[u8])], image: &[u8]) -> Result<()> {
+pub(super) fn validate_staged_chunks(
+    chunks: &[(u64, &[u8])],
+    image: &[u8; FLASH_LEN],
+) -> Result<()> {
     for &(addr, data) in chunks {
         let len = u64::try_from(data.len()).context("staged chunk length overflow")?;
         let end = addr
@@ -603,7 +618,7 @@ pub(super) fn validate_staged_chunks(chunks: &[(u64, &[u8])], image: &[u8]) -> R
         }
     }
     ensure!(
-        image.len() == FLASH_LEN && chunks == [(FLASH_BASE, image)],
+        chunks == [(FLASH_BASE, image.as_slice())],
         "expected one complete main flash image and no other staged writes"
     );
     Ok(())

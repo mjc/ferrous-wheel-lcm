@@ -9,7 +9,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use vesc_protocol::{LeReader, LeWriter, wire_enum};
+use vesc_protocol::{LeWriter, wire_enum};
 use vescpkg_client::{
     AppDataExchangeError, AppDataReply, DeviceTarget, VescSession, open_vesc_session,
 };
@@ -22,6 +22,9 @@ const CMD_UPDATE_ENTER_OTA: u8 = 0x34;
 const CMD_UPDATE_RESET: u8 = 0x35;
 const PAGE_MAX_ATTEMPTS: u8 = 3;
 const PAGE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+const _: () = assert!(APP_SLOT_SIZE.is_multiple_of(PAGE_SIZE));
+const _: () = assert!(APP_SLOT_SIZE / PAGE_SIZE == 112);
+const _: () = assert!(update::APP_PAGES_U8 == 112);
 
 wire_enum! {
     /// Rev 3 bridge OTA state decoded from `CMD_UPDATE_STATUS`.
@@ -63,24 +66,26 @@ impl BridgeStatus {
             bytes.len() == 12 && bytes[0] == CMD_UPDATE_STATUS,
             "unexpected CMD_UPDATE_STATUS reply: {bytes:02x?}"
         );
-        let mut reader = LeReader::new(&bytes[1..]);
-        let state_byte = reader
-            .read_u8()
-            .map_err(|err| anyhow::anyhow!("truncated CMD_UPDATE_STATUS state: {err}"))?;
+        let [
+            _opcode,
+            state_byte,
+            pages_sent,
+            req_page,
+            req_v0,
+            req_v1,
+            req_v2,
+            req_v3,
+            confirm_v0,
+            confirm_v1,
+            confirm_v2,
+            confirm_v3,
+        ]: [u8; 12] = bytes
+            .try_into()
+            .context("validated status reply has unexpected length")?;
         let state = BridgeOtaState::from_wire_id(state_byte)
             .ok_or_else(|| anyhow::anyhow!("unknown bridge update state {state_byte}"))?;
-        let pages_sent = reader
-            .read_u8()
-            .map_err(|err| anyhow::anyhow!("truncated CMD_UPDATE_STATUS pages_sent: {err}"))?;
-        let req_page = reader
-            .read_u8()
-            .map_err(|err| anyhow::anyhow!("truncated CMD_UPDATE_STATUS req_page: {err}"))?;
-        let req_version = reader
-            .read_u32()
-            .map_err(|err| anyhow::anyhow!("truncated CMD_UPDATE_STATUS req_version: {err}"))?;
-        let confirm_version = reader
-            .read_u32()
-            .map_err(|err| anyhow::anyhow!("truncated CMD_UPDATE_STATUS confirm_version: {err}"))?;
+        let req_version = u32::from_le_bytes([req_v0, req_v1, req_v2, req_v3]);
+        let confirm_version = u32::from_le_bytes([confirm_v0, confirm_v1, confirm_v2, confirm_v3]);
         Ok(Self {
             state,
             pages_sent,
@@ -151,16 +156,11 @@ pub fn update(
             mismatch.as_slice()
         );
     }
-    let (pages, remainder) = image.as_chunks::<PAGE_SIZE>();
-    ensure!(
-        remainder.is_empty() && pages.len() == usize::from(update::APP_PAGES_U8),
-        "unexpected app page count"
-    );
-    for (page, bytes) in pages.iter().enumerate() {
-        let page_idx = u8::try_from(page)
-            .ok()
-            .and_then(update::PageIndex::try_new)
-            .context("bootloader page index out of range")?;
+    let (pages, _) = image.as_chunks::<PAGE_SIZE>();
+    for (page_idx, bytes) in (0..update::APP_PAGES_U8).zip(pages) {
+        let page = usize::from(page_idx);
+        let page_idx = update::PageIndex::try_new(page_idx)
+            .context("compiled app page range exceeds bootloader index")?;
         let command = update_page_command(page_idx, bytes);
         send_page_with_retry(page, || {
             exchange_ack(&mut session, &command, [CMD_UPDATE_PAGE, command[1]])
@@ -275,15 +275,12 @@ impl AckMismatch {
     }
 }
 
-fn exchange_ack(
+fn exchange_ack<const N: usize>(
     session: &mut VescSession,
-    payload: &[u8],
+    payload: &[u8; N],
     expected: [u8; 2],
 ) -> Result<std::result::Result<(), AckMismatch>> {
-    let expected_opcode = payload
-        .first()
-        .copied()
-        .context("BLE app-data request payload must not be empty")?;
+    let expected_opcode = payload[0];
     exchange_with(session, payload, |reply| {
         classify_ack_reply(expected_opcode, expected, reply)
     })

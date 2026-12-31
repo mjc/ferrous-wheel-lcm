@@ -171,8 +171,16 @@ pub(crate) fn run(args: ProbeArgs) -> Result<()> {
             swd::plan(&bytes)?;
             write_main(
                 &write.probe,
-                write.current.as_deref(),
-                write.recover,
+                if write.recover {
+                    WriteMode::Recover
+                } else {
+                    WriteMode::ReplaceFromBackup(
+                        write
+                            .current
+                            .as_deref()
+                            .context("pass --current <backup.bin> before erasing")?,
+                    )
+                },
                 write.confirmed,
                 &bytes,
             )?;
@@ -216,10 +224,14 @@ fn report_option_bytes(ob: OptionBytes) {
     }
 }
 
+pub(crate) enum WriteMode<'a> {
+    Recover,
+    ReplaceFromBackup(&'a Path),
+}
+
 pub(crate) fn write_main(
     probe: &str,
-    current_path: Option<&Path>,
-    recover: bool,
+    mode: WriteMode<'_>,
     confirmed: bool,
     bytes: &[u8],
 ) -> Result<()> {
@@ -228,12 +240,12 @@ pub(crate) fn write_main(
         "pass --write to authorize main flash replacement"
     );
     let mut device = swd::StLink::connect(probe)?;
-    if recover {
-        programmer::recover_flash(&mut device, bytes)?;
-    } else {
-        let current =
-            read_full_flash(current_path.context("pass --current <backup.bin> before erasing")?)?;
-        programmer::write_flash(&mut device, &current, bytes)?;
+    match mode {
+        WriteMode::Recover => programmer::recover_flash(&mut device, bytes)?,
+        WriteMode::ReplaceFromBackup(current_path) => {
+            let current = read_full_flash(current_path)?;
+            programmer::write_flash(&mut device, &current, bytes)?;
+        }
     }
     report_protection(device.protection()?);
     Ok(())

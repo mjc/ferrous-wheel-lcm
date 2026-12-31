@@ -345,9 +345,6 @@ pub fn verify_binary(policy: Policy, base: u32, bytes: &[u8]) -> Result<(), Audi
     let image = Image::new(base, bytes)?;
     let map = collect_pools_and_blocks(&image);
     scan_forbidden_constants(policy, &image, &map.is_pool)?;
-    if image.code_end <= image.code_start + 2 {
-        return Ok(());
-    }
     scan_thumb_blocks(policy, &image, &map)
 }
 
@@ -416,7 +413,7 @@ impl<'a> Image<'a> {
     }
 
     fn decode_at(&self, off: usize) -> (Insn, usize) {
-        let slice = self.bytes.get(off..self.code_end).unwrap_or(&[]);
+        let slice = &self.bytes[off..self.code_end];
         thumb::decode(self.offset_to_addr(off), slice)
     }
 

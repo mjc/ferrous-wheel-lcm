@@ -19,6 +19,8 @@ pub const CODE_OFFSET: usize = APP_CODE_OFFSET;
 const SHIM_CODE_OFFSET: usize = SHIM_VECTORS_LEN + MARKER_LEN;
 const MIN_SHIM_LEN: usize = SHIM_CODE_OFFSET + 2;
 const MIN_APP_LEN: usize = CODE_OFFSET + 2;
+const BL_OFFSET: usize = 0x100;
+const _: () = assert!(BL_BASE == FLASH_BASE + 0x100);
 
 fn validate_role_vectors(
     raw: &[u8],
@@ -36,17 +38,13 @@ fn validate_role_vectors(
         raw.get(SHIM_VECTORS_LEN..SHIM_CODE_OFFSET) == Some(marker.as_slice()),
         "{label} marker mismatch at offset {SHIM_VECTORS_LEN}"
     );
-    let msp = u32::from_le_bytes(raw[..4].try_into().context("truncated initial MSP")?);
+    let msp = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     ensure!(
         msp == INITIAL_MSP,
         "invalid {label} initial MSP {msp:#010x}, expected {INITIAL_MSP:#010x}"
     );
-    let code_start = base
-        .checked_add(u32::try_from(SHIM_CODE_OFFSET)?)
-        .context("code start overflow")?;
-    let code_end = base
-        .checked_add(u32::try_from(raw.len() - 2)?)
-        .context("code end overflow")?;
+    let code_start = base + 24;
+    let code_end = base + u32::try_from(raw.len() - 2).context("validated shim length overflow")?;
     for (idx, chunk) in raw[4..SHIM_VECTORS_LEN]
         .as_chunks::<4>()
         .0
@@ -148,10 +146,6 @@ pub fn package_app_into(
 ) -> Result<()> {
     validate_app(raw_app)?;
     lcm_protocol::update::package_app_into(version, raw_app, out).context("package application")?;
-    ensure!(
-        verify_app(out) == Some(version),
-        "packaged application failed verification"
-    );
     Ok(())
 }
 
@@ -166,11 +160,11 @@ pub fn create_bundle(
     validate_bootloader(bootloader_bin)?;
     let mut image = vec![0xff; FLASH_SIZE];
     image[..shim_bin.len()].copy_from_slice(shim_bin);
-    let bl_off = usize::try_from(BL_BASE - FLASH_BASE)?;
+    let bl_off = BL_OFFSET;
     image[bl_off..bl_off + bootloader_bin.len()].copy_from_slice(bootloader_bin);
     let app_slot: &mut [u8; APP_SLOT_SIZE] = (&mut image[BOOTLOADER_SIZE..])
         .try_into()
-        .context("invalid app slot length")?;
+        .context("bundle layout does not contain an app slot")?;
     package_app_into(version, app_bin, app_slot)?;
     validate_bundle(&image)?;
     Ok(image)
@@ -184,7 +178,7 @@ pub fn validate_bundle(bytes: &[u8]) -> Result<ImageVersion> {
     );
     let shim = &bytes[..SHIM_SIZE];
     validate_shim(trim_erased_tail(shim))?;
-    let bl_off = usize::try_from(BL_BASE - FLASH_BASE)?;
+    let bl_off = BL_OFFSET;
     let bl_region = &bytes[bl_off..BOOTLOADER_SIZE];
     let declared_len = bl_region
         .get(8..10)
@@ -195,7 +189,7 @@ pub fn validate_bundle(bytes: &[u8]) -> Result<ImageVersion> {
     validate_bootloader(&bl_region[..declared_len])?;
     let slot: &[u8; APP_SLOT_SIZE] = bytes[BOOTLOADER_SIZE..]
         .try_into()
-        .context("invalid app slot length")?;
+        .context("validated bundle does not contain an app slot")?;
     let version = verify_app(slot).context("app slot manifest or checksum invalid")?;
     audit::verify_binary(
         Policy::App,

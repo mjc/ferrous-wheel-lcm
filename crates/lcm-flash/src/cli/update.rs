@@ -89,13 +89,17 @@ pub(crate) fn run(args: UpdateArgs) -> Result<()> {
                 .with_context(|| format!("read {}", loader_path.display()))?;
             let raw = std::fs::read(&app).with_context(|| format!("read {}", app.display()))?;
             let image = update::create_bundle(&shim, &loader, version, &raw)?;
-            swd::plan(&image)?;
-            programmer::save_new_file(&output, &image)?;
+            let image: &[u8; crate::chip::FLASH_SIZE] = image
+                .as_slice()
+                .try_into()
+                .context("factory bundle has unexpected flash size")?;
+            swd::plan(image)?;
+            programmer::save_new_file(&output, image)?;
             println!(
                 "Created 16 KiB bootloader bundle for {} at {}. SHA-256 {}",
                 super::build::image_tag(version),
                 output.display(),
-                programmer::digest(&image)
+                programmer::digest(image)
             );
         }
         UpdateCommand::Ble(args) => {

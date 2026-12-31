@@ -16,6 +16,9 @@ use std::{
     process::Command,
 };
 
+const SRAM_SIZE: usize = 0x800;
+const _: () = assert!(SRAM_END == SRAM_BASE + 0x800);
+
 mod elf;
 
 const TARGET: &str = "thumbv6m-none-eabi";
@@ -230,7 +233,7 @@ fn compile_and_audit(
         let flash = bytes.len();
         (bytes, flash, bin.to_owned())
     };
-    let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
+    let sram = SRAM_SIZE;
     Ok(CompiledBinary {
         bytes,
         path,
@@ -288,7 +291,7 @@ fn print_budget_table(rows: &[BudgetRow]) {
     }
 }
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("firmware output directory")?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.persist(path)

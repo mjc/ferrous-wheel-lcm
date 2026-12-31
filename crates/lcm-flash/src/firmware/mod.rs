@@ -106,8 +106,9 @@ pub fn parse_intel_hex(text: &str) -> Result<LoadedImage> {
                     .checked_add(seg_len)
                     .context("Intel HEX segment end overflow")?;
                 check_flash_range(line_no, start, end)?;
+                // `check_flash_range` confines this difference to main flash.
                 let rel = usize::try_from(start - u64::from(FLASH_BASE))
-                    .context("Intel HEX flash offset overflow")?;
+                    .context("validated Intel HEX offset does not fit host")?;
                 for (i, &b) in value.iter().enumerate() {
                     if written[rel + i] {
                         let off = u64::try_from(i).context("Intel HEX byte offset overflow")?;

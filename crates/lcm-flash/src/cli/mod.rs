@@ -190,8 +190,15 @@ fn run_flash(args: &FlashArgs) -> Result<()> {
         .context("pass --probe VID:PID:SERIAL to select an ST-Link")?;
     probe::write_main(
         probe_selector,
-        args.current.as_deref(),
-        args.recover,
+        if args.recover {
+            probe::WriteMode::Recover
+        } else {
+            probe::WriteMode::ReplaceFromBackup(
+                args.current
+                    .as_deref()
+                    .context("pass --current <backup.bin> before erasing")?,
+            )
+        },
         args.confirmed,
         &loaded.bytes,
     )
@@ -201,14 +208,16 @@ pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("read {}", path.display()))
 }
 
-pub(crate) fn read_full_flash(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_full_flash(path: &Path) -> Result<[u8; FLASH_SIZE]> {
     let bytes = read_file(path)?;
     ensure!(
         bytes.len() == FLASH_SIZE,
         "{} must be a full 16 KiB image",
         path.display()
     );
-    Ok(bytes)
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("validated full flash length did not convert to array"))
 }
 
 #[cfg(test)]

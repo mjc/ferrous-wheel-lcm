@@ -283,9 +283,7 @@ fn plan_rejects_empty_short_and_long_images() {
 
 #[test]
 fn prepare_plan_stages_only_ordinary_flash() {
-    let image: Vec<u8> = (0..test_consts::FLASH_LEN)
-        .map(|i| u8::try_from(i & 0xff).unwrap())
-        .collect();
+    let image: [u8; test_consts::FLASH_LEN] = std::array::from_fn(|i| (i & 0xff) as u8);
     let (_target, core_index, loader) = prepare_plan(&image).unwrap();
     assert_eq!(core_index, 0);
 
@@ -408,7 +406,7 @@ fn validate_target_rejects_corrupted_geometry() {
 #[test]
 fn validate_staged_loader_rejects_wrong_address_and_length() {
     let target = load_and_validate_target().unwrap();
-    let full = vec![0x33; test_consts::FLASH_LEN];
+    let full = [0x33; test_consts::FLASH_LEN];
 
     let mut short = target.flash_loader();
     short
