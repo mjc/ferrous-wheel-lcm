@@ -31,6 +31,7 @@ pub(super) struct EmuConfig {
     pub(super) reset_csr: u32,
     pub(super) wrpr: u32,
     pub(super) hold_ms: u32,
+    pub(super) hold_bounce_ranges: &'static [(u32, u32)],
     pub(super) app_clicks: &'static [usize],
     pub(super) decivolts: u16,
     pub(super) eeprom: [u8; EEPROM_BYTES],
@@ -55,6 +56,7 @@ impl EmuConfig {
             reset_csr: 0,
             wrpr: BOOTLOADER_WRPR_PROTECTED,
             hold_ms: 1,
+            hold_bounce_ranges: &[],
             app_clicks: &[],
             decivolts: 600,
             eeprom: [0xff; EEPROM_BYTES],
@@ -90,12 +92,17 @@ struct EmuState {
     cut: Option<FlashCut>,
     cut_hit: bool,
     held_ticks: u32,
+    hold_bounce_ranges: &'static [(u32, u32)],
     app_clicks: &'static [usize],
     decivolts: u16,
     high_writes: u8,
     ws2812_last_high_pc: Option<u64>,
     grb: Vec<u8>,
     bit_count: usize,
+    bl_high_writes: u8,
+    bl_ws2812_last_high_pc: Option<u64>,
+    bl_grb: Vec<u8>,
+    bl_bit_count: usize,
     ahb_gpioa_enabled_in_shim: bool,
     ahb_synced_after_gpioa_enable: bool,
     shim_pa2_moder_output: bool,
@@ -199,6 +206,21 @@ impl EmuState {
         self.bit_count += 1;
     }
 
+    fn finish_bl_pulse(&mut self) {
+        let bit = match std::mem::take(&mut self.bl_high_writes) {
+            0 => return,
+            3 => 0,
+            8 => 1,
+            n => panic!("unexpected bootloader WS2812 pulse length {n}"),
+        };
+        if self.bl_bit_count.is_multiple_of(8) {
+            self.bl_grb.push(0);
+        }
+        let byte = self.bl_grb.last_mut().unwrap();
+        *byte = (*byte << 1) | bit;
+        self.bl_bit_count += 1;
+    }
+
     fn queue_rx_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if self.rdr.is_none() {
@@ -242,6 +264,7 @@ pub(super) struct EmuResult {
     pub(super) ws2812_writes: usize,
     pub(super) ws2812_during_uart: usize,
     pub(super) grb: Vec<u8>,
+    pub(super) bl_grb: Vec<u8>,
     pub(super) shim_pa2_latched_after_ahb_sync: bool,
     pub(super) app_led_on_writes: usize,
     pub(super) adc_reads: usize,
@@ -347,12 +370,17 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         cut: cfg.cut,
         cut_hit: false,
         held_ticks: cfg.hold_ms,
+        hold_bounce_ranges: cfg.hold_bounce_ranges,
         app_clicks: cfg.app_clicks,
         decivolts: cfg.decivolts,
         high_writes: 0,
         ws2812_last_high_pc: None,
         grb: Vec::new(),
         bit_count: 0,
+        bl_high_writes: 0,
+        bl_ws2812_last_high_pc: None,
+        bl_grb: Vec::new(),
+        bl_bit_count: 0,
         ahb_gpioa_enabled_in_shim: false,
         ahb_synced_after_gpioa_enable: false,
         shim_pa2_moder_output: false,
@@ -564,6 +592,10 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                     st.app_clicks.contains(&st.refloat_polls)
                 } else {
                     st.ticks < st.held_ticks
+                        && !st
+                            .hold_bounce_ranges
+                            .iter()
+                            .any(|&(lo, hi)| st.ticks >= lo && st.ticks < hi)
                 };
                 // PC3 is active-low (0 = pressed, bit 3 = released).
                 put_u32(uc, addr, if pressed { 0 } else { 1 << 3 });
@@ -891,6 +923,21 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             if in_app && reset_mask & PA1_BIT != 0 {
                                 st.app_led_on_writes += 1;
                             }
+                        } else if port == GPIOD_BASE && !in_app && set_mask & PD4_BIT != 0 {
+                            let pc_now = uc.reg_read(RegisterARM::PC).unwrap_or(0);
+                            let st = uc.get_data_mut();
+                            if let Some(prev_pc) = st.bl_ws2812_last_high_pc
+                                && pc_now != prev_pc + 2
+                            {
+                                return fail_hook(
+                                    uc,
+                                    format!(
+                                        "non-contiguous bootloader WS2812 BSRR write: prev={prev_pc:#x} now={pc_now:#x}"
+                                    ),
+                                );
+                            }
+                            st.bl_ws2812_last_high_pc = Some(pc_now);
+                            st.bl_high_writes += 1;
                         } else if port == GPIOD_BASE && in_app && set_mask & PD4_BIT != 0 {
                             let pc_now = uc.reg_read(RegisterARM::PC).unwrap_or(0);
                             let st = uc.get_data_mut();
@@ -944,6 +991,20 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
                             if in_app && val32 & PA1_BIT != 0 {
                                 st.app_led_on_writes += 1;
                             }
+                        } else if port == GPIOD_BASE && !in_app && val32 & PD4_BIT != 0 {
+                            let pc_now = uc.reg_read(RegisterARM::PC).unwrap_or(0);
+                            let st = uc.get_data_mut();
+                            if let Some(prev_pc) = st.bl_ws2812_last_high_pc.take()
+                                && pc_now != prev_pc + 2
+                            {
+                                return fail_hook(
+                                    uc,
+                                    format!(
+                                        "instructions hoisted between bootloader WS2812 BSRR and BRR: prev={prev_pc:#x} now={pc_now:#x}"
+                                    ),
+                                );
+                            }
+                            st.finish_bl_pulse();
                         } else if port == GPIOD_BASE && in_app && val32 & PD4_BIT != 0 {
                             let pc_now = uc.reg_read(RegisterARM::PC).unwrap_or(0);
                             let st = uc.get_data_mut();
@@ -1621,6 +1682,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
         ws2812_writes: st.ws2812_writes,
         ws2812_during_uart: st.ws2812_during_uart,
         grb: st.grb.clone(),
+        bl_grb: st.bl_grb.clone(),
         shim_pa2_latched_after_ahb_sync: st.shim_pa2_latched_after_ahb_sync,
         app_led_on_writes: st.app_led_on_writes,
         adc_reads: st.adc_reads,

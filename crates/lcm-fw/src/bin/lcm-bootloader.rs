@@ -25,6 +25,7 @@ mod target {
         mmio, system,
         time::MillisecondTick,
         usart::{RxPoll, Uart1Ready},
+        ws2812,
     };
     use hk32f030m::memory::HSI_TRIM_ADDR;
     use hk32f030m::regs::{
@@ -428,9 +429,16 @@ mod target {
         PowerButton::default().is_active()
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn led(on: bool) {
+        // Steady dim cyan-blue (G=16, R=0, B=32) on the 10-LED WS2812 status bar + PA1 LED.
+        // Never strobe the full bar (photosensitive epilepsy safety).
+        const RECOVERY_GRB_HI: u32 = (16 << 24) | (32 << 8);
         StatusLed::default().set_active(on);
+        // SAFETY: `PD4` is configured push-pull output and interrupts are masked throughout bootloader.
+        unsafe {
+            ws2812::fill_10_grb_masked::<GPIOD_BASE, 4>(if on { RECOVERY_GRB_HI } else { 0 })
+        };
     }
 
     #[inline(always)]
@@ -686,7 +694,6 @@ mod target {
         *remaining = rem - 1;
         // Write `version` while it is still live in `r2` to avoid a stack spill.
         frame.write_word::<12>(version);
-        led(rem & 1 == 0);
 
         let w2 = HDR_W2_BASE | (u32::from(page) << 24);
         frame.buf[0] = 2;
@@ -768,17 +775,30 @@ mod target {
     }
 
     /// Wait up to `limit` ms while active-low `PC3` button reads `want_high_bit`
-    /// (`0` = pressed, `1 << 3` = released).
+    /// (`0` = pressed, `1 << 3` = released). When waiting on a press (`0`),
+    /// tolerate up to `DEBOUNCE_MS` consecutive opposite samples so mechanical
+    /// switch bounce cannot abort a 4 s recovery hold or release wait.
     #[inline(never)]
     fn wait_button(tick: &MillisecondTick, want_high_bit: u32, limit: u32) -> u32 {
         const BUTTON_BIT: u32 = Pin::<GPIOC_BASE, 3>::new().bit();
+        const DEBOUNCE_MS: u32 = 50;
+        let miss_limit = if want_high_bit == 0 { DEBOUNCE_MS } else { 1 };
         let mut elapsed = 0u32;
-        // SAFETY: `GPIOC_IDR` is a readable GPIO input register initialized before entry.
-        while (unsafe { mmio::read(GPIOC_BASE + hk32f030m::regs::GPIO_IDR) } & BUTTON_BIT)
-            == want_high_bit
-            && elapsed < limit
-        {
-            elapsed += u32::from(tick.tick());
+        let mut miss = 0u32;
+        while elapsed < limit {
+            // SAFETY: `GPIOC_IDR` is a readable GPIO input register initialized before entry.
+            if (unsafe { mmio::read(GPIOC_BASE + hk32f030m::regs::GPIO_IDR) } & BUTTON_BIT)
+                == want_high_bit
+            {
+                miss = 0;
+                elapsed += 1;
+            } else {
+                miss += 1;
+                if miss >= miss_limit {
+                    break;
+                }
+            }
+            while !tick.tick() {}
         }
         elapsed
     }
@@ -811,6 +831,9 @@ mod target {
         if (!flash::wrpr()) >> 4 == 0 {
             if boot_entry.is_none() {
                 remaining = MAINTENANCE_POLLS;
+            }
+            if remaining != 0 {
+                led(true);
             }
             let mut storage = core::mem::MaybeUninit::<WorkBuf>::uninit();
             let work = init_work_ff(&mut storage);
@@ -891,10 +914,11 @@ mod target {
 
     #[inline(always)]
     fn power_off() -> ! {
-        // PA2 (power latch) + PA3 (buzzer) LOW; PA1 (status LED) HIGH (off);
-        // PC6/PC7 (headlights) LOW; PC5 remains a floating input on every board.
+        // Clear status bar + PA1 LED before dropping power latch;
+        // PA2 (power latch) + PA3 (buzzer) LOW; PC6/PC7 (headlights) LOW;
+        // PC5 remains a floating input on every board.
+        led(false);
         gpio::reset_pins::<GPIOA_BASE, 0x000c>();
-        gpio::set_pins::<GPIOA_BASE, 0x0002>();
         gpio::reset_pins::<GPIOC_BASE, GPIOC_RESET_MASK>();
         // If an external rail keeps VDD up after PA2 drops, allow a fresh button press to reboot.
         let mut released = false;

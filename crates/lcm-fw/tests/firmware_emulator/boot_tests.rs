@@ -12,6 +12,10 @@ fn unicorn_cold_boot_boots_app_and_measures_stack() {
     assert_eq!(res.erase_count, 0, "cold boot must not erase flash");
     assert_eq!(res.halfword_writes, 0, "cold boot must not program flash");
     assert_eq!(res.recovery_requests, 0);
+    assert!(
+        res.bl_grb.is_empty(),
+        "normal cold boot must not flash bootloader WS2812 recovery bar"
+    );
     assert!(res.wrpr_reads > 0);
     assert_eq!(res.eeprom_erases, 0);
     assert_eq!(res.eeprom_writes, 0);
@@ -70,6 +74,21 @@ fn unicorn_bootloader_watchdog_crash_recovers_and_allows_downgrade() {
     assert!(res1b.power_off_seen);
     assert!(res1b.power_off_iwdg_pets >= 3);
     assert_eq!(res1b.ignored_recovery_polls, 600);
+    assert_eq!(
+        res1b.bl_grb.len(),
+        60,
+        "recovery must hold steady (one ON frame, one OFF frame on power_off) without strobing"
+    );
+    assert_eq!(
+        &res1b.bl_grb[..30],
+        [16, 0, 32].repeat(10).as_slice(),
+        "recovery mode must show steady dim cyan-blue (G=16, R=0, B=32)"
+    );
+    assert_eq!(
+        &res1b.bl_grb[30..],
+        &[0u8; 30],
+        "power_off must clear the WS2812 status bar before dropping PA2"
+    );
 
     // Run 2: IWDGRSTF with Sender serving v2 (downgrade v5 -> v2).
     let mut cfg_downgrade = EmuConfig::cold_boot();
@@ -123,9 +142,38 @@ fn unicorn_bootloader_4s_hold_and_enter_ota_soft_reset_upgrade() {
     assert_app_running_cleanly(&res1);
     assert_eq!(res1.confirms, vec![2, 2, 2]);
     assert_eq!(
+        res1.bl_grb,
+        [16, 0, 32].repeat(20),
+        "4 s recovery hold must light steady dim cyan-blue without strobing"
+    );
+    assert_eq!(
         verify_app(res1.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
         Some(ImageVersion::try_new(2).unwrap())
     );
+
+    // Run 1b: Cold boot with realistic mechanical switch bounces (<50 ms) during a 4 s hold
+    // must still enter recovery and upgrade v1 -> v2, while a >=50 ms release aborts the hold.
+    const BOUNCES: [(u32, u32); 4] = [(1, 20), (500, 530), (2_000, 2_025), (3_900, 3_940)];
+    let mut cfg_bounce = EmuConfig::cold_boot();
+    cfg_bounce.hold_ms = 4_200;
+    cfg_bounce.hold_bounce_ranges = &BOUNCES;
+    cfg_bounce.allow_flash_writes = true;
+    cfg_bounce.sender_image = Some(app_v2);
+    let res_bounce = run_unicorn(&flash_v1, cfg_bounce);
+    assert_app_running_cleanly(&res_bounce);
+    assert_eq!(res_bounce.confirms, vec![2, 2, 2]);
+    assert!(res_bounce.bl_grb.len() >= 30);
+
+    const LONG_RELEASE: [(u32, u32); 1] = [(500, 560)];
+    let mut cfg_abort = EmuConfig::cold_boot();
+    cfg_abort.hold_ms = 4_200;
+    cfg_abort.hold_bounce_ranges = &LONG_RELEASE;
+    cfg_abort.allow_flash_writes = true;
+    cfg_abort.sender_image = Some(app_v2);
+    let res_abort = run_unicorn(&flash_v1, cfg_abort);
+    assert_app_running_cleanly(&res_abort);
+    assert_eq!(res_abort.recovery_requests, 0);
+    assert!(res_abort.bl_grb.is_empty());
 
     // Run 2a: Boot app (v2), receive parked Refloat telemetry on poll 1, then ENTER_OTA_FRAME on poll 2.
     let mut cfg_enter_ota = EmuConfig::cold_boot();
@@ -348,6 +396,10 @@ fn unicorn_universal_cold_boot_wakes_without_button_press_and_latches_adv2_pd2()
     assert_eq!(res.erase_count, 0, "cold boot must not erase flash");
     assert_eq!(res.halfword_writes, 0, "cold boot must not program flash");
     assert_eq!(res.recovery_requests, 0);
+    assert!(
+        res.bl_grb.is_empty(),
+        "normal cold boot must not flash bootloader WS2812 recovery bar"
+    );
     assert_eq!(res.ignored_recovery_polls, 0);
     let saved = lcm_core::prefs::Preferences::decode(res.eeprom[..16].try_into().unwrap())
         .expect("ADV2 PD2 >= 3.0 V must self-latch active_low_charge_sense to EEPROM");
