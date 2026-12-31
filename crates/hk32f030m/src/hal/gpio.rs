@@ -1,5 +1,5 @@
-//! HK32F030M `embedded-hal` 1.0 GPIO pin types, compile-time SWD-checked
-//! port configuration helpers, and `GPIOx_LCKR` locking.
+//! HK32F030M `embedded-hal` 1.0 GPIO pin types (`Input`, `Output`) and the
+//! bulk set and reset helpers, which guard against protected SWD pins.
 
 use super::mmio::write;
 use crate::regs::{GPIO_BRR, GPIO_BSRR, GPIO_IDR, Pin, is_valid_gpio_port};
