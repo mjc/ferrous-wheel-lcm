@@ -545,7 +545,7 @@ impl TelemetryTracker {
                 let mut allow_missing = false;
                 let mut evidence = ShutdownEvidence::Unsafe;
                 if let Some(telemetry) = self.current.as_mut() {
-                    if let Source::Vesc = telemetry.source {
+                    if telemetry.source == Source::Vesc {
                         telemetry.pads = adc_pads;
                         if telemetry.erpm == 0
                             && telemetry.input_current.as_centiamps().unsigned_abs() <= 100

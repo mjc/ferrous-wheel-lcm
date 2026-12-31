@@ -70,6 +70,10 @@ unsafe fn poll_until(addr: u32, mask: u32, target: u32) -> bool {
 
 impl Adc1 {
     pub(crate) fn init_clocked() -> Self {
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "atomic ADC1 calibrate-and-enable hardware register sequence"
+        )]
         // SAFETY: caller enabled `ADC1EN`; configures `ADC1` before `ADEN`,
         // calibrates, clears `ADRDY`, and enables the converter.
         unsafe {
@@ -89,8 +93,11 @@ impl Adc1 {
     /// result (`0..=4095`), or `None` if `ISR.EOC` does not assert within the
     /// bounded poll window.
     #[must_use]
-    #[allow(clippy::unused_self)] // typestate token proves ADC1 init
     pub fn read_raw(&self, channel: AdcChannel) -> Option<u16> {
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "single polled ADC1 conversion sequence"
+        )]
         // SAFETY: `ADC1` is clocked, calibrated, and enabled by `Adc1::init_clocked`.
         unsafe {
             write(ADC1_BASE + adc1::CHSELR, channel.chselr_bit());

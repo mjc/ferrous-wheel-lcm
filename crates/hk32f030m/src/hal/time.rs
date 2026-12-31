@@ -45,7 +45,6 @@ impl MillisecondTick {
     /// Return `true` if `SysTick` wrapped since the previous poll (clearing `COUNTFLAG`).
     #[inline]
     #[must_use]
-    #[allow(clippy::unused_self)] // typestate token proves 1 ms SysTick setup
     pub fn tick(&self) -> bool {
         tick()
     }
@@ -58,7 +57,6 @@ impl MillisecondTick {
     /// [`Self::wait_ms_at_least`] or [`DelayNs`] when a strict lower bound is
     /// required.
     #[inline]
-    #[allow(clippy::unused_self)] // typestate token proves 1 ms SysTick setup
     pub fn wait_ms_ticks(&self, ms: u32) {
         wait_ms_ticks(ms);
     }
@@ -69,7 +67,6 @@ impl MillisecondTick {
     /// `COUNTFLAG`, waits for a fresh rollover edge to synchronize phase, and
     /// counts `ms` full intervals (blocking for `(ms..=ms + 1)` ms nominal).
     #[inline]
-    #[allow(clippy::unused_self)] // typestate token proves 1 ms SysTick setup
     pub fn wait_ms_at_least(&self, ms: u32) {
         wait_ms_at_least(ms);
     }

@@ -7,6 +7,7 @@
 //! After verifying all 16 pages byte-for-byte, erases page 127 (its own `PVAPP003`
 //! manifest) and triggers `SYSRESETREQ` so the new `lcm-bootloader` boots straight
 //! into recovery mode waiting for `lcm-app-v0.0.2.lcm` (`PVAPP004`).
+#![deny(unsafe_code)]
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(not(all(target_os = "none", feature = "shim-migrator")))]
@@ -15,11 +16,12 @@ fn main() {}
 #[cfg(all(target_os = "none", feature = "shim-migrator"))]
 mod target {
     use hk32f030m::hal::{
-        flash::{self, FlashProgramResult, RamcodeReady},
+        flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
+        gpio,
         iwdg::Watchdog,
-        mmio, system,
+        system,
     };
-    use hk32f030m::regs::{GPIO_BSRR, GPIOA_BASE, Pin};
+    use hk32f030m::regs::{GPIOA_BASE, Pin};
     use hk32f030m::{INITIAL_MSP, MainFlashPage, PAGE_SIZE, SHIM_VECTORS_LEN};
     use lcm_protocol::update::{
         BL_BASE, BL_SIZE, BL_SLOT_A_MAGIC, BOOTLOADER_PAGES_U8, PageIndex, SHIM_MARKER,
@@ -76,10 +78,7 @@ mod target {
 
     #[inline(never)]
     fn page_matches(page: MainFlashPage, expected: &[u8; PAGE_SIZE]) -> bool {
-        // SAFETY: `page` is a validated 128-byte-aligned main flash page.
-        let current = unsafe {
-            &*core::ptr::without_provenance::<[u8; PAGE_SIZE]>(mmio::addr_to_usize(page.address()))
-        };
+        let current = flash::page_bytes(page);
         let mut i = 0usize;
         while i < PAGE_SIZE {
             if current[i] != expected[i] {
@@ -90,22 +89,19 @@ mod target {
         true
     }
 
-    #[repr(align(2))]
-    struct AlignedBuf([u8; PAGE_SIZE]);
-
     #[inline(never)]
-    fn write_page_checked(ramcode: &RamcodeReady, page: MainFlashPage, data: &AlignedBuf) -> bool {
+    fn write_page_checked(ramcode: &RamcodeReady, page: MainFlashPage, data: &FlashPage) -> bool {
         let mut attempt = 0u8;
         while attempt < MAX_PAGE_RETRIES {
             attempt += 1;
             Watchdog::pet();
-            // SAFETY: IRQs are disabled, `data` is 2-byte aligned in SRAM, and `page` is
+            #[expect(unsafe_code, reason = "invoke .ramcode page writer with IRQs disabled")]
+            // SAFETY: IRQs are disabled, `data` is 4-byte aligned in SRAM, and `page` is
             // strictly inside `0..16` (migrated bootloader area) or `127` (our own manifest).
             let res = unsafe {
-                let halfwords = &*data.0.as_ptr().cast::<[u16; PAGE_SIZE / 2]>();
-                ramcode::program_and_verify_main_page(ramcode, page, halfwords)
+                ramcode::program_and_verify_main_page(ramcode, page, data.as_halfwords())
             };
-            if res == FlashProgramResult::Ok && page_matches(page, &data.0) {
+            if res == FlashProgramResult::Ok && page_matches(page, &data.bytes) {
                 return true;
             }
         }
@@ -114,16 +110,14 @@ mod target {
 
     #[inline(never)]
     fn slot_a_flash() -> &'static [u8; BL_SIZE] {
-        // SAFETY: `BL_BASE..BL_BASE + BL_SIZE` is contiguous main flash.
-        unsafe { &*core::ptr::without_provenance::<[u8; BL_SIZE]>(mmio::addr_to_usize(BL_BASE)) }
+        flash::main_flash::<BL_BASE, BL_SIZE>()
     }
 
     fn migrate_main() -> ! {
         system::disable_interrupts();
         Watchdog::pet();
         // Keep PA2 power latch asserted (BSRR works even when GPIOA is locked).
-        // SAFETY: GPIOA clock is enabled and PA2 is Output HIGH from PVSTG003.
-        unsafe { mmio::write(GPIOA_BASE + GPIO_BSRR, PA2_BIT) };
+        gpio::set_pins::<GPIOA_BASE, PA2_BIT>();
 
         // Abort safely BEFORE touching any flash if inputs or WRPR fail checks.
         if !verify_embedded_shim()
@@ -134,9 +128,10 @@ mod target {
             system::halt();
         }
 
+        #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
-        let mut buf = AlignedBuf([0xffu8; PAGE_SIZE]);
+        let mut buf = FlashPage::filled(0xff);
 
         // Program Stage-1 Slot A (pages 2..16) first, then Stage-0 shim (pages 1, 0).
         // NOTE: While migrating off legacy PVSTG003 (which spans pages 0..20), the board
@@ -152,8 +147,8 @@ mod target {
                 let Some(page) = MainFlashPage::from_index(phys) else {
                     system::halt();
                 };
-                fill_expected_page(&mut buf.0, phys);
-                if !page_matches(page, &buf.0) && !write_page_checked(&ramcode, page, &buf) {
+                fill_expected_page(&mut buf.bytes, phys);
+                if !page_matches(page, &buf.bytes) && !write_page_checked(&ramcode, page, &buf) {
                     all_ok = false;
                 }
                 phys += 1;
@@ -166,8 +161,8 @@ mod target {
                 let Some(page) = MainFlashPage::from_index(s) else {
                     system::halt();
                 };
-                fill_expected_page(&mut buf.0, s);
-                if !page_matches(page, &buf.0) && !write_page_checked(&ramcode, page, &buf) {
+                fill_expected_page(&mut buf.bytes, s);
+                if !page_matches(page, &buf.bytes) && !write_page_checked(&ramcode, page, &buf) {
                     all_ok = false;
                 }
             }
@@ -178,8 +173,8 @@ mod target {
                 let Some(page) = MainFlashPage::from_index(check) else {
                     system::halt();
                 };
-                fill_expected_page(&mut buf.0, check);
-                if !page_matches(page, &buf.0) {
+                fill_expected_page(&mut buf.bytes, check);
+                if !page_matches(page, &buf.bytes) {
                     all_ok = false;
                     break;
                 }
@@ -194,7 +189,7 @@ mod target {
         // All 16 pages (0x0800_0000..0x0800_0800) are verified!
         // Erase our own PVAPP003 manifest (page 127) so the new bootloader boots
         // directly into its 90-second recovery window waiting for PVAPP004.
-        let erased = AlignedBuf([0xffu8; PAGE_SIZE]);
+        let erased = FlashPage::filled(0xff);
         let _ = write_page_checked(&ramcode, PageIndex::MANIFEST.flash_page(), &erased);
         system::sys_reset()
     }

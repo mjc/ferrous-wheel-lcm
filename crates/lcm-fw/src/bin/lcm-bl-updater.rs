@@ -5,6 +5,7 @@
 //! Replaces Slot A pages `2..16` (`0x0800_0100..0x0800_0800`) with the embedded
 //! `FWBL` image, keeping page 2 invalidated until all other pages verify so
 //! `lcm-shim` always falls back to Slot B across any power interruption.
+#![deny(unsafe_code)]
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(not(all(target_os = "none", feature = "bl-updater")))]
@@ -13,15 +14,13 @@ fn main() {}
 #[cfg(all(target_os = "none", feature = "bl-updater"))]
 mod target {
     use hk32f030m::hal::{
-        flash::{self, FlashProgramResult, RamcodeReady},
+        clock,
+        flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
         iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
         mmio, system,
     };
-    use hk32f030m::memory::HSI_TRIM_ADDR;
     use hk32f030m::regs::{
-        AhbClocks, FLASH_CTRL_BASE, GPIO_BSRR, GPIO_MODER, GPIOA_BASE, IWDG_BASE, IWDG_KEY_RELOAD,
-        IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_KR, IWDG_SR_ADDR, Pin, PinMode, RCC_BASE,
-        flash as flash_regs, iwdg, rcc,
+        AhbClocks, GPIO_BSRR, GPIO_MODER, GPIOA_BASE, Pin, PinMode, RCC_BASE, rcc,
     };
     use hk32f030m::{MainFlashPage, PAGE_SIZE};
     use lcm_protocol::update::{
@@ -51,8 +50,7 @@ mod target {
 
     #[inline(never)]
     fn slot_a_flash() -> &'static [u8; BL_SIZE] {
-        // SAFETY: `BL_BASE..BL_BASE + BL_SIZE` is contiguous main flash (`0x0800_0100..0x0800_0800`).
-        unsafe { &*core::ptr::without_provenance::<[u8; BL_SIZE]>(mmio::addr_to_usize(BL_BASE)) }
+        flash::main_flash::<BL_BASE, BL_SIZE>()
     }
 
     #[inline(never)]
@@ -67,12 +65,7 @@ mod target {
 
     #[inline(never)]
     fn page_matches(flash_page: MainFlashPage, expected: &[u8; PAGE_SIZE]) -> bool {
-        // SAFETY: `flash_page` is a validated 128-byte-aligned main flash page.
-        let current = unsafe {
-            &*core::ptr::without_provenance::<[u8; PAGE_SIZE]>(mmio::addr_to_usize(
-                flash_page.address(),
-            ))
-        };
+        let current = flash::page_bytes(flash_page);
         let mut i = 0usize;
         while i < PAGE_SIZE {
             if current[i] != expected[i] {
@@ -83,45 +76,28 @@ mod target {
         true
     }
 
-    #[repr(align(2))]
-    struct AlignedBuf([u8; PAGE_SIZE]);
-
     #[inline(never)]
-    fn write_page(ramcode: &RamcodeReady, page: MainFlashPage, data: &AlignedBuf) -> bool {
+    fn write_page(ramcode: &RamcodeReady, page: MainFlashPage, data: &FlashPage) -> bool {
         Watchdog::pet();
+        #[expect(unsafe_code, reason = "invoke .ramcode page writer with IRQs disabled")]
         // SAFETY: `page` is validated outside `lcm-shim` (pages 2..16, 16, or 127),
-        // `data` is 2-byte aligned in SRAM, and interrupts remain masked.
+        // `data` is 4-byte aligned in SRAM, and interrupts remain masked.
         unsafe {
-            let halfwords = &*data.0.as_ptr().cast::<[u16; PAGE_SIZE / 2]>();
-            ramcode::program_and_verify_main_page(ramcode, page, halfwords)
+            ramcode::program_and_verify_main_page(ramcode, page, data.as_halfwords())
                 == FlashProgramResult::Ok
         }
     }
 
     #[inline(never)]
     fn init_clocks_and_latch() {
+        #[expect(
+            unsafe_code,
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "reset-entry clock, PA2 latch, and IWDG init sequence"
+        )]
         // SAFETY: runs at entry with interrupts disabled; leaves Option Bytes and SWD untouched.
         unsafe {
-            let flash_acr = FLASH_CTRL_BASE + flash_regs::ACR;
-            mmio::write(
-                flash_acr,
-                (mmio::read(flash_acr) & !flash_regs::FLASH_ACR_LATENCY_MASK)
-                    | flash_regs::FLASH_ACR_LATENCY_2WS,
-            );
-            let trim = mmio::read(HSI_TRIM_ADDR);
-            let mut cr = mmio::read(RCC_BASE + rcc::CR) | rcc::CR_HSION;
-            let trimmed = (trim << rcc::CR_HSITRIM_SHIFT) & rcc::CR_HSITRIM_MASK;
-            if trimmed != 0 && (trim & (trim >> 16)) == 0 {
-                cr = (cr & !rcc::CR_HSITRIM_MASK) | trimmed;
-            }
-            mmio::write(RCC_BASE + rcc::CR, cr);
-            let mut wait = CLOCK_WAIT_LIMIT;
-            while mmio::read(RCC_BASE + rcc::CR) & rcc::CR_HSIRDY == 0 {
-                if wait == 0 {
-                    system::sys_reset();
-                }
-                wait -= 1;
-            }
+            clock::init_hsi_32mhz(CLOCK_WAIT_LIMIT);
             // Match bootloader flash interface timing (32 MHz / 8 = 4 MHz) and HCLK/PCLK = /1.
             let fdiv = RCC_BASE + rcc::FLASH_CLK_DIV;
             mmio::write(
@@ -131,7 +107,7 @@ mod target {
             let cfgr = RCC_BASE + rcc::CFGR;
             let cfgr_clear = rcc::CFGR_HSI_PRESCALER_MASK | (rcc::CFGR_HSI_PRESCALER_MASK << 8);
             mmio::write(cfgr, mmio::read(cfgr) & !cfgr_clear);
-            wait = CLOCK_WAIT_LIMIT;
+            let mut wait = CLOCK_WAIT_LIMIT;
             while mmio::read(cfgr) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI {
                 if wait == 0 {
                     system::sys_reset();
@@ -156,12 +132,7 @@ mod target {
             }
             // Arm software IWDG (~3 s) on every updater boot (including warm resets
             // where `lcm-shim` already set PA2 to output) so halt() cannot wedge PA2 ON.
-            mmio::write(IWDG_KR, IWDG_KEY_START);
-            mmio::write(IWDG_KR, IWDG_KEY_UNLOCK);
-            mmio::write(IWDG_BASE + iwdg::PR, IwdgPrescaler::Div256.raw());
-            mmio::write(IWDG_BASE + iwdg::RLR, IWDG_RELOAD_3S.raw());
-            while mmio::read(IWDG_SR_ADDR) & (iwdg::SR_PVU | iwdg::SR_RVU) != 0 {}
-            mmio::write(IWDG_KR, IWDG_KEY_RELOAD);
+            Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
         }
     }
 
@@ -176,10 +147,11 @@ mod target {
             system::halt();
         }
 
+        #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
-        let mut buf = AlignedBuf([0xffu8; PAGE_SIZE]);
-        let erased = AlignedBuf([0xffu8; PAGE_SIZE]);
+        let mut buf = FlashPage::filled(0xff);
+        let erased = FlashPage::filled(0xff);
         let Some(header_page) = MainFlashPage::from_index(SHIM_PAGES_U8) else {
             system::halt();
         };
@@ -187,11 +159,11 @@ mod target {
         let mut all_match = true;
         let mut check_idx = 0u8;
         while check_idx < BL_PAGES_U8 {
-            fill_page(&mut buf.0, check_idx);
+            fill_page(&mut buf.bytes, check_idx);
             let Some(page) = MainFlashPage::from_index(SHIM_PAGES_U8 + check_idx) else {
                 system::halt();
             };
-            if !page_matches(page, &buf.0) {
+            if !page_matches(page, &buf.bytes) {
                 all_match = false;
                 break;
             }
@@ -212,11 +184,11 @@ mod target {
                 let mut ok = true;
                 let mut idx = 1u8;
                 while idx < BL_PAGES_U8 {
-                    fill_page(&mut buf.0, idx);
+                    fill_page(&mut buf.bytes, idx);
                     let Some(page) = MainFlashPage::from_index(SHIM_PAGES_U8 + idx) else {
                         system::halt();
                     };
-                    if !page_matches(page, &buf.0) && !write_page(&ramcode, page, &buf) {
+                    if !page_matches(page, &buf.bytes) && !write_page(&ramcode, page, &buf) {
                         ok = false;
                         break;
                     }
@@ -226,7 +198,7 @@ mod target {
                     continue;
                 }
                 // Step 3: Commit Slot A header (page 2) LAST.
-                fill_page(&mut buf.0, 0);
+                fill_page(&mut buf.bytes, 0);
                 if !write_page(&ramcode, header_page, &buf) {
                     continue;
                 }

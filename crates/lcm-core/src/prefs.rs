@@ -57,6 +57,10 @@ impl HeadlightPreset {
     /// Return this preset's brightness.
     #[must_use]
     pub const fn percent(self) -> Percent {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "compile-time literal presets are always in 0..=100"
+        )]
         match self {
             Self::Full => Percent::MAX,
             Self::Bright => Percent::try_new(70).unwrap(),
@@ -185,11 +189,16 @@ impl Preferences {
     /// Sensible enabled defaults for a community light module.
     #[must_use]
     pub const fn defaults() -> Self {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "compile-time literal default brightness is always in 0..=100"
+        )]
+        let status_brightness = Percent::try_new(20).unwrap();
         Self {
             flags: DEFAULT_FLAGS,
             headlight_preset: HeadlightPreset::Full,
             headlight_brightness: Percent::MAX,
-            status_brightness: Percent::try_new(20).unwrap(),
+            status_brightness,
             personal_color_hue: 0,
             duty_alert_pct: DutyAlertThreshold::DEFAULT,
             animations: [
@@ -206,11 +215,16 @@ impl Preferences {
     /// so `App::new` can zero-init storage before `PrefsStore::load_into`.
     #[must_use]
     pub const fn blank() -> Self {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "compile-time literal 0 is always a valid Percent"
+        )]
+        let zero = Percent::try_new(0).unwrap();
         Self {
             flags: 0,
             headlight_preset: HeadlightPreset::Full,
-            headlight_brightness: Percent::try_new(0).unwrap(),
-            status_brightness: Percent::try_new(0).unwrap(),
+            headlight_brightness: zero,
+            status_brightness: zero,
             personal_color_hue: 0,
             duty_alert_pct: DutyAlertThreshold::DEFAULT,
             animations: [Effect::Off; 5],

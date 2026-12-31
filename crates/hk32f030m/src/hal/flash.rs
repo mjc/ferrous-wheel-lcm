@@ -8,7 +8,43 @@
 //! apps never link `.ramcode` or `FLASH_CTRL` constants.
 
 use super::mmio::read;
+#[cfg(target_pointer_width = "32")]
+use crate::MainFlashPage;
+use crate::memory::PAGE_SIZE;
+#[cfg(target_pointer_width = "32")]
+use crate::memory::{FLASH_BASE, FLASH_SIZE};
 use crate::regs::FLASH_WRPR_ADDR;
+
+/// 4-byte aligned 128-byte main-flash page buffer safe to view as halfwords.
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug)]
+pub struct FlashPage {
+    /// Raw page bytes (aligned to 4 bytes so halfword and word views never fault).
+    pub bytes: [u8; PAGE_SIZE],
+}
+
+impl FlashPage {
+    /// Create a page buffer filled with `byte` (e.g. `0xff` for erased flash).
+    #[inline]
+    #[must_use]
+    pub const fn filled(byte: u8) -> Self {
+        Self {
+            bytes: [byte; PAGE_SIZE],
+        }
+    }
+
+    /// View the 4-byte aligned page bytes as 64 halfwords for `.ramcode` programming.
+    #[inline]
+    #[must_use]
+    pub const fn as_halfwords(&self) -> &[u16; PAGE_SIZE / 2] {
+        const {
+            assert!(core::mem::align_of::<Self>() >= core::mem::align_of::<u16>());
+            assert!(core::mem::size_of::<Self>() == core::mem::size_of::<[u16; PAGE_SIZE / 2]>());
+        }
+        // SAFETY: `Self` is `#[repr(C, align(4))]` plain bytes of exact size `PAGE_SIZE`.
+        unsafe { &*core::ptr::from_ref(self).cast::<[u16; PAGE_SIZE / 2]>() }
+    }
+}
 
 /// Zero-sized proof that `.ramcode` has been copied from ROM into executable
 /// SRAM and synchronized with `DSB` + `ISB`.
@@ -41,6 +77,68 @@ pub fn wrpr() -> u32 {
     unsafe { read(FLASH_WRPR_ADDR) }
 }
 
+/// Borrow a validated 128-byte main-flash page as `&[u8; PAGE_SIZE]`.
+#[cfg(target_pointer_width = "32")]
+#[inline]
+#[must_use]
+pub fn page_bytes(page: MainFlashPage) -> &'static [u8; PAGE_SIZE] {
+    // SAFETY: `page` guarantees a 128-byte-aligned page inside contiguous main flash.
+    unsafe {
+        &*core::ptr::without_provenance::<[u8; PAGE_SIZE]>(super::mmio::addr_to_usize(
+            page.address(),
+        ))
+    }
+}
+
+/// Borrow a compile-time bounds-checked main-flash region `[BASE, BASE + N)` as `&[u8; N]`.
+#[cfg(target_pointer_width = "32")]
+#[expect(
+    clippy::inline_always,
+    reason = "single-use bootloader helper avoids call overhead and keeps flash within budget"
+)]
+#[inline(always)]
+#[must_use]
+pub fn main_flash<const BASE: u32, const N: usize>() -> &'static [u8; N] {
+    const {
+        let flash_size_u32 = u32::from_ne_bytes(FLASH_SIZE.to_ne_bytes());
+        let n_u32 = u32::from_ne_bytes(N.to_ne_bytes());
+        assert!(BASE >= FLASH_BASE, "region starts before main flash");
+        assert!(N <= FLASH_SIZE, "region larger than main flash");
+        assert!(
+            BASE - FLASH_BASE <= flash_size_u32 - n_u32,
+            "region extends past main flash"
+        );
+    }
+    // SAFETY: `BASE..BASE + N` is verified at compile time to lie inside main flash.
+    unsafe { &*core::ptr::without_provenance::<[u8; N]>(super::mmio::addr_to_usize(BASE)) }
+}
+
+/// Borrow a compile-time bounds- and alignment-checked main-flash page as `&FlashPage`.
+#[cfg(target_pointer_width = "32")]
+#[expect(
+    clippy::inline_always,
+    reason = "single-use bootloader helper avoids call overhead and keeps flash within budget"
+)]
+#[inline(always)]
+#[must_use]
+pub fn main_flash_page<const BASE: u32>() -> &'static FlashPage {
+    const {
+        assert!(
+            BASE.is_multiple_of(4),
+            "flash page address must be 4-byte aligned"
+        );
+        let flash_size_u32 = u32::from_ne_bytes(FLASH_SIZE.to_ne_bytes());
+        let page_size_u32 = u32::from_ne_bytes(PAGE_SIZE.to_ne_bytes());
+        assert!(BASE >= FLASH_BASE, "page starts before main flash");
+        assert!(
+            BASE - FLASH_BASE <= flash_size_u32 - page_size_u32,
+            "page extends past main flash"
+        );
+    }
+    // SAFETY: `BASE..BASE + PAGE_SIZE` is 4-byte aligned and inside main flash.
+    unsafe { &*core::ptr::without_provenance::<FlashPage>(super::mmio::addr_to_usize(BASE)) }
+}
+
 /// Copy `.ramcode` from ROM into executable SRAM (`SRAM_BASE`, 256 B max as asserted
 /// by the linker scripts) and synchronize instruction pipelines via `DSB` + `ISB`.
 ///
@@ -48,6 +146,9 @@ pub fn wrpr() -> u32 {
 ///
 /// Must be called once at reset when the linker script defines `ram_source` and
 /// reserves the first 256 bytes of SRAM (`0x2000_0000..0x2000_0100`) for `.ramcode`.
+/// Reads a fixed 256 bytes starting at `ram_source`, so the linker must also place
+/// at least 256 readable flash bytes at and after `ram_source` (true for every
+/// bootloader/updater/migrator image).
 #[must_use]
 pub unsafe fn copy_ramcode() -> RamcodeReady {
     unsafe extern "C" {
@@ -55,6 +156,10 @@ pub unsafe fn copy_ramcode() -> RamcodeReady {
     }
     let src_addr = (&raw const ram_source).addr();
     let dst_addr = super::mmio::addr_to_usize(crate::memory::SRAM_BASE);
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "paired volatile read/write copying .ramcode words into SRAM"
+    )]
     // SAFETY: linker reserves 4-byte aligned `.ramcode` (<= 256 B) in ROM and at
     // `SRAM_BASE`; 64 volatile word copies avoid `__aeabi_memcpy` and drop `ram_start`/
     // `ram_end` literal pool entries.
@@ -136,7 +241,7 @@ macro_rules! flash_ramcode {
                 // cleanly into the intact bootloader. After erase starts, keep petting
                 // IWDG from SRAM so a wedged controller never resets into a torn page.
                 #[inline(always)]
-                unsafe fn wait_idle_pre_erase() -> u32 {
+                fn wait_idle_pre_erase() -> u32 {
                     loop {
                         // SAFETY: polling `FLASH_SR.BSY` from SRAM while flash may be busy.
                         let sr = unsafe { read(SR) };
@@ -147,7 +252,7 @@ macro_rules! flash_ramcode {
                 }
 
                 #[inline(always)]
-                unsafe fn wait_idle_post_erase() -> u32 {
+                fn wait_idle_post_erase() -> u32 {
                     let mut polls: u32 = 0;
                     loop {
                         // SAFETY: polling `FLASH_SR.BSY` and reloading `IWDG_KR` from SRAM.
@@ -217,22 +322,7 @@ macro_rules! flash_ramcode {
 
             let _ = ready;
             // Indirect `blx` avoids the 12 B `__Thumbv6MABSLongThunk` veneer for flash -> SRAM `bl`.
-            let mut ram_fn: unsafe extern "C" fn(
-                MainFlashPage,
-                &[u16; PAGE_SIZE / 2],
-            ) -> FlashProgramResult = __hk32_program_ramcode;
-            // SAFETY: no-op barrier prevents LLVM from folding `blx` into a veneer-requiring `bl`.
-            #[expect(
-                clippy::pointers_in_nomem_asm_block,
-                reason = "empty barrier does not dereference the function pointer"
-            )]
-            unsafe {
-                core::arch::asm!(
-                    "/* {0} */",
-                    inout(reg) ram_fn,
-                    options(nomem, nostack, preserves_flags),
-                );
-            }
+            let ram_fn = $crate::hal::system::opaque_fn2(__hk32_program_ramcode);
             // SAFETY: caller guarantees writable app region destination and SRAM input.
             match unsafe { ram_fn(page, data) } {
                 FlashProgramResult::RefusedBeforeErase => {

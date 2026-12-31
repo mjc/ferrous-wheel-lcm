@@ -51,7 +51,7 @@ pub enum Command {
 pub struct AuditArgs {
     /// Firmware image (`.bin` or Intel `.hex`).
     pub image: PathBuf,
-    /// Check an application image linked at `0x0800_0A00`.
+    /// Check an application image linked at `0x0800_0800`.
     #[arg(long)]
     pub app: bool,
 }

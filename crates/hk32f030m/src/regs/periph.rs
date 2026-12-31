@@ -2,11 +2,9 @@
 //! validated configuration newtypes.
 
 /// Base address of the ADC1 peripheral (`0x4001_2400`).
-#[allow(dead_code)] // HAL is target-only; host tools still compile the register crate.
 pub const ADC1_BASE: u32 = 0x4001_2400;
 
 /// ADC1 register offsets and control/status bits.
-#[allow(dead_code)] // HAL is target-only; host tools still compile the register crate.
 pub mod adc1 {
     /// `ADC_ISR` offset (`+0x00`): interrupt and status flags.
     pub const ISR: u32 = 0x00;
@@ -153,6 +151,10 @@ impl IwdgReload {
     ///
     /// Panics if `ticks > 0x0FFF`.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "panicking const constructor complements fallible try_new"
+    )]
     pub const fn new(ticks: u16) -> Self {
         Self::try_new(ticks).expect("IWDG_RLR must fit in 12 bits")
     }
@@ -316,6 +318,10 @@ impl BaudDivider {
     ///
     /// Panics if `baud == 0` or the rounded divider falls outside `16..=65535`.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "panicking const constructor complements fallible try_from_pclk"
+    )]
     pub const fn from_pclk(pclk_hz: u32, baud: u32) -> Self {
         Self::try_from_pclk(pclk_hz, baud).expect("USART baud divider out of 16..=65535 range")
     }
@@ -372,6 +378,10 @@ impl SysTickReload {
     /// Panics if `tick_hz == 0`, `sysclk_hz` is not evenly divisible by
     /// `tick_hz`, `sysclk_hz < 2 * tick_hz`, or the reload exceeds 24 bits.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "panicking const constructor complements fallible try_from_hz"
+    )]
     pub const fn from_hz(sysclk_hz: u32, tick_hz: u32) -> Self {
         Self::try_from_hz(sysclk_hz, tick_hz)
             .expect("SysTick reload invalid (check non-zero exact divisor and 24-bit range)")

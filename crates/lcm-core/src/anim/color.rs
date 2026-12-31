@@ -53,7 +53,7 @@ pub fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
     }
 }
 
-pub(crate) fn div_by_10(value: u8) -> u8 {
+pub fn div_by_10(value: u8) -> u8 {
     vesc_math::div_const_u8::<10>(value)
 }
 

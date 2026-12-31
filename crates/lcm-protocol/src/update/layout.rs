@@ -165,6 +165,10 @@ impl PageIndex {
         // `from_index` cannot fail without pulling in panic machinery.
         match MainFlashPage::from_index(BOOTLOADER_PAGES_U8.wrapping_add(self.0) & 0x7f) {
             Some(p) => p,
+            #[expect(
+                clippy::unreachable,
+                reason = "index masked with 0x7f is always in 0..128"
+            )]
             None => unreachable!(),
         }
     }

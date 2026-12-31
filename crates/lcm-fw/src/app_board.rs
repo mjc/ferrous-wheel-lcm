@@ -33,7 +33,7 @@ impl BoardPlatform {
         system::sys_reset()
     }
 
-    fn power_off(&mut self) -> ! {
+    fn power_off(&self) -> ! {
         StatusLed::default().deactivate();
         Buzzer::default().deactivate();
         set_headlights(&self.pwm, Headlight::OFF);
@@ -104,6 +104,8 @@ impl Platform for BoardPlatform {
 /// and run the 1 kHz cooperative control loop until a guarded shutdown or OTA reset.
 pub fn run_app() -> ! {
     #[expect(unsafe_code, reason = "claim bootloader initialized tick and UART")]
+    // SAFETY: bootloader initialized 32 MHz HSI, 1 ms SysTick, and USART1 115200 8N1
+    // before transferring control to `run_app`; called once at app entry.
     let inherited = unsafe { BootPeripherals::from_bootloader() };
     let (pwm, adc) = inherited.start_pwm_977hz_and_adc1();
     let mut port = Uart1Port(inherited.uart1);

@@ -157,7 +157,7 @@ impl OtaState {
 
 /// Wire reply code returned by `CMD_UPDATE_PAGE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PageStatus {
+pub enum PageStatus {
     /// Page accepted into the app image buffer; echoes the page index (`0..108`).
     Accepted(lcm_protocol::update::PageIndex),
     /// Payload length did not equal `PAGE_SIZE`.
@@ -178,7 +178,7 @@ impl PageStatus {
 
 /// Decoded firmware update command (`0x30..=0x35`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UpdateCommand<'a> {
+pub enum UpdateCommand<'a> {
     Begin,
     Page {
         page: Option<lcm_protocol::update::PageIndex>,
@@ -196,7 +196,7 @@ pub(crate) enum UpdateCommand<'a> {
 
 /// Decoded remote settings BLE command (`0x40..=0x43`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SettingsCommand {
+pub enum SettingsCommand {
     Get,
     Set { op: u8, value: u8 },
     Poll,
@@ -205,7 +205,7 @@ pub(crate) enum SettingsCommand {
 
 /// Decoded `COMM_CUSTOM_APP_DATA` bridge command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Command<'a> {
+pub enum Command<'a> {
     Status,
     Hello { auto_read_settings: bool },
     Update(UpdateCommand<'a>),

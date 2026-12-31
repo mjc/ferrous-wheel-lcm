@@ -55,8 +55,8 @@ impl<K: Copy> UartIdle<'static, K> {
     /// Construct a simulated idle witness for host tests and `lcm-sim`.
     #[cfg(not(target_os = "none"))]
     #[must_use]
-    pub const fn simulated() -> UartIdle<'static, K> {
-        UartIdle(core::marker::PhantomData)
+    pub const fn simulated() -> Self {
+        Self(core::marker::PhantomData)
     }
 }
 

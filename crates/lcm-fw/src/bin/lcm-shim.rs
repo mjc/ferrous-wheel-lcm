@@ -6,6 +6,7 @@
 //! Checks Stage-1 Slot A (`FWBL` at `0x0800_0100`) first; if Slot A is missing
 //! or fails FNV-1a, checks fallback Slot B (`FWB2` at `0x0800_0800`). Never
 //! erases or programs flash.
+#![deny(unsafe_code)]
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(not(target_os = "none"))]
@@ -13,11 +14,17 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod target {
-    use hk32f030m::hal::mmio;
+    use hk32f030m::hal::{mmio, system};
+    use hk32f030m::memory::FLASH_END;
     use hk32f030m::regs::{AhbClocks, GPIO_BSRR, GPIO_MODER, GPIOA_BASE, RCC_BASE, rcc};
     use lcm_protocol::update::{
         APP_BODY_SIZE_U32, BL_BASE, BL_SIZE_U32, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC,
         FNV1A_OFFSET_BASIS, FNV1A_PRIME, SHIM_MARKER, SLOT_B_BASE,
+    };
+
+    const _: () = {
+        assert!(BL_BASE + BL_SIZE_U32 <= FLASH_END);
+        assert!(SLOT_B_BASE + APP_BODY_SIZE_U32 <= FLASH_END);
     };
 
     const MAGIC_A: u32 = u32::from_le_bytes(*BL_SLOT_A_MAGIC);
@@ -28,14 +35,18 @@ mod target {
 
     hk32f030m::boot_shim_image!(marker = SHIM_MARKER, entry = shim_main);
 
+    /// Latch `PA2` HIGH immediately on warm resets (`RCC_CSR` bits 28..31) before
+    /// running FNV-1a. Cold POR/PIN resets stay untouched and reset flags are kept
+    /// intact for Stage-1 `lcm-bootloader`.
     #[inline(always)]
-    fn shim_main() -> ! {
-        // Latch PA2 HIGH immediately on warm resets (SFTRSTF/IWDGRSTF/WWDGRSTF/LPWRRSTF,
-        // RCC_CSR bits 28..31; cold POR/PIN resets stay untouched). Do NOT clear RCC_CSR
-        // flags — Stage-1 `lcm-bootloader` inspects them. On HK32F030MF4P6 silicon,
-        // GPIOA_MODER resets to `0x0000_FFFC` (PA1..PA7 in `0b11` analog mode, not `0b00`),
-        // so we MUST clear PA2 MODER[5:4] before setting `0b01` output mode (leaving SWD untouched).
-        // SAFETY: RCC and GPIOA register addresses are valid at reset entry.
+    fn latch_pa2_on_warm_reset() {
+        #[expect(
+            unsafe_code,
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "reset-entry RCC and PA2 latch MMIO sequence"
+        )]
+        // SAFETY: runs once at reset with no interrupts enabled; RCC and GPIOA
+        // register addresses are valid and only `PA2` (`MODER[5:4]`, `BSRR`) is touched.
         unsafe {
             if (mmio::read(RCC_BASE + rcc::CSR) >> 28) != 0 {
                 let ahb = RCC_BASE + rcc::AHBENR;
@@ -52,6 +63,11 @@ mod target {
                 mmio::write(GPIOA_BASE + GPIO_BSRR, PA2_BIT);
             }
         }
+    }
+
+    #[inline(always)]
+    fn shim_main() -> ! {
+        latch_pa2_on_warm_reset();
         // Validate Slot A (`FWBL` at `BL_BASE`) first, then fallback Slot B (`FWB2` at
         // `SLOT_B_BASE = BL_BASE + BL_SIZE`). Running in a single loop inside `Reset`
         // keeps SP untouched at `INITIAL_MSP` (no `push`/`pop`/`bl`/`msr MSP`).
@@ -62,6 +78,12 @@ mod target {
             // SAFETY: `base` (`0x0800_0100` or `0x0800_0800`) is 128-byte aligned flash,
             // so the first four `u32` words are aligned and always readable.
             let ptr = core::ptr::without_provenance::<u32>(mmio::addr_to_usize(base));
+            #[expect(
+                unsafe_code,
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "read aligned 12-byte slot header in main flash"
+            )]
+            // SAFETY: `base` is 128-byte aligned inside main flash (`FLASH_END` asserted above).
             let (slot_magic, entry, w2) =
                 unsafe { (ptr.read(), ptr.add(1).read(), ptr.add(2).read()) };
             let len = w2 & 0xffff;
@@ -80,27 +102,34 @@ mod target {
                     if i == 12 {
                         i = 16;
                     }
+                    #[expect(
+                        unsafe_code,
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "read FNV-1a body bytes inside validated slot"
+                    )]
                     // SAFETY: `len <= max_len` lies strictly inside read-only main flash.
                     let b = unsafe { bytes.add(mmio::addr_to_usize(i)).read() };
                     hash = (hash ^ u32::from(b)).wrapping_mul(FNV1A_PRIME);
                     i += 1;
                 }
-                // Read expected FNV-1a after the loop so LLVM keeps `Reset` stackless (`SP == INITIAL_MSP`).
-                if hash == unsafe { ptr.add(3).read() } {
+                #[expect(
+                    unsafe_code,
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "read expected FNV-1a word in main flash"
+                )]
+                // SAFETY: `base + 12` lies inside the aligned 16-byte slot header in main flash.
+                let expected = unsafe { ptr.add(3).read() };
+                if hash == expected {
+                    #[expect(unsafe_code, reason = "jump to validated Stage-1 Thumb entry")]
                     // SAFETY: validated magic, length, odd Thumb `entry_pc`, and FNV-1a;
                     // `Reset` has no stack frame so `SP == INITIAL_MSP` and `SPSEL == 0`.
                     unsafe {
-                        core::arch::asm!(
-                            "bx {pc}",
-                            pc = in(reg) entry,
-                            options(noreturn),
-                        )
+                        system::branch_entry(entry)
                     }
                 }
             }
             if base != BL_BASE {
-                // SAFETY: `Halt` is the endless exception loop emitted by `boot_image!`.
-                unsafe { core::arch::asm!("b Halt", options(noreturn)) }
+                system::halt()
             }
             base = SLOT_B_BASE;
             max_len = APP_BODY_SIZE_U32;

@@ -19,7 +19,7 @@ use yaxpeax_arm::armv7::{ConditionCode, InstDecoder, Instruction, Opcode, Operan
 
 /// One of the 16 ARM Cortex-M0 CPU registers (`r0..=r15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Reg(u8);
+pub struct Reg(u8);
 
 impl Reg {
     /// First argument / scratch register (`r0`).
@@ -74,7 +74,7 @@ impl Reg {
 
 /// Bitmask of low registers (`r0..=r7`) used by `POP`, `LDMIA`, and `STMIA`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LowRegList(u8);
+pub struct LowRegList(u8);
 
 impl LowRegList {
     /// Construct a register list from the low 8 bits of a Thumb register mask.
@@ -111,7 +111,7 @@ impl LowRegList {
 
 /// Shift operation used by immediate shifts (`LSLS`/`LSRS`/`ASRS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ShiftOp {
+pub enum ShiftOp {
     /// Logical shift left (`0..=31`): shifts in zeros on the right.
     Lsl,
     /// Logical shift right (`1..=32`): shifts in zeros on the left.
@@ -122,7 +122,7 @@ pub(crate) enum ShiftOp {
 
 /// Sign- or zero-extension operation (`SXTH`/`SXTB`/`UXTH`/`UXTB`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExtendOp {
+pub enum ExtendOp {
     /// Sign-extend 16-bit halfword (`SXTH`).
     Sxth,
     /// Sign-extend 8-bit byte (`SXTB`).
@@ -135,7 +135,7 @@ pub(crate) enum ExtendOp {
 
 /// Memory access width in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Width {
+pub enum Width {
     /// 8-bit byte access (`STRB`/`LDRB`/`LDRSB`).
     Byte,
     /// 16-bit halfword access (`STRH`/`LDRH`/`LDRSH`).
@@ -158,7 +158,7 @@ impl Width {
 
 /// ARMv6-M data-processing (register) ALU operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AluOp {
+pub enum AluOp {
     /// `ANDS`: bitwise AND.
     And,
     /// `EORS`: bitwise XOR.
@@ -193,7 +193,7 @@ pub(crate) enum AluOp {
 
 /// Typed ARMv6-M (Thumb-1 and 32-bit `BL`) instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Insn {
+pub enum Insn {
     /// `MOVS Rd, #imm8` (T1): load an 8-bit constant into `rd`.
     MovImm { rd: Reg, imm: u32 },
     /// `ADDS`/`SUBS Rd, Rn, #imm3` (T1) or `ADDS`/`SUBS Rd, #imm8` (T2).
@@ -310,7 +310,7 @@ const fn is_thumb32_prefix(hw: u16) -> bool {
 
 /// Decode one ARMv6-M Thumb instruction at `pc` from the leading slice of the
 /// code section, returning `(insn, byte_len)`.
-pub(crate) fn decode(pc: u32, bytes: &[u8]) -> (Insn, usize) {
+pub fn decode(pc: u32, bytes: &[u8]) -> (Insn, usize) {
     let Some([lo, hi, ..]) = bytes.get(..2) else {
         return (Insn::Other, 2);
     };

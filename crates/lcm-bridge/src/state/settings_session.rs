@@ -36,7 +36,7 @@ wire_enum! {
 
 /// Read-only snapshot encoded into `CMD_SETTINGS_POLL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SettingsPollSnapshot {
+pub struct SettingsPollSnapshot {
     pub(crate) phase: SettingsPhase,
     pub(crate) seq: u8,
     pub(crate) op: u8,
