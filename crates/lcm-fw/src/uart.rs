@@ -36,9 +36,12 @@ pub trait UartPort {
     fn poll_rx(&mut self) -> RxByte;
 }
 
-const STATE_IDLE: u8 = 0;
-const STATE_TX: u8 = 1;
-const STATE_RX: u8 = 2;
+// An absent request already denotes idle. Only active exchanges have a phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Tx,
+    Rx,
+}
 
 /// Zero-sized mutable borrow token proving [`UartSession`] is idle.
 ///
@@ -92,7 +95,7 @@ impl<K: Copy> UartRequest for Frame<K> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UartSession<K: Copy = u8, R: UartRequest<Kind = K> = Frame<K>> {
     request: Option<R>,
-    state: u8,
+    phase: Phase,
     pos: u8,
     started_ms: u8,
 }
@@ -109,7 +112,7 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
     pub const fn new() -> Self {
         Self {
             request: None,
-            state: STATE_IDLE,
+            phase: Phase::Tx,
             pos: 0,
             started_ms: 0,
         }
@@ -147,7 +150,7 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
                 RxByte::Byte(_) | RxByte::Error => remaining -= 1,
             }
         }
-        self.state = STATE_TX;
+        self.phase = Phase::Tx;
         self.pos = 0;
         self.started_ms = now_ms;
         self.request = Some(request);
@@ -156,7 +159,7 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
     /// Advance the active TX or RX exchange using a single shared buffer for both
     /// caller-buffered transmits (up to `buf_tx_len` bytes) and framed receives.
     ///
-    /// Safe against aliasing because TX completes and transitions to `STATE_RX`
+    /// Safe against aliasing because TX completes and transitions to `Phase::Rx`
     /// before any byte is written into `buf`.
     #[inline(always)]
     pub fn poll_frame_shared(
@@ -179,7 +182,7 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
         now_ms: u8,
         request: R,
     ) -> Option<(K, u8)> {
-        let is_tx = self.state == STATE_TX;
+        let is_tx = self.phase == Phase::Tx;
         let limit = if is_tx { TX_TIMEOUT_MS } else { RX_TIMEOUT_MS };
         if now_ms.wrapping_sub(self.started_ms) >= limit {
             self.request = None;
@@ -201,7 +204,7 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
                     None => break,
                 }
             }
-            self.state = STATE_RX;
+            self.phase = Phase::Rx;
             self.pos = 0;
             self.started_ms = now_ms;
             return None;

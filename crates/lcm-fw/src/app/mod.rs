@@ -78,7 +78,6 @@ const SHUTDOWN_TICK_MASK: u32 = {
 };
 
 /// Map battery state of charge to `1..=4` audible pips (`0..=25`, `26..=50`, `51..=75`, `76..=100`).
-#[inline(never)]
 const fn battery_pips(pct: Percent) -> u8 {
     let p = pct.get();
     1 + (if p > 25 { 1 } else { 0 }) + (if p > 50 { 1 } else { 0 }) + (if p > 75 { 1 } else { 0 })

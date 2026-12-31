@@ -235,17 +235,10 @@ impl Preferences {
     /// any latched hardware capability bits (`FLAG_ACTIVE_LOW_CHG_SENSE`).
     pub fn reset_to_defaults(&mut self, preserve_mask: u8) {
         let kept = self.flags & preserve_mask;
-        self.flags = DEFAULT_FLAGS | kept;
-        self.headlight_preset = HeadlightPreset::Full;
-        self.headlight_brightness = Percent::MAX;
-        self.status_brightness = const { Percent::try_new(20).unwrap() };
-        self.personal_color_hue = 0;
-        self.duty_alert_pct = DutyAlertThreshold::DEFAULT;
-        self.animations[0] = Effect::Battery;
-        self.animations[1] = Effect::Battery;
-        self.animations[2] = Effect::Rainbow;
-        self.animations[3] = Effect::Breathe;
-        self.animations[4] = Effect::Off;
+        *self = Self {
+            flags: DEFAULT_FLAGS | kept,
+            ..Self::defaults()
+        };
     }
 
     /// Return whether a `FLAG_*` bit is enabled.

@@ -971,6 +971,30 @@ fn voltage_drop_watch_ratchets_up_while_dozing_and_triggers_after_unplug() {
 }
 
 #[test]
+fn full_charge_latches_through_soc_dips_but_unplug_resets_both_timers() {
+    let mut tracker = ChargeTracker::new();
+    assert_eq!(tracker.update(None, true, true, 2_000), ChargeState::Full);
+    for _ in 0..59 {
+        assert_eq!(tracker.update(None, true, false, 60_000), ChargeState::Full);
+    }
+    assert!(!tracker.take_full_reminder());
+    assert_eq!(tracker.update(None, true, false, 60_000), ChargeState::Full);
+    assert!(tracker.take_full_reminder());
+
+    assert_eq!(tracker.update(None, true, true, 60_000), ChargeState::Full);
+    assert_eq!(tracker.update(None, false, true, 20), ChargeState::None);
+    assert_eq!(
+        tracker.update(None, true, true, 1_999),
+        ChargeState::Charging
+    );
+    assert_eq!(tracker.update(None, true, true, 1), ChargeState::Full);
+    for _ in 0..59 {
+        assert_eq!(tracker.update(None, true, true, 60_000), ChargeState::Full);
+    }
+    assert!(!tracker.take_full_reminder());
+}
+
+#[test]
 fn charge_tracker_20ms_path_reminds_exactly_at_one_hour() {
     let mut tracker = ChargeTracker::new();
     for _ in 0..99 {

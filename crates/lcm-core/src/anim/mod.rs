@@ -390,7 +390,7 @@ impl Animator {
         // Per-effect 16-bit phase increments for nominal 125 Hz ticks
         // (`round(65536 / (125 * period_s))`):
         // Temper 2.4s, Interference 3.6s, EddyCurrent 2.8s, Weld 3.0s.
-        const ORIGINAL_SPEED: [u16; 4] = [218, 146, 187, 175];
+        const ORIGINAL_SPEED: [u8; 4] = [218, 146, 187, 175];
 
         let flip_bar = flags & ANIM_FLIP != 0;
         let advance_before = flags & ANIM_ADVANCE_BEFORE != 0;
@@ -402,7 +402,7 @@ impl Animator {
         if advance_before {
             self.phase = self.phase.wrapping_add(1);
             if let Some(speed) = speed {
-                self.subphase = self.subphase.wrapping_add(speed);
+                self.subphase = self.subphase.wrapping_add(u16::from(speed));
             }
             // Retrigger Sparkle every 16 ticks (~128 ms / 7.8 Hz) so twinkles fade cleanly.
             if is_sparkle && self.phase & 15 == 0 {
@@ -417,7 +417,7 @@ impl Animator {
         if advance_after {
             self.phase = self.phase.wrapping_add(1);
             if let Some(speed) = speed {
-                self.subphase = self.subphase.wrapping_add(speed);
+                self.subphase = self.subphase.wrapping_add(u16::from(speed));
             }
             if is_sparkle {
                 self.next_random();

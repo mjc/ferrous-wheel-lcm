@@ -15,30 +15,25 @@ pub const SLOT_TIMEOUT_MS: u16 = 8_000;
 /// Hold-repeat interval (ms) when stepping through the visible top-bar looks.
 pub const BAR_LOOK_REPEAT_MS: u16 = 400;
 
-/// The same one-based number selects the indicator LED and audible pip count.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingSlot {
-    /// Headlight brightness.
-    Brightness,
-    /// Top status bar effect (cycles visible effects live).
-    BarLook,
-    /// High-duty alarm threshold.
-    DutyAlarm,
-    /// Idle auto-shutoff.
-    IdleTimeout,
+vesc_protocol::wire_enum! {
+    /// The same one-based number selects the indicator LED and audible pip count.
+    pub enum SettingSlot {
+        /// Headlight brightness.
+        Brightness = 1,
+        /// Top status bar effect (cycles visible effects live).
+        BarLook = 2,
+        /// High-duty alarm threshold.
+        DutyAlarm = 3,
+        /// Idle auto-shutoff.
+        IdleTimeout = 4,
+    }
 }
 
 impl SettingSlot {
     /// One-based position on the bar and number of announcement beeps.
     #[must_use]
     pub const fn number(self) -> u8 {
-        match self {
-            Self::Brightness => 1,
-            Self::BarLook => 2,
-            Self::DutyAlarm => 3,
-            Self::IdleTimeout => 4,
-        }
+        self.id()
     }
 
     /// Advance to the next slot, or `None` to exit after [`Self::IdleTimeout`].

@@ -224,17 +224,7 @@ impl ChargeTracker {
             self.state = ChargeState::None;
             return ChargeState::None;
         }
-        let mut entered_full = false;
-        if is_full_soc {
-            if self.full_dwell_ms < FULL_CHARGE_DWELL_MS {
-                self.full_dwell_ms = self.full_dwell_ms.saturating_add(dt_ms);
-            }
-            if self.full_dwell_ms >= FULL_CHARGE_DWELL_MS {
-                entered_full = true;
-            }
-        } else {
-            self.full_dwell_ms = 0;
-        }
+        // Full stays latched until unplug. Only the reminder runs once latched.
         if self.state == ChargeState::Full {
             #[cfg(not(target_os = "none"))]
             if let Some(ms) = variable_ms {
@@ -247,8 +237,12 @@ impl ChargeTracker {
                 self.tick_reminder_20ms();
             }
         } else {
-            self.reset_reminder();
-            self.state = if entered_full {
+            self.full_dwell_ms = if is_full_soc {
+                self.full_dwell_ms.saturating_add(dt_ms)
+            } else {
+                0
+            };
+            self.state = if self.full_dwell_ms >= FULL_CHARGE_DWELL_MS {
                 ChargeState::Full
             } else {
                 ChargeState::Charging

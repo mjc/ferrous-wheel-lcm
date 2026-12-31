@@ -275,8 +275,9 @@ impl Lighting {
     ) {
         self.toggle_flash_ms = self.toggle_flash_ms.saturating_sub(input.dt_ms);
 
-        let (span, style) = if let (Some(t), Some(_)) = (input.telemetry, self.display.direction())
-        {
+        let (span, style) = if let Some(t) = input.telemetry {
+            // Ingest observes direction before publishing the display sample.
+            debug_assert!(self.display.direction().is_some());
             let status_pct = self
                 .brightness
                 .effective_status(input.prefs.status_brightness);
@@ -492,10 +493,7 @@ impl Lighting {
                     preview
                 } else {
                     if boot_active {
-                        self.boot_ms_elapsed = self
-                            .boot_ms_elapsed
-                            .saturating_add(input.dt_ms)
-                            .min(BOOT_ANIM_MS);
+                        self.boot_ms_elapsed = self.boot_ms_elapsed.saturating_add(input.dt_ms);
                     }
                     let slot = if input.mode == IdleMode::Dozing {
                         AnimSlot::Doze
