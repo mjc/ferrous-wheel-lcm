@@ -67,45 +67,25 @@ fn failed_second_write_preserves_new_copy_on_retry() {
     assert_eq!(mock.writes, [64, 0, 0, 64]);
 }
 
-/// Replay the actual write order, rebooting after each byte erase and program.
-/// The HAL skips unchanged cells. This models cuts between operations only.
+/// Replay the actual write order, rebooting after every byte erase and program.
 fn check_cuts(store: &mut PrefsStore, board: &mut Mock, next: Preferences) -> usize {
     let mut reboot = Mock {
         storage: board.storage,
         ..Mock::default()
     };
     let old = PrefsStore::load(&mut reboot).prefs;
-    let primary = reboot
-        .storage
-        .as_ref()
-        .and_then(|bytes| Preferences::decode(bytes[..PREFS_BYTES].try_into().unwrap()));
     board.writes.clear();
+    board.byte_ops.clear();
     store.prefs = next;
     store.mark_dirty();
     store.flush(board);
 
     let mut changed = 0;
-    for (copy, &offset) in board.writes.iter().enumerate() {
-        for (i, value) in next.encode().into_iter().enumerate() {
-            let address = offset + i;
-            let bytes = reboot.storage.get_or_insert([0xff; hk32f030m::EEPROM_SIZE]);
-            if bytes[address] == value {
-                continue;
-            }
-            changed += 1;
-            for byte in [0xff, value] {
-                reboot.storage.as_mut().unwrap()[address] = byte;
-                let saved = PrefsStore::load(&mut reboot).prefs;
-                assert!([old, next].contains(&saved), "torn record at {address}");
-            }
-        }
-        // There is no generation number. If both copies pass CRC, primary wins.
-        let expected = if copy == 0 && offset == 64 {
-            primary.unwrap_or(next)
-        } else {
-            next
-        };
-        assert_eq!(PrefsStore::load(&mut reboot).prefs, expected);
+    for &(address, value) in &board.byte_ops {
+        changed += usize::from(value != 0xff);
+        reboot.storage.get_or_insert([0xff; hk32f030m::EEPROM_SIZE])[address] = value;
+        let saved = PrefsStore::load(&mut reboot).prefs;
+        assert!([old, next].contains(&saved), "torn record at {address}");
     }
     assert_eq!(reboot.storage, board.storage);
     assert_eq!(PrefsStore::load(board).prefs, next);
@@ -131,8 +111,7 @@ fn every_interrupted_mirror_write_recovers_a_complete_record() {
     let mut board = Mock::default();
     let mut store = PrefsStore::load(&mut board);
     check_cuts(&mut store, &mut board, a);
-    // A flag and both checksum bytes change on each copy.
-    assert_eq!(check_cuts(&mut store, &mut board, b), 6);
+    assert_eq!(check_cuts(&mut store, &mut board, b), 10);
     assert_eq!(board.writes, [0, 64]);
     assert_eq!(check_cuts(&mut store, &mut board, b), 0);
 
@@ -301,7 +280,6 @@ proptest! {
                             };
                             if fail_first {
                                 prop_assert_eq!(&board.writes, &[first]);
-                                // Failed first write never touches existing valid copy or flips order.
                                 prop_assert_eq!(board.storage, prev_storage);
                                 prop_assert!(!ok);
                                 consecutive_failures += 1;
@@ -322,7 +300,6 @@ proptest! {
                                 } else {
                                     ModelSave::Pending(attempts - 1)
                                 };
-                                // Second slot (the previously trusted one) remains untouched.
                                 let kept_slot = decode_slot(board.storage.as_ref(), second);
                                 let prev_kept = if second == 0 { prev_primary } else { prev_backup };
                                 prop_assert_eq!(kept_slot, prev_kept);

@@ -55,6 +55,7 @@ struct Mock {
     button: bool,
     storage: Option<[u8; hk32f030m::EEPROM_SIZE]>,
     writes: Vec<usize>,
+    byte_ops: Vec<(usize, u8)>,
     fail_write: Option<usize>,
     fail_eeprom_writes: bool,
 }
@@ -115,8 +116,53 @@ impl Platform for Mock {
         if self.fail_eeprom_writes || self.fail_write == Some(self.writes.len()) {
             return Err(());
         }
-        self.storage.get_or_insert([0xff; hk32f030m::EEPROM_SIZE])[region.range()]
-            .copy_from_slice(data);
+        let storage = self.storage.get_or_insert([0xff; hk32f030m::EEPROM_SIZE]);
+        for (address, &value) in region.range().zip(data) {
+            if storage[address] != value {
+                // Match the HAL's observable erase then byte-program boundaries.
+                self.byte_ops.push((address, 0xff));
+                storage[address] = 0xff;
+                self.byte_ops.push((address, value));
+                storage[address] = value;
+            }
+        }
+        Ok(())
+    }
+    fn write_eeprom_record(
+        &mut self,
+        region: EepromRegion<{ lcm_core::prefs::PREFS_BYTES }>,
+        data: &[u8; lcm_core::prefs::PREFS_BYTES],
+    ) -> Result<(), Self::WriteError> {
+        let start = region.range().start;
+        self.writes.push(start);
+        if self.fail_eeprom_writes || self.fail_write == Some(self.writes.len()) {
+            return Err(());
+        }
+
+        let storage = self.storage.get_or_insert([0xff; hk32f030m::EEPROM_SIZE]);
+        let current = &storage[region.range()];
+        let body_changed = current[1..] != data[1..];
+        let header = start;
+        if body_changed && storage[header] == data[0] {
+            self.byte_ops.push((header, 0xff));
+            storage[header] = 0xff;
+            self.byte_ops.push((header, !data[0]));
+            storage[header] = !data[0];
+        }
+        for (offset, &value) in (start + 1..start + data.len()).zip(data.iter().skip(1)) {
+            if storage[offset] != value {
+                self.byte_ops.push((offset, 0xff));
+                storage[offset] = 0xff;
+                self.byte_ops.push((offset, value));
+                storage[offset] = value;
+            }
+        }
+        if storage[header] != data[0] {
+            self.byte_ops.push((header, 0xff));
+            storage[header] = 0xff;
+            self.byte_ops.push((header, data[0]));
+            storage[header] = data[0];
+        }
         Ok(())
     }
     fn button_pressed(&self) -> bool {
