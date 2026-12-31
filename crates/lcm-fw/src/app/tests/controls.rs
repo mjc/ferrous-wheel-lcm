@@ -407,6 +407,45 @@ proptest! {
 }
 
 #[test]
+fn both_pads_on_click_release_override_menu_entry_and_advance() {
+    for already_open in [false, true] {
+        let mut p = Mock {
+            reply: Some(parked_frame()),
+            ..Mock::default()
+        };
+        let mut app = App::new(&mut p);
+        let mut rx = [0; lcm_core::MAX_FRAME];
+        app.step(&mut p, &mut rx);
+        if already_open {
+            app.menu.open(SettingSlot::Brightness, FootpadState::None);
+        } else {
+            for pressed in [true, false, true, false] {
+                p.button = pressed;
+                app.step(&mut p, &mut rx);
+            }
+        }
+        p.button = true;
+        app.step(&mut p, &mut rx);
+        p.button = false;
+        p.reply = Some(refloat_frame(
+            lcm_core::RefloatState::FaultStartup,
+            FootpadState::Both,
+            0,
+            600,
+            None,
+            &[],
+        ));
+        app.step(&mut p, &mut rx);
+        assert_eq!(
+            app.telemetry.fresh_input().control_pads(),
+            Some(FootpadState::Both)
+        );
+        assert!(!app.menu.is_active());
+        assert!(!app.button.has_clicks());
+    }
+}
+
+#[test]
 fn starting_a_click_before_menu_timeout_keeps_it_in_the_menu() {
     let mut p = Mock {
         reply: Some(parked_frame()),
@@ -681,7 +720,10 @@ proptest! {
             if input.locked() {
                 prop_assert!(!app.menu.is_active());
                 prop_assert_eq!(app.store.prefs, prefs_before);
-            } else if input.control_pads().is_none() || pads == FootpadState::Both {
+            } else if input.control_pads().is_none()
+                // Battery and IMU polls do not consume the generated pad sample.
+                || app.telemetry.current_ref().is_some_and(|t| t.pads == FootpadState::Both)
+            {
                 prop_assert!(!app.menu.is_active());
             }
         }

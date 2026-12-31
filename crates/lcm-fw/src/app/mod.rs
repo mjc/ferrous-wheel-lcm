@@ -12,8 +12,9 @@ mod trackers;
 use hk32f030m::EepromRegion;
 
 use lcm_core::{
-    Headlight, Motion, Percent, UniversalRequest, VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
-    imu::COMM_GET_IMU_DATA_FRAME, is_external_shutdown_payload, prefs::Preferences,
+    FootpadState, Headlight, Motion, Percent, UniversalRequest,
+    VALUES_SETUP_SELECTIVE_REQUEST_FRAME, imu::COMM_GET_IMU_DATA_FRAME,
+    is_external_shutdown_payload, prefs::Preferences,
 };
 use lcm_protocol::{
     settings::{self, DecodedSettingsRequest},
@@ -822,8 +823,8 @@ impl App {
             self.button.reset_chain();
         }
         if let (Some(pads), Some(action)) = (pads, self.button.take_action(self.menu.is_active())) {
-            match action {
-                ButtonAction::ToggleLights => {
+            match (action, pads) {
+                (ButtonAction::ToggleLights, _) => {
                     let on = !self.store.prefs.enable_headlights();
                     self.store.prefs.apply_lights_enabled(on);
                     self.store.mark_dirty();
@@ -834,17 +835,21 @@ impl App {
                         self.pending_tone = Some(ToneId::Ack);
                     }
                 }
-                ButtonAction::ToggleSound => {
+                (ButtonAction::ToggleSound, _) => {
                     let on = !self.store.prefs.enable_beep();
                     self.store.prefs.apply_sound_enabled(on);
                     self.store.mark_dirty();
                     self.pending_tone = Some(if on { ToneId::MuteOff } else { ToneId::MuteOn });
                 }
-                ButtonAction::OpenMenu => {
+                // A release consumes the click instead of running the normal slot update.
+                (ButtonAction::OpenMenu | ButtonAction::NextSetting, FootpadState::Both) => {
+                    self.menu.close();
+                }
+                (ButtonAction::OpenMenu, pads) => {
                     pips = self.menu.open(SettingSlot::Brightness, pads);
                     self.idle.pause_for_config();
                 }
-                ButtonAction::NextSetting => match self.menu.step_next(pads) {
+                (ButtonAction::NextSetting, pads) => match self.menu.step_next(pads) {
                     Some(beeps) => pips = beeps,
                     None => self.pending_tone = Some(ToneId::Ack),
                 },
