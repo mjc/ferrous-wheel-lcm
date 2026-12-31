@@ -85,7 +85,7 @@ impl Effect {
         let mut next_id = self.id();
         loop {
             next_id = if forward {
-                if next_id + 1 >= Self::COUNT {
+                if next_id == Self::COUNT - 1 {
                     0
                 } else {
                     next_id + 1
@@ -167,9 +167,7 @@ pub fn pulse_half(intensity: u8, phase: u8) -> u8 {
 pub fn decay_pixels(pixels: &mut [[u8; 3]; BAR_PIXELS]) {
     for channel in pixels.as_flattened_mut() {
         let v = *channel;
-        if v != 0 {
-            *channel = v - (v >> 3).max(1);
-        }
+        *channel = v.saturating_sub((v >> 3).max(1));
     }
 }
 
@@ -267,9 +265,9 @@ impl Frame {
 
 pub(crate) use color::div_by_10;
 
-/// Step flags packed into a single `u8` register argument for Thumb-1.
+/// Reverse the bar direction.
 pub const ANIM_FLIP: u8 = 1 << 0;
-/// Advance animation state before rendering (for 250 Hz refresh loops pacing 125 Hz steps).
+/// Advance animation state before rendering.
 pub const ANIM_ADVANCE_BEFORE: u8 = 1 << 1;
 const STEP_ADVANCE_AFTER: u8 = 1 << 2;
 
@@ -331,8 +329,13 @@ impl Animator {
         advance: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        let flags = if advance { ANIM_ADVANCE_BEFORE } else { 0 };
-        self.step_effect_oriented(effect, hue, intensity, flags, Some(pixels));
+        self.step_effect_oriented(
+            effect,
+            hue,
+            intensity,
+            if advance { ANIM_ADVANCE_BEFORE } else { 0 },
+            Some(pixels),
+        );
     }
 
     /// Render one animation frame with optional bar-direction reversal and advance one tick.
@@ -344,8 +347,13 @@ impl Animator {
         flip_bar: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        let flags = STEP_ADVANCE_AFTER | if flip_bar { ANIM_FLIP } else { 0 };
-        self.step_effect_oriented(effect, hue, intensity, flags, Some(pixels));
+        self.step_effect_oriented(
+            effect,
+            hue,
+            intensity,
+            STEP_ADVANCE_AFTER | if flip_bar { ANIM_FLIP } else { 0 },
+            Some(pixels),
+        );
     }
 
     /// Render one frame when `draw` is `true`, or advance phase/RNG only when `false`.
@@ -359,12 +367,16 @@ impl Animator {
         draw: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        let flags = STEP_ADVANCE_AFTER | if flip_bar { ANIM_FLIP } else { 0 };
-        self.step_effect_oriented(effect, hue, intensity, flags, draw.then_some(pixels));
+        self.step_effect_oriented(
+            effect,
+            hue,
+            intensity,
+            STEP_ADVANCE_AFTER | if flip_bar { ANIM_FLIP } else { 0 },
+            draw.then_some(pixels),
+        );
     }
 
-    /// Render one frame when `draw` is `true`, using packed [`ANIM_FLIP`] /
-    /// [`ANIM_ADVANCE_BEFORE`] flags so 250 Hz refreshes keep nominal 125 Hz animation speed.
+    /// Render one frame when `draw` is `true`, using packed pacing flags.
     pub fn render_or_advance_paced(
         &mut self,
         effect: Effect,

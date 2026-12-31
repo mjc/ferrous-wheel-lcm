@@ -2,7 +2,7 @@
 //! original time-based patterns (zero float, zero division, zero 64-bit multiply,
 //! zero panic).
 
-use super::{Effect, color::gain_q8, scale_u8, tri_wave};
+use super::{color::gain_q8, scale_u8, tri_wave};
 
 /// Shared RGB palette for `Temper`, `Interference`, `EddyCurrent`, and `Weld`.
 const PAL: [[u8; 3]; 13] = [
@@ -97,10 +97,10 @@ fn dist_h(pos: u8) -> u8 {
 
 /// Render a pixel from one of the four original effects.
 #[inline(always)]
-pub(super) fn original_pixel(effect: Effect, pos: u8, phase: u8, intensity: u8) -> [u8; 3] {
+pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensity: u8) -> [u8; 3] {
     let mut acc = u32::from_le_bytes([PAL[0][0], PAL[0][1], PAL[0][2], 0]);
     match effect {
-        Effect::Temper => {
+        super::Effect::Temper => {
             let d = dist_h(pos);
             let t = phase.wrapping_sub(d.wrapping_mul(11 + (d << 1)));
             let u = (u16::from(t) * 50) >> 4;
@@ -119,7 +119,7 @@ pub(super) fn original_pixel(effect: Effect, pos: u8, phase: u8, intensity: u8) 
                 scale_u8(pk(i32::from(t) - (174 - i32::from(d) * 18), 147), 163),
             );
         }
-        Effect::Interference => {
+        super::Effect::Interference => {
             let x = i32::from(pos) * 36 - 162;
             let p = i32::from(phase);
             let pa = (x - (p << 1)).to_le_bytes()[0];
@@ -142,7 +142,7 @@ pub(super) fn original_pixel(effect: Effect, pos: u8, phase: u8, intensity: u8) 
             acc = ap(acc, if m < 0 { 6 } else { 7 }, m2);
             acc = ap(acc, 8, scale_u8(sq(sq(ab)), 189));
         }
-        Effect::EddyCurrent => {
+        super::Effect::EddyCurrent => {
             let off = pos.wrapping_mul(26);
             let u = sq(255 - s4_pos(phase.wrapping_sub(off), 31));
             let t = sq(255 - s4_pos(phase.wrapping_add(off).wrapping_add(51), 31));
@@ -150,7 +150,7 @@ pub(super) fn original_pixel(effect: Effect, pos: u8, phase: u8, intensity: u8) 
             acc = ap(acc, 10, t);
             acc = ap(acc, 11, s4_pos(u.min(t), 23));
         }
-        Effect::Weld => {
+        super::Effect::Weld => {
             let xq = ((i32::from(phase) * 13) >> 4) - 24;
             let iq = i32::from(pos) * 16;
             let dq = xq - iq;

@@ -1,7 +1,7 @@
 //! Pure display targets. Hardware PWM, LED timing and beeper cadence are separate.
 use core::num::{NonZeroU8, NonZeroU16};
 
-use crate::{FootpadState, Motion, Percent, Source, Telemetry};
+use crate::{FootpadState, Motion, Percent, Source, Telemetry, prefs::DutyAlertThreshold};
 
 use crate::anim::{BAR_PIXELS, div_by_10, scale_u8};
 
@@ -92,6 +92,12 @@ impl Headlight {
         }
     }
 
+    /// Wrap the bounded output of `slew_toward_i8` for internal fader updates.
+    #[inline(always)]
+    pub(crate) const fn from_bounded_slew(value: i8) -> Self {
+        Self(value)
+    }
+
     /// Return the signed percentage (`-100..=100`).
     #[inline(always)]
     #[must_use]
@@ -114,12 +120,12 @@ impl Headlight {
 /// Scale one color channel by a Q0.16 factor (`0..=65535`) without linking
 /// `__aeabi_uidiv` on Cortex-M0 and clamping nonzero channels to at least `1`.
 #[inline(always)]
-fn scale_q16_nonzero(intensity: u8, scale_q16: u16) -> u8 {
-    if intensity == 0 || scale_q16 == 0 {
+fn scale_q16_nonzero(intensity: u8, scale_q16: NonZeroU16) -> u8 {
+    if intensity == 0 {
         return 0;
     }
     // `(u8 * u16) >> 16 <= (255 * 65_535) >> 16 == 254`, always fits in `u8`.
-    ((u32::from(intensity) * u32::from(scale_q16)) >> 16).to_le_bytes()[0].max(1)
+    ((u32::from(intensity) * u32::from(scale_q16.get())) >> 16).to_le_bytes()[0].max(1)
 }
 
 /// Exact `value / 3` for `u8` without triggering `__aeabi_uidiv` on Cortex-M0.
@@ -201,7 +207,7 @@ fn paint_gauge(
         lead_q16.and_then(|q| pixels.get_mut(usize::from(count)).map(|p| (q, p)))
     {
         for (dst, ch) in lead.iter_mut().zip(rgb) {
-            *dst = scale_q16_nonzero(ch, lead_q16.get());
+            *dst = scale_q16_nonzero(ch, lead_q16);
         }
     }
 }
@@ -304,16 +310,22 @@ impl Display {
     /// (`duty_alarm_pct != 0` and riding at `>= 70%`).
     #[inline(always)]
     #[must_use]
-    pub const fn high_duty_override(motion: Motion, duty_alarm_pct: u8) -> Option<u8> {
-        if duty_alarm_pct != 0
-            && let Motion::Riding {
-                duty: duty @ DUTY_BAR_MIN..,
-                ..
-            } = motion
-        {
-            Some(duty)
-        } else {
-            None
+    pub const fn high_duty_override(
+        motion: Motion,
+        duty_alarm: Option<DutyAlertThreshold>,
+    ) -> Option<Percent> {
+        match (duty_alarm, motion) {
+            (
+                Some(_threshold),
+                Motion::Riding {
+                    duty: duty @ DUTY_BAR_MIN..=100,
+                    ..
+                },
+            ) => match Percent::try_new(duty) {
+                Some(duty) => Some(duty),
+                None => None,
+            },
+            _ => None,
         }
     }
 
@@ -354,17 +366,17 @@ impl Display {
 
     /// Paint the riding high-duty gauge directly onto `pixels`.
     pub fn paint_duty_bar(
-        duty: u8,
-        duty_alarm_pct: u8,
+        duty: Percent,
+        duty_alarm: DutyAlertThreshold,
         bar_intensity: u8,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        let color = if duty >= duty_alarm_pct {
+        let color = if duty.get() >= duty_alarm.get() {
             BarColor::Red
         } else {
             BarColor::Green
         };
-        paint_gauge(pixels, div_by_10(duty.min(100)), None, color, bar_intensity);
+        paint_gauge(pixels, div_by_10(duty.get()), None, color, bar_intensity);
     }
 
     /// Paint footpads with a precomputed `fade_scale`, returning `false` when
@@ -424,6 +436,10 @@ mod tests {
     use super::*;
     use crate::{Decivolts, LcmBrightness, RefloatState};
 
+    fn nz(value: u16) -> NonZeroU16 {
+        NonZeroU16::new(value).expect("positive test scale")
+    }
+
     fn status_bar_with_options(
         percent: Percent,
         t: &Telemetry,
@@ -433,8 +449,10 @@ mod tests {
         slow_ride_battery: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        if let Some(duty) = Display::high_duty_override(t.motion, duty_alarm_pct) {
-            Display::paint_duty_bar(duty, duty_alarm_pct, bar_intensity, pixels);
+        if let Some(threshold) = DutyAlertThreshold::try_new(duty_alarm_pct)
+            && let Some(duty) = Display::high_duty_override(t.motion, Some(threshold))
+        {
+            Display::paint_duty_bar(duty, threshold, bar_intensity, pixels);
             return;
         }
         if !t.pads.is_clear()
@@ -476,17 +494,16 @@ mod tests {
     #[test]
     fn fractional_tenth_matches_division_and_keeps_1pct_visible() {
         for intensity in 1..=u8::MAX {
-            assert_eq!(scale_q16_nonzero(intensity, 0), 0);
             for rem in 1..=9u8 {
                 let expected = (u32::from(intensity) * u32::from(rem) / 10) as u8;
                 assert_eq!(
-                    scale_q16_nonzero(intensity, u16::from(rem) * TENTH_Q16),
+                    scale_q16_nonzero(intensity, nz(u16::from(rem) * TENTH_Q16)),
                     expected.max(1),
                     "intensity={intensity}, rem={rem}"
                 );
             }
         }
-        assert_eq!(scale_q16_nonzero(0, 5 * TENTH_Q16), 0);
+        assert_eq!(scale_q16_nonzero(0, nz(5 * TENTH_Q16)), 0);
     }
 
     #[test]
@@ -495,7 +512,7 @@ mod tests {
             assert_eq!(div_by_10(v), v / 10);
             assert_eq!(div_by_3(v), v / 3);
             let pct = v.min(100);
-            let bar = crate::anim::scale_pct_to_u8(pct);
+            let bar = crate::anim::scale_pct_to_u8(Percent::try_new(pct).expect("bounded percent"));
             assert_eq!(bar, ((u16::from(pct) * 255) / 100) as u8);
             assert_eq!(scale_u8(v, 0), 0);
             assert_eq!(scale_u8(v, 255), v);
@@ -539,8 +556,10 @@ mod tests {
                     *slot = expected_color.to_rgb(bar_intensity);
                 }
                 if rem > 0 {
-                    expected[full] = expected_color
-                        .to_rgb(scale_q16_nonzero(bar_intensity, u16::from(rem) * TENTH_Q16));
+                    expected[full] = expected_color.to_rgb(scale_q16_nonzero(
+                        bar_intensity,
+                        nz(u16::from(rem) * TENTH_Q16),
+                    ));
                 }
             }
             assert_eq!(
@@ -579,8 +598,9 @@ mod tests {
 
     #[test]
     fn footpads_use_teal_for_refloat_and_blue_for_vesc_for_each_zone() {
-        let refloat_intensity = crate::anim::scale_pct_to_u8(100);
-        let vesc_intensity = crate::anim::scale_pct_to_u8(20);
+        let refloat_intensity = crate::anim::scale_pct_to_u8(Percent::MAX);
+        let vesc_intensity =
+            crate::anim::scale_pct_to_u8(Percent::try_new(20).expect("literal percent"));
 
         for (source, bar_intensity, rgb) in [
             (
@@ -660,7 +680,7 @@ mod tests {
                     );
                 }
                 None => {
-                    let expected_lead = scale_q16_nonzero(intensity, 5 * TENTH_Q16);
+                    let expected_lead = scale_q16_nonzero(intensity, nz(5 * TENTH_Q16));
                     assert_eq!(pixels[0], [intensity, 0, 0], "erpm={erpm}");
                     assert_eq!(pixels[1], [expected_lead, 0, 0], "erpm={erpm}");
                     assert_eq!(pixels[2..], [[0; 3]; 8], "erpm={erpm}");

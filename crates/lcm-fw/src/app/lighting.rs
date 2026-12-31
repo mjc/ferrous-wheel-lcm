@@ -297,7 +297,7 @@ impl Lighting {
             let status_pct = self
                 .brightness
                 .effective_status(input.prefs.status_brightness);
-            let status_intensity = scale_pct_to_u8(status_pct.get());
+            let status_intensity = lcm_core::anim::scale_pct_to_u8(status_pct);
 
             let is_low_batt = self.battery.percent().is_some_and(|p| p.get() < 10);
             if input.flag(LIGHT_SAFE) && is_low_batt {
@@ -464,12 +464,11 @@ impl Lighting {
             return None;
         }
 
-        let duty_alarm_pct = if input.prefs.enable_duty_alerts() {
-            input.prefs.duty_alert_pct.get()
-        } else {
-            0
-        };
-        let high_duty = Display::high_duty_override(t.motion, duty_alarm_pct);
+        let duty_alarm = input
+            .prefs
+            .enable_duty_alerts()
+            .then_some(input.prefs.duty_alert_pct);
+        let high_duty = Display::high_duty_override(t.motion, duty_alarm);
         let mut draw_off = false;
         let mut pad_scale = None;
         let hue = self.preview_hue.unwrap_or(input.prefs.personal_color_hue);
@@ -591,8 +590,8 @@ impl Lighting {
             decay_pixels(&mut self.pixels);
             return None;
         }
-        if let Some(duty) = high_duty {
-            Display::paint_duty_bar(duty, duty_alarm_pct, status_intensity, &mut self.pixels);
+        if let (Some(duty), Some(threshold)) = (high_duty, duty_alarm) {
+            Display::paint_duty_bar(duty, threshold, status_intensity, &mut self.pixels);
             return None;
         }
         if let Some(scale) = pad_scale {
@@ -734,6 +733,10 @@ const fn toggle_span(enabled: bool, intensity: u8) -> Option<Span> {
 }
 
 #[inline(always)]
+#[cfg(test)]
 pub(super) fn scale_pct_to_u8(percent: u8) -> u8 {
-    lcm_core::anim::scale_pct_to_u8(percent)
+    match Percent::try_new(percent) {
+        Some(percent) => lcm_core::anim::scale_pct_to_u8(percent),
+        None => lcm_core::anim::scale_pct_to_u8(Percent::MAX),
+    }
 }

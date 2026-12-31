@@ -139,7 +139,7 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
         } else {
             target
         };
-        self.current = Headlight::from_signed_clamped(slew_toward_i8(current, target, STEP_RATE));
+        self.current = Headlight::from_bounded_slew(slew_toward_i8(current, target, STEP_RATE));
     }
 
     fn scaled_output(&self, idle_gain: u8) -> Headlight {
@@ -162,13 +162,10 @@ const fn scale_gain(val: u8, gain: u8) -> u8 {
 
 #[inline(always)]
 fn directed(sign: i8, magnitude: u8) -> Headlight {
-    let percent = Percent::try_new(magnitude).unwrap_or(Percent::MAX);
-    if magnitude == 0 {
-        Headlight::OFF
-    } else if sign < 0 {
-        Headlight::reverse(percent)
-    } else {
-        Headlight::forward(percent)
+    match Percent::try_new(magnitude) {
+        Some(percent) if sign < 0 => Headlight::reverse(percent),
+        Some(percent) => Headlight::forward(percent),
+        None => Headlight::forward(Percent::MAX),
     }
 }
 

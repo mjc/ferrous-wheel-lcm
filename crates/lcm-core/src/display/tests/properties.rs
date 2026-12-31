@@ -1,7 +1,7 @@
 use super::*;
 use crate::strategies::{arb_brightness, arb_footpad_state, arb_percent};
 use crate::{Decivolts, RefloatState};
-use core::num::NonZeroU8;
+use core::num::{NonZeroU8, NonZeroU16};
 use proptest::prelude::*;
 
 fn arb_source() -> impl Strategy<Value = Source> {
@@ -142,8 +142,12 @@ proptest! {
         } else {
             ((u32::from(intensity) * u32::from(rem)) / 10).max(1) as u8
         };
-        prop_assert_eq!(scale_q16_nonzero(intensity, u16::from(rem) * TENTH_Q16), expected_q16);
-        let bar = crate::anim::scale_pct_to_u8(pct.get());
+        if let Some(scale) = NonZeroU16::new(u16::from(rem) * TENTH_Q16) {
+            prop_assert_eq!(scale_q16_nonzero(intensity, scale), expected_q16);
+        } else {
+            prop_assert_eq!(expected_q16, 0);
+        }
+        let bar = crate::anim::scale_pct_to_u8(pct);
         prop_assert_eq!(bar, (u16::from(pct.get()) * 255 / 100) as u8);
     }
 
@@ -204,7 +208,7 @@ proptest! {
         pct in arb_percent(),
         t in arb_telemetry(),
         bar_intensity in any::<u8>(),
-        duty_alarm_pct in any::<u8>(),
+        duty_alarm_pct in prop_oneof![Just(0), 70u8..=95],
         pad_color_rgb in prop::option::of(prop::array::uniform3(any::<u8>())),
         slow_ride_battery in any::<bool>(),
     ) {
@@ -220,7 +224,7 @@ proptest! {
         );
 
         let expected = if duty_alarm_pct != 0
-            && let Motion::Riding { duty: d @ 70.., .. } = t.motion
+            && let Motion::Riding { duty: d @ 70..=100, .. } = t.motion
         {
             let count = usize::from(d.min(100) / 10);
             let color = if d >= duty_alarm_pct {

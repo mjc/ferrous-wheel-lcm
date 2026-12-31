@@ -1,4 +1,5 @@
 use super::*;
+use crate::Percent;
 use crate::strategies::{arb_effect, arb_footpad_state};
 use proptest::prelude::*;
 
@@ -49,9 +50,9 @@ proptest! {
     fn scale_pct_to_u8_clamps_and_matches_division(p1 in any::<u8>(), p2 in any::<u8>()) {
         let (lo, hi) = if p1 <= p2 { (p1, p2) } else { (p2, p1) };
         let expected = (u16::from(p1.min(100)) * 255 / 100) as u8;
+        let p1 = Percent::try_new(p1.min(100)).expect("clamped test percentage");
         prop_assert_eq!(scale_pct_to_u8(p1), expected);
-        prop_assert_eq!(scale_pct_to_u8(p1), scale_pct_to_u8(p1.min(100)));
-        prop_assert!(scale_pct_to_u8(lo) <= scale_pct_to_u8(hi));
+        prop_assert!(scale_pct_to_u8(Percent::try_new(lo.min(100)).expect("range")) <= scale_pct_to_u8(Percent::try_new(hi.min(100)).expect("range")));
     }
 
     #[test]

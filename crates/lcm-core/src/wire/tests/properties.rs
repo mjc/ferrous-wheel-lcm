@@ -87,7 +87,7 @@ proptest! {
     #[test]
     fn decode_raw_pct_matches_offset_encoding(raw in any::<u8>()) {
         let expected = raw.checked_sub(1).and_then(Percent::try_new);
-        prop_assert_eq!(decode_raw_pct(raw), expected);
+        prop_assert_eq!(decode_percent(NonZeroU8::new(raw)), expected);
     }
 
     #[test]
@@ -125,7 +125,7 @@ proptest! {
         let mut slot = None;
         let raw_pct = decode_values_selective_into(&body, Some(&mut slot)).expect("valid selective");
         let sample = slot.expect("sample populated");
-        let pct = decode_raw_pct(raw_pct);
+        let pct = decode_percent(raw_pct);
         let expected_pct = (batt <= 1000)
             .then(|| Percent::try_new((batt / 10) as u8).expect("valid pct"));
         let expected_duty = (duty.unsigned_abs() / 10) as u8;

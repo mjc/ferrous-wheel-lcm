@@ -1,5 +1,7 @@
 //! Integer-only color and wave math helpers for the ten-pixel WS2812 status bar.
 
+use crate::Percent;
+
 /// Number of pixels in the LCM status bar.
 pub const BAR_PIXELS: usize = 10;
 
@@ -29,9 +31,8 @@ pub const fn tri_wave(phase: u8) -> u8 {
 
 /// Scale a `0..=100` percentage onto `0..=255` without linking division.
 #[must_use]
-pub const fn scale_pct_to_u8(percent: u8) -> u8 {
-    let clamped = if percent > 100 { 100 } else { percent };
-    vesc_math::scale_ratio_floor::<255, 100, 100>(u32::from_le_bytes([clamped, 0, 0, 0]))
+pub const fn scale_pct_to_u8(percent: Percent) -> u8 {
+    vesc_math::scale_ratio_floor::<255, 100, 100>(u32::from_le_bytes([percent.get(), 0, 0, 0]))
         .to_le_bytes()[0]
 }
 

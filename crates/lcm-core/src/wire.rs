@@ -75,15 +75,17 @@ pub const fn is_external_shutdown_payload(payload: &[u8]) -> bool {
         && payload[3] == 1
 }
 
-/// Sentinel stored in [`Link::last_vesc_battery_pct`] when no VESC
-/// `battery_level` percentage is active (`1..=101` encode `0..=100%`, so
-/// `NO_VESC_BATTERY_PCT` is all-zero).
-const NO_VESC_BATTERY_PCT: u8 = 0;
+pub type EncodedPercent = Option<NonZeroU8>;
 
 #[inline(always)]
-const fn decode_raw_pct(raw: u8) -> Option<Percent> {
-    match raw.checked_sub(1) {
-        Some(pct) => Percent::try_new(pct),
+const fn encode_percent(percent: u8) -> EncodedPercent {
+    NonZeroU8::new(percent + 1)
+}
+
+#[inline(always)]
+const fn decode_percent(encoded: EncodedPercent) -> Option<Percent> {
+    match encoded {
+        Some(value) => Percent::try_new(value.get() - 1),
         None => None,
     }
 }
@@ -238,8 +240,10 @@ impl Telemetry {
         else {
             return false;
         };
-        matches!(self.motion, Motion::Parked { .. })
-            && state.allows_shutdown()
+        (match self.motion {
+            Motion::Parked { .. } => true,
+            Motion::Riding { .. } => false,
+        }) && state.allows_shutdown()
             && !handtest
             && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
             && self.input_current.as_centiamps().unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
@@ -339,9 +343,12 @@ fn be_i16(bytes: &[u8]) -> i16 {
 
 /// Core decoder for `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) writing directly
 /// into `out` when provided and returning the raw battery percent (`0..=100` or
-/// `NO_VESC_BATTERY_PCT`) on success.
+/// encoded niche percentage on success.
 #[inline(never)]
-fn decode_values_selective_into(body: &[u8], out: Option<&mut Option<Telemetry>>) -> Option<u8> {
+fn decode_values_selective_into(
+    body: &[u8],
+    out: Option<&mut Option<Telemetry>>,
+) -> Option<EncodedPercent> {
     let prefix = body.first_chunk::<20>()?;
     if prefix[0] != COMM_GET_VALUES_SETUP_SELECTIVE
         || read_be(&prefix[1..5]) != VALUES_SETUP_SELECTIVE_MASK
@@ -355,9 +362,9 @@ fn decode_values_selective_into(body: &[u8], out: Option<&mut Option<Telemetry>>
     let voltage = Decivolts::try_new(be_u16(&prefix[15..17]))?;
     let battery_raw = be_u16(&prefix[17..19]);
     let raw_pct = if battery_raw <= 1000 {
-        permille_to_percent(battery_raw) + 1
+        encode_percent(permille_to_percent(battery_raw))
     } else {
-        NO_VESC_BATTERY_PCT
+        None
     };
     if let Some(slot) = out {
         let input_current = CentiampCurrent::from_centiamps(read_be(&prefix[5..9]).cast_signed());
@@ -381,7 +388,7 @@ fn decode_values_selective_into(body: &[u8], out: Option<&mut Option<Telemetry>>
 /// Returns `None` when the payload is invalid, or `Some(pct)` when valid.
 #[must_use]
 pub fn decode_values_selective_battery(body: &[u8]) -> Option<Option<Percent>> {
-    decode_values_selective_into(body, None).map(decode_raw_pct)
+    decode_values_selective_into(body, None).map(decode_percent)
 }
 
 fn decode_refloat_into(body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
@@ -478,7 +485,7 @@ enum PendingSource {
 /// Single outstanding request. Start a new slot only after a reply or timeout.
 /// The default link remembers battery percentage. [`Link::streaming`] delegates
 /// that history to the consumer.
-pub struct Link<B = u8> {
+pub struct Link<B = EncodedPercent> {
     pending: Option<PendingSource>,
     phase: u8,
     last_vesc_battery_pct: B,
@@ -489,7 +496,7 @@ impl Default for Link {
         Self {
             pending: None,
             phase: PHASE_REFLOAT_UNIDENTIFIED,
-            last_vesc_battery_pct: NO_VESC_BATTERY_PCT,
+            last_vesc_battery_pct: None,
         }
     }
 }
@@ -502,7 +509,7 @@ impl Link {
     #[inline(always)]
     #[must_use]
     pub const fn last_vesc_battery_pct(&self) -> Option<Percent> {
-        decode_raw_pct(self.last_vesc_battery_pct)
+        decode_percent(self.last_vesc_battery_pct)
     }
 }
 
@@ -525,9 +532,9 @@ impl Link<()> {
         body: &[u8],
         out: &mut Option<Telemetry>,
     ) -> (ReceiveStatus, Option<Percent>) {
-        let mut battery = NO_VESC_BATTERY_PCT;
+        let mut battery = None;
         let status = self.decode(body, out, &mut battery);
-        (status, decode_raw_pct(battery))
+        (status, decode_percent(battery))
     }
 }
 
@@ -596,7 +603,7 @@ impl<B> Link<B> {
     fn account_for_unanswered_refloat(&mut self) {
         if self.pending == Some(PendingSource::Refloat) {
             self.phase = if self.phase == PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
-                || self.phase >= PHASE_REFLOAT_IDENTIFIED_MAX_MISS
+                || self.phase == PHASE_REFLOAT_IDENTIFIED_MAX_MISS
             {
                 PHASE_VESC_FALLBACK_FULL
             } else {
@@ -633,7 +640,7 @@ impl Link {
     /// 1-byte [`ReceiveStatus`] without copying [`Telemetry`] across the ABI boundary.
     #[inline(always)]
     pub fn receive_body_into(&mut self, body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
-        let mut battery = NO_VESC_BATTERY_PCT;
+        let mut battery = None;
         let status = self.decode(body, out, &mut battery);
         if status != ReceiveStatus::Error {
             self.last_vesc_battery_pct = battery;
@@ -648,7 +655,7 @@ impl<B> Link<B> {
         &mut self,
         body: &[u8],
         out: &mut Option<Telemetry>,
-        battery: &mut u8,
+        battery: &mut EncodedPercent,
     ) -> ReceiveStatus {
         match body.first() {
             #[cfg(not(target_os = "none"))]

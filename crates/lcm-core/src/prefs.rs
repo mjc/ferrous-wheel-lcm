@@ -39,19 +39,15 @@ impl HeadlightPreset {
     /// Returns `None` when already at the requested end stop.
     #[must_use]
     pub const fn step_clamped(self, brighter: bool) -> Option<Self> {
-        let id = self.id();
-        let next = if brighter {
-            if id == 0 {
-                return None;
-            }
-            id - 1
-        } else {
-            if id >= 3 {
-                return None;
-            }
-            id + 1
-        };
-        Self::from_wire_id(next)
+        match (self, brighter) {
+            (Self::Full, true) | (Self::Dim, false) => None,
+            (Self::Full, false) => Some(Self::Bright),
+            (Self::Bright, true) => Some(Self::Full),
+            (Self::Bright, false) => Some(Self::Medium),
+            (Self::Medium, true) => Some(Self::Bright),
+            (Self::Medium, false) => Some(Self::Dim),
+            (Self::Dim, true) => Some(Self::Medium),
+        }
     }
 
     /// Return this preset's brightness.
@@ -110,7 +106,7 @@ impl DutyAlertThreshold {
     pub const fn step_clamped(self, higher: bool) -> Option<(Self, u8)> {
         let idx = self.stop_index();
         let next = if higher {
-            if idx >= 3 {
+            if idx == 3 {
                 return None;
             }
             idx + 1

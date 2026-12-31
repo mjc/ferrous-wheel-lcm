@@ -25,8 +25,10 @@ fn status_bar_with_options(
     slow_ride_battery: bool,
     pixels: &mut [[u8; 3]; BAR_PIXELS],
 ) {
-    if let Some(duty) = Display::high_duty_override(t.motion, duty_alarm_pct) {
-        Display::paint_duty_bar(duty, duty_alarm_pct, bar_intensity, pixels);
+    if let Some(threshold) = lcm_core::prefs::DutyAlertThreshold::try_new(duty_alarm_pct)
+        && let Some(duty) = Display::high_duty_override(t.motion, Some(threshold))
+    {
+        Display::paint_duty_bar(duty, threshold, bar_intensity, pixels);
         return;
     }
     if !t.pads.is_clear()
