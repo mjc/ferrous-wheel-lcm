@@ -843,7 +843,7 @@ mod target {
         tick: &MillisecondTick,
         reset_flags: ResetFlags,
     ) -> Option<u32> {
-        let mut remaining = if !reset_flags.is_cold_boot() {
+        let mut poll_budget = if !reset_flags.is_cold_boot() {
             RECOVERY_POLLS
         } else {
             0
@@ -851,7 +851,7 @@ mod target {
         if wait_button(tick, 0, HOLD_MS, RELEASE_DEBOUNCE_MS) {
             led(true);
             let _ = wait_button(tick, 0, RELEASE_WAIT_MS, RELEASE_DEBOUNCE_MS);
-            remaining = MAINTENANCE_POLLS;
+            poll_budget = MAINTENANCE_POLLS;
         }
         let initial = verify_flash_app();
         // Only refuse to boot (and power off on recovery timeout) when flash holds NO valid app.
@@ -863,8 +863,8 @@ mod target {
         }
         if (!flash::wrpr()) >> 4 == 0 {
             if boot_entry.is_none() {
-                remaining = MAINTENANCE_POLLS;
-            } else if remaining == 0 {
+                poll_budget = MAINTENANCE_POLLS;
+            } else if poll_budget == 0 {
                 return boot_entry;
             }
             led(true);
@@ -879,7 +879,8 @@ mod target {
             let work = init_work_ff(&mut storage);
             let mut ver = initial.map_or(0, |(v, _)| v.get());
 
-            // Phase 1: wait for a valid manifest page from the bridge.
+            // Phase 1: only materialize the borrowed counter when polling starts.
+            let mut remaining = poll_budget;
             loop {
                 match exchange(
                     uart,
@@ -968,8 +969,9 @@ mod target {
     #[inline(always)]
     fn lock_ports() -> bool {
         let locked_val = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
-        let mut lckr = GPIOA_BASE + GPIO_LCKR;
-        while lckr <= GPIOD_BASE + GPIO_LCKR {
+        let mut port = GPIOA_BASE;
+        while port <= GPIOD_BASE {
+            let lckr = port + GPIO_LCKR;
             #[expect(
                 unsafe_code,
                 clippy::multiple_unsafe_ops_per_block,
@@ -987,10 +989,10 @@ mod target {
             };
             // Only require confirmation on ports A and B; HK32F030M's vendor driver
             // (`GPIO_PinLockConfig`) does not guarantee `GPIOx_LCKR` lock readback on C/D.
-            if lckr < GPIOC_BASE && (r2 & locked_val) != locked_val {
+            if port < GPIOC_BASE && (r2 & locked_val) != locked_val {
                 return false;
             }
-            lckr += 0x0400;
+            port += GPIOB_BASE - GPIOA_BASE;
         }
         true
     }

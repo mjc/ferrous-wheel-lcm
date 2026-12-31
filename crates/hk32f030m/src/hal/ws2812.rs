@@ -4,7 +4,7 @@ use super::mmio::write;
 use crate::regs::{GPIO_BRR, GPIO_BSRR, Pin};
 
 #[cfg(target_arch = "arm")]
-#[inline(never)]
+#[inline]
 fn send_bits<const PORT: u32, const PIN: u8>(shifted: u32, bits: u32) {
     const _: () = assert!(GPIO_BRR - GPIO_BSRR == 16);
     let bit: u32 = 1_u32 << PIN;
@@ -122,16 +122,24 @@ pub unsafe fn fill_10_grb_masked<const PORT: u32, const PIN: u8>(
 ) {
     let bit = const { Pin::<PORT, PIN>::new().bit() };
     let brr = PORT + GPIO_BRR;
+    // Both counts are nonzero. Testing after the decrement lets Thumb-1
+    // branch on its flags without a separate comparison on each iteration.
     let mut i = 512u32;
-    while i != 0 {
+    loop {
         // SAFETY: holding WS2812 data line low for >80 us reset latch.
         unsafe { write(brr, bit) };
         i -= 1;
+        if i == 0 {
+            break;
+        }
     }
     let mut px = 10u32;
-    while px != 0 {
+    loop {
         send_bits::<PORT, PIN>(grb_hi, 24);
         px -= 1;
+        if px == 0 {
+            break;
+        }
     }
     // SAFETY: leave WS2812 line low between frames.
     unsafe { write(brr, bit) };
