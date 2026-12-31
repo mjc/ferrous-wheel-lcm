@@ -2,7 +2,7 @@
 //! original time-based patterns (zero float, zero division, zero 64-bit multiply,
 //! zero panic).
 
-use super::{Effect, scale_u8, tri_wave};
+use super::{Effect, color::gain_q8, scale_u8, tri_wave};
 
 /// Shared RGB palette for `Temper`, `Interference`, `EddyCurrent`, and `Weld`.
 const PAL: [[u8; 3]; 13] = [
@@ -78,10 +78,12 @@ fn ap(acc: u32, id: u8, s: u8) -> u32 {
     let Some(rgb) = PAL.get(usize::from(id)) else {
         return acc;
     };
+    let gain = gain_q8(s);
     let mut out = 0u32;
     let mut shift = 0u32;
     for &p in rgb {
-        let ch = (acc >> shift).to_le_bytes()[0].saturating_add(scale_u8(p, s));
+        let ch =
+            (acc >> shift).to_le_bytes()[0].saturating_add((u32::from(p) * gain).to_le_bytes()[1]);
         out |= u32::from(ch) << shift;
         shift += 8;
     }
@@ -97,13 +99,13 @@ fn dist_h(pos: u8) -> u8 {
 /// ends before wrap, so at most two sparks contribute to any frame.
 #[inline(never)]
 pub(super) fn render_weld(phase: u8, intensity: u8, pixels: &mut [[u8; 3]; super::BAR_PIXELS]) {
-    let xq = ((i32::from(phase) * 13) >> 4) - 24;
-    let mut sparks = [(0i32, 0u8); 2];
+    let xq = ((i16::from(phase) * 13) >> 4) - 24;
+    let mut sparks = [(0i16, 0u8); 2];
     let mut active = 0;
     for k in 0..7u8 {
         let age = phase.wrapping_sub(28 + k * 27);
         if age.wrapping_sub(1) < 35 {
-            let spread = (i32::from(age) * (150 + i32::from(k & 3) * 15)) >> 5;
+            let spread = (i16::from(age) * (150 + i16::from(k & 3) * 15)) >> 5;
             let yq = if (0b1001001u8 >> k) & 1 != 0 {
                 xq - spread
             } else {
@@ -118,27 +120,20 @@ pub(super) fn render_weld(phase: u8, intensity: u8, pixels: &mut [[u8; 3]; super
     }
     for (pos, pixel) in (0..super::BAR_LEN).zip(pixels.iter_mut()) {
         let iq = i32::from(pos) * 16;
-        let dq = xq - iq;
+        let dq = i32::from(xq) - iq;
         let mut acc = u32::from_le_bytes([PAL[0][0], PAL[0][1], PAL[0][2], 0]);
         acc = ap(acc, 12, scale_u8(sq(255 - c8(dq << 2)), ramp16(dq)));
         acc = ap(acc, 11, pk(-dq, 159));
         for &(yq, fade) in sparks.iter().take(active) {
-            acc = ap(acc, 2, scale_u8(pk(iq - yq, 212), fade));
+            acc = ap(acc, 2, scale_u8(pk(iq - i32::from(yq), 212), fade));
         }
-        let [r, g, b, _] = acc.to_le_bytes();
-        *pixel = [
-            scale_u8(r, intensity),
-            scale_u8(g, intensity),
-            scale_u8(b, intensity),
-        ];
+        *pixel = scale_rgb(acc, intensity);
     }
 }
 
-/// Render one pixel of a Ferrous Wheel original effect at `(pos, packed)`
-/// where `packed = [phase, unused, intensity, flip_bar]`.
+/// Render a Temper, Interference or EddyCurrent pixel.
 #[inline(never)]
-pub(super) fn original_pixel(effect: Effect, pos: u8, packed: u32) -> [u8; 3] {
-    let [phase, _, intensity, _] = packed.to_le_bytes();
+pub(super) fn original_pixel(effect: Effect, pos: u8, phase: u8, intensity: u8) -> [u8; 3] {
     let mut acc = u32::from_le_bytes([PAL[0][0], PAL[0][1], PAL[0][2], 0]);
     match effect {
         Effect::Temper => {
@@ -193,10 +188,27 @@ pub(super) fn original_pixel(effect: Effect, pos: u8, packed: u32) -> [u8; 3] {
         }
         _ => return [0; 3],
     }
-    let [r, g, b, _] = acc.to_le_bytes();
-    [
-        scale_u8(r, intensity),
-        scale_u8(g, intensity),
-        scale_u8(b, intensity),
-    ]
+    scale_rgb(acc, intensity)
+}
+
+#[inline(never)]
+fn scale_rgb(acc: u32, intensity: u8) -> [u8; 3] {
+    // Same fixed-point gain as scale_u8. Each product fits in 16 bits
+    // (255 * 256), so red and blue can share one multiply without carries.
+    let gain = gain_q8(intensity);
+    let rb = ((acc & 0x00ff_00ff) * gain).to_le_bytes();
+    let green = ((acc & 0xff00) * gain).to_le_bytes();
+    [rb[1], green[2], rb[3]]
+}
+
+#[cfg(test)]
+#[test]
+fn packed_gain_matches_independent_channel_scaling() {
+    for level in 0..=u8::MAX {
+        for x in 0..=u8::MAX {
+            let rgb = [x, x.rotate_left(3), !x];
+            let packed = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 0]);
+            assert_eq!(scale_rgb(packed, level), rgb.map(|v| scale_u8(v, level)));
+        }
+    }
 }

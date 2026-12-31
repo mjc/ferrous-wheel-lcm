@@ -3,12 +3,17 @@
 /// Number of pixels in the LCM status bar.
 pub const BAR_PIXELS: usize = 10;
 
+/// Q8 gain whose endpoints are exactly zero and one.
+#[inline(always)]
+pub(super) fn gain_q8(scale: u8) -> u32 {
+    u32::from(scale) + u32::from(scale >> 7)
+}
+
 /// Scale an 8-bit value by an 8-bit factor, preserving exact full scale.
 #[inline(never)]
 #[must_use]
 pub fn scale_u8(val: u8, scale: u8) -> u8 {
-    let factor = u16::from(scale) + u16::from(scale >> 7);
-    ((u16::from(val) * factor) >> 8).to_le_bytes()[0]
+    (u32::from(val) * gain_q8(scale)).to_le_bytes()[1]
 }
 
 /// Triangle wave spanning `0..=255` over one 256-tick period.

@@ -406,9 +406,8 @@ impl Animator {
             Effect::Wave | Effect::ComplementaryWave => Pattern::Wave,
             Effect::Weld => return originals::render_weld(phase, intensity, pixels),
             Effect::Temper | Effect::Interference | Effect::EddyCurrent => {
-                let packed = u32::from_le_bytes([phase, 0, intensity, 0]);
                 for (pos, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
-                    *pixel = originals::original_pixel(effect, pos, packed);
+                    *pixel = originals::original_pixel(effect, pos, phase, intensity);
                 }
                 return;
             }
