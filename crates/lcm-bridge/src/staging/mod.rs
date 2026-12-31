@@ -46,7 +46,7 @@ impl PageBitmap {
 
     /// Return whether a validated application page has been received.
     #[must_use]
-    pub fn contains(self, page: update::PageIndex) -> bool {
+    pub fn contains(&self, page: update::PageIndex) -> bool {
         let index = usize::from(page.as_u8());
         let mask = 1_u32 << (index & 31);
         self.bits
@@ -54,15 +54,15 @@ impl PageBitmap {
             .is_some_and(|slot| *slot & mask != 0)
     }
 
-    /// Return the count of unique pages marked in this bitmap (`0..=108`).
+    /// Return the count of unique pages marked in this bitmap (`0..=112`).
     #[must_use]
-    pub const fn count(self) -> u8 {
+    pub const fn count(&self) -> u8 {
         self.count
     }
 
     /// Return true only when every image page is present.
     #[must_use]
-    pub const fn is_complete(self) -> bool {
+    pub const fn is_complete(&self) -> bool {
         self.count == update::APP_PAGES_U8
     }
 }
@@ -73,7 +73,7 @@ enum Source {
     Fallback(&'static [u8; update::APP_SLOT_SIZE]),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
     Loading(PageBitmap),
@@ -90,7 +90,7 @@ enum Phase {
 pub enum ArmError {
     /// No upload is in progress.
     NotLoading,
-    /// At least one of the 108 pages is missing.
+    /// At least one of the 112 pages is missing.
     IncompletePages,
     /// CRC-16/XMODEM did not match.
     CrcMismatch,
@@ -176,7 +176,7 @@ impl StagedImage {
     /// Return the current session token only while an image can be served.
     #[must_use]
     pub const fn armed_generation(&self) -> Option<SessionGen> {
-        match self.phase {
+        match &self.phase {
             Phase::Armed { .. } => Some(self.generation),
             Phase::Idle | Phase::Loading(_) | Phase::Done(_) => None,
         }
@@ -185,7 +185,7 @@ impl StagedImage {
     /// Return the number of unique pages served in the current armed session.
     #[must_use]
     pub const fn served_count(&self) -> u8 {
-        match self.phase {
+        match &self.phase {
             Phase::Armed { served, .. } => served.count(),
             Phase::Done(_) => update::APP_PAGES_U8,
             Phase::Idle | Phase::Loading(_) => 0,
@@ -202,7 +202,7 @@ impl StagedImage {
         page: update::PageIndex,
         bytes: &[u8; PAGE_SIZE],
     ) -> Result<(), WritePageError> {
-        let Phase::Loading(mut received) = self.phase else {
+        let Phase::Loading(received) = &mut self.phase else {
             return Err(WritePageError::NotLoading);
         };
         let Some(dst) = self
@@ -215,7 +215,6 @@ impl StagedImage {
         };
         *dst = *bytes;
         received.mark(page);
-        self.phase = Phase::Loading(received);
         Ok(())
     }
 
@@ -228,7 +227,7 @@ impl StagedImage {
     /// [`ArmError::CrcMismatch`] when the image checksum differs, or
     /// [`ArmError::InvalidImage`] when the Rev 3 manifest or vectors fail verification.
     pub fn arm(&mut self, expected_crc16: u16) -> Result<(), ArmError> {
-        let Phase::Loading(received) = self.phase else {
+        let Phase::Loading(received) = &self.phase else {
             return Err(ArmError::NotLoading);
         };
         if !received.is_complete() {
@@ -280,11 +279,9 @@ impl StagedImage {
         self.phase = Phase::Idle;
     }
 
-    /// Encode a page response or record completion from an already-parsed
-    /// bootloader payload and decoded event.
-    pub fn handle_payload(
+    /// Encode a page response or record completion from an already-decoded event.
+    pub(crate) fn handle_event(
         &mut self,
-        payload: &[u8],
         event: update::Message,
         response: &mut [u8; update::RESPONSE_LEN],
     ) -> FrameStatus {
@@ -292,41 +289,57 @@ impl StagedImage {
             source,
             version: expected_version,
             served,
-        } = self.phase
+        } = &self.phase
         else {
             return FrameStatus::Ignored;
         };
-        let page = match event {
+        match event {
             update::Message::Confirm { version } => {
-                if version != expected_version || !served.is_complete() {
+                if version != *expected_version || !served.is_complete() {
                     return FrameStatus::Ignored;
                 }
-                self.phase = Phase::Done(source);
+                self.phase = Phase::Done(*source);
                 self.generation = self.generation.next();
-                return FrameStatus::Confirmed {
+                FrameStatus::Confirmed {
                     generation: self.generation,
-                };
+                }
             }
-            update::Message::Request { page, .. } => page,
-        };
-        let page_index = usize::from(page.as_u8());
-        let source_image = match source {
-            Source::Staged => &self.image,
-            Source::Fallback(image) => image,
-        };
-        let Some(source_page) = source_image.as_chunks::<PAGE_SIZE>().0.get(page_index) else {
-            return FrameStatus::Ignored;
-        };
-        let Ok(request_payload) = <&[u8; update::REQUEST_PAYLOAD_LEN]>::try_from(payload) else {
-            return FrameStatus::Ignored;
-        };
-        if !update::encode_response_into(request_payload, source_page, response) {
+            update::Message::Request {
+                page,
+                current_version,
+            } => {
+                let page_index = usize::from(page.as_u8());
+                let source_image = match *source {
+                    Source::Staged => &self.image,
+                    Source::Fallback(image) => image,
+                };
+                let Some(source_page) = source_image.as_chunks::<PAGE_SIZE>().0.get(page_index)
+                else {
+                    return FrameStatus::Ignored;
+                };
+                if !update::encode_page_response_into(page, current_version, source_page, response)
+                {
+                    return FrameStatus::Ignored;
+                }
+                FrameStatus::Response {
+                    generation: self.generation,
+                    page,
+                }
+            }
+        }
+    }
+
+    /// Validate a bootloader payload against its decoded event, then handle it.
+    pub fn handle_payload(
+        &mut self,
+        payload: &[u8],
+        event: update::Message,
+        response: &mut [u8; update::RESPONSE_LEN],
+    ) -> FrameStatus {
+        if update::decode_request_payload(payload) != Some(event) {
             return FrameStatus::Ignored;
         }
-        FrameStatus::Response {
-            generation: self.generation,
-            page,
-        }
+        self.handle_event(event, response)
     }
 
     /// Record a completed UART page write only if its session generation is still current.
@@ -338,20 +351,10 @@ impl StagedImage {
         if self.generation != generation {
             return false;
         }
-        let Phase::Armed {
-            source,
-            version,
-            mut served,
-        } = self.phase
-        else {
+        let Phase::Armed { served, .. } = &mut self.phase else {
             return false;
         };
         served.mark(page);
-        self.phase = Phase::Armed {
-            source,
-            version,
-            served,
-        };
         true
     }
 }

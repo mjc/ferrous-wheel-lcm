@@ -174,7 +174,10 @@ fn drain_with_chunks(
                 TxAction::SendPage { .. } => {
                     events.push((action, tx[..update::RESPONSE_LEN].to_vec()));
                 }
-                TxAction::Raw { len } | TxAction::SettingsRequest { len, .. } => {
+                TxAction::EnterOta => {
+                    events.push((action, update::ENTER_OTA_FRAME.to_vec()));
+                }
+                TxAction::SettingsRequest { len, .. } => {
                     events.push((action, tx[..usize::from(len.get())].to_vec()));
                 }
                 TxAction::ReplySelectiveValues | TxAction::ReplyRefloatPoll => {
@@ -505,7 +508,7 @@ proptest! {
             prop_assert_eq!(snap.op, op_code);
             prop_assert_eq!(snap.has_snapshot, has_snapshot);
             prop_assert_eq!(snap.status, last_status);
-            prop_assert_eq!(snap.snapshot, snapshot);
+            prop_assert_eq!(snap.snapshot, &snapshot);
             prop_assert_eq!(
                 session.is_in_flight(),
                 matches!(phase, SettingsPhase::Queued | SettingsPhase::WaitingReply)
@@ -569,13 +572,21 @@ proptest! {
         let action = state.process_rx_until_action(&SELECTIVE_POLL_FRAME, &mut offset, &mut tx);
         let should_emit = !reset_before_poll && !rearm_before_poll && !send_loader_req_first;
         if should_emit {
-            let TxAction::Raw { len } = action else {
+            let TxAction::EnterOta = action else {
                 return Err(TestCaseError::fail(std::format!(
-                    "expected ENTER_OTA Raw action, got {action:?}"
+                    "expected ENTER_OTA action, got {action:?}"
                 )));
             };
-            prop_assert_eq!(usize::from(len.get()), update::ENTER_OTA_FRAME.len());
-            prop_assert_eq!(&tx[..update::ENTER_OTA_FRAME.len()], &update::ENTER_OTA_FRAME);
+            prop_assert_eq!(
+                vesc_protocol::parse_short_frame(&update::ENTER_OTA_FRAME),
+                Some(&[
+                    vesc_protocol::comm::COMM_CUSTOM_APP_DATA,
+                    0xf5,
+                    b'P',
+                    b'V',
+                    0xfd,
+                ][..])
+            );
 
             // Subsequent poll must not emit a duplicate ENTER_OTA frame.
             offset = 0;

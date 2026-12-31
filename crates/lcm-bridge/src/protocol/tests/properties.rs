@@ -475,7 +475,7 @@ proptest! {
             op,
             has_snapshot,
             status,
-            snapshot,
+            snapshot: &snapshot,
         };
         let mut buf = std::vec![0xa5_u8; buf_len];
         if buf_len < SETTINGS_POLL_LEN {

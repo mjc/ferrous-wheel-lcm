@@ -36,21 +36,20 @@ wire_enum! {
 
 /// Read-only snapshot encoded into `CMD_SETTINGS_POLL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SettingsPollSnapshot {
+pub struct SettingsPollSnapshot<'a> {
     pub(crate) phase: SettingsPhase,
     pub(crate) seq: u8,
     pub(crate) op: u8,
     pub(crate) has_snapshot: bool,
     pub(crate) status: SettingsStatus,
-    pub(crate) snapshot: SettingsSnapshot,
+    pub(crate) snapshot: &'a SettingsSnapshot,
 }
 
 /// Single owner for remote settings state inside [`super::BridgeState`].
 pub(super) struct SettingsSession {
     phase: SettingsPhase,
     seq: u8,
-    op: u8,
-    value: u8,
+    action: SettingsAction,
     has_snapshot: bool,
     last_status: SettingsStatus,
     snapshot: SettingsSnapshot,
@@ -65,8 +64,7 @@ impl SettingsSession {
         vescpkg_rs::init_in_place!(Self {
             phase: SettingsPhase::Idle,
             seq: 0,
-            op: 0,
-            value: 0,
+            action: SettingsAction::Get,
             has_snapshot: false,
             last_status: SettingsStatus::Ok,
             snapshot: SettingsSnapshot::default(),
@@ -81,8 +79,7 @@ impl SettingsSession {
         Self {
             phase: SettingsPhase::Idle,
             seq: 0,
-            op: 0,
-            value: 0,
+            action: SettingsAction::Get,
             has_snapshot: false,
             last_status: SettingsStatus::Ok,
             snapshot: SettingsSnapshot {
@@ -123,9 +120,7 @@ impl SettingsSession {
 
     pub(super) fn queue(&mut self, action: SettingsAction) -> u8 {
         let seq = self.next_seq();
-        let (op, value) = action.to_raw();
-        self.op = op.id();
-        self.value = value;
+        self.action = action;
         self.phase = SettingsPhase::Queued;
         self.polls_after_tx = 0;
         self.ticks_waited = 0;
@@ -145,12 +140,11 @@ impl SettingsSession {
         if self.phase != SettingsPhase::Queued {
             return None;
         }
-        let action = SettingsAction::from_raw(self.op, self.value)?;
         let (frame, _) = out.split_first_chunk_mut::<{ settings::REQUEST_FRAME_LEN }>()?;
         if !settings::encode_request_into(
             SettingsRequest {
                 seq: self.seq,
-                action,
+                action: self.action,
             },
             frame,
         ) {
@@ -216,14 +210,14 @@ impl SettingsSession {
         true
     }
 
-    pub(super) const fn poll_snapshot(&self) -> SettingsPollSnapshot {
+    pub(super) const fn poll_snapshot(&self) -> SettingsPollSnapshot<'_> {
         SettingsPollSnapshot {
             phase: self.phase,
             seq: self.seq,
-            op: self.op,
+            op: self.action.to_raw().0.id(),
             has_snapshot: self.has_snapshot,
             status: self.last_status,
-            snapshot: self.snapshot,
+            snapshot: &self.snapshot,
         }
     }
 }

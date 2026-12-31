@@ -71,6 +71,21 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
     let generation = transfer.generation();
     let mut response = [0_u8; update::RESPONSE_LEN];
 
+    // A decoded event from a different request must not select the data page.
+    let first = request(0, 1);
+    let second = request(1, 1);
+    let event =
+        update::decode_request_payload(vesc_protocol::parse_short_frame(&second).unwrap()).unwrap();
+    assert_eq!(
+        transfer.handle_payload(
+            vesc_protocol::parse_short_frame(&first).unwrap(),
+            event,
+            &mut response
+        ),
+        FrameStatus::Ignored
+    );
+    assert_eq!(response, [0; update::RESPONSE_LEN]);
+
     // Premature CONFIRM before all pages are served must be ignored.
     assert_eq!(
         handle_frame(

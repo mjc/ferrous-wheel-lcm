@@ -76,6 +76,11 @@ impl Platform for Board {
         let len = match action {
             TxAction::None => return None,
             TxAction::SendPage { .. } => panic!("settings must not start an update"),
+            TxAction::EnterOta => {
+                let frame = &lcm_protocol::update::ENTER_OTA_FRAME;
+                rx.get_mut(..frame.len())?.copy_from_slice(frame);
+                return Some(frame.len());
+            }
             TxAction::SettingsRequest { seq, len } => {
                 if tx[2..].starts_with(&refloat_protocol::LCM_POLL_HEADER) {
                     self.displaced_probes += 1;
@@ -84,7 +89,6 @@ impl Platform for Board {
                 self.bridge.record_settings_sent(seq, len);
                 len
             }
-            TxAction::Raw { len } => usize::from(len.get()),
             TxAction::ReplySelectiveValues => {
                 let sample = vesc_protocol::telemetry::SelectiveValuesLcm::try_from_telemetry_f32(
                     0.0, 0.0, self.erpm, 60.0, 0.75, false, 0,

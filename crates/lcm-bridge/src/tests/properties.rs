@@ -234,7 +234,11 @@ proptest! {
         let before_rx_frames = before_status.rx_frames;
         let before_frame = before_status.last_frame.to_vec();
         let before_update = state.update_snapshot();
-        let before_settings = state.settings_snapshot();
+        let settings = |state: &BridgeState| {
+            let s = state.settings_snapshot();
+            (s.phase, s.seq, s.op, s.has_snapshot, s.status, *s.snapshot)
+        };
+        let before_settings = settings(&state);
 
         let mut tiny = std::vec![0xa5_u8; buf_len];
         prop_assert_eq!(handle_command(&mut state, &cmd, &mut tiny), None);
@@ -247,7 +251,7 @@ proptest! {
         prop_assert_eq!(after_status.rx_frames, before_rx_frames);
         prop_assert_eq!(after_status.last_frame, before_frame.as_slice());
         prop_assert_eq!(state.update_snapshot(), before_update);
-        prop_assert_eq!(state.settings_snapshot(), before_settings);
+        prop_assert_eq!(settings(&state), before_settings);
     }
 
     #[test]
@@ -315,8 +319,7 @@ proptest! {
         let mut offset = 0;
         let action = state.process_rx_until_action(&poll, &mut offset, &mut tx);
         if arm_ota && queue_enter_ota {
-            let is_raw = matches!(action, TxAction::Raw { .. });
-            prop_assert!(is_raw, "expected ENTER_OTA Raw action, got {action:?}");
+            prop_assert_eq!(action, TxAction::EnterOta);
         } else if settings_queued {
             let is_settings = matches!(action, TxAction::SettingsRequest { .. });
             prop_assert!(is_settings, "expected SettingsRequest action, got {action:?}");

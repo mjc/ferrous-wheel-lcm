@@ -1,12 +1,68 @@
 use super::*;
 use vescpkg_rs::pin_init::PtrPinWith;
 
+fn short_frame(payload: u8) -> [u8; 6] {
+    let mut frame = [0_u8; 6];
+    frame[0] = 0x02;
+    frame[1] = 1;
+    frame[2] = payload;
+    assert!(vesc_protocol::seal_short_frame(&mut frame));
+    frame
+}
+
+fn assert_status_frame(state: &mut BridgeState, expected: &[u8]) {
+    let mut reply = [0_u8; crate::protocol::MAX_REPLY_LEN];
+    let len =
+        crate::protocol::handle_command(state, &[crate::protocol::CMD_STATUS], &mut reply).unwrap();
+    assert_eq!(usize::from(reply[14]), expected.len());
+    assert_eq!(&reply[15..len], expected);
+}
+
+fn feed(state: &mut BridgeState, bytes: &[u8], tx: &mut [u8; MAX_TX_CHUNK]) {
+    for &byte in bytes {
+        let _ = state.push_rx_byte(byte, tx);
+    }
+}
+
 #[test]
 fn init_in_place_matches_new() {
     let pinned = std::boxed::Box::pin_with(BridgeState::init_in_place()).unwrap();
     let fresh = BridgeState::new();
     assert_eq!(pinned.status_snapshot(), fresh.status_snapshot());
     assert_eq!(pinned.update_snapshot(), fresh.update_snapshot());
+}
+
+#[test]
+fn status_keeps_last_good_frame_through_partial_corrupt_and_missing_end_resync() {
+    let mut state = BridgeState::new();
+    let mut tx = [0_u8; MAX_TX_CHUNK];
+    let first = short_frame(0x41);
+    let second = short_frame(0x52);
+    let third = short_frame(0x63);
+
+    feed(&mut state, &first, &mut tx);
+    assert_status_frame(&mut state, &first);
+
+    // A partial candidate and a complete frame with a bad CRC must leave the
+    // most recently accepted frame visible through CMD_STATUS.
+    feed(&mut state, &second[..3], &mut tx);
+    assert_status_frame(&mut state, &first);
+    let mut corrupt = second;
+    corrupt[3] ^= 0x80;
+    feed(&mut state, &corrupt[3..], &mut tx);
+    assert_status_frame(&mut state, &first);
+
+    feed(&mut state, &third, &mut tx);
+    assert_status_frame(&mut state, &third);
+
+    // The fourth candidate has no end marker. A new start marker must resync
+    // the decoder, after which the next complete frame becomes the status one.
+    feed(&mut state, &second[..second.len() - 1], &mut tx);
+    feed(&mut state, &first, &mut tx);
+    assert_status_frame(&mut state, &first);
+
+    feed(&mut state, &second, &mut tx);
+    assert_status_frame(&mut state, &second);
 }
 
 #[test]
@@ -69,3 +125,18 @@ fn armed_update_request_returns_a_144_byte_recovery_action() {
 
 #[cfg(not(target_arch = "arm"))]
 mod properties;
+
+#[test]
+fn imu_poll_counts_as_app_activity_without_requesting_a_reply() {
+    let mut state = BridgeState::new();
+    let mut tx = [0xa5; MAX_TX_CHUNK];
+    let frame = vesc_protocol::telemetry::IMU_ROLL_PITCH_REQUEST_FRAME;
+    let mut offset = 0;
+    assert_eq!(
+        state.process_rx_until_action(&frame, &mut offset, &mut tx),
+        TxAction::None
+    );
+    assert!(state.is_app_live());
+    assert_eq!(state.hello_snapshot().frame_kind, FrameKind::App);
+    assert_status_frame(&mut state, &frame);
+}

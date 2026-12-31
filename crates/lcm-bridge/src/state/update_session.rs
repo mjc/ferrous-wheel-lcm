@@ -1,12 +1,10 @@
 //! Cohesive firmware update bridge session tracker owning staging buffer,
 //! generation-bound recovery trigger, and wire status counters together.
 
-use core::num::NonZeroU8;
-
-use crate::MAX_TX_CHUNK;
 use lcm_protocol::PAGE_SIZE;
 use lcm_protocol::update::{self, Message, PageIndex};
 
+use crate::MAX_TX_CHUNK;
 use crate::protocol::{OtaState, PageStatus};
 use crate::staging::{ArmError, FrameStatus, SessionGen, StagedImage, WritePageError};
 
@@ -54,6 +52,10 @@ impl UpdateSession {
 
     pub(super) const fn is_armed(&self) -> bool {
         self.staging.armed_generation().is_some()
+    }
+
+    pub(super) const fn state(&self) -> OtaState {
+        self.state
     }
 
     pub(super) fn begin(&mut self) {
@@ -113,27 +115,16 @@ impl UpdateSession {
     }
 
     /// Consume a queued `ENTER_OTA` frame if it still matches the armed session.
-    pub(super) fn take_enter_ota_into(&mut self, ota_reply: &mut [u8; MAX_TX_CHUNK]) -> TxAction {
+    pub(super) fn take_enter_ota(&mut self) -> bool {
         let Some(enter_gen) = self.enter_gen.take() else {
-            return TxAction::None;
+            return false;
         };
-        if self.staging.armed_generation() == Some(enter_gen)
-            && let Some((dst, _)) =
-                ota_reply.split_first_chunk_mut::<{ update::ENTER_OTA_FRAME.len() }>()
-            && let Some(len) = u8::try_from(update::ENTER_OTA_FRAME.len())
-                .ok()
-                .and_then(NonZeroU8::new)
-        {
-            *dst = update::ENTER_OTA_FRAME;
-            return TxAction::Raw { len };
-        }
-        TxAction::None
+        self.staging.armed_generation() == Some(enter_gen)
     }
 
     pub(super) fn handle_rx_event(
         &mut self,
         event: Message,
-        payload: &[u8],
         ota_reply: &mut [u8; MAX_TX_CHUNK],
     ) -> TxAction {
         // Any bootloader frame proves the LCM already left the app;
@@ -154,7 +145,7 @@ impl UpdateSession {
             self.req_page = page.as_u8();
             self.req_version = current_version;
         }
-        match self.staging.handle_payload(payload, event, update_reply) {
+        match self.staging.handle_event(event, update_reply) {
             FrameStatus::Response { generation, page } => {
                 self.state = OtaState::Sending;
                 TxAction::SendPage { generation, page }

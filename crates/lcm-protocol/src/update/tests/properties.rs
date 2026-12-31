@@ -140,7 +140,11 @@ proptest! {
                 current_version: version,
             }));
             prop_assert!(encode_response_into(payload, page_bytes, &mut resp));
-            prop_assert_eq!(&resp, &response(page, version, page_bytes));
+            let expected = response(page, version, page_bytes);
+            prop_assert_eq!(&resp, &expected);
+            resp.fill(0xa5);
+            prop_assert!(encode_page_response_into(idx, version, page_bytes, &mut resp));
+            prop_assert_eq!(&resp, &expected);
         } else {
             prop_assert_eq!(decoded, None);
             prop_assert!(!encode_response_into(payload, page_bytes, &mut resp));

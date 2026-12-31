@@ -36,4 +36,7 @@ pub use layout::{
     SHIM_PAGES_U8, SHIM_SIZE, SHIM_SIZE_U32, SLOT_B_BASE, Storage,
 };
 pub use manifest::verify_app;
-pub use transfer::{InstallStep, Installer, Message, decode_request_payload, encode_response_into};
+pub use transfer::{
+    InstallStep, Installer, Message, decode_request_payload, encode_page_response_into,
+    encode_response_into,
+};

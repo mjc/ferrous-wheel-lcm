@@ -78,9 +78,14 @@ fn encode_selective_values_reply(
         snap.fault_active,
         snap.fault_wire_code,
     )?;
-    let (dst, _) =
+    let (frame, _) =
         out.split_first_chunk_mut::<{ vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN }>()?;
-    *dst = sample.encode_frame();
+    let (_, rest) = frame.split_at_mut(2);
+    let (payload, _) = rest.split_at_mut(vesc_protocol::telemetry::VALUES_SETUP_LCM_PAYLOAD_LEN);
+    payload.copy_from_slice(&sample.encode());
+    if !vesc_protocol::seal_short_frame(frame) {
+        return None;
+    }
     Some(vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN)
 }
 
@@ -132,6 +137,8 @@ const OTA_POLL_INTERVAL_MS: u16 = 2;
 /// Worker owning `HW_UART_DEV` (`USART3` on `ADV200`) at 115200 8N1.
 pub struct LcmBridgeWorker {
     uart: Option<UartSession>,
+    rx_buf: [u8; UART_RX_CHUNK_LEN],
+    tx_buf: [u8; MAX_TX_CHUNK],
     uart_retry_ticks: u8,
     last_sleep_ms: u16,
 }
@@ -180,18 +187,20 @@ impl LcmBridgeWorker {
         action: TxAction,
         tx_buf: &mut [u8; MAX_TX_CHUNK],
     ) {
-        let len = match action {
-            TxAction::SendPage { .. } => Some(update::RESPONSE_LEN),
-            TxAction::Raw { len } | TxAction::SettingsRequest { len, .. } => {
-                Some(usize::from(len.get()))
+        let bytes = match action {
+            TxAction::SendPage { .. } => tx_buf.get(..update::RESPONSE_LEN),
+            TxAction::EnterOta => Some(update::ENTER_OTA_FRAME.as_slice()),
+            TxAction::SettingsRequest { len, .. } => tx_buf.get(..usize::from(len.get())),
+            TxAction::ReplySelectiveValues => {
+                encode_selective_values_reply(fw.telemetry(), tx_buf).and_then(|n| tx_buf.get(..n))
             }
-            TxAction::ReplySelectiveValues => encode_selective_values_reply(fw.telemetry(), tx_buf),
             TxAction::ReplyRefloatPoll => {
                 encode_refloat_poll_reply(fw.telemetry(), sample_footpads(fw.gpio()), tx_buf)
+                    .and_then(|n| tx_buf.get(..n))
             }
             TxAction::None => None,
         };
-        let Some(bytes) = len.and_then(|n| tx_buf.get(..n)) else {
+        let Some(bytes) = bytes else {
             return;
         };
         let written = Self::write_all_bounded(uart, bytes);
@@ -205,7 +214,7 @@ impl LcmBridgeWorker {
             TxAction::SettingsRequest { seq, .. } => {
                 state.record_settings_sent(seq, written);
             }
-            TxAction::Raw { .. } | TxAction::ReplySelectiveValues | TxAction::ReplyRefloatPoll => {
+            TxAction::EnterOta | TxAction::ReplySelectiveValues | TxAction::ReplyRefloatPoll => {
                 state.record_tx_bytes(written);
             }
             TxAction::None => {}
@@ -232,6 +241,8 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
         });
         Some(Self {
             uart,
+            rx_buf: [0; UART_RX_CHUNK_LEN],
+            tx_buf: [0; MAX_TX_CHUNK],
             uart_retry_ticks: 0,
             last_sleep_ms: 0,
         })
@@ -270,12 +281,10 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
             return Some(UNAVAILABLE_POLL_INTERVAL);
         };
 
-        let mut rx_chunk = [0_u8; UART_RX_CHUNK_LEN];
-        let rx_n = Self::read_uart_chunk(uart, &mut rx_chunk);
-        let mut tx_buf = [0_u8; MAX_TX_CHUNK];
+        let rx_n = Self::read_uart_chunk(uart, &mut self.rx_buf);
 
         let mut rx_offset = 0_usize;
-        let rx_slice = rx_chunk.get(..rx_n).unwrap_or(&[]);
+        let rx_slice = self.rx_buf.get(..rx_n).unwrap_or(&[]);
         let mut aged = false;
         while rx_offset < rx_n {
             let action = shared.with_lock(io, |state| {
@@ -283,9 +292,9 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
                     state.advance_rx_age_ms(elapsed_ms);
                     aged = true;
                 }
-                state.process_rx_until_action(rx_slice, &mut rx_offset, &mut tx_buf)
+                state.process_rx_until_action(rx_slice, &mut rx_offset, &mut self.tx_buf)
             });
-            Self::dispatch_tx_action(uart, shared, *fw, io, action, &mut tx_buf);
+            Self::dispatch_tx_action(uart, shared, *fw, io, action, &mut self.tx_buf);
         }
 
         let ota_active = shared.with_lock(io, |state| {
@@ -602,14 +611,8 @@ mod tests {
         let mut tx = [0_u8; MAX_TX_CHUNK];
         let mut offset = 0;
         let action = state.process_rx_until_action(&poll, &mut offset, &mut tx);
-        assert!(matches!(
-            action,
-            TxAction::Raw { len } if usize::from(len.get()) == lcm_protocol::update::ENTER_OTA_FRAME.len()
-        ));
-        assert_eq!(
-            &tx[..lcm_protocol::update::ENTER_OTA_FRAME.len()],
-            &lcm_protocol::update::ENTER_OTA_FRAME
-        );
+        assert_eq!(action, TxAction::EnterOta);
+        assert_eq!(tx, [0; MAX_TX_CHUNK], "static command does not use scratch");
 
         // Re-queue ENTER_OTA, then observe a bootloader request: queued reboot must be cleared
         // so a subsequent app poll never gets a stale ENTER_OTA_FRAME.
@@ -875,7 +878,7 @@ mod tests {
         offset = 0;
         assert!(matches!(
             state.process_rx_until_action(&poll, &mut offset, &mut tx),
-            TxAction::Raw { len } if usize::from(len.get()) == update::ENTER_OTA_FRAME.len()
+            TxAction::EnterOta
         ));
     }
 

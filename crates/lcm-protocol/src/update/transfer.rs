@@ -15,12 +15,22 @@ use super::manifest::{
 use crate::ImageVersion;
 
 fn encode_control_frame(frame: &mut [u8; REQUEST_LEN], page: u8, version: u32) {
-    let mut writer = LeWriter::new(&mut frame[2..2 + REQUEST_PAYLOAD_LEN]);
+    write_control_fields(frame, page, version);
+    let _ = seal_short_frame(frame);
+}
+
+// Requests, confirmations and page replies share a wire header.
+fn write_control_fields<const N: usize>(frame: &mut [u8; N], page: u8, version: u32) {
+    const {
+        assert!(N >= DATA_OFFSET);
+        assert!(DATA_OFFSET == 2 + REQUEST_PAYLOAD_LEN);
+        assert!(REQUEST_PAYLOAD_LEN == FRAME_PREFIX.len() + 2 + size_of::<u32>());
+    }
+    let mut writer = LeWriter::new(&mut frame[2..DATA_OFFSET]);
     let _ = writer.write_bytes(&FRAME_PREFIX);
     let _ = writer.write_u8(0);
     let _ = writer.write_u8(page);
     let _ = writer.write_u32(version);
-    let _ = seal_short_frame(frame);
 }
 
 /// Result of accepting one bootloader transfer response.
@@ -282,14 +292,17 @@ pub fn encode_response_into(
     else {
         return false;
     };
-    let mut writer = LeWriter::new(&mut out[2..2 + REQUEST_PAYLOAD_LEN + PAGE_SIZE]);
-    if writer.write_bytes(&FRAME_PREFIX).is_err()
-        || writer.write_u8(0).is_err()
-        || writer.write_u8(page.as_u8()).is_err()
-        || writer.write_u32(current_version).is_err()
-        || writer.write_bytes(page_bytes).is_err()
-    {
-        return false;
-    }
+    encode_page_response_into(page, current_version, page_bytes, out)
+}
+
+/// Encode one bootloader page response from already-decoded request fields.
+pub fn encode_page_response_into(
+    page: PageIndex,
+    current_version: u32,
+    page_bytes: &[u8; PAGE_SIZE],
+    out: &mut [u8; RESPONSE_LEN],
+) -> bool {
+    write_control_fields(out, page.as_u8(), current_version);
+    out[DATA_OFFSET..DATA_OFFSET + PAGE_SIZE].copy_from_slice(page_bytes);
     seal_short_frame(out)
 }

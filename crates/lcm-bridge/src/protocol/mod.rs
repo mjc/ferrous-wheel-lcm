@@ -335,7 +335,7 @@ fn encode_settings_ack(dst: &mut [u8; SETTINGS_ACK_LEN], cmd: u8, status: u8, se
     SETTINGS_ACK_LEN
 }
 
-fn encode_settings_poll(reply: &mut [u8], poll: SettingsPollSnapshot) -> Option<usize> {
+fn encode_settings_poll(reply: &mut [u8], poll: SettingsPollSnapshot<'_>) -> Option<usize> {
     let (dst, _) = reply.split_first_chunk_mut::<SETTINGS_POLL_LEN>()?;
     let snap = poll.snapshot;
     let mut writer = LeWriter::new(dst);

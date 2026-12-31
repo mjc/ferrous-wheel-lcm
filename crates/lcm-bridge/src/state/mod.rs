@@ -8,7 +8,7 @@ mod update_session;
 use core::num::NonZeroU8;
 
 use lcm_protocol::settings::{self, SettingsAction};
-use vesc_protocol::ShortFrameDecoder;
+use lcm_protocol::update::Message as UpdateMessage;
 
 pub use self::settings_session::SettingsPollSnapshot;
 use self::settings_session::SettingsSession;
@@ -19,42 +19,52 @@ use crate::protocol::{
 };
 use crate::staging::{ArmError, SessionGen};
 
-/// Most recently captured valid short VESC frame seen on the LCM UART.
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+/// One buffer holds the last verified frame for status while the other receives.
 struct CapturedFrame {
-    bytes: [u8; MAX_CAPTURED_FRAME],
-    len: u8,
+    buffers: [[u8; MAX_CAPTURED_FRAME]; 2],
+    used: usize,
+    receiving: bool,
+    last_len: u8,
 }
 
 impl CapturedFrame {
-    #[cfg(test)]
-    const fn new() -> Self {
-        Self {
-            bytes: [0; MAX_CAPTURED_FRAME],
-            len: 0,
-        }
-    }
-
     fn init_in_place() -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(Self {
-            bytes: vescpkg_rs::init_zeroed_bytes(),
-            len: 0,
+            buffers: vescpkg_rs::pin_init::zeroed(),
+            used: 0,
+            receiving: false,
+            last_len: 0,
         })
     }
 
-    fn record(&mut self, frame: &[u8]) -> bool {
-        let (Some(dst), Ok(len_u8)) =
-            (self.bytes.get_mut(..frame.len()), u8::try_from(frame.len()))
-        else {
-            return false;
+    #[cfg(test)]
+    const fn new() -> Self {
+        Self {
+            buffers: [[0; MAX_CAPTURED_FRAME]; 2],
+            used: 0,
+            receiving: false,
+            last_len: 0,
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> Option<&[u8]> {
+        let buf = self.buffers.get_mut(usize::from(self.receiving))?;
+        // The SDK resets progress on completion and resynchronizes on a lost delimiter.
+        let len = vesc_protocol::push_short_frame_byte(buf, &mut self.used, byte, true).ok()??;
+        self.last_len = u8::try_from(len).ok()?;
+        self.receiving = !self.receiving;
+        // CRC and delimiters were checked above. Return only the payload.
+        let [_, _, payload @ .., _, _, _] = buf.get(..len)? else {
+            return None;
         };
-        dst.copy_from_slice(frame);
-        self.len = len_u8;
-        true
+        Some(payload)
     }
 
     fn as_slice(&self) -> &[u8] {
-        self.bytes.get(..usize::from(self.len)).unwrap_or(&[])
+        self.buffers
+            .get(usize::from(!self.receiving))
+            .and_then(|bytes| bytes.get(..usize::from(self.last_len)))
+            .unwrap_or(&[])
     }
 }
 
@@ -67,9 +77,7 @@ pub enum TxAction {
         generation: SessionGen,
         page: lcm_protocol::update::PageIndex,
     },
-    Raw {
-        len: NonZeroU8,
-    },
+    EnterOta,
     SettingsRequest {
         seq: u8,
         len: NonZeroU8,
@@ -115,8 +123,7 @@ pub struct BridgeState {
     rx_frames: u32,
     ms_since_frame_rx: u16,
     last_frame_kind: FrameKind,
-    last_frame: CapturedFrame,
-    parser: ShortFrameDecoder<MAX_CAPTURED_FRAME>,
+    capture: CapturedFrame,
     update: UpdateSession,
     settings: SettingsSession,
 }
@@ -140,8 +147,7 @@ impl BridgeState {
             rx_frames: 0,
             ms_since_frame_rx: u16::MAX,
             last_frame_kind: FrameKind::None,
-            last_frame: CapturedFrame::init_in_place(),
-            parser: ShortFrameDecoder::new(),
+            capture: CapturedFrame::init_in_place(),
             update: UpdateSession::init_in_place(),
             settings: SettingsSession::init_in_place(),
         })
@@ -158,8 +164,7 @@ impl BridgeState {
             rx_frames: 0,
             ms_since_frame_rx: u16::MAX,
             last_frame_kind: FrameKind::None,
-            last_frame: CapturedFrame::new(),
-            parser: ShortFrameDecoder::new(),
+            capture: CapturedFrame::new(),
             update: UpdateSession::new(),
             settings: SettingsSession::new(),
         }
@@ -167,57 +172,37 @@ impl BridgeState {
 
     fn push_rx_byte_deferred(&mut self, byte: u8, ota_reply: &mut [u8; MAX_TX_CHUNK]) -> TxAction {
         self.rx_bytes = self.rx_bytes.wrapping_add(1);
-        let Ok(Some(frame)) = self.parser.push(byte) else {
+        let Some(payload) = self.capture.push(byte) else {
             return TxAction::None;
         };
         self.rx_frames = self.rx_frames.wrapping_add(1);
-        if !self.last_frame.record(frame) {
-            self.last_frame_kind = FrameKind::None;
-            self.ms_since_frame_rx = 0;
-            return TxAction::None;
-        }
-        // Parse the recorded copy so `self.parser`'s mutable borrow ends before
-        // accessing `self.update` and `self.settings` below.
-        let Some(payload) = vesc_protocol::parse_short_frame(self.last_frame.as_slice()) else {
-            self.last_frame_kind = FrameKind::None;
-            self.ms_since_frame_rx = 0;
-            return TxAction::None;
-        };
-        self.last_frame_kind = classify_frame_kind(payload);
         self.ms_since_frame_rx = 0;
-        // The app drains RX before every request, then listens for just 30 ms.
-        // Answer the next CRC-checked GET_VALUES or Refloat poll in this tick.
-        if let Some(poll) = classify_app_poll(payload) {
-            let enter = self.update.take_enter_ota_into(ota_reply);
-            if let TxAction::Raw { .. } = enter {
-                return enter;
-            }
-            if !self.is_update_busy() {
-                if let Some((seq, len)) = self.settings.take_tx_into(ota_reply) {
-                    return TxAction::SettingsRequest { seq, len };
+        let decoded = classify_payload(payload);
+        self.last_frame_kind = decoded.frame_kind();
+        match decoded {
+            DecodedPayload::AppPoll(poll) => {
+                if self.update.take_enter_ota() {
+                    return TxAction::EnterOta;
                 }
-                self.settings.note_app_poll();
-            }
-            match poll {
-                AppPoll::SelectiveValues
-                    if payload == vesc_protocol::telemetry::VALUES_SETUP_LCM_REQUEST =>
-                {
-                    return TxAction::ReplySelectiveValues;
+                if !self.is_update_busy() {
+                    if let Some((seq, len)) = self.settings.take_tx_into(ota_reply) {
+                        return TxAction::SettingsRequest { seq, len };
+                    }
+                    self.settings.note_app_poll();
                 }
-                AppPoll::Refloat => return TxAction::ReplyRefloatPoll,
-                AppPoll::LegacyValues | AppPoll::SelectiveValues => {}
+                match poll {
+                    AppPoll::SelectiveValues => TxAction::ReplySelectiveValues,
+                    AppPoll::Refloat => TxAction::ReplyRefloatPoll,
+                    AppPoll::Other => TxAction::None,
+                }
             }
+            DecodedPayload::SettingsResponse(response) => {
+                let _ = self.settings.handle_response(response);
+                TxAction::ReplySelectiveValues
+            }
+            DecodedPayload::Update(event) => self.update.handle_rx_event(event, ota_reply),
+            DecodedPayload::ImuPoll | DecodedPayload::Other => TxAction::None,
         }
-        if let Some(response) = settings::decode_response_payload(payload) {
-            let _ = self.settings.handle_response(response);
-            return TxAction::ReplySelectiveValues;
-        }
-        if let Some(update_event) = lcm_protocol::update::decode_request_payload(payload) {
-            return self
-                .update
-                .handle_rx_event(update_event, payload, ota_reply);
-        }
-        TxAction::None
     }
 
     /// Record one received byte from the LCM UART. Returns an immediate OTA
@@ -230,7 +215,7 @@ impl BridgeState {
                 true
             }
             TxAction::None
-            | TxAction::Raw { .. }
+            | TxAction::EnterOta
             | TxAction::SettingsRequest { .. }
             | TxAction::ReplySelectiveValues
             | TxAction::ReplyRefloatPoll => false,
@@ -254,7 +239,7 @@ impl BridgeState {
             match action {
                 TxAction::None => {}
                 TxAction::SendPage { .. }
-                | TxAction::Raw { .. }
+                | TxAction::EnterOta
                 | TxAction::SettingsRequest { .. }
                 | TxAction::ReplySelectiveValues
                 | TxAction::ReplyRefloatPoll => return action,
@@ -324,7 +309,7 @@ impl BridgeState {
     }
 
     pub(crate) const fn is_update_busy(&self) -> bool {
-        match self.update.snapshot().state {
+        match self.update.state() {
             OtaState::Loading | OtaState::Armed | OtaState::Sending => true,
             OtaState::Idle | OtaState::Done | OtaState::Error => false,
         }
@@ -365,7 +350,7 @@ impl BridgeState {
             && self.ms_since_frame_rx < LIVE_FRAME_MAX_AGE_MS
     }
 
-    pub(crate) const fn settings_snapshot(&self) -> SettingsPollSnapshot {
+    pub(crate) const fn settings_snapshot(&self) -> SettingsPollSnapshot<'_> {
         self.settings.poll_snapshot()
     }
 
@@ -379,7 +364,7 @@ impl BridgeState {
             rx_bytes: self.rx_bytes,
             tx_bytes: self.tx_bytes,
             rx_frames: self.rx_frames,
-            last_frame: self.last_frame.as_slice(),
+            last_frame: self.capture.as_slice(),
         }
     }
 
@@ -389,26 +374,47 @@ impl BridgeState {
             rx_frames: self.rx_frames,
             rx_age_ms: self.ms_since_frame_rx,
             frame_kind: self.last_frame_kind,
-            ota_state: self.update.snapshot().state,
+            ota_state: self.update.state(),
         }
     }
 }
 
-fn classify_frame_kind(payload: &[u8]) -> FrameKind {
-    if lcm_protocol::update::decode_request_payload(payload).is_some() {
-        return FrameKind::Loader;
+enum DecodedPayload {
+    AppPoll(AppPoll),
+    SettingsResponse(lcm_protocol::settings::SettingsResponse),
+    Update(UpdateMessage),
+    ImuPoll,
+    Other,
+}
+
+impl DecodedPayload {
+    const fn frame_kind(&self) -> FrameKind {
+        match self {
+            Self::Update(_) => FrameKind::Loader,
+            Self::AppPoll(_) | Self::ImuPoll | Self::SettingsResponse(_) => FrameKind::App,
+            Self::Other => FrameKind::None,
+        }
     }
-    if classify_app_poll(payload).is_some()
-        || settings::decode_response_payload(payload).is_some()
-        || (payload.len() == 3 && payload.first() == Some(&65))
-    {
-        return FrameKind::App;
+}
+
+fn classify_payload(payload: &[u8]) -> DecodedPayload {
+    if let Some(event) = lcm_protocol::update::decode_request_payload(payload) {
+        return DecodedPayload::Update(event);
     }
-    FrameKind::None
+    if let Some(poll) = classify_app_poll(payload) {
+        return DecodedPayload::AppPoll(poll);
+    }
+    if let Some(response) = settings::decode_response_payload(payload) {
+        return DecodedPayload::SettingsResponse(response);
+    }
+    if let [vesc_protocol::comm::COMM_GET_IMU_DATA, _, _] = payload {
+        return DecodedPayload::ImuPoll;
+    }
+    DecodedPayload::Other
 }
 
 enum AppPoll {
-    LegacyValues,
+    Other,
     SelectiveValues,
     Refloat,
 }
@@ -420,14 +426,20 @@ fn classify_app_poll(payload: &[u8]) -> Option<AppPoll> {
         return Some(AppPoll::Refloat);
     }
     match payload {
-        [vesc_protocol::comm::COMM_GET_VALUES] => Some(AppPoll::LegacyValues),
+        [vesc_protocol::comm::COMM_GET_VALUES] => Some(AppPoll::Other),
         [
             vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE,
             _,
             _,
             _,
             _,
-        ] => Some(AppPoll::SelectiveValues),
+        ] => Some(
+            if payload == vesc_protocol::telemetry::VALUES_SETUP_LCM_REQUEST {
+                AppPoll::SelectiveValues
+            } else {
+                AppPoll::Other
+            },
+        ),
         _ => None,
     }
 }
