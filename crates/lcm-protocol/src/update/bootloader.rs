@@ -7,7 +7,7 @@
 use hk32f030m::PAGE_SIZE;
 use vesc_protocol::{LeReader, LeWriter};
 
-use super::layout::{BL_BASE, BL_HEADER_LEN, BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC};
+use super::layout::{BL_HEADER_LEN, BL_SIZE, BL_SLOT_B_MAGIC};
 
 /// Byte offset of the little-endian FNV-1a 32-bit checksum inside the 16-byte header.
 pub const BL_FNV_OFFSET: usize = 12;
@@ -170,14 +170,6 @@ pub fn seal_bl_image(
     hdr.fnv32 = hash;
     image[..BL_HEADER_LEN].copy_from_slice(&hdr.encode());
     Some(hdr)
-}
-
-/// Read the active Slot A `bl_version` from flash (returns `None` if Slot A is invalid).
-#[must_use]
-pub fn read_slot_a_version(slot_a: &[u8; BL_SIZE]) -> Option<u8> {
-    let _ = verify_bl_slot(slot_a, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)?;
-    let hdr_bytes: &[u8; BL_HEADER_LEN] = slot_a.get(..BL_HEADER_LEN)?.try_into().ok()?;
-    Some(BlHeader::parse(hdr_bytes)?.bl_version)
 }
 
 /// Helper to check whether a `PVAPP004` body slice is a Slot B (`FWB2`) updater image.

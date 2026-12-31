@@ -55,12 +55,6 @@ impl<P, const ACTIVE_HIGH: bool> Signal<P, ACTIVE_HIGH> {
     pub const fn inner(&self) -> &P {
         &self.0
     }
-
-    /// Mutably borrow the wrapped raw pin.
-    #[must_use]
-    pub const fn inner_mut(&mut self) -> &mut P {
-        &mut self.0
-    }
 }
 
 impl<P: InputPin<Error = Infallible>, const ACTIVE_HIGH: bool> ActiveInput

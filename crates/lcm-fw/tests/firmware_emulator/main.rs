@@ -3,6 +3,12 @@
 //! and torn-update checks.
 #![cfg(not(target_os = "none"))]
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "integration test harness"
+)]
 
 use std::{
     collections::{HashMap, VecDeque},

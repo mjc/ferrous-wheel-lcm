@@ -1,5 +1,10 @@
 //! End-to-end CLI integration tests for the compiled `lcm-flash` binary.
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test harness"
+)]
 
 use lcm_flash::{chip, firmware::update::MARKER_LEN, programmer};
 use lcm_protocol::update::{APP_BASE, APP_MARKER};

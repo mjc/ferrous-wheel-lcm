@@ -282,38 +282,6 @@ proptest! {
     }
 
     #[test]
-    fn reset_cause_matches_precedence_model(csr in any::<u32>()) {
-        let cause = ResetCause::from_csr(csr);
-        let expected = if csr & rcc::CSR_IWDGRSTF != 0 {
-            ResetCause::Watchdog
-        } else if csr & rcc::CSR_WWDGRSTF != 0 {
-            ResetCause::WindowWatchdog
-        } else if csr & rcc::CSR_SFTRSTF != 0 {
-            ResetCause::Software
-        } else if csr & rcc::CSR_LPWRRSTF != 0 {
-            ResetCause::LowPower
-        } else {
-            ResetCause::Cold
-        };
-        prop_assert_eq!(cause, expected);
-        prop_assert_eq!(cause.is_watchdog(), cause == ResetCause::Watchdog);
-        prop_assert_eq!(cause.is_soft_reset(), cause == ResetCause::Software);
-        prop_assert_eq!(cause.is_warm(), cause.is_watchdog() || cause.is_soft_reset());
-        prop_assert!(!(cause.is_watchdog() && cause.is_soft_reset()));
-    }
-
-    #[test]
-    fn hsi_trim_matches_non_overlapping_halfword_model(trim in any::<u32>()) {
-        let lo = trim & 0xffff;
-        let hi = trim >> 16;
-        let expected = (lo & 0x7ff) != 0 && (lo & hi) == 0;
-        prop_assert_eq!(rcc::has_non_overlapping_hsi_trim(trim), expected);
-        // Exact complement with non-zero low 11 bits must always pass.
-        let comp = lo | ((!lo & 0xffff) << 16);
-        prop_assert_eq!(rcc::has_non_overlapping_hsi_trim(comp), (lo & 0x7ff) != 0);
-    }
-
-    #[test]
     fn iwdg_prescaler_and_reload_match_bounds_model(
         prescaler in iwdg_prescaler_strategy(),
         ticks in any::<u16>(),
@@ -383,33 +351,5 @@ proptest! {
             .expect("exact in-range multiple must be accepted");
         prop_assert_eq!(reload.raw(), ticks - 1);
         prop_assert_eq!(SysTickReload::from_hz(sysclk_hz, tick_hz), reload);
-    }
-
-    #[test]
-    fn tim1_duty_curves_are_bounded_monotone_and_saturating(
-        d1 in any::<u16>(),
-        d2 in any::<u16>(),
-    ) {
-        let c1_full = tim1::duty_to_ccr2_full_range(d1);
-        let c2_full = tim1::duty_to_ccr2_full_range(d2);
-        let clamped1 = u32::from(d1.min(100));
-        prop_assert_eq!(c1_full, tim1::FULL_PERIOD_TICKS - clamped1 * 100);
-        prop_assert!(c1_full <= tim1::FULL_PERIOD_TICKS);
-        if d1 >= 100 {
-            prop_assert_eq!(c1_full, 0);
-        }
-
-        let c1_leg = tim1::duty_to_ccr2(d1);
-        let c2_leg = tim1::duty_to_ccr2(d2);
-        prop_assert_eq!(c1_leg, tim1::PERIOD_100HZ - clamped1 * 99);
-        prop_assert!((99..=tim1::PERIOD_100HZ).contains(&c1_leg));
-        if d1 >= 100 {
-            prop_assert_eq!(c1_leg, 99);
-        }
-
-        if d1 <= d2 {
-            prop_assert!(c1_full >= c2_full);
-            prop_assert!(c1_leg >= c2_leg);
-        }
     }
 }

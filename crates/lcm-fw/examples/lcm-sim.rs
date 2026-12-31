@@ -32,9 +32,7 @@ fn main() -> std::process::ExitCode {
 mod sim {
     use core::fmt::Write as _;
     use hk32f030m::EepromRegion;
-    use lcm_core::{
-        Adv2, Board, BoardProfile, Headlight, HeadlightDrive, MAX_FRAME, PintV, RefloatState,
-    };
+    use lcm_core::{Headlight, HeadlightDrive, MAX_FRAME, RefloatState};
     use lcm_fw::app::{App, AppAction, Platform};
     use refloat_protocol::{
         Decivolts, FootpadState, LCM_POLL_HEADER, LcmBrightness, LcmExtension, LcmFlags,
@@ -58,26 +56,26 @@ mod sim {
 
     /// Target board profile selected on the CLI.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum SimBoard {
+    pub enum SimBoard {
         PintV,
         Adv2,
     }
 
     /// Execution mode selected on the CLI.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum SimMode {
+    pub enum SimMode {
         Demo,
         Interactive,
     }
 
     /// Parsed CLI configuration.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct CliConfig {
-        pub(crate) board: SimBoard,
-        pub(crate) mode: SimMode,
-        pub(crate) delay_ms: u64,
-        pub(crate) ansi: bool,
-        pub(crate) show_help: bool,
+    pub struct CliConfig {
+        pub board: SimBoard,
+        pub mode: SimMode,
+        pub delay_ms: u64,
+        pub ansi: bool,
+        pub show_help: bool,
     }
 
     impl Default for CliConfig {
@@ -93,7 +91,7 @@ mod sim {
     }
 
     /// Parse CLI arguments without external dependencies.
-    pub(crate) fn parse_args<I, S>(args: I) -> Result<CliConfig, String>
+    pub fn parse_args<I, S>(args: I) -> Result<CliConfig, String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -152,7 +150,7 @@ mod sim {
         Ok(config)
     }
 
-    pub(crate) fn cli_usage() -> &'static str {
+    pub fn cli_usage() -> &'static str {
         "\
 Usage: lcm-sim [OPTIONS]
 
@@ -165,7 +163,7 @@ Options:
   -h, --help           Show this help text"
     }
 
-    pub(crate) fn interactive_help() -> &'static str {
+    pub fn interactive_help() -> &'static str {
         "\
 Commands:
   standby
@@ -181,20 +179,20 @@ Commands:
 
     /// Validated Refloat `COMMAND_LCM_POLL` frame parameters.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct RefloatSpec {
-        pub(crate) state: RefloatState,
-        pub(crate) pads: u8,
-        pub(crate) handtest: bool,
-        pub(crate) fault: u8,
-        pub(crate) level: u8,
-        pub(crate) erpm: i16,
-        pub(crate) input_amps: i16,
-        pub(crate) decivolts: u16,
-        pub(crate) brightness: [u8; 3],
+    pub struct RefloatSpec {
+        pub state: RefloatState,
+        pub pads: u8,
+        pub handtest: bool,
+        pub fault: u8,
+        pub level: u8,
+        pub erpm: i16,
+        pub input_amps: i16,
+        pub decivolts: u16,
+        pub brightness: [u8; 3],
     }
 
     impl RefloatSpec {
-        pub(crate) const fn parked(decivolts: u16, pads: u8, pitch: u8) -> Self {
+        pub const fn parked(decivolts: u16, pads: u8, pitch: u8) -> Self {
             Self {
                 state: RefloatState::FaultStartup,
                 pads,
@@ -208,13 +206,7 @@ Commands:
             }
         }
 
-        pub(crate) const fn riding(
-            decivolts: u16,
-            erpm: i16,
-            duty: u8,
-            dark: bool,
-            fault: u8,
-        ) -> Self {
+        pub const fn riding(decivolts: u16, erpm: i16, duty: u8, dark: bool, fault: u8) -> Self {
             Self {
                 state: if dark {
                     RefloatState::RunningUpsideDown
@@ -232,7 +224,11 @@ Commands:
             }
         }
 
-        pub(crate) fn encode_frame(self) -> [u8; 20] {
+        #[expect(
+            clippy::expect_used,
+            reason = "simulator fixture encoding asserts validated test specs"
+        )]
+        pub fn encode_frame(self) -> [u8; 20] {
             let mut frame = [0u8; 20];
             let flags = LcmFlags {
                 state: self.state,
@@ -265,15 +261,15 @@ Commands:
 
     /// Validated VESC `COMM_GET_VALUES` frame parameters.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct VescSpec {
-        pub(crate) decivolts: u16,
-        pub(crate) erpm: i32,
-        pub(crate) duty: u8,
-        pub(crate) fault: u8,
+    pub struct VescSpec {
+        pub decivolts: u16,
+        pub erpm: i32,
+        pub duty: u8,
+        pub fault: u8,
     }
 
     impl VescSpec {
-        pub(crate) fn encode_frame(self) -> [u8; VESC_VALUES_BODY_LEN + SHORT_FRAME_OVERHEAD] {
+        pub fn encode_frame(self) -> [u8; VESC_VALUES_BODY_LEN + SHORT_FRAME_OVERHEAD] {
             // `vesc_protocol::telemetry::Values` keeps `duty_permille` private with no
             // constructor, so build the 54-byte body directly with SDK command/framing helpers.
             let mut frame = [0u8; VESC_VALUES_BODY_LEN + SHORT_FRAME_OVERHEAD];
@@ -303,7 +299,7 @@ Commands:
     }
 
     /// Encode the short Refloat reply announcing the external LCM module is disabled.
-    pub(crate) fn encode_refloat_disabled_frame() -> [u8; POLL_FRAME_OVERHEAD] {
+    pub fn encode_refloat_disabled_frame() -> [u8; POLL_FRAME_OVERHEAD] {
         let mut frame = [0u8; POLL_FRAME_OVERHEAD];
         let written = encode_lcm_poll_reply_frame_into(&LcmPollReply::Disabled, &mut frame);
         debug_assert_eq!(written, Ok(frame.len()));
@@ -312,23 +308,23 @@ Commands:
 
     /// Simulated telemetry backend attached to [`SimPlatform`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum TelemetrySource {
+    pub enum TelemetrySource {
         Standby,
         Refloat(RefloatSpec),
         Vesc(VescSpec),
     }
 
     /// Host [`Platform`] implementation that speaks real short VESC/Refloat frames.
-    pub(crate) struct SimPlatform {
+    pub struct SimPlatform {
         source: TelemetrySource,
         button: bool,
         led: bool,
         buzzer: bool,
         elapsed_ms: u64,
-        pub(crate) pets: usize,
-        pub(crate) headlight: Headlight,
-        pub(crate) pixels: [[u8; 3]; PIXEL_COUNT],
-        pub(crate) last_link_note: Option<&'static str>,
+        pub pets: usize,
+        pub headlight: Headlight,
+        pub pixels: [[u8; 3]; PIXEL_COUNT],
+        pub last_link_note: Option<&'static str>,
     }
 
     impl Default for SimPlatform {
@@ -348,7 +344,7 @@ Commands:
     }
 
     impl SimPlatform {
-        pub(crate) fn set_source(&mut self, source: TelemetrySource) {
+        pub fn set_source(&mut self, source: TelemetrySource) {
             self.source = source;
         }
     }
@@ -432,18 +428,18 @@ Commands:
 
     /// Snapshot of one rendered simulation tick.
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct FrameSnapshot {
-        pub(crate) tick: usize,
-        pub(crate) pixels: [[u8; 3]; PIXEL_COUNT],
-        pub(crate) headlight: Headlight,
-        pub(crate) status_led_on: bool,
-        pub(crate) buzzer_on: bool,
-        pub(crate) button_held: bool,
-        pub(crate) label: String,
+    pub struct FrameSnapshot {
+        pub tick: usize,
+        pub pixels: [[u8; 3]; PIXEL_COUNT],
+        pub headlight: Headlight,
+        pub status_led_on: bool,
+        pub buzzer_on: bool,
+        pub button_held: bool,
+        pub label: String,
     }
 
     /// Format one simulation snapshot as ANSI truecolor or deterministic plain text.
-    pub(crate) fn format_frame(snap: &FrameSnapshot, ansi: bool) -> String {
+    pub fn format_frame(snap: &FrameSnapshot, ansi: bool) -> String {
         let mut out = String::with_capacity(if ansi { 280 } else { 180 });
         let _ = write!(out, "{:03} ", snap.tick);
 
@@ -478,7 +474,7 @@ Commands:
 
     /// One interactive command parsed from stdin.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum SimCommand {
+    pub enum SimCommand {
         Standby,
         Park {
             decivolts: u16,
@@ -542,7 +538,7 @@ Commands:
     }
 
     /// Parse one interactive line command. Returns `Ok(None)` for blank lines or comments.
-    pub(crate) fn parse_command(line: &str) -> Result<Option<SimCommand>, String> {
+    pub fn parse_command(line: &str) -> Result<Option<SimCommand>, String> {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             return Ok(None);
@@ -756,8 +752,8 @@ Commands:
     }
 
     /// Simulation runner wrapping one real universal [`App`] instance.
-    pub(crate) struct Simulator<B: BoardProfile> {
-        _board: core::marker::PhantomData<B>,
+    pub struct Simulator {
+        board: SimBoard,
         app: App,
         platform: SimPlatform,
         frame_buf: [u8; MAX_FRAME],
@@ -769,18 +765,18 @@ Commands:
 
     /// Summary returned when a simulation terminates or completes a script.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct SimSummary {
-        pub(crate) last_step: AppAction,
-        pub(crate) ticks: usize,
-        pub(crate) simulated_ms: u64,
-        pub(crate) watchdog_pets: usize,
+    pub struct SimSummary {
+        pub last_step: AppAction,
+        pub ticks: usize,
+        pub simulated_ms: u64,
+        pub watchdog_pets: usize,
     }
 
-    impl<B: BoardProfile> Simulator<B> {
-        pub(crate) fn new(ansi: bool, delay_ms: u64) -> Self {
+    impl Simulator {
+        pub fn new(board: SimBoard, ansi: bool, delay_ms: u64) -> Self {
             let mut platform = SimPlatform::default();
             Self {
-                _board: core::marker::PhantomData,
+                board,
                 app: App::new(&mut platform),
                 platform,
                 frame_buf: [0u8; MAX_FRAME],
@@ -791,16 +787,16 @@ Commands:
             }
         }
 
-        pub(crate) fn set_scenario(&mut self, source: TelemetrySource, label: String) {
+        pub fn set_scenario(&mut self, source: TelemetrySource, label: String) {
             self.platform.set_source(source);
             self.label = label;
         }
 
-        pub(crate) fn set_button_held(&mut self, held: bool) {
+        pub fn set_button_held(&mut self, held: bool) {
             self.platform.button = held;
         }
 
-        pub(crate) fn tick_once(&mut self, override_label: Option<&str>) -> (AppAction, String) {
+        pub fn tick_once(&mut self, override_label: Option<&str>) -> (AppAction, String) {
             let step = self.app.step(&mut self.platform, &mut self.frame_buf);
             self.tick = self.tick.saturating_add(1);
 
@@ -830,7 +826,7 @@ Commands:
             (step, rendered)
         }
 
-        pub(crate) fn summary(&self, last_step: AppAction) -> SimSummary {
+        pub fn summary(&self, last_step: AppAction) -> SimSummary {
             SimSummary {
                 last_step,
                 ticks: self.tick,
@@ -840,18 +836,16 @@ Commands:
         }
     }
 
-    const fn nominal_pack_dv(board: Board) -> u16 {
+    const fn nominal_pack_dv(board: SimBoard) -> u16 {
         match board {
-            Board::PintV | Board::Xrv => 610,
-            Board::Gtv => 740,
-            Board::AdvP42a | Board::AdvDg40 | Board::Adv2 => 820,
-            Board::Atom => 900,
+            SimBoard::PintV => 610,
+            SimBoard::Adv2 => 820,
         }
     }
 
-    fn battery_sweep_points(board: Board) -> &'static [(u16, u8)] {
+    fn battery_sweep_points(board: SimBoard) -> &'static [(u16, u8)] {
         match board {
-            Board::PintV | Board::Xrv => &[
+            SimBoard::PintV => &[
                 (625, 100),
                 (598, 88),
                 (578, 72),
@@ -861,17 +855,7 @@ Commands:
                 (498, 11),
                 (465, 4),
             ],
-            Board::Gtv => &[
-                (750, 100),
-                (715, 86),
-                (690, 68),
-                (665, 48),
-                (640, 28),
-                (620, 15),
-                (605, 8),
-                (585, 3),
-            ],
-            Board::AdvP42a | Board::AdvDg40 | Board::Adv2 => &[
+            SimBoard::Adv2 => &[
                 (835, 100),
                 (802, 85),
                 (772, 66),
@@ -881,21 +865,11 @@ Commands:
                 (655, 7),
                 (615, 3),
             ],
-            Board::Atom => &[
-                (920, 100),
-                (885, 85),
-                (850, 66),
-                (815, 46),
-                (780, 25),
-                (745, 13),
-                (710, 7),
-                (650, 3),
-            ],
         }
     }
 
-    fn run_step_emit<B: BoardProfile, W: Write>(
-        sim: &mut Simulator<B>,
+    fn run_step_emit<W: Write>(
+        sim: &mut Simulator,
         out: &mut W,
         override_label: Option<&str>,
     ) -> io::Result<AppAction> {
@@ -906,11 +880,8 @@ Commands:
     }
 
     /// Run the scripted demo tour across all major LCM states, ending in guarded shutdown.
-    pub(crate) fn run_demo<B: BoardProfile, W: Write>(
-        sim: &mut Simulator<B>,
-        out: &mut W,
-    ) -> io::Result<SimSummary> {
-        let board = B::BOARD;
+    pub fn run_demo<W: Write>(sim: &mut Simulator, out: &mut W) -> io::Result<SimSummary> {
+        let board = sim.board;
         let full_dv = nominal_pack_dv(board);
 
         writeln!(
@@ -1086,13 +1057,13 @@ Commands:
     }
 
     /// Run an interactive command loop reading line commands from `input`.
-    pub(crate) fn run_interactive<B: BoardProfile, R: BufRead, W: Write>(
-        sim: &mut Simulator<B>,
+    pub fn run_interactive<R: BufRead, W: Write>(
+        sim: &mut Simulator,
         input: R,
         out: &mut W,
         prompt: bool,
     ) -> io::Result<SimSummary> {
-        let board = B::BOARD;
+        let board = sim.board;
         writeln!(
             out,
             "=== lcm-sim interactive | board={board:?} | {} (type 'help') ===",
@@ -1226,8 +1197,8 @@ Commands:
         Ok(summary)
     }
 
-    fn execute<B: BoardProfile>(config: CliConfig) -> io::Result<SimSummary> {
-        let mut sim = Simulator::<B>::new(config.ansi, config.delay_ms);
+    fn execute(config: CliConfig) -> io::Result<SimSummary> {
+        let mut sim = Simulator::new(config.board, config.ansi, config.delay_ms);
         let stdout = io::stdout();
         let mut out = stdout.lock();
         match config.mode {
@@ -1240,7 +1211,7 @@ Commands:
         }
     }
 
-    pub(crate) fn entry() -> ExitCode {
+    pub fn entry() -> ExitCode {
         let config = match parse_args(std::env::args().skip(1)) {
             Ok(cfg) => cfg,
             Err(err) => {
@@ -1252,10 +1223,7 @@ Commands:
             println!("{}", cli_usage());
             return ExitCode::SUCCESS;
         }
-        let result = match config.board {
-            SimBoard::PintV => execute::<PintV>(config),
-            SimBoard::Adv2 => execute::<Adv2>(config),
-        };
+        let result = execute(config);
         match result {
             Ok(_) => ExitCode::SUCCESS,
             Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
@@ -1273,7 +1241,7 @@ mod tests {
         CliConfig, FrameSnapshot, RefloatSpec, SimBoard, SimCommand, SimMode, Simulator, VescSpec,
         format_frame, parse_args, parse_command, run_demo, run_interactive,
     };
-    use lcm_core::{Adv2, Headlight, PintV};
+    use lcm_core::Headlight;
     use lcm_fw::app::AppAction;
     use std::io::Cursor;
 
@@ -1421,12 +1389,26 @@ mod tests {
 
     #[test]
     fn encoded_frames_decode_via_lcm_core() {
+        let mut link = lcm_core::Link::default();
+        let mut out = None;
+
+        let _ = link.request_universal();
         let parked = RefloatSpec::parked(600, 0b10, 0).encode_frame();
-        assert!(lcm_core::decode(&parked).is_ok());
+        let body = vesc_protocol::parse_short_frame(&parked).expect("valid parked frame");
+        assert_eq!(
+            link.receive_body_into(body, &mut out),
+            lcm_core::ReceiveStatus::Sample
+        );
 
+        let _ = link.request_universal();
         let riding = RefloatSpec::riding(590, -1200, 92, true, 3).encode_frame();
-        assert!(lcm_core::decode(&riding).is_ok());
+        let body = vesc_protocol::parse_short_frame(&riding).expect("valid riding frame");
+        assert_eq!(
+            link.receive_body_into(body, &mut out),
+            lcm_core::ReceiveStatus::Sample
+        );
 
+        link.expect_settings_telemetry();
         let vesc = VescSpec {
             decivolts: 580,
             erpm: 1500,
@@ -1434,20 +1416,24 @@ mod tests {
             fault: 0,
         }
         .encode_frame();
-        assert!(lcm_core::decode(&vesc).is_ok());
+        let body = vesc_protocol::parse_short_frame(&vesc).expect("valid vesc frame");
+        assert_eq!(
+            link.receive_body_into(body, &mut out),
+            lcm_core::ReceiveStatus::Sample
+        );
     }
 
     #[test]
     fn demo_runs_to_guarded_shutdown_for_pintv_and_adv2() {
         for (name, res) in [
             ("pintv", {
-                let mut sim = Simulator::<PintV>::new(false, 0);
+                let mut sim = Simulator::new(SimBoard::PintV, false, 0);
                 let mut buf = Vec::new();
                 let summary = run_demo(&mut sim, &mut buf).expect("pintv demo");
                 (summary, String::from_utf8(buf).expect("utf8"))
             }),
             ("adv2", {
-                let mut sim = Simulator::<Adv2>::new(false, 0);
+                let mut sim = Simulator::new(SimBoard::Adv2, false, 0);
                 let mut buf = Vec::new();
                 let summary = run_demo(&mut sim, &mut buf).expect("adv2 demo");
                 (summary, String::from_utf8(buf).expect("utf8"))
@@ -1490,7 +1476,7 @@ park v=600 pads=0 pitch=0
 click
 hold 35
 ";
-        let mut sim = Simulator::<PintV>::new(false, 0);
+        let mut sim = Simulator::new(SimBoard::PintV, false, 0);
         let mut buf = Vec::new();
         let summary = run_interactive(&mut sim, Cursor::new(script), &mut buf, false)
             .expect("interactive session");
@@ -1504,7 +1490,7 @@ hold 35
 
         // Exercise VESC fallback path cleanly (2% per fader step reaches 100% in 50 steps).
         let vesc_script = "vesc v=600 erpm=1500 duty=45\nstep 52\nquit\n";
-        let mut vesc_sim = Simulator::<PintV>::new(false, 0);
+        let mut vesc_sim = Simulator::new(SimBoard::PintV, false, 0);
         let mut vesc_buf = Vec::new();
         let vesc_summary = run_interactive(
             &mut vesc_sim,

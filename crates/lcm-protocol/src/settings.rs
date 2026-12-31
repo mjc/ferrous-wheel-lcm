@@ -8,9 +8,7 @@
 //!     headlight_preset, headlight_brightness, idle_effect, ride_effect, duty_alert_pct,
 //!     personal_color_hue]`
 
-use vesc_protocol::{
-    LeReader, LeWriter, comm::COMM_CUSTOM_APP_DATA, parse_short_frame, seal_short_frame, wire_enum,
-};
+use vesc_protocol::{LeReader, LeWriter, comm::COMM_CUSTOM_APP_DATA, seal_short_frame, wire_enum};
 
 /// Wire prefix distinguishing settings frames from bootloader (`0x03`) and `ENTER_OTA` (`0xfd`).
 pub const FRAME_PREFIX: [u8; 5] = [COMM_CUSTOM_APP_DATA, 0xf5, b'P', b'V', 0xfc];
@@ -381,12 +379,6 @@ pub fn decode_request_payload(payload: &[u8]) -> Option<SettingsRequest> {
     }
 }
 
-/// Decode a complete short-framed settings request.
-#[must_use]
-pub fn decode_request_frame(frame: &[u8]) -> Option<SettingsRequest> {
-    decode_request_payload(parse_short_frame(frame)?)
-}
-
 /// Encode a settings response whose snapshot fields were already validated by
 /// the caller's typed representation (e.g. `lcm_core::prefs::Preferences`).
 ///
@@ -475,6 +467,7 @@ pub fn decode_response_payload(payload: &[u8]) -> Option<SettingsResponse> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vesc_protocol::parse_short_frame;
 
     #[test]
     fn golden_response_with_custom_duty_alarm_roundtrips() {

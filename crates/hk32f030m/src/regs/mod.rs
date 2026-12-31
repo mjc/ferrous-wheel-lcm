@@ -33,6 +33,5 @@ pub use periph::{
     iwdg, tim1, usart1,
 };
 pub use rcc_regs::{
-    AhbClocks, Apb2Clocks, IOMUX_BASE, IOMUX_END, RCC_BASE, RCC_END, ResetCause, SYSCFG_BASE,
-    SYSCFG_END, rcc,
+    AhbClocks, Apb2Clocks, IOMUX_BASE, IOMUX_END, RCC_BASE, RCC_END, SYSCFG_BASE, SYSCFG_END, rcc,
 };

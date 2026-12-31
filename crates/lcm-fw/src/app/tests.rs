@@ -1,7 +1,7 @@
 extern crate std;
 
 use super::eeprom_prefs::MAX_WRITE_ATTEMPTS;
-use super::lighting::scale_percent;
+use super::lighting::scale_pct_to_u8 as scale_percent;
 use super::trackers::IMU_STALE_MISSES;
 use super::*;
 use crate::menu::SettingSlot;
@@ -16,6 +16,28 @@ use refloat_protocol::{
 };
 use std::vec::Vec;
 use vesc_protocol::{SHORT_FRAME_OVERHEAD, seal_short_frame};
+fn status_bar_with_options(
+    percent: Percent,
+    t: &Telemetry,
+    bar_intensity: u8,
+    duty_alarm_pct: u8,
+    pad_color_rgb: Option<[u8; 3]>,
+    slow_ride_battery: bool,
+    pixels: &mut [[u8; 3]; BAR_PIXELS],
+) {
+    if let Some(duty) = Display::high_duty_override(t.motion, duty_alarm_pct) {
+        Display::paint_duty_bar(duty, duty_alarm_pct, bar_intensity, pixels);
+        return;
+    }
+    if !t.pads.is_clear()
+        && let Some(scale) = Display::footpad_fade_scale(t.motion, t.erpm)
+        && Display::paint_footpad_bar(t, scale, bar_intensity, pad_color_rgb, pixels)
+    {
+        return;
+    }
+    Display::paint_battery_bar(percent, t, bar_intensity, slow_ride_battery, pixels);
+}
+
 #[derive(Default)]
 struct Mock {
     reply: Option<[u8; 24]>,

@@ -794,7 +794,7 @@ fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_re
     let mut app = App::new(&mut p);
     let mut rx = [0; lcm_core::MAX_FRAME];
 
-    // Before PD2 is ever seen >= 3.0 V, a low PD2 (e.g. PintV unplugged) must NOT trigger charging.
+    // Before PD2 is ever seen >= 2.5 V, a low PD2 (e.g. PintV unplugged) must NOT trigger charging.
     app.observe_adc(AdcState {
         footpads: FootpadState::None,
         pd2_high: false,
@@ -806,7 +806,7 @@ fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_re
         super::super::trackers::ChargeState::None
     );
 
-    // Seeing PD2 >= 3.0 V physically proves an ADV2 active-low pull-up and persists it.
+    // Seeing PD2 >= 2.5 V physically proves an ADV2 active-low pull-up and persists it.
     app.observe_adc(AdcState {
         footpads: FootpadState::None,
         pd2_high: true,
@@ -824,7 +824,7 @@ fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_re
         .reset_to_defaults(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE);
     assert!(app.store.prefs.active_low_charge_sense());
 
-    // Dropping PD2 < 3.0 V now enters Charging and reaches Full after 2,000 ms dwell.
+    // Dropping PD2 < 2.5 V now enters Charging and reaches Full after 2,000 ms dwell.
     app.observe_adc(AdcState {
         footpads: FootpadState::None,
         pd2_high: false,

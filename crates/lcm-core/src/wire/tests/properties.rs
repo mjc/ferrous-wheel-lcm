@@ -1,5 +1,4 @@
 use super::*;
-use crate::strategies::arb_board;
 extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -58,7 +57,6 @@ fn valid_refloat_body() -> [u8; 12] {
 
 #[derive(Clone, Copy, Debug)]
 enum LinkOp {
-    Request,
     RequestUniversal,
     ExpectSettings,
     DeferReprobe,
@@ -70,7 +68,6 @@ enum LinkOp {
 
 fn arb_link_op() -> impl Strategy<Value = LinkOp> {
     prop_oneof![
-        Just(LinkOp::Request),
         Just(LinkOp::RequestUniversal),
         Just(LinkOp::ExpectSettings),
         Just(LinkOp::DeferReprobe),
@@ -125,7 +122,10 @@ proptest! {
             },
             &tail,
         );
-        let (sample, pct) = decode_values_selective(&body).expect("valid selective");
+        let mut slot = None;
+        let raw_pct = decode_values_selective_into(&body, Some(&mut slot)).expect("valid selective");
+        let sample = slot.expect("sample populated");
+        let pct = decode_raw_pct(raw_pct);
         let expected_pct = (batt <= 1000)
             .then(|| Percent::try_new((batt / 10) as u8).expect("valid pct"));
         let expected_duty = (duty.unsigned_abs() / 10) as u8;
@@ -143,7 +143,15 @@ proptest! {
         prop_assert_eq!(sample.input_current.as_centiamps(), curr_in);
         prop_assert_eq!(sample.decivolts.get(), dv.cast_unsigned());
         prop_assert_eq!(sample.fault, NonZeroU8::new(fault));
-        prop_assert_eq!(decode(&seal(&body)), Ok(Reply::Sample(sample)));
+
+        let mut link = Link::default();
+        link.expect_settings_telemetry();
+        let mut via_link = None;
+        let sealed = seal(&body);
+        let body_from_frame = vesc_protocol::parse_short_frame(&sealed).expect("valid short frame");
+        prop_assert_eq!(link.receive_body_into(body_from_frame, &mut via_link), ReceiveStatus::Sample);
+        prop_assert_eq!(via_link, Some(sample));
+        prop_assert_eq!(link.last_vesc_battery_pct(), expected_pct);
     }
 
     #[test]
@@ -202,7 +210,9 @@ proptest! {
                 )
             }
         };
-        prop_assert_eq!(decode_values_selective(&body), Err(Error::Payload));
+        let mut slot = None;
+        prop_assert_eq!(decode_values_selective_into(&body, Some(&mut slot)), None);
+        prop_assert_eq!(slot, None);
         prop_assert_eq!(decode_values_selective_battery(&body), None);
     }
 
@@ -252,11 +262,9 @@ proptest! {
 
     #[test]
     fn link_state_machine_matches_reference_model(
-        board in arb_board(),
         ops in prop::collection::vec(arb_link_op(), 0..80),
     ) {
         let mut link = Link::default();
-        let mut link_into = Link::default();
         let mut pending: Option<PendingSource> = None;
         let mut phase = PHASE_REFLOAT_UNIDENTIFIED;
         let mut last_pct: Option<Percent> = None;
@@ -276,7 +284,7 @@ proptest! {
 
         for op in ops {
             match op {
-                LinkOp::Request | LinkOp::RequestUniversal => {
+                LinkOp::RequestUniversal => {
                     account_miss(pending, &mut phase);
                     let expect_selective = phase >= PHASE_VESC_FALLBACK_MIN;
                     if phase >= PHASE_VESC_FALLBACK_MIN {
@@ -290,15 +298,7 @@ proptest! {
                         pending = Some(PendingSource::Refloat);
                     }
 
-                    let req = if matches!(op, LinkOp::RequestUniversal) {
-                        let r = link.request_universal();
-                        prop_assert_eq!(r, link_into.request_universal());
-                        r
-                    } else {
-                        let r = link.request(board);
-                        prop_assert_eq!(r, link_into.request(board));
-                        r
-                    };
+                    let req = link.request_universal();
                     if expect_selective {
                         prop_assert_eq!(req, &VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
                     } else {
@@ -308,29 +308,24 @@ proptest! {
                 LinkOp::ExpectSettings => {
                     pending = Some(PendingSource::Vesc);
                     link.expect_settings_telemetry();
-                    link_into.expect_settings_telemetry();
                 }
                 LinkOp::DeferReprobe => {
                     if phase == PHASE_VESC_FALLBACK_MIN {
                         phase = PHASE_VESC_FALLBACK_MIN + 1;
                     }
                     link.defer_refloat_reprobe();
-                    link_into.defer_refloat_reprobe();
                 }
                 LinkOp::ReceiveRefloatSample => {
                     let body = valid_refloat_body();
                     let prev_out = slot_out;
-                    let r = link.receive_body(&body);
-                    let st = link_into.receive_body_into(&body, &mut slot_out);
+                    let st = link.receive_body_into(&body, &mut slot_out);
                     if pending == Some(PendingSource::Refloat) {
                         pending = None;
                         phase = PHASE_REFLOAT_IDENTIFIED;
                         last_pct = None;
-                        prop_assert!(r.is_ok());
                         prop_assert_eq!(st, ReceiveStatus::Sample);
-                        prop_assert_eq!(slot_out, r.expect("ok"));
+                        prop_assert!(slot_out.is_some());
                     } else {
-                        prop_assert_eq!(r, Err(Error::Unexpected));
                         prop_assert_eq!(st, ReceiveStatus::Error);
                         prop_assert_eq!(slot_out, prev_out);
                     }
@@ -338,17 +333,14 @@ proptest! {
                 LinkOp::ReceiveDisabled => {
                     let body = [COMM_CUSTOM_APP_DATA, 101, 24];
                     let prev_out = slot_out;
-                    let r = link.receive_body(&body);
-                    let st = link_into.receive_body_into(&body, &mut slot_out);
+                    let st = link.receive_body_into(&body, &mut slot_out);
                     if pending == Some(PendingSource::Refloat) {
                         pending = None;
                         phase = PHASE_VESC_FALLBACK_FULL;
                         last_pct = None;
-                        prop_assert_eq!(r, Ok(None));
                         prop_assert_eq!(st, ReceiveStatus::Disabled);
                         prop_assert_eq!(slot_out, None);
                     } else {
-                        prop_assert_eq!(r, Err(Error::Unexpected));
                         prop_assert_eq!(st, ReceiveStatus::Error);
                         prop_assert_eq!(slot_out, prev_out);
                     }
@@ -367,17 +359,14 @@ proptest! {
                         &[],
                     );
                     let prev_out = slot_out;
-                    let r = link.receive_body(&body);
-                    let st = link_into.receive_body_into(&body, &mut slot_out);
+                    let st = link.receive_body_into(&body, &mut slot_out);
                     if pending == Some(PendingSource::Vesc) {
                         pending = None;
                         last_pct = (batt <= 1000)
                             .then(|| Percent::try_new((batt / 10) as u8).expect("valid pct"));
-                        prop_assert!(r.is_ok());
                         prop_assert_eq!(st, ReceiveStatus::Sample);
-                        prop_assert_eq!(slot_out, r.expect("ok"));
+                        prop_assert!(slot_out.is_some());
                     } else {
-                        prop_assert_eq!(r, Err(Error::Unexpected));
                         prop_assert_eq!(st, ReceiveStatus::Error);
                         prop_assert_eq!(slot_out, prev_out);
                     }
@@ -385,16 +374,13 @@ proptest! {
                 LinkOp::ReceiveCorrupt => {
                     let body = [COMM_CUSTOM_APP_DATA, 99, 0];
                     let prev_out = slot_out;
-                    prop_assert!(link.receive_body(&body).is_err());
-                    prop_assert_eq!(link_into.receive_body_into(&body, &mut slot_out), ReceiveStatus::Error);
+                    prop_assert_eq!(link.receive_body_into(&body, &mut slot_out), ReceiveStatus::Error);
                     prop_assert_eq!(slot_out, prev_out);
                 }
             }
 
             prop_assert_eq!(link.in_vesc_fallback(), phase >= PHASE_VESC_FALLBACK_MIN);
-            prop_assert_eq!(link_into.in_vesc_fallback(), phase >= PHASE_VESC_FALLBACK_MIN);
             prop_assert_eq!(link.last_vesc_battery_pct(), last_pct);
-            prop_assert_eq!(link_into.last_vesc_battery_pct(), last_pct);
         }
     }
 }

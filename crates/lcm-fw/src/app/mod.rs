@@ -76,6 +76,7 @@ const SHUTDOWN_TICK_MASK: u32 = {
 };
 
 /// Map battery state of charge to `1..=4` audible pips (`0..=25`, `26..=50`, `51..=75`, `76..=100`).
+#[inline(never)]
 const fn battery_pips(pct: Percent) -> u8 {
     let p = pct.get();
     1 + (if p > 25 { 1 } else { 0 }) + (if p > 50 { 1 } else { 0 }) + (if p > 75 { 1 } else { 0 })
@@ -270,6 +271,7 @@ impl App {
     /// Every 8th poll alternates `Battery` (`tick & 8 != 0`, starting at poll 8 /
     /// ~608 ms after boot) and `Imu` (`tick & 8 == 0`), skipping `Battery` in
     /// VESC fallback mode where every telemetry poll already fetches `cmd 51`.
+    #[inline(never)]
     pub fn next_poll_request(&mut self) -> (&'static [u8], PollKind) {
         self.tick = self.tick.wrapping_add(1);
         if self.tick.is_multiple_of(SLOW_SLOT_PERIOD) {

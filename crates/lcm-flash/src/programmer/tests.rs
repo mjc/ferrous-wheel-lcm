@@ -221,7 +221,7 @@ impl ProbeFactory for OtherFactory {
         &self,
         _selector: &DebugProbeSelector,
     ) -> std::result::Result<Box<dyn DebugProbe>, DebugProbeError> {
-        unreachable!("offline tests must never open probes")
+        panic!("offline tests must never open probes")
     }
 
     fn list_probes(&self) -> Vec<ProbeListItem> {

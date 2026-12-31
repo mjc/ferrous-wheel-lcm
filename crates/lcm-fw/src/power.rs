@@ -94,7 +94,7 @@ impl IdleTimer {
     }
 
     /// Return the current [`IdleMode`] derived from the elapsed parked tick count.
-    #[inline(always)]
+    #[inline(never)]
     #[must_use]
     pub const fn mode(self) -> IdleMode {
         if self.ticks < IDLE_PARKED_AT {

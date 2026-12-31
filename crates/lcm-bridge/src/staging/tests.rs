@@ -14,6 +14,20 @@ fn upload(transfer: &mut StagedImage, image: &[u8; update::APP_SLOT_SIZE], missi
     }
 }
 
+fn handle_frame(
+    transfer: &mut StagedImage,
+    frame: &[u8],
+    response: &mut [u8; update::RESPONSE_LEN],
+) -> FrameStatus {
+    let Some(payload) = vesc_protocol::parse_short_frame(frame) else {
+        return FrameStatus::Ignored;
+    };
+    let Some(event) = update::decode_request_payload(payload) else {
+        return FrameStatus::Ignored;
+    };
+    transfer.handle_payload(payload, event, response)
+}
+
 fn request(page: u8, version: u32) -> [u8; update::REQUEST_LEN] {
     let mut frame = [0_u8; update::REQUEST_LEN];
     let payload = &mut frame[2..];
@@ -59,14 +73,18 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
 
     // Premature CONFIRM before all pages are served must be ignored.
     assert_eq!(
-        transfer.handle_frame(&request(update::DONE_PAGE_INDEX, 9), &mut response),
+        handle_frame(
+            &mut transfer,
+            &request(update::DONE_PAGE_INDEX, 9),
+            &mut response
+        ),
         FrameStatus::Ignored
     );
 
     for raw_page in [0, 63, update::MANIFEST_PAGE_INDEX] {
         let page = update::PageIndex::try_new(raw_page).unwrap();
         assert_eq!(
-            transfer.handle_frame(&request(page.as_u8(), 1), &mut response),
+            handle_frame(&mut transfer, &request(page.as_u8(), 1), &mut response),
             FrameStatus::Response { generation, page }
         );
         // Unsent UART write must not count toward served pages.
@@ -83,7 +101,7 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
 
     // An LCM reset loses its progress, but repeated requests are safe while ESC RAM stays armed.
     assert_eq!(
-        transfer.handle_frame(&request(0, 1), &mut response),
+        handle_frame(&mut transfer, &request(0, 1), &mut response),
         FrameStatus::Response {
             generation,
             page: update::PageIndex::FIRST
@@ -97,7 +115,7 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
     for raw_page in 0..update::APP_PAGES_U8 {
         let page = update::PageIndex::try_new(raw_page).unwrap();
         assert_eq!(
-            transfer.handle_frame(&request(page.as_u8(), 1), &mut response),
+            handle_frame(&mut transfer, &request(page.as_u8(), 1), &mut response),
             FrameStatus::Response { generation, page }
         );
         if raw_page != 106 {
@@ -106,7 +124,11 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
     }
     assert_eq!(transfer.served_count(), update::APP_PAGES_U8 - 1);
     assert_eq!(
-        transfer.handle_frame(&request(update::DONE_PAGE_INDEX, 9), &mut response),
+        handle_frame(
+            &mut transfer,
+            &request(update::DONE_PAGE_INDEX, 9),
+            &mut response
+        ),
         FrameStatus::Ignored
     );
     let page106 = update::PageIndex::try_new(106).unwrap();
@@ -115,11 +137,19 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
 
     // Wrong version CONFIRM must still be ignored.
     assert_eq!(
-        transfer.handle_frame(&request(update::DONE_PAGE_INDEX, 8), &mut response),
+        handle_frame(
+            &mut transfer,
+            &request(update::DONE_PAGE_INDEX, 8),
+            &mut response
+        ),
         FrameStatus::Ignored
     );
     assert_eq!(
-        transfer.handle_frame(&request(update::DONE_PAGE_INDEX, 9), &mut response),
+        handle_frame(
+            &mut transfer,
+            &request(update::DONE_PAGE_INDEX, 9),
+            &mut response
+        ),
         FrameStatus::Confirmed {
             generation: generation.next()
         }
@@ -137,7 +167,7 @@ fn embedded_rodata_fallback_arms_and_serves_without_upload() {
     );
     let mut response = [0_u8; update::RESPONSE_LEN];
     assert_eq!(
-        transfer.handle_frame(&request(22, 1), &mut response),
+        handle_frame(&mut transfer, &request(22, 1), &mut response),
         FrameStatus::Response {
             generation: transfer.generation(),
             page: update::PageIndex::try_new(22).unwrap(),

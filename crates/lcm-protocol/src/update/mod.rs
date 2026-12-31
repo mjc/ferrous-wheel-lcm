@@ -19,8 +19,7 @@ mod transfer;
 pub use crate::ImageVersion;
 pub use bootloader::{
     BL_FNV_LEN, BL_FNV_OFFSET, BL_MIN_LEN, BL_VERSION_CURRENT, BlHeader, FNV1A_OFFSET_BASIS,
-    FNV1A_PRIME, bootloader_fnv1a, fnv1a_update, is_slot_b_header, read_slot_a_version,
-    seal_bl_image, verify_bl_slot,
+    FNV1A_PRIME, bootloader_fnv1a, fnv1a_update, is_slot_b_header, seal_bl_image, verify_bl_slot,
 };
 #[cfg(not(target_os = "none"))]
 pub use host::{Sender, UpdateError, package_app, package_app_with_entry};

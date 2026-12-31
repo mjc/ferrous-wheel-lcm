@@ -384,7 +384,7 @@ fn unicorn_universal_cold_boot_wakes_without_button_press_and_latches_adv2_pd2()
     let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).expect("package v2");
     let flash = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
 
-    // Universal bootloader wakes after 500 ms settle without button press, and ADV2 PD2 >= 3.0 V
+    // Universal bootloader wakes after 500 ms settle without button press, and ADV2 PD2 >= 2.5 V
     // self-latches `active_low_charge_sense` into persistent EEPROM.
     let mut cfg_wake = EmuConfig::adv2_cold_boot();
     cfg_wake.reset_csr = 0;
@@ -402,7 +402,7 @@ fn unicorn_universal_cold_boot_wakes_without_button_press_and_latches_adv2_pd2()
     );
     assert_eq!(res.ignored_recovery_polls, 0);
     let saved = lcm_core::prefs::Preferences::decode(res.eeprom[..16].try_into().unwrap())
-        .expect("ADV2 PD2 >= 3.0 V must self-latch active_low_charge_sense to EEPROM");
+        .expect("ADV2 PD2 >= 2.5 V must self-latch active_low_charge_sense to EEPROM");
     assert!(saved.active_low_charge_sense());
 
     // Holding the button for 4,000 ms from cold boot still enters bootloader OTA recovery.
@@ -655,13 +655,21 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
 
     // Case 3: Valid-but-older Slot A (locked GPIO handoff) launches Slot B `lcm-bl-updater`
     // and cleanly upgrades Slot A's bl_version from 0 -> 1 without touching locked GPIOA_MODER.
+    let read_slot_a_version = |slot_a: &[u8; BL_SIZE]| -> Option<u8> {
+        let _ = lcm_protocol::update::verify_bl_slot(slot_a, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)?;
+        let hdr_bytes: &[u8; lcm_protocol::update::BL_HEADER_LEN] = slot_a
+            [..lcm_protocol::update::BL_HEADER_LEN]
+            .try_into()
+            .ok()?;
+        Some(lcm_protocol::update::BlHeader::parse(hdr_bytes)?.bl_version)
+    };
     let mut older_bl = bins.bootloader.clone();
     older_bl[10] = 0; // bl_version byte (byte 12 is fnv32!)
     seal_bl_image(&mut older_bl, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).expect("seal older BL");
     let mut older_slot_a = [0xffu8; BL_SIZE];
     older_slot_a[..older_bl.len()].copy_from_slice(&older_bl);
     assert_eq!(
-        lcm_protocol::update::read_slot_a_version(&older_slot_a),
+        read_slot_a_version(&older_slot_a),
         Some(0),
         "older bootloader must seal with version 0"
     );
@@ -674,7 +682,7 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
         upgraded.erase_count
     );
     assert_eq!(
-        lcm_protocol::update::read_slot_a_version(
+        read_slot_a_version(
             upgraded.flash[SHIM_SIZE..SHIM_SIZE + BL_SIZE]
                 .try_into()
                 .unwrap()
@@ -698,7 +706,7 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
     const LEGACY_APP_SLOT_SIZE: usize = 13_824;
 
     let bins = build_firmware();
-    let migrator_slot = build_migrator_legacy_slot(&bins);
+    let migrator_slot = build_migrator_legacy_slot(bins);
     let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package app");
 
     // Simulate legacy PVSTG003 bootloader handoff: fake pages 0..20, locked GPIOA..D,

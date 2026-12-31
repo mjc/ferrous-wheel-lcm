@@ -36,24 +36,10 @@ impl BatterySoc {
     /// Full-charge display threshold (`>= 99%`) valid across every cell count.
     pub const FULL_CHARGE_PCT: u8 = 99;
 
-    /// Construct a known state of charge from a validated percentage.
-    #[inline(always)]
-    #[must_use]
-    pub const fn from_percent(percent: Percent) -> Self {
-        Self(percent.get())
-    }
-
     /// Record a validated VESC `battery_level` percentage.
     #[inline(always)]
     pub fn observe(&mut self, percent: Percent) {
         self.0 = percent.get();
-    }
-
-    /// Return `true` once at least one valid VESC `battery_level` has been observed.
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_known(self) -> bool {
-        self.0 <= 100
     }
 
     /// Return the known percentage, or `None` while [`Self::UNKNOWN`].
@@ -94,13 +80,11 @@ mod tests {
     fn battery_soc_is_one_byte_and_handles_unknown_alerts_and_full() {
         assert_eq!(core::mem::size_of::<BatterySoc>(), 1);
         let mut soc = BatterySoc::default();
-        assert!(!soc.is_known());
         assert_eq!(soc.percent(), None);
         assert!(!soc.is_full());
         assert_eq!(soc.alert(), BatteryAlert::Normal);
 
         soc.observe(Percent::try_new(5).unwrap());
-        assert!(soc.is_known());
         assert_eq!(soc.percent().map(Percent::get), Some(5));
         assert_eq!(soc.alert(), BatteryAlert::Critical);
         assert!(!soc.is_full());

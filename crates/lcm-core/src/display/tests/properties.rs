@@ -209,7 +209,7 @@ proptest! {
         slow_ride_battery in any::<bool>(),
     ) {
         let mut pixels = [[123u8; 3]; BAR_PIXELS];
-        Display::status_bar_with_options(
+        status_bar_with_options(
             pct,
             &t,
             bar_intensity,

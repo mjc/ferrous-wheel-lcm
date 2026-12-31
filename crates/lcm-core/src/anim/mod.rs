@@ -223,7 +223,7 @@ fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) 
             }
         }
         // Render a uniform green preview when called without battery SoC; callers
-        // with a known SoC render Effect::Battery via Display::status_bar_with_options.
+        // with a known SoC render Effect::Battery via Display::paint_battery_bar.
         1 => (HUE_GREEN, intensity),
         2 => {
             let step = phase >> 4;
@@ -351,6 +351,19 @@ impl Animator {
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         self.step_effect_oriented(effect, hue, intensity, flip_bar, Some(pixels));
+    }
+
+    /// Render one frame when `draw` is `true`, or advance phase/RNG only when `false`.
+    pub fn render_or_advance_oriented(
+        &mut self,
+        effect: Effect,
+        hue: u8,
+        intensity: u8,
+        flip_bar: bool,
+        draw: bool,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
+        self.step_effect_oriented(effect, hue, intensity, flip_bar, draw.then_some(pixels));
     }
 
     #[inline(never)]

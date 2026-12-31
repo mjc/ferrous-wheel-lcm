@@ -208,7 +208,7 @@ proptest! {
         prop_assert_eq!(ob.rdprt1(), (ob.obr & OBR_RDPRT1) != 0);
         prop_assert_eq!(ob.rdprt2(), (ob.obr & OBR_RDPRT2) != 0);
         prop_assert_eq!(ob.rdp_halfword(), ob.words[0] & 0xffff);
-        prop_assert_eq!(ob.rdp_byte(), w0[0]);
+        prop_assert_eq!(ob.rdp_halfword().to_le_bytes()[0], w0[0]);
         prop_assert_eq!(ob.user_byte(), w0[2]);
         prop_assert_eq!(ob.iwdg_sw(), (w0[2] & 1) != 0);
         prop_assert_eq!(ob.data_bytes(), [w1[0], w1[2]]);

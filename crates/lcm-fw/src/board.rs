@@ -116,6 +116,7 @@ const _: () = {
 };
 
 /// Set headlight/taillight direction (`PC6`/`PC7`) and 976.6 Hz `TIM1_CH2N` brightness (`PB4`).
+#[inline(never)]
 pub fn set_headlights(pwm: &Pwm977Hz, level: Headlight) {
     gpio::reset_pins::<GPIOC_BASE, { PC6.bit() | PC7.bit() }>();
     let pct = level.signed_percent();

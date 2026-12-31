@@ -121,7 +121,7 @@ fn cold_boot_boots_app_and_verifies_safety() {
         bins.shim.len() <= SHIM_SIZE && bins.bootloader.len() <= BL_SIZE,
         "shim or bootloader exceeds its protected region"
     );
-    let app = package_app(ImageVersion::try_new(1).unwrap(), &app).expect("package app");
+    let app = package_app(ImageVersion::try_new(1).unwrap(), app).expect("package app");
     assert_eq!(verify_app(&app).unwrap().get(), 1);
     assert!(BOOTLOADER_SIZE + app.len() <= FLASH_SIZE);
 }
@@ -145,7 +145,7 @@ fn bootloader_watchdog_crash_enters_recovery_and_allows_downgrade() {
 fn bootloader_physical_hold_and_soft_reset_ota_upgrade() {
     let bins = build_firmware();
     let app = &bins.app;
-    let v1 = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
+    let v1 = package_app(ImageVersion::try_new(1).unwrap(), app).unwrap();
     let v2 = image(2, 2);
     let mut flash = SimFlash::new(v1, None);
     assert_eq!(
@@ -249,7 +249,7 @@ fn bootloader_replaces_linked_app() {
     let app = &bins.app;
     assert!(bins.bootloader.len() <= BL_SIZE);
 
-    let initial = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
+    let initial = package_app(ImageVersion::try_new(1).unwrap(), app).unwrap();
     let mut flash = SimFlash::new(initial, None);
     let next = image(2, 2);
     assert_eq!(

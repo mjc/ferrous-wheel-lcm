@@ -152,12 +152,6 @@ impl OptionBytes {
         self.words[0] & 0xffff
     }
 
-    /// Decoded `RDP` byte from `OB0` bits `7:0`.
-    #[must_use]
-    pub const fn rdp_byte(self) -> u8 {
-        option_byte(self.words[0], 0)
-    }
-
     /// Decoded `USER` option byte from `OB0` bits `23:16`.
     #[must_use]
     pub const fn user_byte(self) -> u8 {

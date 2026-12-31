@@ -336,7 +336,11 @@ proptest! {
             2 => prop::sample::select(vec![CODE_OFFSET + 2, CODE_OFFSET + 4, APP_BODY_SIZE]),
             2 => CODE_OFFSET + 2..=(CODE_OFFSET + 512),
         ],
-        tamper_slot_idx in 0usize..APP_SLOT_SIZE,
+        tamper_slot_idx in prop_oneof![
+            0..APP_BODY_SIZE,
+            APP_BODY_SIZE..(APP_BODY_SIZE + 24),
+            (APP_BODY_SIZE + hk32f030m::PAGE_SIZE - 2)..APP_SLOT_SIZE,
+        ],
         tamper_loader_idx in 0usize..BL_HEADER_LEN,
         tamper_bit in 0u8..8,
     ) {

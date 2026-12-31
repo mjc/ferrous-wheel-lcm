@@ -155,7 +155,7 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
     let mut parked = safe_telemetry();
     parked.decivolts = lcm_core::Decivolts::try_new(560).unwrap();
     let mut expected_battery = [[0; 3]; BAR_PIXELS];
-    Display::status_bar_with_options(
+    status_bar_with_options(
         Percent::try_new(55).unwrap(),
         &parked,
         scale_percent(app.store.prefs.status_brightness.get()),
@@ -179,7 +179,7 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
     let mut with_pad = safe_telemetry();
     with_pad.pads = FootpadState::Left;
     let mut expected_pad = [[0; 3]; BAR_PIXELS];
-    Display::status_bar_with_options(
+    status_bar_with_options(
         Percent::try_new(55).unwrap(),
         &with_pad,
         scale_percent(app.store.prefs.status_brightness.get()),
@@ -211,7 +211,7 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
         inverted: false,
     };
     let mut expected_duty = [[0; 3]; BAR_PIXELS];
-    Display::status_bar_with_options(
+    status_bar_with_options(
         Percent::try_new(55).unwrap(),
         &high_duty,
         scale_percent(app.store.prefs.status_brightness.get()),
@@ -277,7 +277,7 @@ proptest! {
         prop_assert_eq!(p_a.pixels, p_b.pixels);
 
         let mut expected = [[0; 3]; lcm_core::anim::BAR_PIXELS];
-        Display::status_bar_with_options(
+        status_bar_with_options(
             soc,
             &parked_a,
             scale_percent(prefs.status_brightness.get()),
@@ -509,7 +509,7 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
     // Slow riding (|erpm| <= 250) still keeps visible footpad feedback over Ride.
     riding.erpm = 200;
     let mut expected_pads = [[0; 3]; BAR_PIXELS];
-    Display::status_bar_with_options(
+    status_bar_with_options(
         Percent::try_new(80).unwrap(),
         &riding,
         255,
@@ -544,7 +544,7 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
         inverted: false,
     };
     let mut expected_duty = [[0; 3]; BAR_PIXELS];
-    Display::status_bar_with_options(
+    status_bar_with_options(
         Percent::try_new(80).unwrap(),
         &riding,
         255,

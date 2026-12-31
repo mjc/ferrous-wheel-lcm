@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StopReason {
+pub enum StopReason {
     RefloatPollsReached,
     PowerOff,
     SysResetReq,
@@ -10,7 +10,7 @@ pub(super) enum StopReason {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FlashCut {
+pub enum FlashCut {
     /// Cut power immediately after page erase `replace` completes (`0` = manifest invalidation,
     /// `1..=107` = body pages `0..=106`, `108` = manifest commit).
     Erase { replace: usize },
@@ -19,14 +19,14 @@ pub(super) enum FlashCut {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Pc5Policy {
+pub enum Pc5Policy {
     /// Non-ADV2 profiles (e.g. PintV): reset PC5 LOW before configuring push-pull output.
     LowOutput,
     /// ADV2: published schematic ties PC5 to PD2/CHG_IN; leave floating input with no bias.
     FloatingInput,
 }
 
-pub(super) struct EmuConfig {
+pub struct EmuConfig {
     pub(super) pc5_policy: Pc5Policy,
     pub(super) reset_csr: u32,
     pub(super) wrpr: u32,
@@ -235,7 +235,7 @@ impl EmuState {
     }
 }
 
-pub(super) struct EmuResult {
+pub struct EmuResult {
     pub(super) flash: [u8; FLASH_SIZE],
     pub(super) eeprom: [u8; EEPROM_BYTES],
     pub(super) stop_reason: Option<StopReason>,
@@ -349,7 +349,7 @@ fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState>, countflag: bool) -> bool {
     true
 }
 
-pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
+pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
     let entry_base = ROM;
     let base_off = (entry_base - ROM) as usize;
     let sp = u32::from_le_bytes(flash_in[base_off..base_off + 4].try_into().unwrap());
@@ -1738,7 +1738,7 @@ pub(super) fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuRes
     }
 }
 
-pub(super) fn assert_app_running_cleanly(res: &EmuResult) {
+pub fn assert_app_running_cleanly(res: &EmuResult) {
     assert_eq!(res.stop_reason, Some(StopReason::RefloatPollsReached));
     assert!(res.app_entered, "bootloader did not jump into app");
     assert!(

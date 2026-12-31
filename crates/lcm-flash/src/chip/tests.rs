@@ -122,7 +122,7 @@ fn option_bytes_decodes_fields_and_formats_summary() {
     assert_eq!(ob.ob3(), 0x00ff_00ff);
     assert_eq!(ob.ob4(), 0xdead_beef);
     assert_eq!(ob.ob5(), 0xcafe_babe);
-    assert_eq!(ob.rdp_byte(), 0xaa);
+    assert_eq!(ob.rdp_halfword() & 0xff, 0xaa);
     assert_eq!(ob.user_byte(), 0xff);
     assert!(ob.iwdg_sw());
     assert_eq!(ob.data_bytes(), [0x34, 0x12]);
