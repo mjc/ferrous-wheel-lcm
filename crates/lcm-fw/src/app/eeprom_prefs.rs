@@ -1,6 +1,5 @@
 //! Mirrored preference records with 2-second debounced persistence.
 
-use core::num::NonZeroU8;
 use hk32f030m::EepromRegion;
 use lcm_core::prefs::{PREFS_BYTES, Preferences};
 
@@ -15,11 +14,22 @@ const PRIMARY: Record = Record::try_new(0).unwrap();
 const BACKUP: Record = Record::try_new(64).unwrap();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SaveState {
-    Clean,
-    Pending(NonZeroU8),
-    // Stop automatic retries without advertising the RAM value as saved.
-    Failed,
+struct SaveState(u8);
+
+impl SaveState {
+    // Reserve 0 for clean and 1 for exhausted. Each failed attempt steps
+    // down one count, including the transition to exhausted.
+    const CLEAN: Self = Self(0);
+    const FAILED: Self = Self(1);
+    const PENDING: Self = Self(Self::FAILED.0 + MAX_WRITE_ATTEMPTS);
+
+    const fn after_failure(self) -> Self {
+        Self(self.0 - 1)
+    }
+
+    const fn pending(self) -> bool {
+        self.0 > Self::FAILED.0
+    }
 }
 
 pub(super) struct PrefsStore {
@@ -33,7 +43,7 @@ pub(super) struct PrefsStore {
 const _: () = {
     assert!(PRIMARY.range().end <= BACKUP.range().start);
     assert!(EEPROM_DEBOUNCE_20MS == 100);
-    assert!(core::mem::size_of::<PrefsStore>() <= core::mem::size_of::<Preferences>() + 4);
+    assert!(core::mem::size_of::<PrefsStore>() <= core::mem::size_of::<Preferences>() + 3);
 };
 
 impl PrefsStore {
@@ -41,7 +51,7 @@ impl PrefsStore {
         Self {
             prefs: Preferences::blank(),
             primary_first: false,
-            save: SaveState::Clean,
+            save: SaveState::CLEAN,
             debounce_20ms: 0,
         }
     }
@@ -81,11 +91,11 @@ impl PrefsStore {
 
     #[inline(always)]
     pub(super) fn is_dirty(&self) -> bool {
-        self.save != SaveState::Clean
+        self.save != SaveState::CLEAN
     }
 
     pub(super) fn mark_dirty(&mut self) {
-        self.save = SaveState::Pending(const { NonZeroU8::new(MAX_WRITE_ATTEMPTS).unwrap() });
+        self.save = SaveState::PENDING;
         self.debounce_20ms = EEPROM_DEBOUNCE_20MS;
     }
 
@@ -112,19 +122,14 @@ impl PrefsStore {
     #[inline(never)]
     pub(super) fn flush_now(&mut self, platform: &mut impl Platform) -> bool {
         self.debounce_20ms = 0;
-        let attempts = match self.save {
-            SaveState::Clean => return true,
-            SaveState::Failed => return false,
-            SaveState::Pending(n) => n,
-        };
+        if !self.save.pending() {
+            return !self.is_dirty();
+        }
         self.save = match self.write_copies(platform) {
-            Ok(()) => SaveState::Clean,
+            Ok(()) => SaveState::CLEAN,
             Err(_) => {
                 self.debounce_20ms = EEPROM_DEBOUNCE_20MS;
-                match NonZeroU8::new(attempts.get() - 1) {
-                    Some(n) => SaveState::Pending(n),
-                    None => SaveState::Failed,
-                }
+                self.save.after_failure()
             }
         };
         !self.is_dirty()
@@ -133,9 +138,9 @@ impl PrefsStore {
     /// Signal the final failed attempt exactly once, even if the loop keeps running.
     #[inline(always)]
     pub(super) fn flush(&mut self, platform: &mut impl Platform) -> bool {
-        if let SaveState::Pending(_) = self.save {
+        if self.save.pending() {
             self.flush_now(platform);
-            return self.save == SaveState::Failed;
+            return self.save == SaveState::FAILED;
         }
         false
     }

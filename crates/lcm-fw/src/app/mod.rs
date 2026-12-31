@@ -264,14 +264,14 @@ pub struct App {
     imu: ImuTracker,
     idle: IdleTimer,
     bms: BmsState,
-    charge: ChargeTracker,
     voltage_watch: VoltageDropWatch,
     shutdown: Shutdown,
     button: Button,
     menu: SlotEditor,
-    pending_settings: Option<remote::PendingSettings>,
     store: PrefsStore,
+    pending_settings: Option<remote::PendingSettings>,
     telemetry: TelemetryTracker,
+    charge: ChargeTracker,
     lighting: Lighting,
 }
 
