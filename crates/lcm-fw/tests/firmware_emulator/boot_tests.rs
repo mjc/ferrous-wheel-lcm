@@ -17,6 +17,10 @@ fn unicorn_cold_boot_boots_app_and_measures_stack() {
         "normal cold boot must not flash bootloader WS2812 recovery bar"
     );
     assert!(res.wrpr_reads > 0);
+    assert_eq!(
+        res.ramcode_bytes, 0,
+        "cold boot must skip copying the flash writer"
+    );
     assert_eq!(res.eeprom_erases, 0);
     assert_eq!(res.eeprom_writes, 0);
     assert_eq!(res.eeprom, [0xffu8; EEPROM_BYTES]);

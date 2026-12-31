@@ -843,7 +843,6 @@ mod target {
 
     #[inline(always)]
     fn maintenance(
-        ramcode: &RamcodeReady,
         uart: &Uart1Ready,
         tick: &MillisecondTick,
         reset_flags: ResetFlags,
@@ -869,10 +868,17 @@ mod target {
         if (!flash::wrpr()) >> 4 == 0 {
             if boot_entry.is_none() {
                 remaining = MAINTENANCE_POLLS;
+            } else if remaining == 0 {
+                return boot_entry;
             }
-            if remaining != 0 {
-                led(true);
-            }
+            led(true);
+            // Only maintenance polls can need the flash writer.
+            #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
+            // SAFETY: this is the sole copy during reset, before any flash write.
+            // IRQs are masked and the linker reserves the low 256 bytes of SRAM
+            // separately from the stack. The source lies in readable main flash.
+            let ramcode = unsafe { flash::copy_ramcode() };
+
             let mut storage = core::mem::MaybeUninit::<WorkBuf>::uninit();
             let work = init_work_ff(&mut storage);
             let mut ver = initial.map_or(0, |(v, _)| v.get());
@@ -899,7 +905,7 @@ mod target {
 
             // Phase 2: invalidate flash manifest page BEFORE programming body page 0.
             // `work.rx1.data()` is still all `0xff`; `work.rx0` keeps the manifest without copying.
-            if !replace_page(ramcode, PageIndex::MANIFEST, work.rx1.data()) {
+            if !replace_page(&ramcode, PageIndex::MANIFEST, work.rx1.data()) {
                 return None;
             }
             ver = work.rx0.rawver();
@@ -913,7 +919,7 @@ mod target {
                     ExchangeOutcome::Verified => {
                         if work.rx1.rawver() == ver {
                             let idx = PageIndex::try_new(page_u8)?;
-                            if !replace_page(ramcode, idx, work.rx1.data()) {
+                            if !replace_page(&ramcode, idx, work.rx1.data()) {
                                 return None;
                             }
                             page += 1;
@@ -925,7 +931,7 @@ mod target {
             // Verify full body CRC-16 and entry address BEFORE committing manifest page.
             let manifest = work.rx0.data();
             let (installed, entry_pc) = verify_manifest(manifest, true)?;
-            if !replace_page(ramcode, PageIndex::MANIFEST, manifest) {
+            if !replace_page(&ramcode, PageIndex::MANIFEST, manifest) {
                 return None;
             }
             boot_entry = Some(entry_pc);
@@ -1080,10 +1086,7 @@ mod target {
             apply_reg_ops(RegOpSection::PostGpio, GPIOA_BASE)
         };
 
-        #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
-        // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
-        let ramcode = unsafe { flash::copy_ramcode() };
-        if let Some(entry_pc) = maintenance(&ramcode, &periph.uart1, &periph.tick, reset_flags)
+        if let Some(entry_pc) = maintenance(&periph.uart1, &periph.tick, reset_flags)
             && lock_ports()
         {
             // Arm software IWDG (~3.0 s: Div256 + 1335) before booting app, then jump.
