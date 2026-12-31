@@ -19,7 +19,10 @@ use crate::divider::Divider;
 use crate::signal::{ActiveInput, ActiveOutput};
 use crate::uart::UartSession;
 
-const POLL_PERIOD_MS: u8 = 76;
+const POLL_PERIOD_MS: u8 = {
+    assert!(crate::power::IDLE_TICK_MS <= 255);
+    crate::power::IDLE_TICK_MS.to_le_bytes()[0]
+};
 const ADC_PERIOD_MS: u8 = 100;
 
 struct BoardPlatform {

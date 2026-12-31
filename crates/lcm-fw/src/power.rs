@@ -29,7 +29,7 @@ impl Frames {
         Self::checked((duration.as_nanos() + FRAME.as_nanos() / 2) / FRAME.as_nanos())
     }
 
-    const fn at_least(duration: Duration) -> Self {
+    pub(crate) const fn at_least(duration: Duration) -> Self {
         Self::checked(duration.as_nanos().div_ceil(FRAME.as_nanos()))
     }
 

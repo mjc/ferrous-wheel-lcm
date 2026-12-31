@@ -46,13 +46,15 @@ const SHUTDOWN_CHIRP_MS: u32 = 50;
 // One in eight polls is reserved for slow VESC queries (alternating IMU and battery SoC).
 const SLOW_SLOT_PERIOD: u8 = 8;
 const _: () = assert!(SLOW_SLOT_PERIOD.is_power_of_two());
-/// Expire SoC after five seconds without a validated battery-bearing reply.
-/// A regular poll takes 76 ms, so this is 66 polls (~5.016 s), about four
-/// missed dedicated battery opportunities at the normal Refloat cadence.
-const BATTERY_SOC_STALE_POLLS: u8 =
-    ((5_000 + crate::power::IDLE_TICK_MS - 1) / crate::power::IDLE_TICK_MS) as u8;
-const _: () = assert!(BATTERY_SOC_STALE_POLLS > SLOW_SLOT_PERIOD * 2 * 4);
-const _: () = assert!(BATTERY_SOC_STALE_POLLS <= u8::MAX);
+
+/// Allow four missed battery slots. At 76 ms per poll, five seconds rounds
+/// up to 66 completed exchanges. UART stalls can extend the elapsed time.
+const BATTERY_SOC_STALE_POLLS: u8 = {
+    let polls = crate::power::Frames::at_least(core::time::Duration::from_secs(5)).count();
+    let [count, high] = polls.to_le_bytes();
+    assert!(high == 0 && count > SLOW_SLOT_PERIOD * 2 * 4);
+    count
+};
 
 const HEADLIGHT_PERIOD_MS: u8 = 20;
 const WS2812_PERIOD_MS: u8 = 4;

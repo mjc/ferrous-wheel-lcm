@@ -336,6 +336,59 @@ fn battery_slot_updates_soc_without_clobbering_refloat_telemetry_across_tick_wra
 }
 
 #[test]
+fn invalid_battery_replies_expire_the_gauge_even_with_fresh_motion() {
+    for fallback in [false, true] {
+        let mut board = Mock {
+            reply: (!fallback).then(parked_frame),
+            battery_permille: Some(420),
+            ..Mock::default()
+        };
+        let mut app = App::new(&mut board);
+        let mut rx = [0; lcm_core::MAX_FRAME];
+        for _ in 0..16 {
+            app.step(&mut board, &mut rx);
+            if app.lighting.battery_soc().percent().is_some() {
+                break;
+            }
+        }
+        assert_eq!(app.telemetry.in_vesc_fallback(), fallback);
+        assert_eq!(
+            app.lighting.battery_soc().percent().map(Percent::get),
+            Some(42)
+        );
+        for poll in 1..=super::BATTERY_SOC_STALE_POLLS {
+            board.battery_permille = Some(1001);
+            if !fallback {
+                board.reply = Some(parked_frame());
+                // Miss a slot, return a malformed payload, then invalid percentages.
+                if poll == 16 || poll == 32 {
+                    board.battery_permille = None;
+                    board.reply = (poll == 32).then(|| frame(&[9]));
+                }
+            }
+            app.step(&mut board, &mut rx);
+            let expected = (poll < super::BATTERY_SOC_STALE_POLLS).then_some(42);
+            assert_eq!(
+                app.lighting.battery_soc().percent().map(Percent::get),
+                expected
+            );
+        }
+        assert!(app.telemetry.is_fresh());
+        if !fallback {
+            assert_eq!(board.pixels, [[0; 3]; BAR_PIXELS]);
+        }
+        board.battery_permille = Some(840);
+        for _ in 0..16 {
+            app.step(&mut board, &mut rx);
+        }
+        assert_eq!(
+            app.lighting.battery_soc().percent().map(Percent::get),
+            Some(84)
+        );
+    }
+}
+
+#[test]
 fn stale_battery_soc_expires_without_low_or_full_indications_and_recovers() {
     let parked = safe_telemetry();
     let mut lighting = super::super::lighting::Lighting::new();

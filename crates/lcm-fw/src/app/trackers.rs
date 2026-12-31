@@ -272,7 +272,7 @@ impl ChargeTracker {
             self.state = ChargeState::None;
             return ChargeState::None;
         }
-        // Full stays latched until unplug. Only the reminder runs once latched.
+        // Full survives brief SoC dips. Unplugging or stale SoC clears the latch.
         if self.state == ChargeState::Full {
             #[cfg(not(target_os = "none"))]
             if let Some(ms) = variable_ms {

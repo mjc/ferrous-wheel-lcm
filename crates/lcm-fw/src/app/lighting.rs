@@ -109,7 +109,7 @@ pub(super) struct Lighting {
     boot_ms_elapsed: u16,
     toggle_flash_ms: u16,
     low_batt_timer_ms: u16,
-    battery_age_polls: u8,
+    battery_polls_left: u8,
     battery: BatterySoc,
     toggle_flash_enabled: bool,
     preview_effect: Option<Effect>,
@@ -134,7 +134,7 @@ impl Lighting {
             boot_ms_elapsed: 0,
             toggle_flash_ms: 0,
             low_batt_timer_ms: 0,
-            battery_age_polls: super::BATTERY_SOC_STALE_POLLS,
+            battery_polls_left: 0,
             toggle_flash_enabled: false,
             preview_effect: None,
             preview_hue: None,
@@ -164,20 +164,20 @@ impl Lighting {
 
     pub(super) fn observe_battery(&mut self, percent: Percent) {
         self.battery.observe(percent);
-        self.battery_age_polls = 0;
+        self.battery_polls_left = super::BATTERY_SOC_STALE_POLLS;
     }
 
     /// Age a battery sample once per completed UART poll and clear it on expiry.
     #[inline(always)]
     pub(super) fn age_battery_poll(&mut self) -> bool {
-        if self.battery.percent().is_some() {
-            self.battery_age_polls = self.battery_age_polls.saturating_add(1);
-            if self.battery_age_polls >= super::BATTERY_SOC_STALE_POLLS {
-                self.battery = BatterySoc::UNKNOWN;
-                return true;
-            }
+        let Some(left) = self.battery_polls_left.checked_sub(1) else {
+            return false;
+        };
+        self.battery_polls_left = left;
+        if left == 0 {
+            self.battery = BatterySoc::UNKNOWN;
         }
-        false
+        left == 0
     }
 
     pub(super) fn set_local_headlight(&mut self, percent: Percent) {
