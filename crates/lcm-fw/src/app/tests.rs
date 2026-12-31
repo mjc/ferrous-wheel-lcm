@@ -51,6 +51,7 @@ struct Mock {
     delay: u32,
     lights: Headlight,
     pixels: [[u8; 3]; 10],
+    pixel_writes: u32,
     button: bool,
     storage: Option<[u8; hk32f030m::EEPROM_SIZE]>,
     writes: Vec<usize>,
@@ -89,6 +90,7 @@ impl Platform for Mock {
     }
     fn show_pixels(&mut self, p: &[[u8; 3]; 10]) {
         self.pixels = *p;
+        self.pixel_writes += 1;
     }
     type WriteError = ();
 

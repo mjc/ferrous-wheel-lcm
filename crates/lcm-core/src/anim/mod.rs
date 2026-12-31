@@ -298,6 +298,12 @@ fn effect_pixel(effect: Effect, position: u8, hue: u8, packed: u32) -> (u8, u8) 
 
 pub(crate) use color::div_by_10;
 
+/// Step flags packed into a single `u8` register argument for Thumb-1.
+pub const ANIM_FLIP: u8 = 1 << 0;
+/// Advance animation state before rendering (for 250 Hz refresh loops pacing ~40 Hz steps).
+pub const ANIM_ADVANCE_BEFORE: u8 = 1 << 1;
+const STEP_ADVANCE_AFTER: u8 = 1 << 2;
+
 impl Animator {
     const RNG_SEED: u16 = 0xace1;
 
@@ -330,7 +336,7 @@ impl Animator {
     /// Advance the animation without drawing a bar hidden by a higher priority scene.
     #[cfg(test)]
     pub fn advance(&mut self, effect: Effect) {
-        self.step_effect_oriented(effect, 0, 0, false, None);
+        self.step_effect_oriented(effect, 0, 0, STEP_ADVANCE_AFTER, None);
     }
 
     /// Render one animation frame and advance the animation by one tick.
@@ -344,6 +350,22 @@ impl Animator {
         self.render_effect_oriented(effect, hue, intensity, false, pixels);
     }
 
+    /// Render one animation frame, advancing state beforehand only when `advance` is `true`.
+    ///
+    /// Used by 250 Hz refresh loops so pixels can redraw at 4 ms intervals while
+    /// animations advance at their nominal ~40 Hz cadence without jumping early.
+    pub fn render_effect_paced(
+        &mut self,
+        effect: Effect,
+        hue: u8,
+        intensity: u8,
+        advance: bool,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
+        let flags = if advance { ANIM_ADVANCE_BEFORE } else { 0 };
+        self.step_effect_oriented(effect, hue, intensity, flags, Some(pixels));
+    }
+
     /// Render one animation frame with optional bar-direction reversal and advance one tick.
     pub fn render_effect_oriented(
         &mut self,
@@ -353,10 +375,12 @@ impl Animator {
         flip_bar: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        self.step_effect_oriented(effect, hue, intensity, flip_bar, Some(pixels));
+        let flags = STEP_ADVANCE_AFTER | if flip_bar { ANIM_FLIP } else { 0 };
+        self.step_effect_oriented(effect, hue, intensity, flags, Some(pixels));
     }
 
     /// Render one frame when `draw` is `true`, or advance phase/RNG only when `false`.
+    #[cfg(not(target_os = "none"))]
     pub fn render_or_advance_oriented(
         &mut self,
         effect: Effect,
@@ -366,7 +390,23 @@ impl Animator {
         draw: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        self.step_effect_oriented(effect, hue, intensity, flip_bar, draw.then_some(pixels));
+        let flags = STEP_ADVANCE_AFTER | if flip_bar { ANIM_FLIP } else { 0 };
+        self.step_effect_oriented(effect, hue, intensity, flags, draw.then_some(pixels));
+    }
+
+    /// Render one frame when `draw` is `true`, using packed [`ANIM_FLIP`] /
+    /// [`ANIM_ADVANCE_BEFORE`] flags so 250 Hz refreshes keep nominal ~40 Hz animation speed.
+    pub fn render_or_advance_paced(
+        &mut self,
+        effect: Effect,
+        hue: u8,
+        intensity: u8,
+        flags: u8,
+        draw: bool,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
+        let masked = flags & (ANIM_FLIP | ANIM_ADVANCE_BEFORE);
+        self.step_effect_oriented(effect, hue, intensity, masked, draw.then_some(pixels));
     }
 
     #[inline(never)]
@@ -375,7 +415,7 @@ impl Animator {
         effect: Effect,
         hue: u8,
         intensity: u8,
-        flip_bar: bool,
+        flags: u8,
         pixels: Option<&mut [[u8; 3]; BAR_PIXELS]>,
     ) {
         // Per-effect 16-bit phase increments for nominal 40 Hz ticks
@@ -383,18 +423,35 @@ impl Animator {
         // Temper 3.6s, Interference 7.2s, EddyCurrent 4.8s, Weld 4.6s.
         const ORIGINAL_SPEED: [u16; 4] = [455, 228, 341, 356];
 
-        let phase = self.phase;
-        self.phase = phase.wrapping_add(1);
+        let flip_bar = flags & ANIM_FLIP != 0;
+        let advance_before = flags & ANIM_ADVANCE_BEFORE != 0;
+        let advance_after = flags & STEP_ADVANCE_AFTER != 0;
         let original_idx = effect.id().wrapping_sub(Effect::Temper.id());
-        let effect_phase = if let Some(&speed) = ORIGINAL_SPEED.get(usize::from(original_idx)) {
-            let now = self.subphase;
-            self.subphase = now.wrapping_add(speed);
-            now.to_le_bytes()[1]
+        let speed = ORIGINAL_SPEED.get(usize::from(original_idx)).copied();
+        let is_rng_effect = effect == Effect::Fire || effect == Effect::Sparkle;
+
+        if advance_before {
+            self.phase = self.phase.wrapping_add(1);
+            if let Some(speed) = speed {
+                self.subphase = self.subphase.wrapping_add(speed);
+            }
+            if is_rng_effect {
+                self.next_random();
+            }
+        }
+        let effect_phase = if speed.is_some() {
+            self.subphase.to_le_bytes()[1]
         } else {
-            phase
+            self.phase
         };
-        if effect == Effect::Fire || effect == Effect::Sparkle {
-            self.next_random();
+        if advance_after {
+            self.phase = self.phase.wrapping_add(1);
+            if let Some(speed) = speed {
+                self.subphase = self.subphase.wrapping_add(speed);
+            }
+            if is_rng_effect {
+                self.next_random();
+            }
         }
         let Some(pixels) = pixels else {
             return;
@@ -417,9 +474,28 @@ impl Animator {
     }
 
     /// Render the Surfdado `RunningFlywheel` single moving RGB pixel pattern.
+    #[cfg(not(target_os = "none"))]
     pub fn render_flywheel(&mut self, intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
         let phase = self.phase;
         self.phase = self.phase.wrapping_add(1);
+        Self::paint_flywheel(phase, intensity, pixels);
+    }
+
+    /// Render the Surfdado `RunningFlywheel` pattern, advancing phase beforehand
+    /// only when `advance` is `true` for 250 Hz refresh loops.
+    pub fn render_flywheel_paced(
+        &mut self,
+        intensity: u8,
+        advance: bool,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
+        if advance {
+            self.phase = self.phase.wrapping_add(1);
+        }
+        Self::paint_flywheel(self.phase, intensity, pixels);
+    }
+
+    fn paint_flywheel(phase: u8, intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
         let active = rem_by_10(phase);
         let cycle = rem_by_6(div_by_10(phase));
         let channel = if cycle >= 3 { cycle - 3 } else { cycle };
