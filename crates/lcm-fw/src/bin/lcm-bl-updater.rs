@@ -41,6 +41,18 @@ mod target {
     const PA2_MODER_OUT: u32 = (PinMode::Output as u32) << (2 * 2);
     const NEW_BL: &[u8] = include_bytes!(env!("LCM_BL_IMAGE_PATH"));
 
+    // Materialize the erased tail once at link time. Only the sealed prefix
+    // participates in image validation. Flash programming still reads SRAM.
+    const NEW_BL_PADDED: [u8; BL_SIZE] = {
+        let mut padded = [0xff; BL_SIZE];
+        let mut i = 0;
+        while i < BL_SIZE && i < NEW_BL.len() {
+            padded[i] = NEW_BL[i];
+            i += 1;
+        }
+        padded
+    };
+
     hk32f030m::boot_bl_image!(
         magic = BL_SLOT_B_MAGIC,
         bl_version = BL_VERSION_CURRENT,
@@ -73,45 +85,27 @@ mod target {
         }
     }
 
+    #[inline(always)]
+    fn expected_page(page_idx: u8) -> &'static [u8; PAGE_SIZE] {
+        &NEW_BL_PADDED.as_chunks::<PAGE_SIZE>().0[usize::from(page_idx)]
+    }
+
     #[inline(never)]
-    fn fill_page(dst: &mut [u8; PAGE_SIZE], page_idx: u8) {
-        let start = usize::from(page_idx) * PAGE_SIZE;
-        let expected = if start < NEW_BL.len() {
-            &NEW_BL[start..]
-        } else {
-            &[]
-        };
-        let mut i = 0usize;
-        while i < PAGE_SIZE {
-            dst[i] = if i < expected.len() {
-                expected[i]
-            } else {
-                0xff
-            };
-            i += 1;
+    fn fill_page(dst: &mut [u8; PAGE_SIZE], idx: u8) {
+        let expected = expected_page(idx);
+        for i in 0..PAGE_SIZE {
+            dst[i] = expected[i];
         }
     }
 
     #[inline(never)]
     fn page_matches(flash_page: MainFlashPage, page_idx: u8) -> bool {
         let current = flash::page_bytes(flash_page);
-        let start = usize::from(page_idx) * PAGE_SIZE;
-        let expected = if start < NEW_BL.len() {
-            &NEW_BL[start..]
-        } else {
-            &[]
-        };
-        let mut i = 0usize;
-        while i < PAGE_SIZE {
-            let byte = if i < expected.len() {
-                expected[i]
-            } else {
-                0xff
-            };
-            if current[i] != byte {
+        let expected = expected_page(page_idx);
+        for i in 0..PAGE_SIZE {
+            if current[i] != expected[i] {
                 return false;
             }
-            i += 1;
         }
         true
     }
@@ -182,7 +176,13 @@ mod target {
 
         // Never run if the embedded Slot A image itself fails validation.
         if NEW_BL.len() > BL_SIZE
-            || verify_bl_slot(NEW_BL, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_none()
+            || verify_bl_slot(
+                &NEW_BL_PADDED[..NEW_BL.len()],
+                BL_SLOT_A_MAGIC,
+                BL_BASE,
+                BL_SIZE,
+            )
+            .is_none()
         {
             system::halt();
         }
