@@ -4,15 +4,16 @@
 
 | Region | Start | Bytes | Contents |
 | --- | --- | ---: | --- |
-| Bootloader | `0x0800_0000` | 2,560 | Startup, image checks and recovery |
-| App body | `0x0800_0A00` | 13,696 | Vectors, marker and executable code |
+| Stage-0 shim | `0x0800_0000` | 256 | Immutable warm-reset latch and slot selector |
+| Stage-1 bootloader (Slot A) | `0x0800_0100` | 1,792 | Startup, image checks and recovery |
+| App body (or Slot B updater) | `0x0800_0800` | 14,208 | Marker (`PVAPP004` / `FWB2`) and executable code |
 | App manifest | `0x0800_3F80` | 128 | Version, length and integrity checks |
 
 ## Boot and recovery
 
 The [bootloader](src/bin/lcm-bootloader.rs) initializes the clocks, pins, millisecond tick and UART. On a normal start it checks the app, locks the GPIO configuration, starts the watchdog and jumps to the app. A watchdog or software reset gives the Update Bridge a short opportunity to serve a replacement.
 
-Hold the button for four seconds at startup to open the longer recovery window. An invalid app also opens that window. The bootloader requests the manifest first. Once it accepts that manifest it invalidates the one in flash, writes the 107 body pages, checks the vectors and body checksum, then writes the new manifest. It sends the installed version back over UART.
+Hold the button for four seconds at startup to open the longer recovery window. An invalid app also opens that window. The bootloader requests the manifest first. Once it accepts that manifest it invalidates the one in flash, writes the 111 body pages, checks the marker, entry offset and body checksum, then writes the new manifest. It sends the installed version back over UART.
 
 If recovery times out before the bootloader invalidates a valid app, the existing app can still boot. With no valid app, the bootloader releases the power latch. The next startup retries recovery. Recovery requires writable app pages in `FLASH_WRPR`.
 

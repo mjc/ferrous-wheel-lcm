@@ -25,11 +25,11 @@ pub enum UpdateCommand {
     Bundle {
         /// Raw Stage-0 micro-shim binary (`lcm-shim.bin`, `0x0800_0000`).
         shim: PathBuf,
-        /// Sealed Stage-1 Slot A bootloader binary (`lcm-bootloader.bin`, `0x0800_0200`).
+        /// Sealed Stage-1 Slot A bootloader binary (`lcm-bootloader.bin`, `0x0800_0100`).
         bootloader: PathBuf,
         /// New non-zero firmware version.
         version: u32,
-        /// Raw vector-less app binary linked at `0x0800_0A00`.
+        /// Raw vector-less app binary linked at `0x0800_0800`.
         app: PathBuf,
         /// New full-chip image output file.
         output: PathBuf,
@@ -42,7 +42,7 @@ pub enum UpdateCommand {
     Uart {
         /// New non-zero firmware version.
         version: u32,
-        /// Raw app binary linked at `0x0800_0A00`.
+        /// Raw app binary linked at `0x0800_0800`.
         app: PathBuf,
         /// Serial port path or `unix:<socket>` endpoint.
         port: String,
@@ -60,7 +60,7 @@ pub struct BleArgs {
     pub no_reboot: bool,
     /// New non-zero firmware version.
     pub version: u32,
-    /// Raw app binary linked at `0x0800_0A00`.
+    /// Raw app binary linked at `0x0800_0800`.
     pub app: PathBuf,
 }
 
