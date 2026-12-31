@@ -291,7 +291,7 @@ impl Lighting {
             Source::Vesc => false,
         };
         input.flag(LIGHT_EXT_SHUTDOWN)
-            || (input.mode == IdleMode::ShuttingDown && input.phase & 4 == 0)
+            || (input.mode == IdleMode::ShuttingDown && input.phase & 16 == 0)
             || input.active_slot.is_some()
             || self.toggle_flash_ms != 0
             || handtest
@@ -610,9 +610,11 @@ fn ext_shutdown_span(phase: u8) -> Option<PackedSpan> {
     PackedSpan::bar(10 - rem_by_10(phase >> 3), [255, 0, 0])
 }
 
-const fn comm_or_off_span(comm_fault: bool, phase: u8) -> Option<PackedSpan> {
-    PackedSpan::solid(if comm_fault && (phase >> 3) & 1 == 0 {
-        [255, 0, 255]
+fn comm_or_off_span(comm_fault: bool, phase: u8) -> Option<PackedSpan> {
+    PackedSpan::solid(if comm_fault {
+        // Gentle slow breathing magenta (~0.16 Hz, never drops to black or strobes).
+        let level = 16 + scale_u8(64, tri_wave(phase));
+        [level, 0, level]
     } else {
         [0; 3]
     })

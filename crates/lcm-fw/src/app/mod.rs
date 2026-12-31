@@ -666,7 +666,7 @@ impl App {
             return false;
         }
         if ext_active || mode == IdleMode::ShuttingDown {
-            return self.phase & 4 == 0;
+            return self.phase & 16 == 0;
         }
         if mode == IdleMode::Off {
             return false;
