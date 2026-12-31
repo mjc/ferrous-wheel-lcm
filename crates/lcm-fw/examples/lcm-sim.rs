@@ -1391,12 +1391,26 @@ mod tests {
 
     #[test]
     fn encoded_frames_decode_via_lcm_core() {
+        let mut link = lcm_core::Link::default();
+        let mut out = None;
+
+        let _ = link.request_universal();
         let parked = RefloatSpec::parked(600, 0b10, 0).encode_frame();
-        assert!(lcm_core::decode(&parked).is_ok());
+        let body = vesc_protocol::parse_short_frame(&parked).expect("valid parked frame");
+        assert_eq!(
+            link.receive_body_into(body, &mut out),
+            lcm_core::ReceiveStatus::Sample
+        );
 
+        let _ = link.request_universal();
         let riding = RefloatSpec::riding(590, -1200, 92, true, 3).encode_frame();
-        assert!(lcm_core::decode(&riding).is_ok());
+        let body = vesc_protocol::parse_short_frame(&riding).expect("valid riding frame");
+        assert_eq!(
+            link.receive_body_into(body, &mut out),
+            lcm_core::ReceiveStatus::Sample
+        );
 
+        link.expect_settings_telemetry();
         let vesc = VescSpec {
             decivolts: 580,
             erpm: 1500,
@@ -1404,7 +1418,11 @@ mod tests {
             fault: 0,
         }
         .encode_frame();
-        assert!(lcm_core::decode(&vesc).is_ok());
+        let body = vesc_protocol::parse_short_frame(&vesc).expect("valid vesc frame");
+        assert_eq!(
+            link.receive_body_into(body, &mut out),
+            lcm_core::ReceiveStatus::Sample
+        );
     }
 
     #[test]

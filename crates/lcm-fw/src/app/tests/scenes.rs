@@ -421,7 +421,7 @@ fn display_scene_precedence_and_override_state_advancement() {
     assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);
     let mut pad_sample = safe_telemetry();
     pad_sample.pads = FootpadState::Left;
-    Display::status_bar_with_options(
+    status_bar_with_options(
         Percent::MAX,
         &pad_sample,
         255,

@@ -3,15 +3,19 @@
 //! Refloat wire protocol definitions (`RefloatState`, `LcmFlags`, `LcmMotion`,
 //! `COMMAND_LCM_POLL`, `COMMAND_CHARGING_STATE`) live in [`refloat_protocol`].
 
-use crate::MAX_FRAME;
 use core::num::NonZeroU8;
 pub use lcm_protocol::crc;
+use refloat_protocol::encode_lcm_poll_frame;
 pub use refloat_protocol::{
     Decivolts, FootpadState, LcmBrightness, LcmFlags as RefloatFlags, LcmMotion as Motion, Percent,
     RefloatState,
 };
-use refloat_protocol::{LcmPollReply, decode_lcm_poll_payload, encode_lcm_poll_frame};
-use vesc_protocol::comm::{COMM_CUSTOM_APP_DATA, COMM_GET_VALUES, COMM_GET_VALUES_SETUP_SELECTIVE};
+#[cfg(test)]
+use refloat_protocol::{LcmPollReply, decode_lcm_poll_payload};
+#[cfg(not(target_os = "none"))]
+use vesc_protocol::comm::COMM_GET_VALUES;
+use vesc_protocol::comm::{COMM_CUSTOM_APP_DATA, COMM_GET_VALUES_SETUP_SELECTIVE};
+#[cfg(not(target_os = "none"))]
 use vesc_protocol::telemetry::decode_values_view as decode_vesc_values_view;
 pub use vesc_units::CentiampCurrent;
 
@@ -67,6 +71,7 @@ const REFLOAT_MAX_MISSES: u8 = 2;
 /// Number of VESC fallback slots spent before reprobing Refloat.
 const VESC_FALLBACK_SLOTS: u8 = 49;
 
+#[cfg(test)]
 #[inline(always)]
 const fn is_safe_parked_flags(
     state: RefloatState,
@@ -79,31 +84,6 @@ const fn is_safe_parked_flags(
         Motion::Riding { .. } => false,
     }
 }
-
-/// Rejected packet. Invalid input never counts as a successful poll.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    /// Missing delimiter, bad CRC, or incorrect frame length.
-    Frame,
-    /// Unsupported command or invalid telemetry fields.
-    Payload,
-    /// No matching request in flight.
-    Unexpected,
-}
-
-#[cfg(not(target_os = "none"))]
-impl core::fmt::Display for Error {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Frame => f.write_str("invalid short frame"),
-            Self::Payload => f.write_str("invalid telemetry payload"),
-            Self::Unexpected => f.write_str("unexpected telemetry reply"),
-        }
-    }
-}
-
-#[cfg(not(target_os = "none"))]
-impl core::error::Error for Error {}
 
 /// Protocol-specific payload carried by a [`Telemetry`] sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +101,7 @@ pub enum Source {
     Vesc,
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn telemetry_from_refloat(sample: &refloat_protocol::LcmSample<'_>) -> Telemetry {
     let flags = sample.flags();
@@ -183,7 +164,9 @@ impl Telemetry {
         else {
             return false;
         };
-        is_safe_parked_flags(state, self.motion, true, handtest)
+        matches!(self.motion, Motion::Parked { .. })
+            && state.allows_shutdown()
+            && !handtest
             && self.erpm.unsigned_abs() <= SHUTDOWN_MAX_ERPM
             && self.input_current.as_centiamps().unsigned_abs() <= SHUTDOWN_MAX_CENTIAMPS
     }
@@ -228,23 +211,6 @@ impl Telemetry {
     }
 }
 
-/// A disabled external module is an explicit response with no telemetry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reply {
-    /// Refloat returned the header alone.
-    Disabled,
-    /// Validated telemetry.
-    Sample(Telemetry),
-}
-
-#[inline(always)]
-fn frame_body(frame: &[u8]) -> Result<&[u8], Error> {
-    if frame.len() > MAX_FRAME {
-        return Err(Error::Frame);
-    }
-    vesc_protocol::parse_short_frame(frame).ok_or(Error::Frame)
-}
-
 #[inline(always)]
 const fn permille_to_percent(permille: u16) -> u8 {
     let [lo, hi] = permille.to_le_bytes();
@@ -279,10 +245,11 @@ fn vesc_telemetry(
     }
 }
 
-fn decode_values(body: &[u8]) -> Result<Telemetry, Error> {
-    let values = decode_vesc_values_view(body).ok_or(Error::Payload)?;
-    let voltage = Decivolts::from_wire_i16(values.decivolts()).ok_or(Error::Payload)?;
-    Ok(vesc_telemetry(
+#[cfg(not(target_os = "none"))]
+fn decode_values(body: &[u8]) -> Option<Telemetry> {
+    let values = decode_vesc_values_view(body)?;
+    let voltage = Decivolts::from_wire_i16(values.decivolts())?;
+    Some(vesc_telemetry(
         values.duty_percent(),
         values.erpm(),
         values.input_current(),
@@ -357,23 +324,6 @@ pub fn decode_values_selective_battery(body: &[u8]) -> Option<Option<Percent>> {
     decode_values_selective_into(body, None).map(decode_raw_pct)
 }
 
-/// Decode a `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) payload matching
-/// [`VALUES_SETUP_SELECTIVE_MASK`], returning `(telemetry, battery_level)`.
-///
-/// Out-of-range `battery_level` values (outside `0..=1000` permille) yield
-/// `None` without rejecting the rest of the telemetry sample.
-///
-/// # Errors
-///
-/// Returns [`Error::Payload`] when the command, echoed mask, length, duty,
-/// or pack voltage is invalid.
-pub fn decode_values_selective(body: &[u8]) -> Result<(Telemetry, Option<Percent>), Error> {
-    let mut slot = None;
-    let raw_pct = decode_values_selective_into(body, Some(&mut slot)).ok_or(Error::Payload)?;
-    let telemetry = slot.ok_or(Error::Payload)?;
-    Ok((telemetry, decode_raw_pct(raw_pct)))
-}
-
 fn decode_refloat_into(body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
     let [COMM_CUSTOM_APP_DATA, 101, 24, rest @ ..] = body else {
         return ReceiveStatus::Error;
@@ -437,22 +387,6 @@ fn decode_refloat_into(body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatu
         fault: NonZeroU8::new(head[1]),
     });
     ReceiveStatus::Sample
-}
-
-/// Decode exactly one UART frame. The receive driver must discard partial
-/// frames on timeout or overrun. Optional relay bytes never dispatch commands.
-pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
-    let body = frame_body(frame)?;
-    match body.first() {
-        Some(&COMM_GET_VALUES) => decode_values(body).map(Reply::Sample),
-        Some(&COMM_GET_VALUES_SETUP_SELECTIVE) => {
-            decode_values_selective(body).map(|(sample, _)| Reply::Sample(sample))
-        }
-        _ => match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
-            LcmPollReply::Disabled => Ok(Reply::Disabled),
-            LcmPollReply::Active(sample) => Ok(Reply::Sample(telemetry_from_refloat(&sample))),
-        },
-    }
 }
 
 /// Compact 1-byte protocol discovery and fallback state for [`Link`]:
@@ -574,15 +508,7 @@ impl Link {
         }
     }
 
-    fn accept_source(
-        &mut self,
-        source: PendingSource,
-        disabled: bool,
-        vesc_battery_pct: u8,
-    ) -> Result<(), Error> {
-        if self.pending != Some(source) {
-            return Err(Error::Unexpected);
-        }
+    fn accept_source(&mut self, source: PendingSource, disabled: bool, vesc_battery_pct: u8) {
         self.pending = None;
         self.last_vesc_battery_pct = vesc_battery_pct;
         if disabled {
@@ -590,7 +516,6 @@ impl Link {
         } else if source == PendingSource::Refloat {
             self.phase = PHASE_REFLOAT_IDENTIFIED;
         }
-        Ok(())
     }
 }
 
@@ -614,17 +539,17 @@ impl Link {
     pub fn receive_body_into(&mut self, body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
         match body.first() {
             #[cfg(not(target_os = "none"))]
-            Some(&COMM_GET_VALUES) => match self.receive_body(body) {
-                Ok(Some(sample)) => {
-                    *out = Some(sample);
-                    ReceiveStatus::Sample
+            Some(&COMM_GET_VALUES) => {
+                if self.pending != Some(PendingSource::Vesc) {
+                    return ReceiveStatus::Error;
                 }
-                Ok(None) => {
-                    *out = None;
-                    ReceiveStatus::Disabled
-                }
-                Err(_) => ReceiveStatus::Error,
-            },
+                let Some(sample) = decode_values(body) else {
+                    return ReceiveStatus::Error;
+                };
+                *out = Some(sample);
+                self.accept_source(PendingSource::Vesc, false, NO_VESC_BATTERY_PCT);
+                ReceiveStatus::Sample
+            }
             Some(&COMM_GET_VALUES_SETUP_SELECTIVE) => {
                 if self.pending != Some(PendingSource::Vesc) {
                     return ReceiveStatus::Error;
@@ -632,7 +557,7 @@ impl Link {
                 let Some(raw_pct) = decode_values_selective_into(body, Some(out)) else {
                     return ReceiveStatus::Error;
                 };
-                let _ = self.accept_source(PendingSource::Vesc, false, raw_pct);
+                self.accept_source(PendingSource::Vesc, false, raw_pct);
                 ReceiveStatus::Sample
             }
             _ => {
@@ -642,55 +567,16 @@ impl Link {
                 let status = decode_refloat_into(body, out);
                 match status {
                     ReceiveStatus::Sample => {
-                        let _ =
-                            self.accept_source(PendingSource::Refloat, false, NO_VESC_BATTERY_PCT);
+                        self.accept_source(PendingSource::Refloat, false, NO_VESC_BATTERY_PCT);
                     }
                     ReceiveStatus::Disabled => {
-                        let _ =
-                            self.accept_source(PendingSource::Refloat, true, NO_VESC_BATTERY_PCT);
+                        self.accept_source(PendingSource::Refloat, true, NO_VESC_BATTERY_PCT);
                     }
                     ReceiveStatus::Error => {}
                 }
                 status
             }
         }
-    }
-
-    /// Accept one matching short-frame payload whose framing and CRC-16 were
-    /// already verified by the caller.
-    #[inline(always)]
-    pub fn receive_body(&mut self, body: &[u8]) -> Result<Option<Telemetry>, Error> {
-        let (source, disabled, vesc_battery_pct, telemetry) = match body.first() {
-            #[cfg(not(target_os = "none"))]
-            Some(&COMM_GET_VALUES) => (
-                PendingSource::Vesc,
-                false,
-                NO_VESC_BATTERY_PCT,
-                Some(decode_values(body)?),
-            ),
-            Some(&COMM_GET_VALUES_SETUP_SELECTIVE) => {
-                let (sample, battery_pct) = decode_values_selective(body)?;
-                let raw_pct = battery_pct.map_or(NO_VESC_BATTERY_PCT, |p| p.get() + 1);
-                (PendingSource::Vesc, false, raw_pct, Some(sample))
-            }
-            _ => match decode_lcm_poll_payload(body).map_err(|_| Error::Payload)? {
-                LcmPollReply::Disabled => (PendingSource::Refloat, true, NO_VESC_BATTERY_PCT, None),
-                LcmPollReply::Active(sample) => (
-                    PendingSource::Refloat,
-                    false,
-                    NO_VESC_BATTERY_PCT,
-                    Some(telemetry_from_refloat(&sample)),
-                ),
-            },
-        };
-        self.accept_source(source, disabled, vesc_battery_pct)?;
-        Ok(telemetry)
-    }
-
-    /// Accept one matching reply. A corrupt packet leaves the slot pending.
-    #[inline(never)]
-    pub fn receive(&mut self, frame: &[u8]) -> Result<Option<Telemetry>, Error> {
-        self.receive_body(frame_body(frame)?)
     }
 }
 
