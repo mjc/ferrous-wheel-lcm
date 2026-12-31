@@ -345,7 +345,7 @@ impl App {
     }
 
     /// A queued settings reply takes this slot without advancing the poll schedule.
-    pub(crate) fn next_exchange(&mut self, frame: &mut [u8]) -> Exchange {
+    pub(crate) fn next_exchange(&mut self, frame: &mut [u8; lcm_core::MAX_FRAME]) -> Exchange {
         if let Some(reply) = frame.first_chunk_mut::<{ settings::RESPONSE_FRAME_LEN }>()
             && self.take_settings_reply_into(reply)
         {
@@ -608,10 +608,12 @@ impl App {
     #[inline(never)]
     pub fn step<P: Platform>(&mut self, platform: &mut P, rx: &mut [u8]) -> AppAction {
         platform.pet_watchdog();
-        let mut settings_tx = [0u8; settings::RESPONSE_FRAME_LEN];
+        let mut settings_tx = [0u8; lcm_core::MAX_FRAME];
         use crate::uart::UartRequest;
         let request = self.next_exchange(&mut settings_tx);
-        let tx = request.frame().unwrap_or(&settings_tx);
+        let tx = request
+            .frame()
+            .unwrap_or(&settings_tx[..settings::RESPONSE_FRAME_LEN]);
         let kind = request.kind();
         let frame_len = platform.exchange_uart_frame(tx, rx);
         let frame = frame_len.and_then(|n| rx.get(..n));

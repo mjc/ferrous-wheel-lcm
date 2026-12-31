@@ -5,6 +5,7 @@
 //! overrun.
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroU8;
 use vesc_protocol::push_short_frame_byte;
 
 /// Timeout (`ms`) for finishing transmission of a short request frame.
@@ -183,7 +184,7 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
         buf: &mut [u8],
         buf_tx_len: usize,
         now_ms: u8,
-    ) -> Option<(K, u8)> {
+    ) -> Option<(K, Option<NonZeroU8>)> {
         let request = self.request?;
         self.poll_active(port, buf, buf_tx_len, now_ms, request)
     }
@@ -196,12 +197,12 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
         buf_tx_len: usize,
         now_ms: u8,
         request: R,
-    ) -> Option<(K, u8)> {
+    ) -> Option<(K, Option<NonZeroU8>)> {
         let is_tx = self.phase == Phase::Tx;
         let limit = if is_tx { TX_TIMEOUT_MS } else { RX_TIMEOUT_MS };
         if now_ms.wrapping_sub(self.started_ms) >= limit {
             self.request = None;
-            return Some((request.kind(), 0));
+            return Some((request.kind(), None));
         }
         if is_tx {
             let mut pos = self.pos;
@@ -232,7 +233,7 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
         port: &mut impl UartPort,
         rx_buf: &mut [u8],
         kind: K,
-    ) -> Option<(K, u8)> {
+    ) -> Option<(K, Option<NonZeroU8>)> {
         let mut used_usize = usize::from(self.pos);
         let mut budget = MAX_DRAIN_POLLS;
         while budget != 0 {
@@ -249,7 +250,7 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
                 Ok(Some(len)) => match u8::try_from(len) {
                     Ok(frame_len) => {
                         self.request = None;
-                        return Some((kind, frame_len));
+                        return Some((kind, NonZeroU8::new(frame_len)));
                     }
                     Err(_) => used_usize = 0,
                 },
@@ -385,7 +386,7 @@ mod tests {
             .extend(REQ_FRAME.into_iter().map(RxByte::Byte));
         assert_eq!(
             uart.poll_frame_shared(&mut port, &mut rx, reply_len, 1),
-            Some((1, 6))
+            Some((1, NonZeroU8::new(6)))
         );
         port.tx_written.clear();
         uart.start(&mut port, &REQ_FRAME, 2, 2);
@@ -465,7 +466,7 @@ mod tests {
                 prop_assert!(tx_session.idle_window().is_none());
                 prop_assert_eq!(
                     tx_session.poll_frame_shared(&mut tx_port, &mut rx_buf, REQ_FRAME.len(), start_ms.wrapping_add(tx_timeout_dt)),
-                    Some((kind, 0))
+                    Some((kind, None))
                 );
             } else {
                 tx_session.start(&mut tx_port, &REQ_FRAME, kind, start_ms);
@@ -477,7 +478,7 @@ mod tests {
                 prop_assert!(tx_session.idle_window().is_none());
                 prop_assert_eq!(
                     tx_session.poll_frame_shared(&mut tx_port, &mut rx_buf, 0, start_ms.wrapping_add(tx_timeout_dt)),
-                    Some((kind, 0))
+                    Some((kind, None))
                 );
             }
             prop_assert!(tx_session.is_idle());
@@ -502,7 +503,7 @@ mod tests {
                 prop_assert!(rx_session.idle_window().is_none());
                 prop_assert_eq!(
                     rx_session.poll_frame_shared(&mut rx_port, &mut rx_buf, REQ_FRAME.len(), rx_started.wrapping_add(rx_timeout_dt)),
-                    Some((kind, 0))
+                    Some((kind, None))
                 );
             } else {
                 rx_session.start(&mut rx_port, &REQ_FRAME, kind, start_ms);
@@ -518,7 +519,7 @@ mod tests {
                 prop_assert!(rx_session.idle_window().is_none());
                 prop_assert_eq!(
                     rx_session.poll_frame_shared(&mut rx_port, &mut rx_buf, 0, rx_started.wrapping_add(rx_timeout_dt)),
-                    Some((kind, 0))
+                    Some((kind, None))
                 );
             }
             prop_assert!(rx_session.is_idle());
@@ -595,7 +596,10 @@ mod tests {
                 }
             }
 
-            prop_assert_eq!(completed, Some((kind, u8::try_from(reply.len()).unwrap())));
+            prop_assert_eq!(
+                completed,
+                Some((kind, NonZeroU8::new(u8::try_from(reply.len()).unwrap())))
+            );
             prop_assert!(session.is_idle());
             prop_assert!(session.idle_window().is_some());
             prop_assert_eq!(parse_short_frame(&rx_buf[..reply.len()]), Some(payload.as_slice()));
@@ -639,13 +643,13 @@ mod tests {
 
                         match outcome {
                             None => {}
-                            Some((kind, 0)) => {
+                            Some((kind, None)) => {
                                 prop_assert_eq!(expected_kind, Some(kind));
                                 expected_kind = None;
                             }
-                            Some((kind, len)) => {
+                            Some((kind, Some(len))) => {
                                 prop_assert_eq!(expected_kind, Some(kind));
-                                let len_usize = usize::from(len);
+                                let len_usize = usize::from(len.get());
                                 prop_assert!(len_usize >= 6 && len_usize <= rx_buf.len());
                                 prop_assert_eq!(rx_buf[0], 0x02);
                                 prop_assert_eq!(rx_buf[len_usize - 1], 0x03);

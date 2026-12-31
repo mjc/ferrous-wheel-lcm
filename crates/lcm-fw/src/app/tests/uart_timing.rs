@@ -67,10 +67,10 @@ fn refloat_reply_survives_adc_deadline_in_every_pixel_phase() {
             let mut sampled = None;
             let mut received = None;
             while ms < 8 {
-                if let Some((kind, len)) =
+                if let Some((kind, Some(len))) =
                     uart.poll_frame_shared(&mut wire, &mut buf, settings::RESPONSE_FRAME_LEN, ms)
                 {
-                    let rx = &buf[..usize::from(len)];
+                    let rx = &buf[..usize::from(len.get())];
                     assert_eq!(rx, reply);
                     assert_eq!(
                         app.observe_frame(kind, Some(rx), &mut board),
@@ -133,7 +133,7 @@ fn pending_scan_resumes_on_timeout_even_across_clock_wrap() {
     let timeout = start.wrapping_add(crate::uart::RX_TIMEOUT_MS);
     assert_eq!(
         uart.poll_frame_shared(&mut wire, &mut buf, 0, timeout),
-        Some((PollKind::Telemetry, 0))
+        Some((PollKind::Telemetry, None))
     );
     assert!(uart.idle_when_due(&mut adc).is_some());
     assert!(uart.idle_when_due(&mut adc).is_none());

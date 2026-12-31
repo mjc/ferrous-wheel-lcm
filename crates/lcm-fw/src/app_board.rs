@@ -109,6 +109,7 @@ pub fn run_app() -> ! {
     };
     let mut app = App::new_blank();
     let mut frame = [0u8; lcm_core::MAX_FRAME];
+    const _: () = assert!(lcm_core::MAX_FRAME >= lcm_core::prefs::PREFS_BYTES);
     if let Some(prefs_buf) = frame.first_chunk_mut::<{ lcm_core::prefs::PREFS_BYTES }>() {
         app.load_prefs_with_buf(&mut platform, prefs_buf);
     }
@@ -125,11 +126,7 @@ pub fn run_app() -> ! {
             lcm_protocol::settings::RESPONSE_FRAME_LEN,
             now_ms,
         ) {
-            let payload = if len == 0 {
-                None
-            } else {
-                frame.get(..usize::from(len))
-            };
+            let payload = len.map(|len| &frame[..usize::from(len.get())]);
             app.observe_frame(kind, payload, &mut platform)
         } else {
             AppAction::Continue
