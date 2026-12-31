@@ -114,6 +114,7 @@ struct EmuState<'a> {
     last_poll_ms: Option<u32>,
     poll_periods_ms: Vec<u32>,
     in_app: bool,
+    app_instructions: Option<u64>,
     bootloader_min_sp: u64,
     app_min_sp: u64,
     ramcode_max_offset: u64,
@@ -240,6 +241,7 @@ pub struct EmuResult {
     pub(super) eeprom: [u8; EEPROM_BYTES],
     pub(super) stop_reason: Option<StopReason>,
     pub(super) app_entered: bool,
+    pub(super) app_instructions: Option<u64>,
     pub(super) bootloader_stack_bytes: u64,
     pub(super) app_stack_bytes: u64,
     pub(super) ramcode_bytes: u64,
@@ -350,6 +352,7 @@ fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState<'_>>, countflag: bool) -> bool
 }
 
 pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
+    let count_app_instructions = std::env::var_os("LCM_COUNT_INSNS").is_some();
     let entry_base = ROM;
     let base_off = (entry_base - ROM) as usize;
     let sp = u32::from_le_bytes(flash_in[base_off..base_off + 4].try_into().unwrap());
@@ -394,6 +397,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         last_poll_ms: None,
         poll_periods_ms: Vec::new(),
         in_app: false,
+        app_instructions: count_app_instructions.then_some(0),
         bootloader_min_sp: u64::from(sp),
         app_min_sp: u64::from(INITIAL_MSP),
         ramcode_max_offset: 0,
@@ -1645,6 +1649,17 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         .expect("add IWDG expiration block hook");
     }
 
+    // Unicorn calls a code hook once for each executed instruction. Install it only for
+    // opt-in runs, and limit it to the app flash slot so bootloader instructions are excluded.
+    if count_app_instructions {
+        cpu.add_code_hook(APP_ROM, ROM + FLASH_SIZE as u64 - 1, |uc, _addr, _size| {
+            if let Some(count) = uc.get_data_mut().app_instructions.as_mut() {
+                *count += 1;
+            }
+        })
+        .expect("add app instruction counter hook");
+    }
+
     cpu.emu_start(u64::from(pc), 0, 0, cfg.max_insns)
         .expect("emulate Cortex-M0 firmware");
 
@@ -1690,6 +1705,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         eeprom: eeprom_out,
         stop_reason: st.stop_reason,
         app_entered: st.in_app,
+        app_instructions: st.app_instructions,
         bootloader_stack_bytes: u64::from(INITIAL_MSP) - st.bootloader_min_sp,
         app_stack_bytes: u64::from(INITIAL_MSP) - st.app_min_sp,
         ramcode_bytes: st.ramcode_max_offset,

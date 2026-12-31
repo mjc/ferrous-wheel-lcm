@@ -50,6 +50,12 @@ fn every_effect_drives_the_bar_and_fits_the_stack() {
             frames.len(),
             vesc_protocol::crc16(&res.grb)
         );
+        if let Some(instructions) = res.app_instructions {
+            println!(
+                "[LCM_COUNT_INSNS] {effect:?}: app_instructions={instructions}, frames={}",
+                frames.len()
+            );
+        }
     }
 }
 

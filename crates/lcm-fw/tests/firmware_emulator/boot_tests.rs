@@ -39,6 +39,12 @@ fn unicorn_cold_boot_boots_app_and_measures_stack() {
         res.adc_reads,
         res.ws2812_writes,
     );
+    if let Some(instructions) = res.app_instructions {
+        let frames = res.grb.len() / 30;
+        println!(
+            "[LCM_COUNT_INSNS] cold boot: app_instructions={instructions}, frames={frames} (simulated ticks, instruction count excludes bootloader)"
+        );
+    }
 }
 
 #[test]
