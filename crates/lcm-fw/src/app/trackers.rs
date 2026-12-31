@@ -168,6 +168,7 @@ impl ChargeTracker {
         }
     }
 
+    #[inline(never)]
     pub(super) fn update_20ms(
         &mut self,
         telemetry: Option<&Telemetry>,

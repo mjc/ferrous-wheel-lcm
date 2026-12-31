@@ -312,7 +312,6 @@ impl Preferences {
     }
 
     /// Select a headlight preset and synchronize manual headlight brightness.
-    #[inline(always)]
     pub fn apply_headlight_preset(&mut self, preset: HeadlightPreset) {
         self.headlight_preset = preset;
         self.headlight_brightness = preset.percent();
@@ -320,7 +319,6 @@ impl Preferences {
 
     /// Set the status-bar effect while preserving the `Battery -> Ride: Rainbow`
     /// split and enabling status LEDs unless `Effect::Off` is selected.
-    #[inline(always)]
     pub fn apply_bar_effect(&mut self, effect: Effect) {
         self.set_animation(AnimSlot::Idle, effect);
         self.set_animation(
@@ -335,7 +333,6 @@ impl Preferences {
     }
 
     /// Set the high-duty alert threshold while keeping duty alerts enabled.
-    #[inline(always)]
     pub fn apply_duty_alarm(&mut self, threshold: DutyAlertThreshold) {
         self.duty_alert_pct = threshold;
         self.set_flag(Self::FLAG_DUTY_ALERTS, true);

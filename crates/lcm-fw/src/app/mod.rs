@@ -314,21 +314,22 @@ impl App {
                 return AppAction::Continue;
             }
             match settings::classify_request_payload(body) {
-                DecodedSettingsRequest::Valid(req) => {
-                    let action = self.observe_settings_slot(kind, platform);
-                    if action == AppAction::Continue {
-                        self.handle_settings_request(req, platform);
-                    }
-                    return action;
-                }
-                DecodedSettingsRequest::InvalidValue { seq } => {
-                    let action = self.observe_settings_slot(kind, platform);
-                    if action == AppAction::Continue {
-                        self.queue_invalid_settings_reply(seq);
-                    }
-                    return action;
-                }
                 DecodedSettingsRequest::NotSettings => {}
+                decoded => {
+                    let action = self.observe_settings_slot(kind, platform);
+                    if action == AppAction::Continue {
+                        match decoded {
+                            DecodedSettingsRequest::Valid(req) => {
+                                self.handle_settings_request(req, platform);
+                            }
+                            DecodedSettingsRequest::InvalidValue { seq } => {
+                                self.queue_invalid_settings_reply(seq);
+                            }
+                            DecodedSettingsRequest::NotSettings => {}
+                        }
+                    }
+                    return action;
+                }
             }
         }
         self.apply_poll_result(kind, payload, platform)
@@ -517,8 +518,8 @@ impl App {
     pub fn step<P: Platform>(&mut self, platform: &mut P, rx: &mut [u8]) -> AppAction {
         platform.pet_watchdog();
         let mut settings_tx = [0u8; settings::RESPONSE_FRAME_LEN];
-        let (tx, kind) = if let Some(len) = self.take_settings_reply_into(&mut settings_tx) {
-            (&settings_tx[..len], PollKind::SettingsReply)
+        let (tx, kind) = if self.take_settings_reply_into(&mut settings_tx) {
+            (&settings_tx[..], PollKind::SettingsReply)
         } else {
             self.next_poll_request()
         };

@@ -153,7 +153,7 @@ pub fn run_app() -> ! {
             if poll_div.tick_when(uart.is_idle()) {
                 if let Some(reply_buf) =
                     frame.first_chunk_mut::<{ lcm_protocol::settings::RESPONSE_FRAME_LEN }>()
-                    && app.take_settings_reply_into(reply_buf).is_some()
+                    && app.take_settings_reply_into(reply_buf)
                 {
                     uart.start_buffered(&mut port, PollKind::SettingsReply, now_ms);
                 } else {

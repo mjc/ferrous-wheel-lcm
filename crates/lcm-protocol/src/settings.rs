@@ -392,11 +392,10 @@ pub fn decode_request_frame(frame: &[u8]) -> Option<SettingsRequest> {
 ///
 /// Trust-boundary callers constructing raw [`SettingsSnapshot`] values should
 /// use [`encode_response_into`] so domain validation runs before framing.
-#[must_use]
 pub fn encode_response_validated_into(
     response: SettingsResponse,
     out: &mut [u8; RESPONSE_FRAME_LEN],
-) -> bool {
+) {
     let snap = response.snapshot;
     let payload = &mut out[2..2 + RESPONSE_PAYLOAD_LEN];
     payload[0] = FRAME_PREFIX[0];
@@ -415,7 +414,7 @@ pub fn encode_response_validated_into(
     payload[13] = snap.ride_effect;
     payload[14] = snap.duty_alert_pct;
     payload[15] = snap.personal_color_hue;
-    seal_short_frame(out)
+    let _ = seal_short_frame(out);
 }
 
 /// Encode a settings response into a complete VESC short frame.
@@ -427,7 +426,8 @@ pub fn encode_response_into(
     if !response.snapshot.is_valid() {
         return false;
     }
-    encode_response_validated_into(response, out)
+    encode_response_validated_into(response, out);
+    true
 }
 
 /// Decode a settings response payload (excluding short-frame header and trailer).

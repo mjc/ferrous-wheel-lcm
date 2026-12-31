@@ -300,6 +300,30 @@ pub struct Display {
 }
 
 impl Display {
+    /// Return the riding duty percentage when the duty gauge owns the status bar
+    /// (`duty_alarm_pct != 0` and riding at `>= 70%`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn high_duty_override(motion: Motion, duty_alarm_pct: u8) -> Option<u8> {
+        if duty_alarm_pct != 0
+            && let Motion::Riding {
+                duty: duty @ DUTY_BAR_MIN..,
+                ..
+            } = motion
+        {
+            Some(duty)
+        } else {
+            None
+        }
+    }
+
+    /// Compute Floatwheel's footpad fade scale (`None` once faded out at `|erpm| >= 475`).
+    #[inline(always)]
+    #[must_use]
+    pub fn footpad_fade_scale(motion: Motion, erpm: i32) -> Option<u8> {
+        footpad_fade_scale(motion, erpm)
+    }
+
     /// Return whether footpad indicators are currently visible for `(motion, erpm)`.
     ///
     /// Mirrors [`Self::status_bar_with_options`] (`Some` while parked or fading below
@@ -334,6 +358,72 @@ impl Display {
         }
     }
 
+    /// Paint the riding high-duty gauge directly onto `pixels`.
+    pub fn paint_duty_bar(
+        duty: u8,
+        duty_alarm_pct: u8,
+        bar_intensity: u8,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
+        let color = if duty >= duty_alarm_pct {
+            BarColor::Red
+        } else {
+            BarColor::Green
+        };
+        paint_gauge(pixels, div_by_10(duty.min(100)), None, color, bar_intensity);
+    }
+
+    /// Paint footpads with a precomputed `fade_scale`, returning `false` when
+    /// scaling collapsed the color to `[0; 3]` so the caller can fall through to
+    /// the battery bar.
+    pub fn paint_footpad_bar(
+        t: &Telemetry,
+        fade_scale: u8,
+        bar_intensity: u8,
+        pad_color_rgb: Option<[u8; 3]>,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) -> bool {
+        let mut rgb = match pad_color_rgb {
+            Some(base) => base,
+            None => {
+                let color = match t.source {
+                    Source::Refloat { .. } => BarColor::Teal,
+                    Source::Vesc => BarColor::Blue,
+                };
+                color.to_rgb(bar_intensity)
+            }
+        };
+        for ch in &mut rgb {
+            *ch = scale_u8(*ch, fade_scale);
+        }
+        if rgb != [0; 3] {
+            paint_footpads(pixels, t.pads, rgb);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Paint the battery gauge (or clear while riding with healthy SoC).
+    pub fn paint_battery_bar(
+        percent: Percent,
+        t: &Telemetry,
+        bar_intensity: u8,
+        slow_ride_battery: bool,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
+        let show_healthy =
+            is_parked(t.motion) || (slow_ride_battery && is_slow_riding(t.motion, t.erpm));
+        match classify_battery_bar(percent, show_healthy) {
+            BarPattern::Off => crate::anim::fill_bar(pixels, 0, [0; 3]),
+            BarPattern::Gauge {
+                count,
+                lead_q16,
+                color,
+            } => paint_gauge(pixels, count, lead_q16, color, bar_intensity),
+        }
+    }
+
     /// Paint the status bar with explicit brightness, configurable red duty-alarm
     /// threshold (`0` disables duty gauge, otherwise red at `>= duty_alarm_pct`),
     /// optional personal-color footpads, and optional ALCM slow-riding battery display.
@@ -346,51 +436,17 @@ impl Display {
         slow_ride_battery: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        if duty_alarm_pct != 0
-            && let Motion::Riding {
-                duty: duty @ DUTY_BAR_MIN..,
-                ..
-            } = t.motion
-        {
-            let color = if duty >= duty_alarm_pct {
-                BarColor::Red
-            } else {
-                BarColor::Green
-            };
-            paint_gauge(pixels, div_by_10(duty.min(100)), None, color, bar_intensity);
+        if let Some(duty) = Self::high_duty_override(t.motion, duty_alarm_pct) {
+            Self::paint_duty_bar(duty, duty_alarm_pct, bar_intensity, pixels);
             return;
         }
         if !t.pads.is_clear()
             && let Some(scale) = footpad_fade_scale(t.motion, t.erpm)
+            && Self::paint_footpad_bar(t, scale, bar_intensity, pad_color_rgb, pixels)
         {
-            let mut rgb = match pad_color_rgb {
-                Some(base) => base,
-                None => {
-                    let color = match t.source {
-                        Source::Refloat { .. } => BarColor::Teal,
-                        Source::Vesc => BarColor::Blue,
-                    };
-                    color.to_rgb(bar_intensity)
-                }
-            };
-            for ch in &mut rgb {
-                *ch = scale_u8(*ch, scale);
-            }
-            if rgb != [0; 3] {
-                paint_footpads(pixels, t.pads, rgb);
-                return;
-            }
+            return;
         }
-        let show_healthy =
-            is_parked(t.motion) || (slow_ride_battery && is_slow_riding(t.motion, t.erpm));
-        match classify_battery_bar(percent, show_healthy) {
-            BarPattern::Off => crate::anim::fill_bar(pixels, 0, [0; 3]),
-            BarPattern::Gauge {
-                count,
-                lead_q16,
-                color,
-            } => paint_gauge(pixels, count, lead_q16, color, bar_intensity),
-        }
+        Self::paint_battery_bar(percent, t, bar_intensity, slow_ride_battery, pixels);
     }
 }
 
