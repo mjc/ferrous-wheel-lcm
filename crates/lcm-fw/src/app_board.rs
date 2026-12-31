@@ -38,16 +38,7 @@ impl BoardPlatform {
         Buzzer::default().deactivate();
         set_headlights(&self.pwm, Headlight::OFF);
         PowerLatch::default().deactivate();
-        let mut released = false;
-        loop {
-            Watchdog::pet();
-            if !self.button_pressed() {
-                released = true;
-            } else if released {
-                system::sys_reset();
-            }
-            hk32f030m::cortex_m::asm::nop();
-        }
+        crate::board::wait_for_wake(&self.tick)
     }
 }
 

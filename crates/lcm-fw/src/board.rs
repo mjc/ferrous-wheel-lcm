@@ -18,14 +18,17 @@
 //! - `PD5`: `SWDIO` (strictly preserved)
 #![forbid(unsafe_code)]
 
-use crate::signal::{ActiveHigh, ActiveLow, ActiveOutput};
+use crate::signal::{ActiveHigh, ActiveInput, ActiveLow, ActiveOutput};
 use crate::uart::{RxByte, UartPort};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, OutputPin};
 use hk32f030m::hal::{
     adc::{Adc1, AdcChannel, mv_to_counts},
     gpio::{self, Input, Output},
+    iwdg::Watchdog,
+    system,
     tim1::Pwm977Hz,
+    time::MillisecondTick,
     usart::{RxPoll, Uart1Ready},
     ws2812,
 };
@@ -90,6 +93,32 @@ impl<const PORT: u32, const PIN: u8> OutputPin for BoardOutput<PORT, PIN> {
 
 /// Active-low power button input on `PC3`.
 pub type PowerButton = ActiveLow<Input<GPIOC_BASE, 3>>;
+
+/// PA2 is low but VDD may persist. Reject bounce on both edges of PC3
+/// before requesting a warm reset (the shim reasserts PA2 on that path).
+pub fn wait_for_wake(tick: &MillisecondTick) -> ! {
+    const STABLE_MS: u32 = 50;
+    // Edge 0 requires release, edge 1 requires a new press. Keep the
+    // phase word-sized so Thumb-1 needs no narrowing on the hot path.
+    let mut edge = 0u32;
+    let mut left = STABLE_MS;
+    loop {
+        Watchdog::pet();
+        while !tick.tick() {}
+        if u32::from(PowerButton::default().is_active()) == edge {
+            left -= 1;
+            if left != 0 {
+                continue;
+            }
+            edge += 1;
+            if edge == 2 {
+                system::sys_reset()
+            }
+        }
+        left = STABLE_MS;
+    }
+}
+
 /// Active-low status LED output on `PA1`.
 pub type StatusLed = ActiveLow<BoardOutput<GPIOA_BASE, 1>>;
 /// Active-high power-latch output on `PA2`.

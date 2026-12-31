@@ -35,8 +35,8 @@ mod target {
         Pull, RCC_BASE, RegisterUpdate, SysTickReload, USART1_BASE, is_swd_safe_1bit,
         is_swd_safe_2bit, is_swd_safe_afrl, rcc, usart1,
     };
-    use lcm_fw::board::{PowerButton, StatusLed, TX_TIMEOUT_MS};
-    use lcm_fw::signal::{ActiveInput, ActiveOutput};
+    use lcm_fw::board::{StatusLed, TX_TIMEOUT_MS, wait_for_wake};
+    use lcm_fw::signal::ActiveOutput;
     use lcm_protocol::update::{
         APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET, APP_WRITABLE_MASK,
         BL_SLOT_A_MAGIC, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8, DONE_PAGE_INDEX, FRAME_PREFIX,
@@ -47,6 +47,7 @@ mod target {
     const MAINTENANCE_POLLS: u32 = 600;
     const RECOVERY_POLLS: u32 = 20;
     const COLD_BOOT_WAIT_MS: u32 = 500;
+    const RELEASE_DEBOUNCE_MS: u32 = 50;
     const HOLD_MS: u32 = 4_000;
     const RELEASE_WAIT_MS: u32 = 10 << 10;
     const CLOCK_WAIT_LIMIT: u32 = 1 << 16;
@@ -383,23 +384,32 @@ mod target {
         }
     }
 
+    /// Derive both address parameters from the section at each call site.
+    /// Only GPIO metadata encodes a port index (bits 7:6 become bits 11:10).
+    #[inline(always)]
+    #[expect(
+        unsafe_code,
+        reason = "caller owns the selected RCC or GPIO peripherals"
+    )]
+    unsafe fn apply_reg_ops(section: RegOpSection) {
+        let (base, hi_shift) = match section {
+            RegOpSection::Rcc => (RCC_BASE, 0),
+            RegOpSection::PreGpio | RegOpSection::PostGpio => (GPIOA_BASE, 4),
+        };
+        // SAFETY: The caller owns the selected peripherals. The match above
+        // pairs each section with its validated address encoding.
+        unsafe { apply_ops(section, base, hi_shift) }
+    }
+
     /// Apply sentinel-terminated packed byte-lane RMW operations starting at `REG_OPS[section]`.
-    /// Passing `section` in `r0` (not `base`) also avoids false matches in the static Thumb-1
-    /// auditor's `write_reg(r0=addr, r1=val)` helper heuristic.
-    /// For `GPIOA_BASE` (`0x4800_0000`), `(base >> 25) & 4 == 4` shifts `meta[7:6]` left by 4
-    /// (`port << 10`); for `RCC_BASE` (`0x4002_1000`), `(base >> 25) & 4 == 0`.
+    /// Passing `section` first also avoids false matches in the static Thumb-1 auditor.
     #[expect(
         unsafe_code,
         clippy::multiple_unsafe_ops_per_block,
         reason = "applies compile-time checked RCC/GPIO RMW tables"
     )]
     #[inline(never)]
-    unsafe fn apply_reg_ops(section: RegOpSection, base: u32) {
-        const {
-            assert!((GPIOA_BASE >> 25) & 4 == 4);
-            assert!((RCC_BASE >> 25) & 4 == 0);
-        }
-        let hi_shift = (base >> 25) & 4;
+    unsafe fn apply_ops(section: RegOpSection, base: u32, hi_shift: u32) {
         // SAFETY: `RegOpSection` only names `RCC_OPS_START`, `PRE_GPIO_START`, or `POST_GPIO_START`,
         // each terminated by `REG_OPS_END` within `REG_OPS` and verified at compile time.
         unsafe {
@@ -441,11 +451,6 @@ mod target {
             FlashProgramResult::Ok => true,
             FlashProgramResult::RefusedBeforeErase | FlashProgramResult::FailedAfterErase => false,
         }
-    }
-
-    #[inline(always)]
-    fn button_pressed() -> bool {
-        PowerButton::default().is_active()
     }
 
     #[inline(never)]
@@ -717,18 +722,8 @@ mod target {
         const IWDG: u32 = 2;
 
         #[inline(always)]
-        const fn is_iwdg(self) -> bool {
-            self.0 & Self::IWDG != 0
-        }
-
-        #[inline(always)]
-        const fn is_soft_reset(self) -> bool {
-            (self.0 & Self::SFT) != 0 && !self.is_iwdg()
-        }
-
-        #[inline(always)]
         const fn is_cold_boot(self) -> bool {
-            !self.is_iwdg() && !self.is_soft_reset()
+            self.0 & (Self::IWDG | Self::SFT) == 0
         }
     }
 
@@ -744,11 +739,10 @@ mod target {
         version: u32,
         remaining: &mut u32,
     ) -> ExchangeOutcome {
-        let rem = *remaining;
-        if rem == 0 {
+        let Some(rem) = remaining.checked_sub(1) else {
             return ExchangeOutcome::Exhausted;
-        }
-        *remaining = rem - 1;
+        };
+        *remaining = rem;
         // Write `version` while it is still live in `r2` to avoid a stack spill.
         frame.write_word::<12>(version);
 
@@ -815,30 +809,32 @@ mod target {
         }
     }
 
-    /// Wait up to `limit` ms while active-low `PC3` button reads `want_high_bit`
-    /// (`0` = pressed, `1 << 3` = released). When waiting on a press (`0`),
-    /// tolerate up to `DEBOUNCE_MS` consecutive opposite samples so mechanical
-    /// switch bounce cannot abort a 4 s recovery hold or release wait.
+    /// Count matching samples up to the limit. A sustained opposite level
+    /// ends the wait early (50 released samples during recovery, one at cold boot).
     #[inline(never)]
-    fn wait_button(tick: &MillisecondTick, want_high_bit: u32, limit: u32) -> u32 {
+    fn wait_button(
+        tick: &MillisecondTick,
+        want_high_bit: u32,
+        mut left: u32,
+        tolerance: u32,
+    ) -> bool {
         const BUTTON_BIT: u32 = Pin::<GPIOC_BASE, 3>::new().bit();
-        const DEBOUNCE_MS: u32 = 50;
-        let miss_limit = if want_high_bit == 0 { DEBOUNCE_MS } else { 1 };
-        let mut elapsed = 0u32;
-        let mut miss = 0u32;
-        while elapsed < limit {
-            if (gpio::read_idr::<GPIOC_BASE>() & BUTTON_BIT) == want_high_bit {
-                miss = 0;
-                elapsed += 1;
+        let mut miss = tolerance;
+        loop {
+            if (gpio::read_idr::<GPIOC_BASE>() ^ want_high_bit) & BUTTON_BIT == 0 {
+                miss = tolerance;
+                left -= 1;
             } else {
-                miss += 1;
-                if miss >= miss_limit {
-                    break;
+                miss -= 1;
+                if miss == 0 {
+                    return false;
                 }
             }
             while !tick.tick() {}
+            if left == 0 {
+                return true;
+            }
         }
-        elapsed
     }
 
     #[inline(always)]
@@ -847,14 +843,14 @@ mod target {
         tick: &MillisecondTick,
         reset_flags: ResetFlags,
     ) -> Option<u32> {
-        let mut remaining = if reset_flags.is_iwdg() || reset_flags.is_soft_reset() {
+        let mut remaining = if !reset_flags.is_cold_boot() {
             RECOVERY_POLLS
         } else {
             0
         };
-        if wait_button(tick, 0, HOLD_MS) == HOLD_MS {
+        if wait_button(tick, 0, HOLD_MS, RELEASE_DEBOUNCE_MS) {
             led(true);
-            let _ = wait_button(tick, 0, RELEASE_WAIT_MS);
+            let _ = wait_button(tick, 0, RELEASE_WAIT_MS, RELEASE_DEBOUNCE_MS);
             remaining = MAINTENANCE_POLLS;
         }
         let initial = verify_flash_app();
@@ -953,23 +949,14 @@ mod target {
     }
 
     #[inline(always)]
-    fn power_off() -> ! {
+    fn power_off(tick: &MillisecondTick) -> ! {
         // Clear status bar + PA1 LED before dropping power latch;
         // PA2 (power latch) + PA3 (buzzer) LOW; PC6/PC7 (headlights) LOW;
         // PC5 remains a floating input on every board.
         led(false);
         gpio::reset_pins::<GPIOA_BASE, 0x000c>();
         gpio::reset_pins::<GPIOC_BASE, GPIOC_RESET_MASK>();
-        // If an external rail keeps VDD up after PA2 drops, allow a fresh button press to reboot.
-        let mut released = false;
-        loop {
-            Watchdog::pet();
-            if !button_pressed() {
-                released = true;
-            } else if released {
-                system::sys_reset();
-            }
-        }
+        wait_for_wake(tick)
     }
 
     const SYST_CSR: u32 = 0xe000_e010;
@@ -982,8 +969,7 @@ mod target {
     fn lock_ports() -> bool {
         let locked_val = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
         let mut lckr = GPIOA_BASE + GPIO_LCKR;
-        let mut idx = 0u32;
-        while idx < 4 {
+        while lckr <= GPIOD_BASE + GPIO_LCKR {
             #[expect(
                 unsafe_code,
                 clippy::multiple_unsafe_ops_per_block,
@@ -1001,11 +987,10 @@ mod target {
             };
             // Only require confirmation on ports A and B; HK32F030M's vendor driver
             // (`GPIO_PinLockConfig`) does not guarantee `GPIOx_LCKR` lock readback on C/D.
-            if idx < 2 && (r2 & locked_val) != locked_val {
+            if lckr < GPIOC_BASE && (r2 & locked_val) != locked_val {
                 return false;
             }
             lckr += 0x0400;
-            idx += 1;
         }
         true
     }
@@ -1036,7 +1021,7 @@ mod target {
         )]
         // SAFETY: `RegOpSection::Rcc` configures clock dividers and enables GPIO/USART1 clocks.
         unsafe {
-            apply_reg_ops(RegOpSection::Rcc, RCC_BASE);
+            apply_reg_ops(RegOpSection::Rcc);
             let mut wait = CLOCK_WAIT_LIMIT;
             while mmio::read(RCC_BASE + rcc::CFGR) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI {
                 if wait == 0 {
@@ -1064,7 +1049,7 @@ mod target {
         #[expect(unsafe_code, reason = "apply verified pre-boot PORT_C table")]
         // SAFETY: `RegOpSection::PreGpio` holds compile-time SWD-checked `PORT_C` ops.
         unsafe {
-            apply_reg_ops(RegOpSection::PreGpio, GPIOA_BASE)
+            apply_reg_ops(RegOpSection::PreGpio)
         };
 
         if reset_flags.is_cold_boot() {
@@ -1074,6 +1059,7 @@ mod target {
                 &periph.tick,
                 Pin::<GPIOC_BASE, 3>::new().bit(),
                 COLD_BOOT_WAIT_MS,
+                1,
             );
         }
 
@@ -1083,7 +1069,7 @@ mod target {
         #[expect(unsafe_code, reason = "apply verified post-boot PORT_A/B/D table")]
         // SAFETY: `RegOpSection::PostGpio` holds compile-time SWD-checked `PORT_A/B/D` ops.
         unsafe {
-            apply_reg_ops(RegOpSection::PostGpio, GPIOA_BASE)
+            apply_reg_ops(RegOpSection::PostGpio)
         };
 
         if let Some(entry_pc) = maintenance(&periph.uart1, &periph.tick, reset_flags)
@@ -1100,6 +1086,6 @@ mod target {
                 system::jump_with_msp(hk32f030m::INITIAL_MSP, entry_pc)
             }
         }
-        power_off();
+        power_off(&periph.tick);
     }
 }

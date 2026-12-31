@@ -769,3 +769,52 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
         migrated.erase_count, migrated.halfword_writes
     );
 }
+
+#[test]
+fn wake_requires_stable_release_and_new_press_after_shutdown() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
+    // PC3 remains low at shutdown. A 49-tick release must not arm wake,
+    // even with a long press after it. After 50 ticks released, reject a
+    // 49-tick press and start the next press from scratch.
+    for with_app in [true, false] {
+        let mut rom = flash;
+        if !with_app {
+            rom[BOOTLOADER_SIZE..].fill(0xff);
+        }
+        for (presses, expected, elapsed) in [
+            (
+                &[0..11, 60..115, 165..214][..],
+                StopReason::PowerOff,
+                OFF_OBSERVATION_MS,
+            ),
+            (
+                &[0..11, 60..115, 165..214, 215..265][..],
+                StopReason::SysResetReq,
+                264,
+            ),
+        ] {
+            let cfg = EmuConfig {
+                app_clicks: &[
+                    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+                    25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+                ],
+                stop_after_refloat_polls: Some(40),
+                off_presses: presses,
+                ..EmuConfig::cold_boot()
+            };
+            let res = run_unicorn(&rom, cfg);
+            assert_eq!(res.app_entered, with_app);
+            assert!(res.power_off_seen);
+            assert_eq!(
+                res.stop_reason,
+                Some(expected),
+                "app={with_app}, presses={presses:?}"
+            );
+            assert_eq!(res.off_ms, elapsed);
+            assert!(res.power_off_iwdg_pets >= elapsed as usize);
+            assert_eq!((res.erase_count, res.halfword_writes), (0, 0));
+        }
+    }
+}

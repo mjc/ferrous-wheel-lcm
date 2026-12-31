@@ -26,6 +26,8 @@ pub enum Pc5Policy {
     FloatingInput,
 }
 
+pub const OFF_OBSERVATION_MS: u32 = 300;
+
 pub struct EmuConfig {
     pub(super) pc5_policy: Pc5Policy,
     pub(super) reset_csr: u32,
@@ -33,6 +35,8 @@ pub struct EmuConfig {
     pub(super) hold_ms: u32,
     pub(super) hold_bounce_ranges: &'static [(u32, u32)],
     pub(super) app_clicks: &'static [usize],
+    /// PC3 low intervals after PA2 drops, while an external rail keeps VDD alive.
+    pub(super) off_presses: &'static [Range<u32>],
     pub(super) decivolts: u16,
     pub(super) eeprom: [u8; EEPROM_BYTES],
     pub(super) sender_image: Option<[u8; APP_SLOT_SIZE]>,
@@ -59,6 +63,7 @@ impl EmuConfig {
             hold_ms: 1,
             hold_bounce_ranges: &[],
             app_clicks: &[],
+            off_presses: &[],
             decivolts: 600,
             eeprom: [0xff; EEPROM_BYTES],
             sender_image: None,
@@ -96,6 +101,8 @@ struct EmuState<'a> {
     held_ticks: u32,
     hold_bounce_ranges: &'static [(u32, u32)],
     app_clicks: &'static [usize],
+    off_presses: &'static [Range<u32>],
+    off_ms: u32,
     decivolts: u16,
     high_writes: u8,
     ws2812_last_high_pc: Option<u64>,
@@ -255,6 +262,7 @@ pub struct EmuResult {
     pub(super) periods_ms: Vec<u32>,
     pub(super) poll_periods_ms: Vec<u32>,
     pub(super) power_off_iwdg_pets: usize,
+    pub(super) off_ms: u32,
     pub(super) power_latched: bool,
     pub(super) power_off_seen: bool,
     pub(super) gpioa_locked: bool,
@@ -336,6 +344,9 @@ fn advance_sim_tick(uc: &mut Unicorn<'_, EmuState<'_>>, countflag: bool) -> bool
     st.ticks += 1;
     if countflag {
         st.sim_ms += 1;
+        if st.power_off_seen {
+            st.off_ms += 1;
+        }
     }
     if countflag && st.iwdg_enabled {
         if st.iwdg_ticks_remaining == 0 {
@@ -379,6 +390,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         held_ticks: cfg.hold_ms,
         hold_bounce_ranges: cfg.hold_bounce_ranges,
         app_clicks: cfg.app_clicks,
+        off_presses: cfg.off_presses,
+        off_ms: 0,
         decivolts: cfg.decivolts,
         high_writes: 0,
         ws2812_last_high_pc: None,
@@ -613,7 +626,11 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     st.ahb_synced_after_gpioa_enable = true;
                 }
             } else if addr == u64::from(GPIOC_BASE + GPIO_IDR) {
-                let pressed = if st.in_app {
+                let pressed = if st.power_off_seen {
+                    st.off_presses
+                        .iter()
+                        .any(|interval| interval.contains(&st.off_ms))
+                } else if st.in_app {
                     st.app_clicks.contains(&st.refloat_polls)
                 } else {
                     st.ticks < st.held_ticks
@@ -934,6 +951,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         } else if port == GPIOA_BASE {
                             let st = uc.get_data_mut();
                             if set_mask & PA2_BIT != 0 {
+                                if st.power_off_seen {
+                                    return fail_hook(uc, "PA2 reasserted before reset".to_owned());
+                                }
                                 st.power_latched = true;
                                 if pc_now < ROM + SHIM_SIZE as u64
                                     && st.ahb_synced_after_gpioa_enable
@@ -1146,7 +1166,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     st.iwdg_ticks_remaining = IWDG_SIM_RELOAD_TICKS;
                     if st.power_off_seen {
                         st.power_off_iwdg_pets += 1;
-                        if st.power_off_iwdg_pets >= 3 {
+                        if st.off_ms >= OFF_OBSERVATION_MS {
                             st.stop_reason = Some(StopReason::PowerOff);
                             let _ = uc.emu_stop();
                         }
@@ -1196,7 +1216,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
 
             // SCB_AIRCR soft reset.
             if addr == SCB_AIRCR {
-                if (in_app || uc.get_data().allow_slot_b_standalone)
+                if (in_app || uc.get_data().allow_slot_b_standalone || uc.get_data().power_off_seen)
                     && val32 == SCB_AIRCR_SYSRESETREQ
                 {
                     uc.get_data_mut().stop_reason = Some(StopReason::SysResetReq);
@@ -1719,6 +1739,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         periods_ms: st.periods_ms.clone(),
         poll_periods_ms: st.poll_periods_ms.clone(),
         power_off_iwdg_pets: st.power_off_iwdg_pets,
+        off_ms: st.off_ms,
         power_latched: st.power_latched,
         power_off_seen: st.power_off_seen,
         gpioa_locked: st.locked_ports.get(&GPIOA_BASE).copied().unwrap_or(false),
