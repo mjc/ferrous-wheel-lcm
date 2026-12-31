@@ -91,6 +91,10 @@ mod target {
     }
 
     #[inline(never)]
+    #[expect(
+        clippy::manual_memcpy,
+        reason = "copy_from_slice links a 40-byte larger Thumb image"
+    )]
     fn fill_page(dst: &mut [u8; PAGE_SIZE], idx: u8) {
         let expected = expected_page(idx);
         for i in 0..PAGE_SIZE {
@@ -216,7 +220,7 @@ mod target {
                 // Step 1: Invalidate Slot A header (page 2) FIRST so any power cut
                 // forces `lcm-shim` to fall back to Slot B (`FWB2`).
                 let buf = fill_erased(&mut buf_slot);
-                if !write_page(&ramcode, header_page, &buf) {
+                if !write_page(&ramcode, header_page, buf) {
                     continue;
                 }
                 // Step 2: Program pages 3..16, skipping unchanged pages.
@@ -228,7 +232,7 @@ mod target {
                     };
                     if !page_matches(page, idx) {
                         fill_page(&mut buf.bytes, idx);
-                        if !write_page(&ramcode, page, &buf) {
+                        if !write_page(&ramcode, page, buf) {
                             ok = false;
                             break;
                         }
@@ -240,7 +244,7 @@ mod target {
                 }
                 // Step 3: Commit Slot A header (page 2) LAST.
                 fill_page(&mut buf.bytes, 0);
-                if !write_page(&ramcode, header_page, &buf) {
+                if !write_page(&ramcode, header_page, buf) {
                     continue;
                 }
                 // Step 4: Verify full Slot A FNV-1a before touching Slot B or manifest.
@@ -258,8 +262,8 @@ mod target {
         // Cleanup: erase app manifest (page 127) first, then Slot B header (page 16).
         // Slot A is already valid and always wins over Slot B in `lcm-shim`.
         let buf = fill_erased(&mut buf_slot);
-        let _ = write_page(&ramcode, PageIndex::MANIFEST.flash_page(), &buf);
-        let _ = write_page(&ramcode, PageIndex::FIRST.flash_page(), &buf);
+        let _ = write_page(&ramcode, PageIndex::MANIFEST.flash_page(), buf);
+        let _ = write_page(&ramcode, PageIndex::FIRST.flash_page(), buf);
         system::sys_reset()
     }
 }
