@@ -173,6 +173,15 @@ impl ChargeTracker {
         self.state
     }
 
+    /// Clear full-charge evidence when the SoC source expires while plugged in.
+    pub(super) fn expire_full_soc(&mut self) {
+        self.full_dwell_ms = 0;
+        self.reset_reminder();
+        if self.state == ChargeState::Full {
+            self.state = ChargeState::Charging;
+        }
+    }
+
     fn reset_reminder(&mut self) {
         self.full_remind_ticks = 0;
         #[cfg(not(target_os = "none"))]

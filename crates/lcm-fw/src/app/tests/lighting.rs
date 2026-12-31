@@ -335,6 +335,50 @@ fn battery_slot_updates_soc_without_clobbering_refloat_telemetry_across_tick_wra
     );
 }
 
+#[test]
+fn stale_battery_soc_expires_without_low_or_full_indications_and_recovers() {
+    let parked = safe_telemetry();
+    let mut lighting = super::super::lighting::Lighting::new();
+    lighting.observe_sample(&parked, None);
+
+    // A stale low reading must become unknown instead of keeping the low alert lit.
+    lighting.observe_battery(Percent::try_new(4).unwrap());
+    for _ in 0..super::BATTERY_SOC_STALE_POLLS {
+        lighting.age_battery_poll();
+    }
+    assert_eq!(lighting.battery_soc().percent(), None);
+    assert!(!lighting.battery_soc().is_full());
+    assert_eq!(
+        lighting.battery_soc().alert(),
+        lcm_core::battery::BatteryAlert::Normal
+    );
+
+    // The same expiry must clear a stale full reading, then a fresh value restores it.
+    lighting.observe_battery(Percent::try_new(99).unwrap());
+    for _ in 0..super::BATTERY_SOC_STALE_POLLS {
+        lighting.age_battery_poll();
+    }
+    assert_eq!(lighting.battery_soc().percent(), None);
+    assert!(!lighting.battery_soc().is_full());
+    lighting.observe_battery(Percent::try_new(100).unwrap());
+    assert_eq!(
+        lighting.battery_soc().percent().map(Percent::get),
+        Some(100)
+    );
+    assert!(lighting.battery_soc().is_full());
+
+    // A generic VESC sample refreshes the same poll-age window used in fallback.
+    let mut generic = parked;
+    generic.source = Source::Vesc;
+    lighting.observe_sample(&generic, Some(Percent::try_new(50).unwrap()));
+    for _ in 0..super::BATTERY_SOC_STALE_POLLS - 1 {
+        assert!(!lighting.age_battery_poll());
+    }
+    assert_eq!(lighting.battery_soc().percent().map(Percent::get), Some(50));
+    assert!(lighting.age_battery_poll());
+    assert_eq!(lighting.battery_soc().percent(), None);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 

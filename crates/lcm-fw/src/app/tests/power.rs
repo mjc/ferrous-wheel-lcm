@@ -375,6 +375,50 @@ fn full_charge_reminds_once_per_hour_and_resets_when_unplugged() {
 }
 
 #[test]
+fn stale_full_soc_clears_full_charge_latch_while_charger_remains_present() {
+    let mut charge = ChargeTracker::new();
+    assert_eq!(charge.update(None, true, true, 2_000), ChargeState::Full);
+    assert!(!charge.take_full_reminder());
+
+    charge.expire_full_soc();
+    assert_eq!(charge.state(), ChargeState::Charging);
+    assert!(!charge.take_full_reminder());
+}
+
+#[test]
+fn missing_battery_polls_expire_full_charge_in_the_app() {
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        battery_permille: Some(990),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    app.store
+        .prefs
+        .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+    app.observe_adc(AdcState {
+        footpads: FootpadState::None,
+        pd2_high: false,
+    });
+
+    // Repeated valid slow-slot samples hold >=99% through the full-charge dwell.
+    for _ in 0..48 {
+        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    }
+    assert_eq!(app.charge.state(), ChargeState::Full);
+    assert!(app.lighting.battery_soc().is_full());
+
+    // Four missed Refloat battery opportunities (and 66 polls) clear SoC and the full latch.
+    p.battery_permille = None;
+    for _ in 0..super::BATTERY_SOC_STALE_POLLS {
+        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    }
+    assert_eq!(app.lighting.battery_soc().percent(), None);
+    assert_eq!(app.charge.state(), ChargeState::Charging);
+    assert!(!app.lighting.battery_soc().is_full());
+}
+
+#[test]
 fn full_charge_reminder_waits_when_pending_tone_is_occupied() {
     let mut p = Mock::default();
     let mut app = App::new(&mut p);

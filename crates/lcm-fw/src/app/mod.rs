@@ -44,6 +44,13 @@ const SHUTDOWN_CHIRP_MS: u32 = 50;
 // One in eight polls is reserved for slow VESC queries (alternating IMU and battery SoC).
 const SLOW_SLOT_PERIOD: u8 = 8;
 const _: () = assert!(SLOW_SLOT_PERIOD.is_power_of_two());
+/// Expire SoC after five seconds without a validated battery-bearing reply.
+/// A regular poll takes 76 ms, so this is 66 polls (~5.016 s), about four
+/// missed dedicated battery opportunities at the normal Refloat cadence.
+const BATTERY_SOC_STALE_POLLS: u8 =
+    ((5_000 + crate::power::IDLE_TICK_MS - 1) / crate::power::IDLE_TICK_MS) as u8;
+const _: () = assert!(BATTERY_SOC_STALE_POLLS > SLOW_SLOT_PERIOD * 2 * 4);
+const _: () = assert!(BATTERY_SOC_STALE_POLLS <= u8::MAX);
 
 const HEADLIGHT_PERIOD_MS: u8 = 20;
 const WS2812_PERIOD_MS: u8 = 4;
@@ -371,6 +378,9 @@ impl App {
         frame: Option<&[u8]>,
         platform: &mut P,
     ) -> AppAction {
+        if self.lighting.age_battery_poll() {
+            self.charge.expire_full_soc();
+        }
         let payload = if let Some(bytes) = frame {
             if same_frame(bytes, &ENTER_OTA_FRAME) {
                 if self.telemetry.allows_enter_ota() {
