@@ -1575,6 +1575,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
             // USART1 TX framing & responders.
             if addr == UART + u64::from(usart1::TDR) {
                 let st = uc.get_data_mut();
+                if st.power_off_seen {
+                    return fail_hook(uc, "UART transmission after dropping PA2".to_owned());
+                }
                 st.tx.push(val32 as u8);
                 if st.tx.len() < 2 || st.tx.len() != usize::from(st.tx[1]) + SHORT_FRAME_OVERHEAD {
                     return true;
@@ -1583,7 +1586,11 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 if vesc_packet(&frame[2..frame.len() - 3]) != frame {
                     return fail_hook(uc, format!("invalid VESC short frame on UART: {frame:02x?}"));
                 }
-                if frame.len() >= 8 && frame[2..5] == [36, 101, 24] {
+                // These fixtures never request settings writes. Accept only exact
+                // telemetry requests from the app, including during shutdown.
+                if frame == lcm_core::UniversalRequest::Refloat.frame()
+                    || frame == lcm_core::UNIVERSAL_LCM_POLL_FRAME
+                {
                     if !in_app {
                         return fail_hook(
                             uc,
@@ -1653,12 +1660,13 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     payload[17..19].copy_from_slice(&800i16.to_be_bytes());
                     let reply = vesc_packet(&payload);
                     st.queue_rx_bytes(&reply);
-                } else {
-                    // Valid app VESC frames (charging report, IMU poll).
-                    if in_app && let Some(prev) = st.last_poll_ms.replace(st.sim_ms) {
+                } else if in_app && frame == lcm_core::imu::COMM_GET_IMU_DATA_FRAME {
+                    if let Some(prev) = st.last_poll_ms.replace(st.sim_ms) {
                         st.poll_periods_ms.push(st.sim_ms - prev);
                     }
                     st.other_vesc_frames += 1;
+                } else {
+                    return fail_hook(uc, format!("unexpected UART request: {frame:02x?}"));
                 }
             }
             true
