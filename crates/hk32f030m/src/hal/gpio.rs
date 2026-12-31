@@ -91,6 +91,16 @@ impl<const PORT: u32, const PIN: u8> Default for Output<PORT, PIN> {
     }
 }
 
+// SAFETY: `Output` validates the GPIO port and excludes SWD pins at compile time.
+// `BIT` selects one pin in the low half, and HK32 `GPIOx_BRR` is `GPIOx_BSRR + 16`.
+unsafe impl<const PORT: u32, const PIN: u8> vesc_leds::hk32f030m::DataPin for Output<PORT, PIN> {
+    const BSRR: u32 = {
+        assert!(GPIO_BRR - GPIO_BSRR == 16);
+        PORT + GPIO_BSRR
+    };
+    const MASK: u32 = Self::BIT;
+}
+
 impl<const PORT: u32, const PIN: u8> ErrorType for Output<PORT, PIN> {
     type Error = Infallible;
 }

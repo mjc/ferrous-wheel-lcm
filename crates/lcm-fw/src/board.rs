@@ -30,10 +30,10 @@ use hk32f030m::hal::{
     tim1::Pwm977Hz,
     time::MillisecondTick,
     usart::{RxPoll, Uart1Ready},
-    ws2812,
 };
 use hk32f030m::regs::{GPIOA_BASE, GPIOC_BASE, GPIOD_BASE, Pin};
 use lcm_core::{FootpadState, Headlight};
+use vesc_leds::hk32f030m::Bitbang;
 
 /// Zero-sized board output pin that refuses `PC5` at compile time.
 ///
@@ -161,10 +161,15 @@ pub fn set_headlights(pwm: &Pwm977Hz, level: Headlight) {
     pwm.set_percent(duty);
 }
 
+/// The status bar uses the same guarded `PD4` output in the app and bootloader.
+#[must_use]
+pub const fn status_bar() -> Bitbang<Output<GPIOD_BASE, 4>> {
+    Bitbang(BoardOutput::<GPIOD_BASE, 4>::new().0)
+}
+
 /// Bitbang 10 RGB pixels onto the `PD4` WS2812 status bar.
 pub fn show_pixels(pixels: &[[u8; 3]; 10]) {
-    let pin = BoardOutput::<GPIOD_BASE, 4>::new();
-    let Ok(()) = crate::status_bar::write(&mut ws2812::Bitbang(pin.0), pixels);
+    let Ok(()) = crate::status_bar::write(&mut status_bar(), pixels);
 }
 
 /// Default timeout (`ms`) for transmitting one short recovery or poll frame.

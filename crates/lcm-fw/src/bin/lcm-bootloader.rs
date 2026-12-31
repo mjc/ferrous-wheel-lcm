@@ -26,7 +26,6 @@ mod target {
         mmio, system,
         time::MillisecondTick,
         usart::{RxPoll, Uart1Ready},
-        ws2812,
     };
     use hk32f030m::regs::{
         AlternateFunction, BaudDivider, GPIO_AFRL, GPIO_LCKR, GPIO_LCKR_ALL_PINS,
@@ -35,7 +34,7 @@ mod target {
         Pull, RCC_BASE, RegisterUpdate, SysTickReload, USART1_BASE, is_swd_safe_1bit,
         is_swd_safe_2bit, is_swd_safe_afrl, rcc, usart1,
     };
-    use lcm_fw::board::{StatusLed, TX_TIMEOUT_MS, wait_for_wake};
+    use lcm_fw::board::{StatusLed, TX_TIMEOUT_MS, status_bar, wait_for_wake};
     use lcm_fw::signal::ActiveOutput;
     use lcm_protocol::update::{
         APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET, APP_WRITABLE_MASK,
@@ -43,6 +42,7 @@ mod target {
         ImageVersion, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX, MIN_APP_LEN, PageIndex, REQUEST_LEN,
         RESPONSE_LEN,
     };
+    use vesc_leds::Grb;
 
     const MAINTENANCE_POLLS: u32 = 600;
     const RECOVERY_POLLS: u32 = 20;
@@ -457,19 +457,12 @@ mod target {
     fn led(on: bool) {
         // Steady dim cyan-blue (G=16, R=0, B=32) on the 10-LED WS2812 status bar + PA1 LED.
         // Never strobe the full bar (photosensitive epilepsy safety).
-        const RECOVERY_GRB_HI: u32 = (16 << 24) | (32 << 8);
+        const RECOVERY: Grb = Grb::new(0, 16, 32);
         StatusLed::default().set_active(on);
-        #[expect(
-            unsafe_code,
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "WS2812 bitbang with interrupts masked from reset"
-        )]
-        // SAFETY: `PD4` is configured push-pull output and interrupts are masked
-        // from reset entry throughout the bootloader.
-        unsafe {
-            let cs = hk32f030m::cortex_m::interrupt::CriticalSection::new();
-            ws2812::fill_10_grb_masked::<GPIOD_BASE, 4>(if on { RECOVERY_GRB_HI } else { 0 }, cs);
-        }
+        #[expect(unsafe_code, reason = "interrupts remain masked from bootloader reset")]
+        // SAFETY: interrupts stay masked from reset through the entire bootloader.
+        let cs = unsafe { hk32f030m::cortex_m::interrupt::CriticalSection::new() };
+        status_bar().fill_grb_masked::<10>(if on { RECOVERY } else { Grb::OFF }, cs);
     }
 
     #[inline(always)]

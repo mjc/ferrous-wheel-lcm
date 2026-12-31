@@ -16,7 +16,6 @@ pub mod system;
 pub mod tim1;
 pub mod time;
 pub mod usart;
-pub mod ws2812;
 
 /// Emit a compact `#[panic_handler]` and ARM EABI memory helpers for bare-metal images.
 #[macro_export]
