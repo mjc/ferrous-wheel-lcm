@@ -18,8 +18,8 @@ fn main() {}
 mod target {
     use hk32f030m::PAGE_SIZE;
     use hk32f030m::hal::{
-        clock::BootPeripherals,
-        flash::{self, FlashProgramResult, RamcodeReady},
+        clock::{self, BootPeripherals},
+        flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
         gpio,
         iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
         mmio, system,
@@ -27,13 +27,12 @@ mod target {
         usart::{RxPoll, Uart1Ready},
         ws2812,
     };
-    use hk32f030m::memory::HSI_TRIM_ADDR;
     use hk32f030m::regs::{
-        AlternateFunction, BaudDivider, FLASH_CTRL_BASE, GPIO_AFRL, GPIO_LCKR, GPIO_LCKR_ALL_PINS,
+        AlternateFunction, BaudDivider, GPIO_AFRL, GPIO_LCKR, GPIO_LCKR_ALL_PINS,
         GPIO_LCKR_LOCK_KEY, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE,
         GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, OutputSpeed, OutputType, Pin, PinMode, PortConfig,
-        Pull, RCC_BASE, RegisterUpdate, SysTickReload, USART1_BASE, flash as flash_regs,
-        is_swd_safe_1bit, is_swd_safe_2bit, is_swd_safe_afrl, rcc, usart1,
+        Pull, RCC_BASE, RegisterUpdate, SysTickReload, USART1_BASE, is_swd_safe_1bit,
+        is_swd_safe_2bit, is_swd_safe_afrl, rcc, usart1,
     };
     use lcm_fw::board::{PowerButton, StatusLed, TX_TIMEOUT_MS};
     use lcm_fw::signal::{ActiveInput, ActiveOutput};
@@ -362,22 +361,40 @@ mod target {
         );
     };
 
-    /// Apply sentinel-terminated packed byte-lane RMW operations starting at `REG_OPS[start]`.
-    /// Passing `start` in `r0` (not `base`) also avoids false matches in the static Thumb-1
+    #[repr(usize)]
+    #[derive(Clone, Copy)]
+    enum RegOpSection {
+        Rcc = RCC_OPS_START,
+        PreGpio = PRE_GPIO_START,
+        PostGpio = POST_GPIO_START,
+    }
+
+    impl RegOpSection {
+        const fn start(self) -> usize {
+            match self {
+                Self::Rcc => RCC_OPS_START,
+                Self::PreGpio => PRE_GPIO_START,
+                Self::PostGpio => POST_GPIO_START,
+            }
+        }
+    }
+
+    /// Apply sentinel-terminated packed byte-lane RMW operations starting at `REG_OPS[section]`.
+    /// Passing `section` in `r0` (not `base`) also avoids false matches in the static Thumb-1
     /// auditor's `write_reg(r0=addr, r1=val)` helper heuristic.
     /// For `GPIOA_BASE` (`0x4800_0000`), `(base >> 25) & 4 == 4` shifts `meta[7:6]` left by 4
     /// (`port << 10`); for `RCC_BASE` (`0x4002_1000`), `(base >> 25) & 4 == 0`.
     #[inline(never)]
-    unsafe fn apply_reg_ops(start: usize, base: u32) {
+    unsafe fn apply_reg_ops(section: RegOpSection, base: u32) {
         const {
             assert!((GPIOA_BASE >> 25) & 4 == 4);
             assert!((RCC_BASE >> 25) & 4 == 0);
         }
         let hi_shift = (base >> 25) & 4;
-        // SAFETY: callers only pass `RCC_OPS_START`, `PRE_GPIO_START`, or `POST_GPIO_START`,
+        // SAFETY: `RegOpSection` only names `RCC_OPS_START`, `PRE_GPIO_START`, or `POST_GPIO_START`,
         // each terminated by `REG_OPS_END` within `REG_OPS` and verified at compile time.
         unsafe {
-            let mut ptr = REG_OPS.as_ptr().add(start);
+            let mut ptr = REG_OPS.as_ptr().add(section.start());
             loop {
                 let m = *ptr;
                 if m == REG_OPS_END {
@@ -405,18 +422,11 @@ mod target {
     }
 
     #[inline(never)]
-    fn replace_page(ramcode: &RamcodeReady, page: PageIndex, data: &AlignedPage) -> bool {
-        const {
-            assert!(core::mem::align_of::<AlignedPage>() >= core::mem::align_of::<u16>());
-            assert!(
-                core::mem::size_of::<AlignedPage>() == core::mem::size_of::<[u16; PAGE_SIZE / 2]>()
-            );
-        }
-        // SAFETY: `AlignedPage` is 4-byte aligned plain bytes of `PAGE_SIZE`;
-        // `PageIndex` maps only to application pages; RAMcode is resident and IRQs are masked.
-        let halfwords = unsafe { &*data.0.as_ptr().cast::<[u16; PAGE_SIZE / 2]>() };
+    fn replace_page(ramcode: &RamcodeReady, page: PageIndex, data: &FlashPage) -> bool {
+        // SAFETY: `PageIndex` maps only to application pages; RAMcode is resident
+        // and interrupts remain masked throughout the bootloader.
         match unsafe {
-            ramcode::program_and_verify_main_page(ramcode, page.flash_page(), halfwords)
+            ramcode::program_and_verify_main_page(ramcode, page.flash_page(), data.as_halfwords())
         } {
             FlashProgramResult::Ok => true,
             FlashProgramResult::RefusedBeforeErase | FlashProgramResult::FailedAfterErase => false,
@@ -434,10 +444,12 @@ mod target {
         // Never strobe the full bar (photosensitive epilepsy safety).
         const RECOVERY_GRB_HI: u32 = (16 << 24) | (32 << 8);
         StatusLed::default().set_active(on);
-        // SAFETY: `PD4` is configured push-pull output and interrupts are masked throughout bootloader.
+        // SAFETY: `PD4` is configured push-pull output and interrupts are masked
+        // from reset entry throughout the bootloader.
         unsafe {
-            ws2812::fill_10_grb_masked::<GPIOD_BASE, 4>(if on { RECOVERY_GRB_HI } else { 0 })
-        };
+            let cs = hk32f030m::cortex_m::interrupt::CriticalSection::new();
+            ws2812::fill_10_grb_masked::<GPIOD_BASE, 4>(if on { RECOVERY_GRB_HI } else { 0 }, cs);
+        }
     }
 
     #[inline(always)]
@@ -466,9 +478,6 @@ mod target {
         MANIFEST_MAGIC[6],
         MANIFEST_MAGIC[7],
     ]);
-
-    #[repr(align(4))]
-    struct AlignedPage([u8; PAGE_SIZE]);
 
     /// `buf[1..5]` is at offset 4, `buf[5..9]` is at offset 8, `buf[9..13]` (`rawver`)
     /// is at offset 12, and `buf[13..141]` (`data`) is at offset 16, so all header words
@@ -547,10 +556,10 @@ mod target {
         }
 
         #[inline(always)]
-        fn data(&self) -> &AlignedPage {
+        fn data(&self) -> &FlashPage {
             // SAFETY: `offset_of!(RxFrame, buf) + DATA_OFFSET == 16` is 4-byte aligned and
             // `DATA_OFFSET + PAGE_SIZE == 141 <= RESPONSE_LEN`.
-            unsafe { &*self.buf.as_ptr().add(DATA_OFFSET).cast::<AlignedPage>() }
+            unsafe { &*self.buf.as_ptr().add(DATA_OFFSET).cast::<FlashPage>() }
         }
     }
 
@@ -591,8 +600,8 @@ mod target {
     }
 
     #[inline(never)]
-    fn verify_manifest(manifest: &AlignedPage, check_body: bool) -> Option<(ImageVersion, u32)> {
-        let page = &manifest.0;
+    fn verify_manifest(manifest: &FlashPage, check_body: bool) -> Option<(ImageVersion, u32)> {
+        let page = &manifest.bytes;
         let (fields, _) = page.split_first_chunk::<FIELDS_LEN>()?;
         let base = APP_BASE;
         let m0 = read_u32_le::<FIELDS_LEN, 0>(fields);
@@ -637,12 +646,7 @@ mod target {
 
     #[inline(always)]
     fn verify_flash_app() -> Option<(ImageVersion, u32)> {
-        // SAFETY: `APP_BASE + APP_BODY_SIZE` (`0x0800_3f80`) is 128-byte aligned flash holding the manifest page.
-        let manifest = unsafe {
-            &*core::ptr::without_provenance::<AlignedPage>(mmio::addr_to_usize(
-                APP_BASE + APP_BODY_SIZE_U32,
-            ))
-        };
+        let manifest = flash::main_flash_page::<{ APP_BASE + APP_BODY_SIZE_U32 }>();
         verify_manifest(manifest, true)
     }
 
@@ -947,53 +951,38 @@ mod target {
     #[inline(always)]
     fn bootloader_main() -> ! {
         system::disable_interrupts();
-        // SAFETY: bootloader cold/warm reset entry owns RCC, FLASH_ACR, SysTick, USART1, and GPIO
-        // before any GPIO lock; performs the exact 32 MHz HSI + 2 WS + factory trim + /8 flash
-        // clock + GPIOA..D + USART1 115200 8N1 + 1 ms SysTick init sequence.
-        let (reset_flags, periph) = unsafe {
+        // SAFETY: reset entry owns `RCC_CSR` and reads/clears reset cause flags once.
+        let reset_flags = unsafe {
             let csr = mmio::read(RCC_BASE + rcc::CSR);
             mmio::write(RCC_BASE + rcc::CSR, csr | rcc::CSR_RMVF);
-            let reset_flags = ResetFlags((csr >> 28) & 7);
-
-            let flash_acr = FLASH_CTRL_BASE + flash_regs::ACR;
-            mmio::write(
-                flash_acr,
-                (mmio::read(flash_acr) & !flash_regs::FLASH_ACR_LATENCY_MASK)
-                    | flash_regs::FLASH_ACR_LATENCY_2WS,
-            );
-            let trim = mmio::read(HSI_TRIM_ADDR);
-            let mut cr = mmio::read(RCC_BASE + rcc::CR) | rcc::CR_HSION;
-            let trimmed = (trim << rcc::CR_HSITRIM_SHIFT) & rcc::CR_HSITRIM_MASK;
-            if trimmed != 0 && (trim & (trim >> 16)) == 0 {
-                cr = (cr & !rcc::CR_HSITRIM_MASK) | trimmed;
-            }
-            mmio::write(RCC_BASE + rcc::CR, cr);
+            ResetFlags((csr >> 28) & 7)
+        };
+        // SAFETY: interrupts are masked at reset entry before flash/clock dividers depend on HSI.
+        unsafe { clock::init_hsi_32mhz(CLOCK_WAIT_LIMIT) };
+        // SAFETY: `RegOpSection::Rcc` configures clock dividers and enables GPIO/USART1 clocks.
+        unsafe {
+            apply_reg_ops(RegOpSection::Rcc, RCC_BASE);
             let mut wait = CLOCK_WAIT_LIMIT;
-            while mmio::read(RCC_BASE + rcc::CR) & rcc::CR_HSIRDY == 0 {
-                if wait == 0 {
-                    system::sys_reset();
-                }
-                wait -= 1;
-            }
-            apply_reg_ops(RCC_OPS_START, RCC_BASE);
-            wait = CLOCK_WAIT_LIMIT;
             while mmio::read(RCC_BASE + rcc::CFGR) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI {
                 if wait == 0 {
                     system::sys_reset();
                 }
                 wait -= 1;
             }
+        }
+        // SAFETY: `SysTick` and `USART1` are clocked by `RegOpSection::Rcc`; initialize
+        // 1 ms tick and 115200 8N1 polling before claiming `BootPeripherals`.
+        let periph = unsafe {
             mmio::write(SYST_RVR, SYST_RELOAD_1KHZ);
             mmio::write(SYST_CVR, 0);
             mmio::write(SYST_CSR, 5);
             mmio::write(USART1_BASE + usart1::BRR, USART1_BRR_115200);
             mmio::write(USART1_BASE + usart1::CR1, usart1::CR1_ENABLE_TX_RX);
-
-            (reset_flags, BootPeripherals::from_bootloader())
+            BootPeripherals::from_bootloader()
         };
         gpio::reset_pins::<GPIOC_BASE, GPIOC_RESET_MASK>();
-        // SAFETY: `PRE_GPIO_START` holds compile-time SWD-checked `PORT_C` ops.
-        unsafe { apply_reg_ops(PRE_GPIO_START, GPIOA_BASE) };
+        // SAFETY: `RegOpSection::PreGpio` holds compile-time SWD-checked `PORT_C` ops.
+        unsafe { apply_reg_ops(RegOpSection::PreGpio, GPIOA_BASE) };
 
         if reset_flags.is_cold_boot() {
             // Wake immediately on button press (preserving the 4 s recovery hold check),
@@ -1008,8 +997,8 @@ mod target {
         gpio::reset_pins::<GPIOA_BASE, 0x0008>();
         gpio::set_pins::<GPIOA_BASE, 0x0006>();
         gpio::reset_pins::<GPIOD_BASE, { 1 << 4 }>();
-        // SAFETY: `POST_GPIO_START` holds compile-time SWD-checked `PORT_A/B/D` ops.
-        unsafe { apply_reg_ops(POST_GPIO_START, GPIOA_BASE) };
+        // SAFETY: `RegOpSection::PostGpio` holds compile-time SWD-checked `PORT_A/B/D` ops.
+        unsafe { apply_reg_ops(RegOpSection::PostGpio, GPIOA_BASE) };
 
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };

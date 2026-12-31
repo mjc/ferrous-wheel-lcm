@@ -106,11 +106,17 @@ pub fn bitbang_10_grb<const PORT: u32, const PIN: u8>(pixels: &[[u8; 3]; 10]) {
 /// Fill all 10 RGB pixels with one packed GRB24 color (`(g << 24) | (r << 16) | (b << 8)`)
 /// onto non-SWD `(PORT, PIN)` at 32 MHz HSI.
 ///
+/// Requires a [`cortex_m::interrupt::CriticalSection`] witness on bare-metal
+/// targets to prove interrupts are masked for the duration of the bitbang.
+///
 /// # Safety
-/// Caller must have configured `(PORT, PIN)` as push-pull output and masked interrupts.
+/// Caller must have configured `(PORT, PIN)` as push-pull output.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub unsafe fn fill_10_grb_masked<const PORT: u32, const PIN: u8>(grb_hi: u32) {
+pub unsafe fn fill_10_grb_masked<const PORT: u32, const PIN: u8>(
+    grb_hi: u32,
+    #[cfg(target_os = "none")] _cs: cortex_m::interrupt::CriticalSection,
+) {
     let bit = const { Pin::<PORT, PIN>::new().bit() };
     let brr = PORT + GPIO_BRR;
     let mut i = 512u32;

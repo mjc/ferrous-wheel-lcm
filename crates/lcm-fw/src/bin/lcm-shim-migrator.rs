@@ -15,7 +15,7 @@ fn main() {}
 #[cfg(all(target_os = "none", feature = "shim-migrator"))]
 mod target {
     use hk32f030m::hal::{
-        flash::{self, FlashProgramResult, RamcodeReady},
+        flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
         gpio,
         iwdg::Watchdog,
         system,
@@ -88,22 +88,18 @@ mod target {
         true
     }
 
-    #[repr(align(2))]
-    struct AlignedBuf([u8; PAGE_SIZE]);
-
     #[inline(never)]
-    fn write_page_checked(ramcode: &RamcodeReady, page: MainFlashPage, data: &AlignedBuf) -> bool {
+    fn write_page_checked(ramcode: &RamcodeReady, page: MainFlashPage, data: &FlashPage) -> bool {
         let mut attempt = 0u8;
         while attempt < MAX_PAGE_RETRIES {
             attempt += 1;
             Watchdog::pet();
-            // SAFETY: IRQs are disabled, `data` is 2-byte aligned in SRAM, and `page` is
+            // SAFETY: IRQs are disabled, `data` is 4-byte aligned in SRAM, and `page` is
             // strictly inside `0..16` (migrated bootloader area) or `127` (our own manifest).
             let res = unsafe {
-                let halfwords = &*data.0.as_ptr().cast::<[u16; PAGE_SIZE / 2]>();
-                ramcode::program_and_verify_main_page(ramcode, page, halfwords)
+                ramcode::program_and_verify_main_page(ramcode, page, data.as_halfwords())
             };
-            if res == FlashProgramResult::Ok && page_matches(page, &data.0) {
+            if res == FlashProgramResult::Ok && page_matches(page, &data.bytes) {
                 return true;
             }
         }
@@ -132,7 +128,7 @@ mod target {
 
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
-        let mut buf = AlignedBuf([0xffu8; PAGE_SIZE]);
+        let mut buf = FlashPage::filled(0xff);
 
         // Program Stage-1 Slot A (pages 2..16) first, then Stage-0 shim (pages 1, 0).
         // NOTE: While migrating off legacy PVSTG003 (which spans pages 0..20), the board
@@ -148,8 +144,8 @@ mod target {
                 let Some(page) = MainFlashPage::from_index(phys) else {
                     system::halt();
                 };
-                fill_expected_page(&mut buf.0, phys);
-                if !page_matches(page, &buf.0) && !write_page_checked(&ramcode, page, &buf) {
+                fill_expected_page(&mut buf.bytes, phys);
+                if !page_matches(page, &buf.bytes) && !write_page_checked(&ramcode, page, &buf) {
                     all_ok = false;
                 }
                 phys += 1;
@@ -162,8 +158,8 @@ mod target {
                 let Some(page) = MainFlashPage::from_index(s) else {
                     system::halt();
                 };
-                fill_expected_page(&mut buf.0, s);
-                if !page_matches(page, &buf.0) && !write_page_checked(&ramcode, page, &buf) {
+                fill_expected_page(&mut buf.bytes, s);
+                if !page_matches(page, &buf.bytes) && !write_page_checked(&ramcode, page, &buf) {
                     all_ok = false;
                 }
             }
@@ -174,8 +170,8 @@ mod target {
                 let Some(page) = MainFlashPage::from_index(check) else {
                     system::halt();
                 };
-                fill_expected_page(&mut buf.0, check);
-                if !page_matches(page, &buf.0) {
+                fill_expected_page(&mut buf.bytes, check);
+                if !page_matches(page, &buf.bytes) {
                     all_ok = false;
                     break;
                 }
@@ -190,7 +186,7 @@ mod target {
         // All 16 pages (0x0800_0000..0x0800_0800) are verified!
         // Erase our own PVAPP003 manifest (page 127) so the new bootloader boots
         // directly into its 90-second recovery window waiting for PVAPP004.
-        let erased = AlignedBuf([0xffu8; PAGE_SIZE]);
+        let erased = FlashPage::filled(0xff);
         let _ = write_page_checked(&ramcode, PageIndex::MANIFEST.flash_page(), &erased);
         system::sys_reset()
     }

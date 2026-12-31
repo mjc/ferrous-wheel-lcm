@@ -10,9 +10,41 @@
 use super::mmio::read;
 #[cfg(target_pointer_width = "32")]
 use crate::MainFlashPage;
+use crate::memory::PAGE_SIZE;
 #[cfg(target_pointer_width = "32")]
-use crate::memory::{FLASH_BASE, FLASH_SIZE, PAGE_SIZE};
+use crate::memory::{FLASH_BASE, FLASH_SIZE};
 use crate::regs::FLASH_WRPR_ADDR;
+
+/// 4-byte aligned 128-byte main-flash page buffer safe to view as halfwords.
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug)]
+pub struct FlashPage {
+    /// Raw page bytes (aligned to 4 bytes so halfword and word views never fault).
+    pub bytes: [u8; PAGE_SIZE],
+}
+
+impl FlashPage {
+    /// Create a page buffer filled with `byte` (e.g. `0xff` for erased flash).
+    #[inline]
+    #[must_use]
+    pub const fn filled(byte: u8) -> Self {
+        Self {
+            bytes: [byte; PAGE_SIZE],
+        }
+    }
+
+    /// View the 4-byte aligned page bytes as 64 halfwords for `.ramcode` programming.
+    #[inline]
+    #[must_use]
+    pub const fn as_halfwords(&self) -> &[u16; PAGE_SIZE / 2] {
+        const {
+            assert!(core::mem::align_of::<Self>() >= core::mem::align_of::<u16>());
+            assert!(core::mem::size_of::<Self>() == core::mem::size_of::<[u16; PAGE_SIZE / 2]>());
+        }
+        // SAFETY: `Self` is `#[repr(C, align(4))]` plain bytes of exact size `PAGE_SIZE`.
+        unsafe { &*core::ptr::from_ref(self).cast::<[u16; PAGE_SIZE / 2]>() }
+    }
+}
 
 /// Zero-sized proof that `.ramcode` has been copied from ROM into executable
 /// SRAM and synchronized with `DSB` + `ISB`.
@@ -76,6 +108,29 @@ pub fn main_flash<const BASE: u32, const N: usize>() -> &'static [u8; N] {
     }
     // SAFETY: `BASE..BASE + N` is verified at compile time to lie inside main flash.
     unsafe { &*core::ptr::without_provenance::<[u8; N]>(super::mmio::addr_to_usize(BASE)) }
+}
+
+/// Borrow a compile-time bounds- and alignment-checked main-flash page as `&FlashPage`.
+#[cfg(target_pointer_width = "32")]
+#[allow(clippy::inline_always)]
+#[inline(always)]
+#[must_use]
+pub fn main_flash_page<const BASE: u32>() -> &'static FlashPage {
+    const {
+        assert!(
+            BASE.is_multiple_of(4),
+            "flash page address must be 4-byte aligned"
+        );
+        let flash_size_u32 = u32::from_ne_bytes(FLASH_SIZE.to_ne_bytes());
+        let page_size_u32 = u32::from_ne_bytes(PAGE_SIZE.to_ne_bytes());
+        assert!(BASE >= FLASH_BASE, "page starts before main flash");
+        assert!(
+            BASE - FLASH_BASE <= flash_size_u32 - page_size_u32,
+            "page extends past main flash"
+        );
+    }
+    // SAFETY: `BASE..BASE + PAGE_SIZE` is 4-byte aligned and inside main flash.
+    unsafe { &*core::ptr::without_provenance::<FlashPage>(super::mmio::addr_to_usize(BASE)) }
 }
 
 /// Copy `.ramcode` from ROM into executable SRAM (`SRAM_BASE`, 256 B max as asserted
