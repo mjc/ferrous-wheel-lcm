@@ -26,159 +26,210 @@ const PAL: [[u8; 3]; 13] = [
 const WELD_SPARK_BACKWARD_MASK: u8 = 0b1001001;
 
 #[inline(always)]
-fn c8(x: i32) -> u8 {
-    if x <= 0 {
+fn saturate_i32_to_u8(value: i32) -> u8 {
+    if value <= 0 {
         0
-    } else if x >= 255 {
+    } else if value >= 255 {
         255
     } else {
-        x.to_le_bytes()[0]
+        value.to_le_bytes()[0]
     }
 }
 
 #[inline(always)]
-fn c8_u16(x: u16) -> u8 {
-    if x >= 255 { 255 } else { x.to_le_bytes()[0] }
-}
-
-#[inline(never)]
-fn s4_pos(x: u8, k: u8) -> u8 {
-    let v = (u16::from(x) * u16::from(k)) >> 4;
-    c8_u16(v)
-}
-
-#[inline(never)]
-fn sq(x: u8) -> u8 {
-    scale_u8(x, x)
-}
-
-/// Fast `0..=255` ramp for `s4(x, 255)` (`x <= 0 -> 0`, `x >= 16 -> 255`).
-#[inline(always)]
-fn ramp16(x: i32) -> u8 {
-    if x <= 0 {
-        0
-    } else if x >= 16 {
+fn saturate_u16_to_u8(value: u16) -> u8 {
+    if value >= 255 {
         255
     } else {
-        (x << 4).to_le_bytes()[0]
+        value.to_le_bytes()[0]
     }
 }
 
-/// Squared tent falloff centered at `d = 0`. Call sites keep `|d| < 512`, so
-/// `|d| * k` never overflows `u32`.
 #[inline(never)]
-fn pk(d: i32, k: u8) -> u8 {
-    let t = (d.unsigned_abs() * u32::from(k)) >> 4;
-    if t >= 255 {
+fn scale_s4_position(position: u8, scale: u8) -> u8 {
+    let scaled_position = (u16::from(position) * u16::from(scale)) >> 4;
+    saturate_u16_to_u8(scaled_position)
+}
+
+#[inline(never)]
+fn square_intensity(intensity: u8) -> u8 {
+    scale_u8(intensity, intensity)
+}
+
+/// Rise by 16 per step, saturating at full brightness after 16 steps.
+#[inline(always)]
+fn ramp_s4_to_u8(value: i32) -> u8 {
+    if value <= 0 {
+        0
+    } else if value >= 16 {
+        255
+    } else {
+        (value << 4).to_le_bytes()[0]
+    }
+}
+
+/// Squared tent falloff centered at zero. All distances are below 512 in magnitude.
+#[inline(never)]
+fn squared_tent_falloff(distance: i32, steepness: u8) -> u8 {
+    let falloff = (distance.unsigned_abs() * u32::from(steepness)) >> 4;
+    if falloff >= 255 {
         0
     } else {
-        sq(255 - t.to_le_bytes()[0])
+        square_intensity(255 - falloff.to_le_bytes()[0])
     }
 }
 
-/// Add palette entry `id` scaled by `s` onto packed RGB `acc`, saturating each channel.
-#[inline(never)]
-fn ap(acc: u32, id: u8, s: u8) -> u32 {
-    let Some(rgb) = PAL.get(usize::from(id)) else {
-        return acc;
-    };
-    let gain = gain_q8(s);
-    let mut out = 0u32;
-    let mut shift = 0u32;
-    for &p in rgb {
-        let ch =
-            (acc >> shift).to_le_bytes()[0].saturating_add((u32::from(p) * gain).to_le_bytes()[1]);
-        out |= u32::from(ch) << shift;
-        shift += 8;
+/// Packed RGB channels accumulated with saturating palette blends.
+struct RgbAccumulator(u32);
+
+impl RgbAccumulator {
+    #[inline(always)]
+    fn background() -> Self {
+        Self(u32::from_le_bytes([PAL[0][0], PAL[0][1], PAL[0][2], 0]))
     }
-    out
+
+    /// Blend one palette entry at the given strength, saturating each channel.
+    #[inline(never)]
+    fn add_palette(&mut self, palette_index: u8, strength: u8) {
+        let Some(palette_rgb) = PAL.get(usize::from(palette_index)) else {
+            return;
+        };
+        let gain = gain_q8(strength);
+        let mut channels = self.0.to_le_bytes();
+        for (channel, &component) in channels.iter_mut().zip(palette_rgb) {
+            let scaled = (u32::from(component) * gain).to_le_bytes()[1];
+            *channel = channel.saturating_add(scaled);
+        }
+        self.0 = u32::from_le_bytes(channels);
+    }
 }
 
 #[inline(always)]
-fn dist_h(pos: u8) -> u8 {
-    if pos >= 5 { pos - 5 } else { 4 - pos }
+fn distance_from_temper_center(position: u8) -> u8 {
+    if position >= 5 {
+        position - 5
+    } else {
+        4 - position
+    }
 }
 
 /// Render a pixel from one of the four original effects.
 #[inline(always)]
 pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensity: u8) -> [u8; 3] {
-    let mut acc = u32::from_le_bytes([PAL[0][0], PAL[0][1], PAL[0][2], 0]);
+    let mut accumulator = RgbAccumulator::background();
     match effect {
         super::Effect::Temper => {
-            let d = dist_h(pos);
-            let t = phase.wrapping_sub(d.wrapping_mul(11 + (d << 1)));
-            let u = (u16::from(t) * 50) >> 4;
-            let f = scale_u8(
-                20 + scale_u8(235, sq(255 - c8_u16(u >> 1))),
-                if t >= 16 { 255 } else { t << 4 },
+            let distance = distance_from_temper_center(pos);
+            let local_phase = phase.wrapping_sub(distance.wrapping_mul(11 + (distance << 1)));
+            let palette_position = (u16::from(local_phase) * 50) >> 4;
+            let heat_curve = square_intensity(255 - saturate_u16_to_u8(palette_position >> 1));
+            let heat_brightness = scale_u8(
+                20 + scale_u8(235, heat_curve),
+                if local_phase >= 16 {
+                    255
+                } else {
+                    local_phase << 4
+                },
             );
-            let uc = c8_u16(u);
-            let seg = uc >> 6;
-            let q = (uc & 63) << 2;
-            acc = ap(acc, seg + 1, scale_u8(f, 255 - q));
-            acc = ap(acc, (seg + 2).min(4), scale_u8(f, q));
-            acc = ap(
-                acc,
+            let palette_coordinate = saturate_u16_to_u8(palette_position);
+            let palette_segment = palette_coordinate >> 6;
+            let segment_fraction = (palette_coordinate & 63) << 2;
+            accumulator.add_palette(
+                palette_segment + 1,
+                scale_u8(heat_brightness, 255 - segment_fraction),
+            );
+            accumulator.add_palette(
+                (palette_segment + 2).min(4),
+                scale_u8(heat_brightness, segment_fraction),
+            );
+            accumulator.add_palette(
                 5,
-                scale_u8(pk(i32::from(t) - (174 - i32::from(d) * 18), 147), 163),
+                scale_u8(
+                    squared_tent_falloff(
+                        i32::from(local_phase) - (174 - i32::from(distance) * 18),
+                        147,
+                    ),
+                    163,
+                ),
             );
         }
         super::Effect::Interference => {
-            let x = i32::from(pos) * 36 - 162;
-            let p = i32::from(phase);
-            let pa = (x - (p << 1)).to_le_bytes()[0];
-            let pb = (x + (x >> 3) + p * 3 + 64).to_le_bytes()[0];
-            let ma = tri_wave(pa.wrapping_shl(1));
-            let mb = tri_wave(pb.wrapping_shl(1));
-            let a = if pa & 0x80 == 0 {
-                i32::from(ma)
+            let spatial_offset = i32::from(pos) * 36 - 162;
+            let phase_value = i32::from(phase);
+            let forward_phase = (spatial_offset - (phase_value << 1)).to_le_bytes()[0];
+            let offset_phase = (spatial_offset + (spatial_offset >> 3) + phase_value * 3 + 64)
+                .to_le_bytes()[0];
+            let forward_wave = tri_wave(forward_phase.wrapping_shl(1));
+            let offset_wave = tri_wave(offset_phase.wrapping_shl(1));
+            let signed_forward_wave = if forward_phase & 0x80 == 0 {
+                i32::from(forward_wave)
             } else {
-                -i32::from(ma)
+                -i32::from(forward_wave)
             };
-            let b = if pb & 0x80 == 0 {
-                i32::from(mb)
+            let signed_offset_wave = if offset_phase & 0x80 == 0 {
+                i32::from(offset_wave)
             } else {
-                -i32::from(mb)
+                -i32::from(offset_wave)
             };
-            let m = (a + b) >> 1;
-            let m2 = s4_pos(sq(m.unsigned_abs().to_le_bytes()[0]), 21);
-            let ab = scale_u8(ma, mb);
-            acc = ap(acc, if m < 0 { 6 } else { 7 }, m2);
-            acc = ap(acc, 8, scale_u8(sq(sq(ab)), 189));
+            let combined_wave = (signed_forward_wave + signed_offset_wave) >> 1;
+            let lobe_strength = scale_s4_position(
+                square_intensity(combined_wave.unsigned_abs().to_le_bytes()[0]),
+                21,
+            );
+            let wave_overlap = scale_u8(forward_wave, offset_wave);
+            accumulator.add_palette(if combined_wave < 0 { 6 } else { 7 }, lobe_strength);
+            accumulator.add_palette(
+                8,
+                scale_u8(square_intensity(square_intensity(wave_overlap)), 189),
+            );
         }
         super::Effect::EddyCurrent => {
-            let off = pos.wrapping_mul(26);
-            let u = sq(255 - s4_pos(phase.wrapping_sub(off), 31));
-            let t = sq(255 - s4_pos(phase.wrapping_add(off).wrapping_add(51), 31));
-            acc = ap(acc, 9, u);
-            acc = ap(acc, 10, t);
-            acc = ap(acc, 11, s4_pos(u.min(t), 23));
+            let phase_offset = pos.wrapping_mul(26);
+            let forward_current = square_intensity(
+                255 - scale_s4_position(phase.wrapping_sub(phase_offset), 31),
+            );
+            let reverse_current = square_intensity(
+                255 - scale_s4_position(phase.wrapping_add(phase_offset).wrapping_add(51), 31),
+            );
+            accumulator.add_palette(9, forward_current);
+            accumulator.add_palette(10, reverse_current);
+            accumulator.add_palette(11, scale_s4_position(forward_current.min(reverse_current), 23));
         }
         super::Effect::Weld => {
-            let xq = ((i32::from(phase) * 13) >> 4) - 24;
-            let iq = i32::from(pos) * 16;
-            let dq = xq - iq;
-            acc = ap(acc, 12, scale_u8(sq(255 - c8(dq << 2)), ramp16(dq)));
-            acc = ap(acc, 11, pk(dq, 159));
-            // Spark k is visible on phases 29+27k through 63+27k inclusive.
+            let arc_position = ((i32::from(phase) * 13) >> 4) - 24;
+            let pixel_position = i32::from(pos) * 16;
+            let arc_distance = arc_position - pixel_position;
+            let trail_heat = scale_u8(
+                square_intensity(255 - saturate_i32_to_u8(arc_distance << 2)),
+                ramp_s4_to_u8(arc_distance),
+            );
+            accumulator.add_palette(12, trail_heat);
+            accumulator.add_palette(11, squared_tent_falloff(arc_distance, 159));
+            // Spark launch n is visible on phases 29+27n through 63+27n inclusive.
             // Windows overlap only their immediate neighbours.
-            for k in 0..7u8 {
-                let age = phase.wrapping_sub(28 + k * 27);
-                if (1..=35).contains(&age) {
-                    let spread = (i32::from(age) * (150 + i32::from(k & 3) * 15)) >> 5;
-                    let yq = if (WELD_SPARK_BACKWARD_MASK >> k) & 1 != 0 {
-                        xq - spread
+            for launch_index in 0..7u8 {
+                let spark_age = phase.wrapping_sub(28 + launch_index * 27);
+                if (1..=35).contains(&spark_age) {
+                    let spread =
+                        (i32::from(spark_age) * (150 + i32::from(launch_index & 3) * 15)) >> 5;
+                    let spark_moves_backward = (WELD_SPARK_BACKWARD_MASK >> launch_index) & 1 != 0;
+                    let spark_position = if spark_moves_backward {
+                        arc_position - spread
                     } else {
-                        xq + spread
+                        arc_position + spread
                     };
-                    let fade = scale_u8(255 - age * 7, 166);
-                    acc = ap(acc, 2, scale_u8(pk(iq - yq, 212), fade));
+                    let spark_fade = scale_u8(255 - spark_age * 7, 166);
+                    let spark_distance = pixel_position - spark_position;
+                    accumulator.add_palette(
+                        2,
+                        scale_u8(squared_tent_falloff(spark_distance, 212), spark_fade),
+                    );
                 }
             }
         }
         _ => return [0; 3],
     }
-    scale_rgb(acc, intensity)
+    scale_rgb(accumulator.0, intensity)
 }
 
 #[inline(always)]
