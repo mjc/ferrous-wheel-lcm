@@ -185,9 +185,6 @@ impl TelemetryTracker {
         self.comm.comm_timeout_fault()
     }
 
-    #[cfg(not(target_os = "none"))]
-    pub(super) fn tick_comm_ms(&mut self, _dt_ms: u32) {}
-
     pub(super) const fn fresh_input(&self) -> FreshInput {
         match self.freshness {
             Freshness::Fresh(input) => input,

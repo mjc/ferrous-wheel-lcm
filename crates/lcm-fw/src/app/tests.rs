@@ -306,7 +306,7 @@ fn starts_and_pets_watchdog_and_delays_loop() {
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue
     );
-    assert_eq!(p.pets, 1);
+    assert_eq!(p.pets, crate::power::IDLE_TICK_MS);
     assert_eq!(p.delay, crate::power::IDLE_TICK_MS);
 }
 

@@ -447,7 +447,11 @@ fn both_pads_on_click_release_override_menu_entry_and_advance() {
             Some(FootpadState::Both)
         );
         assert!(!app.menu.is_active());
-        assert!(!app.button.has_clicks());
+        assert_eq!(
+            app.button.has_clicks(),
+            already_open,
+            "the 1 kHz path keeps a click queued only when advancing an open menu"
+        );
     }
 }
 

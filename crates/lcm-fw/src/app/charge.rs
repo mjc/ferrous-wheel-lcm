@@ -8,8 +8,6 @@ const FULL_CHARGE_DWELL_MS: u16 = 2_000;
 /// Interval between single-pip reminders while staying plugged in at full charge (1 hour).
 pub(super) const FULL_CHARGE_REMINDER_SECS: u16 = 3_600;
 const FULL_REMIND_TICKS_20MS: u8 = 50;
-#[cfg(not(target_os = "none"))]
-const FULL_REMIND_SUB_MS: u16 = 1_000;
 /// Minimum smoothed pack-voltage drop (`1/64 dV`) from `doze_ref_q6` before
 /// counting toward idle auto-shutdown (`192` = `3.0 dV` = `0.3 V`).
 const VOLTAGE_DROP_THRESHOLD_Q6: u32 = 192;
@@ -138,8 +136,6 @@ enum ChargePhase {
     Full {
         remind_secs: u16,
         sub_ticks: u8,
-        #[cfg(not(target_os = "none"))]
-        sub_ms: u16,
     },
 }
 
@@ -225,35 +221,6 @@ impl ChargeTracker {
         }
     }
 
-    #[cfg(not(target_os = "none"))]
-    pub(super) fn update(
-        &mut self,
-        telemetry: Option<&DisplaySample>,
-        charger_present: bool,
-        is_full_soc: bool,
-        dt_ms: u16,
-    ) -> ChargeState {
-        if !Self::is_charging_input(telemetry, charger_present) {
-            self.phase = ChargePhase::None;
-            return ChargeState::None;
-        }
-        match &mut self.phase {
-            ChargePhase::Full {
-                remind_secs,
-                sub_ms,
-                ..
-            } => {
-                let sub = u32::from(*sub_ms) + u32::from(dt_ms);
-                let period = u32::from(FULL_REMIND_SUB_MS);
-                let secs = u16::try_from(sub / period).unwrap_or(u16::MAX);
-                *sub_ms = u16::try_from(sub % period).unwrap_or(0);
-                *remind_secs = remind_secs.saturating_add(secs);
-                ChargeState::Full
-            }
-            phase => Self::advance_dwell(phase, is_full_soc, dt_ms),
-        }
-    }
-
     #[inline(always)]
     fn is_charging_input(telemetry: Option<&DisplaySample>, charger_present: bool) -> bool {
         charger_present
@@ -284,8 +251,6 @@ impl ChargeTracker {
             *phase = ChargePhase::Full {
                 remind_secs: 0,
                 sub_ticks: 0,
-                #[cfg(not(target_os = "none"))]
-                sub_ms: 0,
             };
             ChargeState::Full
         } else {

@@ -130,7 +130,10 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
                 assert_eq!(step, AppAction::Shutdown);
                 // Frame 7936 is a slow slot, so warning starts on 7937 and runs the
                 // full warning interval before Off.
-                assert_eq!(p.pets, 7951);
+                assert_eq!(
+                    p.pets,
+                    u32::from(crate::power::IDLE_OFF_AT) * crate::power::IDLE_TICK_MS
+                );
                 saw_shutdown = true;
                 break;
             }
@@ -363,38 +366,38 @@ fn full_charge_reminds_once_per_hour_and_resets_when_unplugged() {
     let mut charge = ChargeTracker::new();
     // 2 s dwell enters Full without firing a reminder.
     for _ in 0..99 {
-        assert_eq!(charge.update(None, true, true, 20), ChargeState::Charging);
+        assert_eq!(charge.update_20ms(None, true, true), ChargeState::Charging);
         assert!(!charge.take_full_reminder());
     }
-    assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+    assert_eq!(charge.update_20ms(None, true, true), ChargeState::Full);
     assert!(!charge.take_full_reminder());
 
     // Silent through 59:59.980, fires once at exactly 1 hour (3,600,000 ms).
     let ticks_per_hour = u32::from(crate::app::charge::FULL_CHARGE_REMINDER_SECS) * 50;
     for _ in 0..ticks_per_hour - 1 {
-        assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+        assert_eq!(charge.update_20ms(None, true, true), ChargeState::Full);
         assert!(!charge.take_full_reminder());
     }
-    assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+    assert_eq!(charge.update_20ms(None, true, true), ChargeState::Full);
     assert!(charge.take_full_reminder());
     assert!(!charge.take_full_reminder());
 
     // Fires once more at 2 hours.
     for _ in 0..ticks_per_hour - 1 {
-        assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+        assert_eq!(charge.update_20ms(None, true, true), ChargeState::Full);
         assert!(!charge.take_full_reminder());
     }
-    assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+    assert_eq!(charge.update_20ms(None, true, true), ChargeState::Full);
     assert!(charge.take_full_reminder());
 
     // Unplugging resets the reminder timer completely.
     for _ in 0..10 {
-        assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
+        assert_eq!(charge.update_20ms(None, true, true), ChargeState::Full);
     }
-    assert_eq!(charge.update(None, false, true, 20), ChargeState::None);
+    assert_eq!(charge.update_20ms(None, false, true), ChargeState::None);
     assert!(!charge.take_full_reminder());
     for _ in 0..100 {
-        let _ = charge.update(None, true, true, 20);
+        let _ = charge.update_20ms(None, true, true);
     }
     assert_eq!(charge.state(), ChargeState::Full);
     assert!(!charge.take_full_reminder());
@@ -403,7 +406,10 @@ fn full_charge_reminds_once_per_hour_and_resets_when_unplugged() {
 #[test]
 fn stale_full_soc_clears_full_charge_latch_while_charger_remains_present() {
     let mut charge = ChargeTracker::new();
-    assert_eq!(charge.update(None, true, true, 2_000), ChargeState::Full);
+    for _ in 0..99 {
+        assert_eq!(charge.update_20ms(None, true, true), ChargeState::Charging);
+    }
+    assert_eq!(charge.update_20ms(None, true, true), ChargeState::Full);
     assert!(!charge.take_full_reminder());
 
     charge.expire_full_soc();
@@ -445,7 +451,7 @@ fn missing_battery_polls_expire_full_charge_in_the_app() {
 }
 
 #[test]
-fn full_charge_reminder_waits_when_pending_tone_is_occupied() {
+fn full_charge_reminder_is_taken_after_the_pending_tone_clears() {
     let mut p = Mock::default();
     let mut app = App::new(&mut p);
     app.boot_batt_announced = true;
@@ -492,14 +498,18 @@ fn full_charge_reminder_waits_when_pending_tone_is_occupied() {
     });
     step_app.lighting.observe_battery(Percent::MAX);
     for _ in 0..100 + ticks_per_hour - 1 {
-        let _ = step_app.charge.update(None, true, true, 20);
+        let _ = step_app.charge.update_20ms(None, true, true);
     }
     step_app.pending_tone = Some(ToneId::Nack);
-    let mut rx = [0; lcm_core::MAX_FRAME];
-    assert_eq!(step_app.step(&mut step_p, &mut rx), AppAction::Continue);
-    step_p.buzz_seen = false;
-    assert_eq!(step_app.step(&mut step_p, &mut rx), AppAction::Continue);
-    assert!(step_p.buzz_seen);
+    for _ in 0..10 {
+        assert_eq!(step_app.tick_1ms(&mut step_p, None), AppAction::Continue);
+    }
+    // Reoccupy the pending slot immediately before the next 20 ms charge update.
+    step_app.pending_tone = Some(ToneId::Nack);
+    for _ in 0..10 {
+        assert_eq!(step_app.tick_1ms(&mut step_p, None), AppAction::Continue);
+    }
+    assert_eq!(step_app.pending_tone, None);
     assert!(!step_app.charge.take_full_reminder());
 }
 

@@ -228,8 +228,8 @@ impl Lighting {
         self.render_pixels_mode(platform, input, false);
     }
 
-    /// Convenience combined update for host tests (`App::step`).
-    #[cfg(not(target_os = "none"))]
+    /// Render a single frame for isolated lighting tests and host previews.
+    #[cfg(test)]
     pub(super) fn render<P: Platform>(&mut self, platform: &mut P, input: LightingInput<'_>) {
         self.update_headlights(platform, &input);
         self.render_pixels_mode(platform, &input, true);

@@ -36,11 +36,15 @@ fn brightness_slot_changes_the_saved_preset_and_stops_at_both_ends() {
 
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Left), 1),
-        (true, SlotCue::pips(3))
+        (true, SlotCue::pips(1))
     );
     assert_eq!(
         prefs.headlight_preset,
         lcm_core::prefs::HeadlightPreset::Dim
+    );
+    assert_eq!(
+        editor.update(&mut prefs, Some(FootpadState::None), 1),
+        (false, SlotCue::NONE)
     );
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Left), 1),
@@ -62,7 +66,9 @@ fn duty_alarm_slot_enables_alerts_and_clamps_threshold() {
     assert_eq!(prefs.duty_alert_pct.get(), 80);
     assert!(prefs.enable_duty_alerts());
 
+    editor.close();
     prefs.duty_alert_pct = lcm_core::prefs::DutyAlertThreshold::try_new(95).unwrap();
+    editor.open(SettingSlot::DutyAlarm, FootpadState::None);
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Right), 1),
         (false, SlotCue::LIMIT)
@@ -80,6 +86,10 @@ fn idle_timeout_slot_toggles_and_rejects_repeated_choice() {
         (true, SlotCue::TICK)
     );
     assert!(!prefs.idle_timeout_enabled());
+    assert_eq!(
+        editor.update(&mut prefs, Some(FootpadState::None), 1),
+        (false, SlotCue::NONE)
+    );
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Left), 1),
         (false, SlotCue::LIMIT)

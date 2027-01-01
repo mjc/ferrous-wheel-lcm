@@ -24,7 +24,7 @@ fn preview_and_output_paths_drive_buzzer_led_and_refloat_charging_display() {
     });
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert!(p.pixels.iter().any(|pixel| *pixel != [0; 3]));
-    assert!(p.buzz);
+    assert!(p.buzz_seen);
     assert!(p.led);
     assert_eq!(p.delay, crate::power::IDLE_TICK_MS);
 }
@@ -113,7 +113,7 @@ fn framed_imu_suppresses_lifted_light_tracks_side_roll_and_expires_on_miss() {
     p.reply = Some(frame(&payload));
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert!(app.imu.lifted());
-    assert_eq!(p.lights, Headlight::OFF);
+    assert_eq!(p.lights.signed_percent(), 92, "fader starts its 20 ms ramp");
     // Next IMU slot is tick 32 (after battery slot at tick 24); 2 samples satisfy dwell.
     for _ in 0..15 {
         p.reply = Some(parked_frame());
@@ -485,7 +485,9 @@ proptest! {
                 break;
             }
         }
-        prop_assert_eq!(p.lights.signed_percent(), if erpm < 0 { -2 } else { 2 });
+        // The 76 ms host frame advances the 20 ms fader divider three or four
+        // times depending on its phase; the first visible step is 6 percent.
+        prop_assert_eq!(p.lights.signed_percent(), if erpm < 0 { -6 } else { 6 });
     }
 
     #[test]
