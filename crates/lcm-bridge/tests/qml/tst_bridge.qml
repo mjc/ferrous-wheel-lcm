@@ -77,6 +77,43 @@ TestCase {
         VescIf.sent = []
     }
 
+    function pollSnapshot(bytes) {
+        ui.nextHello = Date.now() + 60000
+        ui.nextPoll = 0
+        ui.tick(Date.now())
+        compare(Array.from(sent()), [0x44, 1, token & 255, token >> 8])
+        deliver(bytes)
+        // Keep the production timer out of the way between manually delivered
+        // replies. Each test still starts real user intents and poll requests.
+        ui.nextPoll = Date.now() + 60000
+        ui.schedulePoll()
+    }
+
+    function loadSettings(bytes) {
+        ui.settingsRead()
+        var read = intent(4)
+        compare(read[6], 0)
+        intentReply(read, 0)
+        pollSnapshot(bytes)
+        verify(ui.settingsLoaded && !ui.settingsBusy)
+    }
+
+    function settingPayload(packet, kind, op, value) {
+        compare(packet[5], 4)
+        compare(Array.from(packet.slice(6, 9)), [kind, op, value])
+    }
+
+    function actionWithText(item, text) {
+        if (!item) return null
+        if (item.text === text && item.enabled !== undefined) return item
+        var children = item.children || []
+        for (var i = 0; i < children.length; ++i) {
+            var found = actionWithText(children[i], text)
+            if (found) return found
+        }
+        return null
+    }
+
     function intent(kind) {
         var p = sent()
         compare(p[0], 0x44)
@@ -166,7 +203,7 @@ TestCase {
         verify(ui.fileError.indexOf(".lcm") >= 0)
     }
 
-    function test_imageUploadUsesIntentRequestAndTokenMatchedPageAck() {
+    function test_imageUploadStreamsEveryPageAndConfirmsCompletion() {
         ready(false)
         choose(firmware(19))
         verify(ui.hasSelection, "selection was not accepted: " + ui.fileError)
@@ -182,12 +219,64 @@ TestCase {
         compare(page[2] | (page[3] << 8), token)
         compare(page[4], 0)
         compare(page.length, 133)
+        compare(Array.from(page.slice(5)), Array.from(ui.image.slice(0, ui.appPageSizeBytes)))
         var wrongId = [0x44, 2, 0, page[2], page[3], 1]
         deliver(wrongId)
         verify(ui.pending, "page acknowledgement for another page must be ignored")
-        deliver(VescIf.pageReply(page, 0))
+
+        // A delayed acknowledgement must not advance or retry early. Once it
+        // is lost, the bridge retries the exact same page once.
+        ui.tick(ui.sentAt + ui.requestTimeoutMs - 1)
+        verify(ui.pending)
+        compare(VescIf.sent.length, 0)
+        ui.tick(ui.sentAt + ui.requestTimeoutMs)
+        var retry = sent()
+        compare(Array.from(retry), Array.from(page))
+        compare(ui.page, 0)
+        deliver(VescIf.pageReply(retry, 0))
         compare(ui.page, 1)
-        compare(sent()[4], 1)
+
+        for (var i = 1; i < ui.appPageCount; ++i) {
+            page = sent()
+            compare(page[4], i)
+            compare(page.length, ui.appPageSizeBytes + 5)
+            compare(Array.from(page.slice(5)),
+                    Array.from(ui.image.slice(i * ui.appPageSizeBytes, (i + 1) * ui.appPageSizeBytes)))
+            if (i === 37) {
+                ui.tick(ui.sentAt + ui.requestTimeoutMs - 1)
+                verify(ui.pending, "a delayed page reply must keep the current page pending")
+                compare(VescIf.sent.length, 0)
+            }
+            deliver(VescIf.pageReply(page, 0))
+            compare(ui.page, i + 1)
+        }
+        compare(ui.page, ui.appPageCount)
+        verify(!ui.writeConfirmed, "page ACKs alone do not confirm installation")
+
+        ui.nextPoll = 0
+        ui.tick(Date.now())
+        compare(Array.from(sent()), [0x44, 1, token & 255, token >> 8])
+        var done = snapshot(5, 4, 112, 111, 1, 0, 0)
+        done[13] = 19
+        deliver(done)
+        verify(ui.writeConfirmed && !ui.failed)
+        compare(ui.lastCommit, "v19")
+    }
+
+    function test_imageUploadPageFailureDoesNotConfirm() {
+        ready(false)
+        choose(firmware(19))
+        ui.confirming = true
+        ui.startUpload()
+        var begin = intent(0)
+        intentReply(begin, 0)
+        var page = sent()
+        compare(page[4], 0)
+        deliver(VescIf.pageReply(page, 3))
+        verify(ui.failed && !ui.writeConfirmed)
+        compare(ui.page, 0)
+        compare(ui.phase, "idle")
+        compare(VescIf.sent.length, 0)
     }
 
     function test_embeddedUpdateArmAndSnapshotConfirmation() {
@@ -383,12 +472,22 @@ TestCase {
         var discard = findChild(ui, "discardUpdate")
         var cancel = findChild(ui, "cancelDiscard")
         verify(enter.visible && discard.visible && !cancel.visible)
-        ui.clearBridge()
+        mouseClick(enter)
+        var recovery = intent(2)
+        compare(recovery[5], 2)
+        intentReply(recovery, 0)
+        ui.nextPoll = Date.now() + 60000
+        ui.schedulePoll()
+
+        mouseClick(discard)
         verify(ui.confirmClear && cancel.visible && !enter.visible)
         mouseClick(cancel)
         verify(!ui.confirmClear && !ui.failed && enter.visible)
-        ui.clearBridge(); ui.clearBridge()
+        mouseClick(discard)
+        verify(ui.confirmClear)
+        mouseClick(discard)
         var reset = intent(3)
+        compare(reset[5], 3)
         intentReply(reset, 0)
         compare(ui.phase, "idle")
         verify(!ui.failed)
@@ -417,7 +516,7 @@ TestCase {
         verify(!ui.settingsBusy)
     }
 
-    function test_settingsReadAndWriteTimeoutsDoNotApplyLateReplies() {
+    function test_settingsReadTimeoutDoesNotApplyLateReply() {
         ready(true)
         choose(firmware(19))
         ui.settingsRead()
@@ -429,29 +528,345 @@ TestCase {
         compare(VescIf.sent.length, 0)
     }
 
+    function test_settingsWriteTimeoutAndLateAckCannotReviveSave() {
+        ready(true)
+        loadSettings(settingsSnapshot())
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        ui.schedulePoll()
+
+        var brightness = findChild(ui, "brightnessChoice2")
+        verify(brightness.enabled)
+        brightness.clicked()
+        verify(VescIf.sent.length > 0, "brightness control did not send its settings intent")
+        var write = intent(4)
+        settingPayload(write, 3, 1, 2)
+        ui.tick(ui.sentAt + ui.requestTimeoutMs)
+        verify(ui.settingsTimedOut && ui.settingsFailed && !ui.settingsLoaded && !ui.settingsBusy)
+        compare(ui.sessionToken, 0)
+        intentReply(write, 0)
+        verify(!ui.settingsLoaded && !ui.writeConfirmed)
+        compare(VescIf.sent.length, 0)
+
+        // A late write ACK must not satisfy a new read after the session opens again.
+        ui.nextPoll = 0
+        verify(ui.connected && ui.sessionToken === 0 && ui.pending === 0,
+               "write timeout should leave a connected, unopened bridge")
+        ui.tick(Date.now())
+        verify(VescIf.sent.length > 0,
+               "connected bridge did not reopen; nextPoll=" + ui.nextPoll + " pending=" + ui.pending)
+        compare(Array.from(sent()), [0x44, 0])
+        deliver(VescIf.openSessionReply(token))
+        ui.nextHello = Date.now() + 60000
+        pollSnapshot(snapshot(0, 0, 0, 0, 1, 0, 0))
+        ui.settingsRead()
+        verify(VescIf.sent.length > 0, "settings refresh did not send its read intent")
+        var read = intent(4)
+        verify(read[4] !== write[4], "the new operation must use a new request id")
+        intentReply(write, 0)
+        verify(ui.pending && ui.pendingSubcommand === 3 && ui.settingsBusy)
+        intentReply(read, 0)
+        pollSnapshot(settingsSnapshot())
+        verify(ui.settingsLoaded && !ui.settingsBusy && !ui.settingsFailed)
+        compare(ui.settingsPreset, 0)
+        visible = false
+    }
+
+    function test_settingsControlsCommitValuesAndCancelPreview() {
+        ready(true)
+        loadSettings(settingsSnapshot())
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        ui.schedulePoll()
+
+        var lights = findChild(ui, "toggleLights")
+        var sound = findChild(ui, "toggleSound")
+        var idle = findChild(ui, "toggleIdle")
+        verify(lights.enabled && sound.enabled && idle.enabled)
+
+        lights.clicked()
+        var write = intent(4)
+        settingPayload(write, 3, 5, 0)
+        intentReply(write, 0)
+        pollSnapshot(settingsSnapshot(0x87, 0x19, 0))
+        verify(!ui.settingsHeadlightsOn && !ui.settingsStatusLedsOn)
+
+        sound.clicked()
+        write = intent(4)
+        settingPayload(write, 3, 6, 0)
+        intentReply(write, 0)
+        pollSnapshot(settingsSnapshot(0x87, 0x18, 0))
+        verify(!ui.settingsSoundOn)
+
+        findChild(ui, "brightnessChoice2").clicked()
+        write = intent(4)
+        settingPayload(write, 3, 1, 2)
+        intentReply(write, 0)
+        pollSnapshot(settingsSnapshot(0x87, 0x18, 2))
+        compare(ui.settingsPreset, 2)
+        compare(ui.settingsHeadlightPct, 40)
+
+        findChild(ui, "dutyChoice90").clicked()
+        write = intent(4)
+        settingPayload(write, 3, 3, 90)
+        intentReply(write, 0)
+        var savedDuty = settingsSnapshot(0x87, 0x18, 2)
+        savedDuty[32] = 90
+        pollSnapshot(savedDuty)
+        compare(ui.settingsDutyPct, 90)
+
+        idle.clicked()
+        write = intent(4)
+        settingPayload(write, 3, 4, 0)
+        intentReply(write, 0)
+        pollSnapshot(settingsSnapshot(0x87, 0x08, 2))
+        verify(!ui.settingsIdleOn)
+
+        var effects = findChild(ui, "effects")
+        findChild(ui, "barEffect").clicked()
+        tryVerify(function() { return effects.opened })
+        findChild(effects.contentItem, "effectChoice4").clicked()
+        var preview = intent(4)
+        settingPayload(preview, 1, 2, 0x84)
+        intentReply(preview, 0)
+        pollSnapshot(settingsSnapshot(0x87, 0x08, 2))
+        verify(ui.settingsPreviewActive)
+
+        var cancel = actionWithText(effects.contentItem, "Cancel")
+        verify(cancel, "the popup should expose its user-facing Cancel button")
+        cancel.clicked()
+        tryVerify(function() { return !effects.opened })
+        var clear = intent(4)
+        settingPayload(clear, 2, 2, 0xff)
+        intentReply(clear, 0)
+        pollSnapshot(settingsSnapshot(0x87, 0x08, 2))
+        verify(!ui.settingsPreviewActive)
+        visible = false
+    }
+
+    function test_settingsPopupQueuesCommitAndConfirmsIt() {
+        ready(true)
+        loadSettings(settingsSnapshot())
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        ui.schedulePoll()
+
+        var popup = findChild(ui, "effects")
+        findChild(ui, "barEffect").clicked()
+        tryVerify(function() { return popup.opened })
+        findChild(popup.contentItem, "effectChoice4").clicked()
+        var preview = intent(4)
+        settingPayload(preview, 1, 2, 0x84)
+        var apply = findChild(popup.contentItem, "applyEffect")
+        verify(apply.enabled)
+        apply.clicked()
+        tryVerify(function() { return !popup.opened })
+        compare(ui.settingsQueued[0], 3)
+        verify(ui.settingsBusy && ui.settingsPreviewCommitted)
+
+        intentReply(preview, 6)
+        var commit = intent(4)
+        settingPayload(commit, 3, 2, 4)
+        intentReply(commit, 0)
+        var saved = settingsSnapshot(0x87, 0x1f, 0)
+        saved[30] = 4
+        saved[31] = 4
+        pollSnapshot(saved)
+        compare(ui.settingsIdleEffect, 4)
+        compare(ui.settingsRideEffect, 4)
+        compare(ui.settingsMessage, "Saved")
+        verify(!ui.settingsBusy && ui.settingsQueued === null)
+        visible = false
+    }
+
+    function test_queuedSettingsCommitFailsWhenSnapshotTurnsReadOnly() {
+        ready(true)
+        loadSettings(settingsSnapshot())
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        ui.schedulePoll()
+
+        var popup = findChild(ui, "effects")
+        findChild(ui, "barEffect").clicked()
+        tryVerify(function() { return popup.opened })
+        findChild(popup.contentItem, "effectChoice4").clicked()
+        var preview = intent(4)
+        findChild(popup.contentItem, "applyEffect").clicked()
+        intentReply(preview, 0)
+        var commit = intent(4)
+        settingPayload(commit, 3, 2, 4)
+        intentReply(commit, 0)
+        var moving = settingsSnapshot(0x02, 0x1f, 0)
+        moving[25] = 1
+        pollSnapshot(moving)
+        verify(ui.settingsLoaded && !ui.settingsCanWrite && !ui.settingsEditable)
+        verify(ui.settingsFailed)
+        verify(ui.settingsMessage.indexOf("moving") >= 0)
+        verify(!findChild(ui, "toggleLights").enabled)
+        verify(!ui.settingsPreviewActive)
+        visible = false
+    }
+
+    function test_settingsSaveFailureAndUnsupportedBridgeState() {
+        ready(true)
+        loadSettings(settingsSnapshot())
+        visible = true
+        ui.visible = true
+        ui.nextPoll = Date.now() + 60000
+        ui.schedulePoll()
+
+        findChild(ui, "dutyChoice90").clicked()
+        var write = intent(4)
+        settingPayload(write, 3, 3, 90)
+        intentReply(write, 0)
+        var failed = settingsSnapshot(0x07, 0x1f, 0)
+        failed[25] = 8
+        pollSnapshot(failed)
+        verify(ui.settingsFailed && ui.settingsLoaded)
+        verify(ui.settingsMessage.indexOf("survive a restart") >= 0)
+        compare(ui.settingsDutyPct, 70)
+        verify(!ui.settingsPrefsSaved)
+
+        findChild(ui, "dutyChoice95").clicked()
+        write = intent(4)
+        settingPayload(write, 3, 3, 95)
+        intentReply(write, 0)
+        var unsupported = settingsSnapshot(0, 0, 0, 0x05)
+        unsupported[21] = 5
+        pollSnapshot(unsupported)
+        verify(ui.settingsUnsupported && ui.settingsFailed)
+        verify(!ui.settingsEditable && !findChild(ui, "settingsControls").visible)
+        verify(findChild(ui, "settingsBanner").text.indexOf("LCM v0.0.2") >= 0)
+        visible = false
+    }
+
+    function test_backgroundPollCannotSwallowSettingsControlClick() {
+        ready(true)
+        loadSettings(settingsSnapshot())
+        visible = true
+        ui.visible = true
+        ui.nextHello = Date.now() + 60000
+        ui.nextPoll = 0
+        ui.tick(Date.now())
+        var background = sent()
+        compare(Array.from(background), [0x44, 1, token & 255, token >> 8])
+
+        findChild(ui, "brightnessChoice2").clicked()
+        var write = intent(4)
+        settingPayload(write, 3, 1, 2)
+        var stale = settingsSnapshot(0x87, 0x1f, 3)
+        deliver(stale)
+        verify(ui.settingsBusy && ui.pendingSubcommand === 3)
+        compare(ui.settingsPreset, 0)
+        intentReply(write, 0)
+        pollSnapshot(settingsSnapshot(0x87, 0x1f, 2))
+        compare(ui.settingsPreset, 2)
+        verify(!ui.settingsBusy && ui.settingsMessage === "Saved")
+        visible = false
+    }
+
+    function test_pickerReturnDuringSettingsReadKeepsSelectionAndBusyState() {
+        ready(true)
+        visible = true
+        ui.visible = true
+        ui.settingsRead()
+        var read = intent(4)
+        verify(ui.settingsBusy)
+        choose(firmware(19)) // Native.FileDialog.accepted calls this same entrypoint.
+        verify(ui.hasSelection && ui.settingsBusy)
+        compare(ui.version, 19)
+        var install = findChild(ui, "installOrCancel")
+        verify(!install.enabled)
+
+        intentReply(read, 0)
+        pollSnapshot(settingsSnapshot())
+        verify(ui.hasSelection && ui.settingsLoaded && !ui.settingsBusy)
+        verify(install.enabled)
+        install.clicked()
+        verify(ui.confirming && !ui.busy)
+        compare(VescIf.sent.length, 0)
+        visible = false
+    }
+
     function test_demoSettingsStayOfflineAndIndependent() {
+        visible = true
+        ui.visible = true
         VescIf.connected = false
         VescIf.portConnectedChanged()
-        ui.enterDemo()
-        verify(ui.demoMode)
+        var toggle = findChild(ui, "demoToggle")
+        verify(toggle.visible && toggle.enabled)
+        toggle.clicked()
+        tryVerify(function() { return ui.demoMode })
         compare(ui.demoPrefFlags, 0x1f)
-        ui.applyDemoSetting(5, 0)
-        ui.applyDemoSetting(1, 2)
-        ui.applyDemoSetting(2, 4)
-        ui.applyDemoSetting(3, 90)
-        ui.applyDemoSetting(6, 0)
+
+        findChild(ui, "toggleLights").clicked()
+        verify(!ui.settingsHeadlightsOn && !ui.settingsStatusLedsOn)
+        findChild(ui, "toggleSound").clicked()
+        verify(!ui.settingsSoundOn)
+        findChild(ui, "toggleIdle").clicked()
+        verify(!ui.settingsIdleOn)
+        findChild(ui, "brightnessChoice2").clicked()
+        findChild(ui, "dutyChoice90").clicked()
         compare(ui.demoPreset, 2)
         compare(ui.demoHeadlightPct, 40)
+        compare(ui.demoDutyPct, 90)
+
+        var effects = findChild(ui, "effects")
+        findChild(ui, "barEffect").clicked()
+        tryVerify(function() { return effects.opened })
+        findChild(effects.contentItem, "effectChoice4").clicked()
+        compare(ui.demoIdleEffect, 2)
+        var cancel = actionWithText(effects.contentItem, "Cancel")
+        verify(cancel)
+        cancel.clicked()
+        tryVerify(function() { return !effects.opened })
+        compare(ui.demoIdleEffect, 2)
+
+        findChild(ui, "barEffect").clicked()
+        tryVerify(function() { return effects.opened })
+        findChild(effects.contentItem, "effectChoice4").clicked()
+        findChild(effects.contentItem, "applyEffect").clicked()
         compare(ui.demoIdleEffect, 4)
         compare(ui.demoRideEffect, 4)
-        compare(ui.demoDutyPct, 90)
+
+        var colors = findChild(ui, "personalColorPopup")
+        findChild(ui, "personalColor").clicked()
+        tryVerify(function() { return colors.opened })
+        findChild(colors.contentItem, "hueSwatch128").clicked()
         compare(ui.demoPersonalHue, 0)
+        cancel = actionWithText(colors.contentItem, "Cancel")
+        verify(cancel)
+        cancel.clicked()
+        tryVerify(function() { return !colors.opened })
+        compare(ui.demoPersonalHue, 0)
+
+        findChild(ui, "personalColor").clicked()
+        tryVerify(function() { return colors.opened })
+        findChild(colors.contentItem, "hueSwatch128").clicked()
+        findChild(colors.contentItem, "applyColor").clicked()
+        compare(ui.demoPersonalHue, 128)
         verify(!ui.settingsLoaded)
         ui.tick(Date.now() + 10000)
         compare(VescIf.sent.length, 0)
-        ui.exitDemo()
-        verify(!ui.demoMode)
+        toggle.clicked()
+        tryVerify(function() { return !ui.demoMode })
+        toggle.clicked()
+        tryVerify(function() { return ui.demoMode })
+        compare(ui.demoPrefFlags, 0x1f)
+        compare(ui.demoPreset, 0)
+        compare(ui.demoHeadlightPct, 100)
+        compare(ui.demoIdleEffect, 2)
+        compare(ui.demoRideEffect, 5)
+        compare(ui.demoDutyPct, 80)
+        compare(ui.demoPersonalHue, 0)
+        toggle.clicked()
+        tryVerify(function() { return !ui.demoMode })
         compare(VescIf.sent.length, 0)
+        visible = false
     }
 
     function test_demoModeGuardedDuringUpdateAndPreservesSelection() {
@@ -475,31 +890,72 @@ TestCase {
     }
 
     function test_compactViewportControlsRemainReachable() {
-        ready(true)
+        ready(false)
         choose(firmware(19))
-        ui.settingsRead()
-        intentReply(intent(4), 0)
-        ui.nextPoll = 0
-        ui.tick(Date.now()); sent()
-        deliver(settingsSnapshot())
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
         visible = true
         ui.visible = true
-        var install = findChild(ui, "installOrCancel")
-        verify(install.visible && install.enabled && install.height >= 44)
+        var toggle = findChild(ui, "demoToggle")
+        verify(toggle.visible && toggle.enabled && toggle.height >= 44)
         for (var size of [{w: 320, h: 480}, {w: 390, h: 680}, {w: 428, h: 762}]) {
             width = size.w; height = size.h
-            ui.enterDemo()
+            waitForPolish(ui)
+            toggle.clicked()
+            tryVerify(function() { return ui.demoMode })
             waitForPolish(ui)
             for (var name of ["toggleLights", "toggleSound", "brightnessChoice0",
                               "barEffect", "personalColor", "dutyChoice95", "toggleIdle"]) {
                 var button = findChild(ui, name)
-                verify(button && button.visible && button.height > 0, name)
+                verify(button && button.visible && button.enabled && button.height > 0, name)
+                var topLeft = button.mapToItem(ui, 0, 0)
                 var bottomRight = button.mapToItem(ui, button.width, button.height)
-                verify(bottomRight.x <= ui.width && bottomRight.y <= ui.height, name)
+                verify(topLeft.x >= 0 && topLeft.y >= 0
+                       && bottomRight.x <= ui.width && bottomRight.y <= ui.height, name)
             }
-            ui.exitDemo()
+
+            findChild(ui, "toggleSound").clicked()
+            verify(!ui.settingsSoundOn)
+            findChild(ui, "brightnessChoice2").clicked()
+            compare(ui.demoHeadlightPct, 40)
+            findChild(ui, "dutyChoice95").clicked()
+            compare(ui.demoDutyPct, 95)
+
+            var effects = findChild(ui, "effects")
+            findChild(ui, "barEffect").clicked()
+            tryVerify(function() { return effects.opened })
+            verify(effects.x >= 0 && effects.x + effects.width <= ui.width
+                   && effects.y >= 0 && effects.y + effects.height <= ui.height)
+            findChild(effects.contentItem, "effectChoice4").clicked()
+            findChild(effects.contentItem, "applyEffect").clicked()
+            compare(ui.demoIdleEffect, 4)
+
+            var colors = findChild(ui, "personalColorPopup")
+            findChild(ui, "personalColor").clicked()
+            tryVerify(function() { return colors.opened })
+            verify(colors.x >= 0 && colors.x + colors.width <= ui.width
+                   && colors.y >= 0 && colors.y + colors.height <= ui.height)
+            findChild(colors.contentItem, "hueSwatch128").clicked()
+            findChild(colors.contentItem, "applyColor").clicked()
+            compare(ui.demoPersonalHue, 128)
+
+            findChild(ui, "toggleIdle").clicked()
+            verify(!ui.settingsIdleOn)
+            toggle.clicked()
+            tryVerify(function() { return !ui.demoMode })
+            toggle.clicked()
+            tryVerify(function() { return ui.demoMode })
+            compare(ui.demoPreset, 0)
+            compare(ui.demoHeadlightPct, 100)
+            compare(ui.demoIdleEffect, 2)
+            compare(ui.demoRideEffect, 5)
+            compare(ui.demoDutyPct, 80)
+            compare(ui.demoPersonalHue, 0)
+            toggle.clicked()
+            tryVerify(function() { return !ui.demoMode })
         }
         width = 320; height = 480; visible = false
+        ui.visible = false
     }
 
     function test_hueBarPointerAndKeyboardInput() {
@@ -521,6 +977,21 @@ TestCase {
         compare(preview[6], 1)
         compare(preview[8], ui.settingsDraftHue)
         intentReply(preview, 0)
+        pollSnapshot(settingsSnapshot())
+
+        hue.forceActiveFocus()
+        keyClick(Qt.Key_Right)
+        compare(ui.settingsDraftHue, 132)
+        var right = intent(4)
+        settingPayload(right, 1, 8, 132)
+        intentReply(right, 0)
+        pollSnapshot(settingsSnapshot())
+        keyClick(Qt.Key_Left)
+        compare(ui.settingsDraftHue, 128)
+        var left = intent(4)
+        settingPayload(left, 1, 8, 128)
+        intentReply(left, 0)
+        pollSnapshot(settingsSnapshot())
         popup.close()
         visible = false
     }
@@ -644,7 +1115,8 @@ TestCase {
     function test_demoEffectAndHuePopupsApplyLocally() {
         visible = true
         ui.visible = true
-        ui.enterDemo()
+        findChild(ui, "demoToggle").clicked()
+        tryVerify(function() { return ui.demoMode })
         var effectPopup = findChild(ui, "effects")
         findChild(ui, "barEffect").clicked()
         tryVerify(function() { return effectPopup.opened })
@@ -660,7 +1132,8 @@ TestCase {
         findChild(colorPopup.contentItem, "applyColor").clicked()
         compare(ui.demoPersonalHue, 128)
         compare(VescIf.sent.length, 0)
-        ui.exitDemo()
+        findChild(ui, "demoToggle").clicked()
+        tryVerify(function() { return !ui.demoMode })
         visible = false
     }
 
