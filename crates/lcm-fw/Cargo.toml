@@ -31,7 +31,7 @@ vesc-leds.workspace = true
 refloat-protocol = { workspace = true }
 
 [features]
-default = []
+default = ["pixel-stream"]
 bl-updater = []
 shim-migrator = []
 # Linked ARM emulator timing experiment only.

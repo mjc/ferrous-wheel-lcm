@@ -100,6 +100,28 @@ fn menu_walk_drives_the_bar_and_fits_the_stack() {
 }
 
 #[test]
+fn default_firmware_advertises_rgb1_on_its_first_poll() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
+    // The stream peer checks the identity before responding with ordinary telemetry.
+    let cfg = EmuConfig {
+        ride: Some(RideProbe {
+            imu_ms: Some(4),
+            level_after_ms: None,
+            drop_fourth: false,
+            parked_polls: None,
+            missing_primary_poll: None,
+        }),
+        stream: Some(|_| Some(refloat_reply(800, false))),
+        ..EmuConfig::cold_boot()
+    };
+    let res = run_unicorn(&flash, cfg);
+    assert_app_running_cleanly(&res);
+    assert_eq!(res.refloat_polls, 8);
+}
+
+#[test]
 fn unrelated_uart_frames_do_not_displace_telemetry() {
     let bins = build_firmware();
     let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();

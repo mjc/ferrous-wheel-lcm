@@ -1,6 +1,6 @@
 # Drive the ten-pixel bar from Refloat
 
-Build `lcm-fw` with the optional `pixel-stream` feature. The LCM identifies itself as `FWLCM_0_1_0+RGB1` followed by a NUL byte. A controller that ignores the suffix can keep sending normal telemetry and the LCM will run its local effects.
+The standard firmware includes `pixel-stream`. On its first poll, the LCM identifies itself as `FWLCM_0_1_0+RGB1` followed by a NUL byte. A controller that ignores the suffix can keep sending normal telemetry and the LCM will run its local effects.
 
 ## Send a frame
 
