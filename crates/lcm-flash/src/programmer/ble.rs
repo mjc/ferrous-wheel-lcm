@@ -20,6 +20,9 @@ use vescpkg_client::{
 
 const PAGE_MAX_ATTEMPTS: u8 = 3;
 const PAGE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+const BOOTLOADER_UPDATE_TIMEOUT: Duration = Duration::from_secs(45);
+const ENTER_OTA_RETRY_INTERVAL: Duration = Duration::from_millis(1_500);
+const OTA_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const _: () = assert!(APP_SLOT_SIZE.is_multiple_of(PAGE_SIZE));
 const _: () = assert!(APP_SLOT_SIZE / PAGE_SIZE == 112);
 const _: () = assert!(update::APP_PAGES_U8 == 112);
@@ -175,11 +178,11 @@ pub fn update(
     }
     let mut reboot_attempts = 0u8;
     let mut last_enter_ota: Option<Instant> = None;
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + BOOTLOADER_UPDATE_TIMEOUT;
     while Instant::now() < deadline {
         let status = exchange_status(&mut session).context("CMD_UPDATE_STATUS")?;
         let enter_ready =
-            last_enter_ota.is_none_or(|sent| sent.elapsed() >= Duration::from_millis(1_500));
+            last_enter_ota.is_none_or(|sent| sent.elapsed() >= ENTER_OTA_RETRY_INTERVAL);
         if trigger_reboot
             && status.state == BridgeOtaState::Armed
             && status.pages_sent == 0
@@ -226,7 +229,7 @@ pub fn update(
                 status.req_version
             ),
             BridgeOtaState::Armed | BridgeOtaState::Sending => {
-                thread::sleep(Duration::from_millis(150));
+                thread::sleep(OTA_STATUS_POLL_INTERVAL);
             }
             BridgeOtaState::Idle | BridgeOtaState::Loading => bail!(
                 "bridge reset to {:?} before bootloader CONFIRM (pages_sent={})",

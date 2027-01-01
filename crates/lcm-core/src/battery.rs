@@ -13,6 +13,9 @@ pub enum BatteryAlert {
     Critical,
 }
 
+/// State-of-charge percentage at or below which the battery alert is low.
+pub const LOW_BATTERY_ALERT_PERCENT: u8 = 20;
+
 /// Niche-packed 1-byte board-agnostic state of charge (`0..=100%` or unknown).
 ///
 /// Fed directly by VESC `COMM_GET_VALUES_SETUP_SELECTIVE` (`battery_level`),
@@ -65,7 +68,7 @@ impl BatterySoc {
     pub const fn alert(self) -> BatteryAlert {
         match self.percent() {
             Some(percent) if percent.get() <= 5 => BatteryAlert::Critical,
-            Some(percent) if percent.get() <= 20 => BatteryAlert::Low,
+            Some(percent) if percent.get() <= LOW_BATTERY_ALERT_PERCENT => BatteryAlert::Low,
             Some(_) | None => BatteryAlert::Normal,
         }
     }

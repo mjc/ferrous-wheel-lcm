@@ -6,6 +6,10 @@ use crate::chip::{
 use anyhow::{Result, ensure};
 use std::fmt;
 
+const IWDG_CUSTOM_RELOAD_KEY: u32 = 0x5b1e;
+const LSI_FOLLOWS_LSION_KEY: u32 = 0x369c;
+const CPU_DEBUG_CLOCK_DISABLED_KEY: u32 = 0x12de;
+
 /// Decoded snapshot of the `FLASH_WRPR` write-protection register.
 ///
 /// Each bit covers a flash write-protection group where `1` means writable and
@@ -381,7 +385,7 @@ impl OptionBytes {
         let ob4 = self.ob4();
         let iwdg_rl_iv = ob4 & 0x0fff;
         let iwdg_ini_key = (ob4 >> 16) & 0xffff;
-        let iwdg_key_status = if iwdg_ini_key == 0x5b1e {
+        let iwdg_key_status = if iwdg_ini_key == IWDG_CUSTOM_RELOAD_KEY {
             "enabled (custom hardware IWDG reload)"
         } else {
             "disabled (default IWDG reload)"
@@ -396,12 +400,12 @@ impl OptionBytes {
         let ob5 = self.ob5();
         let lsi_lp_ctl = ob5 & 0xffff;
         let dbg_clk_ctl = (ob5 >> 16) & 0xffff;
-        let lsi_status = if lsi_lp_ctl == 0x369c {
+        let lsi_status = if lsi_lp_ctl == LSI_FOLLOWS_LSION_KEY {
             "LSI follows LSION in Stop/Standby"
         } else {
             "LSI stays active in Stop/Standby"
         };
-        let dbg_status = if dbg_clk_ctl == 0x12de {
+        let dbg_status = if dbg_clk_ctl == CPU_DEBUG_CLOCK_DISABLED_KEY {
             "CPU debug clock disabled"
         } else {
             "CPU debug clock enabled"

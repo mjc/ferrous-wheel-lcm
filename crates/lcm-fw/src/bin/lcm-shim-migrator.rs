@@ -33,6 +33,8 @@ mod target {
     const SHIM_BYTES: &[u8] = include_bytes!(env!("LCM_SHIM_IMAGE_PATH"));
     const BL_BYTES: &[u8] = include_bytes!(env!("LCM_BL_IMAGE_PATH"));
     const SHIM_CRC16: u16 = vesc_protocol::crc16(SHIM_BYTES);
+    // Legacy protection covers shim plus Slot A pages 0 through 19.
+    const LEGACY_SHIM_BL_WRPR_MASK: u32 = 0x1f;
     const MAX_PAGE_RETRIES: u8 = 4;
     const MAX_MIGRATION_ATTEMPTS: u8 = 3;
 
@@ -124,7 +126,7 @@ mod target {
         if !verify_embedded_shim()
             || BL_BYTES.len() > BL_SIZE
             || verify_bl_slot(BL_BYTES, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_none()
-            || (flash::wrpr() & 0x1f) != 0x1f
+            || (flash::wrpr() & LEGACY_SHIM_BL_WRPR_MASK) != LEGACY_SHIM_BL_WRPR_MASK
         {
             system::halt();
         }
