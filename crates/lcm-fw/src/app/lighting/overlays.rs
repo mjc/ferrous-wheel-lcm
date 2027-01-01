@@ -2,7 +2,7 @@
 
 use lcm_core::{
     Display, DisplaySample, Source,
-    anim::{Effect, ceil_div_by_10, fill_range, rem_by_10},
+    anim::{Effect, ceil_div_by_10, fill_range, rem_by_10, scale_u8, tri_wave},
     prefs::AnimSlot,
 };
 
@@ -131,7 +131,11 @@ impl Lighting {
                 );
                 None
             }
-            OverlayKind::CommFault => Span::solid([48, 0, 48]),
+            OverlayKind::CommFault => {
+                // Gentle slow breathing magenta (~0.16 Hz, never drops to black or strobes).
+                let level = 16 + scale_u8(64, tri_wave(input.phase));
+                Span::solid([level, 0, level])
+            }
             OverlayKind::Fault => {
                 let code = t?.fault?;
                 let blink = (input.phase >> 5) & 1 == 0;

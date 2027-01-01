@@ -10,8 +10,13 @@ fn boot_test_prefs(boot: Effect, idle: Effect, ride: Effect) -> Preferences {
     prefs
 }
 
+fn expected_comm_heartbeat(phase: u8) -> [[u8; 3]; BAR_PIXELS] {
+    let level = 16 + lcm_core::anim::scale_u8(64, lcm_core::anim::tri_wave(phase));
+    [[level, 0, level]; BAR_PIXELS]
+}
+
 #[test]
-fn doze_and_link_loss_are_steady_and_distinct_with_a_magenta_hue() {
+fn steady_doze_is_distinct_from_the_magenta_link_loss_heartbeat() {
     let mut board = Mock::default();
     let mut lighting = Lighting::new();
     let mut prefs = Preferences::defaults();
@@ -22,14 +27,18 @@ fn doze_and_link_loss_are_steady_and_distinct_with_a_magenta_hue() {
     let display = sample.display_sample();
     let mut marker = [[0; 3]; BAR_PIXELS];
     marker[4..6].fill([8; 3]);
-    let alarm = [[48, 0, 48]; BAR_PIXELS];
-    for (telemetry, flags, expected) in [
-        (Some(&display), LIGHT_SAFE, marker),
-        (Some(&display), LIGHT_COMM_FAULT, alarm),
-        (None, LIGHT_COMM_FAULT, alarm),
-        (Some(&display), LIGHT_SAFE, marker),
+    for (telemetry, flags) in [
+        (Some(&display), LIGHT_SAFE),
+        (Some(&display), LIGHT_COMM_FAULT),
+        (None, LIGHT_COMM_FAULT),
+        (Some(&display), LIGHT_SAFE),
     ] {
         for phase in 0..=u8::MAX {
+            let expected = if flags == LIGHT_COMM_FAULT {
+                expected_comm_heartbeat(phase)
+            } else {
+                marker
+            };
             lighting.render_pixels(
                 &mut board,
                 &LightingInput {
@@ -319,7 +328,7 @@ proptest! {
                 prop_assert_eq!(&p.pixels[..end], &[[255, 0, 0]; BAR_PIXELS][..end]);
                 prop_assert_eq!(&p.pixels[end..], &[[0; 3]; BAR_PIXELS][end..]);
             } else if comm_fault {
-                prop_assert_eq!(p.pixels, [[48, 0, 48]; BAR_PIXELS]);
+                prop_assert_eq!(p.pixels, expected_comm_heartbeat(phase));
             } else {
                 prop_assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);
             }
@@ -373,7 +382,7 @@ proptest! {
             anim.render_handtest_idle(pads, phase, st_int, &mut expected);
             prop_assert_eq!(p.pixels, expected);
         } else if comm_fault {
-            prop_assert_eq!(p.pixels, [[48, 0, 48]; BAR_PIXELS]);
+            prop_assert_eq!(p.pixels, expected_comm_heartbeat(phase));
         } else if let Some(code) = fault_code {
             let count = usize::from(code.min(10));
             let blink = if (phase >> 5) & 1 == 0 { 255 } else { 63 };
