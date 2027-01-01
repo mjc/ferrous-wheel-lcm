@@ -1,7 +1,10 @@
 //! Aligned UART frame storage shared by the installer and transport.
 use hk32f030m::{
     PAGE_SIZE,
-    hal::{flash::FlashPage, usart::RxPoll},
+    hal::{
+        flash::{self, FlashPage},
+        usart::RxPoll,
+    },
 };
 use lcm_protocol::update::{
     BodyPage, DONE_PAGE_INDEX, FRAME_PREFIX, MANIFEST_PAGE_INDEX, REQUEST_LEN, RESPONSE_LEN,
@@ -94,8 +97,6 @@ pub(super) struct WorkBuf {
     pub(super) rx0: RxFrame,
 }
 
-const WORK_WORDS: usize = core::mem::size_of::<WorkBuf>() / 4;
-
 const _: () = {
     use core::mem::{offset_of, size_of};
 
@@ -106,8 +107,14 @@ const _: () = {
     assert!(offset_of!(RxFrame, trailer) == WIRE_OFFSET + DATA_OFFSET + PAGE_SIZE);
     assert!(WIRE_OFFSET + RESPONSE_LEN <= size_of::<RxFrame>());
     assert!(size_of::<RxFrame>() == offset_of!(RxFrame, trailer) + size_of::<[u8; 4]>());
+    assert!(core::mem::align_of::<WorkBuf>() >= core::mem::align_of::<u32>());
     assert!(size_of::<WorkBuf>().is_multiple_of(4));
 };
+
+#[expect(unsafe_code, reason = "WorkBuf is plain integer and byte storage")]
+// SAFETY: every field of `WorkBuf` is a byte array or a u32-backed word, so
+// every bit pattern, including the complete 0xff representation, is valid.
+unsafe impl flash::AllFfValid for WorkBuf {}
 
 impl RxFrame {
     /// Build the complete request in the receive buffer and return its wire bytes.
@@ -205,30 +212,5 @@ impl RxFrame {
 
 #[inline(always)]
 pub(super) fn init_work_ff(slot: &mut core::mem::MaybeUninit<WorkBuf>) -> &mut WorkBuf {
-    const {
-        assert!(WORK_WORDS > 0);
-    }
-    let ptr = slot.as_mut_ptr().cast::<u32>();
-    #[expect(
-        unsafe_code,
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "volatile word init avoids __aeabi_memset*"
-    )]
-    // SAFETY: `WorkBuf` is 4-byte aligned plain-byte storage of `WORK_WORDS * 4` bytes;
-    // volatile word stores initialize every byte to `0xff` without linking `__aeabi_memset*`.
-    unsafe {
-        let mut word = 0usize;
-        loop {
-            ptr.add(word).write_volatile(u32::MAX);
-            word += 1;
-            if word == WORK_WORDS {
-                break;
-            }
-        }
-    }
-    #[expect(unsafe_code, reason = "all bytes of WorkBuf initialized above")]
-    // SAFETY: every byte of `WorkBuf` has been initialized to `0xff`.
-    unsafe {
-        slot.assume_init_mut()
-    }
+    flash::initialize_all_ff(slot)
 }

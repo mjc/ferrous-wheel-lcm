@@ -46,6 +46,66 @@ impl FlashPage {
     }
 }
 
+/// A buffer whose all-`0xff` representation is a valid value.
+///
+/// # Safety
+///
+/// Filling all bytes of `Self` with `0xff` must produce a valid value that
+/// upholds all invariants required by its safe API.
+#[expect(
+    unsafe_code,
+    reason = "implementations uphold the all-0xff validity contract"
+)]
+pub unsafe trait AllFfValid: Sized {}
+
+// SAFETY: `FlashPage` contains only a byte array, so every bit pattern is valid.
+#[expect(unsafe_code, reason = "FlashPage is plain byte storage")]
+unsafe impl AllFfValid for FlashPage {}
+
+/// Initialize an erased-buffer slot with volatile aligned word writes.
+///
+/// The trait bound restricts this safe initializer to layouts whose unsafe
+/// implementation guarantees that the all-`0xff` representation is valid.
+#[inline(always)]
+pub fn initialize_all_ff<T: AllFfValid>(slot: &mut core::mem::MaybeUninit<T>) -> &mut T {
+    use core::mem::{align_of, needs_drop, size_of};
+
+    const {
+        assert!(size_of::<T>() >= size_of::<u32>());
+        assert!(size_of::<T>().is_multiple_of(size_of::<u32>()));
+        assert!(align_of::<T>() >= align_of::<u32>());
+        assert!(!needs_drop::<T>());
+    }
+
+    let words = slot.as_mut_ptr().cast::<u32>();
+    #[expect(
+        unsafe_code,
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "volatile word writes initialize the buffer without a memory-set helper"
+    )]
+    // SAFETY: the compile-time checks guarantee aligned, in-bounds u32 slots.
+    // The trait contract guarantees that the completed all-0xff value is valid.
+    unsafe {
+        // A nonempty buffer lets Thumb-1 branch on the decrement alone. A range
+        // loop emits a second zero check and costs four bytes in Stage 1.
+        let mut word = 0;
+        loop {
+            words.add(word).write_volatile(u32::MAX);
+            word += 1;
+            if word == size_of::<T>() / size_of::<u32>() {
+                break;
+            }
+        }
+    }
+
+    #[expect(unsafe_code, reason = "the all-0xff representation is valid for T")]
+    // SAFETY: every byte of the slot has been initialized and T's unsafe trait
+    // contract guarantees that this representation is a valid value.
+    unsafe {
+        slot.assume_init_mut()
+    }
+}
+
 /// Zero-sized proof that `.ramcode` has been copied from ROM into executable
 /// SRAM and synchronized with `DSB` + `ISB`.
 #[derive(Debug)]

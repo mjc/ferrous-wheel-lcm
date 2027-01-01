@@ -98,22 +98,7 @@ mod target {
 
     #[inline(never)]
     fn fill_erased(dst: &mut MaybeUninit<FlashPage>) -> &mut FlashPage {
-        let words = dst.as_mut_ptr().cast::<u32>();
-        let mut i = 0usize;
-        #[expect(
-            unsafe_code,
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "volatile word init avoids __aeabi_memset*"
-        )]
-        // SAFETY: `FlashPage` is repr(C, align(4)) plain-byte storage of PAGE_SIZE bytes,
-        // so the pointer is aligned and PAGE_SIZE is a multiple of the written u32 size.
-        unsafe {
-            while i < PAGE_SIZE / core::mem::size_of::<u32>() {
-                words.add(i).write_volatile(u32::MAX);
-                i += 1;
-            }
-            &mut *dst.as_mut_ptr()
-        }
+        flash::initialize_all_ff(dst)
     }
 
     enum InstallError {
