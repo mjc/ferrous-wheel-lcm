@@ -56,7 +56,7 @@ Leave the footpad clear for eight seconds to close the menu. The LCM saves your 
 
 ## How I test it
 
-I'm an engineer, and I've been testing Ferrous Wheel on my own PintV throughout development. One thing I'd rather not do to it 124 times is cut the power in the middle of a firmware update.
+I'm a software developer, and I've been testing Ferrous Wheel on my own PintV throughout development. One thing I'd rather not do to it 124 times is cut the power in the middle of a firmware update.
 
 So I run the firmware in an emulator. One [automated test](crates/lcm-fw/tests/firmware_emulator/boot_tests.rs#L227-L388) cuts power at 124 different points during an update and checks that the incomplete firmware fails validation every time. In five of those cases, it also restarts the simulated LCM, retries the update and checks that the new firmware boots.
 
