@@ -171,8 +171,9 @@ fn check_flash_range(line_no: usize, start: u64, end: u64) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if the image is shorter than 8 bytes, the initial stack
-/// pointer is not word-aligned inside SRAM, or the reset vector is not a Thumb
-/// address inside main flash.
+/// pointer is not word-aligned inside SRAM, the reset vector is not a Thumb
+/// address inside main flash, or the image does not supply the reset handler's
+/// first instruction.
 pub fn validate_standalone_vectors(image: &LoadedImage) -> Result<()> {
     let mut reader = LeReader::new(&image.bytes);
     let sp = reader

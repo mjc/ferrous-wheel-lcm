@@ -74,6 +74,7 @@ fn hex_reset_handler_gap_is_rejected_even_with_later_data() -> Result<()> {
     );
     Ok(())
 }
+
 fn hex_record(addr: u16, rec_type: u8, data: &[u8]) -> String {
     let mut bytes = vec![u8::try_from(data.len()).unwrap()];
     bytes.extend_from_slice(&addr.to_be_bytes());
