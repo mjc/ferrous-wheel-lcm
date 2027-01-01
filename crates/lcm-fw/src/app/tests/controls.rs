@@ -503,6 +503,36 @@ fn starting_a_click_before_menu_timeout_keeps_it_in_the_menu() {
 }
 
 #[test]
+fn lost_telemetry_closes_the_menu_during_a_press_without_editing() {
+    let mut board = Mock::default();
+    let mut app = App::new(&mut board);
+    let prefs = app.store.prefs;
+    let parked = parked_frame();
+    let kind = app.next_poll_request().kind();
+    app.observe_frame(
+        kind,
+        Some(&parked[..usize::from(parked[1]) + 5]),
+        &mut board,
+    );
+    app.menu.open(SettingSlot::Brightness, FootpadState::None);
+    let held = ButtonSample {
+        pressed: true,
+        click: 0,
+    };
+    app.handle_button_and_slots(held, app.telemetry.fresh_input(), 1);
+    assert!(app.menu.is_active());
+    let kind = app.next_poll_request().kind();
+    app.observe_frame(kind, None, &mut board);
+    app.handle_button_and_slots(held, app.telemetry.fresh_input(), 1);
+    assert!(!app.menu.is_active());
+    assert_eq!(app.pending_tone.take(), Some(ToneId::Ack));
+    app.handle_button_and_slots(held, app.telemetry.fresh_input(), 1);
+    assert!(app.pending_tone.is_none());
+    assert_eq!(app.store.prefs, prefs);
+    assert!(!app.store.is_dirty());
+}
+
+#[test]
 fn movement_cancels_a_pending_shortcut_even_if_the_board_stops_again() {
     let mut p = Mock {
         reply: Some(parked_frame()),

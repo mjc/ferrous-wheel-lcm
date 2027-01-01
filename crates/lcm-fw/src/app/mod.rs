@@ -841,22 +841,16 @@ impl App {
             return;
         }
 
-        let mut pips = 0;
-        let pads = input.control_pads();
-        // A lost control grant cancels the click chain. The menu still
-        // needs the missing pads below so it can close and signal the exit.
-        let action = match pads {
-            Some(pads) => self
-                .button
-                .take_action(self.menu.is_active())
-                .map(|action| (action, pads)),
-            None => {
-                self.button.reset_chain();
-                None
+        let Some(pads) = input.control_pads() else {
+            self.button.reset_chain();
+            if self.menu.cancel() == SlotCue::Exit {
+                self.pending_tone = Some(ToneId::Ack);
             }
+            return;
         };
-        if let Some(action) = action {
-            match action {
+        let mut pips = 0;
+        if let Some(action) = self.button.take_action(self.menu.is_active()) {
+            match (action, pads) {
                 (ButtonAction::ToggleLights, _) => {
                     let on = !self.store.prefs.enable_headlights();
                     self.store.prefs.apply_lights_enabled(on);
@@ -909,9 +903,7 @@ impl App {
             }
         }
 
-        if pips != 0 {
-            self.buzzer.trigger_preset_beeps(pips);
-        }
+        self.buzzer.trigger_preset_beeps(pips);
     }
 }
 

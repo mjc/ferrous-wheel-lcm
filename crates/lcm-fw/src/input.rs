@@ -42,7 +42,6 @@ pub struct Button {
 enum ButtonState {
     Released,
     Pressed,
-    BootDisarmed,
 }
 
 /// Non-zero click count in `1..=MAX_CLICK_RUN`, niche-packed into 1 byte inside `Option`.
@@ -101,10 +100,12 @@ impl Button {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            // Treat the initial press as an already completed hold. The
+            // first debounced release then arms shortcuts without a click.
             timer_ms: HOLD_MS,
             bounce: 0,
             run: None,
-            state: ButtonState::BootDisarmed,
+            state: ButtonState::Pressed,
         }
     }
 
@@ -152,10 +153,7 @@ impl Button {
 
     fn step(&mut self, raw_pressed: bool, dt_ms: u16, debounce_ticks: u8) -> ButtonSample {
         self.timer_ms = self.timer_ms.saturating_add(dt_ms);
-        let down = match self.state {
-            ButtonState::BootDisarmed | ButtonState::Pressed => true,
-            ButtonState::Released => false,
-        };
+        let down = self.state == ButtonState::Pressed;
         if raw_pressed == down {
             self.bounce = 0;
             return ButtonSample {

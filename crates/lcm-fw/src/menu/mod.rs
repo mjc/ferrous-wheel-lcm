@@ -183,27 +183,35 @@ impl SlotEditor {
         stationary_pads: Option<FootpadState>,
         dt_ms: u16,
     ) -> (bool, SlotCue) {
-        let (edited, cue) = self.edit(prefs, stationary_pads, dt_ms);
+        let Some(pads) = stationary_pads else {
+            return (false, self.cancel());
+        };
+        let (edited, cue) = self.edit(prefs, pads, dt_ms);
         (edited.is_some(), cue)
+    }
+
+    pub(crate) fn cancel(&mut self) -> SlotCue {
+        if !self.is_active() {
+            return SlotCue::Silent;
+        }
+        self.close();
+        SlotCue::Exit
     }
 
     /// Only a change to the preferences carries the slot that was edited.
     pub(crate) fn edit(
         &mut self,
         prefs: &mut Preferences,
-        stationary_pads: Option<FootpadState>,
+        pads: FootpadState,
         dt_ms: u16,
     ) -> (Option<SettingSlot>, SlotCue) {
         let Some(slot) = self.slot else {
             return (None, SlotCue::NONE);
         };
-        let pads = match stationary_pads {
-            None | Some(FootpadState::Both) => {
-                self.close();
-                return (None, SlotCue::EXIT);
-            }
-            Some(pads) => pads,
-        };
+        if pads == FootpadState::Both {
+            self.close();
+            return (None, SlotCue::EXIT);
+        }
 
         self.marker_ms = self.marker_ms.saturating_sub(dt_ms);
         let prev = core::mem::replace(&mut self.last_pad, pads);
