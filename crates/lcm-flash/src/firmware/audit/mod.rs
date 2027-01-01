@@ -312,6 +312,14 @@ pub enum AuditError {
         /// Store destination address.
         addr: u32,
     },
+    /// A byte or halfword store overlaps a GPIO configuration register word.
+    #[error("partial GPIO configuration write ({addr:#010x}) at {pc:#010x}")]
+    ForbiddenPartialGpioWrite {
+        /// Address of the offending instruction.
+        pc: u32,
+        /// Store destination address.
+        addr: u32,
+    },
     /// A standalone image directly overwrites a protected SWD pin configuration field.
     #[error("forbidden {register} write ({value:#010x}) reconfigures {pin_name} at {pc:#010x}")]
     ForbiddenSwdWrite {

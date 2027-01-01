@@ -429,22 +429,10 @@ fn check_standalone_gpio_store(
     if end - addr != 4
         && let Some(port) = gpio.port
     {
-        for (offset, register) in [
-            (0x00, GpioRegister::Moder),
-            (0x04, GpioRegister::Otyper),
-            (0x08, GpioRegister::Ospeedr),
-            (0x0c, GpioRegister::Pupdr),
-            (0x20, GpioRegister::AfrL),
-            (0x24, GpioRegister::AfrH),
-        ] {
+        for offset in [0x00, 0x04, 0x08, 0x0c, 0x20, 0x24] {
             let protected = port.base() + offset;
             if overlaps_u32(addr, end, protected, protected + 4) {
-                return Err(AuditError::ForbiddenSwdWrite {
-                    pc,
-                    pin_name: "partial GPIO configuration write",
-                    register,
-                    value: val.as_const().unwrap_or_default(),
-                });
+                return Err(AuditError::ForbiddenPartialGpioWrite { pc, addr });
             }
         }
     }
