@@ -478,6 +478,46 @@ mod pixel_stream {
     }
 
     #[test]
+    fn overlay_advances_the_local_effect_while_visible_stream_frames_pause_it() {
+        let mut p = Mock::default();
+        let mut lighting = Lighting::new();
+        let sample = safe_telemetry();
+        lighting.observe_sample(&sample, None);
+        let display = sample.display_sample();
+        let prefs = boot_test_prefs(Effect::Off, Effect::Rainbow, Effect::Rainbow);
+        let mut input = LightingInput {
+            telemetry: Some(&display),
+            prefs: &prefs,
+            mode: IdleMode::Active,
+            active_slot: None,
+            charge_state: ChargeState::None,
+            flags: LIGHT_SAFE | LIGHT_ADVANCE_ANIM,
+            phase: 0,
+            dt_ms: 4_000,
+        };
+        let idle = crate::uart::UartIdle::simulated();
+        lighting.render_pixels(&idle, &mut p, &input);
+        input.dt_ms = 4;
+
+        let frame = packet(1, [99; 30]);
+        lighting.stream.observe(Some(&frame[2..frame.len() - 3]));
+        lighting.render_pixels(&idle, &mut p, &input);
+        assert_eq!(p.pixels, [[99; 3]; BAR_PIXELS]);
+
+        input.flags |= LIGHT_COMM_FAULT;
+        lighting.render_pixels(&idle, &mut p, &input);
+        assert_eq!(p.pixels, [[16, 0, 16]; BAR_PIXELS]);
+
+        // Reveal the local phase without advancing again.
+        lighting.stream.clear();
+        input.flags = LIGHT_SAFE;
+        lighting.render_pixels(&idle, &mut p, &input);
+        let mut expected = [[0; 3]; BAR_PIXELS];
+        Animator::new().render_effect_paced(Effect::Rainbow, 0, 255, true, &mut expected);
+        assert_eq!(p.pixels, expected);
+    }
+
+    #[test]
     fn stream_owns_polls_until_expiry_but_never_overrides_a_disabled_bar() {
         use crate::app::bar_poll::BarPoll;
         let mut p = Mock::default();
