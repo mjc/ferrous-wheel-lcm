@@ -75,11 +75,20 @@ enum Check {
     Full,
 }
 
+pub(super) enum InstallTarget {
+    Application,
+    BootloaderUpdater,
+}
+
 impl ParsedManifest {
     // Only the app has its Reset vector immediately after the magic.
     // The updater reserves its first 128 bytes for the boot header.
-    pub(super) fn requires_bootloader_write(&self) -> bool {
-        self.entry != APP_ENTRY_PC
+    pub(super) fn target(&self) -> InstallTarget {
+        if self.entry == APP_ENTRY_PC {
+            InstallTarget::Application
+        } else {
+            InstallTarget::BootloaderUpdater
+        }
     }
 }
 

@@ -1,28 +1,20 @@
 //! Select a boot entry or install an update, committing the manifest last.
-use core::iter::repeat_n;
+use core::{iter::repeat_n, mem::MaybeUninit, num::NonZeroUsize};
 
 use super::{
     frame::{RxFrame, WorkBuf, init_work_ff},
-    hardware::FlashWriter,
-    manifest,
-    transport::{Request, TransportError, exchange, send_confirmations},
+    hardware::{FlashInit, FlashWriter, WriteAccess},
+    manifest::{self, BootableApp, InstallTarget, VerifiedEntry},
+    transport::{Request, Transport, TransportError},
 };
-use hk32f030m::hal::{
-    flash::{self, FlashPage, FlashProgramError},
-    startup::PolledHardware,
-    time::MillisecondTick,
-    usart::Uart1Ready,
-};
+use hk32f030m::hal::{flash::FlashProgramError, startup::PolledHardware};
 use lcm_fw::board::boot::{
     SlotInstall, recovery_led, recovery_requested, wait_for_recovery_release,
 };
-use lcm_protocol::update::{BOOTLOADER_WRPR_MASK, BodyPage, ImageVersion, SLOT_B_BASE};
+use lcm_protocol::update::{BodyPage, ImageVersion, SLOT_B_BASE};
 
-const MAINTENANCE_POLLS: usize = 600;
-const RECOVERY_POLLS: usize = 20;
-
-// Consuming this state drops the only bootable entry before touching flash.
-struct BeforeErase(Option<manifest::BootableApp>);
+const MAINTENANCE_POLLS: NonZeroUsize = NonZeroUsize::new(600).unwrap();
+const RECOVERY_POLLS: NonZeroUsize = NonZeroUsize::new(20).unwrap();
 
 #[expect(dead_code, reason = "preserve failure causes through installation")]
 #[derive(Debug)]
@@ -45,101 +37,42 @@ impl From<FlashProgramError> for InstallError {
     }
 }
 
-struct Transport<'a> {
-    uart: &'a Uart1Ready,
-    tick: &'a MillisecondTick,
-}
-
-struct Installer<'a> {
-    transport: Transport<'a>,
-    writer: FlashWriter,
-}
-
-#[inline(always)]
-fn program_page(
-    writer: &FlashWriter,
-    page: hk32f030m::MainFlashPage,
-    data: &FlashPage,
-) -> Result<(), FlashProgramError> {
-    #[expect(unsafe_code, reason = "program from the SRAM work buffer during reset")]
-    // SAFETY: callers supply pages from the SRAM work buffer while interrupts are masked.
-    unsafe {
-        writer.program(page, data)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum WriteAccess {
-    Locked,
-    ApplicationOnly,
-    Unrestricted,
-}
-
-impl WriteAccess {
-    fn current() -> Self {
-        const {
-            assert!(BOOTLOADER_WRPR_MASK.trailing_ones() == BOOTLOADER_WRPR_MASK.count_ones());
-        }
-        let protected = !flash::wrpr();
-        match protected {
-            0 => Self::Unrestricted,
-            1..=BOOTLOADER_WRPR_MASK => Self::ApplicationOnly,
-            _ => Self::Locked,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum InstallTarget {
-    Application,
-    BootloaderUpdater,
-}
+/// Only this state can boot the old image. Invalidation consumes it.
+struct BeforeErase(Option<BootableApp>);
 
 impl BeforeErase {
+    #[inline(always)]
     fn version(&self) -> Option<ImageVersion> {
         self.0.as_ref().map(|app| app.version)
     }
 
-    fn boot(self) -> Option<manifest::VerifiedEntry> {
+    fn boot(self) -> Option<VerifiedEntry> {
         self.0.map(|app| app.entry)
     }
 
     fn invalidate(
         self,
         writer: &FlashWriter,
-        erased: &FlashPage,
+        erased: &RxFrame,
     ) -> Result<SlotInstall<SLOT_B_BASE>, FlashProgramError> {
-        SlotInstall::begin(|page| program_page(writer, page, erased))
+        writer.begin(erased)
     }
 }
 
-/// A checked manifest and the wire version needed to request its body pages.
 struct InstallOffer<'a> {
-    page: &'a FlashPage,
+    frame: &'a RxFrame,
     target: InstallTarget,
-    transfer_version: u32,
 }
 
-impl InstallOffer<'_> {
-    fn commit(
-        self,
-        slot: SlotInstall<SLOT_B_BASE>,
-        writer: &FlashWriter,
-    ) -> Result<manifest::BootableApp, InstallError> {
-        let app = manifest::verify(self.page).ok_or(InstallError::InvalidImage)?;
-        slot.commit(|page| program_page(writer, page, self.page))?;
-        Ok(app)
-    }
-}
-
-struct ApprovedOffer<'a>(InstallOffer<'a>);
+/// The retained manifest frame also holds the version echoed on the wire.
+struct ApprovedOffer<'a>(&'a RxFrame);
 
 impl<'a> InstallOffer<'a> {
     fn approve(self, access: WriteAccess) -> Result<ApprovedOffer<'a>, InstallError> {
-        match (access, self.target) {
-            (WriteAccess::Unrestricted, _)
-            | (WriteAccess::ApplicationOnly, InstallTarget::Application) => Ok(ApprovedOffer(self)),
-            _ => Err(InstallError::WriteProtected),
+        if matches!(self.target, InstallTarget::BootloaderUpdater) && access.any_page_locked() {
+            Err(InstallError::WriteProtected)
+        } else {
+            Ok(ApprovedOffer(self.frame))
         }
     }
 }
@@ -150,122 +83,98 @@ impl ApprovedOffer<'_> {
         fallback: BeforeErase,
         installer: &Installer<'_>,
         frame: &mut RxFrame,
-    ) -> Result<manifest::BootableApp, InstallError> {
-        let slot = fallback.invalidate(&installer.writer, frame.data())?;
-        installer.receive_body(&slot, &self.0, frame)?;
-        self.0.commit(slot, &installer.writer)
+    ) -> Result<BootableApp, InstallError> {
+        // The second frame still contains erased bytes. Invalidate the old
+        // manifest before recycling this frame for body pages.
+        let slot = fallback.invalidate(&installer.writer, frame)?;
+        installer.receive_body(&slot, self.0.echoed_version(), frame)?;
+        let app = manifest::verify(self.0.data()).ok_or(InstallError::InvalidImage)?;
+        installer.writer.commit(slot, self.0)?;
+        Ok(app)
     }
+}
+
+struct Installer<'a> {
+    transport: Transport<'a>,
+    writer: FlashWriter,
 }
 
 impl Installer<'_> {
     fn receive_offer<'a>(
         &self,
         frame: &'a mut RxFrame,
-        current_version: Option<ImageVersion>,
-        polls: usize,
-    ) -> Result<InstallOffer<'a>, TransportError> {
-        let (target, transfer_version) = exchange(
-            self.transport.uart,
-            self.transport.tick,
+        current: Option<ImageVersion>,
+        polls: NonZeroUsize,
+    ) -> Result<InstallOffer<'a>, InstallError> {
+        let target = self.transport.request(
             frame,
-            Request::Manifest(current_version),
-            &mut repeat_n((), polls),
-            |reply| {
-                manifest::header(reply.data()).map(|header| {
-                    let target = if header.requires_bootloader_write() {
-                        InstallTarget::BootloaderUpdater
-                    } else {
-                        InstallTarget::Application
-                    };
-                    (target, reply.echoed_version())
-                })
-            },
+            Request::Manifest(current),
+            &mut repeat_n((), polls.get()),
+            |reply| manifest::header(reply.data()).map(|header| header.target()),
         )?;
-        Ok(InstallOffer {
-            page: frame.data(),
-            target,
-            transfer_version,
-        })
+        Ok(InstallOffer { frame, target })
     }
 
     fn receive_body(
         &self,
         slot: &SlotInstall<SLOT_B_BASE>,
-        offer: &InstallOffer<'_>,
+        version: u32,
         frame: &mut RxFrame,
     ) -> Result<(), InstallError> {
-        let mut polls = repeat_n((), MAINTENANCE_POLLS);
+        let mut polls = repeat_n((), MAINTENANCE_POLLS.get());
         BodyPage::all().try_for_each(|page| {
-            exchange(
-                self.transport.uart,
-                self.transport.tick,
-                frame,
-                Request::Body(page, offer.transfer_version),
-                &mut polls,
-                |reply| (reply.echoed_version() == offer.transfer_version).then_some(()),
-            )?;
-            slot.write_body(page.into(), |target| {
-                program_page(&self.writer, target, frame.data())
-            })?;
-            Ok(())
+            let reply = self
+                .transport
+                .receive_page(frame, page, version, &mut polls)?;
+            self.writer
+                .write_body(slot, page, reply)
+                .map_err(InstallError::from)
         })
     }
 }
 
-#[inline(always)]
-pub(super) fn maintenance(hardware: &PolledHardware) -> Option<manifest::VerifiedEntry> {
-    let reset_flags = hardware.reset_flags();
-    let mut plan = if reset_flags.is_cold_boot() {
-        None
-    } else {
-        core::num::NonZeroUsize::new(RECOVERY_POLLS)
-    };
-    let requested = recovery_requested(hardware);
-    if requested {
+fn recovery_window(hardware: &PolledHardware) -> Option<NonZeroUsize> {
+    let rescue = (!hardware.reset_flags().is_cold_boot()).then_some(RECOVERY_POLLS);
+    if recovery_requested(hardware) {
         recovery_led(hardware, true);
         wait_for_recovery_release(hardware);
-        plan = core::num::NonZeroUsize::new(MAINTENANCE_POLLS);
+        Some(MAINTENANCE_POLLS)
+    } else {
+        rescue
     }
+}
+
+#[inline(always)]
+pub(super) fn maintenance(hardware: &PolledHardware, flash: FlashInit) -> Option<VerifiedEntry> {
+    let window = recovery_window(hardware);
     let fallback = BeforeErase(manifest::installed());
-    let current_version = fallback.version();
     let access = WriteAccess::current();
-    if matches!(access, WriteAccess::Locked) {
-        return fallback.boot();
-    }
-    if current_version.is_none() {
-        plan = core::num::NonZeroUsize::new(MAINTENANCE_POLLS);
-    }
-    let Some(polls) = plan else {
-        return fallback.boot();
+    let current = fallback.version();
+    // A missing image gets the full recovery window even on a cold boot.
+    let polls = match (access.application_locked(), current, window) {
+        (false, None, _) => MAINTENANCE_POLLS,
+        (false, _, Some(polls)) => polls,
+        _ => return fallback.boot(),
     };
+
     recovery_led(hardware, true);
-    #[expect(unsafe_code, reason = "initialize flash writer once during reset")]
-    // SAFETY: this is the only writer initialized during reset.
-    let writer = unsafe { FlashWriter::new(hardware) };
-    let peripherals = hardware.peripherals();
     let installer = Installer {
-        transport: Transport {
-            uart: &peripherals.uart1,
-            tick: &peripherals.tick,
-        },
-        writer,
+        transport: Transport(hardware.peripherals()),
+        writer: flash.prepare(),
     };
-    let mut storage = core::mem::MaybeUninit::<WorkBuf>::uninit();
+    let mut storage = MaybeUninit::<WorkBuf>::uninit();
     let work = init_work_ff(&mut storage);
-    let offer = installer
-        .receive_offer(&mut work.rx0, current_version, polls.get())
-        .map_err(InstallError::from)
-        .and_then(|offer| offer.approve(access));
-    match offer {
+
+    let Ok(offer) = installer.receive_offer(&mut work.rx0, current, polls) else {
+        return fallback.boot();
+    };
+    match offer.approve(access) {
         Err(_) => fallback.boot(),
         Ok(offer) => {
             let installed = offer.install(fallback, &installer, &mut work.rx1).ok()?;
-            send_confirmations(
-                installer.transport.uart,
-                installer.transport.tick,
-                &mut work.rx1,
-                installed.version,
-            );
+            installer
+                .transport
+                .send_confirmations(&mut work.rx1, installed.version);
             Some(installed.entry)
         }
     }

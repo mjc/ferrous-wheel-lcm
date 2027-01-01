@@ -5,7 +5,9 @@ use super::{
     frame::{RequestPage, RxFrame},
     nonzero_u32,
 };
-use hk32f030m::hal::{flash::FlashPage, time::MillisecondTick, usart::Uart1Ready};
+use hk32f030m::hal::{
+    clock::BootPeripherals, flash::FlashPage, time::MillisecondTick, usart::Uart1Ready,
+};
 use lcm_fw::board::TX_TIMEOUT_MS;
 use lcm_protocol::update::{BodyPage, ImageVersion};
 
@@ -41,39 +43,62 @@ pub(super) enum TransportError {
     Exhausted,
 }
 
-/// Retry invalid frames within the caller's shared poll budget.
-#[inline(always)]
-pub(super) fn exchange<T>(
-    uart: &Uart1Ready,
-    tick: &MillisecondTick,
-    frame: &mut RxFrame,
-    request: Request,
-    remaining: &mut RepeatN<()>,
-    mut accept: impl FnMut(VerifiedReply<'_>) -> Option<T>,
-) -> Result<T, TransportError> {
-    let (page, version) = match request {
-        Request::Manifest(version) => (RequestPage::MANIFEST, version.map_or(0, ImageVersion::get)),
-        Request::Body(page, echoed_version) => (RequestPage::body(page), echoed_version),
-    };
-    remaining
-        .find_map(|()| match drive_wire(uart, tick, frame, page, version) {
-            WireProgress::TransmitTimeout => Some(Err(TransportError::TransmitTimeout)),
-            WireProgress::NextFrame => None,
-            WireProgress::PageReady => accept(VerifiedReply(frame)).map(Ok),
-        })
-        .unwrap_or(Err(TransportError::Exhausted))
-}
+pub(super) struct Transport<'a>(pub(super) &'a BootPeripherals);
 
-/// Send up to three completion frames, with a gap after each successful send.
-pub(super) fn send_confirmations(
-    uart: &Uart1Ready,
-    tick: &MillisecondTick,
-    frame: &mut RxFrame,
-    version: ImageVersion,
-) {
-    let _ = (0..CONFIRM_COUNT)
-        .map(|_| drive_wire(uart, tick, frame, RequestPage::CONFIRMATION, version.get()))
-        .all(|progress| progress != WireProgress::TransmitTimeout);
+impl Transport<'_> {
+    /// Retry invalid frames within the caller's shared poll budget.
+    #[inline(always)]
+    pub(super) fn request<T>(
+        &self,
+        frame: &mut RxFrame,
+        request: Request,
+        remaining: &mut RepeatN<()>,
+        mut accept: impl FnMut(VerifiedReply<'_>) -> Option<T>,
+    ) -> Result<T, TransportError> {
+        let (page, version) = match request {
+            Request::Manifest(version) => {
+                (RequestPage::MANIFEST, version.map_or(0, ImageVersion::get))
+            }
+            Request::Body(page, echoed_version) => (RequestPage::body(page), echoed_version),
+        };
+        remaining
+            .find_map(
+                |()| match drive_wire(&self.0.uart1, &self.0.tick, frame, page, version) {
+                    WireProgress::TransmitTimeout => Some(Err(TransportError::TransmitTimeout)),
+                    WireProgress::NextFrame => None,
+                    WireProgress::PageReady => accept(VerifiedReply(frame)).map(Ok),
+                },
+            )
+            .unwrap_or(Err(TransportError::Exhausted))
+    }
+
+    pub(super) fn receive_page<'a>(
+        &self,
+        frame: &'a mut RxFrame,
+        page: BodyPage,
+        version: u32,
+        remaining: &mut RepeatN<()>,
+    ) -> Result<&'a RxFrame, TransportError> {
+        self.request(frame, Request::Body(page, version), remaining, |reply| {
+            (reply.echoed_version() == version).then_some(())
+        })?;
+        Ok(frame)
+    }
+
+    /// Send up to three completion frames, with a gap after each successful send.
+    pub(super) fn send_confirmations(&self, frame: &mut RxFrame, version: ImageVersion) {
+        let _ = (0..CONFIRM_COUNT)
+            .map(|_| {
+                drive_wire(
+                    &self.0.uart1,
+                    &self.0.tick,
+                    frame,
+                    RequestPage::CONFIRMATION,
+                    version.get(),
+                )
+            })
+            .all(|progress| progress != WireProgress::TransmitTimeout);
+    }
 }
 
 #[derive(PartialEq, Eq)]
