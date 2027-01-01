@@ -403,7 +403,8 @@ pub fn decode_values_selective_battery(body: &[u8]) -> Option<Option<Percent>> {
 /// A frame is the entire relay, never a prefix of some other command.
 #[must_use]
 pub fn decode_rgb_relay(body: &[u8]) -> Option<(u8, &[u8; 30])> {
-    let [b'R', b'G', b'B', 1, seq, rgb @ ..] = body.get(15..)? else {
+    let frame: &[u8; 50] = body.try_into().ok()?;
+    let [b'R', b'G', b'B', 1, seq, rgb @ ..] = &frame[15..] else {
         return None;
     };
     let pixels = rgb.try_into().ok()?;

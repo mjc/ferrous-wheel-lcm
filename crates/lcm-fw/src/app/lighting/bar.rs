@@ -147,7 +147,7 @@ impl Lighting {
                 draw_off = true;
                 None
             } else {
-                let mut effect = if let Some(preview) = self.preview_effect {
+                let effect = if let Some(preview) = self.preview_effect {
                     self.boot_ms_elapsed = BOOT_ANIM_MS;
                     preview
                 } else {
@@ -165,51 +165,47 @@ impl Lighting {
                     } else {
                         AnimSlot::Ride
                     };
-                    let selected = input.prefs.animation(slot);
-                    #[cfg(feature = "pixel-stream")]
-                    if !overlay_active
-                        && !has_preview
-                        && selected != Effect::Off
-                        && matches!(slot, AnimSlot::Idle | AnimSlot::Ride)
-                        && self.stream.active()
-                    {
-                        self.stream.paint(status_intensity, &mut self.pixels);
-                        return None;
-                    }
-                    #[cfg(feature = "mercury")]
-                    if riding
-                        && !overlay_active
-                        && selected != Effect::Off
-                        && slot == AnimSlot::Ride
-                    {
-                        return self.mercury.paint(
-                            reminder,
-                            status_intensity,
-                            self.battery.percent(),
-                            &mut self.pixels,
-                        );
+                    let mut selected = input.prefs.animation(slot);
+                    // Effects that read `personal_color_hue` (bits 1,3,6,7,8,9,10,12,13,14,19,20).
+                    const HUE_EFFECTS_MASK: u32 = (1 << 1)
+                        | (1 << 3)
+                        | (1 << 6)
+                        | (1 << 7)
+                        | (1 << 8)
+                        | (1 << 9)
+                        | (1 << 10)
+                        | (1 << 12)
+                        | (1 << 13)
+                        | (1 << 14)
+                        | (1 << 19)
+                        | (1 << 20);
+                    if self.preview_hue.is_some() {
+                        if (HUE_EFFECTS_MASK >> selected.id()) & 1 == 0 {
+                            selected = Effect::Solid;
+                        }
+                    } else {
+                        #[cfg(any(feature = "pixel-stream", feature = "mercury"))]
+                        if !overlay_active && selected != Effect::Off {
+                            #[cfg(feature = "pixel-stream")]
+                            if matches!(slot, AnimSlot::Idle | AnimSlot::Ride)
+                                && self.stream.active()
+                            {
+                                self.stream.paint(status_intensity, &mut self.pixels);
+                                return None;
+                            }
+                            #[cfg(feature = "mercury")]
+                            if riding && slot == AnimSlot::Ride {
+                                return self.mercury.paint(
+                                    reminder,
+                                    status_intensity,
+                                    self.battery.percent(),
+                                    &mut self.pixels,
+                                );
+                            }
+                        }
                     }
                     selected
                 };
-                // Effects that read `personal_color_hue` (bits 1,3,6,7,8,9,10,12,13,14,19,20).
-                const HUE_EFFECTS_MASK: u32 = (1 << 1)
-                    | (1 << 3)
-                    | (1 << 6)
-                    | (1 << 7)
-                    | (1 << 8)
-                    | (1 << 9)
-                    | (1 << 10)
-                    | (1 << 12)
-                    | (1 << 13)
-                    | (1 << 14)
-                    | (1 << 19)
-                    | (1 << 20);
-                if self.preview_hue.is_some()
-                    && self.preview_effect.is_none()
-                    && ((HUE_EFFECTS_MASK >> effect.id()) & 1 == 0)
-                {
-                    effect = Effect::Solid;
-                }
                 match effect {
                     Effect::Battery => None,
                     Effect::Off => {
