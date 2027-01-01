@@ -100,6 +100,27 @@ fn menu_walk_drives_the_bar_and_fits_the_stack() {
 }
 
 #[test]
+fn unrelated_uart_frames_do_not_displace_telemetry() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
+    // A CRC-valid COMM_PRINT followed by the start of a frame whose terminator is missing.
+    const PREFIX: &[u8] = &[2, 2, 21, 120, 3, 25, 3, 2, 1, 4, 64, 132];
+    let res = run_unicorn(
+        &flash,
+        EmuConfig {
+            app_reply_prefix: PREFIX,
+            app_reply_delay_ms: 4,
+            ..EmuConfig::cold_boot()
+        },
+    );
+    assert_app_running_cleanly(&res);
+    assert_eq!(res.refloat_polls, 8);
+    assert_eq!(res.other_vesc_frames, 1, "only the scheduled battery poll");
+    assert!(res.poll_periods_ms.iter().all(|&dt| dt == 76));
+}
+
+#[test]
 fn uart_reply_and_imu_timeout_share_the_same_frame_period() {
     let bins = build_firmware();
     let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();

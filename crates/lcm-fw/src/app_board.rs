@@ -133,17 +133,16 @@ pub fn run_app() -> ! {
             now_ms,
         ) {
             let bytes = len.map(|len| &frame[..usize::from(len.get())]);
-            #[cfg(feature = "imu-probe")]
-            let payload = bytes.and_then(vesc_protocol::parse_short_frame);
+            let payload = bytes.and_then(crate::uart::verified_payload);
             #[cfg(feature = "imu-probe")]
             if let Probe::Awaiting(flight) = probe {
                 probe = flight.finish(&mut app, poll_div.spare_ticks(), payload);
                 AppAction::Continue
             } else {
-                app.observe_reply(kind, bytes, &mut platform, || payload)
+                app.observe_reply(kind, payload, &mut platform)
             }
             #[cfg(not(feature = "imu-probe"))]
-            app.observe_frame(kind, bytes, &mut platform)
+            app.observe_reply(kind, payload, &mut platform)
         } else {
             AppAction::Continue
         };

@@ -54,6 +54,8 @@ pub struct EmuConfig {
     pub(super) always_fail_flash_page: Option<u8>,
     /// Delay RXNE on app replies to exercise scheduling across tick boundaries.
     pub(super) app_reply_delay_ms: u32,
+    /// Simulate unrelated traffic arriving immediately before telemetry.
+    pub(super) app_reply_prefix: &'static [u8],
     /// Enable riding replies and provide a fixed IMU delay (None drops replies).
     pub(super) ride: Option<RideProbe>,
     pub(super) stream: Option<StreamProducer>,
@@ -88,6 +90,7 @@ impl EmuConfig {
             cut: None,
             always_fail_flash_page: None,
             app_reply_delay_ms: 0,
+            app_reply_prefix: &[],
             ride: None,
             stream: None,
             stop_after_refloat_polls: Some(8),
@@ -162,6 +165,7 @@ struct EmuState<'a> {
     sim_ms: u32,
     last_poll_ms: Option<u32>,
     app_reply_delay_ms: u32,
+    app_reply_prefix: &'static [u8],
     poll_periods_ms: Vec<u32>,
     in_app: bool,
     app_instructions: Option<u64>,
@@ -475,6 +479,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         sim_ms: 0,
         last_poll_ms: None,
         app_reply_delay_ms: cfg.app_reply_delay_ms,
+        app_reply_prefix: cfg.app_reply_prefix,
         ride: cfg.ride,
         stream: cfg.stream,
         trace: RideTrace::default(),
@@ -1752,6 +1757,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                             }
                         } else {
                             let reply = refloat_reply(st.decivolts, riding);
+                            st.queue_rx_bytes(st.app_reply_prefix);
                             st.queue_rx_bytes(&reply);
                         }
                     }
@@ -1819,6 +1825,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         .copy_from_slice(&i16::try_from(st.decivolts).unwrap().to_be_bytes());
                     payload[17..19].copy_from_slice(&800i16.to_be_bytes());
                     let reply = vesc_packet(&payload);
+                    st.queue_rx_bytes(st.app_reply_prefix);
                     st.queue_rx_bytes(&reply);
                 } else if in_app && frame == lcm_core::imu::COMM_GET_IMU_DATA_FRAME {
                     if let Some(probe) = st.ride {

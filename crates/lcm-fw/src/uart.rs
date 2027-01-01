@@ -73,6 +73,10 @@ pub trait UartRequest: Copy {
     fn frame(self) -> Option<&'static [u8]>;
     /// Tag returned on completion or timeout.
     fn kind(self) -> Self::Kind;
+    /// Whether this verified payload can complete the active exchange.
+    fn accepts(self, _payload: &[u8]) -> bool {
+        true
+    }
 }
 
 /// General-purpose caller-supplied frame and response tag.
@@ -175,6 +179,7 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
     /// Advance the active TX or RX exchange using a single shared buffer for both
     /// caller-buffered transmits (up to `buf_tx_len` bytes) and framed receives.
     ///
+    /// Only a CRC-verified frame accepted by the request ends RX before timeout.
     /// Safe against aliasing because TX completes and transitions to `Phase::Rx`
     /// before any byte is written into `buf`.
     #[inline(always)]
@@ -225,14 +230,14 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
             self.started_ms = now_ms;
             return None;
         }
-        self.poll_rx_into(port, buf, request.kind())
+        self.poll_rx_into(port, buf, request)
     }
 
     fn poll_rx_into(
         &mut self,
         port: &mut impl UartPort,
         rx_buf: &mut [u8],
-        kind: K,
+        request: R,
     ) -> Option<(K, Option<NonZeroU8>)> {
         let mut used_usize = usize::from(self.pos);
         let mut budget = MAX_DRAIN_POLLS;
@@ -246,20 +251,26 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
                 }
                 RxByte::Byte(b) => b,
             };
-            match push_short_frame_byte(rx_buf, &mut used_usize, byte, false) {
-                Ok(Some(len)) => match u8::try_from(len) {
-                    Ok(frame_len) => {
-                        self.request = None;
-                        return Some((kind, NonZeroU8::new(frame_len)));
-                    }
-                    Err(_) => used_usize = 0,
-                },
-                Ok(None) => {}
-                Err(_) => used_usize = 0,
+            // The decoder keeps a new start byte that replaced a missing delimiter.
+            if let Ok(Some(len)) = push_short_frame_byte(rx_buf, &mut used_usize, byte, true)
+                && let Ok(frame_len) = u8::try_from(len)
+                && let Some(payload) = rx_buf.get(..len).and_then(verified_payload)
+                && request.accepts(payload)
+            {
+                self.request = None;
+                return Some((request.kind(), NonZeroU8::new(frame_len)));
             }
         }
         self.pos = u8::try_from(used_usize).unwrap_or_default();
         None
+    }
+}
+
+/// Strip the header, CRC and delimiter of a frame already checked by the session.
+pub(crate) fn verified_payload(frame: &[u8]) -> Option<&[u8]> {
+    match frame {
+        [_, _, payload @ .., _, _, _] => Some(payload),
+        _ => None,
     }
 }
 

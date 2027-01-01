@@ -138,3 +138,123 @@ fn pending_scan_resumes_on_timeout_even_across_clock_wrap() {
     assert!(uart.idle_when_due(&mut adc).is_some());
     assert!(uart.idle_when_due(&mut adc).is_none());
 }
+
+/// Feed actual short frames through the same session as the board loop.
+fn receive(request: Exchange, input: &[u8]) -> Option<Vec<u8>> {
+    let mut wire = Wire {
+        pending: input,
+        next: CHAR,
+        now: 0,
+        overruns: 0,
+    };
+    let mut uart = UartSession::new();
+    let mut buf = [0; lcm_core::MAX_FRAME];
+    let start = 250u8;
+    uart.begin(&mut wire, request, start);
+    for elapsed in 0..=crate::uart::RX_TIMEOUT_MS {
+        let now = start.wrapping_add(elapsed);
+        while wire.now < (u32::from(elapsed) + 1) * MS {
+            if let Some((_, len)) =
+                uart.poll_frame_shared(&mut wire, &mut buf, settings::RESPONSE_FRAME_LEN, now)
+            {
+                assert_eq!(wire.overruns, 0);
+                if len.is_none() {
+                    assert_eq!(elapsed, crate::uart::RX_TIMEOUT_MS);
+                }
+                return len.map(|n| buf[..usize::from(n.get())].to_vec());
+            }
+            wire.now += 5 * US;
+        }
+    }
+    panic!("RX exceeded its original deadline");
+}
+
+#[test]
+fn traffic_before_a_reply_does_not_end_the_poll() {
+    let refloat = frame(&[36, 101, 24, 11, 0, 2, 0, 0, 0, 0, 2, 102, 50, 50, 20]);
+    let refloat = &refloat[..20];
+    let values = vesc_selective_frame(614, 780);
+    let print = frame(&[vesc_protocol::comm::COMM_PRINT, b'x']);
+    let other_app = frame(&[36, 101, 25, 1]);
+    let mut bad_crc = values;
+    bad_crc[22] ^= 1;
+    for (poll, expected, late) in [
+        (
+            PollRequest::Telemetry(UniversalRequest::Refloat),
+            refloat,
+            &values[..],
+        ),
+        (
+            PollRequest::Telemetry(UniversalRequest::VescValues),
+            &values[..],
+            refloat,
+        ),
+        (PollRequest::Battery, &values[..], refloat),
+    ] {
+        let request = Exchange::Poll(poll);
+        for noise in [&print[..7], &other_app[..9], &bad_crc, &bad_crc[..24], late] {
+            let stream = [noise, expected].concat();
+            assert_eq!(
+                receive(request, &stream).as_deref(),
+                Some(expected),
+                "{poll:?}, {noise:?}"
+            );
+            assert_eq!(receive(request, noise), None);
+        }
+    }
+}
+
+#[test]
+fn removing_refloat_does_not_raise_the_alarm_while_native_vesc_replies() {
+    use crate::uart::UartRequest;
+    let mut board = Mock::default();
+    let mut app = App::new(&mut board);
+    let mut buf = [0; lcm_core::MAX_FRAME];
+    let parked = parked_frame();
+    let values = vesc_selective_frame(614, 780);
+    let print = frame(&[vesc_protocol::comm::COMM_PRINT, b'x']);
+    let mut native_polls = 0;
+    for slot in 0..128 {
+        let request = app.next_exchange(&mut buf);
+        let reply = match request {
+            Exchange::Poll(PollRequest::Telemetry(UniversalRequest::VescValues)) => {
+                native_polls += 1;
+                &values[..]
+            }
+            Exchange::Poll(PollRequest::Telemetry(_)) if slot == 0 => {
+                &parked[..usize::from(parked[1]) + SHORT_FRAME_OVERHEAD]
+            }
+            Exchange::Poll(PollRequest::Battery) => &values[..],
+            _ => &[],
+        };
+        let input = [&print[..7], reply].concat();
+        let received = receive(request, &input);
+        assert_eq!(
+            app.observe_frame(request.kind(), received.as_deref(), &mut board),
+            AppAction::Continue
+        );
+        assert!(!app.telemetry.comm_timeout_fault(), "alarm on poll {slot}");
+        if slot == 0 {
+            assert!(app.telemetry.is_fresh());
+        }
+    }
+    assert!(native_polls > 100);
+    assert_eq!(app.telemetry.current().unwrap().source, Source::Vesc);
+}
+
+#[test]
+fn control_frames_still_reach_the_app_during_a_native_poll() {
+    let mut settings_frame = [0; settings::REQUEST_FRAME_LEN];
+    assert!(settings::encode_request_into(
+        settings::SettingsRequest {
+            seq: 4,
+            action: settings::SettingsAction::Get,
+        },
+        &mut settings_frame
+    ));
+    let shutdown = frame(&[36, 202, 0, 1]);
+    let request = Exchange::Poll(PollRequest::Telemetry(UniversalRequest::VescValues));
+    for command in [&settings_frame[..], &ENTER_OTA_FRAME, &shutdown[..9]] {
+        assert_eq!(receive(request, command).as_deref(), Some(command));
+    }
+}

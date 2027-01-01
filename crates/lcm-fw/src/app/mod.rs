@@ -165,6 +165,26 @@ pub(crate) enum Exchange {
 impl crate::uart::UartRequest for Exchange {
     type Kind = PollKind;
 
+    fn accepts(self, payload: &[u8]) -> bool {
+        use vesc_protocol::telemetry::{IMU_ROLL_PITCH_REQUEST, VALUES_SETUP_LCM_REQUEST};
+
+        // The bridge can substitute a control message for a poll response.
+        let expected: &[u8] = match self {
+            Self::Poll(PollRequest::Imu) => &IMU_ROLL_PITCH_REQUEST,
+            Self::Poll(
+                PollRequest::Battery | PollRequest::Telemetry(UniversalRequest::VescValues),
+            )
+            | Self::SettingsReply => &VALUES_SETUP_LCM_REQUEST,
+            Self::Poll(PollRequest::Telemetry(_)) => &lcm_core::LCM_POLL_HEADER,
+            #[cfg(all(feature = "pixel-stream", target_os = "none"))]
+            Self::Pixels => &lcm_core::LCM_POLL_HEADER,
+        };
+        has_header(payload, expected)
+            || has_header(payload, &settings::FRAME_PREFIX)
+            || is_enter_ota(payload)
+            || is_external_shutdown_payload(payload)
+    }
+
     fn frame(self) -> Option<&'static [u8]> {
         match self {
             Self::Poll(request) => Some(request.frame()),
@@ -391,17 +411,15 @@ impl App {
         frame: Option<&[u8]>,
         platform: &mut P,
     ) -> AppAction {
-        self.observe_reply(kind, frame, platform, || frame.and_then(parse_short_frame))
+        self.observe_reply(kind, frame.and_then(parse_short_frame), platform)
     }
 
-    // The probe supplies the payload it already validated. Normal polls can
-    // defer parsing until after the exact OTA frame check.
-    pub(crate) fn observe_reply<'a, P: Platform>(
+    // The board session verifies framing and CRC before handing the payload over.
+    pub(crate) fn observe_reply<P: Platform>(
         &mut self,
         kind: PollKind,
-        frame: Option<&'a [u8]>,
+        payload: Option<&[u8]>,
         platform: &mut P,
-        parse: impl FnOnce() -> Option<&'a [u8]>,
     ) -> AppAction {
         #[cfg(feature = "pixel-stream")]
         let is_pixels = kind == PollKind::Pixels;
@@ -410,17 +428,14 @@ impl App {
         if !is_pixels && self.lighting.age_battery_poll() {
             self.charge.expire_full_soc();
         }
-        let payload =
-            if !is_pixels && frame.is_some_and(|bytes| same_frame(bytes, &ENTER_OTA_FRAME)) {
+        if let Some(body) = payload {
+            if !is_pixels && is_enter_ota(body) {
                 if self.telemetry.allows_enter_ota() {
                     self.store.flush(platform);
                     return AppAction::EnterOta;
                 }
-                None
-            } else {
-                parse()
-            };
-        if let Some(body) = payload {
+                return self.apply_poll_result(kind, None, platform);
+            }
             if is_external_shutdown_payload(body) {
                 #[cfg(feature = "pixel-stream")]
                 if is_pixels {
@@ -896,7 +911,12 @@ impl App {
     }
 }
 
-// Slice equality links a general memcmp on Cortex-M0.
-fn same_frame(frame: &[u8], expected: &[u8]) -> bool {
-    frame.len() == expected.len() && frame.iter().zip(expected).all(|(a, b)| a == b)
+// Slice::starts_with links a general memcmp on Cortex-M0.
+fn has_header(payload: &[u8], header: &[u8]) -> bool {
+    payload.len() >= header.len() && payload.iter().zip(header).all(|(a, b)| a == b)
+}
+
+fn is_enter_ota(payload: &[u8]) -> bool {
+    let [_, _, expected @ .., _, _, _] = &ENTER_OTA_FRAME;
+    payload.len() == expected.len() && has_header(payload, expected)
 }

@@ -14,6 +14,7 @@
 
 /// Maximum Refloat poll response with all 64 optional bytes.
 pub const MAX_FRAME: usize = refloat_protocol::MAX_LCM_POLL_FRAME;
+pub use refloat_protocol::LCM_POLL_HEADER;
 
 /// Compact integer-only status-bar animations and special display patterns.
 pub mod anim;
