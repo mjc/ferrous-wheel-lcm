@@ -854,11 +854,20 @@ impl App {
 
         let mut pips = 0;
         let pads = input.control_pads();
-        if pads.is_none() {
-            self.button.reset_chain();
-        }
-        if let (Some(pads), Some(action)) = (pads, self.button.take_action(self.menu.is_active())) {
-            match (action, pads) {
+        // A lost control grant cancels the click chain. The menu still
+        // needs the missing pads below so it can close and signal the exit.
+        let action = match pads {
+            Some(pads) => self
+                .button
+                .take_action(self.menu.is_active())
+                .map(|action| (action, pads)),
+            None => {
+                self.button.reset_chain();
+                None
+            }
+        };
+        if let Some(action) = action {
+            match action {
                 (ButtonAction::ToggleLights, _) => {
                     let on = !self.store.prefs.enable_headlights();
                     self.store.prefs.apply_lights_enabled(on);

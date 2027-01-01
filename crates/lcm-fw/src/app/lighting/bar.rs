@@ -108,130 +108,137 @@ impl Lighting {
             return None;
         }
 
-        let duty_alarm = input
-            .prefs
-            .enable_duty_alerts()
-            .then_some(input.prefs.duty_alert_pct);
-        let high_duty = Display::high_duty_override(t.motion, duty_alarm);
+        if input.prefs.enable_duty_alerts()
+            && let Some(duty) =
+                Display::high_duty_override(t.motion, Some(input.prefs.duty_alert_pct))
+        {
+            if !overlay_active {
+                Display::paint_duty_bar(
+                    duty,
+                    input.prefs.duty_alert_pct,
+                    status_intensity,
+                    &mut self.pixels,
+                );
+            }
+            return None;
+        }
         let mut draw_off = false;
         let mut pad_scale = None;
         let hue = self.preview_hue.unwrap_or(input.prefs.personal_color_hue);
-        if high_duty.is_none() {
-            if self.battery.alert() == BatteryAlert::Critical {
-                self.boot_ms_elapsed = BOOT_ANIM_MS;
-                if overlay_active {
-                    return None;
-                }
-                let intensity = status_intensity.max(CRITICAL_MIN_INTENSITY);
-                let pulse = scale_u8(intensity, 26 + scale_u8(229, tri_wave(input.phase)));
-                return Span::solid([pulse, 0, 0]);
+        if self.battery.alert() == BatteryAlert::Critical {
+            self.boot_ms_elapsed = BOOT_ANIM_MS;
+            if overlay_active {
+                return None;
             }
-            if self.low_batt_timer_ms >= LOW_BATT_FLASH_INTERVAL_MS {
-                return if overlay_active {
-                    None
-                } else {
-                    Span::solid([255, 20, 20])
-                };
-            }
-            let effect_params = if is_disabled_refloat(t) {
-                self.boot_ms_elapsed = BOOT_ANIM_MS;
-                Some((Effect::Breathe, 0, LOCK_BREATHE_INTENSITY, false))
-            } else if !t.pads.is_clear()
-                && let Some(scale) = Display::footpad_fade_scale(t.motion, t.erpm)
-            {
-                self.boot_ms_elapsed = BOOT_ANIM_MS;
-                pad_scale = Some(scale);
-                None
-            } else if !has_preview && !input.prefs.enable_status_leds() {
-                self.boot_ms_elapsed = BOOT_ANIM_MS;
-                draw_off = true;
+            let intensity = status_intensity.max(CRITICAL_MIN_INTENSITY);
+            let pulse = scale_u8(intensity, 26 + scale_u8(229, tri_wave(input.phase)));
+            return Span::solid([pulse, 0, 0]);
+        }
+        if self.low_batt_timer_ms >= LOW_BATT_FLASH_INTERVAL_MS {
+            return if overlay_active {
                 None
             } else {
-                let effect = if let Some(preview) = self.preview_effect {
-                    self.boot_ms_elapsed = BOOT_ANIM_MS;
-                    preview
-                } else {
-                    if boot_active {
-                        self.boot_ms_elapsed = self.boot_ms_elapsed.saturating_add(input.dt_ms);
-                    }
-                    let slot = if input.mode == IdleMode::Dozing {
-                        AnimSlot::Doze
-                    } else if input.mode >= IdleMode::ShuttingDown {
-                        AnimSlot::Shutdown
-                    } else if boot_active {
-                        AnimSlot::Boot
-                    } else if input.flag(LIGHT_SAFE) {
-                        AnimSlot::Idle
-                    } else {
-                        AnimSlot::Ride
-                    };
-                    let mut selected = input.prefs.animation(slot);
-                    if self.preview_hue.is_some() {
-                        if (Effect::HUE_PREVIEW_MASK >> selected.id()) & 1 == 0 {
-                            selected = Effect::Solid;
-                        }
-                    } else {
-                        #[cfg(any(feature = "pixel-stream", feature = "mercury"))]
-                        if !overlay_active && selected != Effect::Off {
-                            #[cfg(feature = "pixel-stream")]
-                            if matches!(slot, AnimSlot::Idle | AnimSlot::Ride | AnimSlot::Doze)
-                                && self.stream.active()
-                            {
-                                self.stream.paint(status_intensity, &mut self.pixels);
-                                return None;
-                            }
-                            #[cfg(feature = "mercury")]
-                            if riding && slot == AnimSlot::Ride {
-                                return self.mercury.paint(
-                                    reminder,
-                                    status_intensity,
-                                    self.battery.percent(),
-                                    &mut self.pixels,
-                                );
-                            }
-                        }
-                    }
-                    selected
-                };
-                match effect {
-                    Effect::Battery => None,
-                    Effect::Off => {
-                        draw_off = true;
-                        None
-                    }
-                    effect => Some((effect, hue, status_intensity, input.flag(LIGHT_ROLL_NEG))),
-                }
+                Span::solid([255, 20, 20])
             };
-            if let Some((effect, hue, intensity, flip)) = effect_params {
-                #[cfg(not(target_os = "none"))]
-                if advance_after {
-                    self.animator.render_or_advance_oriented(
-                        effect,
-                        hue,
-                        intensity,
-                        flip,
-                        !overlay_active,
-                        &mut self.pixels,
-                    );
-                    return None;
+        }
+        let effect_params = if is_disabled_refloat(t) {
+            self.boot_ms_elapsed = BOOT_ANIM_MS;
+            Some((Effect::Breathe, 0, LOCK_BREATHE_INTENSITY, false))
+        } else if !t.pads.is_clear()
+            && let Some(scale) = Display::footpad_fade_scale(t.motion, t.erpm)
+        {
+            self.boot_ms_elapsed = BOOT_ANIM_MS;
+            pad_scale = Some(scale);
+            None
+        } else if !has_preview && !input.prefs.enable_status_leds() {
+            self.boot_ms_elapsed = BOOT_ANIM_MS;
+            draw_off = true;
+            None
+        } else {
+            let effect = if let Some(preview) = self.preview_effect {
+                self.boot_ms_elapsed = BOOT_ANIM_MS;
+                preview
+            } else {
+                if boot_active {
+                    self.boot_ms_elapsed = self.boot_ms_elapsed.saturating_add(input.dt_ms);
                 }
-                let _ = advance_after;
-                let anim_flags = if flip { lcm_core::anim::ANIM_FLIP } else { 0 }
-                    | if input.flag(LIGHT_ADVANCE_ANIM) {
-                        lcm_core::anim::ANIM_ADVANCE_BEFORE
-                    } else {
-                        0
-                    };
-                self.animator.render_or_advance_paced(
+                let slot = if input.mode == IdleMode::Dozing {
+                    AnimSlot::Doze
+                } else if input.mode >= IdleMode::ShuttingDown {
+                    AnimSlot::Shutdown
+                } else if boot_active {
+                    AnimSlot::Boot
+                } else if input.flag(LIGHT_SAFE) {
+                    AnimSlot::Idle
+                } else {
+                    AnimSlot::Ride
+                };
+                let mut selected = input.prefs.animation(slot);
+                if self.preview_hue.is_some() {
+                    if (Effect::HUE_PREVIEW_MASK >> selected.id()) & 1 == 0 {
+                        selected = Effect::Solid;
+                    }
+                } else {
+                    #[cfg(any(feature = "pixel-stream", feature = "mercury"))]
+                    if !overlay_active && selected != Effect::Off {
+                        #[cfg(feature = "pixel-stream")]
+                        if matches!(slot, AnimSlot::Idle | AnimSlot::Ride | AnimSlot::Doze)
+                            && self.stream.active()
+                        {
+                            self.stream.paint(status_intensity, &mut self.pixels);
+                            return None;
+                        }
+                        #[cfg(feature = "mercury")]
+                        if riding && slot == AnimSlot::Ride {
+                            return self.mercury.paint(
+                                reminder,
+                                status_intensity,
+                                self.battery.percent(),
+                                &mut self.pixels,
+                            );
+                        }
+                    }
+                }
+                selected
+            };
+            match effect {
+                Effect::Battery => None,
+                Effect::Off => {
+                    draw_off = true;
+                    None
+                }
+                effect => Some((effect, hue, status_intensity, input.flag(LIGHT_ROLL_NEG))),
+            }
+        };
+        if let Some((effect, hue, intensity, flip)) = effect_params {
+            #[cfg(not(target_os = "none"))]
+            if advance_after {
+                self.animator.render_or_advance_oriented(
                     effect,
                     hue,
                     intensity,
-                    anim_flags,
+                    flip,
                     !overlay_active,
                     &mut self.pixels,
                 );
                 return None;
             }
+            let _ = advance_after;
+            let anim_flags = if flip { lcm_core::anim::ANIM_FLIP } else { 0 }
+                | if input.flag(LIGHT_ADVANCE_ANIM) {
+                    lcm_core::anim::ANIM_ADVANCE_BEFORE
+                } else {
+                    0
+                };
+            self.animator.render_or_advance_paced(
+                effect,
+                hue,
+                intensity,
+                anim_flags,
+                !overlay_active,
+                &mut self.pixels,
+            );
+            return None;
         }
 
         if overlay_active {
@@ -239,10 +246,6 @@ impl Lighting {
         }
         if draw_off {
             decay_pixels(&mut self.pixels);
-            return None;
-        }
-        if let (Some(duty), Some(threshold)) = (high_duty, duty_alarm) {
-            Display::paint_duty_bar(duty, threshold, status_intensity, &mut self.pixels);
             return None;
         }
         if let Some(scale) = pad_scale {
