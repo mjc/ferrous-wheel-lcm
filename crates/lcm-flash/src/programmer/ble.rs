@@ -482,7 +482,7 @@ mod update_tests {
         let mut replies = Vec::from(previous);
         replies.extend_from_slice(&current_reply);
         let mut session = VescSession::from_stream(
-            Box::new(RepeatingReplies::new(replies, Duration::ZERO)),
+            Box::new(RepeatingReplies::new(replies, Duration::from_millis(10))),
             Box::new(Vec::<u8>::new()),
         );
 
