@@ -79,6 +79,102 @@ impl Effect {
     const HIDDEN_LEGACY_MASK: u32 =
         (1 << 3) | (1 << 5) | (1 << 8) | (1 << 11) | (1 << 14) | (1 << 15) | (1 << 18) | (1 << 19);
 
+    /// Return whether this legacy effect is retained for saved settings but hidden from cycling.
+    #[must_use]
+    pub const fn is_hidden_legacy(self) -> bool {
+        match self {
+            Self::KnightRider
+            | Self::Rainbow
+            | Self::Implode
+            | Self::Police
+            | Self::RainbowScan
+            | Self::RainbowMirror
+            | Self::Scroll120
+            | Self::ComplementaryWave => true,
+            Self::Off
+            | Self::Solid
+            | Self::Battery
+            | Self::Fire
+            | Self::Breathe
+            | Self::Expand
+            | Self::Sparkle
+            | Self::Comet
+            | Self::Wave
+            | Self::Classic
+            | Self::RainbowBar
+            | Self::TheFuzz
+            | Self::PersonalScan
+            | Self::Temper
+            | Self::Interference
+            | Self::EddyCurrent
+            | Self::Weld => false,
+        }
+    }
+
+    /// Return whether this effect uses the rider's personal hue.
+    #[must_use]
+    pub const fn uses_personal_hue(self) -> bool {
+        match self {
+            Self::PersonalScan => true,
+            Self::Off
+            | Self::Solid
+            | Self::Battery
+            | Self::KnightRider
+            | Self::Fire
+            | Self::Rainbow
+            | Self::Breathe
+            | Self::Expand
+            | Self::Implode
+            | Self::Sparkle
+            | Self::Comet
+            | Self::Police
+            | Self::Wave
+            | Self::Classic
+            | Self::RainbowScan
+            | Self::RainbowMirror
+            | Self::RainbowBar
+            | Self::TheFuzz
+            | Self::Scroll120
+            | Self::ComplementaryWave
+            | Self::Temper
+            | Self::Interference
+            | Self::EddyCurrent
+            | Self::Weld => false,
+        }
+    }
+
+    /// Return the phase increment for an original time-based effect.
+    #[must_use]
+    pub const fn original_speed(self) -> Option<u8> {
+        match self {
+            Self::Temper => Some(218),
+            Self::Interference => Some(146),
+            Self::EddyCurrent => Some(187),
+            Self::Weld => Some(175),
+            Self::Off
+            | Self::Solid
+            | Self::Battery
+            | Self::KnightRider
+            | Self::Fire
+            | Self::Rainbow
+            | Self::Breathe
+            | Self::Expand
+            | Self::Implode
+            | Self::Sparkle
+            | Self::Comet
+            | Self::Police
+            | Self::Wave
+            | Self::Classic
+            | Self::RainbowScan
+            | Self::RainbowMirror
+            | Self::RainbowBar
+            | Self::TheFuzz
+            | Self::Scroll120
+            | Self::ComplementaryWave
+            | Self::PersonalScan => None,
+        }
+    }
+
     /// Step forward or backward to the next visible effect, wrapping at both ends.
     #[must_use]
     pub const fn step(self, forward: bool) -> Self {
@@ -181,6 +277,19 @@ struct Frame {
     flip: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepOrder {
+    Hold,
+    AdvanceBefore,
+    AdvanceAfter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenderOptions {
+    flip: bool,
+    step: StepOrder,
+}
+
 impl Frame {
     #[inline(never)]
     fn pixel(&self, pos: u8) -> [u8; 3] {
@@ -269,7 +378,6 @@ pub(crate) use color::div_by_10;
 pub const ANIM_FLIP: u8 = 1 << 0;
 /// Advance animation state before rendering.
 pub const ANIM_ADVANCE_BEFORE: u8 = 1 << 1;
-const STEP_ADVANCE_AFTER: u8 = 1 << 2;
 
 impl Animator {
     const RNG_SEED: u16 = 0xace1;
@@ -303,7 +411,16 @@ impl Animator {
     /// Advance the animation without drawing a bar hidden by a higher priority scene.
     #[cfg(test)]
     pub fn advance(&mut self, effect: Effect) {
-        self.step_effect_oriented(effect, 0, 0, STEP_ADVANCE_AFTER, None);
+        self.step_effect_oriented(
+            effect,
+            0,
+            0,
+            RenderOptions {
+                flip: false,
+                step: StepOrder::AdvanceAfter,
+            },
+            None,
+        );
     }
 
     /// Render one animation frame and advance the animation by one tick.
@@ -333,7 +450,14 @@ impl Animator {
             effect,
             hue,
             intensity,
-            if advance { ANIM_ADVANCE_BEFORE } else { 0 },
+            RenderOptions {
+                flip: false,
+                step: if advance {
+                    StepOrder::AdvanceBefore
+                } else {
+                    StepOrder::Hold
+                },
+            },
             Some(pixels),
         );
     }
@@ -351,7 +475,10 @@ impl Animator {
             effect,
             hue,
             intensity,
-            STEP_ADVANCE_AFTER | if flip_bar { ANIM_FLIP } else { 0 },
+            RenderOptions {
+                flip: flip_bar,
+                step: StepOrder::AdvanceAfter,
+            },
             Some(pixels),
         );
     }
@@ -371,7 +498,10 @@ impl Animator {
             effect,
             hue,
             intensity,
-            STEP_ADVANCE_AFTER | if flip_bar { ANIM_FLIP } else { 0 },
+            RenderOptions {
+                flip: flip_bar,
+                step: StepOrder::AdvanceAfter,
+            },
             draw.then_some(pixels),
         );
     }
@@ -387,7 +517,20 @@ impl Animator {
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         let masked = flags & (ANIM_FLIP | ANIM_ADVANCE_BEFORE);
-        self.step_effect_oriented(effect, hue, intensity, masked, draw.then_some(pixels));
+        self.step_effect_oriented(
+            effect,
+            hue,
+            intensity,
+            RenderOptions {
+                flip: masked & ANIM_FLIP != 0,
+                step: if masked & ANIM_ADVANCE_BEFORE != 0 {
+                    StepOrder::AdvanceBefore
+                } else {
+                    StepOrder::Hold
+                },
+            },
+            draw.then_some(pixels),
+        );
     }
 
     #[inline(never)]
@@ -396,22 +539,13 @@ impl Animator {
         effect: Effect,
         hue: u8,
         intensity: u8,
-        flags: u8,
+        options: RenderOptions,
         pixels: Option<&mut [[u8; 3]; BAR_PIXELS]>,
     ) {
-        // Per-effect 16-bit phase increments for nominal 125 Hz ticks
-        // (`round(65536 / (125 * period_s))`):
-        // Temper 2.4s, Interference 3.6s, EddyCurrent 2.8s, Weld 3.0s.
-        const ORIGINAL_SPEED: [u8; 4] = [218, 146, 187, 175];
-
-        let flip_bar = flags & ANIM_FLIP != 0;
-        let advance_before = flags & ANIM_ADVANCE_BEFORE != 0;
-        let advance_after = flags & STEP_ADVANCE_AFTER != 0;
-        let original_idx = effect.id().wrapping_sub(Effect::Temper.id());
-        let speed = ORIGINAL_SPEED.get(usize::from(original_idx)).copied();
+        let speed = effect.original_speed();
         let is_sparkle = effect == Effect::Sparkle;
 
-        if advance_before {
+        if options.step == StepOrder::AdvanceBefore {
             self.phase = self.phase.wrapping_add(1);
             if let Some(speed) = speed {
                 self.subphase = self.subphase.wrapping_add(u16::from(speed));
@@ -426,7 +560,7 @@ impl Animator {
         } else {
             self.phase
         };
-        if advance_after {
+        if options.step == StepOrder::AdvanceAfter {
             self.phase = self.phase.wrapping_add(1);
             if let Some(speed) = speed {
                 self.subphase = self.subphase.wrapping_add(u16::from(speed));
@@ -444,7 +578,7 @@ impl Animator {
             random: self.random.to_le_bytes()[0],
             hue,
             intensity,
-            flip: flip_bar,
+            flip: options.flip,
         };
         for (pos, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
             *pixel = frame.pixel(pos);

@@ -21,6 +21,10 @@ const PAL: [[u8; 3]; 13] = [
     [198, 50, 9],    // 12: weld hot trail
 ];
 
+/// Spark directions by launch index: set bits travel backward along the bar.
+/// The seven set/clear positions encode the alternating trail handedness used by Weld.
+const WELD_SPARK_BACKWARD_MASK: u8 = 0b1001001;
+
 #[inline(always)]
 fn c8(x: i32) -> u8 {
     if x <= 0 {
@@ -162,7 +166,7 @@ pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensit
                 let age = phase.wrapping_sub(28 + k * 27);
                 if (1..=35).contains(&age) {
                     let spread = (i32::from(age) * (150 + i32::from(k & 3) * 15)) >> 5;
-                    let yq = if (0b1001001u8 >> k) & 1 != 0 {
+                    let yq = if (WELD_SPARK_BACKWARD_MASK >> k) & 1 != 0 {
                         xq - spread
                     } else {
                         xq + spread

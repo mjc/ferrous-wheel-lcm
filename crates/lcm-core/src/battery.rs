@@ -53,21 +53,20 @@ impl BatterySoc {
     #[inline(always)]
     #[must_use]
     pub const fn is_full(self) -> bool {
-        self.0 <= 100 && self.0 >= Self::FULL_CHARGE_PCT
+        match self.percent() {
+            Some(percent) => percent.get() >= Self::FULL_CHARGE_PCT,
+            None => false,
+        }
     }
 
     /// Derive the display alert level (`Unknown` never false-alarms).
     #[inline(always)]
     #[must_use]
     pub const fn alert(self) -> BatteryAlert {
-        if self.0 > 100 {
-            BatteryAlert::Normal
-        } else if self.0 <= 5 {
-            BatteryAlert::Critical
-        } else if self.0 <= 20 {
-            BatteryAlert::Low
-        } else {
-            BatteryAlert::Normal
+        match self.percent() {
+            Some(percent) if percent.get() <= 5 => BatteryAlert::Critical,
+            Some(percent) if percent.get() <= 20 => BatteryAlert::Low,
+            Some(_) | None => BatteryAlert::Normal,
         }
     }
 }

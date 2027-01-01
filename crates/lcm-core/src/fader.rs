@@ -22,13 +22,59 @@ const DOZE_MIN_FACTOR: u8 = 64;
 const SHUTDOWN_PERIOD_TICKS: u16 = 25;
 /// Phase-accumulator increment per 20 ms tick for `~500 ms` shutdown flash (`65536 / 24 = 2731`).
 const SHUTDOWN_PHASE_STEP: u16 = 2_731;
-/// Sentinel indicating an unset per-channel brightness slot (`0..=100` are valid).
-const UNSET: u8 = u8::MAX;
-/// Riding brightness channel index.
+/// Compact optional brightness value; `0..=100` are valid and `u8::MAX` is empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OptionalSlot(u8);
+
+impl OptionalSlot {
+    const EMPTY: Self = Self(u8::MAX);
+
+    #[inline(always)]
+    const fn get(self) -> Option<Percent> {
+        Percent::try_new(self.0)
+    }
+
+    #[inline(always)]
+    fn set(&mut self, value: Percent) {
+        self.0 = value.get();
+    }
+
+    #[inline(always)]
+    const fn is_empty(self) -> bool {
+        self.0 == u8::MAX
+    }
+}
+
+/// Baseline and active override for one independent brightness channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Channel {
+    baseline: OptionalSlot,
+    active: OptionalSlot,
+}
+
+impl Channel {
+    const EMPTY: Self = Self {
+        baseline: OptionalSlot::EMPTY,
+        active: OptionalSlot::EMPTY,
+    };
+
+    #[inline(always)]
+    fn observe(&mut self, value: Percent) {
+        if self.baseline.is_empty() {
+            self.baseline.set(value);
+        } else if self.baseline.get() != Some(value) {
+            self.baseline.set(value);
+            self.active.set(value);
+        }
+    }
+}
+
+// The property-test reference model still represents its expected values as an array.
+#[cfg(test)]
 const CH_RIDING: usize = 0;
-/// Idle brightness channel index.
+#[cfg(test)]
 const CH_IDLE: usize = 1;
-/// Status-bar brightness channel index.
+#[cfg(test)]
 const CH_STATUS: usize = 2;
 
 /// Headlight modulation mode for the 20 ms ALCM 4-factor fader.
@@ -177,9 +223,12 @@ fn directed(sign: i8, magnitude: u8) -> Headlight {
 /// their target channel(s) until a matching remote channel changes again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BrightnessTracker {
-    baseline: [u8; 3],
-    active: [u8; 3],
+    riding: Channel,
+    idle: Channel,
+    status: Channel,
 }
+
+const _: () = assert!(core::mem::size_of::<BrightnessTracker>() == 6);
 
 impl Default for BrightnessTracker {
     fn default() -> Self {
@@ -192,20 +241,21 @@ impl BrightnessTracker {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            baseline: [UNSET; 3],
-            active: [UNSET; 3],
+            riding: Channel::EMPTY,
+            idle: Channel::EMPTY,
+            status: Channel::EMPTY,
         }
     }
 
     /// Return the effective riding or idle headlight brightness, falling back to `saved`.
     #[must_use]
     pub const fn effective_headlight(&self, saved: Percent, safe: bool) -> Percent {
-        let raw = if safe {
-            self.active[CH_IDLE]
+        let active = if safe {
+            self.idle.active
         } else {
-            self.active[CH_RIDING]
+            self.riding.active
         };
-        match Percent::try_new(raw) {
+        match active.get() {
             Some(percent) => percent,
             None => saved,
         }
@@ -214,7 +264,7 @@ impl BrightnessTracker {
     /// Return the effective status-bar brightness, falling back to `saved`.
     #[must_use]
     pub const fn effective_status(&self, saved: Percent) -> Percent {
-        match Percent::try_new(self.active[CH_STATUS]) {
+        match self.status.active.get() {
             Some(percent) => percent,
             None => saved,
         }
@@ -223,9 +273,8 @@ impl BrightnessTracker {
     /// Set a local override for riding and idle headlight brightness only,
     /// leaving status-bar brightness untouched.
     pub fn set_local_headlight(&mut self, percent: Percent) {
-        let raw = percent.get();
-        self.active[CH_RIDING] = raw;
-        self.active[CH_IDLE] = raw;
+        self.riding.active.set(percent);
+        self.idle.active.set(percent);
     }
 
     /// Observe a phone brightness sample.
@@ -235,20 +284,9 @@ impl BrightnessTracker {
     /// changed from their last-seen baseline.
     pub fn observe_remote(&mut self, remote: Option<LcmBrightness>) {
         if let Some(value) = remote {
-            self.observe_channel(CH_RIDING, value.riding());
-            self.observe_channel(CH_IDLE, value.idle());
-            self.observe_channel(CH_STATUS, value.status());
-        }
-    }
-
-    #[inline(always)]
-    fn observe_channel(&mut self, channel: usize, value: Percent) {
-        let raw = value.get();
-        if self.baseline[channel] == UNSET {
-            self.baseline[channel] = raw;
-        } else if self.baseline[channel] != raw {
-            self.baseline[channel] = raw;
-            self.active[channel] = raw;
+            self.riding.observe(value.riding());
+            self.idle.observe(value.idle());
+            self.status.observe(value.status());
         }
     }
 }

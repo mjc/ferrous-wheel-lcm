@@ -214,14 +214,11 @@ fn paint_gauge(
 
 #[inline(always)]
 fn paint_footpads(pixels: &mut [[u8; 3]; BAR_PIXELS], pads: FootpadState, rgb: [u8; 3]) {
-    let id = pads.id();
-    let start = if id == 2 { 5 } else { 0 };
-    let end = if id == 1 {
-        5
-    } else if id == 0 {
-        0
-    } else {
-        10
+    let (start, end) = match pads {
+        FootpadState::None => (0, 0),
+        FootpadState::Left => (0, 5),
+        FootpadState::Right => (5, 10),
+        FootpadState::Both => (0, 10),
     };
     crate::anim::fill_range(pixels, start, end, rgb);
 }
