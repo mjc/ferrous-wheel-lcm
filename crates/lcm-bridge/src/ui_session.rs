@@ -4,12 +4,6 @@ use crate::protocol::OtaState;
 
 /// Covers the 3 s QML request timeout plus its one retry.
 const SESSION_LEASE_MS: u32 = 10_000;
-const UPDATE_RECOVERY_TIMEOUT_MS: u32 = 45_000;
-const UPDATE_READY_TIMEOUT_MS: u32 = 120_000;
-const UPDATE_RESTART_BACKOFF_MS: u16 = 1_500;
-const MAX_AUTOMATIC_RESTARTS: u8 = 6;
-const MAX_MANUAL_RESTARTS: u8 = 6;
-const UPDATE_PAGE_COUNT: u8 = lcm_protocol::update::APP_PAGES_U8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionToken(u16);
@@ -121,163 +115,19 @@ pub struct OpenResult {
     pub(crate) effects: SessionEffects,
 }
 
-#[derive(Clone, Copy)]
-struct UpdateFlow {
-    phase: UiUpdatePhase,
-    target_version: u32,
-    expected_crc16: u16,
-    next_page: u8,
-    restarts_left: u8,
-    retry_after_ms: u16,
-    recovery_remaining_ms: u32,
-    ready_remaining_ms: u32,
-    watching_existing: bool,
-}
+mod settings;
+mod update;
 
-impl UpdateFlow {
-    const fn idle() -> Self {
-        Self {
-            phase: UiUpdatePhase::Idle,
-            target_version: 0,
-            expected_crc16: 0,
-            next_page: 0,
-            restarts_left: 0,
-            retry_after_ms: 0,
-            recovery_remaining_ms: 0,
-            ready_remaining_ms: 0,
-            watching_existing: false,
-        }
-    }
-
-    fn begin_waiting(&mut self, target_version: u32, crc16: u16, restarts: u8) {
-        self.phase = UiUpdatePhase::Waiting;
-        self.target_version = target_version;
-        self.expected_crc16 = crc16;
-        self.restarts_left = restarts;
-        self.retry_after_ms = 0;
-        self.recovery_remaining_ms = UPDATE_RECOVERY_TIMEOUT_MS;
-        self.ready_remaining_ms = 0;
-        self.watching_existing = false;
-    }
-
-    fn adopt(&mut self, ota_state: OtaState) {
-        *self = match ota_state {
-            OtaState::Idle => Self::idle(),
-            OtaState::Loading => Self {
-                phase: UiUpdatePhase::ExternalLoading,
-                ..Self::idle()
-            },
-            OtaState::Armed => Self {
-                phase: UiUpdatePhase::Ready,
-                ready_remaining_ms: UPDATE_READY_TIMEOUT_MS,
-                watching_existing: true,
-                ..Self::idle()
-            },
-            OtaState::Sending => Self {
-                phase: UiUpdatePhase::Sending,
-                ready_remaining_ms: UPDATE_READY_TIMEOUT_MS,
-                watching_existing: true,
-                ..Self::idle()
-            },
-            OtaState::Done => Self {
-                phase: UiUpdatePhase::Done,
-                watching_existing: true,
-                ..Self::idle()
-            },
-            OtaState::Error => Self {
-                phase: UiUpdatePhase::Error,
-                watching_existing: true,
-                ..Self::idle()
-            },
-        };
-    }
-
-    fn observe(&mut self, ota_state: OtaState, pages_sent: u8, confirm_version: u32) {
-        match self.phase {
-            UiUpdatePhase::Idle => {
-                if matches!(
-                    ota_state,
-                    OtaState::Loading | OtaState::Armed | OtaState::Sending
-                ) {
-                    self.adopt(ota_state);
-                }
-            }
-            UiUpdatePhase::Uploading | UiUpdatePhase::Done | UiUpdatePhase::Error => {}
-            UiUpdatePhase::ExternalLoading => match ota_state {
-                OtaState::Loading => {}
-                state => self.adopt(state),
-            },
-            UiUpdatePhase::Waiting | UiUpdatePhase::Ready | UiUpdatePhase::Sending => {
-                match ota_state {
-                    OtaState::Sending => {
-                        if self.phase != UiUpdatePhase::Sending {
-                            self.ready_remaining_ms = UPDATE_READY_TIMEOUT_MS;
-                        }
-                        self.phase = UiUpdatePhase::Sending;
-                    }
-                    OtaState::Done => {
-                        let version_matches = self.watching_existing
-                            || (self.target_version != 0 && confirm_version == self.target_version);
-                        self.phase = if version_matches && pages_sent == UPDATE_PAGE_COUNT {
-                            UiUpdatePhase::Done
-                        } else {
-                            UiUpdatePhase::Error
-                        };
-                    }
-                    OtaState::Error | OtaState::Idle | OtaState::Loading => {
-                        self.phase = UiUpdatePhase::Error;
-                    }
-                    OtaState::Armed => {
-                        if self.phase == UiUpdatePhase::Sending {
-                            self.phase = UiUpdatePhase::Error;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SettingsFlow {
-    current: Option<SettingsIntent>,
-    pending: Option<SettingsIntent>,
-    preview_unsupported: bool,
-    attempted: bool,
-    loaded: bool,
-}
-
-impl SettingsFlow {
-    const fn new() -> Self {
-        Self {
-            current: None,
-            pending: None,
-            preview_unsupported: false,
-            attempted: false,
-            loaded: false,
-        }
-    }
-
-    /// Drop work in flight. An idle cache stays usable across a lease renewal.
-    fn cancel(&mut self) -> bool {
-        let was_active = self.current.is_some() || self.pending.is_some();
-        if was_active {
-            *self = Self {
-                preview_unsupported: self.preview_unsupported,
-                ..Self::new()
-            };
-        }
-        was_active
-    }
-}
+#[cfg(test)]
+use update::UPDATE_PAGE_COUNT;
 
 /// Fixed-size controller state owned by `BridgeState`.
 pub struct UiSession {
     generation: u16,
     active_token: u16,
     lease_remaining_ms: u32,
-    update: UpdateFlow,
-    settings: SettingsFlow,
+    update: update::UpdateFlow,
+    settings: settings::SettingsFlow,
 }
 
 impl UiSession {
@@ -286,8 +136,8 @@ impl UiSession {
             generation: 0,
             active_token: 0,
             lease_remaining_ms: 0,
-            update: UpdateFlow::idle(),
-            settings: SettingsFlow::new(),
+            update: update::UpdateFlow::idle(),
+            settings: settings::SettingsFlow::new(),
         }
     }
 
@@ -303,7 +153,7 @@ impl UiSession {
             ..SessionEffects::default()
         };
         if self.update.phase == UiUpdatePhase::Uploading {
-            self.update = UpdateFlow::idle();
+            self.update = update::UpdateFlow::idle();
             effects.reset_update = true;
         } else if self.update.phase == UiUpdatePhase::Idle
             || (self.update.phase == UiUpdatePhase::Error && ota_state.is_active())
@@ -323,348 +173,13 @@ impl UiSession {
         self.lease_remaining_ms = SESSION_LEASE_MS;
         true
     }
-
-    pub(crate) fn begin_image(
-        &mut self,
-        token: SessionToken,
-        version: u32,
-        crc16: u16,
-        update_busy: bool,
-        settings_busy: bool,
-    ) -> Result<(), SessionError> {
-        if !self.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
-        if version == 0 {
-            return Err(SessionError::InvalidImage);
-        }
-        let ui_update_busy = matches!(
-            self.update.phase,
-            UiUpdatePhase::Uploading
-                | UiUpdatePhase::Waiting
-                | UiUpdatePhase::Ready
-                | UiUpdatePhase::Sending
-                | UiUpdatePhase::ExternalLoading
-        );
-        if update_busy || settings_busy || ui_update_busy {
-            return Err(SessionError::Busy);
-        }
-        self.update = UpdateFlow {
-            phase: UiUpdatePhase::Uploading,
-            target_version: version,
-            expected_crc16: crc16,
-            next_page: 0,
-            ..UpdateFlow::idle()
-        };
-        Ok(())
-    }
-
-    pub(crate) fn accept_page(
-        &mut self,
-        token: SessionToken,
-        page: u8,
-    ) -> Result<PageDecision, SessionError> {
-        if !self.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
-        if page >= UPDATE_PAGE_COUNT {
-            return Err(SessionError::PageOutOfRange);
-        }
-        if self.update.phase == UiUpdatePhase::Waiting
-            && self.update.next_page == UPDATE_PAGE_COUNT
-            && page < self.update.next_page
-        {
-            return Ok(PageDecision::Duplicate);
-        }
-        if self.update.phase != UiUpdatePhase::Uploading {
-            return Err(SessionError::NotUploading);
-        }
-        if page < self.update.next_page {
-            return Ok(PageDecision::Duplicate);
-        }
-        if page != self.update.next_page {
-            return Err(SessionError::PageOutOfOrder);
-        }
-        self.update.next_page = self.update.next_page.saturating_add(1);
-        if self.update.next_page == UPDATE_PAGE_COUNT {
-            Ok(PageDecision::Complete {
-                crc16: self.update.expected_crc16,
-            })
-        } else {
-            Ok(PageDecision::Accepted)
-        }
-    }
-
-    pub(crate) fn image_armed(
-        &mut self,
-        token: SessionToken,
-        armed: bool,
-    ) -> Result<(), SessionError> {
-        if !self.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
-        if self.update.phase != UiUpdatePhase::Uploading
-            || self.update.next_page != UPDATE_PAGE_COUNT
-        {
-            return Err(SessionError::NotUploading);
-        }
-        if armed {
-            self.update.begin_waiting(
-                self.update.target_version,
-                self.update.expected_crc16,
-                MAX_AUTOMATIC_RESTARTS,
-            );
-        } else {
-            self.update.phase = UiUpdatePhase::Error;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn embedded_armed(
-        &mut self,
-        token: SessionToken,
-        version: u32,
-        update_busy: bool,
-        settings_busy: bool,
-    ) -> Result<(), SessionError> {
-        if !self.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
-        if update_busy || settings_busy {
-            return Err(SessionError::Busy);
-        }
-        self.update
-            .begin_waiting(version, 0, MAX_AUTOMATIC_RESTARTS);
-        Ok(())
-    }
-
-    pub(crate) fn retry_recovery(&mut self, token: SessionToken) -> Result<(), SessionError> {
-        if !self.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
-        if self.update.phase != UiUpdatePhase::Ready {
-            return Err(SessionError::NotReady);
-        }
-        let watching_existing = self.update.watching_existing;
-        self.update.begin_waiting(
-            self.update.target_version,
-            self.update.expected_crc16,
-            MAX_MANUAL_RESTARTS,
-        );
-        // An adopted update has no target version to compare on completion.
-        self.update.watching_existing = watching_existing;
-        Ok(())
-    }
-
-    pub(crate) fn reset_update(&mut self, token: SessionToken) -> Result<(), SessionError> {
-        if !self.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
-        self.update = UpdateFlow::idle();
-        Ok(())
-    }
-
-    pub(crate) fn queue_settings(
-        &mut self,
-        token: SessionToken,
-        intent: SettingsIntent,
-        bridge_busy: bool,
-    ) -> Result<SettingsRequest, SessionError> {
-        if !self.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
-        if self.settings.preview_unsupported && intent.is_preview() {
-            return Ok(SettingsRequest::Ignored);
-        }
-        if self.settings.current.is_none() && !bridge_busy {
-            self.settings.current = Some(intent);
-            self.settings.attempted = true;
-            return Ok(SettingsRequest::Start(intent));
-        }
-        if self.settings.current.is_none() {
-            return Err(SessionError::SettingsBusy);
-        }
-        if self
-            .settings
-            .pending
-            .is_some_and(|pending| pending.kind == SettingsIntentKind::Commit)
-            && intent.is_preview()
-        {
-            return Ok(SettingsRequest::Ignored);
-        }
-        if self
-            .settings
-            .current
-            .is_some_and(|current| current.kind == SettingsIntentKind::Commit)
-            && intent.is_preview()
-        {
-            return Ok(SettingsRequest::Ignored);
-        }
-        self.settings.pending = Some(intent);
-        self.settings.attempted = true;
-        Ok(SettingsRequest::Queued)
-    }
-
-    pub(crate) fn settings_finished(
-        &mut self,
-        preview_unsupported: bool,
-    ) -> Option<SettingsIntent> {
-        self.settings.current = None;
-        self.settings.preview_unsupported |= preview_unsupported;
-        if self.settings.preview_unsupported
-            && self
-                .settings
-                .pending
-                .is_some_and(SettingsIntent::is_preview)
-        {
-            self.settings.pending = None;
-        }
-        let pending = self.settings.pending.take()?;
-        self.settings.current = Some(pending);
-        Some(pending)
-    }
-
-    pub(crate) fn cancel_settings(&mut self, token: SessionToken) -> Result<bool, SessionError> {
-        if !self.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
-        let was_active = self.settings.cancel();
-        // A cancelled read must not restart by itself.
-        self.settings.attempted = true;
-        self.settings.loaded = false;
-        Ok(was_active)
-    }
-
-    pub(crate) fn invalidate_settings(&mut self) {
-        self.settings = SettingsFlow::new();
-    }
-
-    pub(crate) fn update_phase(&self) -> UiUpdatePhase {
-        self.update.phase
-    }
-
-    pub(crate) fn settings_current(&self) -> Option<SettingsIntent> {
-        self.settings.current
-    }
-
-    pub(crate) const fn target_version(&self) -> u32 {
-        self.update.target_version
-    }
-
-    pub(crate) const fn watching_existing(&self) -> bool {
-        self.update.watching_existing
-    }
-
-    pub(crate) const fn preview_unsupported(&self) -> bool {
-        self.settings.preview_unsupported
-    }
-
-    pub(crate) const fn settings_attempted(&self) -> bool {
-        self.settings.attempted
-    }
-
-    pub(crate) const fn settings_loaded(&self) -> bool {
-        self.settings.loaded
-    }
-
-    pub(crate) fn set_settings_loaded(&mut self, loaded: bool) {
-        self.settings.loaded = loaded;
-    }
-
-    pub(crate) const fn upload_page(&self) -> u8 {
-        self.update.next_page
-    }
-
-    pub(crate) fn fail_upload(&mut self, token: SessionToken) -> Result<(), SessionError> {
-        if !self.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
-        if self.update.phase != UiUpdatePhase::Uploading {
-            return Err(SessionError::NotUploading);
-        }
-        self.update.phase = UiUpdatePhase::Error;
-        Ok(())
-    }
-
-    pub(crate) fn fail_update(&mut self, token: SessionToken) -> Result<(), SessionError> {
-        if !self.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
-        self.update.phase = UiUpdatePhase::Error;
-        Ok(())
-    }
-
-    pub(crate) fn advance(
-        &mut self,
-        elapsed_ms: u16,
-        ota_state: OtaState,
-        pages_sent: u8,
-        confirm_version: u32,
-    ) -> SessionEffects {
-        let mut effects = SessionEffects::default();
-        let elapsed = u32::from(elapsed_ms);
-        if self.active_token != 0 {
-            if elapsed >= self.lease_remaining_ms {
-                self.active_token = 0;
-                self.lease_remaining_ms = 0;
-                effects.cancel_settings = self.settings.cancel();
-                if self.update.phase == UiUpdatePhase::Uploading {
-                    self.update = UpdateFlow::idle();
-                    effects.reset_update = true;
-                }
-            } else {
-                self.lease_remaining_ms = self.lease_remaining_ms.saturating_sub(elapsed);
-            }
-        }
-
-        if effects.reset_update {
-            return effects;
-        }
-        if self.active_token != 0 || self.update.phase != UiUpdatePhase::Idle {
-            self.update.observe(ota_state, pages_sent, confirm_version);
-        }
-        if self.update.phase == UiUpdatePhase::Waiting {
-            if elapsed >= self.update.recovery_remaining_ms {
-                self.update.phase = UiUpdatePhase::Error;
-                return effects;
-            }
-            self.update.recovery_remaining_ms =
-                self.update.recovery_remaining_ms.saturating_sub(elapsed);
-            if ota_state == OtaState::Armed && pages_sent == 0 {
-                if elapsed >= u32::from(self.update.retry_after_ms) {
-                    self.update.retry_after_ms = 0;
-                    if self.update.restarts_left > 0 {
-                        self.update.restarts_left = self.update.restarts_left.saturating_sub(1);
-                        self.update.retry_after_ms = UPDATE_RESTART_BACKOFF_MS;
-                        effects.enter_ota = true;
-                    } else {
-                        self.update.phase = UiUpdatePhase::Ready;
-                        self.update.ready_remaining_ms = UPDATE_READY_TIMEOUT_MS;
-                    }
-                } else {
-                    self.update.retry_after_ms =
-                        self.update.retry_after_ms.saturating_sub(elapsed_ms);
-                }
-            }
-        } else if self.update.phase == UiUpdatePhase::Ready
-            || self.update.phase == UiUpdatePhase::Sending
-        {
-            if elapsed >= self.update.ready_remaining_ms {
-                self.update.phase = UiUpdatePhase::Error;
-            } else {
-                self.update.ready_remaining_ms =
-                    self.update.ready_remaining_ms.saturating_sub(elapsed);
-            }
-        }
-        effects
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         PageDecision, SessionError, SessionToken, SettingsIntent, SettingsIntentKind,
-        SettingsRequest, UPDATE_PAGE_COUNT, UiSession, UiUpdatePhase,
+        SettingsRequest, UiSession, UiUpdatePhase, UPDATE_PAGE_COUNT,
     };
     use crate::protocol::OtaState;
 
