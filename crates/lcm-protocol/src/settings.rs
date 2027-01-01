@@ -459,20 +459,41 @@ pub enum DecodedSettingsRequest {
 /// re-checking the 6-byte prefix on invalid operands.
 #[must_use]
 pub fn classify_request_payload(payload: &[u8]) -> DecodedSettingsRequest {
-    if payload.len() != REQUEST_PAYLOAD_LEN
-        || payload[0] != FRAME_PREFIX[0]
-        || payload[1] != FRAME_PREFIX[1]
-        || payload[2] != FRAME_PREFIX[2]
-        || payload[3] != FRAME_PREFIX[3]
-        || payload[4] != FRAME_PREFIX[4]
-        || payload[5] != KIND_REQUEST
-    {
+    let Some(request) = SettingsFrame::parse(payload) else {
         return DecodedSettingsRequest::NotSettings;
-    }
-    let seq = payload[6];
-    match SettingsAction::from_raw(payload[7], payload[8]) {
+    };
+    let (seq, action) = request.decode();
+    match action {
         Some(action) => DecodedSettingsRequest::Valid(SettingsRequest { seq, action }),
         None => DecodedSettingsRequest::InvalidValue { seq },
+    }
+}
+
+/// A settings request with a verified length, prefix and kind. An invalid
+/// operand still occupies a settings slot and needs a reply with its sequence.
+pub struct SettingsFrame {
+    seq: u8,
+    op: u8,
+    value: u8,
+}
+
+impl SettingsFrame {
+    /// Recognize a request before advancing the slot or handling an operation.
+    #[must_use]
+    pub fn parse(payload: &[u8]) -> Option<Self> {
+        let [a, b, c, d, e, KIND_REQUEST, seq, op, value] = *payload else {
+            return None;
+        };
+        if [a, b, c, d, e] != FRAME_PREFIX {
+            return None;
+        }
+        Some(Self { seq, op, value })
+    }
+
+    /// Keep the sequence available even when the operation or value is invalid.
+    #[must_use]
+    pub const fn decode(self) -> (u8, Option<SettingsAction>) {
+        (self.seq, SettingsAction::from_raw(self.op, self.value))
     }
 }
 
@@ -643,6 +664,25 @@ mod tests {
             decode_response_payload(legacy_payload),
             Some(expected_legacy)
         );
+    }
+
+    #[test]
+    fn settings_frame_requires_exact_header_and_preserves_invalid_sequence() {
+        let mut body = [0; REQUEST_PAYLOAD_LEN + 1];
+        body[..5].copy_from_slice(&FRAME_PREFIX);
+        body[5] = KIND_REQUEST;
+        body[6] = 73;
+        body[7] = SettingsOp::SetDutyAlarm.id();
+        body[8] = 75;
+        for len in 0..=body.len() {
+            let parsed = SettingsFrame::parse(&body[..len]).map(SettingsFrame::decode);
+            assert_eq!(parsed, (len == REQUEST_PAYLOAD_LEN).then_some((73, None)));
+        }
+        for index in 0..6 {
+            let mut corrupt = body;
+            corrupt[index] ^= 1;
+            assert!(SettingsFrame::parse(&corrupt[..REQUEST_PAYLOAD_LEN]).is_none());
+        }
     }
 
     #[test]

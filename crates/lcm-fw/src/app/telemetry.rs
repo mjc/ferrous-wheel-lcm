@@ -93,7 +93,11 @@ impl FreshInput {
 
     #[inline(always)]
     pub(super) const fn allows_parked_actions(self) -> bool {
-        (self.0 & FI_STATIONARY != 0) && (self.0 & 0x03 == 0)
+        self.0 & (FI_STATIONARY | FI_PADS_ACTIVE) == FI_STATIONARY
+    }
+
+    const fn allows_ota(self) -> bool {
+        self.0 & (FI_CONTROL | FI_PADS_ACTIVE) == FI_CONTROL
     }
 
     #[inline(always)]
@@ -103,6 +107,11 @@ impl FreshInput {
         } else {
             None
         }
+    }
+
+    #[inline(always)]
+    pub(super) const fn pads_active(self) -> bool {
+        self.0 & FI_PADS_ACTIVE != 0
     }
 
     #[inline(always)]
@@ -217,7 +226,7 @@ impl TelemetryTracker {
     /// stationary generic VESC telemetry (`0` ERPM, `<= 1 A`) with clear local
     /// ADC footpads.
     pub(super) fn allows_enter_ota(&self) -> bool {
-        self.fresh_input().control_pads() == Some(FootpadState::None)
+        self.fresh_input().allows_ota()
     }
 
     #[inline(always)]

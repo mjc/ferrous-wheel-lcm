@@ -7,7 +7,7 @@ use lcm_core::{
 };
 use lcm_protocol::settings::{
     self, GUARD_CAN_WRITE, GUARD_MENU_ACTIVE, GUARD_PREFS_SAVED, GUARD_TELEMETRY_FRESH,
-    SettingsAction, SettingsRequest, SettingsSnapshot, SettingsStatus,
+    SettingsAction, SettingsSnapshot, SettingsStatus,
 };
 
 // Bind successful authorization to this app until the write finishes.
@@ -60,15 +60,6 @@ impl App {
         true
     }
 
-    pub(super) fn queue_invalid_settings_reply(&mut self, seq: u8) {
-        let (guard_flags, _) = self.settings_write_gate();
-        self.pending_settings = Some(PendingSettings {
-            seq,
-            status: SettingsStatus::InvalidValue,
-            guard_flags,
-        });
-    }
-
     fn settings_write_gate(&self) -> (u8, Result<(), SettingsStatus>) {
         let fresh = self.telemetry.is_fresh();
         let mut flags = self.telemetry.fresh_input().settings_guard_flags();
@@ -117,28 +108,30 @@ impl App {
         })
     }
 
-    #[inline(always)]
+    // Keep the settings path and its write checks out of the UART loop.
+    #[inline(never)]
     pub(super) fn handle_settings_request<P: Platform>(
         &mut self,
-        req: SettingsRequest,
+        seq: u8,
+        request: Option<SettingsAction>,
         platform: &mut P,
     ) {
         let (guard_flags, permission) = self.settings_write_gate();
         let permission = permission.map(|()| WriteGrant(self));
-        let outcome = if req.action == SettingsAction::Get {
-            SettingsActionOutcome::Immediate(SettingsStatus::Ok)
-        } else {
-            match permission {
-                Ok(grant) => grant.apply(req.action, platform),
+        let outcome = match request {
+            None => SettingsActionOutcome::Immediate(SettingsStatus::InvalidValue),
+            Some(SettingsAction::Get) => SettingsActionOutcome::Immediate(SettingsStatus::Ok),
+            Some(action) => match permission {
+                Ok(grant) => grant.apply(action, platform),
                 Err(status) => {
                     self.lighting.clear_previews();
                     SettingsActionOutcome::Immediate(status)
                 }
-            }
+            },
         };
         let (status, guard_flags) = outcome.finish(guard_flags);
         self.pending_settings = Some(PendingSettings {
-            seq: req.seq,
+            seq,
             status,
             guard_flags,
         });

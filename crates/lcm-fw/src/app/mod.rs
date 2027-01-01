@@ -25,10 +25,7 @@ use lcm_core::{
     VALUES_SETUP_SELECTIVE_REQUEST_FRAME, imu::COMM_GET_IMU_DATA_FRAME,
     is_external_shutdown_payload, prefs::Preferences,
 };
-use lcm_protocol::{
-    settings::{self, DecodedSettingsRequest},
-    update::ENTER_OTA_FRAME,
-};
+use lcm_protocol::{settings, update::ENTER_OTA_FRAME};
 use vesc_protocol::parse_short_frame;
 
 use self::bms::BmsState;
@@ -450,24 +447,14 @@ impl App {
                 self.bms.trigger_external_shutdown();
                 return AppAction::Continue;
             }
-            if !is_pixels {
-                match settings::classify_request_payload(body) {
-                    DecodedSettingsRequest::NotSettings => {}
-                    DecodedSettingsRequest::Valid(req) => {
-                        let action = self.observe_settings_slot(kind, platform);
-                        if action == AppAction::Continue {
-                            self.handle_settings_request(req, platform);
-                        }
-                        return action;
-                    }
-                    DecodedSettingsRequest::InvalidValue { seq } => {
-                        let action = self.observe_settings_slot(kind, platform);
-                        if action == AppAction::Continue {
-                            self.queue_invalid_settings_reply(seq);
-                        }
-                        return action;
-                    }
+            if !is_pixels && let Some(request) = settings::SettingsFrame::parse(body) {
+                let action = self.observe_settings_slot(kind, platform);
+                if action != AppAction::Continue {
+                    return action;
                 }
+                let (seq, operation) = request.decode();
+                self.handle_settings_request(seq, operation, platform);
+                return AppAction::Continue;
             }
         }
         #[cfg(feature = "pixel-stream")]
@@ -512,7 +499,6 @@ impl App {
                 if let Some(pct) = self.telemetry.observe_battery_poll(payload) {
                     self.lighting.observe_battery(pct);
                 }
-                self.shutdown.observe_button_without_poll(pressed);
                 None
             }
             PollKind::Imu => {
@@ -520,7 +506,6 @@ impl App {
                 self.imu.observe(sample.map(|reading| reading.flags));
                 #[cfg(feature = "mercury")]
                 self.lighting.mercury.regular_sample(sample);
-                self.shutdown.observe_button_without_poll(pressed);
                 None
             }
             PollKind::Telemetry | PollKind::SettingsReply => {
@@ -550,6 +535,9 @@ impl App {
                 Some(ev)
             }
         };
+        if evidence.is_none() {
+            self.shutdown.observe_button_without_poll(pressed);
+        }
         let input = self.telemetry.fresh_input();
         if !self.boot_batt_announced {
             self.maybe_announce_boot_battery(input);
@@ -806,7 +794,7 @@ impl App {
             duty_alert_pct: self.store.prefs.duty_alert_pct,
             flywheel_active: current.is_some_and(lcm_core::DisplaySample::is_flywheel),
             fault_active: input.fault(),
-            lock_alarm_active: input.locked() && (pressed || !input.pads().is_clear()),
+            lock_alarm_active: input.locked() && (pressed || input.pads_active()),
             force_unmuted,
             muted: !self.store.prefs.enable_beep(),
             trigger: tone,

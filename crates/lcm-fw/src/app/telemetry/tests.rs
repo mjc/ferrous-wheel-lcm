@@ -225,6 +225,8 @@ proptest! {
         prop_assert_eq!(fi.pads(), pads);
         prop_assert_eq!(fi.allows_parked_actions(), stationary && pads.is_clear());
         prop_assert_eq!(fi.control_pads(), control_ok.then_some(pads));
+        prop_assert_eq!(fi.pads_active(), !pads.is_clear());
+        prop_assert_eq!(fi.allows_ota(), control_ok && pads.is_clear());
         prop_assert_eq!(fi.locked(), locked);
         prop_assert_eq!(fi.fault(), fault);
     }
