@@ -122,6 +122,9 @@ impl Cell {
 }
 
 fn wait_ready() -> Result<(), EepromError> {
+    // Reload IWDG once per EEPROM wait so slow multi-byte mirrored saves never
+    // trip the ~3 s watchdog, while a wedged FLASH_SR.BSY still times out.
+    super::iwdg::Watchdog::pet();
     for _ in 0..=FLASH_TIMEOUT {
         // SAFETY: FLASH_SR is a readable status register.
         let status = unsafe { read(SR_ADDR) };
