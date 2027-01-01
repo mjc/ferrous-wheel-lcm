@@ -38,9 +38,9 @@ mod target {
     use lcm_fw::signal::ActiveOutput;
     use lcm_protocol::update::{
         APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET, APP_WRITABLE_MASK,
-        BL_SLOT_A_MAGIC, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8, DONE_PAGE_INDEX, FRAME_PREFIX,
-        ImageVersion, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX, MIN_APP_LEN, PageIndex, REQUEST_LEN,
-        RESPONSE_LEN,
+        BL_SLOT_A_MAGIC, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8, BOOTLOADER_WRPR_MASK,
+        DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX,
+        MIN_APP_LEN, PageIndex, REQUEST_LEN, RESPONSE_LEN,
     };
     use vesc_leds::Grb;
 
@@ -60,6 +60,7 @@ mod target {
     const CRC_OFFSET: usize = PAGE_SIZE - 2;
     const DATA_OFFSET: usize = 13;
     const APP_CODE_OFFSET_U32: u32 = 8;
+    const APP_ENTRY_PC: u32 = APP_BASE + APP_CODE_OFFSET_U32 + 1;
     const MIN_APP_LEN_U32: u32 = APP_CODE_OFFSET_U32 + 2;
 
     #[expect(
@@ -933,7 +934,16 @@ mod target {
                     ExchangeOutcome::Exhausted => return boot_entry,
                     ExchangeOutcome::Retry => {}
                     ExchangeOutcome::Verified => {
-                        if verify_manifest(work.rx0.data(), false).is_some() {
+                        if let Some((_, entry_pc)) = verify_manifest(work.rx0.data(), false) {
+                            // App Reset is fixed at APP_BASE + 8 by lcm-app.ld.
+                            // The updater reserves its first 128 bytes for .bl_header,
+                            // so its manifest entry differs. Refuse it before erasing
+                            // the working app whenever any Slot A page is protected.
+                            if entry_pc != APP_ENTRY_PC
+                                && flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK
+                            {
+                                return boot_entry;
+                            }
                             break;
                         }
                     }

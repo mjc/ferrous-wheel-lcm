@@ -713,6 +713,96 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
 }
 
 #[test]
+fn unicorn_protected_bootloader_update_safety() {
+    let bins = build_firmware();
+    // Keep this fixture in a harmless Thumb loop after the PVAPP marker so
+    // unrelated app behavior cannot affect the flash safety observations.
+    let mut safe_app = bins.app.clone();
+    safe_app[8..10].copy_from_slice(&0xe7feu16.to_le_bytes());
+    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &safe_app).unwrap();
+    let updater = package_app(ImageVersion::try_new(99).unwrap(), &bins.updater).unwrap();
+    assert_ne!(
+        u32::from_le_bytes(
+            updater[APP_BODY_SIZE + 20..APP_BODY_SIZE + 24]
+                .try_into()
+                .unwrap()
+        ),
+        APP_BASE + 9,
+        "updater manifest entry must differ from the fixed app Reset entry"
+    );
+
+    for wrpr in [0xffff_fff0, 0xffff_fffd] {
+        let flash = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
+        let mut cfg = EmuConfig::cold_boot();
+        cfg.wrpr = wrpr;
+        cfg.reset_csr = rcc::CSR_IWDGRSTF;
+        cfg.allow_flash_writes = true;
+        cfg.allow_slot_b_standalone = true;
+        cfg.sender_image = Some(updater);
+        cfg.stop_after_refloat_polls = None;
+        let refused = run_unicorn(&flash, cfg);
+        assert!(
+            refused.confirms.is_empty(),
+            "WRPR={wrpr:#x}: {:?}",
+            refused.confirms
+        );
+        assert_eq!(refused.erase_count, 0, "WRPR={wrpr:#x}");
+        assert_eq!(refused.flash, flash, "WRPR={wrpr:#x}");
+    }
+
+    // The updater guard protects devices whose installed bootloader predates it.
+    // Page 4 differs from the embedded image, while the old Slot A remains valid.
+    let mut old_bl = bins.bootloader.clone();
+    old_bl[10] = 0;
+    old_bl[2 * PAGE_SIZE + 32] ^= 0x01;
+    seal_bl_image(&mut old_bl, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).unwrap();
+    let mut old_slot = [0xff; BL_SIZE];
+    old_slot[..old_bl.len()].copy_from_slice(&old_bl);
+    for wrpr in [0xffff_fff0, 0xffff_fffd] {
+        let flash = build_flash_image(&bins.shim, &old_slot, &updater);
+        let mut cfg = EmuConfig::cold_boot();
+        cfg.wrpr = wrpr;
+        cfg.allow_flash_writes = true;
+        cfg.allow_slot_b_standalone = true;
+        cfg.writable_flash_range = BL_BASE as u64..ROM + FLASH_SIZE as u64;
+        let retired = run_unicorn(&flash, cfg);
+        assert_eq!(retired.stop_reason, Some(StopReason::SysResetReq));
+        assert_eq!(
+            retired.erase_count, 1,
+            "only manifest cleanup, WRPR={wrpr:#x}"
+        );
+        assert_eq!(retired.confirms, Vec::<u32>::new());
+        assert_eq!(
+            &retired.flash[SHIM_SIZE..SHIM_SIZE + BL_SIZE],
+            &old_slot,
+            "protected Slot A must remain untouched, WRPR={wrpr:#x}"
+        );
+        assert_eq!(
+            verify_app(retired.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
+            None,
+            "updater manifest must be retired, WRPR={wrpr:#x}"
+        );
+    }
+
+    // App updates remain valid with bootloader-only protection.
+    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &safe_app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
+    let mut cfg = EmuConfig::cold_boot();
+    cfg.wrpr = 0xffff_fff0;
+    cfg.reset_csr = rcc::CSR_IWDGRSTF;
+    cfg.allow_flash_writes = true;
+    cfg.allow_slot_b_standalone = true;
+    cfg.sender_image = Some(app_v2);
+    cfg.stop_after_refloat_polls = None;
+    let updated = run_unicorn(&flash, cfg);
+    assert_eq!(updated.confirms, vec![2, 2, 2]);
+    assert_eq!(
+        verify_app(updated.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
+        Some(ImageVersion::try_new(2).unwrap())
+    );
+}
+
+#[test]
 fn unicorn_legacy_shim_migrator_end_to_end() {
     const LEGACY_BL_SIZE: usize = 2_560;
     const LEGACY_APP_SLOT_SIZE: usize = 13_824;

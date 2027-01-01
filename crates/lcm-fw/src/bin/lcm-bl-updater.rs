@@ -25,7 +25,7 @@ mod target {
     use hk32f030m::{MainFlashPage, PAGE_SIZE};
     use lcm_protocol::update::{
         BL_BASE, BL_PAGES_U8, BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC, BL_VERSION_CURRENT,
-        BOOTLOADER_PAGES_U8, PageIndex, SHIM_PAGES_U8, verify_bl_slot,
+        BOOTLOADER_PAGES_U8, BOOTLOADER_WRPR_MASK, PageIndex, SHIM_PAGES_U8, verify_bl_slot,
     };
 
     const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
@@ -210,6 +210,19 @@ mod target {
                 break;
             }
             check_idx += 1;
+        }
+
+        // Older bootloaders can launch this updater despite protected Slot A.
+        // If a rewrite is needed, retire only our own app manifest when Slot A
+        // is valid; the shim then boots Slot A and enters app recovery. Keep
+        // Slot B intact when Slot A is invalid, since it may be the only image.
+        if !all_match && flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK {
+            if verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_none() {
+                system::halt();
+            }
+            let buf = fill_erased(&mut buf_slot);
+            let _ = write_page(&ramcode, PageIndex::MANIFEST.flash_page(), buf);
+            system::sys_reset()
         }
 
         if !all_match {
