@@ -718,9 +718,12 @@ mod target {
             if (entry_pc & 1) == 0 || entry_pc <= base + min_entry_off || entry_pc >= base + size {
                 return None;
             }
-            #[expect(unsafe_code, reason = "both image CRC slices are non-empty")]
-            // SAFETY: `fields` is the fixed non-empty header and `body` has a validated image length.
-            let calc = unsafe { crc16(crc16(0, fields), body) };
+            #[expect(unsafe_code, reason = "fixed image header CRC slice is non-empty")]
+            // SAFETY: `fields` is the fixed non-empty image header.
+            let header_crc = unsafe { crc16(0, fields) };
+            #[expect(unsafe_code, reason = "validated image body CRC slice is non-empty")]
+            // SAFETY: the validated image length makes `body` non-empty.
+            let calc = unsafe { crc16(header_crc, body) };
             let (_, tail) = page.split_first_chunk::<CRC_OFFSET>()?;
             let (crc_bytes, _) = tail.split_first_chunk::<2>()?;
             if calc != u32::from(u16::from_be_bytes(*crc_bytes)) {
