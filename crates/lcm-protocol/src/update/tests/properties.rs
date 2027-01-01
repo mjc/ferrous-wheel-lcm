@@ -35,12 +35,11 @@ fn reseal_manifest_crc(slot: &mut [u8; APP_SLOT_SIZE]) {
     slot[APP_BODY_SIZE + MANIFEST_CRC_OFFSET..].copy_from_slice(&crc.to_be_bytes());
 }
 
-fn build_valid_body(len: usize, reset_offset_half: u32, seed: u8) -> Vec<u8> {
+fn build_valid_body(len: usize, seed: u8) -> Vec<u8> {
     let mut b: Vec<u8> = (0..len)
         .map(|i| seed.wrapping_add(u8::try_from(i % 251).unwrap()))
         .collect();
     b[..APP_MARKER_LEN].copy_from_slice(APP_MARKER);
-    let _ = reset_offset_half;
     b
 }
 
@@ -166,11 +165,10 @@ proptest! {
     fn package_and_verify_roundtrip_matches_independent_manifest_model(
         raw_ver in 1..=u32::MAX,
         len in MIN_APP_LEN..=APP_BODY_SIZE,
-        reset_half in any::<u32>(),
         seed in any::<u8>(),
     ) {
         let ver = ImageVersion::try_new(raw_ver).unwrap();
-        let b = build_valid_body(len, reset_half, seed);
+        let b = build_valid_body(len, seed);
         let slot = package_app(ver, &b).unwrap();
 
         // Exact body and 0xff padding in unused body bytes.
@@ -197,7 +195,6 @@ proptest! {
     fn verify_app_rejects_single_bit_corruption_anywhere(
         raw_ver in 1..=u32::MAX,
         len in MIN_APP_LEN..=APP_BODY_SIZE,
-        reset_half in any::<u32>(),
         seed in any::<u8>(),
         byte_idx in prop_oneof![
             0..APP_BODY_SIZE,
@@ -207,7 +204,7 @@ proptest! {
         bit in 0..8u8,
     ) {
         let ver = ImageVersion::try_new(raw_ver).unwrap();
-        let mut slot = package_app(ver, &build_valid_body(len, reset_half, seed)).unwrap();
+        let mut slot = package_app(ver, &build_valid_body(len, seed)).unwrap();
         slot[byte_idx] ^= 1u8 << bit;
         prop_assert_eq!(verify_app(&slot), None);
     }
@@ -216,13 +213,12 @@ proptest! {
     fn verify_app_rejects_invalid_vectors_and_manifest_fields(
         raw_ver in 1..=u32::MAX,
         len in MIN_APP_LEN..=APP_BODY_SIZE,
-        reset_half in any::<u32>(),
         seed in any::<u8>(),
         mutation in 0..9u8,
         xor_mask in 1..=u32::MAX,
     ) {
         let ver = ImageVersion::try_new(raw_ver).unwrap();
-        let mut slot = package_app(ver, &build_valid_body(len, reset_half, seed)).unwrap();
+        let mut slot = package_app(ver, &build_valid_body(len, seed)).unwrap();
         match mutation {
             // Wrong marker.
             0 | 1 => {
@@ -275,7 +271,6 @@ proptest! {
         installed_raw in prop::option::of(1..=u32::MAX),
         new_raw in 1..=u32::MAX,
         len in MIN_APP_LEN..=APP_BODY_SIZE,
-        reset_half in any::<u32>(),
         seed in any::<u8>(),
         noise_offset in 1..APP_PAGES_U8,
         corrupt_idx in 0..RESPONSE_LEN,
@@ -284,7 +279,7 @@ proptest! {
     ) {
         let installed = installed_raw.map(|v| ImageVersion::try_new(v).unwrap());
         let new_ver = ImageVersion::try_new(new_raw).unwrap();
-        let image = package_app(new_ver, &build_valid_body(len, reset_half, seed)).unwrap();
+        let image = package_app(new_ver, &build_valid_body(len, seed)).unwrap();
         let sender = Sender::new(&image).unwrap();
         let mut flash = Flash {
             bytes: [0xff; APP_SLOT_SIZE],
@@ -360,13 +355,12 @@ proptest! {
         new_raw in 1..=u32::MAX,
         fail_at in 0..=APP_PAGES_U8,
         len in MIN_APP_LEN..=APP_BODY_SIZE,
-        reset_half in any::<u32>(),
         seed in any::<u8>(),
     ) {
         let old_ver = ImageVersion::try_new(old_raw).unwrap();
         let new_ver = ImageVersion::try_new(new_raw).unwrap();
-        let old = package_app(old_ver, &build_valid_body(len, reset_half, seed)).unwrap();
-        let new = package_app(new_ver, &build_valid_body(len, reset_half.wrapping_add(1), seed.wrapping_add(7))).unwrap();
+        let old = package_app(old_ver, &build_valid_body(len, seed)).unwrap();
+        let new = package_app(new_ver, &build_valid_body(len, seed.wrapping_add(7))).unwrap();
         let sender = Sender::new(&new).unwrap();
         let mut flash = Flash {
             bytes: old,
