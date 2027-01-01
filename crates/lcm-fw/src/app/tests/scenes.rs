@@ -51,22 +51,32 @@ fn boot_animation_is_one_shot_and_does_not_repeat_at_tick_257() {
     app.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
     let boot_pixels = expected_solid_red(255);
 
-    // Tick 1: first eligible parked frame plays Boot (4,000 ms = 53 ticks at 76 ms).
+    // Tick 1: first eligible parked frame plays Boot for four seconds.
     step_continue(&mut app, &mut p);
     assert_eq!(app.tick, 1);
     assert_eq!(p.pixels, boot_pixels);
 
-    // The 53rd frame starts at 3,952 ms. Only the next frame should fade.
-    for _ in 2..=53 {
+    // At 52 polls (3,952 ms), step the production clock to the exact
+    // boundary. The next pixel refresh must be the first fade frame.
+    for _ in 2..=52 {
         step_continue(&mut app, &mut p);
     }
+    for _ in 52 * crate::power::IDLE_TICK_MS..4_000 {
+        assert_eq!(
+            app.tick_1ms(&mut p, Some(crate::uart::UartIdle::simulated())),
+            AppAction::Continue
+        );
+    }
     assert_eq!(p.pixels, boot_pixels);
-    step_continue(&mut app, &mut p);
+    assert_eq!(
+        app.tick_1ms(&mut p, Some(crate::uart::UartIdle::simulated())),
+        AppAction::Continue
+    );
     let mut first_fade = boot_pixels;
     lcm_core::anim::decay_pixels(&mut first_fade);
     assert_eq!(p.pixels, first_fade);
 
-    for _ in 55..=95 {
+    for _ in 53..=95 {
         step_continue(&mut app, &mut p);
     }
     assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);

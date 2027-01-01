@@ -13,8 +13,7 @@ use refloat_protocol::{
 use vesc_protocol::comm::COMM_GET_VALUES;
 
 use super::{
-    AdcState, ControlAccess, TELEMETRY_STALE_MISSES, TelemetryTracker,
-    is_disabled_refloat,
+    AdcState, ControlAccess, TELEMETRY_STALE_MISSES, TelemetryTracker, is_disabled_refloat,
 };
 use crate::power::ShutdownEvidence;
 

@@ -23,6 +23,7 @@ fn render_production_bar(
     let display = telemetry.display_sample();
     let mut p = Mock::default();
     lighting.render_pixels(
+        &crate::uart::UartIdle::simulated(),
         &mut p,
         &super::super::lighting::LightingInput {
             telemetry: Some(&display),
@@ -267,6 +268,7 @@ fn overlay_does_not_stop_the_hidden_animation_from_advancing() {
     let fault_display = telemetry.display_sample();
     for _ in 0..2 {
         lighting.render_pixels(
+            &crate::uart::UartIdle::simulated(),
             &mut p,
             &super::super::lighting::LightingInput {
                 telemetry: Some(&fault_display),
@@ -284,6 +286,7 @@ fn overlay_does_not_stop_the_hidden_animation_from_advancing() {
     lighting.observe_sample(&telemetry, None);
     let display = telemetry.display_sample();
     lighting.render_pixels(
+        &crate::uart::UartIdle::simulated(),
         &mut p,
         &super::super::lighting::LightingInput {
             telemetry: Some(&display),
@@ -1089,6 +1092,7 @@ fn charging_at_zero_soc_keeps_one_red_pixel_on_the_production_renderer() {
             lighting.observe_battery(Percent::try_new(soc).unwrap());
         }
         lighting.render_pixels(
+            &crate::uart::UartIdle::simulated(),
             &mut p,
             &super::super::lighting::LightingInput {
                 telemetry: Some(&parked.display_sample()),

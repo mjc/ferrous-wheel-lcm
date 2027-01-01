@@ -40,10 +40,6 @@ impl Lighting {
             }
         };
 
-        #[cfg(test)]
-        {
-            self.fader_target = headlight;
-        }
         let hl_mode = if input.flag(LIGHT_EXT_SHUTDOWN) || mode == IdleMode::ShuttingDown {
             HeadlightMode::ShuttingDown
         } else if preview_hl {
