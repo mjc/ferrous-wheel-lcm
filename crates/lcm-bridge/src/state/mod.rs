@@ -118,6 +118,11 @@ impl UiSnapshotFlags {
         Self(bits)
     }
 
+    #[cfg(test)]
+    pub(crate) const fn from_bits_for_test(bits: u8) -> Self {
+        Self(bits)
+    }
+
     pub const fn bits(self) -> u8 {
         self.0
     }

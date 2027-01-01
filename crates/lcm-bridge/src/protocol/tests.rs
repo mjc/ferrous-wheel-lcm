@@ -47,6 +47,25 @@ fn assert_qml_object_field_in(source: &str, object: &str, name: &str, value: &st
     );
 }
 
+fn qml_object_offset(source: &str, object: &str, name: &str) -> usize {
+    let declaration = format!("readonly property var {object}:");
+    let start = source
+        .find(&declaration)
+        .expect("QML offset object is present");
+    let tail = &source[start..];
+    let (_, tail) = tail.split_once("({").expect("QML offset object opens");
+    let end = tail.find("})").expect("QML offset object closes");
+    let value = tail[..end]
+        .split(',')
+        .filter_map(|part| part.split_once(':'))
+        .find_map(|(field, value)| (field.trim() == name).then_some(value.trim()))
+        .expect("QML offset field is present");
+    value.strip_prefix("0x").map_or_else(
+        || value.parse().expect("decimal QML offset"),
+        |hex| usize::from_str_radix(hex, 16).expect("hexadecimal QML offset"),
+    )
+}
+
 #[test]
 fn encode_ack_and_status_enforces_bounds_without_panicking() {
     let mut ack = [0xa5_u8; ACK_LEN];
@@ -295,6 +314,252 @@ fn ui_reply_codes_match_rust_protocol() {
 }
 
 #[test]
+fn qml_settings_protocol_constants_match_rust() {
+    use lcm_protocol::settings::{self, SettingsOp};
+
+    for (name, value) in [
+        ("get", SettingsOp::Get.id()),
+        ("setBrightness", SettingsOp::SetBrightness.id()),
+        ("setBarEffect", SettingsOp::SetBarEffect.id()),
+        ("setDutyAlarm", SettingsOp::SetDutyAlarm.id()),
+        ("setIdleTimeout", SettingsOp::SetIdleTimeout.id()),
+        ("setLights", SettingsOp::SetLights.id()),
+        ("setSound", SettingsOp::SetSound.id()),
+        ("setPersonalColor", SettingsOp::SetPersonalColor.id()),
+        (
+            "previewPersonalColor",
+            SettingsOp::PreviewPersonalColor.id(),
+        ),
+    ] {
+        assert_qml_object_field("settingsOpCode", name, value);
+    }
+    for (name, value) in [
+        ("canWrite", settings::GUARD_CAN_WRITE),
+        ("telemetryFresh", settings::GUARD_TELEMETRY_FRESH),
+        ("stationary", settings::GUARD_STATIONARY),
+        ("locked", settings::GUARD_LOCKED),
+        ("padsActive", settings::GUARD_PADS_ACTIVE),
+        ("menuActive", settings::GUARD_MENU_ACTIVE),
+        ("faultActive", settings::GUARD_FAULT_ACTIVE),
+        ("prefsSaved", settings::GUARD_PREFS_SAVED),
+    ] {
+        assert_qml_object_field("settingsGuardFlag", name, format_args!("0x{value:02x}"));
+    }
+    for (name, value) in [
+        ("beep", settings::PREF_BEEP),
+        ("headlights", settings::PREF_HEADLIGHTS),
+        ("statusLeds", settings::PREF_STATUS_LEDS),
+        ("dutyAlerts", settings::PREF_DUTY_ALERTS),
+        ("idleTimeout", settings::PREF_IDLE_TIMEOUT),
+    ] {
+        assert_qml_object_field("settingsPrefFlag", name, format_args!("0x{value:02x}"));
+    }
+    for (name, value) in [
+        ("lcmLive", 1_u8),
+        ("watchingExisting", 1 << 1),
+        ("settingsAttempted", UI_FLAG_SETTINGS_ATTEMPTED),
+        ("previewUnsupported", 1 << 3),
+        ("settingsLoaded", 1 << 4),
+    ] {
+        assert_qml_object_field("uiPollFlag", name, format_args!("0x{value:02x}"));
+    }
+    assert_qml_property(
+        "settingsPreviewFlag",
+        format_args!("0x{:02x}", settings::BAR_EFFECT_PREVIEW_FLAG),
+    );
+    assert_qml_property(
+        "settingsClearPreviewValue",
+        format_args!("0x{:02x}", settings::BAR_EFFECT_CLEAR_PREVIEW),
+    );
+    assert_qml_property(
+        "settingsPrefFlagsMask",
+        format_args!("0x{:02x}", settings::PREF_FLAGS_MASK),
+    );
+    assert_qml_object_field("settingsKindCode", "none", 0xff);
+
+    let mutated = UI_QML.replace("setBarEffect: 2", "setBarEffect: 9");
+    assert!(
+        std::panic::catch_unwind(|| {
+            assert_qml_object_field_in(&mutated, "settingsOpCode", "setBarEffect", "2");
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn qml_request_offsets_and_header_lengths_match_rust() {
+    assert_qml_property("uiIntentHeaderLength", UI_INTENT_ACK_LEN);
+    assert_qml_property("uiPageHeaderLength", UI_PREFIX_LEN);
+    for (request_name, expected) in [
+        ("command", 0),
+        ("subcommand", 1),
+        ("sessionTokenLow", 2),
+        ("sessionTokenHigh", 3),
+    ] {
+        assert_eq!(
+            qml_object_offset(UI_QML, "uiRequestOffset", request_name),
+            expected
+        );
+    }
+    for (reply_name, expected) in [
+        ("command", 0),
+        ("subcommand", 1),
+        ("sessionTokenLow", 3),
+        ("sessionTokenHigh", 4),
+    ] {
+        assert_eq!(
+            qml_object_offset(UI_QML, "uiReplyOffset", reply_name),
+            expected
+        );
+    }
+    for (name, expected) in [
+        ("requestId", 4),
+        ("intentKind", 5),
+        ("page", 4),
+        ("intentPayload", UI_INTENT_ACK_LEN),
+        ("pageData", UI_PREFIX_LEN),
+    ] {
+        assert_eq!(qml_object_offset(UI_QML, "uiRequestOffset", name), expected);
+    }
+    let mutated = UI_QML.replace("pageData: 5", "pageData: 4");
+    assert!(
+        std::panic::catch_unwind(|| {
+            assert_eq!(
+                qml_object_offset(&mutated, "uiRequestOffset", "pageData"),
+                UI_PREFIX_LEN
+            );
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn qml_hello_offsets_find_encoded_reply_fields() {
+    let hello = HelloSnapshot {
+        uart_status: UartStatus::Ready,
+        rx_frames: 0x4433_2211,
+        rx_age_ms: 0x6655,
+        frame_kind: FrameKind::App,
+        ota_state: OtaState::Armed,
+    };
+    let reply = HelloReply {
+        hello,
+        embedded_version: Some(0xddcc_bbaa),
+        settings_ack_status: 0x77,
+        settings_seq: 0x88,
+        settings_phase: 0x99,
+    };
+    let mut encoded = [0; HELLO_LEN];
+    assert_eq!(encode_hello_into(&mut encoded, reply), HELLO_LEN);
+
+    let byte = |name| encoded[qml_object_offset(UI_QML, "helloOffset", name)];
+    assert_eq!(byte("command"), CMD_HELLO);
+    assert_eq!(byte("uartStatus"), UartStatus::Ready.id());
+    let rx_frames = qml_object_offset(UI_QML, "helloOffset", "rxFrames");
+    assert_eq!(
+        u32::from_le_bytes(encoded[rx_frames..rx_frames + 4].try_into().unwrap()),
+        hello.rx_frames
+    );
+    assert_eq!(byte("rxAgeLow"), 0x55);
+    assert_eq!(byte("rxAgeHigh"), 0x66);
+    assert_eq!(byte("frameKind"), FrameKind::App.id());
+    assert_eq!(byte("embeddedPresence"), PRESENCE_PRESENT);
+    let version = qml_object_offset(UI_QML, "helloOffset", "embeddedVersion");
+    assert_eq!(
+        u32::from_le_bytes(encoded[version..version + 4].try_into().unwrap()),
+        0xddcc_bbaa
+    );
+    assert_eq!(byte("updateState"), OtaState::Armed.id());
+    assert_eq!(byte("settingsPollPhase"), 0x99);
+
+    let mutated = UI_QML.replace("rxAgeHigh: 7", "rxAgeHigh: 6");
+    let wrong_age_high = qml_object_offset(&mutated, "helloOffset", "rxAgeHigh");
+    assert!(std::panic::catch_unwind(|| assert_eq!(encoded[wrong_age_high], 0x66)).is_err());
+}
+
+#[test]
+fn qml_ui_offsets_find_encoded_snapshot_fields() {
+    use lcm_protocol::settings::{SettingsSnapshot, SettingsSnapshotFields, SettingsStatus};
+
+    let cached = SettingsSnapshot::from_trusted_parts(SettingsSnapshotFields {
+        guard_flags: 0xa1,
+        pref_flags: 0x12,
+        headlight_preset: 3,
+        headlight_brightness: 91,
+        idle_effect: 7,
+        ride_effect: 13,
+        duty_alert_pct: 87,
+        personal_color_hue: 0x49,
+    });
+    let snapshot = UiSnapshot {
+        update_phase: UiUpdatePhase::ExternalLoading,
+        update: UpdateSnapshot {
+            state: OtaState::Sending,
+            pages_sent: 0x22,
+            req_page: 0,
+            req_version: 0x1413_1211,
+            confirm_version: 0x2423_2221,
+        },
+        target_version: 0x3433_3231,
+        upload_page: 0x41,
+        flags: crate::state::UiSnapshotFlags::from_bits_for_test(0x1f),
+        settings_current: Some(SettingsIntent::new(SettingsIntentKind::Commit, 0x52, 0x63)),
+        settings: SettingsPollSnapshot {
+            phase: SettingsPhase::Done,
+            seq: 0x42,
+            op: 0x52,
+            has_snapshot: true,
+            status: SettingsStatus::SaveFailed,
+            snapshot: &cached,
+        },
+        uart_status: UartStatus::Ready,
+    };
+    let mut encoded = [0; MAX_REPLY_LEN];
+    assert_eq!(
+        encode_ui_snapshot(&mut encoded, SessionToken::from_raw(0x7654), snapshot),
+        Some(UI_POLL_REPLY_LEN)
+    );
+
+    let byte = |name| encoded[qml_object_offset(UI_QML, "uiReplyOffset", name)];
+    assert_eq!(byte("command"), CMD_UI_SESSION);
+    assert_eq!(byte("subcommand"), UI_POLL);
+    assert_eq!(byte("status"), UI_STATUS_OK);
+    assert_eq!(byte("sessionTokenLow"), 0x54);
+    assert_eq!(byte("sessionTokenHigh"), 0x76);
+    assert_eq!(byte("uiPhase"), UiUpdatePhase::ExternalLoading.id());
+    assert_eq!(byte("updateState"), OtaState::Sending.id());
+    assert_eq!(byte("pagesSent"), 0x22);
+    assert_eq!(byte("uploadPage"), 0x41);
+    let version = qml_object_offset(UI_QML, "uiReplyOffset", "confirmedVersion");
+    assert_eq!(
+        u32::from_le_bytes(encoded[version..version + 4].try_into().unwrap()),
+        0x2423_2221
+    );
+    for (name, expected) in [
+        ("settingsPollPhase", SettingsPhase::Done.id()),
+        ("settingsOp", 0x52),
+        ("settingsStatus", SettingsStatus::SaveFailed.id()),
+        ("settingsGuardFlags", 0xa1),
+        ("settingsPrefFlags", 0x12),
+        ("settingsPreset", 3),
+        ("settingsHeadlightPct", 91),
+        ("settingsIdleEffect", 7),
+        ("settingsRideEffect", 13),
+        ("settingsDutyPct", 87),
+        ("settingsPersonalHue", 0x49),
+        ("pollFlags", 0x1f),
+        ("uartStatus", UartStatus::Ready.id()),
+        ("settingsKind", SettingsIntentKind::Commit as u8),
+    ] {
+        assert_eq!(byte(name), expected, "QML offset {name}");
+    }
+
+    let mutated = UI_QML.replace("settingsKind: 36", "settingsKind: 35");
+    let wrong_kind = qml_object_offset(&mutated, "uiReplyOffset", "settingsKind");
+    assert!(std::panic::catch_unwind(|| assert_eq!(encoded[wrong_kind], 3)).is_err());
+}
+
+#[test]
 fn qml_legacy_reply_codes_match_rust_protocol() {
     for (name, value) in [
         ("armed", UPDATE_ARM_STARTED),
@@ -322,8 +587,10 @@ fn qml_legacy_reply_codes_match_rust_protocol() {
         "get",
         lcm_protocol::settings::SettingsOp::Get.id(),
     );
-    assert!(UI_QML.contains("b[14] > updateStateCode.error"));
-    assert!(UI_QML.contains("b[17] > settingsPollPhaseCode.unsupported"));
+    assert!(UI_QML.contains("b[helloOffset.updateState] > updateStateCode.error"));
+    assert!(
+        UI_QML.contains("b[helloOffset.settingsPollPhase] > settingsPollPhaseCode.unsupported")
+    );
     assert_qml_object_field(
         "helloAction",
         "autoReadSettings",
@@ -544,9 +811,9 @@ fn qml_ui_packet_shapes_are_decoded_and_replied_to_by_handle_command() {
 
     // These shapes mirror QML's send, sendUiIntent, sendPage and tick
     // constructors. Every reply is produced by this bridge's actual parser.
-    assert!(UI_QML.contains("var packet = new Uint8Array(6 + args.length)"));
-    assert!(UI_QML.contains("packet.set(args, 6)"));
-    assert!(UI_QML.contains("packet[4] = page"));
+    assert!(UI_QML.contains("var packet = new Uint8Array(uiIntentHeaderLength + args.length)"));
+    assert!(UI_QML.contains("packet.set(args, uiRequestOffset.intentPayload)"));
+    assert!(UI_QML.contains("packet[uiRequestOffset.page] = page"));
     assert!(UI_QML.contains("packet.set(image.subarray("));
 
     let mut state = BridgeState::new();

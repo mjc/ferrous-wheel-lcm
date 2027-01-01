@@ -84,7 +84,49 @@ Rectangle {
     readonly property var embeddedInfoCode: ({ unavailable: 0, available: 1 })
     readonly property var updateBeginReplyCode: ({ started: 0, rejected: 1 })
     readonly property var presenceCode: ({ absent: 0, present: 1 })
-    readonly property var settingsOpCode: ({ get: 0 })
+    readonly property var settingsOpCode: ({
+        get: 0, setBrightness: 1, setBarEffect: 2, setDutyAlarm: 3,
+        setIdleTimeout: 4, setLights: 5, setSound: 6, setPersonalColor: 7,
+        previewPersonalColor: 8
+    })
+    readonly property var settingsKindCode: ({ none: 255 })
+    readonly property var helloOffset: ({
+        command: 0, uartStatus: 1, rxFrames: 2, rxAgeLow: 6, rxAgeHigh: 7,
+        frameKind: 8, embeddedPresence: 9, embeddedVersion: 10, updateState: 14,
+        settingsPollPhase: 17
+    })
+    readonly property var uiReplyOffset: ({
+        command: 0, subcommand: 1, status: 2, sessionTokenLow: 3,
+        sessionTokenHigh: 4, requestId: 5, page: 5,
+        uiPhase: 5, updateState: 6, pagesSent: 7, uploadPage: 8,
+        confirmedVersion: 13, settingsPollPhase: 21, settingsOp: 23,
+        settingsStatus: 25, settingsGuardFlags: 26, settingsPrefFlags: 27,
+        settingsPreset: 28, settingsHeadlightPct: 29, settingsIdleEffect: 30,
+        settingsRideEffect: 31, settingsDutyPct: 32, settingsPersonalHue: 33,
+        pollFlags: 34, uartStatus: 35, settingsKind: 36
+    })
+    readonly property var uiRequestOffset: ({
+        command: 0, subcommand: 1, sessionTokenLow: 2, sessionTokenHigh: 3,
+        requestId: 4, intentKind: 5, page: 4, intentPayload: 6, pageData: 5
+    })
+    readonly property int uiIntentHeaderLength: 6
+    readonly property int uiPageHeaderLength: 5
+    readonly property var uiPollFlag: ({
+        lcmLive: 0x01, watchingExisting: 0x02, settingsAttempted: 0x04,
+        previewUnsupported: 0x08, settingsLoaded: 0x10
+    })
+    readonly property var settingsGuardFlag: ({
+        canWrite: 0x01, telemetryFresh: 0x02, stationary: 0x04,
+        locked: 0x08, padsActive: 0x10, menuActive: 0x20,
+        faultActive: 0x40, prefsSaved: 0x80
+    })
+    readonly property var settingsPrefFlag: ({
+        beep: 0x01, headlights: 0x02, statusLeds: 0x04,
+        dutyAlerts: 0x08, idleTimeout: 0x10
+    })
+    readonly property int settingsPrefFlagsMask: 0x1f
+    readonly property int settingsPreviewFlag: 0x80
+    readonly property int settingsClearPreviewValue: 0xff
     readonly property var helloAction: ({ autoReadSettings: 1 })
     readonly property var embeddedAction: ({ arm: 1 })
 
@@ -103,8 +145,8 @@ Rectangle {
 
     property bool settingsAttempted: false
     property int settingsPollPhase: 0
-    property int settingsCurrentKind: 255
-    readonly property bool settingsBusy: settingsCurrentKind !== 255
+    property int settingsCurrentKind: settingsKindCode.none
+    readonly property bool settingsBusy: settingsCurrentKind !== settingsKindCode.none
     property int settingsOp: 0
     property bool settingsLoaded: false
     property bool settingsUnsupported: false
@@ -125,7 +167,7 @@ Rectangle {
     property bool settingsPreviewUnsupported: false
     property string settingsMessage: ""
     property bool settingsFailed: false
-    property int settingsExpectedKind: 255
+    property int settingsExpectedKind: settingsKindCode.none
     property var settingsQueued: null
     // Set until this connection has read the board itself.
     property bool settingsReadDue: true
@@ -154,17 +196,17 @@ Rectangle {
     readonly property int displayDutyPct: demoMode ? demoDutyPct : settingsDutyPct
     readonly property int displayPersonalHue: demoMode ? demoPersonalHue : settingsPersonalHue
 
-    readonly property bool settingsCanWrite: settingsLoaded && (settingsGuardFlags & 0x01) !== 0
-    readonly property bool settingsPrefsSaved: settingsLoaded && (settingsGuardFlags & 0x80) !== 0
-    readonly property bool settingsSoundOn: (displayPrefFlags & 0x01) !== 0
-    readonly property bool settingsHeadlightsOn: (displayPrefFlags & 0x02) !== 0
-    readonly property bool settingsStatusLedsOn: (displayPrefFlags & 0x04) !== 0
-    readonly property bool settingsDutyAlertsOn: (displayPrefFlags & 0x08) !== 0
-    readonly property bool settingsIdleOn: (displayPrefFlags & 0x10) !== 0
+    readonly property bool settingsCanWrite: settingsLoaded && (settingsGuardFlags & settingsGuardFlag.canWrite) !== 0
+    readonly property bool settingsPrefsSaved: settingsLoaded && (settingsGuardFlags & settingsGuardFlag.prefsSaved) !== 0
+    readonly property bool settingsSoundOn: (displayPrefFlags & settingsPrefFlag.beep) !== 0
+    readonly property bool settingsHeadlightsOn: (displayPrefFlags & settingsPrefFlag.headlights) !== 0
+    readonly property bool settingsStatusLedsOn: (displayPrefFlags & settingsPrefFlag.statusLeds) !== 0
+    readonly property bool settingsDutyAlertsOn: (displayPrefFlags & settingsPrefFlag.dutyAlerts) !== 0
+    readonly property bool settingsIdleOn: (displayPrefFlags & settingsPrefFlag.idleTimeout) !== 0
     readonly property bool settingsEditable: settingsAvailable && settingsCanWrite && !settingsUnsupported
         && (!lastApp || live)
     readonly property bool settingsCanEditPopup: !confirming && !demoMode && connected && bridgeReady
-        && !busy && bridgeTxState < 2 && settingsCanWrite && !settingsUnsupported
+        && !busy && bridgeTxState < updateStateCode.armed && settingsCanWrite && !settingsUnsupported
         && (!lastApp || live)
         && (settingsBusy
             ? (settingsInFlightKind === "preview" || settingsInFlightKind === "clear")
@@ -203,12 +245,12 @@ Rectangle {
     function settingsGuardReason() {
         if (!settingsLoaded) return ""
         var g = settingsGuardFlags
-        if ((g & 0x02) === 0) return "Read-only: waiting for fresh telemetry."
-        if ((g & 0x08) !== 0) return "Read-only: board is locked."
-        if ((g & 0x40) !== 0) return "Read-only: fault active."
-        if ((g & 0x04) === 0) return "Read-only: board is moving."
-        if ((g & 0x10) !== 0) return "Read-only: footpad active."
-        if ((g & 0x20) !== 0) return "Read-only: local menu is open."
+        if ((g & settingsGuardFlag.telemetryFresh) === 0) return "Read-only: waiting for fresh telemetry."
+        if ((g & settingsGuardFlag.locked) !== 0) return "Read-only: board is locked."
+        if ((g & settingsGuardFlag.faultActive) !== 0) return "Read-only: fault active."
+        if ((g & settingsGuardFlag.stationary) === 0) return "Read-only: board is moving."
+        if ((g & settingsGuardFlag.padsActive) !== 0) return "Read-only: footpad active."
+        if ((g & settingsGuardFlag.menuActive) !== 0) return "Read-only: local menu is open."
         return ""
     }
     function settingsBannerText() {
@@ -253,8 +295,8 @@ Rectangle {
     }
     function queueSettingsOp(kind, val) {
         if (demoMode) {
-            if (kind === "applyEffect") applyDemoSetting(2, val)
-            else if (kind === "applyHue") applyDemoSetting(7, val)
+            if (kind === "applyEffect") applyDemoSetting(settingsOpCode.setBarEffect, val)
+            else if (kind === "applyHue") applyDemoSetting(settingsOpCode.setPersonalColor, val)
             return
         }
         var isApply = kind === "applyEffect" || kind === "applyHue"
@@ -266,18 +308,18 @@ Rectangle {
             return
         }
         if (!isApply && settingsPreviewUnsupported) return
-        if (kind === "previewEffect") settingsIntent(uiSettingsKind.preview, 2, 0x80 | val)
-        else if (kind === "previewHue") settingsIntent(uiSettingsKind.preview, 8, val)
-        else if (kind === "clearPreview") settingsIntent(uiSettingsKind.clearPreview, 2, 0xff)
-        else if (kind === "applyEffect") settingsIntent(uiSettingsKind.commit, 2, val)
-        else if (kind === "applyHue") settingsIntent(uiSettingsKind.commit, 7, val)
+        if (kind === "previewEffect") settingsIntent(uiSettingsKind.preview, settingsOpCode.setBarEffect, settingsPreviewFlag | val)
+        else if (kind === "previewHue") settingsIntent(uiSettingsKind.preview, settingsOpCode.previewPersonalColor, val)
+        else if (kind === "clearPreview") settingsIntent(uiSettingsKind.clearPreview, settingsOpCode.setBarEffect, settingsClearPreviewValue)
+        else if (kind === "applyEffect") settingsIntent(uiSettingsKind.commit, settingsOpCode.setBarEffect, val)
+        else if (kind === "applyHue") settingsIntent(uiSettingsKind.commit, settingsOpCode.setPersonalColor, val)
     }
     function settingsRead() {
         if (!settingsAvailable) return
         settingsReadDue = false
         settingsRejected = false
         settingsAttempted = true
-        settingsIntent(uiSettingsKind.read, 0, 0)
+        settingsIntent(uiSettingsKind.read, settingsOpCode.get, 0)
     }
     function settingsWrite(op, value) {
         if (demoMode) {
@@ -294,8 +336,8 @@ Rectangle {
         sendUiIntent(uiIntent.cancelSettings, [])
     }
     function failSettings(text) {
-        settingsCurrentKind = 255
-        settingsExpectedKind = 255
+        settingsCurrentKind = settingsKindCode.none
+        settingsExpectedKind = settingsKindCode.none
         settingsQueued = null
         settingsPreviewActive = false
         settingsMessage = text
@@ -304,7 +346,7 @@ Rectangle {
     // The bridge owns the request. Report its result once, when it stops running.
     function finishSettings() {
         var kind = settingsExpectedKind
-        settingsExpectedKind = 255
+        settingsExpectedKind = settingsKindCode.none
         if (settingsPollPhase === settingsPollPhaseCode.unsupported) {
             settingsUnsupported = true
             failSettings("This LCM app can’t change settings remotely. Update to LCM v0.0.2 or later.")
@@ -334,7 +376,7 @@ Rectangle {
         || pending === cmd.updateEmbedded
         || (pending === cmd.ui && pendingSubcommand === uiSub.poll)
     readonly property bool settingsAvailable: sessionToken !== 0 && !confirming && !demoMode
-        && connected && bridgeReady && !busy && bridgeTxState < 2 && !settingsBusy
+        && connected && bridgeReady && !busy && bridgeTxState < updateStateCode.armed && !settingsBusy
         && settingsPendingSafe
 
     property var image: null
@@ -370,7 +412,7 @@ Rectangle {
     property int pagesSent: 0
     property double confirmedVersion: 0
     property bool demoMode: false
-    property int demoPrefFlags: 0x1f
+    property int demoPrefFlags: settingsPrefFlagsMask
     property int demoPreset: 0
     property int demoHeadlightPct: 100
     property int demoIdleEffect: 2
@@ -497,8 +539,8 @@ Rectangle {
         settingsReadDue = true
         settingsRejected = false
         settingsAttempted = false
-        settingsCurrentKind = 255
-        settingsExpectedKind = 255
+        settingsCurrentKind = settingsKindCode.none
+        settingsExpectedKind = settingsKindCode.none
         settingsQueued = null
         settingsPollPhase = settingsPollPhaseCode.idle
         settingsOp = 0
@@ -549,26 +591,27 @@ Rectangle {
     function send(bytes) {
         if (demoMode) return
         var packet = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-        pendingSubcommand = packet[0] === cmd.ui ? packet[1] : -1
-        pendingRequestId = packet[0] === cmd.ui && packet[1] === uiSub.intent ? packet[4] : 0
+        pendingSubcommand = packet[uiRequestOffset.command] === cmd.ui ? packet[uiRequestOffset.subcommand] : -1
+        pendingRequestId = packet[uiRequestOffset.command] === cmd.ui && packet[uiRequestOffset.subcommand] === uiSub.intent
+            ? packet[uiRequestOffset.requestId] : 0
         pendingPacket = packet
         pendingRetries = 0
         sentAt = Date.now()
-        pending = packet[0]
+        pending = packet[uiRequestOffset.command]
         commands.sendCustomAppData(packet.buffer)
         schedulePoll()
     }
     function sendUiIntent(kind, args) {
         if (!sessionToken) return false
-        var packet = new Uint8Array(6 + args.length)
+        var packet = new Uint8Array(uiIntentHeaderLength + args.length)
         requestSequence = requestSequence >= 255 ? 1 : requestSequence + 1
-        packet[0] = cmd.ui
-        packet[1] = uiSub.intent
-        packet[2] = sessionToken & 255
-        packet[3] = (sessionToken >> 8) & 255
-        packet[4] = requestSequence
-        packet[5] = kind
-        packet.set(args, 6)
+        packet[uiRequestOffset.command] = cmd.ui
+        packet[uiRequestOffset.subcommand] = uiSub.intent
+        packet[uiRequestOffset.sessionTokenLow] = sessionToken & 255
+        packet[uiRequestOffset.sessionTokenHigh] = (sessionToken >> 8) & 255
+        packet[uiRequestOffset.requestId] = requestSequence
+        packet[uiRequestOffset.intentKind] = kind
+        packet.set(args, uiRequestOffset.intentPayload)
         send(packet)
         return true
     }
@@ -589,7 +632,7 @@ Rectangle {
         fileError = ""
     }
     function watchBridge() {
-        if (demoMode || settingsBusy || busy || !connected || !bridgeReady || bridgeTxState < 2) return
+        if (demoMode || settingsBusy || busy || !connected || !bridgeReady || bridgeTxState < updateStateCode.armed) return
         confirming = false
         confirmClear = false
         message = "Checking LCM update status…"
@@ -599,7 +642,7 @@ Rectangle {
         schedulePoll()
     }
     readonly property bool canDiscard: phase === "ready" || phase === "externalLoading"
-        || (phase === "sending" && watchingExisting) || (!busy && bridgeTxState >= 2)
+        || (phase === "sending" && watchingExisting) || (!busy && bridgeTxState >= updateStateCode.armed)
     function clearBridge() {
         if (demoMode || settingsBusy || !sessionToken || !connected || !bridgeReady || !canDiscard) return
         if (!confirmClear) {
@@ -617,7 +660,7 @@ Rectangle {
     }
     function startUpload() {
         if (demoMode || busy || settingsBusy || !connected || !bridgeReady || !hasSelection
-                || writeConfirmed || !confirming || bridgeTxState >= 2 || !sessionToken) return
+                || writeConfirmed || !confirming || bridgeTxState >= updateStateCode.armed || !sessionToken) return
         confirming = false
         confirmClear = false
         watchingExisting = false
@@ -643,13 +686,13 @@ Rectangle {
     }
     function sendPage() {
         if (!image || page >= appPageCount || !sessionToken) return
-        var packet = new Uint8Array(appPageSizeBytes + 5)
-        packet[0] = cmd.ui
-        packet[1] = uiSub.page
-        packet[2] = sessionToken & 255
-        packet[3] = (sessionToken >> 8) & 255
-        packet[4] = page
-        packet.set(image.subarray(page * appPageSizeBytes, (page + 1) * appPageSizeBytes), 5)
+        var packet = new Uint8Array(appPageSizeBytes + uiPageHeaderLength)
+        packet[uiRequestOffset.command] = cmd.ui
+        packet[uiRequestOffset.subcommand] = uiSub.page
+        packet[uiRequestOffset.sessionTokenLow] = sessionToken & 255
+        packet[uiRequestOffset.sessionTokenHigh] = (sessionToken >> 8) & 255
+        packet[uiRequestOffset.page] = page
+        packet.set(image.subarray(page * appPageSizeBytes, (page + 1) * appPageSizeBytes), uiRequestOffset.pageData)
         send(packet)
     }
     function enterRecovery() {
@@ -661,37 +704,41 @@ Rectangle {
         return id === 2 ? "v0.0.2" : "v" + id
     }
     function applyDemoSetting(op, value) {
-        if (op === 1) {
+        if (op === settingsOpCode.setBrightness) {
             if (value >= 0 && value <= 3) {
                 demoPreset = value
                 demoHeadlightPct = brightnessLevels[3 - value]
             }
-        } else if (op === 2) {
-            if (value === 0xff || (value & 0x80) !== 0) return
+        } else if (op === settingsOpCode.setBarEffect) {
+            if (value === settingsClearPreviewValue || (value & settingsPreviewFlag) !== 0) return
             if (value >= 0 && value < effectNames.length) {
                 demoIdleEffect = value
                 demoRideEffect = value === 2 ? 5 : value
-                demoPrefFlags = value === 0 ? (demoPrefFlags & ~0x04) : (demoPrefFlags | 0x04)
+                demoPrefFlags = value === 0 ? (demoPrefFlags & ~settingsPrefFlag.statusLeds)
+                    : (demoPrefFlags | settingsPrefFlag.statusLeds)
             }
-        } else if (op === 3) {
+        } else if (op === settingsOpCode.setDutyAlarm) {
             if (dutyStops.indexOf(value) >= 0) {
                 demoDutyPct = value
-                demoPrefFlags |= 0x08
+                demoPrefFlags |= settingsPrefFlag.dutyAlerts
             }
-        } else if (op === 4) {
-            demoPrefFlags = value ? (demoPrefFlags | 0x10) : (demoPrefFlags & ~0x10)
-        } else if (op === 5) {
-            demoPrefFlags = value ? (demoPrefFlags | 0x06) : (demoPrefFlags & ~0x06)
-        } else if (op === 6) {
-            demoPrefFlags = value ? (demoPrefFlags | 0x01) : (demoPrefFlags & ~0x01)
-        } else if (op === 7) {
+        } else if (op === settingsOpCode.setIdleTimeout) {
+            demoPrefFlags = value ? (demoPrefFlags | settingsPrefFlag.idleTimeout)
+                : (demoPrefFlags & ~settingsPrefFlag.idleTimeout)
+        } else if (op === settingsOpCode.setLights) {
+            demoPrefFlags = value ? (demoPrefFlags | settingsPrefFlag.headlights | settingsPrefFlag.statusLeds)
+                : (demoPrefFlags & ~(settingsPrefFlag.headlights | settingsPrefFlag.statusLeds))
+        } else if (op === settingsOpCode.setSound) {
+            demoPrefFlags = value ? (demoPrefFlags | settingsPrefFlag.beep)
+                : (demoPrefFlags & ~settingsPrefFlag.beep)
+        } else if (op === settingsOpCode.setPersonalColor) {
             demoPersonalHue = Math.max(0, Math.min(255, Math.round(value)))
         }
     }
     function enterDemo() {
-        if (busy || settingsBusy || confirming || bridgeTxState >= 2) return
+        if (busy || settingsBusy || confirming || bridgeTxState >= updateStateCode.armed) return
         clearPending()
-        demoPrefFlags = 0x1f
+        demoPrefFlags = settingsPrefFlagsMask
         demoPreset = 0
         demoHeadlightPct = 100
         demoIdleEffect = 2
@@ -748,7 +795,7 @@ Rectangle {
         }
         clearPending()
         nextPoll = 0
-        var intent = subcommand === uiSub.intent ? packet[5] : -1
+        var intent = subcommand === uiSub.intent ? packet[uiRequestOffset.intentKind] : -1
         if (busy) {
             // The bridge keeps an armed update going without this page.
             message = "No bridge reply. Keep power on."
@@ -770,23 +817,26 @@ Rectangle {
         }
     }
     function helloReply(b, now) {
-        if (b.length !== helloReplyLength || b[1] !== uartStatusCode.ready || b[8] > frameKindCode.loader
-                || b[9] > embeddedInfoCode.available || b[14] > updateStateCode.error
-                || b[17] > settingsPollPhaseCode.unsupported) {
-            uartFailed(b[1])
+        if (b.length !== helloReplyLength || b[helloOffset.uartStatus] !== uartStatusCode.ready
+                || b[helloOffset.frameKind] > frameKindCode.loader
+                || b[helloOffset.embeddedPresence] > embeddedInfoCode.available
+                || b[helloOffset.updateState] > updateStateCode.error
+                || b[helloOffset.settingsPollPhase] > settingsPollPhaseCode.unsupported) {
+            uartFailed(b[helloOffset.uartStatus])
             return
         }
         if (!bridgeReady || !listeningSince) listeningSince = now
         bridgeReady = true
         if (!embeddedChecked) {
             embeddedChecked = true
-            embeddedVersion = b[9] === embeddedInfoCode.available ? u32(b, 10) : 0
+            embeddedVersion = b[helloOffset.embeddedPresence] === embeddedInfoCode.available
+                ? u32(b, helloOffset.embeddedVersion) : 0
             if (embeddedVersion > 0 && !image && !fileError && !busy) selectBundle()
         }
-        var rxFrames = u32(b, 2)
-        var rxAgeMs = b[6] | (b[7] << 8)
-        var app = b[8] === frameKindCode.app
-        var loader = b[8] === frameKindCode.loader
+        var rxFrames = u32(b, helloOffset.rxFrames)
+        var rxAgeMs = b[helloOffset.rxAgeLow] | (b[helloOffset.rxAgeHigh] << 8)
+        var app = b[helloOffset.frameKind] === frameKindCode.app
+        var loader = b[helloOffset.frameKind] === frameKindCode.loader
         var recent = rxFrames > 0 && rxAgeMs < liveFrameMaxAgeMs
         var fresh = recent || (frames >= 0 && rxFrames > frames)
         frames = rxFrames
@@ -811,20 +861,25 @@ Rectangle {
         }
     }
     function applyUiSnapshot(b, now) {
-        if (b.length !== uiPollReplyLength || b[2] !== uiStatusCode.ok
-                || b[5] > uiPhaseCode.externalLoading || b[6] > updateStateCode.error
-                || b[7] > appPageCount || b[8] > appPageCount
-                || b[21] > settingsPollPhaseCode.unsupported || b[25] > settingsStatusCode.saveFailed
-                || b[28] >= headlightPresetCount || b[29] > maxBrightnessPercent
-                || b[30] >= effectCount || b[31] >= effectCount
-                || b[32] < minimumDutyPercent || b[32] > maximumDutyPercent) {
+        if (b.length !== uiPollReplyLength || b[uiReplyOffset.status] !== uiStatusCode.ok
+                || b[uiReplyOffset.uiPhase] > uiPhaseCode.externalLoading
+                || b[uiReplyOffset.updateState] > updateStateCode.error
+                || b[uiReplyOffset.pagesSent] > appPageCount || b[uiReplyOffset.uploadPage] > appPageCount
+                || b[uiReplyOffset.settingsPollPhase] > settingsPollPhaseCode.unsupported
+                || b[uiReplyOffset.settingsStatus] > settingsStatusCode.saveFailed
+                || b[uiReplyOffset.settingsPreset] >= headlightPresetCount
+                || b[uiReplyOffset.settingsHeadlightPct] > maxBrightnessPercent
+                || b[uiReplyOffset.settingsIdleEffect] >= effectCount
+                || b[uiReplyOffset.settingsRideEffect] >= effectCount
+                || b[uiReplyOffset.settingsDutyPct] < minimumDutyPercent
+                || b[uiReplyOffset.settingsDutyPct] > maximumDutyPercent) {
             finish("Unexpected bridge state.", true)
             messageStale = true
             return
         }
-        if (b[35] !== uartStatusCode.ready) {
+        if (b[uiReplyOffset.uartStatus] !== uartStatusCode.ready) {
             applySettingsSnapshot(b)
-            uartFailed(b[35])
+            uartFailed(b[uiReplyOffset.uartStatus])
             return
         }
         if (!bridgeReady) {
@@ -833,7 +888,7 @@ Rectangle {
         }
         applyUpdateSnapshot(b)
         applySettingsSnapshot(b)
-        if ((b[34] & 0x01) !== 0) {
+        if ((b[uiReplyOffset.pollFlags] & uiPollFlag.lcmLive) !== 0) {
             live = true
             lastApp = now
             lcmSeen = true
@@ -848,12 +903,12 @@ Rectangle {
     function applyUpdateSnapshot(b) {
         var wasPhase = uiPhase
         var wasPagesSent = pagesSent
-        uiPhase = b[5]
-        updateState = b[6]
-        pagesSent = b[7]
-        page = b[8]
-        confirmedVersion = u32(b, 13)
-        watchingExisting = (b[34] & 0x02) !== 0
+        uiPhase = b[uiReplyOffset.uiPhase]
+        updateState = b[uiReplyOffset.updateState]
+        pagesSent = b[uiReplyOffset.pagesSent]
+        page = b[uiReplyOffset.uploadPage]
+        confirmedVersion = u32(b, uiReplyOffset.confirmedVersion)
+        watchingExisting = (b[uiReplyOffset.pollFlags] & uiPollFlag.watchingExisting) !== 0
         // A result from before this connection is not news. Show only what we watched.
         if (wasPhase === uiPhaseCode.idle && (uiPhase === uiPhaseCode.done || uiPhase === uiPhaseCode.error)) {
             uiPhase = uiPhaseCode.idle
@@ -921,29 +976,29 @@ Rectangle {
     function applySettingsSnapshot(b) {
         var wasLoaded = settingsLoaded
         var wasBusy = settingsBusy
-        var attempted = (b[34] & 0x04) !== 0
-        settingsPollPhase = b[21]
-        settingsOp = b[23]
-        settingsStatus = b[25]
-        settingsCurrentKind = b[36]
-        settingsPreviewUnsupported = (b[34] & 0x08) !== 0
+        var attempted = (b[uiReplyOffset.pollFlags] & uiPollFlag.settingsAttempted) !== 0
+        settingsPollPhase = b[uiReplyOffset.settingsPollPhase]
+        settingsOp = b[uiReplyOffset.settingsOp]
+        settingsStatus = b[uiReplyOffset.settingsStatus]
+        settingsCurrentKind = b[uiReplyOffset.settingsKind]
+        settingsPreviewUnsupported = (b[uiReplyOffset.pollFlags] & uiPollFlag.previewUnsupported) !== 0
         if (settingsPreviewUnsupported) settingsPreviewActive = false
         // The bridge drops its copy when the LCM runs its loader.
         if (wasLoaded && !attempted && !settingsReadDue) resetSettings()
         settingsAttempted = (attempted || settingsRejected) && !settingsReadDue
-        settingsLoaded = (b[34] & 0x10) !== 0 && !settingsReadDue
-        settingsGuardFlags = b[26]
-        settingsPrefFlags = b[27]
-        settingsPreset = b[28]
-        settingsHeadlightPct = b[29]
-        settingsIdleEffect = b[30]
-        settingsRideEffect = b[31]
-        settingsDutyPct = b[32]
-        settingsPersonalHue = b[33]
+        settingsLoaded = (b[uiReplyOffset.pollFlags] & uiPollFlag.settingsLoaded) !== 0 && !settingsReadDue
+        settingsGuardFlags = b[uiReplyOffset.settingsGuardFlags]
+        settingsPrefFlags = b[uiReplyOffset.settingsPrefFlags]
+        settingsPreset = b[uiReplyOffset.settingsPreset]
+        settingsHeadlightPct = b[uiReplyOffset.settingsHeadlightPct]
+        settingsIdleEffect = b[uiReplyOffset.settingsIdleEffect]
+        settingsRideEffect = b[uiReplyOffset.settingsRideEffect]
+        settingsDutyPct = b[uiReplyOffset.settingsDutyPct]
+        settingsPersonalHue = b[uiReplyOffset.settingsPersonalHue]
         if (wasBusy && !settingsBusy) finishSettings()
     }
     function failUiIntent(packet, status) {
-        var intent = packet[5]
+        var intent = packet[uiRequestOffset.intentKind]
         if (status === uiStatusCode.stale) reopenSession()
         if (intent === uiIntent.settings) {
             settingsRejected = true
@@ -952,7 +1007,7 @@ Rectangle {
                 : status === uiStatusCode.state ? "Read the board before changing settings."
                 : status === uiStatusCode.invalid ? "Invalid setting value."
                 : "Settings unavailable.")
-            if (status === uiStatusCode.stale && packet[6] === uiSettingsKind.read) {
+            if (status === uiStatusCode.stale && packet[uiRequestOffset.intentPayload] === uiSettingsKind.read) {
                 settingsReadDue = true
                 settingsRejected = false
             }
@@ -971,13 +1026,15 @@ Rectangle {
     }
     // BLE can deliver a reply after its request was retried or replaced.
     function isReplyToPending(b) {
-        if (!pending || b[0] !== pending) return false
+        if (!pending || b[uiReplyOffset.command] !== pending) return false
         if (pending !== cmd.ui) return true
-        if (b.length < 5 || b[1] !== pendingSubcommand) return false
+        if (b.length < uiPageHeaderLength || b[uiReplyOffset.subcommand] !== pendingSubcommand) return false
         if (pendingSubcommand === uiSub.open) return true
-        if ((b[3] | (b[4] << 8)) !== sessionToken) return false
-        if (pendingSubcommand === uiSub.intent) return b.length === 6 && b[5] === pendingRequestId
-        if (pendingSubcommand === uiSub.page) return b.length === 6 && b[5] === page
+        if ((b[uiReplyOffset.sessionTokenLow] | (b[uiReplyOffset.sessionTokenHigh] << 8)) !== sessionToken) return false
+        if (pendingSubcommand === uiSub.intent)
+            return b.length === uiIntentHeaderLength && b[uiReplyOffset.requestId] === pendingRequestId
+        if (pendingSubcommand === uiSub.page)
+            return b.length === uiIntentHeaderLength && b[uiReplyOffset.page] === page
         return true
     }
     function receive(data) {
@@ -991,22 +1048,22 @@ Rectangle {
         var packet = pendingPacket
         var now = Date.now()
         clearPending()
-        if (b[0] === cmd.hello) {
+        if (b[helloOffset.command] === cmd.hello) {
             helloReply(b, now)
         } else if (subcommand === uiSub.open) {
-            if (b[2] === uiStatusCode.ok) {
-                sessionToken = b[3] | (b[4] << 8)
+            if (b[uiReplyOffset.status] === uiStatusCode.ok) {
+                sessionToken = b[uiReplyOffset.sessionTokenLow] | (b[uiReplyOffset.sessionTokenHigh] << 8)
                 nextPoll = 0
             } else {
                 finish("Could not open the bridge session.", true)
             }
         } else if (subcommand === uiSub.poll) {
-            if (b[2] === uiStatusCode.stale) reopenSession()
+            if (b[uiReplyOffset.status] === uiStatusCode.stale) reopenSession()
             else applyUiSnapshot(b, now)
         } else if (subcommand === uiSub.page) {
-            pageReply(b[2])
+            pageReply(b[uiReplyOffset.status])
         } else if (subcommand === uiSub.intent) {
-            intentReply(packet, b[2])
+            intentReply(packet, b[uiReplyOffset.status])
         }
         schedulePoll()
     }
@@ -1028,7 +1085,7 @@ Rectangle {
             failUiIntent(packet, status)
             return
         }
-        switch (packet[5]) {
+        switch (packet[uiRequestOffset.intentKind]) {
         case uiIntent.beginImage:
             sendPage()
             break
@@ -2794,7 +2851,7 @@ Rectangle {
                     }
                     Action {
                         objectName: "demoToggle"
-                        visible: root.demoMode || (!root.busy && !root.confirming && root.bridgeTxState < 2)
+                        visible: root.demoMode || (!root.busy && !root.confirming && root.bridgeTxState < root.updateStateCode.armed)
                         enabled: root.demoMode || !root.settingsBusy
                         text: root.demoMode ? "Exit demo" : "Demo"
                         onClicked: root.demoMode ? root.exitDemo() : root.enterDemo()
@@ -2856,7 +2913,7 @@ Rectangle {
                 Copy {
                     objectName: "selectionStatus"
                     Layout.fillWidth: true
-                    visible: !root.demoMode && !root.busy && root.bridgeTxState < 2
+                    visible: !root.demoMode && !root.busy && root.bridgeTxState < root.updateStateCode.armed
                              && !(root.writeConfirmed && root.hasSelection && !root.confirming)
                              && (root.confirming || !!root.fileError || !!root.image || root.writeConfirmed)
                     color: root.fileError ? root.warning : root.writeConfirmed ? root.good : root.secondary
@@ -2902,7 +2959,7 @@ Rectangle {
                     }
                 }
                 RowLayout {
-                    visible: !root.demoMode && !root.busy && root.bridgeTxState < 2
+                    visible: !root.demoMode && !root.busy && root.bridgeTxState < root.updateStateCode.armed
                     Layout.fillWidth: true
                     spacing: 8
                     Action {
@@ -2951,7 +3008,8 @@ Rectangle {
                 }
                 ColumnLayout {
                     objectName: "settingsPanel"
-                    visible: root.demoMode || (!root.busy && !root.confirming && root.bridgeTxState < 2
+                    visible: root.demoMode || (!root.busy && !root.confirming
+                        && root.bridgeTxState < root.updateStateCode.armed
                              && !root.showInstallHint)
                     Layout.fillWidth: true
                     spacing: 0
@@ -3022,14 +3080,14 @@ Rectangle {
                                     objectName: "toggleLights"
                                     text: "Lights"
                                     on: root.settingsHeadlightsOn
-                                    onClicked: root.settingsWrite(5, on ? 0 : 1)
+                                    onClicked: root.settingsWrite(root.settingsOpCode.setLights, on ? 0 : 1)
                                 }
                                 Rectangle { implicitWidth: 1; implicitHeight: 24; color: root.line }
                                 SwitchRow {
                                     objectName: "toggleSound"
                                     text: "Sound"
                                     on: root.settingsSoundOn
-                                    onClicked: root.settingsWrite(6, on ? 0 : 1)
+                                    onClicked: root.settingsWrite(root.settingsOpCode.setSound, on ? 0 : 1)
                                 }
                             }
                             Rule {}
@@ -3037,7 +3095,7 @@ Rectangle {
                                 title: "Brightness"
                                 options: root.brightnessLevels
                                 current: root.displayHeadlightPct
-                                operation: 1
+                                operation: root.settingsOpCode.setBrightness
                             }
                             Rule {}
                             NavRow {
@@ -3073,14 +3131,14 @@ Rectangle {
                                 options: root.dutyStops
                                 current: root.displayDutyPct
                                 active: root.settingsDutyAlertsOn
-                                operation: 3
+                                operation: root.settingsOpCode.setDutyAlarm
                             }
                             Rule {}
                             SwitchRow {
                                 objectName: "toggleIdle"
                                 text: "Idle shutoff"
                                 on: root.settingsIdleOn
-                                onClicked: root.settingsWrite(4, on ? 0 : 1)
+                                onClicked: root.settingsWrite(root.settingsOpCode.setIdleTimeout, on ? 0 : 1)
                             }
                         }
                     }
