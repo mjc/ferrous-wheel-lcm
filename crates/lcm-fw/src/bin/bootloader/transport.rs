@@ -1,5 +1,8 @@
 //! Bounded UART page requests and installation confirmations.
-use super::{frame::RxFrame, nonzero_u32};
+use super::{
+    frame::{PageHeader, RxFrame},
+    nonzero_u32,
+};
 use hk32f030m::hal::{
     flash::FlashPage,
     time::MillisecondTick,
@@ -89,6 +92,7 @@ fn exchange_wire(
         return Outcome::Exhausted;
     };
     *remaining = rem;
+    let page = PageHeader::new(page);
     let request_bytes = frame.prepare_request(page, version);
 
     // Bound the RX drain so a permanently faulted RX line cannot hang bootloader.
@@ -107,8 +111,7 @@ fn exchange_wire(
         }
     }
 
-    // Only confirmations use a page with the high bit set.
-    let confirm = (u32::from(page) << 24).cast_signed() < 0;
+    let confirm = page.is_confirmation();
     let mut rx_timeout = if confirm {
         CONFIRM_GAP_TICKS
     } else {

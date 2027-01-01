@@ -1,38 +1,64 @@
 //! Aligned UART frame storage shared by the installer and transport.
 use hk32f030m::{PAGE_SIZE, hal::flash::FlashPage};
 use lcm_protocol::update::{FRAME_PREFIX, REQUEST_LEN, RESPONSE_LEN};
-use vesc_protocol::crc16_update;
+use vesc_protocol::{SHORT_FRAME_OVERHEAD, crc16_update};
 
-const HEADER_WORD_1_OFFSET: usize = 4;
-const HEADER_WORD_2_OFFSET: usize = 8;
-const ECHOED_VERSION_OFFSET: usize = 12;
+const WIRE_OFFSET: usize = 3;
 const DATA_OFFSET: usize = 13;
 const REQUEST_CHECKSUM_OFFSET: usize = 13;
 const REQUEST_END_OFFSET: usize = 15;
 const RESPONSE_CRC_END: usize = RESPONSE_LEN - 1;
 
-const HEADER_WORD_1_TX: u32 =
-    u32::from_le_bytes([11, FRAME_PREFIX[0], FRAME_PREFIX[1], FRAME_PREFIX[2]]);
-// RX header byte 1 is 139 instead of TX byte 11; 139 - 11 == 128.
-const HEADER_WORD_1_RX_DELTA: u32 = 139 - 11;
-const HEADER_WORD_2_PREFIX: u32 = u32::from_le_bytes([FRAME_PREFIX[3], FRAME_PREFIX[4], 0, 0]);
+const fn first_header_word(frame_len: usize) -> u32 {
+    let payload_len = frame_len - SHORT_FRAME_OVERHEAD;
+    assert!(payload_len < 256);
+    u32::from_le_bytes([
+        payload_len.to_le_bytes()[0],
+        FRAME_PREFIX[0],
+        FRAME_PREFIX[1],
+        FRAME_PREFIX[2],
+    ])
+}
+
+/// The aligned wire word containing the requested page.
+#[derive(Clone, Copy)]
+pub(super) struct PageHeader(u32);
+
+impl PageHeader {
+    #[inline(always)]
+    pub(super) const fn new(page: u8) -> Self {
+        Self(u32::from_le_bytes([
+            FRAME_PREFIX[3],
+            FRAME_PREFIX[4],
+            0,
+            page,
+        ]))
+    }
+
+    #[inline(always)]
+    pub(super) const fn is_confirmation(self) -> bool {
+        // The page occupies the high byte, and only confirmations set its top bit.
+        const CONFIRMATION_BIT: u32 = u32::from_le_bytes([0, 0, 0, 0x80]);
+        self.0 & CONFIRMATION_BIT != 0
+    }
+}
 
 const _: () = {
     assert!(REQUEST_CHECKSUM_OFFSET + 2 == REQUEST_END_OFFSET);
     assert!(REQUEST_END_OFFSET + 1 == REQUEST_LEN);
     assert!(RESPONSE_CRC_END + 1 == RESPONSE_LEN);
-    assert!(HEADER_WORD_1_OFFSET.is_multiple_of(4));
-    assert!(HEADER_WORD_2_OFFSET.is_multiple_of(4));
-    assert!(ECHOED_VERSION_OFFSET.is_multiple_of(4));
 };
 
-/// `buf[1..5]` is at offset 4, `buf[5..9]` is at offset 8, `buf[9..13]` (`echoed_version`)
-/// is at offset 12, and `buf[13..141]` (`data`) is at offset 16, so all header words
-/// and page data are 4-byte aligned on Cortex-M0 (eliminating `__aeabi_uread4`).
-#[repr(C, align(4))]
+/// The wire frame starts in the last byte of `start`; the header words
+/// and payload that follow are naturally aligned for Cortex-M0.
+#[repr(C)]
 pub(super) struct RxFrame {
-    _pad: [u8; 3],
-    buf: [u8; RESPONSE_LEN],
+    start: [u8; 4],
+    prefix: u32,
+    page_header: u32,
+    version: u32,
+    data: FlashPage,
+    trailer: [u8; 4],
 }
 
 /// Two frames in SRAM: `rx1` (at offset 0 for immediate word loads) starts all `0xff`
@@ -47,37 +73,39 @@ pub(super) struct WorkBuf {
 const WORK_WORDS: usize = core::mem::size_of::<WorkBuf>() / 4;
 
 const _: () = {
-    assert!(DATA_OFFSET + PAGE_SIZE <= RESPONSE_LEN);
-    assert!(core::mem::size_of::<WorkBuf>().is_multiple_of(4));
-    assert!(core::mem::offset_of!(RxFrame, buf) == 3);
-    assert!((core::mem::offset_of!(RxFrame, buf) + 1) == HEADER_WORD_1_OFFSET);
-    assert!((core::mem::offset_of!(RxFrame, buf) + 5) == HEADER_WORD_2_OFFSET);
-    assert!((core::mem::offset_of!(RxFrame, buf) + 9) == ECHOED_VERSION_OFFSET);
-    assert!((core::mem::offset_of!(RxFrame, buf) + DATA_OFFSET) == 16);
+    use core::mem::{offset_of, size_of};
+
+    assert!(offset_of!(RxFrame, prefix) == WIRE_OFFSET + 1);
+    assert!(offset_of!(RxFrame, page_header) == WIRE_OFFSET + 5);
+    assert!(offset_of!(RxFrame, version) == WIRE_OFFSET + 9);
+    assert!(offset_of!(RxFrame, data) == WIRE_OFFSET + DATA_OFFSET);
+    assert!(offset_of!(RxFrame, trailer) == WIRE_OFFSET + DATA_OFFSET + PAGE_SIZE);
+    assert!(WIRE_OFFSET + RESPONSE_LEN <= size_of::<RxFrame>());
+    assert!(size_of::<RxFrame>() == offset_of!(RxFrame, trailer) + size_of::<[u8; 4]>());
+    assert!(size_of::<WorkBuf>().is_multiple_of(4));
 };
 
 impl RxFrame {
     /// Build the complete request in the receive buffer and return its wire bytes.
     #[inline(always)]
-    pub(super) fn prepare_request(&mut self, page: u8, version: u32) -> &[u8] {
-        self.buf[0] = 2;
-        self.write_word::<HEADER_WORD_1_OFFSET>(HEADER_WORD_1_TX);
-        let header_word_2 = HEADER_WORD_2_PREFIX | (u32::from(page) << 24);
-        self.write_word::<HEADER_WORD_2_OFFSET>(header_word_2);
-        self.write_word::<ECHOED_VERSION_OFFSET>(version);
+    pub(super) fn prepare_request(&mut self, page: PageHeader, version: u32) -> &[u8] {
+        self.start[WIRE_OFFSET] = 2;
+        self.prefix = const { first_header_word(REQUEST_LEN) };
+        self.page_header = page.0;
+        self.version = version;
 
-        let checksum = crc16_update(0, &self.buf[2..REQUEST_CHECKSUM_OFFSET]);
-        self.buf[REQUEST_CHECKSUM_OFFSET..REQUEST_END_OFFSET]
-            .copy_from_slice(&checksum.to_be_bytes());
-        self.buf[REQUEST_END_OFFSET] = 3;
+        let wire = self.wire_mut();
+        let checksum = crc16_update(0, &wire[2..REQUEST_CHECKSUM_OFFSET]);
+        wire[REQUEST_CHECKSUM_OFFSET..REQUEST_END_OFFSET].copy_from_slice(&checksum.to_be_bytes());
+        wire[REQUEST_END_OFFSET] = 3;
 
-        &self.buf[..REQUEST_LEN]
+        &wire[..REQUEST_LEN]
     }
 
     /// Add a byte to the response, resynchronizing at the frame start marker.
     #[inline(always)]
     pub(super) fn push_response_byte(&mut self, used: usize, byte: u8) -> usize {
-        self.buf[used] = byte;
+        self.wire_mut()[used] = byte;
         if used != 0 || byte == 2 {
             used + 1
         } else {
@@ -87,79 +115,54 @@ impl RxFrame {
 
     /// Check the echoed request headers, frame terminator and response CRC.
     #[inline(always)]
-    pub(super) fn has_valid_response(&self, page: u8) -> bool {
-        let header_word_2 = HEADER_WORD_2_PREFIX | (u32::from(page) << 24);
-        self.read_word::<HEADER_WORD_1_OFFSET>() == HEADER_WORD_1_TX + HEADER_WORD_1_RX_DELTA
-            && self.read_word::<HEADER_WORD_2_OFFSET>() == header_word_2
-            && self.buf[RESPONSE_LEN - 1] == 3
-            && crc16_update(0, &self.buf[2..RESPONSE_CRC_END]) == 0
+    pub(super) fn has_valid_response(&self, page: PageHeader) -> bool {
+        let wire = self.wire();
+        self.prefix == const { first_header_word(RESPONSE_LEN) }
+            && self.page_header == page.0
+            && wire[RESPONSE_LEN - 1] == 3
+            && crc16_update(0, &wire[2..RESPONSE_CRC_END]) == 0
     }
 
     #[inline(always)]
     pub(super) fn echoed_version(&self) -> u32 {
-        self.read_word::<ECHOED_VERSION_OFFSET>()
+        self.version
     }
 
     #[inline(always)]
     pub(super) fn data(&self) -> &FlashPage {
+        &self.data
+    }
+
+    #[inline(always)]
+    fn wire(&self) -> &[u8; RESPONSE_LEN] {
         #[expect(
             unsafe_code,
             clippy::multiple_unsafe_ops_per_block,
-            reason = "4-byte aligned FlashPage view of RxFrame data"
+            reason = "byte view of the checked frame layout"
         )]
-        // SAFETY: `offset_of!(RxFrame, buf) + DATA_OFFSET == 16` is 4-byte aligned and
-        // `DATA_OFFSET + PAGE_SIZE == 141 <= RESPONSE_LEN`.
+        // SAFETY: layout assertions bound the wire bytes to initialized, padding-free storage.
         unsafe {
-            &*self.buf.as_ptr().add(DATA_OFFSET).cast::<FlashPage>()
+            &*core::ptr::from_ref(self)
+                .cast::<u8>()
+                .add(WIRE_OFFSET)
+                .cast()
         }
     }
 
     #[inline(always)]
-    fn read_word<const BYTE_OFF: usize>(&self) -> u32 {
-        const {
-            assert!(BYTE_OFF.is_multiple_of(4));
-            assert!(
-                BYTE_OFF >= 4 && BYTE_OFF + 4 <= core::mem::offset_of!(Self, buf) + RESPONSE_LEN
-            );
-        }
+    fn wire_mut(&mut self) -> &mut [u8; RESPONSE_LEN] {
         #[expect(
             unsafe_code,
             clippy::multiple_unsafe_ops_per_block,
-            reason = "aligned word load inside RxFrame"
+            reason = "exclusive byte view of the checked frame layout"
         )]
-        // SAFETY: `BYTE_OFF` is 4-byte aligned and within `Self`.
+        // SAFETY: the layout bounds the wire bytes within self. All bit patterns are
+        // valid for the header words, page and byte arrays, and the borrow is exclusive.
         unsafe {
-            core::ptr::read(
-                core::ptr::from_ref(self)
-                    .cast::<u8>()
-                    .add(BYTE_OFF)
-                    .cast::<u32>(),
-            )
-        }
-    }
-
-    #[inline(always)]
-    fn write_word<const BYTE_OFF: usize>(&mut self, val: u32) {
-        const {
-            assert!(BYTE_OFF.is_multiple_of(4));
-            assert!(
-                BYTE_OFF >= 4 && BYTE_OFF + 4 <= core::mem::offset_of!(Self, buf) + RESPONSE_LEN
-            );
-        }
-        #[expect(
-            unsafe_code,
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "aligned word store inside RxFrame"
-        )]
-        // SAFETY: `BYTE_OFF` is 4-byte aligned and within `Self`.
-        unsafe {
-            core::ptr::write(
-                core::ptr::from_mut(self)
-                    .cast::<u8>()
-                    .add(BYTE_OFF)
-                    .cast::<u32>(),
-                val,
-            )
+            &mut *core::ptr::from_mut(self)
+                .cast::<u8>()
+                .add(WIRE_OFFSET)
+                .cast()
         }
     }
 }

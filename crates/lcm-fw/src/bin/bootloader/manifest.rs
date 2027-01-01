@@ -23,23 +23,11 @@ const _: () = {
 #[inline(always)]
 fn read_u32_le<const N: usize, const OFFSET: usize>(bytes: &[u8; N]) -> u32 {
     const {
-        assert!(OFFSET + 4 <= N);
+        assert!(OFFSET.is_multiple_of(size_of::<u32>()));
+        assert!(OFFSET + size_of::<u32>() <= N);
     }
-    #[expect(
-        clippy::unreachable,
-        reason = "const assert guarantees OFFSET + 4 <= N"
-    )]
-    let Some((_, rest)) = bytes.split_first_chunk::<OFFSET>() else {
-        unreachable!()
-    };
-    #[expect(
-        clippy::unreachable,
-        reason = "const assert guarantees OFFSET + 4 <= N"
-    )]
-    let Some((word, _)) = rest.split_first_chunk::<4>() else {
-        unreachable!()
-    };
-    u32::from_le_bytes(*word)
+    let (words, _) = bytes.as_chunks::<{ size_of::<u32>() }>();
+    u32::from_le_bytes(words[OFFSET / size_of::<u32>()])
 }
 
 const MAGIC_LO: u32 = u32::from_le_bytes([
