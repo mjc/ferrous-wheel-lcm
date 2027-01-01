@@ -166,8 +166,27 @@ fn build_custom_app_and_update_bundle_are_offline_validated_and_never_overwrite(
         ])
     };
     dispatch(build_args()?.command)?;
-    let expected = crate::firmware::update::package_app(ImageVersion::try_new(7).unwrap(), &app)?;
-    assert_eq!(fs::read(&export_path)?, expected);
+    let packaged = fs::read(&export_path)?;
+    assert_eq!(packaged.len(), lcm_protocol::update::APP_SLOT_SIZE);
+    assert_eq!(&packaged[..app.len()], app.as_slice());
+    assert!(packaged[app.len()..lcm_protocol::update::APP_BODY_SIZE]
+        .iter()
+        .all(|&byte| byte == 0xff));
+    let manifest = &packaged[lcm_protocol::update::APP_BODY_SIZE..];
+    assert_eq!(&manifest[..8], b"PVAPP004");
+    assert_eq!(
+        u32::from_le_bytes(manifest[8..12].try_into().unwrap()),
+        lcm_protocol::update::APP_BASE
+    );
+    assert_eq!(u32::from_le_bytes(manifest[12..16].try_into().unwrap()), 7);
+    assert_eq!(
+        u32::from_le_bytes(manifest[16..20].try_into().unwrap()),
+        u32::try_from(app.len()).unwrap()
+    );
+    assert_eq!(
+        u32::from_le_bytes(manifest[20..24].try_into().unwrap()),
+        lcm_protocol::update::APP_BASE + lcm_protocol::update::APP_CODE_OFFSET as u32 + 1
+    );
     assert!(dispatch(build_args()?.command).is_err());
 
     let bundle_path = dir.path().join("first-install.bin");
