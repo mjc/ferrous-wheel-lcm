@@ -262,6 +262,7 @@ proptest! {
             | if menu_marker { LIGHT_MENU_MARKER } else { 0 };
         let dt_ms = 20u16;
         lighting.render_pixels(
+            &crate::uart::UartIdle::simulated(),
             &mut p,
             &LightingInput {
                 telemetry: has_telemetry.then_some(&t.display_sample()),

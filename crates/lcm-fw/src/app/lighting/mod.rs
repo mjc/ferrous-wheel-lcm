@@ -17,7 +17,8 @@ use lcm_core::{
     prefs::Preferences,
 };
 
-use super::{Platform, charge::ChargeState};
+use super::{Platform, PollKind, charge::ChargeState};
+use crate::uart::UartIdle;
 use crate::{menu::SettingSlot, power::IdleMode};
 
 /// Headlight slew step per 20 ms tick (`2% / 20 ms` ≈ `100 %/s`).
@@ -224,6 +225,7 @@ impl Lighting {
     #[inline(never)]
     pub(super) fn render_pixels<P: Platform>(
         &mut self,
+        _idle: &UartIdle<'_, PollKind>,
         platform: &mut P,
         input: &LightingInput<'_>,
     ) {

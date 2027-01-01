@@ -629,8 +629,7 @@ impl App {
             }
         }
 
-        let idle_now = uart_idle.is_some();
-        let do_pixels = self.ws_div.tick_when(idle_now);
+        let do_pixels = self.ws_div.tick_when(uart_idle.is_some());
         let advance_anim = do_pixels && self.anim_div.tick();
         if advance_anim && self.phase_div.tick() {
             self.phase = self.phase.wrapping_add(1);
@@ -652,11 +651,13 @@ impl App {
             if do_headlights {
                 self.lighting.update_headlights(platform, &light_in);
             }
-            if do_pixels {
-                self.lighting.render_pixels(platform, &light_in);
+            if do_pixels && let Some(idle) = uart_idle.as_ref() {
+                self.lighting.render_pixels(idle, platform, &light_in);
             }
         }
-        if idle_now && self.store.flush_debounced(platform) {
+        if let Some(idle) = uart_idle
+            && self.store.flush_debounced(&idle, platform)
+        {
             self.pending_tone = Some(ToneId::Nack);
         }
 

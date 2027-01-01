@@ -105,6 +105,28 @@ fn refloat_reply_survives_adc_deadline_in_every_pixel_phase() {
 }
 
 #[test]
+fn due_pixels_and_debounced_save_share_the_first_idle_window() {
+    let mut board = Mock::default();
+    let mut app = App::new(&mut board);
+    app.store.mark_dirty();
+    app.store
+        .tick_debounce_20ms(super::super::eeprom_prefs::EEPROM_DEBOUNCE_20MS);
+    for _ in 0..10 {
+        assert_eq!(app.tick_1ms(&mut board, None), AppAction::Continue);
+    }
+    assert!(board.writes.is_empty());
+    assert_eq!(board.pixel_writes, 0);
+    let mut uart = UartSession::<PollKind>::new();
+    assert_eq!(
+        app.tick_1ms(&mut board, uart.idle_window()),
+        AppAction::Continue
+    );
+    assert_eq!(board.pixel_writes, 1);
+    assert_eq!(board.writes.len(), 2);
+    assert!(!app.store.is_dirty());
+}
+
+#[test]
 fn pending_scan_resumes_on_timeout_even_across_clock_wrap() {
     let mut wire = Wire {
         pending: &[],

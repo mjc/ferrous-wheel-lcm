@@ -400,7 +400,7 @@ proptest! {
                     } else {
                         None
                     };
-                    let failed_now = store.flush_debounced(&mut board);
+                    let failed_now = store.flush_debounced(&crate::uart::UartIdle::simulated(), &mut board);
                     if model_debounce > 0 {
                         prop_assert!(!failed_now);
                         prop_assert!(board.writes.is_empty());

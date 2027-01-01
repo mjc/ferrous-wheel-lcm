@@ -3,7 +3,8 @@
 use hk32f030m::EepromRegion;
 use lcm_core::prefs::{PREFS_BYTES, Preferences};
 
-use super::Platform;
+use super::{Platform, PollKind};
+use crate::uart::UartIdle;
 
 pub(super) const MAX_WRITE_ATTEMPTS: u8 = 3;
 /// Debounce delay in 20 ms ticks (`100 * 20 ms = 2,000 ms`) before flushing edits.
@@ -106,7 +107,11 @@ impl PrefsStore {
     ///
     /// Returns `true` when the final retry just failed.
     #[inline(always)]
-    pub(super) fn flush_debounced(&mut self, platform: &mut impl Platform) -> bool {
+    pub(super) fn flush_debounced(
+        &mut self,
+        _idle: &UartIdle<'_, PollKind>,
+        platform: &mut impl Platform,
+    ) -> bool {
         if self.debounce_20ms == 0 {
             self.flush(platform)
         } else {
