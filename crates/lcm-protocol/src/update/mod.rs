@@ -16,6 +16,11 @@ mod manifest;
 mod tests;
 mod transfer;
 
+/// Numeric image ID used for the current named firmware release.
+pub const V0_0_2_IMAGE_ID: u32 = 2;
+/// Human-readable tag used in packaged filenames for [`V0_0_2_IMAGE_ID`].
+pub const V0_0_2_IMAGE_TAG: &str = "v0.0.2";
+
 pub use crate::ImageVersion;
 pub use bootloader::{
     BL_FNV_LEN, BL_FNV_OFFSET, BL_MIN_LEN, BL_VERSION_CURRENT, BlHeader, FNV1A_OFFSET_BASIS,

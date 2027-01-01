@@ -73,6 +73,21 @@ impl Effect {
     /// Number of stable effect identifiers (21 legacy IDs + 4 originals).
     pub const COUNT: u8 = 25;
 
+    /// Effect-ID mask for animations affected by a hue preview.
+    pub const HUE_PREVIEW_MASK: u32 = {
+        let mut mask = 0;
+        let mut id = 0;
+        while id < Self::COUNT {
+            if let Some(effect) = Self::from_wire_id(id)
+                && effect.accepts_hue_preview()
+            {
+                mask |= 1u32 << id;
+            }
+            id += 1;
+        }
+        mask
+    };
+
     /// Legacy wire IDs retired from pad/menu cycling while remaining valid in
     /// saved preferences (`KnightRider`, `Rainbow`, `Implode`, `Police`,
     /// `RainbowScan`, `RainbowMirror`, `Scroll120`, `ComplementaryWave`).
@@ -143,6 +158,38 @@ impl Effect {
         }
     }
 
+    /// Return whether a hue preview affects this effect's rendered colors.
+    #[must_use]
+    pub const fn accepts_hue_preview(self) -> bool {
+        match self {
+            Self::Solid
+            | Self::KnightRider
+            | Self::Breathe
+            | Self::Expand
+            | Self::Implode
+            | Self::Sparkle
+            | Self::Comet
+            | Self::Wave
+            | Self::Classic
+            | Self::RainbowScan
+            | Self::ComplementaryWave
+            | Self::PersonalScan => true,
+            Self::Off
+            | Self::Battery
+            | Self::Fire
+            | Self::Rainbow
+            | Self::Police
+            | Self::RainbowMirror
+            | Self::RainbowBar
+            | Self::TheFuzz
+            | Self::Scroll120
+            | Self::Temper
+            | Self::Interference
+            | Self::EddyCurrent
+            | Self::Weld => false,
+        }
+    }
+
     /// Return the phase increment for an original time-based effect.
     #[must_use]
     pub const fn original_speed(self) -> Option<u8> {
@@ -199,6 +246,23 @@ impl Effect {
     #[must_use]
     pub const fn prev(self) -> Self {
         self.step(false)
+    }
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::Effect;
+
+    #[test]
+    fn hue_preview_mask_matches_effect_definitions() {
+        for id in 0..Effect::COUNT {
+            let effect = Effect::from_wire_id(id).expect("all effect IDs are defined");
+            assert_eq!(
+                Effect::HUE_PREVIEW_MASK & (1u32 << id) != 0,
+                effect.accepts_hue_preview(),
+                "hue preview mask differs for {effect:?}"
+            );
+        }
     }
 }
 

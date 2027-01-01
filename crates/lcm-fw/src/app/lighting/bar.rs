@@ -166,21 +166,8 @@ impl Lighting {
                         AnimSlot::Ride
                     };
                     let mut selected = input.prefs.animation(slot);
-                    // Effects that read `personal_color_hue` (bits 1,3,6,7,8,9,10,12,13,14,19,20).
-                    const HUE_EFFECTS_MASK: u32 = (1 << 1)
-                        | (1 << 3)
-                        | (1 << 6)
-                        | (1 << 7)
-                        | (1 << 8)
-                        | (1 << 9)
-                        | (1 << 10)
-                        | (1 << 12)
-                        | (1 << 13)
-                        | (1 << 14)
-                        | (1 << 19)
-                        | (1 << 20);
                     if self.preview_hue.is_some() {
-                        if (HUE_EFFECTS_MASK >> selected.id()) & 1 == 0 {
+                        if (Effect::HUE_PREVIEW_MASK >> selected.id()) & 1 == 0 {
                             selected = Effect::Solid;
                         }
                     } else {

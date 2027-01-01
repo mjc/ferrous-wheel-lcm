@@ -3,13 +3,14 @@
 
 #![deny(warnings, clippy::pedantic)]
 
+use lcm_protocol::update::{
+    APP_BODY_SIZE, APP_MARKER, APP_MARKER_LEN, APP_SLOT_SIZE, V0_0_2_IMAGE_TAG,
+};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const APP_SLOT_SIZE: usize = 14_336;
-const MANIFEST_OFFSET: usize = 14_208;
-const APP_MARKER: &[u8; 8] = b"PVAPP004";
+const MANIFEST_OFFSET: usize = APP_BODY_SIZE;
 
 fn resolve_embedded_app_path() -> Option<PathBuf> {
     if let Some(raw) = env::var_os("LCM_EMBED_APP")
@@ -31,7 +32,11 @@ fn resolve_embedded_app_path() -> Option<PathBuf> {
                 }
             },
         );
-        return Some(target_dir.join("thumbv6m-none-eabi/release/lcm-app-v0.0.2.lcm"));
+        return Some(
+            target_dir
+                .join("thumbv6m-none-eabi/release")
+                .join(format!("lcm-app-{V0_0_2_IMAGE_TAG}.lcm")),
+        );
     }
     None
 }
@@ -55,15 +60,15 @@ fn validate_lcm_file(path: &PathBuf) {
         bytes.len()
     );
     assert_eq!(
-        &bytes[..8],
+        &bytes[..APP_MARKER_LEN],
         APP_MARKER,
-        "embedded LCM image {} is missing PVAPP004 body marker",
+        "embedded LCM image {} is missing body marker",
         path.display()
     );
     assert_eq!(
-        &bytes[MANIFEST_OFFSET..MANIFEST_OFFSET + 8],
+        &bytes[MANIFEST_OFFSET..MANIFEST_OFFSET + APP_MARKER_LEN],
         APP_MARKER,
-        "embedded LCM image {} is missing PVAPP004 manifest marker",
+        "embedded LCM image {} is missing manifest marker",
         path.display()
     );
     let version = u32::from_le_bytes([
