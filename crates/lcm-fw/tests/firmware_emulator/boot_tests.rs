@@ -751,8 +751,8 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
         bins.bootloader.as_slice()
     );
     assert_eq!(
-        verify_app(migrated.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
-        None,
+        &migrated.flash[FLASH_SIZE - PAGE_SIZE..],
+        &[0xff; PAGE_SIZE],
         "page 127 manifest must be erased after migration"
     );
 
@@ -806,10 +806,9 @@ fn unicorn_legacy_shim_migrator_stops_after_retries_when_page_never_verifies() {
         failed.power_latched,
         "PA2 should remain latched until watchdog reset"
     );
-    let manifest_start = usize::from(MANIFEST_PAGE_INDEX) * PAGE_SIZE;
     assert_eq!(
-        &failed.flash[manifest_start..manifest_start + PAGE_SIZE],
-        &[0xa5; PAGE_SIZE],
+        &failed.flash[FLASH_SIZE - PAGE_SIZE..],
+        &[LEGACY_MANIFEST_FILL; PAGE_SIZE],
         "failed migration must not erase its PVAPP003 manifest"
     );
 }
