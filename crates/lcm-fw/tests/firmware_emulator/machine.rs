@@ -80,6 +80,7 @@ impl EmuConfig {
             allow_slot_b_standalone: false,
             writable_flash_range: APP_ROM..ROM + FLASH_SIZE as u64,
             cut: None,
+            always_fail_flash_page: None,
             app_reply_delay_ms: 0,
             ride: None,
             stream: None,
