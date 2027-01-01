@@ -97,6 +97,16 @@ pub struct UpdateSnapshot {
     pub(crate) confirm_version: u32,
 }
 
+impl UpdateSnapshot {
+    fn for_ui_session(mut self, phase: UiUpdatePhase) -> Self {
+        if phase == UiUpdatePhase::Idle && matches!(self.state, OtaState::Done | OtaState::Error) {
+            self.state = OtaState::Idle;
+            self.pages_sent = 0;
+        }
+        self
+    }
+}
+
 /// Compact state returned to the current QML UI session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiSnapshot<'a> {
@@ -402,7 +412,9 @@ impl BridgeState {
         }
         Some(UiSnapshot {
             update_phase: self.ui.update_phase(),
-            update: self.update_snapshot(),
+            update: self
+                .update_snapshot()
+                .for_ui_session(self.ui.update_phase()),
             target_version: self.ui.target_version(),
             upload_page: self.ui.upload_page(),
             flags: UiSnapshotFlags::from_bits(

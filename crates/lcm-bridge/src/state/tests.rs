@@ -63,6 +63,31 @@ fn ui_snapshot_encodes_rust_update_error_in_reserved_poll_flag_bits() {
 }
 
 #[test]
+fn idle_ui_session_hides_previous_terminal_update_state() {
+    for state in [OtaState::Done, OtaState::Error] {
+        let update = UpdateSnapshot {
+            state,
+            pages_sent: 112,
+            req_page: 0,
+            req_version: 2,
+            confirm_version: 2,
+        };
+        let idle = update.for_ui_session(UiUpdatePhase::Idle);
+        assert_eq!(idle.state, OtaState::Idle);
+        assert_eq!(idle.pages_sent, 0);
+        assert_eq!(update.for_ui_session(UiUpdatePhase::Error), update);
+    }
+    let active = UpdateSnapshot {
+        state: OtaState::Sending,
+        pages_sent: 42,
+        req_page: 42,
+        req_version: 2,
+        confirm_version: 0,
+    };
+    assert_eq!(active.for_ui_session(UiUpdatePhase::Idle), active);
+}
+
+#[test]
 fn init_in_place_matches_new() {
     let pinned = std::boxed::Box::pin_with(BridgeState::init_in_place()).unwrap();
     let fresh = BridgeState::new();
