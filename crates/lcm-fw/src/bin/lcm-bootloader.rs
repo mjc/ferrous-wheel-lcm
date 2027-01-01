@@ -718,8 +718,8 @@ mod target {
                 return None;
             }
             #[expect(unsafe_code, reason = "both image CRC slices are non-empty")]
-            // SAFETY: fields is the fixed non-empty header and body has a validated image length.
-            let calc = unsafe { crc16(unsafe { crc16(0, fields) }, body) };
+            // SAFETY: `fields` is the fixed non-empty header and `body` has a validated image length.
+            let calc = unsafe { crc16(crc16(0, fields), body) };
             let (_, tail) = page.split_first_chunk::<CRC_OFFSET>()?;
             let (crc_bytes, _) = tail.split_first_chunk::<2>()?;
             if calc != u32::from(u16::from_be_bytes(*crc_bytes)) {
