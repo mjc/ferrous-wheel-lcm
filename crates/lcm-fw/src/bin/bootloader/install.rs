@@ -1,11 +1,13 @@
 //! Select a boot entry or install an update, committing the manifest last.
 use super::{
-    ResetFlags, button,
+    button,
     frame::{WorkBuf, init_work_ff},
-    led, manifest,
+    hardware::RecoveryIndicator,
+    manifest,
     transport::{Request, exchange},
 };
 use hk32f030m::hal::{
+    clock::ResetFlags,
     flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
     time::MillisecondTick,
     usart::Uart1Ready,
@@ -68,6 +70,7 @@ pub(super) fn maintenance(
     uart: &Uart1Ready,
     tick: &MillisecondTick,
     reset_flags: ResetFlags,
+    indicator: &RecoveryIndicator,
 ) -> Option<manifest::VerifiedEntry> {
     let mut poll_budget = if reset_flags.is_cold_boot() {
         0
@@ -75,7 +78,7 @@ pub(super) fn maintenance(
         RECOVERY_POLLS
     };
     if button::recovery_requested(tick) {
-        led(true);
+        indicator.set(true);
         button::wait_for_release(tick);
         poll_budget = MAINTENANCE_POLLS;
     }
@@ -98,7 +101,7 @@ pub(super) fn maintenance(
     } else if poll_budget == 0 {
         return fallback.boot();
     }
-    led(true);
+    indicator.set(true);
     // Only maintenance polls can need the flash writer.
     #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
     // SAFETY: this is the sole copy during reset, before any flash write.
