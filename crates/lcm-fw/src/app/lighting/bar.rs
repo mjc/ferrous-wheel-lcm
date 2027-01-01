@@ -166,6 +166,16 @@ impl Lighting {
                         AnimSlot::Ride
                     };
                     let selected = input.prefs.animation(slot);
+                    #[cfg(feature = "pixel-stream")]
+                    if !overlay_active
+                        && !has_preview
+                        && selected != Effect::Off
+                        && matches!(slot, AnimSlot::Idle | AnimSlot::Ride)
+                        && self.stream.active()
+                    {
+                        self.stream.paint(status_intensity, &mut self.pixels);
+                        return None;
+                    }
                     #[cfg(feature = "mercury")]
                     if riding
                         && !overlay_active

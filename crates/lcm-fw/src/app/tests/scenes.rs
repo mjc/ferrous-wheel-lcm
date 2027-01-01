@@ -641,3 +641,54 @@ proptest! {
         }
     }
 }
+
+#[cfg(feature = "pixel-stream")]
+mod pixel_stream {
+    use super::*;
+
+    fn packet(seq: u8, pixels: [u8; 30]) -> Vec<u8> {
+        let mut body = Vec::from(&riding_frame(35)[2..14]);
+        body.extend([100, 100, 100, b'R', b'G', b'B', 1, seq]);
+        body.extend(pixels);
+        seal(&body)
+    }
+
+    fn seal(body: &[u8]) -> Vec<u8> {
+        let mut out = std::vec![0; body.len()+5];
+        out[2..2 + body.len()].copy_from_slice(body);
+        assert!(seal_short_frame(&mut out));
+        out
+    }
+
+    fn render(app: &mut App, p: &mut Mock, ticks: usize) {
+        for _ in 0..ticks {
+            assert_eq!(
+                app.tick_1ms(p, Some(crate::uart::UartIdle::simulated())),
+                AppAction::Continue
+            );
+        }
+    }
+
+    #[test]
+    fn arbitrary_rgb_expires_even_when_a_frozen_controller_keeps_replying() {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+        let rgb = core::array::from_fn(|i| (i * 7 + 1) as u8);
+        let frame = packet(255, rgb);
+        for n in 0..4 {
+            let kind = app.next_poll_request().kind();
+            app.observe_frame(kind, Some(&frame), &mut p);
+            render(&mut app, &mut p, 41);
+            assert_eq!(p.pixels.as_flattened() == rgb, n < 2);
+        }
+        let kind = app.next_poll_request().kind();
+        app.observe_frame(kind, Some(&packet(0, [191; 30])), &mut p);
+        render(&mut app, &mut p, 4);
+        assert_eq!(p.pixels, [[191; 3]; 10]);
+        let kind = app.next_poll_request().kind();
+        app.observe_frame(kind, Some(&riding_frame(35)[..17]), &mut p);
+        render(&mut app, &mut p, 4);
+        assert_ne!(p.pixels, [[191; 3]; 10]);
+    }
+}

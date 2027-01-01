@@ -28,6 +28,8 @@ pub enum Pc5Policy {
 
 pub const OFF_OBSERVATION_MS: u32 = 300;
 
+type StreamProducer = fn(u32) -> Option<Vec<u8>>;
+
 pub struct EmuConfig {
     pub(super) pc5_policy: Pc5Policy,
     pub(super) reset_csr: u32,
@@ -48,6 +50,7 @@ pub struct EmuConfig {
     pub(super) app_reply_delay_ms: u32,
     /// Enable riding replies and provide a fixed IMU delay (None drops replies).
     pub(super) ride: Option<RideProbe>,
+    pub(super) stream: Option<StreamProducer>,
     pub(super) stop_after_refloat_polls: Option<usize>,
     pub(super) inject_enter_ota_at_poll: Option<usize>,
     pub(super) adc_charge_raw: u16,
@@ -77,6 +80,7 @@ impl EmuConfig {
             cut: None,
             app_reply_delay_ms: 0,
             ride: None,
+            stream: None,
             stop_after_refloat_polls: Some(8),
             inject_enter_ota_at_poll: None,
             adc_charge_raw: 0,
@@ -117,6 +121,7 @@ pub struct RideTrace {
 
 struct EmuState<'a> {
     ride: Option<RideProbe>,
+    stream: Option<StreamProducer>,
     trace: RideTrace,
     imu_in_flight: bool,
     wrpr: u32,
@@ -445,6 +450,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         last_poll_ms: None,
         app_reply_delay_ms: cfg.app_reply_delay_ms,
         ride: cfg.ride,
+        stream: cfg.stream,
         trace: RideTrace::default(),
         imu_in_flight: false,
         poll_periods_ms: Vec::new(),
@@ -1645,6 +1651,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 // telemetry requests from the app, including during shutdown.
                 if frame == lcm_core::UniversalRequest::Refloat.frame()
                     || frame == lcm_core::UNIVERSAL_LCM_POLL_FRAME
+                    || frame == lcm_core::RGB_LCM_POLL_FRAME
                 {
                     if !in_app {
                         return fail_hook(
@@ -1672,8 +1679,14 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                                 .parked_polls
                                 .is_some_and(|(first, after_last)| (first..after_last).contains(&poll))
                         });
-                        let reply = refloat_reply(st.decivolts, riding);
-                        st.queue_rx_bytes(&reply);
+                        if let Some(produce) = st.stream {
+                            if let Some(reply) = produce(st.sim_ms - st.trace.refloat[0]) {
+                                st.queue_rx_bytes(&reply);
+                            }
+                        } else {
+                            let reply = refloat_reply(st.decivolts, riding);
+                            st.queue_rx_bytes(&reply);
+                        }
                     }
                     if st.stop_after_refloat_polls == Some(st.refloat_polls) {
                         st.stop_reason = Some(StopReason::RefloatPollsReached);

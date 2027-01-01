@@ -35,6 +35,7 @@ shim-migrator = []
 imu-probe = []
 # Ride-only prototype. Keeps the stored idle effect and the settings wire format.
 mercury = ["imu-probe"]
+pixel-stream = []
 emulator = ["dep:unicorn-engine"]
 
 [[bin]]

@@ -109,6 +109,9 @@ pub enum PollKind {
     Battery = 3,
     /// Out-of-band remote settings reply expecting a `cmd 51` telemetry response.
     SettingsReply = 4,
+    /// Supplemental Refloat reply used only for the status bar.
+    #[cfg(feature = "pixel-stream")]
+    Pixels = 5,
 }
 
 /// Compact outbound request selected by the adaptive scheduler.
@@ -139,6 +142,8 @@ impl PollRequest {
     #[must_use]
     pub const fn frame(self) -> &'static [u8] {
         match self {
+            #[cfg(feature = "pixel-stream")]
+            Self::Telemetry(UniversalRequest::IdentifyRefloat) => &lcm_core::RGB_LCM_POLL_FRAME,
             Self::Telemetry(request) => request.frame(),
             Self::Imu => &COMM_GET_IMU_DATA_FRAME,
             Self::Battery => &VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
@@ -150,6 +155,8 @@ impl PollRequest {
 #[derive(Clone, Copy)]
 pub(crate) enum Exchange {
     Poll(PollRequest),
+    #[cfg(all(feature = "pixel-stream", target_os = "none"))]
+    Pixels,
     SettingsReply,
 }
 
@@ -159,6 +166,8 @@ impl crate::uart::UartRequest for Exchange {
     fn frame(self) -> Option<&'static [u8]> {
         match self {
             Self::Poll(request) => Some(request.frame()),
+            #[cfg(all(feature = "pixel-stream", target_os = "none"))]
+            Self::Pixels => Some(UniversalRequest::Refloat.frame()),
             Self::SettingsReply => None,
         }
     }
@@ -166,6 +175,8 @@ impl crate::uart::UartRequest for Exchange {
     fn kind(self) -> PollKind {
         match self {
             Self::Poll(request) => request.kind(),
+            #[cfg(all(feature = "pixel-stream", target_os = "none"))]
+            Self::Pixels => PollKind::Pixels,
             Self::SettingsReply => PollKind::SettingsReply,
         }
     }
@@ -334,6 +345,11 @@ impl App {
         }
     }
 
+    #[cfg(all(feature = "pixel-stream", target_os = "none"))]
+    pub(crate) fn streaming(&self) -> bool {
+        self.lighting.stream.active() && self.store.prefs.enable_status_leds()
+    }
+
     /// A queued settings reply takes this slot without advancing the poll schedule.
     pub(crate) fn next_exchange(&mut self, frame: &mut [u8; lcm_core::MAX_FRAME]) -> Exchange {
         if let Some(reply) = frame.first_chunk_mut::<{ settings::RESPONSE_FRAME_LEN }>()
@@ -384,6 +400,15 @@ impl App {
         platform: &mut P,
         parse: impl FnOnce() -> Option<&'a [u8]>,
     ) -> AppAction {
+        #[cfg(feature = "pixel-stream")]
+        if kind == PollKind::Pixels {
+            let body = parse();
+            if body.is_some_and(is_external_shutdown_payload) {
+                self.bms.trigger_external_shutdown();
+            }
+            self.lighting.stream.observe(body);
+            return AppAction::Continue;
+        }
         if self.lighting.age_battery_poll() {
             self.charge.expire_full_soc();
         }
@@ -450,6 +475,8 @@ impl App {
     ) -> AppAction {
         let pressed = platform.button_pressed();
         let evidence = match kind {
+            #[cfg(feature = "pixel-stream")]
+            PollKind::Pixels => return AppAction::Continue,
             PollKind::Battery => {
                 if let Some(pct) = self.telemetry.observe_battery_poll(payload) {
                     self.lighting.observe_battery(pct);
@@ -479,6 +506,10 @@ impl App {
                 if !self.telemetry.is_riding() {
                     self.lighting.mercury.clear();
                 }
+                #[cfg(feature = "pixel-stream")]
+                self.lighting
+                    .stream
+                    .observe(payload.filter(|_| self.telemetry.is_fresh()));
                 if self.shutdown.update(pressed, ev) {
                     return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
                 }
@@ -526,6 +557,8 @@ impl App {
         uart_idle: Option<UartIdle<'_, PollKind>>,
     ) -> AppAction {
         platform.pet_watchdog();
+        #[cfg(feature = "pixel-stream")]
+        self.lighting.stream.elapse(1);
 
         let sample = self.button.sample_ms(platform.button_pressed());
         let input = self.telemetry.fresh_input();
@@ -631,6 +664,10 @@ impl App {
             return action;
         }
 
+        #[cfg(feature = "pixel-stream")]
+        self.lighting
+            .stream
+            .elapse(crate::power::IDLE_TICK_MS.to_le_bytes()[0]);
         let dt_ms = crate::power::IDLE_TICK_MS_U16;
         self.telemetry.tick_comm_ms(crate::power::IDLE_TICK_MS);
         let pressed = platform.button_pressed();

@@ -21,6 +21,8 @@ pub use vesc_units::CentiampCurrent;
 
 /// Unified Refloat identification poll frame used by universal LCM firmware.
 pub const UNIVERSAL_LCM_POLL_FRAME: [u8; 20] = encode_lcm_poll_frame::<20>(b"FWLCM_0_1_0\0");
+/// Advertise support for the version-one ten-pixel RGB relay during discovery.
+pub const RGB_LCM_POLL_FRAME: [u8; 25] = encode_lcm_poll_frame::<25>(b"FWLCM_0_1_0+RGB1\0");
 const REFLOAT_LCM_POLL_FRAME: [u8; 8] = encode_lcm_poll_frame::<8>(b"");
 
 /// ALCM compact `COMM_GET_VALUES_SETUP_SELECTIVE` bitmask (20-byte reply):
@@ -394,6 +396,21 @@ fn decode_values_selective_into(
 #[must_use]
 pub fn decode_values_selective_battery(body: &[u8]) -> Option<Option<Percent>> {
     decode_values_selective_into(body, None).map(decode_percent)
+}
+
+/// Validate a standalone pixel response without advancing the link state.
+/// The 15-byte Refloat header includes the three brightness percentages.
+/// A frame is the entire relay, never a prefix of some other command.
+#[must_use]
+pub fn decode_rgb_relay(body: &[u8]) -> Option<(u8, &[u8; 30])> {
+    let [b'R', b'G', b'B', 1, seq, rgb @ ..] = body.get(15..)? else {
+        return None;
+    };
+    let pixels = rgb.try_into().ok()?;
+    if decode_refloat_into(body, &mut None) != ReceiveStatus::Sample {
+        return None;
+    }
+    Some((*seq, pixels))
 }
 
 fn decode_refloat_into(body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {

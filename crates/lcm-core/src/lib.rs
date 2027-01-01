@@ -32,8 +32,8 @@ mod strategies;
 mod wire;
 pub use wire::{
     CentiampCurrent, Decivolts, DisplaySample, FootpadState, LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS,
-    LCM_COMMAND_ID, LcmBrightness, Link, Motion, Percent, ReceiveStatus, RefloatFlags,
-    RefloatState, Source, Telemetry, UNIVERSAL_LCM_POLL_FRAME, UniversalRequest,
-    VALUES_SETUP_SELECTIVE_MASK, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, crc,
+    LCM_COMMAND_ID, LcmBrightness, Link, Motion, Percent, RGB_LCM_POLL_FRAME, ReceiveStatus,
+    RefloatFlags, RefloatState, Source, Telemetry, UNIVERSAL_LCM_POLL_FRAME, UniversalRequest,
+    VALUES_SETUP_SELECTIVE_MASK, VALUES_SETUP_SELECTIVE_REQUEST_FRAME, crc, decode_rgb_relay,
     decode_values_selective_battery, is_external_shutdown_payload,
 };

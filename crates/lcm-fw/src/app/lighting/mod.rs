@@ -6,6 +6,8 @@ mod headlights;
 #[cfg(feature = "mercury")]
 mod mercury;
 mod overlays;
+#[cfg(feature = "pixel-stream")]
+mod stream;
 
 use lcm_core::{
     Display, DisplaySample, Headlight, Percent, Telemetry,
@@ -120,6 +122,8 @@ pub(super) struct Lighting {
     #[cfg(test)]
     fader_target: Headlight,
     pixels: [[u8; 3]; BAR_PIXELS],
+    #[cfg(feature = "pixel-stream")]
+    pub(super) stream: stream::PixelStream,
 }
 
 impl Lighting {
@@ -142,6 +146,8 @@ impl Lighting {
             #[cfg(test)]
             fader_target: Headlight::OFF,
             pixels: Default::default(),
+            #[cfg(feature = "pixel-stream")]
+            stream: stream::PixelStream::default(),
         }
     }
 

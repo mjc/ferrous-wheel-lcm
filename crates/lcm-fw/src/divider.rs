@@ -30,7 +30,10 @@ impl<const PERIOD: u8> Divider<PERIOD> {
     }
 
     /// Number of ticks after this one strictly before the next deadline.
-    #[cfg(all(target_os = "none", feature = "imu-probe"))]
+    #[cfg(all(
+        target_os = "none",
+        any(feature = "imu-probe", feature = "pixel-stream")
+    ))]
     pub(crate) const fn spare_ticks(&self) -> u8 {
         self.rem
     }

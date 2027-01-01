@@ -343,3 +343,103 @@ fn check_mercury_reminder(bins: &FirmwareBinaries, app: &[u8]) {
     assert!(gauge.windows(2).all(|w| w[1] - w[0] <= 12));
     assert!(res.trace.leds.last().unwrap() > &126_100);
 }
+
+#[cfg(feature = "pixel-stream")]
+#[test]
+#[ignore = "linked ARM Refloat RGB throughput experiment"]
+fn pixel_stream_30() {
+    let bins = build_firmware();
+    let root = target_root();
+    let cache =
+        target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref()).join("lcm-stream-emu-cache");
+    let feature = if cfg!(feature = "mercury") {
+        "mercury,pixel-stream"
+    } else {
+        "pixel-stream"
+    };
+    let app = fs::read(compile_one(
+        &root,
+        &cache,
+        "lcm-app",
+        &["--features", feature],
+        None,
+    ))
+    .unwrap();
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
+    let prefs = Preferences {
+        status_brightness: lcm_core::Percent::MAX,
+        animations: [Effect::Solid; 5],
+        ..Preferences::defaults()
+    };
+    for delay in [6, 10, 15] {
+        let mut cfg = EmuConfig {
+            ride: Some(RideProbe {
+                imu_ms: Some(4),
+                level_after_ms: None,
+                drop_fourth: false,
+                parked_polls: None,
+                missing_primary_poll: None,
+            }),
+            app_reply_delay_ms: delay,
+            stop_after_refloat_polls: Some(110),
+            max_insns: 200_000_000,
+            stream: Some(|ms| {
+                let frame = refloat_reply(800, true);
+                let mut body = frame[2..frame.len() - 3].to_vec();
+                let seq = (ms * 30 / 1000).to_le_bytes()[0];
+                body.extend([b'R', b'G', b'B', 1, seq]);
+                for i in 0..10 {
+                    body.extend([seq, 200 + i, 71 + i]);
+                }
+                Some(vesc_packet(&body))
+            }),
+            ..EmuConfig::cold_boot()
+        };
+        cfg.eeprom[..PREFS_BYTES].copy_from_slice(&prefs.encode());
+        let res = run_unicorn(&flash, cfg);
+        assert_app_running_cleanly(&res);
+        let start = res.trace.refloat[0];
+        let end = res.trace.refloat.last().unwrap() - start;
+        let mut shown = Vec::new();
+        for (&ms, grb) in res.trace.leds.iter().zip(res.grb.as_chunks::<30>().0) {
+            if grb[0] != 200 {
+                continue;
+            }
+            let seq = grb[1];
+            for (i, pixel) in (0_u8..).zip(grb.as_chunks::<3>().0) {
+                assert_eq!(*pixel, [200 + i, seq, 71 + i]);
+            }
+            if shown.last().is_none_or(|&(_, prev)| seq != prev) {
+                shown.push((ms - start, seq));
+            }
+        }
+        let max_gap = shown.windows(2).map(|p| p[1].0 - p[0].0).max().unwrap();
+        let fps = shown.len() as f64 * 1000.0 / f64::from(end);
+        println!(
+            "stream bytes={} delay={delay} ms stack={} frames={} elapsed={end} fps={fps:.2} max_gap={max_gap} ms imu={:?}",
+            app.len(),
+            res.app_stack_bytes,
+            shown.len(),
+            res.trace.imu
+        );
+        assert!(fps > 28.0);
+        assert!(max_gap <= 76);
+        assert_eq!(res.ws2812_during_uart, 0);
+        assert!(res.periods_ms.iter().all(|&dt| dt <= 1));
+        for ms in res.trace.primary.iter().chain(&res.trace.imu) {
+            assert!(
+                matches!((ms - start) % 76, 0 | 22 | 44),
+                "poll drift at {}",
+                ms - start
+            );
+        }
+        assert!(
+            res.trace
+                .imu
+                .iter()
+                .map(|ms| ms - start)
+                .eq([15 * 76, 31 * 76])
+        );
+    }
+}

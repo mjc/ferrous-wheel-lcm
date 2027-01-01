@@ -176,6 +176,17 @@ pub fn run_app() -> ! {
 
             action = app.tick_1ms(&mut platform, uart.idle_window());
 
+            // Poll at +22 and +44 ms. The divider holds 75 after firing.
+            // Leave 32 ms for transmission and the 30 ms reply timeout.
+            #[cfg(feature = "pixel-stream")]
+            if matches!(poll_div.spare_ticks(), 53 | 31)
+                && action == AppAction::Continue
+                && uart.is_idle()
+                && app.streaming()
+            {
+                uart.begin(&mut port, Exchange::Pixels, now_ms);
+            }
+
             // Let any due pixel transfer finish first. Reserve a 2 ms margin
             // beyond the 8 ms target. The first slow reply can still overrun.
             #[cfg(feature = "imu-probe")]
