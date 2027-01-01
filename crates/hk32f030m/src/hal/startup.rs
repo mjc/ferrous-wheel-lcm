@@ -2,24 +2,9 @@
 
 use super::mmio;
 use crate::regs::{
-    GPIO_AFRL, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GpioPort, PortConfig,
-    RCC_BASE, RegisterUpdate, rcc,
+    GPIO_AFRH, GPIO_AFRL, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GpioPort,
+    PortConfig, RCC_BASE, RegisterUpdate, rcc,
 };
-
-/// GPIO configuration registers supported by the startup plan.
-#[derive(Clone, Copy)]
-pub enum GpioRegister {
-    /// Pin mode.
-    Mode,
-    /// Output driver type.
-    OutputType,
-    /// Output slew rate.
-    Speed,
-    /// Internal pull resistors.
-    Pull,
-    /// Alternate function selection for pins 0 through 7.
-    AlternateLow,
-}
 
 #[derive(Clone, Copy)]
 struct Update {
@@ -70,17 +55,19 @@ impl Update {
 
 /// An ordered update to one GPIO register, built from a checked pin configuration.
 #[derive(Clone, Copy)]
-pub struct GpioUpdate(Update);
+pub struct GpioUpdate([Update; 6]);
 
 impl GpioUpdate {
-    /// Select a register from a pin configuration. Empty fields emit no writes.
+    /// Build the ordered register updates for a checked pin configuration.
+    ///
+    /// Pulls, alternate functions, output type and speed are configured before
+    /// pin modes, so outputs are enabled only after their settings are ready.
     ///
     /// # Panics
     ///
-    /// Panics if `PORT` is not an implemented GPIO port. Use in a constant to
-    /// validate the startup plan at compile time.
+    /// Panics if `PORT` is not an implemented GPIO port.
     #[must_use]
-    pub const fn new<const PORT: u32>(config: PortConfig<PORT>, register: GpioRegister) -> Self {
+    pub const fn new<const PORT: u32>(config: PortConfig<PORT>) -> Self {
         #[expect(
             clippy::panic,
             reason = "reject unsupported ports during const evaluation"
@@ -92,17 +79,33 @@ impl GpioUpdate {
             Some(GpioPort::D) => 3,
             None => panic!("unsupported GPIO port"),
         };
-        let (offset, fields) = match register {
-            GpioRegister::Mode => (GPIO_MODER, config.moder()),
-            GpioRegister::OutputType => (GPIO_OTYPER, config.otyper()),
-            GpioRegister::Speed => (GPIO_OSPEEDR, config.ospeedr()),
-            GpioRegister::Pull => (GPIO_PUPDR, config.pupdr()),
-            GpioRegister::AlternateLow => (GPIO_AFRL, config.afrl()),
-        };
-        Self(Update {
-            tag: (port << 6) | offset.to_le_bytes()[0],
-            fields,
-        })
+        let tag = port << 6;
+        Self([
+            Update {
+                tag: tag | GPIO_PUPDR.to_le_bytes()[0],
+                fields: config.pupdr(),
+            },
+            Update {
+                tag: tag | GPIO_AFRL.to_le_bytes()[0],
+                fields: config.afrl(),
+            },
+            Update {
+                tag: tag | GPIO_AFRH.to_le_bytes()[0],
+                fields: config.afrh(),
+            },
+            Update {
+                tag: tag | GPIO_OTYPER.to_le_bytes()[0],
+                fields: config.otyper(),
+            },
+            Update {
+                tag: tag | GPIO_OSPEEDR.to_le_bytes()[0],
+                fields: config.ospeedr(),
+            },
+            Update {
+                tag: tag | GPIO_MODER.to_le_bytes()[0],
+                fields: config.moder(),
+            },
+        ])
     }
 }
 
@@ -137,7 +140,11 @@ const fn gpio_section_len(updates: &[GpioUpdate]) -> usize {
     let mut len = 1;
     let mut i = 0;
     while i < updates.len() {
-        len += updates[i].0.packed_len();
+        let mut register = 0;
+        while register < updates[i].0.len() {
+            len += updates[i].0[register].packed_len();
+            register += 1;
+        }
         i += 1;
     }
     len
@@ -162,7 +169,11 @@ const fn encode_gpio<const N: usize>(
 ) -> usize {
     let mut i = 0;
     while i < updates.len() {
-        offset = updates[i].0.encode(bytes, offset);
+        let mut register = 0;
+        while register < updates[i].0.len() {
+            offset = updates[i].0[register].encode(bytes, offset);
+            register += 1;
+        }
         i += 1;
     }
     offset + 1

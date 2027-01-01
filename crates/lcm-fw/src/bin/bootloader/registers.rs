@@ -1,6 +1,6 @@
 //! Board pin assignments and ordered GPIO setup batches.
 use hk32f030m::{
-    hal::startup::{GpioRegister, GpioUpdate, StartupPlan, second_gpio_offset, startup_plan_len},
+    hal::startup::{GpioUpdate, StartupPlan, second_gpio_offset, startup_plan_len},
     regs::{
         AlternateFunction, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, OutputSpeed, OutputType,
         Pin, PinMode, PortConfig, Pull,
@@ -40,19 +40,12 @@ const PORT_D: PortConfig<GPIOD_BASE> = PortConfig::empty()
     .otype::<6>(OutputType::OpenDrain)
     .mode::<6>(PinMode::AlternateFunction);
 
-const BEFORE_LATCH: &[GpioUpdate] = &[
-    GpioUpdate::new(PORT_C, GpioRegister::Pull),
-    GpioUpdate::new(PORT_C, GpioRegister::Mode),
-];
+const BEFORE_LATCH: &[GpioUpdate] = &[GpioUpdate::new(PORT_C)];
 
 const AFTER_LATCH: &[GpioUpdate] = &[
-    GpioUpdate::new(PORT_A, GpioRegister::Mode),
-    GpioUpdate::new(PORT_B, GpioRegister::AlternateLow),
-    GpioUpdate::new(PORT_B, GpioRegister::Mode),
-    GpioUpdate::new(PORT_D, GpioRegister::AlternateLow),
-    GpioUpdate::new(PORT_D, GpioRegister::OutputType),
-    GpioUpdate::new(PORT_D, GpioRegister::Speed),
-    GpioUpdate::new(PORT_D, GpioRegister::Mode),
+    GpioUpdate::new(PORT_A),
+    GpioUpdate::new(PORT_B),
+    GpioUpdate::new(PORT_D),
 ];
 
 pub(super) static STARTUP: StartupPlan<
