@@ -1,6 +1,5 @@
 //! Mirrored preference records with 2-second debounced persistence.
 
-use core::num::NonZeroU8;
 use hk32f030m::EepromRegion;
 use lcm_core::prefs::{PREFS_BYTES, Preferences};
 
@@ -23,39 +22,12 @@ impl SaveState {
     const CLEAN: Self = Self(0);
     const FAILED: Self = Self(1);
     const PENDING: Self = Self(Self::FAILED.0 + MAX_WRITE_ATTEMPTS);
-
-    const fn kind(self) -> SaveKind {
-        match self.0 {
-            0 => SaveKind::Clean,
-            1 => SaveKind::Failed,
-            value => match NonZeroU8::new(value) {
-                Some(attempts) => SaveKind::Pending(attempts),
-                None => SaveKind::Clean,
-            },
-        }
-    }
-
-    const fn after_failure(self) -> Self {
-        match self.kind() {
-            SaveKind::Clean => Self::CLEAN,
-            SaveKind::Failed => Self::FAILED,
-            SaveKind::Pending(attempts) => Self(attempts.get() - 1),
-        }
-    }
-
-    const fn pending(self) -> bool {
-        match self.kind() {
-            SaveKind::Pending(_) => true,
-            SaveKind::Clean | SaveKind::Failed => false,
-        }
-    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SaveKind {
-    Clean,
-    Failed,
-    Pending(NonZeroU8),
+// A pending save exclusively borrows the store through both mirrored writes.
+struct WriteAttempt<'a> {
+    store: &'a mut PrefsStore,
+    on_failure: SaveState,
 }
 
 pub(super) struct PrefsStore {
@@ -145,42 +117,61 @@ impl PrefsStore {
     /// Flush immediately and report whether mirrored EEPROM persistence succeeded.
     ///
     /// Returns `true` when clean or verified written, and `false` on write error.
-    #[inline(never)]
+    #[inline(always)]
     pub(super) fn flush_now(&mut self, platform: &mut impl Platform) -> bool {
         self.debounce_20ms = 0;
-        if !self.save.pending() {
-            return !self.is_dirty();
+        if let Some(attempt) = self.pending_write() {
+            attempt.persist(platform);
         }
-        self.save = match self.write_copies(platform) {
-            Ok(()) => SaveState::CLEAN,
-            Err(_) => {
-                self.debounce_20ms = EEPROM_DEBOUNCE_20MS;
-                self.save.after_failure()
-            }
-        };
         !self.is_dirty()
     }
 
     /// Signal the final failed attempt exactly once, even if the loop keeps running.
     #[inline(always)]
     pub(super) fn flush(&mut self, platform: &mut impl Platform) -> bool {
-        if self.save.pending() {
-            self.flush_now(platform);
-            return self.save == SaveState::FAILED;
+        let Some(attempt) = self.pending_write() else {
+            return false;
+        };
+        attempt.persist(platform);
+        self.save == SaveState::FAILED
+    }
+
+    fn pending_write(&mut self) -> Option<WriteAttempt<'_>> {
+        if self.save.0 <= SaveState::FAILED.0 {
+            return None;
         }
-        false
+        Some(WriteAttempt {
+            on_failure: SaveState(self.save.0 - 1),
+            store: self,
+        })
+    }
+}
+
+impl WriteAttempt<'_> {
+    #[inline(never)]
+    fn persist(mut self, platform: &mut impl Platform) {
+        self.store.save = match self.write_copies(platform) {
+            Ok(()) => {
+                self.store.debounce_20ms = 0;
+                SaveState::CLEAN
+            }
+            Err(_) => {
+                self.store.debounce_20ms = EEPROM_DEBOUNCE_20MS;
+                self.on_failure
+            }
+        };
     }
 
     fn write_copies<P: Platform>(&mut self, platform: &mut P) -> Result<(), P::WriteError> {
         let mut raw = [0u8; PREFS_BYTES];
-        self.prefs.encode_into(&mut raw);
-        let (first, second) = if self.primary_first {
+        self.store.prefs.encode_into(&mut raw);
+        let (first, second) = if self.store.primary_first {
             (PRIMARY, BACKUP)
         } else {
             (BACKUP, PRIMARY)
         };
         platform.write_eeprom(first, &raw)?;
-        self.primary_first = !self.primary_first;
+        self.store.primary_first = !self.store.primary_first;
         platform.write_eeprom(second, &raw)
     }
 }

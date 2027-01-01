@@ -17,6 +17,29 @@ fn failed_eeprom_write_stops_retrying_after_bound() {
 }
 
 #[test]
+fn exhausted_writes_signal_once_and_require_a_new_edit() {
+    let mut board = Mock {
+        fail_eeprom_writes: true,
+        ..Mock::default()
+    };
+    let mut store = PrefsStore::load(&mut board);
+    assert!(!store.flush(&mut board));
+    store.mark_dirty();
+    for attempt in 1..=MAX_WRITE_ATTEMPTS {
+        assert_eq!(store.flush(&mut board), attempt == MAX_WRITE_ATTEMPTS);
+    }
+    assert!(!store.flush(&mut board));
+    assert!(!store.flush_now(&mut board));
+    assert_eq!(board.writes.len(), usize::from(MAX_WRITE_ATTEMPTS));
+
+    board.fail_eeprom_writes = false;
+    store.mark_dirty();
+    assert!(store.flush_now(&mut board));
+    assert!(!store.is_dirty());
+    assert_eq!(board.writes.len(), usize::from(MAX_WRITE_ATTEMPTS) + 2);
+}
+
+#[test]
 fn corrupt_primary_eeprom_recovers_from_mirrored_backup_slot() {
     let mut saved = Preferences::defaults();
     saved.set_flag(Preferences::FLAG_IDLE_TIMEOUT, false);
