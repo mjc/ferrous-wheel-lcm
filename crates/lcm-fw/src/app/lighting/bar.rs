@@ -82,7 +82,7 @@ impl Lighting {
                         } else {
                             [0, pulse, 0]
                         };
-                        (ceil_div_by_10(bounded), rgb)
+                        (ceil_div_by_10(bounded).max(1), rgb)
                     }
                     // Unknown SoC (e.g. out-of-range VESC battery_level) must not fake <20% red.
                     None => (1, [pulse, pulse, pulse]),

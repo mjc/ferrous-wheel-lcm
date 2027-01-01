@@ -745,3 +745,63 @@ fn charging_with_unknown_soc_pulses_white_not_red() {
     assert_eq!(p.pixels[0][1], 0);
     assert_eq!(p.pixels[0][2], 0);
 }
+
+#[test]
+fn charging_at_zero_soc_keeps_one_red_pixel_on_the_production_renderer() {
+    use super::super::charge::ChargeState;
+
+    let render = |soc: Option<u8>, state: ChargeState, brightness: u8| {
+        let mut lighting = super::super::lighting::Lighting::new();
+        let mut prefs = Preferences::defaults();
+        prefs.status_brightness = Percent::try_new(brightness).unwrap();
+        prefs.set_animation(AnimSlot::Idle, Effect::Off);
+        let mut p = Mock::default();
+        let parked = safe_telemetry();
+        lighting.observe_sample(&parked, None);
+        if let Some(soc) = soc {
+            lighting.observe_battery(Percent::try_new(soc).unwrap());
+        }
+        lighting.render_pixels(
+            &mut p,
+            &super::super::lighting::LightingInput {
+                telemetry: Some(&parked.display_sample()),
+                prefs: &prefs,
+                mode: IdleMode::Parked,
+                active_slot: None,
+                charge_state: state,
+                flags: super::super::lighting::LIGHT_SAFE,
+                phase: 64,
+                dt_ms: 4,
+            },
+        );
+        p.pixels
+    };
+
+    let mut one_red = [[0; 3]; BAR_PIXELS];
+    one_red[0] = [192, 0, 0];
+    assert_eq!(render(Some(0), ChargeState::Charging, 100), one_red);
+    assert_eq!(render(Some(1), ChargeState::Charging, 100), one_red);
+    assert_eq!(render(Some(10), ChargeState::Charging, 100), one_red);
+
+    let mut two_orange = [[0; 3]; BAR_PIXELS];
+    two_orange[0] = [192, 96, 0];
+    two_orange[1] = [192, 96, 0];
+    assert_eq!(render(Some(20), ChargeState::Charging, 100), two_orange);
+
+    let mut one_white = [[0; 3]; BAR_PIXELS];
+    one_white[0] = [192; 3];
+    assert_eq!(render(None, ChargeState::Charging, 100), one_white);
+
+    assert_eq!(
+        render(Some(100), ChargeState::Full, 100),
+        [[50, 150, 50]; BAR_PIXELS]
+    );
+
+    let mut dim_red = [[0; 3]; BAR_PIXELS];
+    dim_red[0] = [96, 0, 0];
+    assert_eq!(render(Some(0), ChargeState::Charging, 0), dim_red);
+
+    let mut noncharging = [[0; 3]; BAR_PIXELS];
+    noncharging[..8].fill([255; 3]);
+    assert_eq!(render(Some(80), ChargeState::None, 100), noncharging);
+}
