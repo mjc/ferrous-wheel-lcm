@@ -1,8 +1,6 @@
 //! Debounced power button and parked shortcuts.
 #![forbid(unsafe_code)]
 
-use core::num::NonZeroU8;
-
 /// Consecutive identical 1 ms samples required before the debounced button state flips.
 pub const DEBOUNCE_MS: u8 = 5;
 /// Maximum released gap (in ms) between chained clicks (`1x -> 2x -> 3x`).
@@ -10,7 +8,7 @@ pub const INTER_CLICK_MS: u16 = 380;
 /// Press duration (in ms) above which release is treated as a hold rather than a click.
 pub const HOLD_MS: u16 = 500;
 /// Three clicks complete the longest shortcut.
-pub const MAX_CLICK_RUN: u8 = 3;
+pub const MAX_CLICK_RUN: u8 = ClickRun::Triple.count();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ButtonAction {
@@ -34,7 +32,7 @@ pub struct ButtonSample {
 pub struct Button {
     timer_ms: u16,
     bounce: u8,
-    run: Option<ClickCount>,
+    run: ClickRun,
     state: ButtonState,
 }
 
@@ -44,50 +42,35 @@ enum ButtonState {
     Pressed,
 }
 
-/// Non-zero click count in `1..=MAX_CLICK_RUN`, niche-packed into 1 byte inside `Option`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ClickCount(NonZeroU8);
+enum ClickRun {
+    Empty,
+    Single,
+    Double,
+    Triple,
+}
 
-impl ClickCount {
-    const ONE: Self = match NonZeroU8::new(1) {
-        Some(v) => Self(v),
-        #[expect(clippy::unreachable, reason = "1 is statically non-zero")]
-        None => unreachable!(),
-    };
-    const THREE: Self = match NonZeroU8::new(MAX_CLICK_RUN) {
-        Some(v) => Self(v),
-        #[expect(
-            clippy::unreachable,
-            reason = "MAX_CLICK_RUN (3) is statically non-zero"
-        )]
-        None => unreachable!(),
-    };
-
-    #[inline(always)]
-    const fn get(self) -> u8 {
-        self.0.get()
+impl ClickRun {
+    const fn count(self) -> u8 {
+        match self {
+            Self::Empty => 0,
+            Self::Single => 1,
+            Self::Double => 2,
+            Self::Triple => 3,
+        }
     }
 
-    #[inline(always)]
-    const fn next_after(current: Option<Self>) -> Self {
-        let prev = match current {
-            Some(count) => count.get(),
-            None => 0,
-        };
-        let next = if prev >= MAX_CLICK_RUN {
-            MAX_CLICK_RUN
-        } else {
-            prev + 1
-        };
-        match NonZeroU8::new(next) {
-            Some(v) => Self(v),
-            None => Self::ONE,
+    const fn next(self) -> Self {
+        match self {
+            Self::Empty => Self::Single,
+            Self::Single => Self::Double,
+            Self::Double | Self::Triple => Self::Triple,
         }
     }
 }
 
 const _: () = assert!(core::mem::size_of::<Button>() == 6);
-const _: () = assert!(core::mem::size_of::<Option<ClickCount>>() == 1);
+const _: () = assert!(core::mem::size_of::<ClickRun>() == 1);
 
 impl Default for Button {
     fn default() -> Self {
@@ -104,7 +87,7 @@ impl Button {
             // first debounced release then arms shortcuts without a click.
             timer_ms: HOLD_MS,
             bounce: 0,
-            run: None,
+            run: ClickRun::Empty,
             state: ButtonState::Pressed,
         }
     }
@@ -112,11 +95,11 @@ impl Button {
     /// Clear any in-progress multi-click chain so the next click starts at `1`.
     #[inline(always)]
     pub fn reset_chain(&mut self) {
-        self.run = None;
+        self.run = ClickRun::Empty;
     }
 
     pub(crate) const fn has_clicks(&self) -> bool {
-        self.run.is_some()
+        !matches!(self.run, ClickRun::Empty)
     }
 
     /// Return the current debounced button level, treating the boot-disarmed
@@ -128,19 +111,13 @@ impl Button {
     /// Commit a shortcut only once a longer one is impossible. In the menu
     /// each release stands alone, even immediately after the entry click.
     pub(crate) fn take_action(&mut self, in_menu: bool) -> Option<ButtonAction> {
-        let (ButtonState::Released, Some(run)) = (self.state, self.run) else {
-            return None;
-        };
-        let action = if in_menu {
-            ButtonAction::NextSetting
-        } else if run == ClickCount::THREE {
-            ButtonAction::OpenMenu
-        } else if self.timer_ms < INTER_CLICK_MS {
-            return None;
-        } else if run == ClickCount::ONE {
-            ButtonAction::ToggleLights
-        } else {
-            ButtonAction::ToggleSound
+        let action = match (self.state, self.run) {
+            (ButtonState::Pressed, _) | (_, ClickRun::Empty) => return None,
+            _ if in_menu => ButtonAction::NextSetting,
+            (_, ClickRun::Triple) => ButtonAction::OpenMenu,
+            _ if self.timer_ms < INTER_CLICK_MS => return None,
+            (_, ClickRun::Single) => ButtonAction::ToggleLights,
+            (_, ClickRun::Double) => ButtonAction::ToggleSound,
         };
         self.reset_chain();
         Some(action)
@@ -172,19 +149,18 @@ impl Button {
         let elapsed = core::mem::take(&mut self.timer_ms);
         let click = if raw_pressed {
             if elapsed > INTER_CLICK_MS {
-                self.run = None;
+                self.run = ClickRun::Empty;
             }
             self.state = ButtonState::Pressed;
             0
         } else {
             self.state = ButtonState::Released;
             if elapsed >= HOLD_MS {
-                self.run = None;
+                self.run = ClickRun::Empty;
                 0
             } else {
-                let next = ClickCount::next_after(self.run);
-                self.run = Some(next);
-                next.get()
+                self.run = self.run.next();
+                self.run.count()
             }
         };
         ButtonSample {

@@ -39,12 +39,7 @@ impl SettingSlot {
     /// Advance to the next slot, or `None` to exit after [`Self::IdleTimeout`].
     #[must_use]
     pub const fn next(self) -> Option<Self> {
-        match self {
-            Self::Brightness => Some(Self::BarLook),
-            Self::BarLook => Some(Self::DutyAlarm),
-            Self::DutyAlarm => Some(Self::IdleTimeout),
-            Self::IdleTimeout => None,
-        }
+        Self::from_wire_id(self.number() + 1)
     }
 }
 
@@ -214,31 +209,24 @@ impl SlotEditor {
         }
 
         self.marker_ms = self.marker_ms.saturating_sub(dt_ms);
-        let prev = core::mem::replace(&mut self.last_pad, pads);
-        if pads == FootpadState::None {
-            // Idle time and held-repeat time are mutually exclusive. Start a
-            // fresh idle interval on release instead of carrying held time.
-            self.elapsed_ms = if prev == FootpadState::None {
-                self.elapsed_ms.saturating_add(dt_ms)
-            } else {
-                dt_ms
-            };
-            if self.elapsed_ms >= SLOT_TIMEOUT_MS {
-                self.close();
-                return (None, SlotCue::EXIT);
-            }
-            return (None, SlotCue::NONE);
+        // A new press edits immediately. Only idle and BarLook holds run a timer.
+        let changed = self.last_pad != pads;
+        if changed {
+            self.last_pad = pads;
+            self.elapsed_ms = 0;
         }
-
-        if pads == prev {
-            if slot != SettingSlot::BarLook {
-                self.elapsed_ms = 0;
-                return (None, SlotCue::NONE);
-            }
-            self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms);
-            if self.elapsed_ms < BAR_LOOK_REPEAT_MS {
-                return (None, SlotCue::NONE);
-            }
+        let timeout = match (pads, changed, slot) {
+            (FootpadState::None, _, _) => SLOT_TIMEOUT_MS,
+            (_, true, _) => 0,
+            (_, _, SettingSlot::BarLook) => BAR_LOOK_REPEAT_MS,
+            _ => return (None, SlotCue::Silent),
+        };
+        self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms);
+        if self.elapsed_ms < timeout {
+            return (None, SlotCue::Silent);
+        }
+        if pads.is_clear() {
+            return (None, self.cancel());
         }
         self.elapsed_ms = 0;
         self.marker_ms = 0;
