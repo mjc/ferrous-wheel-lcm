@@ -26,21 +26,22 @@ impl App {
 }
 
 impl Due {
-    pub(crate) fn qualify(self, app: &App) -> Result<Ready<'_>, Self> {
+    /// Consume the pending request only when the current ride permits it.
+    pub(crate) fn qualify<'a>(pending: &mut Option<Self>, app: &'a App) -> Option<Ready<'a>> {
         // A primary reply can transfer the bar to Refloat while this
         // request waits for the UART. Check before granting the sample.
         #[cfg(feature = "pixel-stream")]
-        if app.streaming() {
-            return Err(self);
+        if app.lighting.stream.active() {
+            return None;
         }
         // The display can retain the last riding sample after a missed poll.
         if app.telemetry.is_riding()
             && app.store.prefs.enable_status_leds()
             && app.store.prefs.animation(AnimSlot::Ride) != Effect::Off
         {
-            Ok(Ready(PhantomData))
+            pending.take().map(|_| Ready(PhantomData))
         } else {
-            Err(self)
+            None
         }
     }
 }

@@ -1,5 +1,6 @@
 //! Integer-only decoding and orientation tracking for VESC IMU samples.
 
+use core::num::NonZeroU16;
 use vesc_protocol::comm::COMM_GET_IMU_DATA;
 pub use vesc_protocol::telemetry::IMU_ROLL_PITCH_REQUEST_FRAME as COMM_GET_IMU_DATA_FRAME;
 
@@ -69,29 +70,36 @@ pub fn decode_imu_flags(payload: &[u8]) -> Option<ImuFlags> {
 pub struct ImuSample {
     /// Orientation flags used by the slow safety and lighting trackers.
     pub flags: ImuFlags,
-    roll: u16,
+    // 0xffff is invalid, so inverted bits leave zero free for None.
+    inverted_roll: NonZeroU16,
 }
+
+const _: () = assert!(core::mem::size_of::<Option<ImuSample>>() == 4);
 
 impl ImuSample {
     /// Signed quarter-degrees, saturated at ±18° for the ride bar.
     /// The top seven fraction bits still resolve a quarter degree at full scale.
     #[must_use]
     pub fn ride_roll(self) -> i8 {
-        let magnitude = self.roll & BF16_ABS_MASK;
-        let units = if magnitude < 0x3b00 {
-            // Less than 1/512 radian rounds to zero.
-            0
-        } else if magnitude >= 0x3ea0 {
-            72
-        } else {
-            // significand * 2^(exponent - 134) radians, 917/4 quarter-degrees per radian.
-            let mantissa = u32::from(magnitude & 127) | 128;
-            // Keep one extra bit so the rounding increment is always 1.
-            let shift = 135 - (magnitude >> 7);
-            let doubled = (mantissa * 917) >> shift;
-            ((doubled + 1) >> 1).to_le_bytes()[0].cast_signed()
-        };
-        if self.roll.cast_signed() < 0 {
+        self.ride_roll_with_dead_band(0)
+    }
+
+    /// Signed quarter-degrees beyond a symmetric dead band, applied after
+    /// saturating the roll at ±18°. The dead band is also in quarter-degrees.
+    #[must_use]
+    pub fn ride_roll_with_dead_band(self, dead_band: u8) -> i8 {
+        let roll = !self.inverted_roll.get();
+        // 0x3ea0 is the first magnitude that rounds to 72 quarter-degrees.
+        let magnitude = (roll & BF16_ABS_MASK).min(0x3ea0);
+        // Significand × 2^(exponent - 134) radians, 917/4 quarter-degrees per radian.
+        let mantissa = u32::from(magnitude & 127) | 128;
+        // Keep one rounding bit. Even the largest product is below 2^18,
+        // so every larger shift (including for zero) also yields zero.
+        let shift = 135 - (magnitude >> 7);
+        let doubled = (mantissa * 917) >> shift.min(31);
+        let units = (doubled + 1) >> 1;
+        let units = units.saturating_sub(u32::from(dead_band)).to_le_bytes()[0].cast_signed();
+        if roll.cast_signed() < 0 {
             -units
         } else {
             units
@@ -131,7 +139,7 @@ pub fn decode_imu(payload: &[u8]) -> Option<ImuSample> {
     }
     Some(ImuSample {
         flags: ImuFlags(bits),
-        roll: roll_bf16,
+        inverted_roll: NonZeroU16::new(!roll_bf16)?,
     })
 }
 
@@ -147,6 +155,31 @@ mod tests {
         b[7..11].copy_from_slice(&p.to_be_bytes());
         b
     }
+
+    #[test]
+    fn ride_roll_matches_fixed_point_scale_for_every_bfloat16() {
+        for bits in 0..=u16::MAX {
+            let raw = u32::from(bits) << 16;
+            let decoded = decode_imu(&sample(raw, 0));
+            if bits & BF16_ABS_MASK > BF16_180_DEG {
+                assert!(decoded.is_none());
+                continue;
+            }
+            let reading = decoded.unwrap();
+            let radians = f32::from_bits(raw);
+            let magnitude = ((radians.abs() * (917.0 / 4.0) + 0.5) as u8).min(72);
+            for band in [0, 8, 72, 255] {
+                let distance = magnitude.saturating_sub(band).cast_signed();
+                let expected = if radians < 0.0 { -distance } else { distance };
+                assert_eq!(
+                    reading.ride_roll_with_dead_band(band),
+                    expected,
+                    "{bits:#06x}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn ride_roll_is_symmetric_monotone_and_bounded() {
         let roll = |angle: f32| {

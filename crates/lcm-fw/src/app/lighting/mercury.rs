@@ -12,12 +12,22 @@ const LEVEL_TICKS: u8 = 2 * 50;
 const DISPLAY_TICKS: u8 = 3 * 50;
 const DEAD_BAND: u8 = 8; // 2° in quarter-degrees
 
-#[derive(Default)]
 pub(in crate::app) struct Mercury {
     pool: Option<Pool>,
-    ride_ticks: u16,
+    ride_ticks_left: u16,
     reminder: Reminder,
     visible: bool,
+}
+
+impl Default for Mercury {
+    fn default() -> Self {
+        Self {
+            ride_ticks_left: RIDE_TICKS,
+            pool: None,
+            reminder: Reminder::default(),
+            visible: false,
+        }
+    }
 }
 
 pub(super) enum Reminder {
@@ -45,8 +55,9 @@ impl Pool {
         // Approach by one quarter of the remaining distance, rounding away
         // from zero so even the last fraction of a pixel settles exactly.
         let delta = i16::from(self.target) - i16::from(self.position);
-        let step = delta.unsigned_abs().div_ceil(4).to_le_bytes()[0].cast_signed();
-        self.position += if delta < 0 { -step } else { step };
+        // A signed shift already rounds negative deltas down.
+        let step = (if delta < 0 { delta } else { delta + 3 }) >> 2;
+        self.position += step.to_le_bytes()[0].cast_signed();
     }
 
     fn paint(&self, intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
@@ -82,25 +93,19 @@ impl Mercury {
     }
 
     pub(in crate::app) fn observe(&mut self, sample: ImuSample) {
-        let roll = sample.ride_roll();
-        let offset = roll.unsigned_abs().saturating_sub(DEAD_BAND).cast_signed();
-        let target = if roll < 0 { -offset } else { offset };
-        if let Some(pool) = &mut self.pool {
-            pool.target = target;
-            pool.remaining = Self::FRESH;
-        } else {
-            self.pool = Some(Pool {
-                position: target,
-                target,
-                remaining: Self::FRESH,
-            });
-        }
+        let target = sample.ride_roll_with_dead_band(DEAD_BAND);
+        let position = self.pool.as_ref().map_or(target, |pool| pool.position);
+        self.pool = Some(Pool {
+            position,
+            target,
+            remaining: Self::FRESH,
+        });
         // A real carve interrupts the gauge immediately, even between ticks.
         let tolerance = match self.reminder {
             Reminder::Showing(_) => 8,
             Reminder::Level(_) => 0,
         };
-        if offset > tolerance {
+        if target.unsigned_abs() > tolerance {
             self.reminder = Reminder::Level(0);
         }
     }
@@ -110,7 +115,7 @@ impl Mercury {
             self.clear();
             return;
         }
-        self.ride_ticks = (self.ride_ticks + 1).min(RIDE_TICKS);
+        self.ride_ticks_left = self.ride_ticks_left.saturating_sub(1);
         let Some(pool) = &mut self.pool else { return };
         let Some(next) = NonZeroU8::new(pool.remaining.get() - 1) else {
             self.clear();
@@ -124,12 +129,12 @@ impl Mercury {
         }
         self.reminder = match self.reminder {
             Reminder::Showing(1) => {
-                self.ride_ticks = 0;
+                self.ride_ticks_left = RIDE_TICKS;
                 Reminder::Level(0)
             }
             Reminder::Showing(left) => Reminder::Showing(left - 1),
             Reminder::Level(_) if pool.target != 0 => Reminder::Level(0),
-            Reminder::Level(n) if n >= LEVEL_TICKS - 1 && self.ride_ticks == RIDE_TICKS => {
+            Reminder::Level(n) if n >= LEVEL_TICKS - 1 && self.ride_ticks_left == 0 => {
                 Reminder::Showing(DISPLAY_TICKS)
             }
             Reminder::Level(n) => Reminder::Level(n.saturating_add(1)),

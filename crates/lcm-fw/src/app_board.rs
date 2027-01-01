@@ -26,7 +26,7 @@ const POLL_PERIOD_MS: u8 = {
 const ADC_PERIOD_MS: u8 = 100;
 
 #[cfg(feature = "imu-probe")]
-use crate::app::ride_imu::{Probe, Window};
+use crate::app::ride_imu::{Due, Probe, Window};
 
 struct BoardPlatform {
     tick: MillisecondTick,
@@ -183,9 +183,9 @@ pub fn run_app() -> ! {
                 const FIRST: u8 = POLL_PERIOD_MS - 1 - 22;
                 const LAST: u8 = POLL_PERIOD_MS - 1 - 44;
                 const _: () = assert!(LAST > crate::uart::RX_TIMEOUT_MS);
-                if matches!(poll_div.spare_ticks(), FIRST | LAST)
-                    && action == AppAction::Continue
+                if action == AppAction::Continue
                     && uart.is_idle()
+                    && matches!(poll_div.spare_ticks(), FIRST | LAST)
                     && app.streaming()
                 {
                     uart.begin(&mut port, Exchange::Pixels, now_ms);
@@ -195,16 +195,12 @@ pub fn run_app() -> ! {
             // Let any due pixel transfer finish first. Reserve a 2 ms margin
             // beyond the 8 ms target. The first slow reply can still overrun.
             #[cfg(feature = "imu-probe")]
-            if pending.is_some()
+            if action == AppAction::Continue
                 && matches!(probe, Probe::Idle)
-                && action == AppAction::Continue
                 && let Some(window) = Window::reserve(&mut uart, poll_div.spare_ticks())
-                && let Some(due) = pending.take()
+                && let Some(sample) = Due::qualify(&mut pending, &app)
             {
-                match due.qualify(&app) {
-                    Ok(sample) => probe = Probe::Awaiting(sample.begin(&mut port, now_ms, window)),
-                    Err(due) => pending = Some(due),
-                }
+                probe = Probe::Awaiting(sample.begin(&mut port, now_ms, window));
             }
         }
 

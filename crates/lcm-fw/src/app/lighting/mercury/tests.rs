@@ -24,6 +24,23 @@ fn ride(m: &mut Mercury, deg: f32, ticks: u16) {
 }
 
 #[test]
+fn pool_rounds_away_from_zero_across_the_full_bar() {
+    for position in -64_i8..=64 {
+        for target in -64_i8..=64 {
+            let mut pool = Pool {
+                position,
+                target,
+                remaining: Mercury::FRESH,
+            };
+            pool.advance();
+            let delta = i16::from(target) - i16::from(position);
+            let step = i16::from(position.abs_diff(target).div_ceil(4)) * delta.signum();
+            assert_eq!(i16::from(pool.position), i16::from(position) + step);
+        }
+    }
+}
+
+#[test]
 fn pool_slides_symmetrically_and_settles_without_wrap_or_jitter() {
     let mut a = Mercury::default();
     let mut b = Mercury::default();
@@ -76,7 +93,7 @@ fn stop_pauses_the_clock_and_a_carve_or_overlay_restarts_qualification() {
     for _ in 0..500 {
         m.tick(false, true);
     }
-    assert_eq!(m.ride_ticks, RIDE_TICKS - 1);
+    assert_eq!(m.ride_ticks_left, 1);
     ride(&mut m, -10.0, 200);
     for _ in 0..3 {
         ride(&mut m, 0.0, 80);
@@ -98,7 +115,7 @@ fn stop_pauses_the_clock_and_a_carve_or_overlay_restarts_qualification() {
     ride(&mut m, 0.0, 1);
     assert!(matches!(m.reminder, Reminder::Showing(150)));
     ride(&mut m, 0.0, 150);
-    assert_eq!(m.ride_ticks, 0);
+    assert_eq!(m.ride_ticks_left, RIDE_TICKS);
     ride(&mut m, 0.0, 500);
     assert!(!matches!(m.reminder, Reminder::Showing(_)));
 }
