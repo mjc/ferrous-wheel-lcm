@@ -1,6 +1,7 @@
 extern crate alloc;
 use alloc::string::ToString;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use proptest::prelude::*;
 
@@ -182,6 +183,38 @@ proptest! {
         prop_assert_eq!(from_idx.map(MainFlashPage::address), expected_idx);
         if let Some(page) = from_idx {
             prop_assert_eq!(MainFlashPage::try_new(page.address()), Some(page));
+        }
+    }
+
+    #[test]
+    fn main_flash_page_range_matches_index_slice_model(
+        start in any::<u8>(),
+        end in any::<u8>(),
+    ) {
+        let valid = start <= end && end <= MAIN_FLASH_PAGES_U8;
+        let range = MainFlashPageRange::from_indices(start, end);
+        prop_assert_eq!(range.is_some(), valid);
+        if let Some(range) = range {
+            let expected: Vec<MainFlashPage> = (start..end)
+                .map(|idx| MainFlashPage::from_index(idx).unwrap())
+                .collect();
+            prop_assert_eq!(range.len(), expected.len());
+            prop_assert_eq!(range.is_empty(), expected.is_empty());
+            prop_assert_eq!(range.first(), expected.first().copied());
+            let mut iter = range.into_iter();
+            prop_assert_eq!(iter.size_hint(), (expected.len(), Some(expected.len())));
+            let actual: Vec<MainFlashPage> = iter.by_ref().collect();
+            prop_assert_eq!(&actual, &expected);
+            prop_assert_eq!(iter.next(), None);
+            let actual_rev: Vec<MainFlashPage> = range.into_iter().rev().collect();
+            let expected_rev: Vec<MainFlashPage> = expected.into_iter().rev().collect();
+            prop_assert_eq!(actual_rev, expected_rev);
+            if let Some((head, tail)) = range.split_first() {
+                prop_assert_eq!(head, MainFlashPage::from_index(start).unwrap());
+                prop_assert_eq!(tail.len(), range.len() - 1);
+            } else {
+                prop_assert!(range.is_empty());
+            }
         }
     }
 

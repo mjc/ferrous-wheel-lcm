@@ -48,6 +48,37 @@ fn unicorn_cold_boot_boots_app_and_measures_stack() {
 }
 
 #[test]
+fn unicorn_bootloader_rejects_a_bad_last_body_page_and_recovers_the_entire_slot() {
+    let bins = build_firmware();
+    let version = ImageVersion::try_new(2).unwrap();
+    let slot = package_app(version, &bins.app).unwrap();
+    let mut flash = build_flash_image(&bins.shim, &bins.bootloader, &slot);
+
+    // Keep the manifest and executable intact. The body CRC also covers
+    // the final byte of padding immediately before the manifest page.
+    assert!(bins.app.len() < APP_BODY_SIZE);
+    flash[BOOTLOADER_SIZE + APP_BODY_SIZE - 1] ^= 1;
+    let rejected = run_unicorn(&flash, EmuConfig::cold_boot());
+    assert!(!rejected.app_entered);
+    assert_eq!(rejected.stop_reason, Some(StopReason::PowerOff));
+    assert!(rejected.confirms.is_empty());
+    assert_eq!(rejected.flash, flash);
+
+    // With a sender, the same cold boot must fetch the manifest and all
+    // body pages, including the damaged last page, before confirming.
+    let recovery = EmuConfig {
+        sender_image: Some(slot),
+        allow_flash_writes: true,
+        ..EmuConfig::cold_boot()
+    };
+    let repaired = run_unicorn(&flash, recovery);
+    assert_app_running_cleanly(&repaired);
+    assert_eq!(repaired.recovery_requests, 1 + usize::from(BODY_PAGES));
+    assert_eq!(&repaired.flash[BOOTLOADER_SIZE..], &slot);
+    assert_eq!(repaired.confirms, [version.get(); 3]);
+}
+
+#[test]
 fn unicorn_bootloader_watchdog_crash_recovers_and_allows_downgrade() {
     let bins = build_firmware();
     let app_v5 = package_app(ImageVersion::try_new(5).unwrap(), &bins.app).expect("package v5");
@@ -688,10 +719,9 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
     let older_flash = build_flash_image(&bins.shim, &older_bl, &updater_slot);
     let upgraded = run_unicorn(&older_flash, updater_cfg(None));
     assert_eq!(upgraded.stop_reason, Some(StopReason::SysResetReq));
-    assert!(
-        upgraded.erase_count >= 2,
-        "older Slot A must actually be reprogrammed (got {} erases)",
-        upgraded.erase_count
+    assert_eq!(
+        upgraded.erase_count, 4,
+        "only the differing header and the two cleanup pages should be erased"
     );
     assert_eq!(
         read_slot_a_version(
@@ -706,6 +736,30 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
         bins.bootloader.as_slice()
     );
     assert_eq!(&upgraded.flash[..bins.shim.len()], bins.shim.as_slice());
+
+    // Change the final body page as well. Pairing must reach that page while
+    // still skipping every matching body page between it and the header.
+    let mut older_with_changed_tail = older_bl.clone();
+    older_with_changed_tail.resize(BL_SIZE, 0xff);
+    older_with_changed_tail[BL_SIZE - 1] ^= 1;
+    seal_bl_image(
+        &mut older_with_changed_tail,
+        BL_SLOT_A_MAGIC,
+        BL_BASE,
+        BL_SIZE,
+    )
+    .expect("seal older image with a changed final body page");
+    let older_tail_flash = build_flash_image(&bins.shim, &older_with_changed_tail, &updater_slot);
+    let upgraded_tail = run_unicorn(&older_tail_flash, updater_cfg(None));
+    assert_eq!(upgraded_tail.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(
+        upgraded_tail.erase_count, 5,
+        "header invalidation, changed tail, header commit and two cleanup pages"
+    );
+    assert_eq!(
+        &upgraded_tail.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
+        bins.bootloader.as_slice()
+    );
 
     println!(
         "[unicorn_shim_zero_brick] verified {cut_count} power cuts across {total_replaces} flash replaces + warm-reset IWDG + locked-GPIO BL handoff — ZERO brick window!"
@@ -750,11 +804,10 @@ fn unicorn_protected_bootloader_update_safety() {
         assert_eq!(refused.flash, flash, "WRPR={wrpr:#x}");
     }
 
-    // The updater guard protects devices whose installed bootloader predates it.
-    // Page 4 differs from the embedded image, while the old Slot A remains valid.
+    // Keep the older Slot A executable while making it differ from the
+    // replacement. Even partial protection must prevent a header rewrite.
     let mut old_bl = bins.bootloader.clone();
-    old_bl[10] = 0;
-    old_bl[2 * PAGE_SIZE + 32] ^= 0x01;
+    old_bl[lcm_protocol::update::BL_VERSION_OFFSET] = 0;
     seal_bl_image(&mut old_bl, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).unwrap();
     let mut old_slot = [0xff; BL_SIZE];
     old_slot[..old_bl.len()].copy_from_slice(&old_bl);
@@ -799,6 +852,42 @@ fn unicorn_protected_bootloader_update_safety() {
     assert_eq!(
         verify_app(updated.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
         Some(ImageVersion::try_new(2).unwrap())
+    );
+}
+
+#[test]
+fn slot_b_manifest_erase_failure_retires_updater_only_when_slot_a_is_current() {
+    let bins = build_firmware();
+    let updater = package_app(ImageVersion::try_new(99).unwrap(), &bins.updater).unwrap();
+    let mut older = bins.bootloader.clone();
+    older[10] = 0;
+    seal_bl_image(&mut older, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).unwrap();
+
+    let manifest = u8::try_from(FLASH_SIZE / PAGE_SIZE - 1).unwrap();
+    let config = || EmuConfig {
+        allow_flash_writes: true,
+        allow_slot_b_standalone: true,
+        always_fail_flash_page: Some(manifest),
+        ..EmuConfig::cold_boot()
+    };
+    let protected = build_flash_image(&bins.shim, &older, &updater);
+    let parked = run_unicorn(&protected, config());
+    assert_eq!(parked.stop_reason, Some(StopReason::PowerOff));
+    assert_eq!(parked.erase_count, 1);
+    assert_eq!(parked.flash, protected);
+
+    let current = build_flash_image(&bins.shim, &bins.bootloader, &updater);
+    let reset = run_unicorn(&current, config());
+    assert_eq!(reset.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(reset.erase_count, 2);
+    assert_eq!(&reset.flash[..BOOTLOADER_SIZE], &current[..BOOTLOADER_SIZE]);
+    assert_eq!(
+        &reset.flash[BOOTLOADER_SIZE..BOOTLOADER_SIZE + PAGE_SIZE],
+        &[0xff; PAGE_SIZE]
+    );
+    assert_eq!(
+        &reset.flash[BOOTLOADER_SIZE + PAGE_SIZE..],
+        &current[BOOTLOADER_SIZE + PAGE_SIZE..]
     );
 }
 
@@ -859,6 +948,94 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
     println!(
         "[unicorn_legacy_shim_migrator] migrated 16 pages ({} erases, {} halfwords), erased page 127, rebooted into lcm-shim -> FWBL -> PVAPP004 app!",
         migrated.erase_count, migrated.halfword_writes
+    );
+}
+
+#[test]
+fn slot_b_rejects_an_invalid_embedded_bootloader_before_touching_flash() {
+    use lcm_protocol::update::{BL_HEADER_LEN, StagedUpdater};
+
+    let bins = build_firmware();
+    let mut updater = bins.updater.clone();
+    let embedded = updater
+        .windows(bins.bootloader.len())
+        .position(|bytes| bytes == bins.bootloader)
+        .expect("updater contains the sealed bootloader");
+    updater[embedded + BL_HEADER_LEN] ^= 1;
+    // Keep the outer image valid so the shim launches B and exercises its
+    // independent validation of the embedded replacement.
+    StagedUpdater::seal(&mut updater).unwrap();
+    let updater = package_app(ImageVersion::try_new(99).unwrap(), &updater).unwrap();
+    let flash = build_flash_image(&bins.shim, &[0xff; BL_SIZE], &updater);
+    let result = run_unicorn(
+        &flash,
+        EmuConfig {
+            wrpr: u32::MAX,
+            allow_flash_writes: true,
+            allow_slot_b_standalone: true,
+            writable_flash_range: BL_BASE as u64..ROM + FLASH_SIZE as u64,
+            ..EmuConfig::cold_boot()
+        },
+    );
+    assert_eq!(result.stop_reason, Some(StopReason::PowerOff));
+    assert_eq!(result.erase_count, 0);
+    assert_eq!(result.halfword_writes, 0);
+    assert_eq!(result.flash, flash);
+}
+
+#[test]
+fn slot_b_exhausted_retry_parks_until_fresh_press() {
+    let bins = build_firmware();
+    let updater = package_app(ImageVersion::try_new(99).unwrap(), &bins.updater).unwrap();
+    let flash = build_flash_image(&bins.shim, &[0xff; BL_SIZE], &updater);
+    let failed_page = u8::try_from(SHIM_SIZE / PAGE_SIZE + 1).unwrap();
+    let config = |reset_csr, fault, off_presses: &'static [Range<u32>]| EmuConfig {
+        reset_csr,
+        wrpr: u32::MAX,
+        hold_ms: 0,
+        allow_flash_writes: true,
+        writable_flash_range: BL_BASE as u64..ROM + FLASH_SIZE as u64,
+        allow_slot_b_standalone: true,
+        stop_after_refloat_polls: None,
+        always_fail_flash_page: fault,
+        stop_on_iwdg_expire: fault.is_some(),
+        off_presses,
+        ..EmuConfig::cold_boot()
+    };
+
+    // A held button plus a short release cannot restart the failed update.
+    let parked = run_unicorn(
+        &flash,
+        config(0, Some(failed_page), &[0..11, 60..115, 165..214]),
+    );
+    assert_eq!(parked.stop_reason, Some(StopReason::PowerOff));
+    assert_eq!(parked.off_ms, OFF_OBSERVATION_MS);
+    assert!(parked.power_off_iwdg_pets >= OFF_OBSERVATION_MS as usize);
+    assert_eq!(parked.erase_count, 6, "three passes across two pages");
+    assert_eq!(&parked.flash[..SHIM_SIZE], &flash[..SHIM_SIZE]);
+    assert_eq!(&parked.flash[BOOTLOADER_SIZE..], &flash[BOOTLOADER_SIZE..]);
+    assert!(parked.power_latched && parked.power_off_seen);
+
+    // A stable release and fresh press authorize another attempt.
+    let wake = run_unicorn(
+        &flash,
+        config(0, Some(failed_page), &[0..11, 60..115, 165..214, 215..265]),
+    );
+    assert_eq!(wake.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(wake.off_ms, 264);
+    assert_eq!(wake.erase_count, parked.erase_count);
+    assert_eq!(wake.flash, parked.flash);
+
+    // The same Slot B still recovers when the fault clears after the wake.
+    let recovered = run_unicorn(&wake.flash, config(rcc::CSR_SFTRSTF, None, &[]));
+    assert_eq!(recovered.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(
+        &recovered.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
+        bins.bootloader.as_slice()
+    );
+    assert_eq!(
+        verify_app(recovered.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
+        None
     );
 }
 
@@ -1054,6 +1231,111 @@ fn bootloader_work_buffer_invalidation_is_ff_with_dirty_sram() {
         &[0xff, 0xff],
         "the first invalidation halfword must come from the all-0xff work page despite dirty SRAM"
     );
+}
+
+#[test]
+fn bootloader_keeps_the_installed_app_when_manifest_offers_are_invalid() {
+    let bins = build_firmware();
+    let installed = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let offered = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &installed);
+    let result = run_unicorn(
+        &flash,
+        EmuConfig {
+            reset_csr: rcc::CSR_SFTRSTF,
+            hold_ms: 0,
+            sender_image: Some(offered),
+            allow_flash_writes: true,
+            invalid_manifest_offer: Some(InvalidManifestOffer::CorruptMarker),
+            ..EmuConfig::cold_boot()
+        },
+    );
+
+    assert_app_running_cleanly(&result);
+    assert_eq!(result.recovery_pages, [MANIFEST_PAGE_INDEX; 20]);
+    assert_eq!(result.erase_count, 0);
+    assert_eq!(result.flash, flash);
+}
+
+#[test]
+fn bootloader_rejects_impossible_manifest_entries_before_body_requests_or_erases() {
+    let bins = build_firmware();
+    let installed = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let offered = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &installed);
+
+    for invalid_manifest_offer in [
+        InvalidManifestOffer::EvenEntry,
+        InvalidManifestOffer::OutOfRangeEntry,
+    ] {
+        let result = run_unicorn(
+            &flash,
+            EmuConfig {
+                reset_csr: rcc::CSR_SFTRSTF,
+                hold_ms: 0,
+                sender_image: Some(offered),
+                allow_flash_writes: true,
+                wrpr: u32::MAX,
+                invalid_manifest_offer: Some(invalid_manifest_offer),
+                ..EmuConfig::cold_boot()
+            },
+        );
+
+        assert_eq!(result.erase_count, 0, "{invalid_manifest_offer:?}");
+        assert_app_running_cleanly(&result);
+        assert_eq!(result.recovery_pages, [MANIFEST_PAGE_INDEX; 20]);
+        assert_eq!(result.flash, flash);
+    }
+}
+
+#[test]
+fn bootloader_resynchronizes_after_a_line_error_without_resending_the_request() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(9).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let result = run_unicorn(
+        &flash,
+        EmuConfig {
+            reset_csr: rcc::CSR_SFTRSTF,
+            hold_ms: 0,
+            sender_image: Some(image),
+            allow_flash_writes: true,
+            first_response_line_error: Some(8),
+            ..EmuConfig::cold_boot()
+        },
+    );
+
+    assert_app_running_cleanly(&result);
+    let expected_pages = std::iter::once(MANIFEST_PAGE_INDEX)
+        .chain(0..BODY_PAGES)
+        .collect::<Vec<_>>();
+    assert_eq!(result.recovery_pages, expected_pages);
+    assert_eq!(result.confirms, [9; 3]);
+}
+
+#[test]
+fn bootloader_uart_retries_pending_byte_until_the_transmit_budget_expires() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(9).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let config = |stall| EmuConfig {
+        reset_csr: rcc::CSR_SFTRSTF,
+        hold_ms: 0,
+        allow_flash_writes: true,
+        sender_image: Some(image),
+        boot_tx_stall_ms: Some(stall),
+        ..EmuConfig::cold_boot()
+    };
+
+    let recovered = run_unicorn(&flash, config(3));
+    assert_app_running_cleanly(&recovered);
+    assert_eq!(recovered.recovery_pages.first(), Some(&MANIFEST_PAGE_INDEX));
+    assert_eq!(recovered.confirms, vec![9; 3]);
+
+    let timed_out = run_unicorn(&flash, config(25));
+    assert_eq!(timed_out.stop_reason, Some(StopReason::PowerOff));
+    assert_eq!(timed_out.recovery_requests, 0);
+    assert_eq!(timed_out.erase_count, 0);
 }
 
 #[test]

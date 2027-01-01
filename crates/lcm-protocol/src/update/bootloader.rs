@@ -4,10 +4,13 @@
 //! `SLOT_B_BASE = 0x0800_0800`) share the same 16-byte header so the immutable
 //! Stage-0 micro-shim (`lcm-shim`) uses a single verifier for both slots.
 
-use hk32f030m::PAGE_SIZE;
+use hk32f030m::{MainFlashPage, MainFlashPageRange, PAGE_SIZE};
 use vesc_protocol::LeWriter;
 
-use super::layout::{BL_HEADER_LEN, BL_SIZE, BL_SLOT_B_MAGIC};
+use super::layout::{
+    APP_BODY_SIZE, BL_BASE, BL_HEADER_LEN, BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC,
+    BOOTLOADER_PAGES_U8, BodyPage, MANIFEST_PAGE_INDEX, SHIM_PAGES_U8, SLOT_B_BASE,
+};
 
 /// Byte offset of the little-endian FNV-1a 32-bit checksum inside the 16-byte header.
 pub const BL_FNV_OFFSET: usize = 12;
@@ -32,6 +35,99 @@ pub const BL_MIN_LEN: usize = BL_HEADER_LEN + 2;
 const BL_HEADER_LEN_U32: u32 = u32::from_le_bytes([16, 0, 0, 0]);
 const _: () = assert!(BL_HEADER_LEN == 16);
 const BL_MIN_LEN_U32: u32 = BL_HEADER_LEN_U32 + 2;
+
+/// The layout of a headered boot image selected by its flash base.
+pub enum BootSlot<const BASE: u32> {}
+
+/// The resident bootloader in Slot A.
+pub type ResidentBootloader = BootSlot<BL_BASE>;
+/// The temporary updater staged in the application area.
+pub type StagedUpdater = BootSlot<SLOT_B_BASE>;
+
+struct Layout {
+    magic: &'static [u8; 4],
+    capacity: usize,
+    commit_page: MainFlashPage,
+    body_pages: MainFlashPageRange,
+}
+
+impl<const BASE: u32> BootSlot<BASE> {
+    const LAYOUT: Layout = {
+        let (magic, capacity, commit_page, first, end) = match BASE {
+            BL_BASE => (
+                BL_SLOT_A_MAGIC,
+                BL_SIZE,
+                SHIM_PAGES_U8,
+                SHIM_PAGES_U8 + 1,
+                BOOTLOADER_PAGES_U8,
+            ),
+            SLOT_B_BASE => (
+                BL_SLOT_B_MAGIC,
+                APP_BODY_SIZE,
+                BOOTLOADER_PAGES_U8 + MANIFEST_PAGE_INDEX,
+                BOOTLOADER_PAGES_U8,
+                BOOTLOADER_PAGES_U8 + MANIFEST_PAGE_INDEX,
+            ),
+            _ => panic!("unsupported boot slot base"),
+        };
+        let (Some(commit_page), Some(body_pages)) = (
+            MainFlashPage::from_index(commit_page),
+            MainFlashPageRange::from_indices(first, end),
+        ) else {
+            panic!("invalid boot slot page layout");
+        };
+        assert!(capacity.is_multiple_of(PAGE_SIZE));
+        assert!(body_pages.len() + if BASE == BL_BASE { 1 } else { 0 } == capacity / PAGE_SIZE);
+        Layout {
+            magic,
+            capacity,
+            commit_page,
+            body_pages,
+        }
+    };
+
+    /// The magic at the start of the bootable image.
+    pub const MAGIC: &'static [u8; 4] = Self::LAYOUT.magic;
+    /// Maximum number of bytes covered by the boot image header.
+    pub const CAPACITY: usize = Self::LAYOUT.capacity;
+    /// Page that is invalidated before writing the body and restored last.
+    pub const COMMIT_PAGE: MainFlashPage = Self::LAYOUT.commit_page;
+
+    /// Iterate over the writable body pages in address order.
+    pub fn body_pages() -> impl ExactSizeIterator<Item = SlotBodyPage<BASE>> {
+        Self::LAYOUT.body_pages.into_iter().map(SlotBodyPage)
+    }
+
+    /// Validate a boot image and return its Thumb entry address.
+    #[must_use]
+    pub fn verify(image: &[u8]) -> Option<u32> {
+        verify_bl_slot(image, Self::MAGIC, BASE, Self::CAPACITY)
+    }
+
+    /// Seal a newly linked boot image for this slot.
+    #[must_use]
+    pub fn seal(image: &mut [u8]) -> Option<BlHeader> {
+        seal_bl_image(image, Self::MAGIC, BASE, Self::CAPACITY)
+    }
+}
+
+/// A body page in the given slot, excluding its commit page.
+#[derive(Clone, Copy)]
+pub struct SlotBodyPage<const BASE: u32>(MainFlashPage);
+
+impl<const BASE: u32> SlotBodyPage<BASE> {
+    /// The validated physical flash page.
+    #[must_use]
+    pub const fn flash_page(self) -> MainFlashPage {
+        self.0
+    }
+}
+
+impl From<BodyPage> for SlotBodyPage<SLOT_B_BASE> {
+    fn from(page: BodyPage) -> Self {
+        Self(page.as_page_index().flash_page())
+    }
+}
 
 /// Decoded 16-byte Stage-1 bootloader header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +296,7 @@ pub fn seal_bl_image(
 /// Helper to check whether a `PVAPP004` body slice is a Slot B (`FWB2`) updater image.
 #[must_use]
 pub fn is_slot_b_header(body: &[u8]) -> bool {
-    body.get(..4) == Some(BL_SLOT_B_MAGIC.as_slice())
+    body.get(..4) == Some(StagedUpdater::MAGIC.as_slice())
 }
 
 const _: () = assert!(BL_HEADER_LEN == 16);

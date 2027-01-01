@@ -7,9 +7,9 @@ use anyhow::{Context, Result, ensure};
 use hk32f030m::{INITIAL_MSP, SHIM_VECTORS_LEN};
 use lcm_protocol::update::{
     APP_BASE, APP_BODY_SIZE, APP_CODE_OFFSET, APP_MARKER, APP_SLOT_SIZE, BL_BASE,
-    BL_BODY_LEN_OFFSET, BL_MIN_LEN, BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC, BOOTLOADER_SIZE,
-    ImageVersion, MIN_APP_LEN, SHIM_BASE, SHIM_MARKER, SHIM_SIZE, SHIM_SIZE_U32, SLOT_B_BASE,
-    is_slot_b_header, seal_bl_image, verify_app, verify_bl_slot,
+    BL_BODY_LEN_OFFSET, BL_MIN_LEN, BL_SIZE, BOOTLOADER_SIZE, ImageVersion, MIN_APP_LEN,
+    ResidentBootloader, SHIM_BASE, SHIM_MARKER, SHIM_SIZE, SHIM_SIZE_U32, SLOT_B_BASE,
+    StagedUpdater, is_slot_b_header, verify_app,
 };
 
 /// Byte length of the loader/app identity marker.
@@ -77,7 +77,7 @@ pub fn validate_bootloader(raw: &[u8]) -> Result<()> {
         raw.len()
     );
     ensure!(
-        verify_bl_slot(raw, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_some(),
+        ResidentBootloader::verify(raw).is_some(),
         "bootloader FWBL header or FNV-1a checksum invalid"
     );
     audit::verify_binary(Policy::Standalone, BL_BASE, raw)?;
@@ -86,15 +86,13 @@ pub fn validate_bootloader(raw: &[u8]) -> Result<()> {
 
 /// Seal a freshly linked Slot A bootloader binary (`FWBL`) with `body_len` and `fnv32`.
 pub fn seal_bootloader(raw: &mut [u8]) -> Result<()> {
-    seal_bl_image(raw, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)
-        .context("failed to seal FWBL bootloader header")?;
+    ResidentBootloader::seal(raw).context("failed to seal FWBL bootloader header")?;
     validate_bootloader(raw)
 }
 
 /// Seal a freshly linked Slot B updater binary (`FWB2`) with `body_len` and `fnv32`.
 pub fn seal_bl_updater(raw: &mut [u8]) -> Result<()> {
-    seal_bl_image(raw, BL_SLOT_B_MAGIC, SLOT_B_BASE, APP_BODY_SIZE)
-        .context("failed to seal FWB2 bootloader updater header")?;
+    StagedUpdater::seal(raw).context("failed to seal FWB2 bootloader updater header")?;
     validate_bl_updater(raw)
 }
 
@@ -106,7 +104,7 @@ pub fn validate_bl_updater(raw: &[u8]) -> Result<()> {
         raw.len()
     );
     ensure!(
-        verify_bl_slot(raw, BL_SLOT_B_MAGIC, SLOT_B_BASE, APP_BODY_SIZE).is_some(),
+        StagedUpdater::verify(raw).is_some(),
         "bl-updater FWB2 header or FNV-1a checksum invalid"
     );
     audit::verify_binary(Policy::Standalone, SLOT_B_BASE, raw)?;
@@ -232,7 +230,7 @@ pub(crate) fn test_shim_image(len: usize) -> Vec<u8> {
 pub(crate) fn test_bl_image(len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
     let hdr = lcm_protocol::update::BlHeader {
-        magic: *BL_SLOT_A_MAGIC,
+        magic: *ResidentBootloader::MAGIC,
         entry_pc: BL_BASE + u32::try_from(lcm_protocol::update::BL_HEADER_LEN).unwrap() + 1,
         body_len: 0,
         bl_version: 1,

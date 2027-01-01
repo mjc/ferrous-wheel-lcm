@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use core::{fmt, num::NonZeroU32};
+use core::{fmt, iter::FusedIterator, num::NonZeroU32};
 
 /// Start address of HK32F030MF4P6 main flash (`0x0800_0000`).
 pub const FLASH_BASE: u32 = 0x0800_0000;
@@ -150,6 +150,168 @@ impl MainFlashPage {
         self.0.get()
     }
 }
+
+/// Validated contiguous half-open range of 128-byte-aligned main-flash pages.
+///
+/// Every yielded [`MainFlashPage`] is proven at construction time to lie
+/// inside HK32F030MF4P6 main flash (`0x0800_0000..0x0800_4000`) on a 128-byte
+/// boundary. Like [`MainFlashPage`], this proves physical alignment and flash
+/// bounds only; callers remain responsible for proving write authorization.
+///
+/// Invariants:
+/// - `FLASH_BASE <= start <= end <= FLASH_END`
+/// - `start` and `end` are both `PAGE_SIZE_U32`-aligned
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MainFlashPageRange {
+    start: NonZeroU32,
+    end: NonZeroU32,
+}
+
+impl MainFlashPageRange {
+    /// Construct the validated half-open page range `[start_index, end_index)`.
+    ///
+    /// Returns `None` if `start_index > end_index` or `end_index > MAIN_FLASH_PAGES_U8`.
+    #[must_use]
+    pub const fn from_indices(start_index: u8, end_index: u8) -> Option<Self> {
+        if start_index > end_index || end_index > MAIN_FLASH_PAGES_U8 {
+            return None;
+        }
+        let start = FLASH_BASE + u32::from_le_bytes([start_index, 0, 0, 0]) * PAGE_SIZE_U32;
+        let end = FLASH_BASE + u32::from_le_bytes([end_index, 0, 0, 0]) * PAGE_SIZE_U32;
+        match (NonZeroU32::new(start), NonZeroU32::new(end)) {
+            (Some(start), Some(end)) => Some(Self { start, end }),
+            _ => None,
+        }
+    }
+
+    /// Number of pages in the range.
+    #[inline]
+    #[must_use]
+    pub const fn len(self) -> usize {
+        let count = (self.end.get() - self.start.get()) / PAGE_SIZE_U32;
+        let [lo, ..] = count.to_le_bytes();
+        let mut bytes = [0u8; core::mem::size_of::<usize>()];
+        bytes[0] = lo;
+        usize::from_le_bytes(bytes)
+    }
+
+    /// Whether the range contains no pages.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.start.get() >= self.end.get()
+    }
+
+    /// Return the first page in the range without modifying it.
+    #[inline]
+    #[must_use]
+    pub const fn first(self) -> Option<MainFlashPage> {
+        if self.is_empty() {
+            None
+        } else {
+            Some(MainFlashPage(self.start))
+        }
+    }
+
+    /// Remove and return the first page alongside the remaining range.
+    #[inline]
+    #[must_use]
+    pub const fn split_first(self) -> Option<(MainFlashPage, Self)> {
+        if self.is_empty() {
+            return None;
+        }
+        // Invariant: `self.start < self.end <= FLASH_END`, so adding
+        // `PAGE_SIZE_U32` cannot overflow and remains non-zero.
+        let Some(next) = NonZeroU32::new(self.start.get() + PAGE_SIZE_U32) else {
+            return None;
+        };
+        Some((
+            MainFlashPage(self.start),
+            Self {
+                start: next,
+                end: self.end,
+            },
+        ))
+    }
+
+    /// Remove and return the last page alongside the preceding range.
+    #[inline]
+    #[must_use]
+    pub const fn split_last(self) -> Option<(MainFlashPage, Self)> {
+        if self.is_empty() {
+            return None;
+        }
+        // Invariant: `FLASH_BASE <= self.start < self.end`, so subtracting
+        // `PAGE_SIZE_U32` stays at or above `FLASH_BASE` (non-zero).
+        let Some(last) = NonZeroU32::new(self.end.get() - PAGE_SIZE_U32) else {
+            return None;
+        };
+        Some((
+            MainFlashPage(last),
+            Self {
+                start: self.start,
+                end: last,
+            },
+        ))
+    }
+
+    /// Iterate over every validated [`MainFlashPage`] in ascending address order.
+    #[inline]
+    #[must_use]
+    pub const fn iter(self) -> MainFlashPageIter {
+        MainFlashPageIter(self)
+    }
+}
+
+impl IntoIterator for MainFlashPageRange {
+    type Item = MainFlashPage;
+    type IntoIter = MainFlashPageIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Iterator yielding validated contiguous [`MainFlashPage`]s without
+/// per-page bounds re-validation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MainFlashPageIter(MainFlashPageRange);
+
+impl Iterator for MainFlashPageIter {
+    type Item = MainFlashPage;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (page, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some(page)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.0.len();
+        (remaining, Some(remaining))
+    }
+}
+
+impl DoubleEndedIterator for MainFlashPageIter {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (page, rest) = self.0.split_last()?;
+        self.0 = rest;
+        Some(page)
+    }
+}
+
+impl ExactSizeIterator for MainFlashPageIter {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl FusedIterator for MainFlashPageIter {}
 
 /// Validated non-empty half-open `u32` address range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,6 +613,66 @@ mod tests {
         assert_eq!(MainFlashPage::try_new(u32::MAX), None);
         assert_eq!(MainFlashPage::try_new(u32::MAX - page_size + 1), None);
         assert_eq!(MainFlashPage::try_new(0xffff_ff80), None);
+    }
+
+    #[test]
+    fn main_flash_page_range_validates_bounds_and_iterates() {
+        assert_eq!(core::mem::size_of::<MainFlashPageRange>(), 8);
+        assert_eq!(MainFlashPageRange::from_indices(16, 2), None);
+        assert_eq!(MainFlashPageRange::from_indices(0, 129), None);
+        assert_eq!(MainFlashPageRange::from_indices(129, 129), None);
+        assert_eq!(MainFlashPageRange::from_indices(128, 129), None);
+        assert_eq!(MainFlashPageRange::from_indices(u8::MAX, u8::MAX), None);
+
+        let empty_start = MainFlashPageRange::from_indices(0, 0).unwrap();
+        assert!(empty_start.is_empty());
+        assert_eq!(empty_start.len(), 0);
+        assert_eq!(empty_start.first(), None);
+        assert_eq!(empty_start.split_first(), None);
+        assert_eq!(empty_start.split_last(), None);
+        assert_eq!(empty_start.into_iter().next(), None);
+        assert_eq!(empty_start.into_iter().next_back(), None);
+
+        let empty_end = MainFlashPageRange::from_indices(128, 128).unwrap();
+        assert!(empty_end.is_empty());
+        assert_eq!(empty_end.len(), 0);
+        assert_eq!(empty_end.into_iter().next(), None);
+
+        let single = MainFlashPageRange::from_indices(2, 3).unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(!single.is_empty());
+        let (head, tail) = single.split_first().unwrap();
+        assert_eq!(head, MainFlashPage::from_index(2).unwrap());
+        assert!(tail.is_empty());
+        let (last, prefix) = single.split_last().unwrap();
+        assert_eq!(last, head);
+        assert!(prefix.is_empty());
+
+        let slot_a = MainFlashPageRange::from_indices(2, 16).unwrap();
+        assert_eq!(slot_a.len(), 14);
+        assert_eq!(slot_a.first(), MainFlashPage::from_index(2));
+        let mut iter = slot_a.into_iter();
+        assert_eq!(iter.len(), 14);
+        assert_eq!(iter.size_hint(), (14, Some(14)));
+        for idx in 2u8..16 {
+            assert_eq!(iter.next(), MainFlashPage::from_index(idx));
+        }
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next(), None);
+
+        let mut rev = slot_a.into_iter().rev();
+        for idx in (2u8..16).rev() {
+            assert_eq!(rev.next(), MainFlashPage::from_index(idx));
+        }
+        assert_eq!(rev.next(), None);
+
+        let full = MainFlashPageRange::from_indices(0, MAIN_FLASH_PAGES_U8).unwrap();
+        assert_eq!(full.len(), 128);
+        assert_eq!(full.into_iter().count(), 128);
+        assert_eq!(
+            full.into_iter().next_back(),
+            MainFlashPage::from_index(MAIN_FLASH_PAGES_U8 - 1)
+        );
     }
 
     #[cfg(not(target_arch = "arm"))]

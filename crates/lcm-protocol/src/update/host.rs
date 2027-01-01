@@ -3,11 +3,11 @@
 use hk32f030m::PAGE_SIZE;
 use vesc_protocol::{BeWriter, LeWriter, parse_short_frame};
 
-use super::bootloader::{is_slot_b_header, verify_bl_slot};
+use super::bootloader::{StagedUpdater, is_slot_b_header};
 use super::layout::{
     APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET_U32, APP_SLOT_SIZE,
-    BL_SLOT_B_MAGIC, MANIFEST_CRC_OFFSET, MANIFEST_FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN,
-    REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN, SLOT_B_BASE,
+    MANIFEST_CRC_OFFSET, MANIFEST_FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN, REQUEST_LEN,
+    REQUEST_PAYLOAD_LEN, RESPONSE_LEN,
 };
 use super::manifest::verify_app;
 use super::transfer::{Message, decode_request_payload, encode_page_response_into};
@@ -61,8 +61,7 @@ pub fn package_app_into(
     out: &mut [u8; APP_SLOT_SIZE],
 ) -> Result<(), UpdateError> {
     let entry_pc = if is_slot_b_header(app_body) {
-        verify_bl_slot(app_body, BL_SLOT_B_MAGIC, SLOT_B_BASE, APP_BODY_SIZE)
-            .ok_or(UpdateError::InvalidImage)?
+        StagedUpdater::verify(app_body).ok_or(UpdateError::InvalidImage)?
     } else {
         APP_BASE + APP_CODE_OFFSET_U32 + 1
     };
