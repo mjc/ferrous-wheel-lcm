@@ -507,15 +507,119 @@ fn qml_delegates_update_and_settings_transitions_to_the_session_command() {
     assert!(!UI_QML.contains("send([cmd.settingsPoll"));
     assert!(!UI_QML.contains("function requestRestart"));
     assert!(!UI_QML.contains("property double deadline"));
-    assert!(UI_QML.contains("bridgeTxState = b[14]"));
-    assert!(UI_QML.contains("if (b[14] !== updateStateCode.idle) nextPoll = 0"));
-    assert!(UI_QML.contains(
-        "if (live && !settingsAttempted && !firmwareMenu.visible && !picker.visible && !busy)"
-    ));
-    assert!(
-        UI_QML.contains("if (wasSettingsLoaded && !settingsLoaded) settingsPreviewActive = false")
+    assert_eq!(UI_QML.matches("property bool confirming:").count(), 1);
+}
+
+#[test]
+fn qml_ui_packet_shapes_are_decoded_and_replied_to_by_handle_command() {
+    fn command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8; MAX_REPLY_LEN]) -> usize {
+        handle_command(state, packet, reply)
+            .unwrap_or_else(|| panic!("QML packet was not decoded: {packet:?}"))
+    }
+
+    fn intent(
+        state: &mut BridgeState,
+        token: SessionToken,
+        request_id: u8,
+        kind: u8,
+        args: &[u8],
+        reply: &mut [u8; MAX_REPLY_LEN],
+    ) -> u8 {
+        let token_bytes = token.as_u16().to_le_bytes();
+        let mut packet = std::vec::Vec::with_capacity(6 + args.len());
+        packet.extend_from_slice(&[
+            CMD_UI_SESSION,
+            UI_INTENT,
+            token_bytes[0],
+            token_bytes[1],
+            request_id,
+            kind,
+        ]);
+        packet.extend_from_slice(args);
+        assert_eq!(command(state, &packet, reply), UI_INTENT_ACK_LEN);
+        assert_eq!(&reply[..2], &[CMD_UI_SESSION, UI_INTENT]);
+        assert_eq!(reply[5], request_id);
+        reply[2]
+    }
+
+    // These shapes mirror QML's send, sendUiIntent, sendPage and tick
+    // constructors. Every reply is produced by this bridge's actual parser.
+    assert!(UI_QML.contains("var packet = new Uint8Array(6 + args.length)"));
+    assert!(UI_QML.contains("packet.set(args, 6)"));
+    assert!(UI_QML.contains("packet[4] = page"));
+    assert!(UI_QML.contains("packet.set(image.subarray("));
+
+    let mut state = BridgeState::new();
+    let mut reply = [0; MAX_REPLY_LEN];
+    assert_eq!(
+        command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply),
+        UI_PREFIX_LEN
     );
-    assert!(!UI_QML.contains("&& (!image || writeConfirmed)"));
+    assert_eq!(&reply[..3], &[CMD_UI_SESSION, UI_OPEN, UI_STATUS_OK]);
+    let token = SessionToken::from_raw(u16::from_le_bytes([reply[3], reply[4]]));
+
+    let token_bytes = token.as_u16().to_le_bytes();
+    let poll = [CMD_UI_SESSION, UI_POLL, token_bytes[0], token_bytes[1]];
+    assert_eq!(command(&mut state, &poll, &mut reply), UI_POLL_REPLY_LEN);
+    assert_eq!(&reply[..3], &[CMD_UI_SESSION, UI_POLL, UI_STATUS_OK]);
+    assert_eq!(command(&mut state, &[CMD_HELLO], &mut reply), HELLO_LEN);
+    assert_eq!(reply[0], CMD_HELLO);
+
+    assert_eq!(
+        intent(&mut state, token, 1, UI_SETTINGS, &[0, 0, 0], &mut reply),
+        UI_STATUS_OK
+    );
+    assert_eq!(
+        intent(&mut state, token, 2, UI_CANCEL_SETTINGS, &[], &mut reply),
+        UI_STATUS_OK
+    );
+    for (request_id, args) in [(3, [1, 2, 0x84]), (4, [2, 2, 0xff]), (5, [3, 2, 3])] {
+        intent(
+            &mut state,
+            token,
+            request_id,
+            UI_SETTINGS,
+            &args,
+            &mut reply,
+        );
+    }
+
+    assert_eq!(
+        intent(
+            &mut state,
+            token,
+            6,
+            UI_BEGIN_IMAGE,
+            &[2, 0, 0, 0, 0x34, 0x12],
+            &mut reply,
+        ),
+        UI_STATUS_OK
+    );
+    let mut page = std::vec![0; 5 + PAGE_SIZE];
+    page[..5].copy_from_slice(&[CMD_UI_SESSION, UI_PAGE, token_bytes[0], token_bytes[1], 0]);
+    assert_eq!(command(&mut state, &page, &mut reply), UI_PREFIX_LEN + 1);
+    assert_eq!(reply[1], UI_PAGE);
+    assert_eq!(reply[5], 0);
+    assert_eq!(
+        intent(&mut state, token, 7, UI_RESET_UPDATE, &[], &mut reply),
+        UI_STATUS_OK
+    );
+
+    // Remaining QML intents are parsed even when state preconditions fail.
+    // The ACK preserves the request ID for QML correlation.
+    let mut fresh = BridgeState::new();
+    assert_eq!(
+        command(&mut fresh, &[CMD_UI_SESSION, UI_OPEN], &mut reply),
+        UI_PREFIX_LEN
+    );
+    let fresh_token = SessionToken::from_raw(u16::from_le_bytes([reply[3], reply[4]]));
+    for (request_id, kind, args) in [
+        (8, UI_ARM_EMBEDDED, &[][..]),
+        (9, UI_RETRY_RECOVERY, &[][..]),
+    ] {
+        let status = intent(&mut fresh, fresh_token, request_id, kind, args, &mut reply);
+        assert!(status <= UI_STATUS_IGNORED);
+    }
 }
 
 #[test]

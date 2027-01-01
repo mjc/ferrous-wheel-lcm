@@ -25,6 +25,25 @@ fn feed(state: &mut BridgeState, bytes: &[u8], tx: &mut [u8; MAX_TX_CHUNK]) {
 }
 
 #[test]
+fn loader_traffic_invalidates_idle_ui_settings() {
+    let mut state = BridgeState::new();
+    let token = state.ui.open(OtaState::Idle, false).token;
+    let read = SettingsIntent::new(SettingsIntentKind::Read, 0, 0);
+    assert!(state.ui.queue_settings(token, read, false).is_ok());
+    state.ui.settings_finished(false);
+    state.ui.set_settings_loaded(true);
+    let mut request = [0_u8; lcm_protocol::update::REQUEST_LEN];
+    request[1] = 11;
+    request[2..7].copy_from_slice(&lcm_protocol::update::FRAME_PREFIX);
+    request[8] = 7;
+    request[9..13].copy_from_slice(&5_u32.to_le_bytes());
+    assert!(vesc_protocol::seal_short_frame(&mut request));
+    feed(&mut state, &request, &mut [0; MAX_TX_CHUNK]);
+    assert!(!state.ui.settings_loaded());
+    assert!(!state.ui.settings_attempted());
+}
+
+#[test]
 fn init_in_place_matches_new() {
     let pinned = std::boxed::Box::pin_with(BridgeState::init_in_place()).unwrap();
     let fresh = BridgeState::new();

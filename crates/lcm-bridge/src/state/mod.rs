@@ -240,6 +240,9 @@ impl BridgeState {
                 if !was_sending && self.update.state() == OtaState::Sending {
                     self.settings.invalidate_cache();
                     self.ui.invalidate_settings();
+                } else if !self.settings.is_in_flight() {
+                    // The loader is running, so the app must be read again.
+                    self.ui.invalidate_settings();
                 }
                 action
             }

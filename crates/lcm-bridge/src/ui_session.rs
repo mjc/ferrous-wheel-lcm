@@ -2,7 +2,8 @@
 
 use crate::protocol::OtaState;
 
-const SESSION_LEASE_MS: u32 = 3_000;
+/// Covers the 3 s QML request timeout plus its one retry.
+const SESSION_LEASE_MS: u32 = 10_000;
 const UPDATE_RECOVERY_TIMEOUT_MS: u32 = 45_000;
 const UPDATE_READY_TIMEOUT_MS: u32 = 120_000;
 const UPDATE_RESTART_BACKOFF_MS: u16 = 1_500;
@@ -194,7 +195,10 @@ impl UpdateFlow {
     fn observe(&mut self, ota_state: OtaState, pages_sent: u8, confirm_version: u32) {
         match self.phase {
             UiUpdatePhase::Idle => {
-                if ota_state != OtaState::Idle {
+                if matches!(
+                    ota_state,
+                    OtaState::Loading | OtaState::Armed | OtaState::Sending
+                ) {
                     self.adopt(ota_state);
                 }
             }
@@ -254,9 +258,15 @@ impl SettingsFlow {
         }
     }
 
+    /// Drop work in flight. An idle cache stays usable across a lease renewal.
     fn cancel(&mut self) -> bool {
         let was_active = self.current.is_some() || self.pending.is_some();
-        *self = Self::new();
+        if was_active {
+            *self = Self {
+                preview_unsupported: self.preview_unsupported,
+                ..Self::new()
+            };
+        }
         was_active
     }
 }
@@ -435,11 +445,14 @@ impl UiSession {
         if self.update.phase != UiUpdatePhase::Ready {
             return Err(SessionError::NotReady);
         }
+        let watching_existing = self.update.watching_existing;
         self.update.begin_waiting(
             self.update.target_version,
             self.update.expected_crc16,
             MAX_MANUAL_RESTARTS,
         );
+        // An adopted update has no target version to compare on completion.
+        self.update.watching_existing = watching_existing;
         Ok(())
     }
 
@@ -515,7 +528,11 @@ impl UiSession {
         if !self.touch(token) {
             return Err(SessionError::StaleToken);
         }
-        Ok(self.settings.cancel())
+        let was_active = self.settings.cancel();
+        // A cancelled read must not restart by itself.
+        self.settings.attempted = true;
+        self.settings.loaded = false;
+        Ok(was_active)
     }
 
     pub(crate) fn invalidate_settings(&mut self) {
@@ -710,6 +727,19 @@ mod tests {
     }
 
     #[test]
+    fn lost_page_reply_can_be_retried_after_the_qml_request_timeout() {
+        let (mut session, token) = opened(OtaState::Idle);
+        assert_eq!(session.begin_image(token, 7, 0x9d37, false, false), Ok(()));
+        assert_eq!(session.accept_page(token, 0), Ok(PageDecision::Accepted));
+
+        // The bridge accepted page 0, but the 3-second QML request timeout
+        // loses its reply. QML resends that page with the same live token.
+        session.advance(3_000, OtaState::Loading, 0, 0);
+        assert_eq!(session.accept_page(token, 0), Ok(PageDecision::Duplicate));
+        assert_eq!(session.update_phase(), UiUpdatePhase::Uploading);
+    }
+
+    #[test]
     fn reopening_during_partial_upload_resets_it_but_preserves_armed_work() {
         let (mut session, old) = opened(OtaState::Idle);
         assert_eq!(session.begin_image(old, 7, 1, false, false), Ok(()));
@@ -792,6 +822,48 @@ mod tests {
     }
 
     #[test]
+    fn adopted_update_can_be_restarted_and_confirmed_without_known_version() {
+        let (mut session, token) = opened(OtaState::Armed);
+        assert_eq!(session.retry_recovery(token), Ok(()));
+        session.advance(1, OtaState::Sending, 1, 0);
+        session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT, 42);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Done);
+    }
+
+    #[test]
+    fn cancelled_read_remains_attempted_and_unloaded() {
+        let (mut session, token) = opened(OtaState::Idle);
+        let read = SettingsIntent::new(SettingsIntentKind::Read, 0, 0);
+        session.set_settings_loaded(true);
+        assert_eq!(
+            session.queue_settings(token, read, false),
+            Ok(SettingsRequest::Start(read))
+        );
+        assert_eq!(session.cancel_settings(token), Ok(true));
+        assert!(session.settings_attempted());
+        assert!(!session.settings_loaded());
+        assert_eq!(session.settings_current(), None);
+    }
+
+    #[test]
+    fn reopening_idle_settings_preserves_loaded_state() {
+        let (mut session, _) = opened(OtaState::Idle);
+        session.set_settings_loaded(true);
+        let reopened = session.open(OtaState::Idle, false);
+        assert!(!reopened.effects.cancel_settings);
+        assert!(session.settings_loaded());
+    }
+
+    #[test]
+    fn idle_session_ignores_old_terminal_update_states() {
+        for old in [OtaState::Done, OtaState::Error] {
+            let (mut session, _) = opened(OtaState::Idle);
+            session.advance(1, old, UPDATE_PAGE_COUNT, 42);
+            assert_eq!(session.update_phase(), UiUpdatePhase::Idle);
+        }
+    }
+
+    #[test]
     fn update_monitoring_deadlines_fail_closed() {
         let (mut waiting, token) = opened(OtaState::Idle);
         assert_eq!(waiting.embedded_armed(token, 9, false, false), Ok(()));
@@ -853,7 +925,7 @@ mod tests {
             session.begin_image(token, 7, 1, false, true),
             Err(SessionError::Busy)
         );
-        let effects = session.advance(3_000, OtaState::Idle, 0, 0);
+        let effects = session.advance(10_000, OtaState::Idle, 0, 0);
         assert!(effects.cancel_settings);
         assert!(!session.touch(token));
 
@@ -862,7 +934,7 @@ mod tests {
             session.begin_image(reopened.token, 7, 1, false, false),
             Ok(())
         );
-        let effects = session.advance(3_000, OtaState::Loading, 0, 0);
+        let effects = session.advance(10_000, OtaState::Loading, 0, 0);
         assert!(effects.reset_update);
         assert_eq!(session.update_phase(), UiUpdatePhase::Idle);
     }
