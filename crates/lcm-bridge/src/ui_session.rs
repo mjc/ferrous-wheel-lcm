@@ -179,7 +179,7 @@ impl UiSession {
 mod tests {
     use super::{
         PageDecision, SessionError, SessionToken, SettingsIntent, SettingsIntentKind,
-        SettingsRequest, UiSession, UiUpdatePhase, UPDATE_PAGE_COUNT,
+        SettingsRequest, UPDATE_PAGE_COUNT, UiSession, UiUpdatePhase,
     };
     use crate::protocol::OtaState;
 
