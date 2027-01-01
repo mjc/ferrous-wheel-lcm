@@ -22,7 +22,7 @@ mod target {
     use hk32f030m::regs::{
         AhbClocks, GPIO_BSRR, GPIO_MODER, GPIOA_BASE, Pin, PinMode, RCC_BASE, rcc,
     };
-    use hk32f030m::{MainFlashPage, PAGE_SIZE};
+    use hk32f030m::{MainFlashPage, MainFlashPageRange, PAGE_SIZE};
     use lcm_protocol::update::{
         BL_BASE, BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC, BL_VERSION_CURRENT,
         BOOTLOADER_PAGES_U8, BOOTLOADER_WRPR_MASK, PageIndex, SHIM_PAGES_U8, verify_bl_slot,
@@ -53,27 +53,20 @@ mod target {
         padded
     };
 
-    // Build and validate every Slot A destination at compile time.
-    const SLOT_A_PAGE_COUNT: usize = BL_SIZE / PAGE_SIZE;
-    const SLOT_A_PAGES: [SlotAPage; SLOT_A_PAGE_COUNT] = {
-        assert!(BL_SIZE.is_multiple_of(PAGE_SIZE));
-        assert!(SLOT_A_PAGE_COUNT > 1);
-        let Some(first) = MainFlashPage::from_index(SHIM_PAGES_U8) else {
-            panic!("Slot A starts outside main flash");
+    // Validate the Slot A contiguous page range and split at compile time.
+    const SLOT_A_PAGES: MainFlashPageRange = {
+        let Some(range) = MainFlashPageRange::from_indices(SHIM_PAGES_U8, BOOTLOADER_PAGES_U8)
+        else {
+            panic!("Slot A range outside main flash");
         };
-        let mut pages = [SlotAPage(first); SLOT_A_PAGE_COUNT];
-        let mut offset = 0usize;
-        let mut index = SHIM_PAGES_U8;
-        while offset < SLOT_A_PAGE_COUNT {
-            let Some(page) = MainFlashPage::from_index(index) else {
-                panic!("Slot A extends outside main flash");
-            };
-            pages[offset] = SlotAPage(page);
-            index += 1;
-            offset += 1;
-        }
-        assert!(index == BOOTLOADER_PAGES_U8);
-        pages
+        assert!(BL_SIZE.is_multiple_of(PAGE_SIZE));
+        assert!(range.len() == BL_SIZE / PAGE_SIZE);
+        assert!(range.len() > 1);
+        range
+    };
+    const SLOT_A_SPLIT: (SlotAPage, MainFlashPageRange) = match SLOT_A_PAGES.split_first() {
+        Some((header, body)) => (SlotAPage(header), body),
+        None => panic!("Slot A has no header page"),
     };
 
     /// A validated physical page within Slot A, never in the immutable shim.
@@ -84,12 +77,10 @@ mod target {
         #[inline(never)]
         fn matches(self, expected: &[u8; PAGE_SIZE]) -> bool {
             let current = flash::page_bytes(self.0);
-            for i in 0..PAGE_SIZE {
-                if current[i] != expected[i] {
-                    return false;
-                }
-            }
-            true
+            current
+                .iter()
+                .enumerate()
+                .all(|(i, &byte)| byte == expected[i])
         }
 
         fn write(self, ramcode: &RamcodeReady, data: &FlashPage) -> Result<(), InstallError> {
@@ -101,15 +92,15 @@ mod target {
 
     impl SlotA {
         fn header() -> SlotAPage {
-            SLOT_A_PAGES[0]
+            SLOT_A_SPLIT.0
         }
 
         fn pages() -> impl ExactSizeIterator<Item = SlotAPage> {
-            SLOT_A_PAGES.iter().copied()
+            SLOT_A_PAGES.into_iter().map(SlotAPage)
         }
 
         fn body_pages() -> impl ExactSizeIterator<Item = SlotAPage> {
-            Self::pages().skip(1)
+            SLOT_A_SPLIT.1.into_iter().map(SlotAPage)
         }
     }
 
@@ -125,7 +116,7 @@ mod target {
         }
 
         fn body_pages() -> impl ExactSizeIterator<Item = &'static [u8; PAGE_SIZE]> {
-            Self::pages().skip(1)
+            NEW_BL_PADDED.as_chunks::<PAGE_SIZE>().0[1..].iter()
         }
     }
 
@@ -172,11 +163,12 @@ mod target {
         }
     }
 
+    #[repr(u8)]
     enum InstallError {
-        RefusedBeforeErase,
-        FailedAfterErase,
-        InvalidImage,
-        NoAttempts,
+        RefusedBeforeErase = 1,
+        FailedAfterErase = 2,
+        InvalidImage = 3,
+        NoAttempts = 4,
     }
 
     #[inline(never)]
@@ -283,14 +275,14 @@ mod target {
         header_page: SlotAPage,
         buf_slot: &mut core::mem::MaybeUninit<FlashPage>,
     ) -> Result<(), InstallError> {
-        let mut result = Err(InstallError::NoAttempts);
+        let mut last_err = InstallError::NoAttempts;
         for _ in 0..MAX_RETRIES {
-            result = install_slot_a_once(ramcode, header_page, buf_slot);
-            if result.is_ok() {
-                break;
+            match install_slot_a_once(ramcode, header_page, buf_slot) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_err = err,
             }
         }
-        result
+        Err(last_err)
     }
 
     fn updater_main() -> ! {
