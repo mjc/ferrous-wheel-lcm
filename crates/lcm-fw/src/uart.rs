@@ -44,6 +44,12 @@ enum Phase {
     Rx,
 }
 
+// Only a terminal event retires the request and resolves its reply tag.
+enum Completion {
+    Timeout,
+    Received(NonZeroU8),
+}
+
 /// Zero-sized mutable borrow token proving [`UartSession`] is idle.
 ///
 /// While this token is alive, Rust's borrow checker prevents starting or
@@ -71,7 +77,7 @@ pub trait UartRequest: Copy {
     type Kind: Copy;
     /// Static TX bytes, or `None` for a caller-buffered transmission.
     fn frame(self) -> Option<&'static [u8]>;
-    /// Tag returned on completion or timeout.
+    /// Resolve the reply tag once, when the frame completes or times out.
     fn kind(self) -> Self::Kind;
 }
 
@@ -186,7 +192,13 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
         now_ms: u8,
     ) -> Option<(K, Option<NonZeroU8>)> {
         let request = self.request?;
-        self.poll_active(port, buf, buf_tx_len, now_ms, request)
+        let completion = self.poll_active(port, buf, buf_tx_len, now_ms, request)?;
+        self.request = None;
+        let len = match completion {
+            Completion::Timeout => None,
+            Completion::Received(len) => Some(len),
+        };
+        Some((request.kind(), len))
     }
 
     #[inline(never)]
@@ -197,12 +209,11 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
         buf_tx_len: usize,
         now_ms: u8,
         request: R,
-    ) -> Option<(K, Option<NonZeroU8>)> {
+    ) -> Option<Completion> {
         let is_tx = self.phase == Phase::Tx;
         let limit = if is_tx { TX_TIMEOUT_MS } else { RX_TIMEOUT_MS };
         if now_ms.wrapping_sub(self.started_ms) >= limit {
-            self.request = None;
-            return Some((request.kind(), None));
+            return Some(Completion::Timeout);
         }
         if is_tx {
             let mut pos = self.pos;
@@ -225,15 +236,10 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
             self.started_ms = now_ms;
             return None;
         }
-        self.poll_rx_into(port, buf, request.kind())
+        self.poll_rx_into(port, buf).map(Completion::Received)
     }
 
-    fn poll_rx_into(
-        &mut self,
-        port: &mut impl UartPort,
-        rx_buf: &mut [u8],
-        kind: K,
-    ) -> Option<(K, Option<NonZeroU8>)> {
+    fn poll_rx_into(&mut self, port: &mut impl UartPort, rx_buf: &mut [u8]) -> Option<NonZeroU8> {
         let mut used_usize = usize::from(self.pos);
         let mut budget = MAX_DRAIN_POLLS;
         while budget != 0 {
@@ -249,8 +255,7 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
             match push_short_frame_byte(rx_buf, &mut used_usize, byte, false) {
                 Ok(Some(len)) => match u8::try_from(len) {
                     Ok(frame_len) => {
-                        self.request = None;
-                        return Some((kind, NonZeroU8::new(frame_len)));
+                        return NonZeroU8::new(frame_len);
                     }
                     Err(_) => used_usize = 0,
                 },
@@ -326,6 +331,53 @@ mod tests {
         frame[2..2 + payload.len()].copy_from_slice(payload);
         assert!(seal_short_frame(&mut frame));
         frame
+    }
+
+    #[test]
+    fn reply_tag_is_resolved_once_only_on_completion_or_timeout() {
+        use core::cell::Cell;
+
+        #[derive(Clone, Copy)]
+        struct Counted<'a>(&'a Cell<u8>);
+
+        impl UartRequest for Counted<'_> {
+            type Kind = u8;
+
+            fn frame(self) -> Option<&'static [u8]> {
+                Some(&REQ_FRAME)
+            }
+
+            fn kind(self) -> u8 {
+                self.0.set(self.0.get() + 1);
+                7
+            }
+        }
+
+        let calls = Cell::new(0);
+        let mut port = MockPort::new(2 * REQ_FRAME.len());
+        let mut uart = UartSession::new();
+        let mut buf = [0; 32];
+        uart.begin(&mut port, Counted(&calls), 0);
+        for now in 0..4 {
+            assert_eq!(uart.poll_frame_shared(&mut port, &mut buf, 0, now), None);
+        }
+        assert_eq!(calls.get(), 0);
+        port.rx_queue.extend(REQ_FRAME.map(RxByte::Byte));
+        assert_eq!(
+            uart.poll_frame_shared(&mut port, &mut buf, 0, 4),
+            Some((7, NonZeroU8::new(6)))
+        );
+        assert!(uart.is_idle());
+        assert_eq!(calls.get(), 1);
+
+        uart.begin(&mut port, Counted(&calls), 5);
+        assert_eq!(uart.poll_frame_shared(&mut port, &mut buf, 0, 5), None);
+        assert_eq!(
+            uart.poll_frame_shared(&mut port, &mut buf, 0, 5 + RX_TIMEOUT_MS),
+            Some((7, None))
+        );
+        assert!(uart.is_idle());
+        assert_eq!(calls.get(), 2);
     }
 
     fn rx_byte_strategy() -> impl Strategy<Value = RxByte> {

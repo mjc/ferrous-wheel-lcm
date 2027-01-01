@@ -1,7 +1,7 @@
 //! A sample may wait for the UART. Permission to send it lasts only until
 //! the next mutation of the app, including a telemetry or settings change.
 
-use super::{App, Exchange, HEADLIGHT_PERIOD_MS, PollKind, PollRequest, bar_poll::RideGrant};
+use super::{App, Exchange, HEADLIGHT_PERIOD_MS, PollKind, bar_poll::RideGrant};
 use crate::uart::{UartPort, UartSession};
 
 /// One pending opportunity, independent of any request already in flight.
@@ -27,9 +27,7 @@ impl RideGrant<'_> {
         now_ms: u8,
         window: Window<'_>,
     ) -> InFlight {
-        window
-            .uart
-            .begin(port, Exchange::Poll(PollRequest::Imu), now_ms);
+        window.uart.begin(port, Exchange::Imu, now_ms);
         InFlight(window.deadline)
     }
 }

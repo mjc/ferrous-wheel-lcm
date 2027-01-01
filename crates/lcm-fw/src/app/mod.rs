@@ -138,11 +138,7 @@ impl PollRequest {
     /// Poll result tag stored by the UART session.
     #[must_use]
     pub const fn kind(self) -> PollKind {
-        match self {
-            Self::Telemetry(_) => PollKind::Telemetry,
-            Self::Imu => PollKind::Imu,
-            Self::Battery => PollKind::Battery,
-        }
+        Exchange::from_poll(self).poll_kind()
     }
 
     /// Pre-sealed short request frame.
@@ -158,13 +154,39 @@ impl PollRequest {
     }
 }
 
-/// A buffered settings reply and a static poll share one transport slot.
+/// Keep one request tag in the UART slot. The two selective reads share
+/// their frame but have different completion handlers.
 #[derive(Clone, Copy)]
 pub(crate) enum Exchange {
-    Poll(PollRequest),
+    Telemetry(UniversalRequest),
+    Imu,
+    Battery,
     SettingsReply,
     #[cfg(all(feature = "pixel-stream", target_os = "none"))]
     Pixels,
+}
+
+impl Exchange {
+    #[inline(always)]
+    const fn from_poll(poll: PollRequest) -> Self {
+        match poll {
+            PollRequest::Telemetry(req) => Self::Telemetry(req),
+            PollRequest::Imu => Self::Imu,
+            PollRequest::Battery => Self::Battery,
+        }
+    }
+
+    #[inline(always)]
+    const fn poll_kind(self) -> PollKind {
+        match self {
+            Self::Telemetry(_) => PollKind::Telemetry,
+            Self::Imu => PollKind::Imu,
+            Self::Battery => PollKind::Battery,
+            Self::SettingsReply => PollKind::SettingsReply,
+            #[cfg(all(feature = "pixel-stream", target_os = "none"))]
+            Self::Pixels => PollKind::Pixels,
+        }
+    }
 }
 
 impl crate::uart::UartRequest for Exchange {
@@ -172,7 +194,11 @@ impl crate::uart::UartRequest for Exchange {
 
     fn frame(self) -> Option<&'static [u8]> {
         match self {
-            Self::Poll(request) => Some(request.frame()),
+            Self::Telemetry(UniversalRequest::VescValues) | Self::Battery => {
+                Some(&VALUES_SETUP_SELECTIVE_REQUEST_FRAME)
+            }
+            Self::Telemetry(request) => Some(PollRequest::Telemetry(request).frame()),
+            Self::Imu => Some(PollRequest::Imu.frame()),
             Self::SettingsReply => None,
             #[cfg(all(feature = "pixel-stream", target_os = "none"))]
             Self::Pixels => Some(UniversalRequest::Refloat.frame()),
@@ -181,12 +207,7 @@ impl crate::uart::UartRequest for Exchange {
 
     #[cfg_attr(all(feature = "pixel-stream", target_os = "none"), inline(never))]
     fn kind(self) -> PollKind {
-        match self {
-            Self::Poll(request) => request.kind(),
-            Self::SettingsReply => PollKind::SettingsReply,
-            #[cfg(all(feature = "pixel-stream", target_os = "none"))]
-            Self::Pixels => PollKind::Pixels,
-        }
+        self.poll_kind()
     }
 }
 
@@ -360,7 +381,7 @@ impl App {
         {
             Exchange::SettingsReply
         } else {
-            Exchange::Poll(self.next_poll_request())
+            Exchange::from_poll(self.next_poll_request())
         }
     }
 
