@@ -55,15 +55,19 @@ const UPDATE_STATUS_LEN: usize = 12;
 const EMBEDDED_INFO_LEN: usize = 6;
 const EMBEDDED_ACTION_ARM: u8 = 0x01;
 
-const SETTINGS_ACK_QUEUED: u8 = 0;
-const SETTINGS_ACK_BUSY_OTA: u8 = 1;
-const SETTINGS_ACK_BUSY_REQUEST: u8 = 2;
-const SETTINGS_ACK_UART_UNAVAILABLE: u8 = 3;
-const SETTINGS_ACK_NOT_READ: u8 = 4;
-const SETTINGS_ACK_INVALID_VALUE: u8 = 5;
-const SETTINGS_ACK_NOT_REQUESTED: u8 = 0xff;
-
 const _: () = assert!(MAX_TX_CHUNK >= lcm_protocol::update::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
+
+wire_enum! {
+    pub(crate) enum SettingsAck {
+        Queued = 0,
+        BusyOta = 1,
+        BusyRequest = 2,
+        UartUnavailable = 3,
+        NotRead = 4,
+        InvalidValue = 5,
+        NotRequested = 0xff,
+    }
+}
 
 wire_enum! {
     /// Status code describing `HW_UART_DEV` initialization.
@@ -180,10 +184,15 @@ impl PageStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateCommand<'a> {
     Begin,
-    Page {
-        page: Option<lcm_protocol::update::PageIndex>,
-        data: Option<&'a [u8; lcm_protocol::PAGE_SIZE]>,
-    },
+    Page(
+        Result<
+            (
+                lcm_protocol::update::PageIndex,
+                &'a [u8; lcm_protocol::PAGE_SIZE],
+            ),
+            PageStatus,
+        >,
+    ),
     Arm {
         crc16: u16,
     },
@@ -239,8 +248,13 @@ impl<'a> Command<'a> {
                     .read_u8()
                     .ok()
                     .and_then(lcm_protocol::update::PageIndex::try_new);
-                let data = <&[u8; lcm_protocol::PAGE_SIZE]>::try_from(reader.rest()).ok();
-                Some(Self::Update(UpdateCommand::Page { page, data }))
+                let data = <&[u8; lcm_protocol::PAGE_SIZE]>::try_from(reader.rest());
+                let page = match (page, data) {
+                    (_, Err(_)) => Err(PageStatus::InvalidLength),
+                    (None, Ok(_)) => Err(PageStatus::Rejected),
+                    (Some(page), Ok(bytes)) => Ok((page, bytes)),
+                };
+                Some(Self::Update(UpdateCommand::Page(page)))
             }
             CMD_UPDATE_ARM => {
                 let crc16 = u16::from_be_bytes(reader.read_array::<2>().ok()?);
@@ -385,37 +399,39 @@ fn encode_settings_poll(reply: &mut [u8], poll: SettingsPollSnapshot<'_>) -> Opt
     Some(SETTINGS_POLL_LEN)
 }
 
-fn encode_hello_into(
-    dst: &mut [u8; HELLO_LEN],
+#[derive(Clone, Copy)]
+struct HelloReply {
     hello: HelloSnapshot,
     embedded_version: Option<u32>,
     settings_ack_status: u8,
     settings_seq: u8,
     settings_phase: u8,
-) -> usize {
-    let rx_frames = hello.rx_frames.to_le_bytes();
-    let rx_age_ms = hello.rx_age_ms.to_le_bytes();
-    let has_embedded = embedded_version.is_some();
-    let embedded_version = embedded_version.unwrap_or(0).to_le_bytes();
+}
+
+fn encode_hello_into(dst: &mut [u8; HELLO_LEN], reply: HelloReply) -> usize {
+    let rx_frames = reply.hello.rx_frames.to_le_bytes();
+    let rx_age_ms = reply.hello.rx_age_ms.to_le_bytes();
+    let has_embedded = reply.embedded_version.is_some();
+    let embedded_version = reply.embedded_version.unwrap_or(0).to_le_bytes();
     *dst = [
         CMD_HELLO,
-        hello.uart_status.id(),
+        reply.hello.uart_status.id(),
         rx_frames[0],
         rx_frames[1],
         rx_frames[2],
         rx_frames[3],
         rx_age_ms[0],
         rx_age_ms[1],
-        hello.frame_kind.id(),
+        reply.hello.frame_kind.id(),
         u8::from(has_embedded),
         embedded_version[0],
         embedded_version[1],
         embedded_version[2],
         embedded_version[3],
-        hello.ota_state.id(),
-        settings_ack_status,
-        settings_seq,
-        settings_phase,
+        reply.hello.ota_state.id(),
+        reply.settings_ack_status,
+        reply.settings_seq,
+        reply.settings_phase,
     ];
     HELLO_LEN
 }
@@ -432,33 +448,35 @@ fn encode_hello(
     let (dst, _) = reply.split_first_chunk_mut::<HELLO_LEN>()?;
     Some(encode_hello_into(
         dst,
-        hello,
-        embedded_version,
-        settings_ack_status,
-        settings_seq,
-        settings_phase,
+        HelloReply {
+            hello,
+            embedded_version,
+            settings_ack_status,
+            settings_seq,
+            settings_phase,
+        },
     ))
 }
 
-fn settings_preflight(state: &BridgeState) -> Option<(u8, u8)> {
+fn settings_preflight(state: &BridgeState) -> Option<(SettingsAck, u8)> {
     if state.is_update_busy() {
-        return Some((SETTINGS_ACK_BUSY_OTA, 0));
+        return Some((SettingsAck::BusyOta, 0));
     }
     if state.is_settings_in_flight() {
-        return Some((SETTINGS_ACK_BUSY_REQUEST, state.settings_snapshot().seq));
+        return Some((SettingsAck::BusyRequest, state.settings_snapshot().seq));
     }
     if state.uart_status() != UartStatus::Ready {
-        return Some((SETTINGS_ACK_UART_UNAVAILABLE, 0));
+        return Some((SettingsAck::UartUnavailable, 0));
     }
     None
 }
 
-fn try_queue_settings_get(state: &mut BridgeState) -> (u8, u8) {
+fn try_queue_settings_get(state: &mut BridgeState) -> (SettingsAck, u8) {
     if let Some(err) = settings_preflight(state) {
         return err;
     }
     (
-        SETTINGS_ACK_QUEUED,
+        SettingsAck::Queued,
         state.queue_settings(SettingsAction::Get),
     )
 }
@@ -476,18 +494,20 @@ pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) 
             let (settings_ack, settings_seq) = if auto_read_settings && state.is_app_live() {
                 try_queue_settings_get(state)
             } else {
-                (SETTINGS_ACK_NOT_REQUESTED, state.settings_snapshot().seq)
+                (SettingsAck::NotRequested, state.settings_snapshot().seq)
             };
             let hello = state.hello_snapshot();
             let embedded_version = crate::embedded::EMBEDDED_APP.map(|app| app.version.get());
             let settings_phase = state.settings_snapshot().phase.id();
             Some(encode_hello_into(
                 hello_reply,
-                hello,
-                embedded_version,
-                settings_ack,
-                settings_seq,
-                settings_phase,
+                HelloReply {
+                    hello,
+                    embedded_version,
+                    settings_ack_status: settings_ack.id(),
+                    settings_seq,
+                    settings_phase,
+                },
             ))
         }
         Command::Update(command) => handle_update_command(state, command, reply),
@@ -504,22 +524,22 @@ fn handle_settings_command(
         SettingsCommand::Get => {
             let (ack, _) = reply.split_first_chunk_mut::<SETTINGS_ACK_LEN>()?;
             let (status, seq) = try_queue_settings_get(state);
-            Some(encode_settings_ack(ack, CMD_SETTINGS_GET, status, seq))
+            Some(encode_settings_ack(ack, CMD_SETTINGS_GET, status.id(), seq))
         }
         SettingsCommand::Set { op, value } => {
             let (ack, _) = reply.split_first_chunk_mut::<SETTINGS_ACK_LEN>()?;
             let (status, seq) = if let Some(err) = settings_preflight(state) {
                 err
             } else if !state.has_settings_snapshot() {
-                (SETTINGS_ACK_NOT_READ, 0)
+                (SettingsAck::NotRead, 0)
             } else if let Some(action) =
                 SettingsAction::from_raw(op, value).filter(|&a| a != SettingsAction::Get)
             {
-                (SETTINGS_ACK_QUEUED, state.queue_settings(action))
+                (SettingsAck::Queued, state.queue_settings(action))
             } else {
-                (SETTINGS_ACK_INVALID_VALUE, 0)
+                (SettingsAck::InvalidValue, 0)
             };
-            Some(encode_settings_ack(ack, CMD_SETTINGS_SET, status, seq))
+            Some(encode_settings_ack(ack, CMD_SETTINGS_SET, status.id(), seq))
         }
         SettingsCommand::Poll => encode_settings_poll(reply, state.settings_snapshot()),
         SettingsCommand::Cancel => {
@@ -544,12 +564,11 @@ fn handle_update_command(
             state.update_begin();
             Some(encode_ack(ack, CMD_UPDATE_BEGIN, 0))
         }
-        UpdateCommand::Page { page, data } => {
+        UpdateCommand::Page(page) => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            let status = match (page, data) {
-                (_, None) => PageStatus::InvalidLength,
-                (None, Some(_)) => PageStatus::Rejected,
-                (Some(page), Some(bytes)) => state.update_write_page(page, bytes),
+            let status = match page {
+                Err(status) => status,
+                Ok((page, bytes)) => state.update_write_page(page, bytes),
             };
             Some(encode_ack(ack, CMD_UPDATE_PAGE, status.as_u8()))
         }

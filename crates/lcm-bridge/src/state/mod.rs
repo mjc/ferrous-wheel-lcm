@@ -126,6 +126,8 @@ pub struct BridgeState {
     settings: SettingsSession,
 }
 
+const _: () = assert!(core::mem::size_of::<BridgeState>() <= 20_480);
+
 #[cfg(test)]
 impl Default for BridgeState {
     fn default() -> Self {

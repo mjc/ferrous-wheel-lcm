@@ -185,10 +185,9 @@ proptest! {
     ) {
         prop_assert_eq!(
             Command::parse(&[CMD_UPDATE_PAGE]),
-            Some(Command::Update(UpdateCommand::Page {
-                page: None,
-                data: None,
-            }))
+            Some(Command::Update(UpdateCommand::Page(Err(
+                PageStatus::InvalidLength
+            ))))
         );
         let mut packet = std::vec::Vec::with_capacity(2 + payload_len);
         packet.push(CMD_UPDATE_PAGE);
@@ -203,9 +202,16 @@ proptest! {
             None
         };
         match parsed {
-            Some(Command::Update(UpdateCommand::Page { page, data })) => {
-                prop_assert_eq!(page, expected_page);
-                prop_assert_eq!(data.map(<[u8; PAGE_SIZE]>::as_slice), expected_data);
+            Some(Command::Update(UpdateCommand::Page(Ok((page, data))))) => {
+                prop_assert_eq!(Some(page), expected_page);
+                prop_assert_eq!(Some(data.as_slice()), expected_data);
+            }
+            Some(Command::Update(UpdateCommand::Page(Err(PageStatus::InvalidLength)))) => {
+                prop_assert_eq!(expected_data, None);
+            }
+            Some(Command::Update(UpdateCommand::Page(Err(PageStatus::Rejected)))) => {
+                prop_assert!(expected_data.is_some());
+                prop_assert_eq!(expected_page, None);
             }
             other => prop_assert!(false, "unexpected parse result: {other:?}"),
         }

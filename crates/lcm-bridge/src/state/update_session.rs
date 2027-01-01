@@ -1,26 +1,17 @@
-//! Cohesive firmware update bridge session tracker owning staging buffer,
-//! generation-bound recovery trigger, and wire status counters together.
+//! Cohesive firmware update bridge session tracker owning staging and wire status.
 
 use lcm_protocol::PAGE_SIZE;
 use lcm_protocol::update::{self, Message, PageIndex};
 
 use crate::MAX_TX_CHUNK;
-use crate::protocol::{OtaState, PageStatus};
+use crate::protocol::PageStatus;
 use crate::staging::{ArmError, FrameStatus, SessionGen, StagedImage, WritePageError};
 
 use super::{TxAction, UpdateSnapshot};
 
-const UNSET_REQ_PAGE: u8 = 0xff;
-
-/// Single owner for all firmware update session state inside [`super::BridgeState`].
+/// Single owner for firmware update session state inside [`super::BridgeState`].
 pub(super) struct UpdateSession {
     staging: StagedImage,
-    enter_gen: Option<SessionGen>,
-    state: OtaState,
-    pages_sent: u8,
-    req_page: u8,
-    req_version: u32,
-    confirm_version: u32,
 }
 
 impl UpdateSession {
@@ -28,12 +19,6 @@ impl UpdateSession {
     {
         vescpkg_rs::init_in_place!(Self {
             staging: StagedImage::init_in_place(),
-            enter_gen: None,
-            state: OtaState::Idle,
-            pages_sent: 0,
-            req_page: UNSET_REQ_PAGE,
-            req_version: 0,
-            confirm_version: 0,
         })
     }
 
@@ -41,12 +26,6 @@ impl UpdateSession {
     pub(super) const fn new() -> Self {
         Self {
             staging: StagedImage::new(),
-            enter_gen: None,
-            state: OtaState::Idle,
-            pages_sent: 0,
-            req_page: UNSET_REQ_PAGE,
-            req_version: 0,
-            confirm_version: 0,
         }
     }
 
@@ -54,18 +33,12 @@ impl UpdateSession {
         self.staging.armed_generation().is_some()
     }
 
-    pub(super) const fn state(&self) -> OtaState {
-        self.state
+    pub(super) const fn state(&self) -> crate::protocol::OtaState {
+        self.staging.status().0
     }
 
     pub(super) fn begin(&mut self) {
         self.staging.begin();
-        self.enter_gen = None;
-        self.state = OtaState::Loading;
-        self.pages_sent = 0;
-        self.req_page = UNSET_REQ_PAGE;
-        self.req_version = 0;
-        self.confirm_version = 0;
     }
 
     pub(super) fn write_page(&mut self, page: PageIndex, bytes: &[u8; PAGE_SIZE]) -> PageStatus {
@@ -76,9 +49,7 @@ impl UpdateSession {
     }
 
     pub(super) fn arm(&mut self, crc16: u16) -> Result<(), ArmError> {
-        self.staging.arm(crc16)?;
-        self.state = OtaState::Armed;
-        Ok(())
+        self.staging.arm(crc16)
     }
 
     pub(super) fn arm_fallback(
@@ -86,40 +57,20 @@ impl UpdateSession {
         image: &'static [u8; update::APP_SLOT_SIZE],
         crc16: u16,
     ) -> Result<(), ArmError> {
-        self.staging.arm_fallback(image, crc16)?;
-        self.enter_gen = None;
-        self.state = OtaState::Armed;
-        self.pages_sent = 0;
-        self.req_page = UNSET_REQ_PAGE;
-        self.req_version = 0;
-        self.confirm_version = 0;
-        Ok(())
+        self.staging.arm_fallback(image, crc16)
     }
 
     pub(super) fn reset(&mut self) {
         self.staging.reset();
-        self.enter_gen = None;
-        self.state = OtaState::Idle;
-        self.pages_sent = 0;
-        self.req_page = UNSET_REQ_PAGE;
-        self.req_version = 0;
-        self.confirm_version = 0;
     }
 
     pub(super) fn queue_enter_ota(&mut self) -> bool {
-        let Some(generation) = self.staging.armed_generation() else {
-            return false;
-        };
-        self.enter_gen = Some(generation);
-        true
+        self.staging.queue_enter_ota()
     }
 
     /// Consume a queued `ENTER_OTA` frame if it still matches the armed session.
     pub(super) fn take_enter_ota(&mut self) -> bool {
-        let Some(enter_gen) = self.enter_gen.take() else {
-            return false;
-        };
-        self.staging.armed_generation() == Some(enter_gen)
+        self.staging.take_enter_ota()
     }
 
     pub(super) fn handle_rx_event(
@@ -127,48 +78,27 @@ impl UpdateSession {
         event: Message,
         ota_reply: &mut [u8; MAX_TX_CHUNK],
     ) -> TxAction {
-        // Any bootloader frame proves the LCM already left the app;
-        // cancel any pending ENTER_OTA trigger so it cannot fire after flash.
-        self.enter_gen = None;
+        self.staging.cancel_enter_ota();
         match self.staging.handle_event(event, ota_reply) {
-            FrameStatus::Response { generation, page } => {
-                if let Message::Request {
-                    current_version, ..
-                } = event
-                {
-                    self.req_page = page.as_u8();
-                    self.req_version = current_version;
-                }
-                self.state = OtaState::Sending;
-                TxAction::SendPage { generation, page }
-            }
-            FrameStatus::Confirmed { .. } => {
-                self.state = OtaState::Done;
-                self.pages_sent = self.staging.served_count();
-                if let Message::Confirm { version } = event {
-                    self.confirm_version = version.get();
-                }
-                TxAction::None
-            }
-            FrameStatus::Ignored => TxAction::None,
+            FrameStatus::Response { generation, page } => TxAction::SendPage { generation, page },
+            FrameStatus::Confirmed { .. } | FrameStatus::Ignored => TxAction::None,
         }
     }
 
     pub(super) fn record_sent(&mut self, generation: SessionGen, page: PageIndex, written: u16) {
-        if usize::from(written) == update::RESPONSE_LEN
-            && self.staging.record_response_sent(generation, page)
-        {
-            self.pages_sent = self.staging.served_count();
+        if usize::from(written) == update::RESPONSE_LEN {
+            let _ = self.staging.record_response_sent(generation, page);
         }
     }
 
     pub(super) const fn snapshot(&self) -> UpdateSnapshot {
+        let (state, pages_sent, req_page, req_version, confirm_version) = self.staging.status();
         UpdateSnapshot {
-            state: self.state,
-            pages_sent: self.pages_sent,
-            req_page: self.req_page,
-            req_version: self.req_version,
-            confirm_version: self.confirm_version,
+            state,
+            pages_sent,
+            req_page,
+            req_version,
+            confirm_version,
         }
     }
 }
