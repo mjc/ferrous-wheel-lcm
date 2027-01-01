@@ -2,7 +2,10 @@
 
 use lcm_core::{
     Display, DisplaySample, Motion,
-    anim::{Effect, ceil_div_by_10, decay_pixels, hsv_to_rgb, pulse_half, scale_u8, tri_wave},
+    anim::{
+        Effect, ceil_div_by_10, decay_pixels, fill_range, hsv_to_rgb, pulse_half, scale_u8,
+        tri_wave,
+    },
     battery::BatteryAlert,
     prefs::AnimSlot,
 };
@@ -194,6 +197,12 @@ impl Lighting {
                     selected
                 };
                 match effect {
+                    // Existing boards store Breathe in the default doze slot.
+                    // Keep the marker independent of the rider's personal hue.
+                    Effect::Breathe if input.mode == IdleMode::Dozing => {
+                        fill_range(&mut self.pixels, 4, 6, [status_intensity.min(8); 3]);
+                        return None;
+                    }
                     Effect::Battery => None,
                     Effect::Off => {
                         draw_off = true;

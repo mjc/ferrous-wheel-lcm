@@ -10,6 +10,44 @@ fn boot_test_prefs(boot: Effect, idle: Effect, ride: Effect) -> Preferences {
     prefs
 }
 
+#[test]
+fn doze_and_link_loss_are_steady_and_distinct_with_a_magenta_hue() {
+    let mut board = Mock::default();
+    let mut lighting = Lighting::new();
+    let mut prefs = Preferences::defaults();
+    prefs.personal_color_hue = 200;
+    prefs.apply_bar_effect(Effect::Interference);
+    let sample = safe_telemetry();
+    lighting.observe_sample(&sample, None);
+    let display = sample.display_sample();
+    let mut marker = [[0; 3]; BAR_PIXELS];
+    marker[4..6].fill([8; 3]);
+    let alarm = [[48, 0, 48]; BAR_PIXELS];
+    for (telemetry, flags, expected) in [
+        (Some(&display), LIGHT_SAFE, marker),
+        (Some(&display), LIGHT_COMM_FAULT, alarm),
+        (None, LIGHT_COMM_FAULT, alarm),
+        (Some(&display), LIGHT_SAFE, marker),
+    ] {
+        for phase in 0..=u8::MAX {
+            lighting.render_pixels(
+                &mut board,
+                &LightingInput {
+                    telemetry,
+                    prefs: &prefs,
+                    mode: IdleMode::Dozing,
+                    active_slot: None,
+                    charge_state: ChargeState::None,
+                    flags: flags | LIGHT_ADVANCE_ANIM,
+                    phase,
+                    dt_ms: 8,
+                },
+            );
+            assert_eq!(board.pixels, expected, "phase {phase}");
+        }
+    }
+}
+
 fn expected_solid_red(intensity: u8) -> [[u8; 3]; BAR_PIXELS] {
     let mut pixels = [[0; 3]; BAR_PIXELS];
     let mut anim = Animator::new();
@@ -281,8 +319,7 @@ proptest! {
                 prop_assert_eq!(&p.pixels[..end], &[[255, 0, 0]; BAR_PIXELS][..end]);
                 prop_assert_eq!(&p.pixels[end..], &[[0; 3]; BAR_PIXELS][end..]);
             } else if comm_fault {
-                let level = 16 + lcm_core::anim::scale_u8(64, lcm_core::anim::tri_wave(phase));
-                prop_assert_eq!(p.pixels, [[level, 0, level]; BAR_PIXELS]);
+                prop_assert_eq!(p.pixels, [[48, 0, 48]; BAR_PIXELS]);
             } else {
                 prop_assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);
             }
@@ -336,8 +373,7 @@ proptest! {
             anim.render_handtest_idle(pads, phase, st_int, &mut expected);
             prop_assert_eq!(p.pixels, expected);
         } else if comm_fault {
-            let level = 16 + lcm_core::anim::scale_u8(64, lcm_core::anim::tri_wave(phase));
-            prop_assert_eq!(p.pixels, [[level, 0, level]; BAR_PIXELS]);
+            prop_assert_eq!(p.pixels, [[48, 0, 48]; BAR_PIXELS]);
         } else if let Some(code) = fault_code {
             let count = usize::from(code.min(10));
             let blink = if (phase >> 5) & 1 == 0 { 255 } else { 63 };
