@@ -3,6 +3,26 @@ use super::*;
 use crate::FootpadState;
 
 #[test]
+fn hsv_matches_all_six_regions_at_every_value() {
+    for hue in 0..=u8::MAX {
+        let ramp = (hue % 43) * 6;
+        for value in 0..=u8::MAX {
+            let rising = scale_u8(value, ramp);
+            let falling = scale_u8(value, u8::MAX - ramp);
+            let expected = match hue / 43 {
+                0 => [value, rising, 0],
+                1 => [falling, value, 0],
+                2 => [0, value, rising],
+                3 => [0, falling, value],
+                4 => [rising, 0, value],
+                _ => [value, 0, falling],
+            };
+            assert_eq!(hsv_to_rgb(hue, value), expected, "hue={hue}, value={value}");
+        }
+    }
+}
+
+#[test]
 fn every_effect_renders_and_advances_phase() {
     assert_eq!(Effect::COUNT, 25);
     let mut animator = Animator::new();

@@ -50,13 +50,16 @@ pub fn hsv_to_rgb(hue: u8, val: u8) -> [u8; 3] {
             u8::MAX - ramp
         },
     );
-    match region {
-        0 => [val, mid, 0],
-        1 => [mid, val, 0],
-        2 => [0, val, mid],
-        3 => [0, mid, val],
-        4 => [mid, 0, val],
-        _ => [val, 0, mid],
+    // Adjacent hue regions share the dark channel and swap the other two.
+    let (a, b) = if region & 1 == 0 {
+        (val, mid)
+    } else {
+        (mid, val)
+    };
+    match region >> 1 {
+        0 => [a, b, 0],
+        1 => [0, a, b],
+        _ => [b, 0, a],
     }
 }
 
