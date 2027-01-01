@@ -234,7 +234,15 @@ impl BridgeState {
                 let _ = self.settings.handle_response(response);
                 TxAction::ReplySelectiveValues
             }
-            DecodedPayload::Update(event) => self.update.handle_rx_event(event, ota_reply),
+            DecodedPayload::Update(event) => {
+                let was_sending = self.update.state() == OtaState::Sending;
+                let action = self.update.handle_rx_event(event, ota_reply);
+                if !was_sending && self.update.state() == OtaState::Sending {
+                    self.settings.invalidate_cache();
+                    self.ui.invalidate_settings();
+                }
+                action
+            }
             DecodedPayload::ImuPoll | DecodedPayload::Other => TxAction::None,
         }
     }

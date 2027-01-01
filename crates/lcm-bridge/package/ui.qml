@@ -772,7 +772,9 @@ Rectangle {
         settingsPollPhase = b[21]
         settingsSeq = b[22]
         settingsOp = b[23]
+        var wasSettingsLoaded = settingsLoaded
         settingsLoaded = (b[34] & 0x10) !== 0
+        if (wasSettingsLoaded && !settingsLoaded) settingsPreviewActive = false
         settingsStatus = b[25]
         settingsGuardFlags = b[26]
         settingsPrefFlags = b[27]
@@ -834,8 +836,7 @@ Rectangle {
             failed = false
             confirmClear = false
         }
-        if (live && !settingsAttempted && !firmwareMenu.visible && !picker.visible
-                && (!image || writeConfirmed) && !busy)
+        if (live && !settingsAttempted && !firmwareMenu.visible && !picker.visible && !busy)
             settingsRead()
     }
     function receive(data) {

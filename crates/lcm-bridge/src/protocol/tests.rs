@@ -509,6 +509,13 @@ fn qml_delegates_update_and_settings_transitions_to_the_session_command() {
     assert!(!UI_QML.contains("property double deadline"));
     assert!(UI_QML.contains("bridgeTxState = b[14]"));
     assert!(UI_QML.contains("if (b[14] !== updateStateCode.idle) nextPoll = 0"));
+    assert!(UI_QML.contains(
+        "if (live && !settingsAttempted && !firmwareMenu.visible && !picker.visible && !busy)"
+    ));
+    assert!(
+        UI_QML.contains("if (wasSettingsLoaded && !settingsLoaded) settingsPreviewActive = false")
+    );
+    assert!(!UI_QML.contains("&& (!image || writeConfirmed)"));
 }
 
 #[test]

@@ -659,6 +659,315 @@ fn default_settings_snapshot() -> lcm_protocol::settings::SettingsSnapshot {
     .unwrap_or_default()
 }
 
+fn bridge_update_frame(page: u8, version: u32) -> [u8; lcm_protocol::update::REQUEST_LEN] {
+    let mut frame = [0_u8; lcm_protocol::update::REQUEST_LEN];
+    frame[2..7].copy_from_slice(&lcm_protocol::update::FRAME_PREFIX);
+    frame[7] = 0;
+    frame[8] = page;
+    frame[9..13].copy_from_slice(&version.to_le_bytes());
+    assert!(vesc_protocol::seal_short_frame(&mut frame));
+    frame
+}
+
+fn process_bridge_update_frame(state: &mut BridgeState, frame: &[u8]) -> TxAction {
+    let mut tx = [0_u8; MAX_TX_CHUNK];
+    let mut offset = 0;
+    state.process_rx_until_action(frame, &mut offset, &mut tx)
+}
+
+fn prime_bridge_settings_cache(
+    state: &mut BridgeState,
+    snapshot: lcm_protocol::settings::SettingsSnapshot,
+) {
+    use lcm_protocol::settings;
+
+    state.set_uart_status(UartStatus::Ready);
+    let mut reply = [0_u8; MAX_REPLY_LEN];
+    assert_eq!(
+        handle_command(state, &[CMD_SETTINGS_GET], &mut reply),
+        Some(3)
+    );
+    let seq = reply[2];
+    let app_poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+    let mut tx = [0_u8; MAX_TX_CHUNK];
+    let mut offset = 0;
+    assert_eq!(
+        state.process_rx_until_action(&app_poll, &mut offset, &mut tx),
+        TxAction::SettingsRequest { seq }
+    );
+    state.record_settings_sent(seq, u16::try_from(settings::REQUEST_FRAME_LEN).unwrap());
+    let mut response = [0_u8; settings::RESPONSE_FRAME_LEN];
+    assert!(settings::encode_response_into(
+        settings::SettingsResponse {
+            seq,
+            status: settings::SettingsStatus::Ok,
+            snapshot,
+        },
+        &mut response
+    ));
+    offset = 0;
+    assert_eq!(
+        state.process_rx_until_action(&response, &mut offset, &mut tx),
+        TxAction::ReplySelectiveValues
+    );
+}
+
+#[test]
+fn loading_expiry_reset_and_ui_reopen_preserve_settings_cache() {
+    let mut state = BridgeState::new();
+    prime_bridge_settings_cache(&mut state, default_settings_snapshot());
+    let mut reply = [0_u8; MAX_REPLY_LEN];
+
+    assert_eq!(
+        handle_command(&mut state, &[CMD_UPDATE_BEGIN], &mut reply),
+        Some(2)
+    );
+    state.tick_ui(30_000);
+    state.tick_ui(30_000);
+    state.tick_ui(30_000);
+    assert_eq!(state.update_snapshot().state, OtaState::Idle);
+    assert_eq!(
+        handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
+        Some(14)
+    );
+    assert_eq!(reply[4], 1);
+
+    assert_eq!(
+        handle_command(&mut state, &[CMD_UPDATE_BEGIN], &mut reply),
+        Some(2)
+    );
+    assert_eq!(
+        handle_command(&mut state, &[CMD_UPDATE_RESET], &mut reply),
+        Some(2)
+    );
+    assert_eq!(
+        handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
+        Some(14)
+    );
+    assert_eq!(reply[4], 1);
+
+    assert_eq!(
+        handle_command(&mut state, &[CMD_UI_SESSION, 0], &mut reply),
+        Some(5)
+    );
+    assert_eq!(
+        handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
+        Some(14)
+    );
+    assert_eq!(reply[4], 1);
+}
+
+#[test]
+fn settings_cache_is_cleared_at_first_send_even_if_update_is_aborted() {
+    let mut state = BridgeState::new();
+    prime_bridge_settings_cache(&mut state, default_settings_snapshot());
+    let image = support::valid_image(19, 0x5a);
+    arm_update_via_commands(&mut state, &image);
+
+    let frame = bridge_update_frame(0, 1);
+    let TxAction::SendPage { generation, page } = process_bridge_update_frame(&mut state, &frame)
+    else {
+        panic!("expected first firmware page response");
+    };
+    state.record_update_sent(
+        generation,
+        page,
+        u16::try_from(lcm_protocol::update::RESPONSE_LEN).unwrap(),
+    );
+    assert_eq!(state.update_snapshot().state, OtaState::Sending);
+
+    let mut reply = [0_u8; MAX_REPLY_LEN];
+    assert_eq!(
+        handle_command(&mut state, &[CMD_UPDATE_RESET], &mut reply),
+        Some(2)
+    );
+    assert_eq!(
+        handle_command(&mut state, &[CMD_SETTINGS_POLL], &mut reply),
+        Some(14)
+    );
+    assert_eq!(reply[4], 0);
+}
+
+type SettingsResponseFrame = [u8; lcm_protocol::settings::RESPONSE_FRAME_LEN];
+
+const SETTINGS_TEST_APP_POLL: [u8; 10] = [0x02, 0x05, 51, 0, 1, 1, 0xb8, 0xc0, 0xee, 3];
+
+fn bridge_ui_poll(state: &mut BridgeState, token: u16, reply: &mut [u8; MAX_REPLY_LEN]) {
+    let token_bytes = token.to_le_bytes();
+    let packet = [CMD_UI_SESSION, 1, token_bytes[0], token_bytes[1]];
+    assert_eq!(handle_command(state, &packet, reply), Some(37));
+}
+
+fn prime_ui_settings(
+    state: &mut BridgeState,
+    snapshot: lcm_protocol::settings::SettingsSnapshot,
+) -> (u16, SettingsResponseFrame) {
+    use lcm_protocol::settings;
+
+    state.set_uart_status(UartStatus::Ready);
+    let mut reply = [0_u8; MAX_REPLY_LEN];
+    assert_eq!(
+        handle_command(state, &[CMD_UI_SESSION, 0], &mut reply),
+        Some(5)
+    );
+    let token = u16::from_le_bytes([reply[3], reply[4]]);
+    let token_bytes = token.to_le_bytes();
+    let read = [
+        CMD_UI_SESSION,
+        3,
+        token_bytes[0],
+        token_bytes[1],
+        1,
+        4,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(handle_command(state, &read, &mut reply), Some(6));
+
+    let mut tx = [0_u8; MAX_TX_CHUNK];
+    let mut offset = 0;
+    let TxAction::SettingsRequest { seq } =
+        state.process_rx_until_action(&SETTINGS_TEST_APP_POLL, &mut offset, &mut tx)
+    else {
+        panic!("expected initial settings request");
+    };
+    state.record_settings_sent(seq, u16::try_from(settings::REQUEST_FRAME_LEN).unwrap());
+    let mut response = [0_u8; settings::RESPONSE_FRAME_LEN];
+    assert!(settings::encode_response_into(
+        settings::SettingsResponse {
+            seq,
+            status: settings::SettingsStatus::Ok,
+            snapshot,
+        },
+        &mut response
+    ));
+    offset = 0;
+    assert_eq!(
+        state.process_rx_until_action(&response, &mut offset, &mut tx),
+        TxAction::ReplySelectiveValues
+    );
+    state.tick_ui(1);
+    bridge_ui_poll(state, token, &mut reply);
+    assert_eq!(reply[24], 1);
+    assert_eq!(reply[34] & 0x14, 0x14);
+    (token, response)
+}
+
+fn complete_bridge_update(state: &mut BridgeState, version: u32) {
+    let image = support::valid_image(version, 0x5a);
+    arm_update_via_commands(state, &image);
+    for page_index in 0..lcm_protocol::update::APP_PAGES_U8 {
+        let frame = bridge_update_frame(page_index, 1);
+        let TxAction::SendPage { generation, page } = process_bridge_update_frame(state, &frame)
+        else {
+            panic!("expected firmware page response");
+        };
+        state.record_update_sent(
+            generation,
+            page,
+            u16::try_from(lcm_protocol::update::RESPONSE_LEN).unwrap(),
+        );
+    }
+    assert_eq!(
+        process_bridge_update_frame(
+            state,
+            &bridge_update_frame(lcm_protocol::update::DONE_PAGE_INDEX, version)
+        ),
+        TxAction::None
+    );
+    assert_eq!(state.update_snapshot().state, OtaState::Done);
+}
+
+fn assert_settings_cache_was_invalidated(
+    state: &mut BridgeState,
+    token: u16,
+    old_response: &SettingsResponseFrame,
+) {
+    let mut reply = [0_u8; MAX_REPLY_LEN];
+    let mut tx = [0_u8; MAX_TX_CHUNK];
+    let mut offset = 0;
+    assert_eq!(
+        state.process_rx_until_action(old_response, &mut offset, &mut tx),
+        TxAction::ReplySelectiveValues
+    );
+    assert_eq!(
+        handle_command(state, &[CMD_SETTINGS_SET, 1, 3], &mut reply),
+        Some(3)
+    );
+    assert_eq!(reply[1], u8::from(crate::protocol::SettingsAck::NotRead));
+    assert_eq!(
+        handle_command(state, &[CMD_SETTINGS_POLL], &mut reply),
+        Some(14)
+    );
+    assert_eq!(reply[4], 0);
+    state.tick_ui(1);
+    bridge_ui_poll(state, token, &mut reply);
+    assert_eq!(reply[24], 0);
+    assert_eq!(reply[34] & 0x14, 0);
+}
+
+fn assert_unanswered_ui_read_retries(state: &mut BridgeState, token: u16) {
+    use lcm_protocol::settings;
+
+    let mut reply = [0_u8; MAX_REPLY_LEN];
+    let mut tx = [0_u8; MAX_TX_CHUNK];
+    let token_bytes = token.to_le_bytes();
+    let read = [
+        CMD_UI_SESSION,
+        3,
+        token_bytes[0],
+        token_bytes[1],
+        2,
+        4,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(handle_command(state, &read, &mut reply), Some(6));
+    assert_eq!(reply[2], 0);
+    let mut offset = 0;
+    let TxAction::SettingsRequest { seq } =
+        state.process_rx_until_action(&SETTINGS_TEST_APP_POLL, &mut offset, &mut tx)
+    else {
+        panic!("expected a fresh settings request");
+    };
+    state.record_settings_sent(seq, u16::try_from(settings::REQUEST_FRAME_LEN).unwrap());
+    for _ in 0..6 {
+        offset = 0;
+        let _ = state.process_rx_until_action(&SETTINGS_TEST_APP_POLL, &mut offset, &mut tx);
+    }
+    assert_eq!(
+        handle_command(state, &[CMD_SETTINGS_POLL], &mut reply),
+        Some(14)
+    );
+    assert_eq!((reply[1], reply[4]), (1, 0));
+    offset = 0;
+    assert_eq!(
+        state.process_rx_until_action(&SETTINGS_TEST_APP_POLL, &mut offset, &mut tx),
+        TxAction::SettingsRequest { seq }
+    );
+    state.record_settings_sent(seq, u16::try_from(settings::REQUEST_FRAME_LEN).unwrap());
+    for _ in 0..6 {
+        offset = 0;
+        let _ = state.process_rx_until_action(&SETTINGS_TEST_APP_POLL, &mut offset, &mut tx);
+    }
+    assert_eq!(
+        handle_command(state, &[CMD_SETTINGS_POLL], &mut reply),
+        Some(14)
+    );
+    assert_eq!((reply[1], reply[4]), (5, 0));
+}
+
+#[test]
+fn completed_update_invalidates_old_settings_and_retries_a_new_read() {
+    let mut state = BridgeState::new();
+    let (token, old_response) = prime_ui_settings(&mut state, default_settings_snapshot());
+    complete_bridge_update(&mut state, 19);
+    assert_settings_cache_was_invalidated(&mut state, token, &old_response);
+    assert_unanswered_ui_read_retries(&mut state, token);
+}
+
 #[test]
 fn settings_roundtrip_stale_drop_cancel_and_mutual_exclusion() {
     use lcm_protocol::settings;

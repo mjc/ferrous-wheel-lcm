@@ -518,6 +518,10 @@ impl UiSession {
         Ok(self.settings.cancel())
     }
 
+    pub(crate) fn invalidate_settings(&mut self) {
+        self.settings = SettingsFlow::new();
+    }
+
     pub(crate) fn update_phase(&self) -> UiUpdatePhase {
         self.update.phase
     }
