@@ -792,6 +792,32 @@ mod pixel_stream {
     }
 
     #[test]
+    fn dozing_shows_fresh_pixels_then_falls_back_without_waking() {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+        app.store.prefs.apply_idle_timeout(true);
+        app.store.prefs.set_animation(AnimSlot::Doze, Effect::Solid);
+        // Let the boot button debounce before advancing the parked timer.
+        render(&mut app, &mut p, 10);
+        for _ in 0..crate::power::IDLE_DOZING_AT {
+            app.idle.update(false, ShutdownEvidence::Parked);
+        }
+        let mut body = Vec::from(&parked_frame()[2..14]);
+        body.extend([100, 100, 100, b'R', b'G', b'B', 1, 42]);
+        body.extend([0, 206, 243].repeat(BAR_PIXELS));
+        let request = app.next_poll_request();
+        app.observe_frame(request.kind(), Some(&seal(&body)), &mut p);
+        render(&mut app, &mut p, 8);
+        assert_eq!(app.idle.mode(), IdleMode::Dozing);
+        assert_eq!(p.pixels, [[0, 206, 243]; BAR_PIXELS]);
+
+        render(&mut app, &mut p, 120);
+        assert_eq!(p.pixels, expected_solid_red(255));
+        assert_eq!(app.idle.mode(), IdleMode::Dozing);
+    }
+
+    #[test]
     fn auxiliary_pixels_do_not_advance_or_replace_telemetry() {
         let mut p = Mock::default();
         let mut app = App::new(&mut p);

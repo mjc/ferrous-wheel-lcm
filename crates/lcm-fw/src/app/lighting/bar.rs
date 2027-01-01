@@ -187,7 +187,7 @@ impl Lighting {
                         #[cfg(any(feature = "pixel-stream", feature = "mercury"))]
                         if !overlay_active && selected != Effect::Off {
                             #[cfg(feature = "pixel-stream")]
-                            if matches!(slot, AnimSlot::Idle | AnimSlot::Ride)
+                            if matches!(slot, AnimSlot::Idle | AnimSlot::Ride | AnimSlot::Doze)
                                 && self.stream.active()
                             {
                                 self.stream.paint(status_intensity, &mut self.pixels);
