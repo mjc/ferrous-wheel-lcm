@@ -2,7 +2,7 @@
 //! original time-based patterns (zero float, zero division, zero 64-bit multiply,
 //! zero panic).
 
-use super::{color::gain_q8, scale_u8, tri_wave};
+use super::{center_dist, color::gain_q8, scale_u8, tri_wave};
 
 /// Shared RGB palette for `Temper`, `Interference`, `EddyCurrent`, and `Weld`.
 const PAL: [[u8; 3]; 13] = [
@@ -104,22 +104,13 @@ impl RgbAccumulator {
     }
 }
 
-#[inline(always)]
-fn distance_from_temper_center(position: u8) -> u8 {
-    if position >= 5 {
-        position - 5
-    } else {
-        4 - position
-    }
-}
-
 /// Render a pixel from one of the four original effects.
 #[inline(always)]
 pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensity: u8) -> [u8; 3] {
     let mut accumulator = RgbAccumulator::background();
     match effect {
         super::Effect::Temper => {
-            let distance = distance_from_temper_center(pos);
+            let distance = center_dist(pos);
             let local_phase = phase.wrapping_sub(distance.wrapping_mul(11 + (distance << 1)));
             let palette_position = (u16::from(local_phase) * 50) >> 4;
             let heat_curve = square_intensity(255 - saturate_u16_to_u8(palette_position >> 1));

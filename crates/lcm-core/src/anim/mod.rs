@@ -270,10 +270,15 @@ pub fn solid_bar(pixels: &mut [[u8; 3]; BAR_PIXELS], color: [u8; 3]) {
     fill_bar(pixels, BAR_LEN, color);
 }
 
+/// Distance from the nearer of the two central pixels.
 #[inline(always)]
 const fn center_dist(position: u8) -> u8 {
-    let x = i32::from_le_bytes([position, 0, 0, 0]) - 5;
-    (x ^ (x >> 31)).to_le_bytes()[0]
+    const HALF: u8 = BAR_LEN / 2;
+    if position < HALF {
+        HALF - 1 - position
+    } else {
+        position - HALF
+    }
 }
 
 #[inline(always)]
