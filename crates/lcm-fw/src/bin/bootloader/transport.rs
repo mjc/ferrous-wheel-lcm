@@ -11,6 +11,7 @@ use hk32f030m::hal::{
 use lcm_fw::board::TX_TIMEOUT_MS;
 use lcm_protocol::update::{BodyPage, ImageVersion, REQUEST_LEN, RESPONSE_LEN};
 
+const CONFIRM_COUNT: u32 = 3;
 const RX_TIMEOUT_MS: u32 = 150;
 const MAX_DRAIN_POLLS: core::num::NonZeroU32 = nonzero_u32(64);
 // 12 ticks without pre-clearing SysTick COUNTFLAG guarantees >= 10 ms between confirmations.
@@ -37,7 +38,7 @@ impl<'a> VerifiedReply<'a> {
 }
 
 /// Retry invalid frames within the caller's shared poll budget.
-/// Confirmations deliberately time out after the inter-frame gap.
+/// Confirmation sends consume the budget without receiving a reply.
 #[inline(always)]
 pub(super) fn exchange<'a>(
     uart: &Uart1Ready,
@@ -54,7 +55,7 @@ pub(super) fn exchange<'a>(
     loop {
         match exchange_wire(uart, tick, frame, page, version, remaining) {
             Outcome::Exhausted => return None,
-            Outcome::Retry => continue,
+            Outcome::NoVerifiedReply => continue,
             Outcome::Verified
                 if matches!(request, Request::Body(..)) && frame.echoed_version() != version =>
             {
@@ -65,14 +66,31 @@ pub(super) fn exchange<'a>(
     }
 }
 
+/// Send three completion frames with a gap after each successful send.
+pub(super) fn send_confirmations(
+    uart: &Uart1Ready,
+    tick: &MillisecondTick,
+    frame: &mut RxFrame,
+    version: ImageVersion,
+) {
+    let mut remaining = CONFIRM_COUNT;
+    let _ = exchange(uart, tick, frame, Request::Confirm(version), &mut remaining);
+}
+
+#[derive(PartialEq, Eq)]
+enum ExpectedReply {
+    None,
+    Page,
+}
+
 #[repr(u32)]
 enum Outcome {
     Exhausted,
-    Retry,
+    NoVerifiedReply,
     Verified,
 }
 
-/// Encode one wire request, transmit it, and wait for either the confirmation gap or a reply.
+/// Send one frame, then pace a confirmation or validate a page reply.
 #[inline(never)]
 fn exchange_wire(
     uart: &Uart1Ready,
@@ -105,19 +123,22 @@ fn exchange_wire(
         }
     }
 
-    let confirm = page.is_confirmation();
-    let mut rx_timeout = if confirm {
-        CONFIRM_GAP_TICKS
+    let reply = if page.is_confirmation() {
+        ExpectedReply::None
     } else {
-        RX_TIMEOUT_MS
+        ExpectedReply::Page
+    };
+    let mut ticks_left = match reply {
+        ExpectedReply::None => CONFIRM_GAP_TICKS,
+        ExpectedReply::Page => RX_TIMEOUT_MS,
     };
     let mut used = 0usize;
     while used < RESPONSE_LEN {
-        rx_timeout -= u32::from(tick.tick());
-        if rx_timeout == 0 {
-            return Outcome::Retry;
+        ticks_left -= u32::from(tick.tick());
+        if ticks_left == 0 {
+            return Outcome::NoVerifiedReply;
         }
-        if !confirm {
+        if reply == ExpectedReply::Page {
             match uart.poll_rx() {
                 RxPoll::Empty => (),
                 RxPoll::Error => used = 0,
@@ -129,6 +150,6 @@ fn exchange_wire(
     if frame.has_valid_response(page) {
         Outcome::Verified
     } else {
-        Outcome::Retry
+        Outcome::NoVerifiedReply
     }
 }

@@ -2,7 +2,7 @@
 use super::{
     frame::{WorkBuf, init_work_ff},
     manifest,
-    transport::{Request, exchange},
+    transport::{Request, exchange, send_confirmations},
 };
 use hk32f030m::{
     MainFlashPage,
@@ -18,7 +18,6 @@ use lcm_protocol::update::{BOOTLOADER_WRPR_MASK, BodyPage, SLOT_B_BASE};
 
 const MAINTENANCE_POLLS: u32 = 600;
 const RECOVERY_POLLS: u32 = 20;
-const CONFIRM_COUNT: u32 = 3;
 
 mod ramcode {
     hk32f030m::flash_ramcode!();
@@ -148,13 +147,6 @@ pub(super) fn maintenance(hardware: &PolledHardware) -> Option<manifest::Verifie
         .ok()?;
 
     // Phase 3: transmit 3x CONFIRM frames spaced by >= 10 ms.
-    remaining = CONFIRM_COUNT;
-    let _ = exchange(
-        uart,
-        tick,
-        &mut work.rx1,
-        Request::Confirm(installed.version),
-        &mut remaining,
-    );
+    send_confirmations(uart, tick, &mut work.rx1, installed.version);
     Some(installed.entry)
 }
