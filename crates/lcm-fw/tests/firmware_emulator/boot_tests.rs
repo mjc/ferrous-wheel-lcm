@@ -48,6 +48,37 @@ fn unicorn_cold_boot_boots_app_and_measures_stack() {
 }
 
 #[test]
+fn unicorn_bootloader_rejects_a_bad_last_body_page_and_recovers_the_entire_slot() {
+    let bins = build_firmware();
+    let version = ImageVersion::try_new(2).unwrap();
+    let slot = package_app(version, &bins.app).unwrap();
+    let mut flash = build_flash_image(&bins.shim, &bins.bootloader, &slot);
+
+    // Keep the manifest and executable intact. The body CRC also covers
+    // the final byte of padding immediately before the manifest page.
+    assert!(bins.app.len() < APP_BODY_SIZE);
+    flash[BOOTLOADER_SIZE + APP_BODY_SIZE - 1] ^= 1;
+    let rejected = run_unicorn(&flash, EmuConfig::cold_boot());
+    assert!(!rejected.app_entered);
+    assert_eq!(rejected.stop_reason, Some(StopReason::PowerOff));
+    assert!(rejected.confirms.is_empty());
+    assert_eq!(rejected.flash, flash);
+
+    // With a sender, the same cold boot must fetch the manifest and all
+    // body pages, including the damaged last page, before confirming.
+    let recovery = EmuConfig {
+        sender_image: Some(slot),
+        allow_flash_writes: true,
+        ..EmuConfig::cold_boot()
+    };
+    let repaired = run_unicorn(&flash, recovery);
+    assert_app_running_cleanly(&repaired);
+    assert_eq!(repaired.recovery_requests, 1 + usize::from(BODY_PAGES));
+    assert_eq!(&repaired.flash[BOOTLOADER_SIZE..], &slot);
+    assert_eq!(repaired.confirms, [version.get(); 3]);
+}
+
+#[test]
 fn unicorn_bootloader_watchdog_crash_recovers_and_allows_downgrade() {
     let bins = build_firmware();
     let app_v5 = package_app(ImageVersion::try_new(5).unwrap(), &bins.app).expect("package v5");
