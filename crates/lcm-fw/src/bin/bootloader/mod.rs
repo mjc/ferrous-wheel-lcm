@@ -7,6 +7,7 @@ mod manifest;
 mod transport;
 
 use hardware::WakePending;
+use hk32f030m::hal::startup::ResetEntry;
 use lcm_protocol::update::{BL_SLOT_A_MAGIC, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8};
 
 #[expect(
@@ -31,7 +32,8 @@ hk32f030m::boot_bl_image!(
 fn bootloader_main() -> ! {
     #[expect(unsafe_code, reason = "claim the hardware once at the reset entry")]
     // SAFETY: the image entry calls this once per reset, before any other hardware owner.
-    let board = unsafe { WakePending::from_reset() }.latch_power();
+    let reset = unsafe { ResetEntry::claim() };
+    let board = WakePending::start(reset).latch_power();
 
     match board.prepare_handoff() {
         Ok(handoff) => handoff.boot(),

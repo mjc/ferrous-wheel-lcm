@@ -1,14 +1,13 @@
 //! Board startup, recovery indication, and hardware handoff.
 use super::{button, install, manifest::VerifiedEntry};
 use hk32f030m::{
-    cortex_m::interrupt::CriticalSection,
     hal::{
-        clock::{self, BootPeripherals, ResetFlags},
         gpio,
         iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
-        startup::{GpioUpdate, StartupPlan, second_gpio_offset, startup_plan_len},
-        system,
-        time::MillisecondTick,
+        startup::{
+            FirstGpioReady, GpioUpdate, PolledHardware, ResetEntry, StartupPlan,
+            second_gpio_offset, startup_plan_len,
+        },
     },
     regs::{
         AlternateFunction, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE, OutputSpeed, OutputType,
@@ -77,149 +76,85 @@ const AFTER_LATCH: &[GpioUpdate] = &[
     GpioUpdate::new(PORT_D),
 ];
 
-static STARTUP: StartupPlan<
-    { startup_plan_len(BEFORE_LATCH, AFTER_LATCH) },
-    { second_gpio_offset(BEFORE_LATCH) },
-> = StartupPlan::new(BEFORE_LATCH, AFTER_LATCH);
+const PLAN_LEN: usize = startup_plan_len(BEFORE_LATCH, AFTER_LATCH);
+const SECOND_GPIO: usize = second_gpio_offset(BEFORE_LATCH);
+static STARTUP: StartupPlan<PLAN_LEN, SECOND_GPIO> = StartupPlan::new(BEFORE_LATCH, AFTER_LATCH);
 
-pub(super) struct WakePending {
-    peripherals: BootPeripherals,
-    reset: ResetFlags,
-    recovery_indicator: RecoveryIndicator,
-}
+pub(super) struct WakePending(FirstGpioReady<'static, PLAN_LEN, SECOND_GPIO>);
 
 impl WakePending {
-    /// Call once on entry with exclusive access to the boot hardware.
     #[inline(always)]
-    #[expect(
-        unsafe_code,
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "initialize the exclusively owned reset hardware in order"
-    )]
-    pub(super) unsafe fn from_reset() -> Self {
-        system::disable_interrupts();
-        // SAFETY: the caller owns the reset hardware. HSI and the peripheral
-        // clocks are ready before their users, and the headlights are preset low.
-        unsafe {
-            let reset = ResetFlags::take();
-            clock::init_hsi_32mhz(CLOCK_WAIT_LIMIT);
-            STARTUP.configure_clocks();
-            clock::wait_for_hsi_clock(CLOCK_WAIT_LIMIT);
-            let peripherals = BootPeripherals::initialize_32mhz();
-            gpio::reset_pins::<GPIOC_BASE, HEADLIGHTS>();
-            STARTUP.configure_first_gpio();
-            Self {
-                peripherals,
-                reset,
-                recovery_indicator: RecoveryIndicator(()),
-            }
-        }
+    pub(super) fn start(entry: ResetEntry) -> Self {
+        Self(STARTUP.begin(
+            entry,
+            CLOCK_WAIT_LIMIT,
+            gpio::reset_pins::<GPIOC_BASE, HEADLIGHTS>,
+        ))
     }
 
     #[inline(always)]
     pub(super) fn latch_power(self) -> PoweredBoard {
-        if self.reset.is_cold_boot() {
+        if self.0.reset_flags().is_cold_boot() {
             // Wake on a button press or after the BMS/charger settle window.
-            button::wait_for_wake_press(&self.peripherals.tick);
+            button::wait_for_wake_press(&self.0.peripherals().tick);
         }
-
-        Buzzer::default().deactivate();
-        gpio::set_pins::<GPIOA_BASE, LATCH_AND_LED>();
-        gpio::reset_pins::<GPIOD_BASE, { Pin::<GPIOD_BASE, STATUS_BAR_DATA>::new().bit() }>();
-        #[expect(unsafe_code, reason = "apply the GPIO plan after presetting outputs")]
-        // SAFETY: WakePending owns clocked GPIO, with output levels preset above.
-        unsafe {
-            STARTUP.configure_second_gpio()
-        };
-
-        PoweredBoard {
-            peripherals: self.peripherals,
-            reset: self.reset,
-            recovery_indicator: self.recovery_indicator,
-        }
+        PoweredBoard(self.0.finish(|| {
+            Buzzer::default().deactivate();
+            gpio::set_pins::<GPIOA_BASE, LATCH_AND_LED>();
+            gpio::reset_pins::<GPIOD_BASE, { Pin::<GPIOD_BASE, STATUS_BAR_DATA>::new().bit() }>();
+        }))
     }
 }
 
-pub(super) struct PoweredBoard {
-    peripherals: BootPeripherals,
-    reset: ResetFlags,
-    recovery_indicator: RecoveryIndicator,
-}
+pub(super) struct PoweredBoard(PolledHardware);
 
 impl PoweredBoard {
     /// Try the verified app or return the hardware needed to shut down.
     #[inline(always)]
     pub(super) fn prepare_handoff(self) -> Result<Handoff, Shutdown> {
-        let entry = install::maintenance(
-            &self.peripherals.uart1,
-            &self.peripherals.tick,
-            self.reset,
-            &self.recovery_indicator,
-        );
-        let handoff = entry.and_then(|entry| {
-            #[expect(unsafe_code, reason = "lock the configured GPIO before app handoff")]
-            // SAFETY: PoweredBoard owns the clocked GPIO ports.
-            let ports_locked = unsafe { gpio::lock_boot_ports() }?;
+        let handoff = install::maintenance(&self.0).and_then(|entry| {
+            let ports_locked = self.0.lock_gpio()?;
             Some(Handoff {
                 entry,
-                _ports_locked: ports_locked,
+                ports_locked,
             })
         });
-        handoff.ok_or(Shutdown {
-            tick: self.peripherals.tick,
-            recovery_indicator: self.recovery_indicator,
-        })
+        handoff.ok_or(Shutdown(self.0))
     }
 }
 
-pub(super) struct Shutdown {
-    tick: MillisecondTick,
-    recovery_indicator: RecoveryIndicator,
-}
+pub(super) struct Shutdown(PolledHardware);
 
 impl Shutdown {
     #[inline(always)]
     pub(super) fn power_off(self) -> ! {
-        self.recovery_indicator.set(false);
+        recovery_led(&self.0, false);
         gpio::reset_pins::<GPIOA_BASE, LATCH_AND_BUZZER>();
         gpio::reset_pins::<GPIOC_BASE, HEADLIGHTS>();
-        wait_for_wake(&self.tick)
+        wait_for_wake(&self.0.peripherals().tick)
     }
 }
 
 pub(super) struct Handoff {
     entry: VerifiedEntry,
-    _ports_locked: gpio::PortsLocked,
+    ports_locked: gpio::PortsLocked,
 }
 
 impl Handoff {
     #[inline(always)]
     pub(super) fn boot(self) -> ! {
         Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
-        #[expect(unsafe_code, reason = "jump to the verified app Thumb entry")]
-        // SAFETY: Handoff carries the verified entry and the GPIO lock proof.
-        // Interrupts remain masked and thread mode still uses the MSP.
-        unsafe {
-            system::jump_with_msp(hk32f030m::INITIAL_MSP, self.entry.address())
-        }
+        self.entry.boot(self.ports_locked)
     }
 }
 
-// Constructed only after reset entry masks interrupts for the bootloader.
-pub(super) struct RecoveryIndicator(());
-
-impl RecoveryIndicator {
-    #[inline(never)]
-    pub(super) fn set(&self, on: bool) {
-        // Steady dim cyan-blue across the status bar.
-        const RECOVERY: Grb = Grb::new(0, 16, 32);
-        StatusLed::default().set_active(on);
-        #[expect(
-            unsafe_code,
-            reason = "adapt the bootloader's interrupt mask to the LED driver"
-        )]
-        // SAFETY: while this indicator can be used, the bootloader keeps interrupts masked.
-        let interrupts_masked = unsafe { CriticalSection::new() };
-        status_bar().fill_grb_masked::<10>(if on { RECOVERY } else { Grb::OFF }, interrupts_masked);
-    }
+#[inline(never)]
+pub(super) fn recovery_led(hardware: &PolledHardware, on: bool) {
+    // Steady dim cyan-blue across the status bar.
+    const RECOVERY: Grb = Grb::new(0, 16, 32);
+    StatusLed::default().set_active(on);
+    status_bar().fill_grb_masked::<10>(
+        if on { RECOVERY } else { Grb::OFF },
+        hardware.critical_section(),
+    );
 }

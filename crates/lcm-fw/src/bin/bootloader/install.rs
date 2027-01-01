@@ -2,15 +2,13 @@
 use super::{
     button,
     frame::{WorkBuf, init_work_ff},
-    hardware::RecoveryIndicator,
+    hardware::recovery_led,
     manifest,
     transport::{Request, exchange},
 };
 use hk32f030m::hal::{
-    clock::ResetFlags,
     flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
-    time::MillisecondTick,
-    usart::Uart1Ready,
+    startup::PolledHardware,
 };
 use lcm_protocol::update::{BOOTLOADER_WRPR_MASK, BodyPage, PageIndex};
 
@@ -66,19 +64,17 @@ impl InvalidatedFlash<'_> {
 }
 
 #[inline(always)]
-pub(super) fn maintenance(
-    uart: &Uart1Ready,
-    tick: &MillisecondTick,
-    reset_flags: ResetFlags,
-    indicator: &RecoveryIndicator,
-) -> Option<manifest::VerifiedEntry> {
+pub(super) fn maintenance(hardware: &PolledHardware) -> Option<manifest::VerifiedEntry> {
+    let peripherals = hardware.peripherals();
+    let (uart, tick) = (&peripherals.uart1, &peripherals.tick);
+    let reset_flags = hardware.reset_flags();
     let mut poll_budget = if reset_flags.is_cold_boot() {
         0
     } else {
         RECOVERY_POLLS
     };
     if button::recovery_requested(tick) {
-        indicator.set(true);
+        recovery_led(hardware, true);
         button::wait_for_release(tick);
         poll_budget = MAINTENANCE_POLLS;
     }
@@ -101,7 +97,7 @@ pub(super) fn maintenance(
     } else if poll_budget == 0 {
         return fallback.boot();
     }
-    indicator.set(true);
+    recovery_led(hardware, true);
     // Only maintenance polls can need the flash writer.
     #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
     // SAFETY: this is the sole copy during reset, before any flash write.

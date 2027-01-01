@@ -1,5 +1,9 @@
 //! A header can start a transfer. Only a verified body can supply a jump address.
-use hk32f030m::hal::flash::{self, FlashPage};
+use hk32f030m::hal::{
+    flash::{self, FlashPage},
+    gpio::PortsLocked,
+    system,
+};
 use lcm_protocol::update::{
     APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET, ImageVersion, MANIFEST_MAGIC,
     MIN_APP_LEN,
@@ -59,8 +63,17 @@ pub(super) struct ParsedManifest {
 pub(super) struct VerifiedEntry(u32);
 
 impl VerifiedEntry {
-    pub(super) fn address(self) -> u32 {
-        self.0
+    #[inline(always)]
+    pub(super) fn boot(self, _ports: PortsLocked) -> ! {
+        #[expect(
+            unsafe_code,
+            reason = "branch to a verified image from locked startup hardware"
+        )]
+        // SAFETY: verification bounds the Thumb entry to the image. GPIO can
+        // only be locked through startup, which keeps IRQs masked and uses MSP.
+        unsafe {
+            system::jump_with_msp(hk32f030m::INITIAL_MSP, self.0)
+        }
     }
 }
 

@@ -1,10 +1,15 @@
 //! Compact RCC and GPIO configuration for polled firmware startup.
 
-use super::mmio;
+use super::{
+    clock::{self, BootPeripherals, ResetFlags},
+    gpio::{self, PortsLocked},
+    mmio, system,
+};
 use crate::regs::{
     GPIO_AFRH, GPIO_AFRL, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GpioPort,
     PortConfig, RCC_BASE, RegisterUpdate, rcc,
 };
+use cortex_m::interrupt::CriticalSection;
 
 #[derive(Clone, Copy)]
 struct Update {
@@ -193,6 +198,25 @@ const fn encode_gpio<const N: usize>(
     offset + 1
 }
 
+/// Exclusive access to startup hardware from the image reset entry.
+pub struct ResetEntry(());
+
+impl ResetEntry {
+    /// Mask interrupts and claim reset hardware.
+    ///
+    /// # Safety
+    ///
+    /// Call once at image entry with exclusive access to the startup
+    /// peripherals, in privileged thread mode using `MSP`. Keep interrupts
+    /// masked and preserve that ownership and stack mode until image handoff.
+    #[inline]
+    #[must_use]
+    pub unsafe fn claim() -> Self {
+        system::disable_interrupts();
+        Self(())
+    }
+}
+
 /// A clock setup and two independently applied batches of GPIO updates.
 ///
 /// Each batch preserves the caller's register order and applies populated byte
@@ -222,36 +246,37 @@ impl<const N: usize, const SECOND_GPIO: usize> StartupPlan<N, SECOND_GPIO> {
         Self(bytes)
     }
 
-    /// Apply the RCC setup after HSI initialization.
+    /// Start the polled peripherals and apply the first GPIO batch.
     ///
-    /// # Safety
+    /// The callback prepares initial output levels after the GPIO clocks are
+    /// ready and before the first batch can enable output drivers.
     ///
-    /// The caller must own RCC exclusively, with HSI enabled and ready and the
-    /// flash timing configured for 32 MHz. Use during reset initialization.
     #[inline(always)]
     #[expect(
         clippy::inline_always,
-        reason = "keep section selection at the call site"
+        reason = "specialize the startup plan and keep stage 1 within its flash slot"
     )]
-    pub unsafe fn configure_clocks(&self) {
-        // SAFETY: offset zero starts the validated RCC section.
-        unsafe { apply_ops(0, RCC_BASE, 0, self.0.as_ptr()) }
-    }
-
-    /// Apply the first GPIO batch.
-    ///
-    /// # Safety
-    ///
-    /// The caller must own the GPIO configuration registers exclusively and
-    /// all touched GPIO clocks must be enabled. Outputs must have been
-    /// prepared for the board's electrical requirements.
-    #[inline(always)]
     #[expect(
-        clippy::inline_always,
-        reason = "keep section selection at the call site"
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "ordered clock, peripheral, and GPIO startup"
     )]
-    pub unsafe fn configure_first_gpio(&self) {
-        // SAFETY: this is the start of the first validated GPIO section.
+    pub fn begin(
+        &self,
+        _entry: ResetEntry,
+        clock_wait_limit: u32,
+        preset_outputs: impl FnOnce(),
+    ) -> FirstGpioReady<'_, N, SECOND_GPIO> {
+        // SAFETY: ResetEntry owns the reset hardware in polled mode. The plan
+        // initializes HSI before selecting it and the clocks before their users.
+        let (reset, peripherals) = unsafe {
+            let reset = ResetFlags::take();
+            clock::init_hsi_32mhz(clock_wait_limit);
+            apply_ops(0, RCC_BASE, 0, self.0.as_ptr());
+            clock::wait_for_hsi_clock(clock_wait_limit);
+            (reset, BootPeripherals::initialize_32mhz())
+        };
+        preset_outputs();
+        // SAFETY: the clock setup enabled GPIO and this is the first batch.
         unsafe {
             apply_ops(
                 const { clock_section_len() },
@@ -260,23 +285,84 @@ impl<const N: usize, const SECOND_GPIO: usize> StartupPlan<N, SECOND_GPIO> {
                 self.0.as_ptr(),
             );
         }
+        FirstGpioReady {
+            plan: self,
+            hardware: PolledHardware { peripherals, reset },
+        }
+    }
+}
+
+/// Clocked peripherals and the first GPIO batch, awaiting the second batch.
+pub struct FirstGpioReady<'a, const N: usize, const SECOND_GPIO: usize> {
+    plan: &'a StartupPlan<N, SECOND_GPIO>,
+    hardware: PolledHardware,
+}
+
+impl<const N: usize, const SECOND_GPIO: usize> FirstGpioReady<'_, N, SECOND_GPIO> {
+    /// The reset flags captured at the start of initialization.
+    #[must_use]
+    pub const fn reset_flags(&self) -> ResetFlags {
+        self.hardware.reset
     }
 
-    /// Apply the second GPIO batch.
-    ///
-    /// # Safety
-    ///
-    /// The caller must own the GPIO configuration registers exclusively and
-    /// all touched GPIO clocks must be enabled. Outputs must have been
-    /// prepared for the board's electrical requirements.
+    /// The tick and UART are already available while waiting to finish GPIO.
+    #[must_use]
+    pub const fn peripherals(&self) -> &BootPeripherals {
+        &self.hardware.peripherals
+    }
+
+    /// Preset output levels and apply the second GPIO batch.
     #[inline(always)]
     #[expect(
         clippy::inline_always,
-        reason = "keep section selection at the call site"
+        reason = "specialize the startup plan and keep stage 1 within its flash slot"
     )]
-    pub unsafe fn configure_second_gpio(&self) {
-        // SAFETY: the constructor records the start of the second GPIO section.
-        unsafe { apply_ops(SECOND_GPIO, GPIOA_BASE, 4, self.0.as_ptr()) }
+    pub fn finish(self, preset_outputs: impl FnOnce()) -> PolledHardware {
+        preset_outputs();
+        // SAFETY: the first phase enabled GPIO, and the private plan retains
+        // the validated offset of the second batch.
+        unsafe { apply_ops(SECOND_GPIO, GPIOA_BASE, 4, self.plan.0.as_ptr()) };
+        self.hardware
+    }
+}
+
+/// The configured polling peripherals and GPIO from both startup batches.
+pub struct PolledHardware {
+    peripherals: BootPeripherals,
+    reset: ResetFlags,
+}
+
+impl PolledHardware {
+    /// The reset flags captured at the start of initialization.
+    #[must_use]
+    pub const fn reset_flags(&self) -> ResetFlags {
+        self.reset
+    }
+
+    /// The configured polling tick and UART.
+    #[must_use]
+    pub const fn peripherals(&self) -> &BootPeripherals {
+        &self.peripherals
+    }
+
+    /// Provide the critical section already established at image entry.
+    #[inline]
+    #[must_use]
+    pub fn critical_section(&self) -> CriticalSection {
+        // SAFETY: the startup contract keeps IRQs masked until image handoff.
+        unsafe { CriticalSection::new() }
+    }
+
+    /// Lock the GPIO configuration before handing off to the next image.
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "specialize the startup plan and keep stage 1 within its flash slot"
+    )]
+    #[must_use]
+    pub fn lock_gpio(&self) -> Option<PortsLocked> {
+        // SAFETY: the plan enabled all GPIO clocks and owns their configuration.
+        unsafe { gpio::lock_boot_ports() }
     }
 }
 

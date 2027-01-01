@@ -190,7 +190,7 @@ pub struct PortsLocked(());
 /// port configuration registers until control is handed off.
 #[inline(always)]
 #[must_use]
-pub unsafe fn lock_boot_ports() -> Option<PortsLocked> {
+pub(super) unsafe fn lock_boot_ports() -> Option<PortsLocked> {
     use crate::regs::{
         GPIO_LCKR, GPIO_LCKR_ALL_PINS, GPIO_LCKR_LOCK_KEY, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE,
         GPIOD_BASE,
