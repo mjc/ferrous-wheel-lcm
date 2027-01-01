@@ -17,6 +17,13 @@ fn expected_solid_red(intensity: u8) -> [[u8; 3]; BAR_PIXELS] {
     pixels
 }
 
+fn step_continue(app: &mut App, p: &mut Mock) {
+    assert_eq!(
+        app.step(p, &mut [0; lcm_core::MAX_FRAME]),
+        AppAction::Continue
+    );
+}
+
 fn fault_frame(fault: u8) -> [u8; 24] {
     let mut payload = [0u8; 12];
     payload[0] = 36;
@@ -52,19 +59,19 @@ fn boot_animation_is_one_shot_and_does_not_repeat_at_tick_257() {
     let boot_pixels = expected_solid_red(255);
 
     // Tick 1: first eligible parked frame plays Boot (4,000 ms = 53 ticks at 76 ms).
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    step_continue(&mut app, &mut p);
     assert_eq!(app.tick, 1);
     assert_eq!(p.pixels, boot_pixels);
 
     // Advance past 4,000 ms boot duration + ~750 ms fade-to-black.
     for _ in 2..=95 {
-        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        step_continue(&mut app, &mut p);
     }
     assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);
 
     // Advance through tick 256 -> tick 257 (wrapped u8 tick == 1).
     for _ in 96..=257 {
-        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        step_continue(&mut app, &mut p);
     }
     assert_eq!(app.tick, 1);
     assert_eq!(
@@ -81,19 +88,21 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
     app.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
     let boot_pixels = expected_solid_red(255);
 
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    // Let the boot-disarmed button reach its released state before the first
+    // telemetry frame; otherwise raw and debounced release can disagree.
+    step_continue(&mut app, &mut p);
     assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);
     assert_eq!(p.lights, Headlight::OFF);
 
     p.reply = Some(parked_frame());
-    let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    step_continue(&mut app, &mut p);
     assert_eq!(
         p.pixels, boot_pixels,
         "Boot should play on the first eligible parked telemetry frame after a missed tick 1"
     );
 
     for _ in 0..95 {
-        let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        step_continue(&mut app, &mut p);
     }
     assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);
 
@@ -101,12 +110,12 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
     let mut ride_p = Mock::default();
     let mut ride_app = App::new(&mut ride_p);
     ride_app.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
-    let _ = ride_app.step(&mut ride_p, &mut [0; lcm_core::MAX_FRAME]);
+    step_continue(&mut ride_app, &mut ride_p);
     ride_p.reply = Some(riding_frame(20));
-    let _ = ride_app.step(&mut ride_p, &mut [0; lcm_core::MAX_FRAME]);
+    step_continue(&mut ride_app, &mut ride_p);
     assert_eq!(ride_p.pixels, [[0; 3]; BAR_PIXELS]);
     ride_p.reply = Some(parked_frame());
-    let _ = ride_app.step(&mut ride_p, &mut [0; lcm_core::MAX_FRAME]);
+    step_continue(&mut ride_app, &mut ride_p);
     assert_eq!(
         ride_p.pixels, [[0; 3]; BAR_PIXELS],
         "Boot must not show late after riding"
@@ -145,10 +154,7 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
         ),
         ("status_leds_off", parked_frame(), false, false),
     ] {
-        let mut hp = Mock {
-            reply: Some(initial_frame),
-            ..Mock::default()
-        };
+        let mut hp = Mock::default();
         let mut happ = App::new(&mut hp);
         happ.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
         // A green Boot color distinguishes the one-shot animation from the
@@ -160,14 +166,18 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
         if low_soc {
             happ.lighting.observe_battery(Percent::try_new(3).unwrap());
         }
+        step_continue(&mut happ, &mut hp);
+        hp.reply = Some(initial_frame);
         for _ in 0..8 {
-            let _ = happ.step(&mut hp, &mut [0; lcm_core::MAX_FRAME]);
+            step_continue(&mut happ, &mut hp);
             if happ.telemetry.current().is_some() {
                 break;
             }
         }
         if name == "fault" {
             assert!(happ.telemetry.fresh_input().fault());
+            assert_eq!(&hp.pixels[..3], &[[255, 0, 0]; 3]);
+            assert_eq!(&hp.pixels[3..], &[[0; 3]; BAR_PIXELS - 3]);
         }
 
         happ.store
@@ -177,35 +187,21 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
             happ.lighting.observe_battery(Percent::try_new(80).unwrap());
         }
         hp.reply = Some(parked_frame());
-        let _ = happ.step(&mut hp, &mut [0; lcm_core::MAX_FRAME]);
+        step_continue(&mut happ, &mut hp);
         let mut expected_boot = [[0; 3]; BAR_PIXELS];
         Animator::new().render_effect(Effect::Solid, 96, 255, &mut expected_boot);
-        if name == "fault" {
-            assert_eq!(
-                hp.pixels, expected_boot,
-                "the shipped loop still shows Boot after a fault clears"
-            );
-        } else {
-            assert_ne!(
-                hp.pixels, expected_boot,
-                "Boot must not show late after {name}"
-            );
-        }
+        assert_ne!(
+            hp.pixels, expected_boot,
+            "Boot must not show late after {name}"
+        );
         // After the ~750 ms fade-to-black completes, Off renders completely dark.
         for _ in 0..40 {
-            let _ = happ.step(&mut hp, &mut [0; lcm_core::MAX_FRAME]);
+            step_continue(&mut happ, &mut hp);
         }
-        if name == "fault" {
-            assert_eq!(
-                hp.pixels, expected_boot,
-                "the shipped loop preserves the boot pixels after fault clears"
-            );
-        } else {
-            assert_eq!(
-                hp.pixels, [[0; 3]; BAR_PIXELS],
-                "Off must fade cleanly to black after {name}"
-            );
-        }
+        assert_eq!(
+            hp.pixels, [[0; 3]; BAR_PIXELS],
+            "Off must fade cleanly to black after {name}"
+        );
     }
 }
 
@@ -358,7 +354,7 @@ proptest! {
     }
 
     #[test]
-    fn boot_animation_replay_matches_shipped_loop_after_overrides(
+    fn boot_animation_never_replays_after_completion_or_override(
         override_kind in 0u8..7u8,
         extra_ticks in 1u8..=40u8,
     ) {
@@ -379,10 +375,7 @@ proptest! {
             ),
             _ => (parked_frame(), false, false),
         };
-        let mut p = Mock {
-            reply: Some(initial_frame),
-            ..Mock::default()
-        };
+        let mut p = Mock::default();
         let mut app = App::new(&mut p);
         app.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
         app.store.prefs.personal_color_hue = 96;
@@ -390,10 +383,12 @@ proptest! {
         if low_soc {
             app.lighting.observe_battery(Percent::try_new(3).unwrap());
         }
+        step_continue(&mut app, &mut p);
+        p.reply = Some(initial_frame);
         let mut boot_pixels = [[0; 3]; BAR_PIXELS];
         Animator::new().render_effect(Effect::Solid, 96, 255, &mut boot_pixels);
         for _ in 0..8 {
-            let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+            step_continue(&mut app, &mut p);
             if app.telemetry.current().is_some() {
                 break;
             }
@@ -405,21 +400,13 @@ proptest! {
         }
         p.reply = Some(parked_frame());
         for _ in 0..extra_ticks {
-            let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
-            if override_kind == 4 {
-                prop_assert_eq!(
-                    p.pixels,
-                    boot_pixels,
-                    "Boot remains visible after the fault override clears"
-                );
-            } else {
-                prop_assert_ne!(
-                    p.pixels,
-                    boot_pixels,
-                    "Boot must not replay after override kind {}",
-                    override_kind
-                );
-            }
+            step_continue(&mut app, &mut p);
+            prop_assert_ne!(
+                p.pixels,
+                boot_pixels,
+                "Boot must not replay after override kind {}",
+                override_kind
+            );
         }
     }
 }
