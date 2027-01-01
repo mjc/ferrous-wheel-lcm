@@ -1,4 +1,5 @@
 use super::*;
+use crate::buzzer::BuzzerInput;
 
 struct RenderCase {
     soc: Option<u8>,

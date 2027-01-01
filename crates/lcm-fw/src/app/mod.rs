@@ -38,7 +38,7 @@ use self::lighting::{
 pub use self::telemetry::AdcState;
 use self::telemetry::{FreshInput, TelemetryTracker};
 use crate::{
-    buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
+    buzzer::{BUZZER_TICK_MS, BuzzerEngine, DutyWarning, Playback, ToneId},
     divider::Divider,
     input::{Button, ButtonAction, ButtonSample},
     menu::{SettingSlot, SlotCue, SlotEditor},
@@ -777,26 +777,25 @@ impl App {
         if (ext_active || (shutting_down && current.is_some())) && self.phase.is_multiple_of(16) {
             tone = Some(ToneId::Shutdown);
         }
-        let duty = if self.store.prefs.enable_duty_alerts() {
-            current.map_or(0, |t| match t.motion {
-                Motion::Riding { duty, .. } => duty,
-                Motion::Parked { .. } => 0,
-            })
-        } else {
-            0
+        let duty = match current {
+            Some(t) if self.store.prefs.enable_duty_alerts() && !t.is_flywheel() => {
+                match t.motion {
+                    Motion::Riding { duty, .. } => {
+                        DutyWarning::new(duty, self.store.prefs.duty_alert_pct)
+                    }
+                    Motion::Parked { .. } => None,
+                }
+            }
+            _ => None,
         };
         let force_unmuted = self.menu.is_active()
-            || tone == Some(ToneId::MuteOn)
-            || tone == Some(ToneId::MuteOff)
+            || matches!(tone, Some(ToneId::MuteOn | ToneId::MuteOff))
             || hold_step >= 4;
-        let buzz = self.buzzer.step_10ms(BuzzerInput {
+        let buzz = self.buzzer.play(Playback {
             duty,
-            duty_alert_pct: self.store.prefs.duty_alert_pct,
-            flywheel_active: current.is_some_and(lcm_core::DisplaySample::is_flywheel),
             fault_active: input.fault(),
             lock_alarm_active: input.locked() && (pressed || input.pads_active()),
-            force_unmuted,
-            muted: !self.store.prefs.enable_beep(),
+            audible: force_unmuted || self.store.prefs.enable_beep(),
             trigger: tone,
         });
         platform.set_buzzer(buzz);

@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use core::num::NonZeroU8;
 use lcm_core::prefs::DutyAlertThreshold;
 
 /// Fixed engine tick period in milliseconds.
@@ -13,7 +14,7 @@ const PRESET_ON_TICKS: u8 = 5;
 const PRESET_PERIOD_TICKS: u8 = 20;
 
 const DUTY_SOLID_PCT: u8 = 98;
-const DUTY_MAX_SPAN: u8 = 28;
+const _: () = assert!(DUTY_SOLID_PCT - lcm_protocol::settings::DUTY_ALARM_MIN <= 28);
 const DUTY_MIN_PERIOD_TICKS: u8 = 8;
 
 /// Tone patterns use MSB-first 16-bit masks at 20 ms per bit (two 10 ms ticks).
@@ -174,6 +175,28 @@ pub struct BuzzerEngine {
 
 const _: () = assert!(core::mem::size_of::<BuzzerEngine>() <= 4);
 
+// Only duty at or above the configured threshold reaches the cadence
+// generator. Below the solid tone, the period fits in 9..=36 ticks.
+pub(crate) struct DutyWarning(NonZeroU8);
+
+impl DutyWarning {
+    pub(crate) fn new(duty: u8, threshold: DutyAlertThreshold) -> Option<Self> {
+        if duty < threshold.get() {
+            return None;
+        }
+        NonZeroU8::new(duty).map(Self)
+    }
+}
+
+// Resolve mute and duty policy before passing one tick to the tone player.
+pub(crate) struct Playback {
+    pub(crate) duty: Option<DutyWarning>,
+    pub(crate) fault_active: bool,
+    pub(crate) lock_alarm_active: bool,
+    pub(crate) audible: bool,
+    pub(crate) trigger: Option<ToneId>,
+}
+
 impl BuzzerEngine {
     /// Create a silent engine.
     #[must_use]
@@ -206,22 +229,33 @@ impl BuzzerEngine {
     /// (`Fault`, `Shutdown`, and the looping fault alert) override mute and duty alerts. Setting
     /// `force_unmuted` overrides `muted` for all feedback. Flywheel mode suppresses
     /// the duty warning completely.
-    #[inline(never)]
     pub fn step_10ms(&mut self, input: BuzzerInput) -> bool {
+        self.play(Playback {
+            duty: if input.flywheel_active {
+                None
+            } else {
+                DutyWarning::new(input.duty, input.duty_alert_pct)
+            },
+            fault_active: input.fault_active,
+            lock_alarm_active: input.lock_alarm_active,
+            audible: input.force_unmuted || !input.muted,
+            trigger: input.trigger,
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn play(&mut self, input: Playback) -> bool {
         if input.fault_active {
             if self.mode != PlaybackMode::FAULT_LOOP {
                 self.mode = PlaybackMode::FAULT_LOOP;
                 self.tick = 0;
             }
-        } else {
-            if self.mode == PlaybackMode::FAULT_LOOP {
-                self.mode = PlaybackMode::IDLE;
-            }
-            if let Some(id) = input.trigger {
-                self.mode = PlaybackMode::from_tone(id);
-                self.tick = 0;
-                self.remaining = 1;
-            }
+        } else if let Some(id) = input.trigger {
+            self.mode = PlaybackMode::from_tone(id);
+            self.tick = 0;
+            self.remaining = 1;
+        } else if self.mode == PlaybackMode::FAULT_LOOP {
+            self.mode = PlaybackMode::IDLE;
         }
 
         let (active_on, active_critical) = if self.mode == PlaybackMode::IDLE {
@@ -253,12 +287,13 @@ impl BuzzerEngine {
             (bit_on, critical)
         };
 
-        let duty_on = if !input.flywheel_active && input.duty >= input.duty_alert_pct.get() {
-            if input.duty >= DUTY_SOLID_PCT {
+        let duty_on = if let Some(level) = input.duty {
+            let duty = level.0.get();
+            if duty >= DUTY_SOLID_PCT {
                 self.duty_phase = 0;
                 true
             } else {
-                let span = (DUTY_SOLID_PCT - input.duty).min(DUTY_MAX_SPAN);
+                let span = DUTY_SOLID_PCT - duty;
                 let period_ticks = DUTY_MIN_PERIOD_TICKS + span;
                 let on_ticks = period_ticks >> 2;
                 let phase = if self.duty_phase >= period_ticks {
@@ -279,9 +314,7 @@ impl BuzzerEngine {
             false
         };
 
-        input.lock_alarm_active
-            | (active_critical & active_on)
-            | (!active_critical & duty_on)
-            | (active_on & (input.force_unmuted | !input.muted))
+        let audible = active_critical | input.audible;
+        input.lock_alarm_active | (active_on & audible) | (duty_on & !active_critical)
     }
 }
