@@ -216,6 +216,12 @@ impl BodyPage {
         PageIndex(self.0)
     }
 
+    /// Iterate over each application body page in transfer order.
+    #[inline]
+    pub fn all() -> impl ExactSizeIterator<Item = Self> {
+        (0..MANIFEST_PAGE_INDEX).map(Self)
+    }
+
     /// Advance to the next body page, if one exists.
     #[must_use]
     pub const fn next(self) -> Option<Self> {

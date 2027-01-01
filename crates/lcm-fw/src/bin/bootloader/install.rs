@@ -133,9 +133,7 @@ pub(super) fn maintenance(hardware: &PolledHardware) -> Option<manifest::Verifie
     // Phase 2: invalidate flash manifest page BEFORE programming body page 0.
     // `work.rx1.data()` is still all `0xff`; the verified reply borrows the manifest.
     let invalidated = fallback.invalidate(&ramcode, work.rx1.data())?;
-    remaining = MAINTENANCE_POLLS;
-    let mut page = BodyPage::FIRST;
-    loop {
+    BodyPage::all().try_fold(MAINTENANCE_POLLS, |mut remaining, page| {
         let reply = exchange(
             uart,
             tick,
@@ -144,9 +142,8 @@ pub(super) fn maintenance(hardware: &PolledHardware) -> Option<manifest::Verifie
             &mut remaining,
         )?;
         invalidated.write_body(page, reply.data())?;
-        let Some(next) = page.next() else { break };
-        page = next;
-    }
+        Some(remaining)
+    })?;
 
     // Verify full body CRC-16 and entry address BEFORE committing manifest page.
     let installed = invalidated.commit(header)?;
