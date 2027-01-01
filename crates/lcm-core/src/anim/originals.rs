@@ -25,26 +25,12 @@ const PAL: [[u8; 3]; 13] = [
 /// The seven set/clear positions encode the alternating trail handedness used by Weld.
 const WELD_SPARK_BACKWARD_MASK: u8 = 0b1001001;
 
-#[inline(always)]
-fn c8(x: i32) -> u8 {
-    if x <= 0 {
-        0
-    } else if x >= 255 {
-        255
-    } else {
-        x.to_le_bytes()[0]
-    }
-}
-
-#[inline(always)]
-fn c8_u16(x: u16) -> u8 {
-    if x >= 255 { 255 } else { x.to_le_bytes()[0] }
-}
-
+/// Saturating ramp with a slope in sixteenths. Distances stay below 512
+/// and the largest slope is 212, so the product fits in a single word.
 #[inline(never)]
-fn s4_pos(x: u8, k: u8) -> u8 {
-    let v = (u16::from(x) * u16::from(k)) >> 4;
-    c8_u16(v)
+fn ramp_q4(x: u32, slope: u32) -> u8 {
+    let v = (x * slope) >> 4;
+    v.min(255).to_le_bytes()[0]
 }
 
 #[inline(never)]
@@ -52,7 +38,7 @@ fn sq(x: u8) -> u8 {
     scale_u8(x, x)
 }
 
-/// Fast `0..=255` ramp for `s4(x, 255)` (`x <= 0 -> 0`, `x >= 16 -> 255`).
+/// Fade in by 16 levels per step, clamped at both ends.
 #[inline(always)]
 fn ramp16(x: i32) -> u8 {
     if x <= 0 {
@@ -64,16 +50,10 @@ fn ramp16(x: i32) -> u8 {
     }
 }
 
-/// Squared tent falloff centered at `d = 0`. Call sites keep `|d| < 512`, so
-/// `|d| * k` never overflows `u32`.
+/// Squared falloff from a peak at distance zero.
 #[inline(never)]
-fn pk(d: i32, k: u8) -> u8 {
-    let t = (d.unsigned_abs() * u32::from(k)) >> 4;
-    if t >= 255 {
-        0
-    } else {
-        sq(255 - t.to_le_bytes()[0])
-    }
+fn peak(distance: i32, slope: u32) -> u8 {
+    sq(255 - ramp_q4(distance.unsigned_abs(), slope))
 }
 
 /// Add palette entry `id` scaled by `s` onto packed RGB `acc`, saturating each channel.
@@ -107,12 +87,11 @@ pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensit
         super::Effect::Temper => {
             let d = dist_h(pos);
             let t = phase.wrapping_sub(d.wrapping_mul(11 + (d << 1)));
-            let u = (u16::from(t) * 50) >> 4;
             let f = scale_u8(
-                20 + scale_u8(235, sq(255 - c8_u16(u >> 1))),
-                if t >= 16 { 255 } else { t << 4 },
+                20 + scale_u8(235, peak(i32::from(t), 25)),
+                ramp16(i32::from(t)),
             );
-            let uc = c8_u16(u);
+            let uc = ramp_q4(u32::from(t), 50);
             let seg = uc >> 6;
             let q = (uc & 63) << 2;
             acc = ap(acc, seg + 1, scale_u8(f, 255 - q));
@@ -120,7 +99,7 @@ pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensit
             acc = ap(
                 acc,
                 5,
-                scale_u8(pk(i32::from(t) - (174 - i32::from(d) * 18), 147), 163),
+                scale_u8(peak(i32::from(t) - (174 - i32::from(d) * 18), 147), 163),
             );
         }
         super::Effect::Interference => {
@@ -141,25 +120,25 @@ pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensit
                 -i32::from(mb)
             };
             let m = (a + b) >> 1;
-            let m2 = s4_pos(sq(m.unsigned_abs().to_le_bytes()[0]), 21);
+            let m2 = ramp_q4(u32::from(sq(m.unsigned_abs().to_le_bytes()[0])), 21);
             let ab = scale_u8(ma, mb);
             acc = ap(acc, if m < 0 { 6 } else { 7 }, m2);
             acc = ap(acc, 8, scale_u8(sq(sq(ab)), 189));
         }
         super::Effect::EddyCurrent => {
             let off = pos.wrapping_mul(26);
-            let u = sq(255 - s4_pos(phase.wrapping_sub(off), 31));
-            let t = sq(255 - s4_pos(phase.wrapping_add(off).wrapping_add(51), 31));
+            let u = peak(i32::from(phase.wrapping_sub(off)), 31);
+            let t = peak(i32::from(phase.wrapping_add(off).wrapping_add(51)), 31);
             acc = ap(acc, 9, u);
             acc = ap(acc, 10, t);
-            acc = ap(acc, 11, s4_pos(u.min(t), 23));
+            acc = ap(acc, 11, ramp_q4(u32::from(u.min(t)), 23));
         }
         super::Effect::Weld => {
             let xq = ((i32::from(phase) * 13) >> 4) - 24;
             let iq = i32::from(pos) * 16;
             let dq = xq - iq;
-            acc = ap(acc, 12, scale_u8(sq(255 - c8(dq << 2)), ramp16(dq)));
-            acc = ap(acc, 11, pk(dq, 159));
+            acc = ap(acc, 12, scale_u8(peak(dq.max(0), 64), ramp16(dq)));
+            acc = ap(acc, 11, peak(dq, 159));
             // Spark k is visible on phases 29+27k through 63+27k inclusive.
             // Windows overlap only their immediate neighbours.
             for k in 0..7u8 {
@@ -172,7 +151,7 @@ pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensit
                         xq + spread
                     };
                     let fade = scale_u8(255 - age * 7, 166);
-                    acc = ap(acc, 2, scale_u8(pk(iq - yq, 212), fade));
+                    acc = ap(acc, 2, scale_u8(peak(iq - yq, 212), fade));
                 }
             }
         }
