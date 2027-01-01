@@ -19,6 +19,13 @@ pub enum FlashCut {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidManifestOffer {
+    CorruptMarker,
+    EvenEntry,
+    OutOfRangeEntry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pc5Policy {
     /// Legacy non-ADV2 behavior: reset PC5 LOW before configuring push-pull output.
     LowOutput,
@@ -44,8 +51,8 @@ pub struct EmuConfig {
     pub(super) sender_image: Option<[u8; APP_SLOT_SIZE]>,
     /// Corrupt one byte of the first bootloader response to exercise linked RX validation.
     pub(super) corrupt_first_response: Option<(usize, u8)>,
-    /// Send manifest replies with intact UART framing but an invalid manifest marker.
-    pub(super) invalid_manifest_offer: bool,
+    /// Send one manifest reply with an invalid field and valid UART framing.
+    pub(super) invalid_manifest_offer: Option<InvalidManifestOffer>,
     /// Inject a line error after this many bytes of the first response, then queue a clean reply.
     pub(super) first_response_line_error: Option<usize>,
     /// Hold TXE low for this many milliseconds after the first bootloader TX byte.
@@ -87,7 +94,7 @@ impl EmuConfig {
             eeprom: [0xff; EEPROM_BYTES],
             sender_image: None,
             corrupt_first_response: None,
-            invalid_manifest_offer: false,
+            invalid_manifest_offer: None,
             first_response_line_error: None,
             boot_tx_stall_ms: None,
             sram_fill: 0,
@@ -248,7 +255,7 @@ struct EmuState<'a> {
     rx: VecDeque<u8>,
     sender: Option<Sender<'a>>,
     corrupt_first_response: Option<(usize, u8)>,
-    invalid_manifest_offer: bool,
+    invalid_manifest_offer: Option<InvalidManifestOffer>,
     first_response_line_error: Option<usize>,
     rx_bytes_before_error: Option<usize>,
     recovery_requests: usize,
@@ -1829,8 +1836,27 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                                     if let Some((offset, mask)) = st.corrupt_first_response.take() {
                                         resp[offset] ^= mask;
                                     }
-                                    if st.invalid_manifest_offer && req[8] == MANIFEST_PAGE_INDEX {
-                                        resp[RESPONSE_LEN - PAGE_SIZE - 3] ^= 1;
+                                    if req[8] == MANIFEST_PAGE_INDEX
+                                        && let Some(invalid) = st.invalid_manifest_offer
+                                    {
+                                        let data_offset = RESPONSE_LEN - PAGE_SIZE - 3;
+                                        match invalid {
+                                            InvalidManifestOffer::CorruptMarker => {
+                                                resp[data_offset] ^= 1;
+                                            }
+                                            InvalidManifestOffer::EvenEntry => {
+                                                let entry = APP_BASE + 8;
+                                                resp[data_offset + MANIFEST_ENTRY_PC_OFFSET
+                                                    ..data_offset + MANIFEST_ENTRY_PC_OFFSET + 4]
+                                                    .copy_from_slice(&entry.to_le_bytes());
+                                            }
+                                            InvalidManifestOffer::OutOfRangeEntry => {
+                                                let entry = APP_BASE + APP_BODY_SIZE_U32 + 1;
+                                                resp[data_offset + MANIFEST_ENTRY_PC_OFFSET
+                                                    ..data_offset + MANIFEST_ENTRY_PC_OFFSET + 4]
+                                                    .copy_from_slice(&entry.to_le_bytes());
+                                            }
+                                        }
                                         assert!(seal_short_frame(&mut resp));
                                     }
                                     if let Some(prefix) = st.first_response_line_error.take() {

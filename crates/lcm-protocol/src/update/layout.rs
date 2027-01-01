@@ -114,7 +114,8 @@ pub const ENTER_OTA_FRAME: [u8; 10] = {
 };
 
 pub(super) const DATA_OFFSET: usize = 13;
-pub(super) const APP_CODE_OFFSET_U32: u32 = 8;
+/// Byte offset of executable Thumb code after the eight-byte app marker.
+pub const APP_CODE_OFFSET_U32: u32 = 8;
 pub(super) const MIN_APP_LEN_U32: u32 = APP_CODE_OFFSET_U32 + 2;
 
 const _: () = assert!(SHIM_PAGES_U8 == 2);

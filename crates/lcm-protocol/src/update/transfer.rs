@@ -10,7 +10,7 @@ use super::layout::{
     MANIFEST_PAGE_INDEX, PageIndex, REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN, Storage,
 };
 use super::manifest::{
-    ParsedManifest, fill_manifest_page, parse_manifest, verify_app, verify_components,
+    Manifest, fill_manifest_page, parse_manifest, verify_app, verify_components,
 };
 use crate::ImageVersion;
 
@@ -48,7 +48,7 @@ pub enum InstallStep {
 
 #[derive(Clone, Copy)]
 struct PendingManifest {
-    parsed: ParsedManifest,
+    parsed: Manifest,
     current: u32,
 }
 
@@ -148,7 +148,7 @@ impl Installer {
                 if page != MANIFEST_PAGE_INDEX {
                     return InstallStep::Retry;
                 }
-                let Some(parsed) = parse_manifest(data) else {
+                let Ok(parsed) = parse_manifest(data) else {
                     return InstallStep::Retry;
                 };
                 let pending = PendingManifest {
@@ -193,12 +193,12 @@ impl Installer {
                     let body = &body_chunks[0];
                     if !verify_components(body, fields, manifest.parsed)
                         || !flash.replace_page(PageIndex::MANIFEST, scratch)
-                        || verify_app(flash.app_slot()) != Some(manifest.parsed.version)
+                        || verify_app(flash.app_slot()) != Some(manifest.parsed.version())
                     {
                         return self.fail();
                     }
-                    self.state = InstallerState::Installed(manifest.parsed.version);
-                    InstallStep::Installed(manifest.parsed.version)
+                    self.state = InstallerState::Installed(manifest.parsed.version());
+                    InstallStep::Installed(manifest.parsed.version())
                 }
             }
             InstallerState::Installed(v) => InstallStep::Installed(v),

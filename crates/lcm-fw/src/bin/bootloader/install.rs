@@ -4,7 +4,7 @@ use core::{iter::repeat_n, mem::MaybeUninit, num::NonZeroUsize};
 use super::{
     frame::{RxFrame, WorkBuf, init_work_ff},
     hardware::{FlashInit, FlashWriter, WriteAccess},
-    manifest::{self, BootableApp, InstallTarget, VerifiedEntry},
+    manifest::{self, BootableApp, Error as ManifestError, Header, VerifiedEntry},
     transport::{Request, Transport, TransportError},
 };
 use hk32f030m::hal::{flash::FlashProgramError, startup::PolledHardware};
@@ -21,7 +21,7 @@ const RECOVERY_POLLS: NonZeroUsize = NonZeroUsize::new(20).unwrap();
 enum InstallError {
     Transport(TransportError),
     Flash(FlashProgramError),
-    InvalidImage,
+    Manifest(ManifestError),
     WriteProtected,
 }
 
@@ -34,6 +34,12 @@ impl From<TransportError> for InstallError {
 impl From<FlashProgramError> for InstallError {
     fn from(error: FlashProgramError) -> Self {
         Self::Flash(error)
+    }
+}
+
+impl From<ManifestError> for InstallError {
+    fn from(error: ManifestError) -> Self {
+        Self::Manifest(error)
     }
 }
 
@@ -61,15 +67,15 @@ impl BeforeErase {
 
 struct InstallOffer<'a> {
     frame: &'a RxFrame,
-    target: InstallTarget,
+    header: Header,
 }
 
-/// The retained manifest frame also holds the version echoed on the wire.
+/// The borrowed manifest frame preserves the wire version separately from parsed image metadata.
 struct ApprovedOffer<'a>(&'a RxFrame);
 
 impl<'a> InstallOffer<'a> {
     fn approve(self, access: WriteAccess) -> Result<ApprovedOffer<'a>, InstallError> {
-        if matches!(self.target, InstallTarget::BootloaderUpdater) && access.any_page_locked() {
+        if self.header.requires_unlocked_flash() && access.any_page_locked() {
             Err(InstallError::WriteProtected)
         } else {
             Ok(ApprovedOffer(self.frame))
@@ -84,11 +90,11 @@ impl ApprovedOffer<'_> {
         installer: &Installer<'_>,
         frame: &mut RxFrame,
     ) -> Result<BootableApp, InstallError> {
-        // The second frame still contains erased bytes. Invalidate the old
-        // manifest before recycling this frame for body pages.
+        // The second frame still contains erased bytes. Invalidation consumes
+        // fallback before recycling this frame for body pages.
         let slot = fallback.invalidate(&installer.writer, frame)?;
         installer.receive_body(&slot, self.0.echoed_version(), frame)?;
-        let app = manifest::verify(self.0.data()).ok_or(InstallError::InvalidImage)?;
+        let app = manifest::verify(self.0.data())?;
         installer.writer.commit(slot, self.0)?;
         Ok(app)
     }
@@ -106,13 +112,13 @@ impl Installer<'_> {
         current: Option<ImageVersion>,
         polls: NonZeroUsize,
     ) -> Result<InstallOffer<'a>, InstallError> {
-        let target = self.transport.request(
+        let header = self.transport.request(
             frame,
             Request::Manifest(current),
             &mut repeat_n((), polls.get()),
-            |reply| manifest::header(reply.data()).map(|header| header.target()),
+            |reply| manifest::header(reply.data()),
         )?;
-        Ok(InstallOffer { frame, target })
+        Ok(InstallOffer { frame, header })
     }
 
     fn receive_body(
