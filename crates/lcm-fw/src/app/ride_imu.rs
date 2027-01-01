@@ -1,17 +1,11 @@
 //! A sample may wait for the UART. Permission to send it lasts only until
 //! the next mutation of the app, including a telemetry or settings change.
 
-use core::marker::PhantomData;
-use lcm_core::{anim::Effect, prefs::AnimSlot};
-
-use super::{App, Exchange, HEADLIGHT_PERIOD_MS, PollKind, PollRequest};
+use super::{App, Exchange, HEADLIGHT_PERIOD_MS, PollKind, PollRequest, bar_poll::RideGrant};
 use crate::uart::{UartPort, UartSession};
 
 /// One pending opportunity, independent of any request already in flight.
 pub struct Due(());
-
-/// A single supplemental request qualified against the current app state.
-pub struct Ready<'app>(PhantomData<&'app App>);
 
 impl App {
     pub(crate) const fn ride_imu_due(&self) -> Option<Due> {
@@ -25,30 +19,10 @@ impl App {
     }
 }
 
-impl Due {
-    /// Consume the pending request only when the current ride permits it.
-    pub(crate) fn qualify<'a>(pending: &mut Option<Self>, app: &'a App) -> Option<Ready<'a>> {
-        // A primary reply can transfer the bar to Refloat while this
-        // request waits for the UART. Check before granting the sample.
-        #[cfg(feature = "pixel-stream")]
-        if app.lighting.stream.active() {
-            return None;
-        }
-        // The display can retain the last riding sample after a missed poll.
-        if app.telemetry.is_riding()
-            && app.store.prefs.enable_status_leds()
-            && app.store.prefs.animation(AnimSlot::Ride) != Effect::Off
-        {
-            pending.take().map(|_| Ready(PhantomData))
-        } else {
-            None
-        }
-    }
-}
-
-impl Ready<'_> {
+impl RideGrant<'_> {
     pub(crate) fn begin(
         self,
+        _due: Due,
         port: &mut impl UartPort,
         now_ms: u8,
         window: Window<'_>,

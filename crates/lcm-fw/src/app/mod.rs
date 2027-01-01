@@ -1,6 +1,11 @@
 //! Hardware-independent controller for the light module.
 #![forbid(unsafe_code)]
 
+#[cfg(all(
+    any(target_os = "none", test),
+    any(feature = "pixel-stream", feature = "imu-probe")
+))]
+pub(crate) mod bar_poll;
 mod bms;
 mod charge;
 mod eeprom_prefs;
@@ -346,11 +351,6 @@ impl App {
                 .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
             self.store.mark_dirty();
         }
-    }
-
-    #[cfg(all(feature = "pixel-stream", target_os = "none"))]
-    pub(crate) fn streaming(&self) -> bool {
-        self.lighting.stream.active() && self.store.prefs.enable_status_leds()
     }
 
     /// A queued settings reply takes this slot without advancing the poll schedule.

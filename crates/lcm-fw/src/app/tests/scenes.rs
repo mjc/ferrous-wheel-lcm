@@ -404,6 +404,37 @@ proptest! {
     }
 }
 
+#[cfg(feature = "imu-probe")]
+#[test]
+fn local_ride_polls_require_a_fresh_sample_and_an_enabled_bar() {
+    use crate::app::bar_poll::BarPoll;
+    let mut p = Mock::default();
+    let mut app = App::new(&mut p);
+    app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+    assert!(app.bar_poll().is_none());
+    let kind = app.next_poll_request().kind();
+    app.observe_frame(kind, Some(&riding_frame(35)[..17]), &mut p);
+    assert!(matches!(app.bar_poll(), Some(BarPoll::Ride(_))));
+    app.store.prefs.set_animation(AnimSlot::Ride, Effect::Off);
+    assert!(app.bar_poll().is_none());
+    app.store.prefs.set_animation(AnimSlot::Ride, Effect::Solid);
+    app.store
+        .prefs
+        .set_flag(Preferences::FLAG_STATUS_LEDS, false);
+    assert!(app.bar_poll().is_none());
+    app.store
+        .prefs
+        .set_flag(Preferences::FLAG_STATUS_LEDS, true);
+    assert!(matches!(app.bar_poll(), Some(BarPoll::Ride(_))));
+    let kind = app.next_poll_request().kind();
+    app.observe_frame(kind, None, &mut p);
+    assert!(app.telemetry.current_ref().is_some());
+    assert!(app.bar_poll().is_none());
+    let kind = app.next_poll_request().kind();
+    app.observe_frame(kind, Some(&parked_frame()[..17]), &mut p);
+    assert!(app.bar_poll().is_none());
+}
+
 #[cfg(feature = "pixel-stream")]
 mod pixel_stream {
     use super::*;
@@ -434,6 +465,31 @@ mod pixel_stream {
                 AppAction::Continue
             );
         }
+    }
+
+    #[test]
+    fn stream_owns_polls_until_expiry_but_never_overrides_a_disabled_bar() {
+        use crate::app::bar_poll::BarPoll;
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+        let kind = app.next_poll_request().kind();
+        app.observe_frame(kind, Some(&packet(7, [35; 30])), &mut p);
+        assert!(matches!(app.bar_poll(), Some(BarPoll::Pixels(_))));
+        app.store
+            .prefs
+            .set_flag(Preferences::FLAG_STATUS_LEDS, false);
+        assert!(app.bar_poll().is_none());
+        app.store
+            .prefs
+            .set_flag(Preferences::FLAG_STATUS_LEDS, true);
+        render(&mut app, &mut p, 119);
+        assert!(matches!(app.bar_poll(), Some(BarPoll::Pixels(_))));
+        render(&mut app, &mut p, 1);
+        #[cfg(feature = "imu-probe")]
+        assert!(matches!(app.bar_poll(), Some(BarPoll::Ride(_))));
+        #[cfg(not(feature = "imu-probe"))]
+        assert!(app.bar_poll().is_none());
     }
 
     #[test]

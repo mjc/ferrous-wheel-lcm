@@ -25,8 +25,10 @@ const POLL_PERIOD_MS: u8 = {
 };
 const ADC_PERIOD_MS: u8 = 100;
 
+#[cfg(any(feature = "pixel-stream", feature = "imu-probe"))]
+use crate::app::bar_poll::BarPoll;
 #[cfg(feature = "imu-probe")]
-use crate::app::ride_imu::{Due, Probe, Window};
+use crate::app::ride_imu::{Probe, Window};
 
 struct BoardPlatform {
     tick: MillisecondTick,
@@ -176,31 +178,32 @@ pub fn run_app() -> ! {
 
             action = app.tick_1ms(&mut platform, uart.idle_window());
 
-            // Pixel reads and fast IMU probes are mutually exclusive. Poll
-            // at +22 and +44 ms, leaving 32 ms before the next primary slot.
-            #[cfg(feature = "pixel-stream")]
-            {
-                const FIRST: u8 = POLL_PERIOD_MS - 1 - 22;
-                const LAST: u8 = POLL_PERIOD_MS - 1 - 44;
-                const _: () = assert!(LAST > crate::uart::RX_TIMEOUT_MS);
-                if action == AppAction::Continue
-                    && uart.is_idle()
-                    && matches!(poll_div.spare_ticks(), FIRST | LAST)
-                    && app.streaming()
-                {
-                    uart.begin(&mut port, Exchange::Pixels, now_ms);
+            // A primary reply can hand the bar to Refloat while a probe waits.
+            // Select one source only after the current tick has finished.
+            #[cfg(any(feature = "pixel-stream", feature = "imu-probe"))]
+            if action == AppAction::Continue && uart.is_idle() {
+                match app.bar_poll() {
+                    None => {}
+                    #[cfg(feature = "pixel-stream")]
+                    Some(BarPoll::Pixels(grant)) => {
+                        // Poll at +22 and +44 ms, leaving 32 ms before the next primary slot.
+                        const FIRST: u8 = POLL_PERIOD_MS - 1 - 22;
+                        const LAST: u8 = POLL_PERIOD_MS - 1 - 44;
+                        const _: () = assert!(LAST > crate::uart::RX_TIMEOUT_MS);
+                        if matches!(poll_div.spare_ticks(), FIRST | LAST) {
+                            grant.begin(&mut uart, &mut port, now_ms);
+                        }
+                    }
+                    #[cfg(feature = "imu-probe")]
+                    Some(BarPoll::Ride(grant)) => {
+                        if matches!(probe, Probe::Idle)
+                            && let Some(window) = Window::reserve(&mut uart, poll_div.spare_ticks())
+                            && let Some(due) = pending.take()
+                        {
+                            probe = Probe::Awaiting(grant.begin(due, &mut port, now_ms, window));
+                        }
+                    }
                 }
-            }
-
-            // Let any due pixel transfer finish first. Reserve a 2 ms margin
-            // beyond the 8 ms target. The first slow reply can still overrun.
-            #[cfg(feature = "imu-probe")]
-            if action == AppAction::Continue
-                && matches!(probe, Probe::Idle)
-                && let Some(window) = Window::reserve(&mut uart, poll_div.spare_ticks())
-                && let Some(sample) = Due::qualify(&mut pending, &app)
-            {
-                probe = Probe::Awaiting(sample.begin(&mut port, now_ms, window));
             }
         }
 

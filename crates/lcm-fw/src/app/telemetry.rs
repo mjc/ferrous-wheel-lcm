@@ -160,7 +160,10 @@ impl TelemetryTracker {
         self.current
     }
 
-    #[cfg(any(feature = "mercury", all(feature = "imu-probe", target_os = "none")))]
+    #[cfg(any(
+        feature = "mercury",
+        all(feature = "imu-probe", any(target_os = "none", test))
+    ))]
     pub(super) fn is_riding(&self) -> bool {
         self.is_fresh()
             && self
