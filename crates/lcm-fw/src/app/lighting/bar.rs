@@ -1,7 +1,7 @@
 //! Status bar base scenes and animation.
 
 use lcm_core::{
-    Display, DisplaySample, Motion,
+    Display, DisplaySample, Motion, Percent,
     anim::{Effect, ceil_div_by_10, decay_pixels, hsv_to_rgb, pulse_half, scale_u8, tri_wave},
     battery::BatteryAlert,
     prefs::AnimSlot,
@@ -22,10 +22,22 @@ const LOCK_BREATHE_INTENSITY: u8 = 96;
 /// Minimum red intensity for `CriticalBattery` pulse so 0% never goes black.
 const CRITICAL_MIN_INTENSITY: u8 = 64;
 
-// A covered animation still advances. Other base scenes can skip painting.
+// Indicators replace the local effect, even when a higher-priority overlay covers them.
+enum Indicator {
+    Charging,
+    Flywheel,
+    Duty(Percent),
+    Critical,
+    LowBattery,
+}
+
+// Only animations keep advancing behind an overlay.
 enum BaseScene {
     Fade,
-    Pads(u8),
+    Pads {
+        scale: u8,
+        hue: u8,
+    },
     Battery,
     Animation {
         effect: Effect,
@@ -35,7 +47,49 @@ enum BaseScene {
     },
 }
 
+// A live source can take the bar only after previews, overlays and Off
+// have been ruled out. A covered effect stays local to keep its time.
+enum EffectSource {
+    Local(Effect),
+    #[cfg(feature = "pixel-stream")]
+    Stream,
+    #[cfg(feature = "mercury")]
+    Mercury,
+}
+
 impl Lighting {
+    #[inline(always)]
+    fn effect_source(
+        &self,
+        input: &LightingInput<'_>,
+        slot: AnimSlot,
+        style: BarStyle,
+        #[cfg(feature = "mercury")] riding: bool,
+    ) -> EffectSource {
+        let selected = input.prefs.animation(slot);
+
+        if self.preview_hue.is_some() {
+            return EffectSource::Local(if selected.uses_personal_hue() {
+                selected
+            } else {
+                Effect::Solid
+            });
+        }
+        if style.overlay.is_some() || selected == Effect::Off {
+            return EffectSource::Local(selected);
+        }
+        #[cfg(feature = "pixel-stream")]
+        if matches!(slot, AnimSlot::Idle | AnimSlot::Ride | AnimSlot::Doze) && self.stream.active()
+        {
+            return EffectSource::Stream;
+        }
+        #[cfg(feature = "mercury")]
+        if slot == AnimSlot::Ride && riding {
+            return EffectSource::Mercury;
+        }
+        EffectSource::Local(selected)
+    }
+
     fn charging_bar(&self, input: &LightingInput<'_>, status_intensity: u8) -> Option<Span> {
         let intensity = status_intensity.max(128);
         if input.charge_state == ChargeState::Full {
@@ -56,6 +110,55 @@ impl Lighting {
             _ => [0, pulse, 0],
         };
         Span::bar(ceil_div_by_10(soc.get()).max(1), color)
+    }
+
+    // Each call site supplies a known indicator. Inlining keeps the priority
+    // checks and removes the second dispatch on Cortex-M0.
+    #[inline(always)]
+    fn paint_indicator(
+        &mut self,
+        scene: Indicator,
+        input: &LightingInput<'_>,
+        style: BarStyle,
+        advance_after: bool,
+    ) -> Option<Span> {
+        if style.overlay.is_some() {
+            return None;
+        }
+        let status_intensity = style.intensity;
+        match scene {
+            Indicator::Charging => self.charging_bar(input, status_intensity),
+            Indicator::Flywheel => {
+                #[cfg(not(target_os = "none"))]
+                if advance_after {
+                    self.animator
+                        .render_flywheel(status_intensity.max(64), &mut self.pixels);
+                    return None;
+                }
+                let _ = advance_after;
+                self.animator.render_flywheel_paced(
+                    status_intensity.max(64),
+                    input.flag(LIGHT_ADVANCE_ANIM),
+                    &mut self.pixels,
+                );
+                None
+            }
+            Indicator::Duty(duty) => {
+                Display::paint_duty_bar(
+                    duty,
+                    input.prefs.duty_alert_pct,
+                    status_intensity,
+                    &mut self.pixels,
+                );
+                None
+            }
+            Indicator::Critical => {
+                let intensity = status_intensity.max(CRITICAL_MIN_INTENSITY);
+                let pulse = scale_u8(intensity, 26 + scale_u8(229, tri_wave(input.phase)));
+                Span::solid([pulse, 0, 0])
+            }
+            Indicator::LowBattery => Span::solid([255, 20, 20]),
+        }
     }
 
     #[inline(always)]
@@ -95,62 +198,26 @@ impl Lighting {
         }
 
         if input.charge_state != ChargeState::None && !has_preview {
-            if overlay_active {
-                return None;
-            }
-            return self.charging_bar(input, status_intensity);
+            return self.paint_indicator(Indicator::Charging, input, style, advance_after);
         }
         if flywheel {
-            if overlay_active {
-                return None;
-            }
-            #[cfg(not(target_os = "none"))]
-            if advance_after {
-                self.animator
-                    .render_flywheel(status_intensity.max(64), &mut self.pixels);
-                return None;
-            }
-            let _ = advance_after;
-            self.animator.render_flywheel_paced(
-                status_intensity.max(64),
-                input.flag(LIGHT_ADVANCE_ANIM),
-                &mut self.pixels,
-            );
-            return None;
+            return self.paint_indicator(Indicator::Flywheel, input, style, advance_after);
         }
-
         if input.prefs.enable_duty_alerts()
             && let Some(duty) =
                 Display::high_duty_override(t.motion, Some(input.prefs.duty_alert_pct))
         {
-            if overlay_active {
-                return None;
-            }
-            Display::paint_duty_bar(
-                duty,
-                input.prefs.duty_alert_pct,
-                status_intensity,
-                &mut self.pixels,
-            );
-            return None;
+            return self.paint_indicator(Indicator::Duty(duty), input, style, advance_after);
         }
-        let hue = self.preview_hue.unwrap_or(input.prefs.personal_color_hue);
         if self.battery.alert() == BatteryAlert::Critical {
             self.boot_ms_remaining = 0;
-            if overlay_active {
-                return None;
-            }
-            let intensity = status_intensity.max(CRITICAL_MIN_INTENSITY);
-            let pulse = scale_u8(intensity, 26 + scale_u8(229, tri_wave(input.phase)));
-            return Span::solid([pulse, 0, 0]);
+            return self.paint_indicator(Indicator::Critical, input, style, advance_after);
         }
         if self.low_batt_timer_ms >= LOW_BATT_FLASH_INTERVAL_MS {
-            return if overlay_active {
-                None
-            } else {
-                Span::solid([255, 20, 20])
-            };
+            return self.paint_indicator(Indicator::LowBattery, input, style, advance_after);
         }
+
+        let hue = self.preview_hue.unwrap_or(input.prefs.personal_color_hue);
         let base = if locked {
             self.boot_ms_remaining = 0;
             BaseScene::Animation {
@@ -163,7 +230,7 @@ impl Lighting {
             && let Some(scale) = Display::footpad_fade_scale(t.motion, t.erpm)
         {
             self.boot_ms_remaining = 0;
-            BaseScene::Pads(scale)
+            BaseScene::Pads { scale, hue }
         } else if !has_preview && !input.prefs.enable_status_leds() {
             self.boot_ms_remaining = 0;
             BaseScene::Fade
@@ -184,33 +251,29 @@ impl Lighting {
                 } else {
                     AnimSlot::Ride
                 };
-                let mut selected = input.prefs.animation(slot);
-                if self.preview_hue.is_some() {
-                    if !selected.uses_personal_hue() {
-                        selected = Effect::Solid;
+                match self.effect_source(
+                    input,
+                    slot,
+                    style,
+                    #[cfg(feature = "mercury")]
+                    riding,
+                ) {
+                    EffectSource::Local(effect) => effect,
+                    #[cfg(feature = "pixel-stream")]
+                    EffectSource::Stream => {
+                        self.stream.paint(status_intensity, &mut self.pixels);
+                        return None;
                     }
-                } else {
-                    #[cfg(any(feature = "pixel-stream", feature = "mercury"))]
-                    if !overlay_active && selected != Effect::Off {
-                        #[cfg(feature = "pixel-stream")]
-                        if matches!(slot, AnimSlot::Idle | AnimSlot::Ride | AnimSlot::Doze)
-                            && self.stream.active()
-                        {
-                            self.stream.paint(status_intensity, &mut self.pixels);
-                            return None;
-                        }
-                        #[cfg(feature = "mercury")]
-                        if riding && slot == AnimSlot::Ride {
-                            return self.mercury.paint(
-                                reminder,
-                                status_intensity,
-                                self.battery.percent(),
-                                &mut self.pixels,
-                            );
-                        }
+                    #[cfg(feature = "mercury")]
+                    EffectSource::Mercury => {
+                        return self.mercury.paint(
+                            reminder,
+                            status_intensity,
+                            self.battery.percent(),
+                            &mut self.pixels,
+                        );
                     }
                 }
-                selected
             };
             match effect {
                 Effect::Battery => BaseScene::Battery,
@@ -223,6 +286,20 @@ impl Lighting {
                 },
             }
         };
+        self.paint_local(base, t, input, style, advance_after)
+    }
+
+    #[inline(always)]
+    fn paint_local(
+        &mut self,
+        base: BaseScene,
+        t: &DisplaySample,
+        input: &LightingInput<'_>,
+        style: BarStyle,
+        advance_after: bool,
+    ) -> Option<Span> {
+        let status_intensity = style.intensity;
+        let overlay_active = style.overlay.is_some();
         match base {
             BaseScene::Animation {
                 effect,
@@ -265,7 +342,7 @@ impl Lighting {
                 decay_pixels(&mut self.pixels);
                 return None;
             }
-            BaseScene::Pads(scale) => {
+            BaseScene::Pads { scale, hue } => {
                 let pad_rgb = (hue != 0).then(|| hsv_to_rgb(hue, status_intensity));
                 if Display::paint_footpad_bar(t, scale, status_intensity, pad_rgb, &mut self.pixels)
                 {
