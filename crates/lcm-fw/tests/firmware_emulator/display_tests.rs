@@ -224,7 +224,9 @@ fn ride_imu_50() {
         assert_eq!(times, expected);
         match case {
             "fast" => {
-                assert!((49.0..=51.0).contains(&hz));
+                // The 8 ms case crosses a sampling deadline while a reply is
+                // outstanding. Keep that pending request, even across clock wraps.
+                assert_eq!(t.received.len(), 153);
                 assert_eq!(t.imu.len(), t.received.len());
                 assert!(max_gap(&t.received) <= 32);
                 assert!(max_gap(&t.leds) <= 12);

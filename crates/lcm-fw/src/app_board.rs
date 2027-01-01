@@ -25,6 +25,19 @@ const POLL_PERIOD_MS: u8 = {
 };
 const ADC_PERIOD_MS: u8 = 100;
 
+#[cfg(feature = "imu-probe")]
+mod probe {
+    // While UART is busy the regular poll countdown stops at zero. Comparing
+    // its remaining ticks with a deadline also works across now_ms wraparound.
+    // The two ticks of margin leave 0 and 1 free for non-active states.
+    pub const IDLE: u8 = 0;
+    pub const DISABLED: u8 = 1;
+    pub const MARGIN: u8 = 2;
+    pub const REPLY_MS: u8 = 8;
+    pub const MIN_SPARE: u8 = REPLY_MS + MARGIN;
+    const _: () = assert!(DISABLED < MARGIN);
+}
+
 struct BoardPlatform {
     tick: MillisecondTick,
     pwm: Pwm977Hz,
@@ -115,8 +128,8 @@ pub fn run_app() -> ! {
     }
     let mut uart = UartSession::<PollKind, Exchange>::new();
     #[cfg(feature = "imu-probe")]
-    let (mut probe_due, mut probe_start, mut probe_ok, mut probe_timer) =
-        (false, None, true, Divider::<20>::fire_first());
+    // A new sample can become due before the previous reply arrives.
+    let (mut probe_due, mut deadline) = (false, probe::IDLE);
     let mut now_ms: u8 = 0;
     let mut poll_div = Divider::<POLL_PERIOD_MS>::fire_first();
     let mut adc_div = Divider::<ADC_PERIOD_MS>::fire_first();
@@ -129,22 +142,26 @@ pub fn run_app() -> ! {
             lcm_protocol::settings::RESPONSE_FRAME_LEN,
             now_ms,
         ) {
-            let payload = len.map(|len| &frame[..usize::from(len.get())]);
+            let bytes = len.map(|len| &frame[..usize::from(len.get())]);
             #[cfg(feature = "imu-probe")]
-            if let Some(sent) = probe_start.take() {
+            let payload = bytes.and_then(vesc_protocol::parse_short_frame);
+            #[cfg(feature = "imu-probe")]
+            if deadline >= probe::MARGIN {
                 // Fail closed for this run. Never age the normal battery, button,
                 // idle or orientation trackers on an extra exchange.
-                probe_ok = now_ms.wrapping_sub(sent) <= 8
-                    && payload
-                        .and_then(vesc_protocol::parse_short_frame)
-                        .and_then(lcm_core::imu::decode_imu_flags)
-                        .is_some();
+                deadline = if poll_div.spare_ticks() >= deadline
+                    && payload.and_then(lcm_core::imu::decode_imu_flags).is_some()
+                {
+                    probe::IDLE
+                } else {
+                    probe::DISABLED
+                };
                 AppAction::Continue
             } else {
-                app.observe_frame(kind, payload, &mut platform)
+                app.observe_reply(kind, bytes, &mut platform, || payload)
             }
             #[cfg(not(feature = "imu-probe"))]
-            app.observe_frame(kind, payload, &mut platform)
+            app.observe_frame(kind, bytes, &mut platform)
         } else {
             AppAction::Continue
         };
@@ -163,7 +180,7 @@ pub fn run_app() -> ! {
             }
 
             #[cfg(feature = "imu-probe")]
-            if probe_timer.tick() {
+            if app.headlights_due() {
                 probe_due = true;
             }
             if poll_div.tick_when(uart.is_idle()) {
@@ -182,13 +199,13 @@ pub fn run_app() -> ! {
             #[cfg(feature = "imu-probe")]
             if action == AppAction::Continue
                 && probe_due
-                && probe_ok
+                && deadline == probe::IDLE
                 && uart.is_idle()
-                && poll_div.spare_ticks() >= 10
+                && poll_div.spare_ticks() >= probe::MIN_SPARE
                 && app.probe_ride()
             {
                 probe_due = false;
-                probe_start = Some(now_ms);
+                deadline = poll_div.spare_ticks() - probe::REPLY_MS;
                 uart.begin(
                     &mut port,
                     Exchange::Poll(crate::app::PollRequest::Imu),

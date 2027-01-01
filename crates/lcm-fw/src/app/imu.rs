@@ -50,7 +50,7 @@ impl ImuTracker {
         self.flags & (ImuFlags::LIFTED | ImuFlags::SIDE_ROLL | ImuFlags::ROLL_NEGATIVE)
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub(super) fn observe(&mut self, payload: Option<&[u8]>) {
         if let Some(decoded) = payload.and_then(decode_imu_flags) {
             self.fresh_left = IMU_STALE_MISSES;

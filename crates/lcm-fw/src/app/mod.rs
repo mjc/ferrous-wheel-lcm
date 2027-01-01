@@ -333,6 +333,13 @@ impl App {
     }
 
     #[cfg(all(feature = "imu-probe", target_os = "none"))]
+    pub(crate) const fn headlights_due(&self) -> bool {
+        // The IMU probe shares this divider before tick_1ms advances it.
+        const _: () = assert!(HEADLIGHT_PERIOD_MS == 20);
+        self.headlight_div.spare_ticks() == 0
+    }
+
+    #[cfg(all(feature = "imu-probe", target_os = "none"))]
     pub(crate) fn probe_ride(&self) -> bool {
         self.telemetry.is_fresh()
             && self.store.prefs.enable_status_leds()
@@ -380,22 +387,29 @@ impl App {
         frame: Option<&[u8]>,
         platform: &mut P,
     ) -> AppAction {
+        self.observe_reply(kind, frame, platform, || frame.and_then(parse_short_frame))
+    }
+
+    // The probe supplies the payload it already validated. Normal polls can
+    // defer parsing until after the exact OTA frame check.
+    pub(crate) fn observe_reply<'a, P: Platform>(
+        &mut self,
+        kind: PollKind,
+        frame: Option<&'a [u8]>,
+        platform: &mut P,
+        parse: impl FnOnce() -> Option<&'a [u8]>,
+    ) -> AppAction {
         if self.lighting.age_battery_poll() {
             self.charge.expire_full_soc();
         }
-        let payload = if let Some(bytes) = frame {
-            if same_frame(bytes, &ENTER_OTA_FRAME) {
-                if self.telemetry.allows_enter_ota() {
-                    self.store.flush(platform);
-                    return AppAction::EnterOta;
-                }
-                // Keep the riding guard on rejected control frames.
-                None
-            } else {
-                parse_short_frame(bytes)
+        let payload = if frame.is_some_and(|bytes| same_frame(bytes, &ENTER_OTA_FRAME)) {
+            if self.telemetry.allows_enter_ota() {
+                self.store.flush(platform);
+                return AppAction::EnterOta;
             }
-        } else {
             None
+        } else {
+            parse()
         };
         if let Some(body) = payload {
             if is_external_shutdown_payload(body) {
