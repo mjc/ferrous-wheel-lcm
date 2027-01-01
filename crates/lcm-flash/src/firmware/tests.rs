@@ -1,5 +1,79 @@
 use super::*;
 use crate::chip::{FLASH_BASE, SRAM_END};
+
+fn vector_image(reset_offset: usize, handler: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0xff; reset_offset + handler.len()];
+    bytes[..4].copy_from_slice(&SRAM_END.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(FLASH_BASE + reset_offset as u32 + 1).to_le_bytes());
+    bytes[reset_offset..].copy_from_slice(handler);
+    bytes
+}
+
+#[test]
+fn standalone_reset_handler_must_be_supplied_and_not_erased() {
+    let cases = [
+        (
+            vec![0x00, 0x08, 0x00, 0x20, 0x09, 0x00, 0x00, 0x08],
+            "8-byte vector-only binary",
+        ),
+        (
+            vector_image(8, &[]),
+            "handler truncated before its first instruction",
+        ),
+        (
+            vector_image(8, &[0x00, 0xf0]),
+            "handler truncated halfway through a 32-bit instruction",
+        ),
+        (vector_image(8, &[0xff, 0xff]), "handler in erased flash"),
+    ];
+    for (raw, description) in cases {
+        let loaded = load_raw_bin(&raw).unwrap();
+        let error = validate_standalone_vectors(&loaded).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("reset handler is not in the image"),
+            "{description}: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn standalone_handler_may_be_last_instruction_and_hex_may_have_gaps() -> Result<()> {
+    let raw = load_raw_bin(&vector_image(8, &[0xfe, 0xe7]))?;
+    validate_standalone_vectors(&raw)?;
+
+    let doc = [
+        hex_record(0, 0x04, &0x0800u16.to_be_bytes()),
+        hex_record(0, 0x00, &[0x00, 0x08, 0x00, 0x20, 0x09, 0x00, 0x00, 0x08]),
+        hex_record(8, 0x00, &[0xfe, 0xe7]),
+        hex_record(12, 0x00, &[0x00, 0xbf]),
+        hex_record(0, 0x01, &[]),
+    ]
+    .join("\n");
+    let loaded = parse_intel_hex(&doc)?;
+    validate_standalone_vectors(&loaded)?;
+    Ok(())
+}
+
+#[test]
+fn hex_reset_handler_gap_is_rejected_even_with_later_data() -> Result<()> {
+    let doc = [
+        hex_record(0, 0x04, &0x0800u16.to_be_bytes()),
+        hex_record(0, 0x00, &[0x00, 0x08, 0x00, 0x20, 0x09, 0x00, 0x00, 0x08]),
+        hex_record(12, 0x00, &[0xfe, 0xe7]),
+        hex_record(0, 0x01, &[]),
+    ]
+    .join("\n");
+    let loaded = parse_intel_hex(&doc)?;
+    let error = validate_standalone_vectors(&loaded).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("reset handler is not in the image")
+    );
+    Ok(())
+}
 fn hex_record(addr: u16, rec_type: u8, data: &[u8]) -> String {
     let mut bytes = vec![u8::try_from(data.len()).unwrap()];
     bytes.extend_from_slice(&addr.to_be_bytes());
@@ -26,7 +100,7 @@ fn parses_main_flash_intel_hex_and_pads_rest_with_ff() -> Result<()> {
     assert_eq!(loaded.used_len, payload.len());
     assert_eq!(&loaded.bytes[..payload.len()], payload.as_slice());
     assert!(loaded.bytes[payload.len()..].iter().all(|&b| b == 0xff));
-    validate_standalone_vectors(&loaded.bytes)?;
+    validate_standalone_vectors(&loaded)?;
     Ok(())
 }
 

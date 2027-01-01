@@ -20,6 +20,7 @@ pub struct LoadedImage {
     pub bytes: [u8; FLASH_SIZE],
     /// Length in bytes of the populated prefix (`1..=FLASH_SIZE`).
     pub used_len: usize,
+    supplied: Vec<bool>,
 }
 
 /// Load a standalone HK32F030M firmware from a raw `.bin` or Intel `.hex` file.
@@ -61,6 +62,7 @@ pub fn load_raw_bin(raw: &[u8]) -> Result<LoadedImage> {
     Ok(LoadedImage {
         bytes,
         used_len: raw.len(),
+        supplied: (0..FLASH_SIZE).map(|index| index < raw.len()).collect(),
     })
 }
 
@@ -146,6 +148,7 @@ pub fn parse_intel_hex(text: &str) -> Result<LoadedImage> {
     Ok(LoadedImage {
         bytes,
         used_len: max_end,
+        supplied: written.into(),
     })
 }
 
@@ -170,8 +173,8 @@ fn check_flash_range(line_no: usize, start: u64, end: u64) -> Result<()> {
 /// Returns an error if the image is shorter than 8 bytes, the initial stack
 /// pointer is not word-aligned inside SRAM, or the reset vector is not a Thumb
 /// address inside main flash.
-pub fn validate_standalone_vectors(image: &[u8]) -> Result<()> {
-    let mut reader = LeReader::new(image);
+pub fn validate_standalone_vectors(image: &LoadedImage) -> Result<()> {
+    let mut reader = LeReader::new(&image.bytes);
     let sp = reader
         .read_u32()
         .ok()
@@ -189,6 +192,29 @@ pub fn validate_standalone_vectors(image: &[u8]) -> Result<()> {
         reset & 1 == 1 && (FLASH_BASE + 8..FLASH_END).contains(&target),
         "invalid Reset vector {reset:#010x} (expected Thumb address inside {FLASH_BASE:#010x}..{FLASH_END:#010x})"
     );
+    let offset = usize::try_from(target - FLASH_BASE).context("reset handler offset overflow")?;
+    let first = image
+        .bytes
+        .get(offset..offset + 2)
+        .context("reset handler is not in the image")?;
+    ensure!(
+        image.supplied[offset] && image.supplied[offset + 1],
+        "reset handler is not in the image"
+    );
+    let first_halfword = u16::from_le_bytes([first[0], first[1]]);
+    ensure!(
+        first_halfword != 0xffff,
+        "reset handler is not in the image (erased flash)"
+    );
+    if matches!(first_halfword >> 11, 0b11101..=0b11111) {
+        ensure!(
+            image
+                .supplied
+                .get(offset + 2..offset + 4)
+                .is_some_and(|bytes| bytes.iter().all(|supplied| *supplied)),
+            "reset handler is not in the image"
+        );
+    }
     Ok(())
 }
 
