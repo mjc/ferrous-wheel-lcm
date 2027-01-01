@@ -17,7 +17,9 @@ mod target {
         clock,
         flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
         iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
-        mmio, system,
+        mmio,
+        startup::ResetEntry,
+        system,
     };
     use hk32f030m::regs::{
         AhbClocks, GPIO_BSRR, GPIO_MODER, GPIOA_BASE, Pin, PinMode, RCC_BASE, rcc,
@@ -285,8 +287,7 @@ mod target {
         Err(last_err)
     }
 
-    fn updater_main() -> ! {
-        system::disable_interrupts();
+    fn updater_main(_reset: ResetEntry) -> ! {
         init_clocks_and_latch();
 
         // Never run if the embedded Slot A image itself fails validation.

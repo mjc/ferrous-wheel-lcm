@@ -29,10 +29,7 @@ hk32f030m::boot_bl_image!(
 );
 
 #[inline(always)]
-fn bootloader_main() -> ! {
-    #[expect(unsafe_code, reason = "claim the hardware once at the reset entry")]
-    // SAFETY: the image entry calls this once per reset, before any other hardware owner.
-    let reset = unsafe { ResetEntry::claim() };
+fn bootloader_main(reset: ResetEntry) -> ! {
     let board = WakePending::start(reset).latch_power();
 
     match board.prepare_handoff() {

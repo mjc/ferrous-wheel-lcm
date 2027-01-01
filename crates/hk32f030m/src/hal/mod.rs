@@ -146,6 +146,10 @@ macro_rules! boot_app_image {
 /// Emit a Stage-1 bootloader / Slot B image starting with a 16-byte `.bl_header`
 /// (`magic`, `entry_pc`, `body_len=0`, `bl_version`, `app_start_page`, `fnv32=0`)
 /// stamped by `lcm-flash` after linking.
+///
+/// The Rust entry takes a [`ResetEntry`](crate::hal::startup::ResetEntry) and
+/// diverges. The generated CPU entry claims the hardware and masks interrupts
+/// before passing that token to the Rust entry.
 #[macro_export]
 macro_rules! boot_bl_image {
     (
@@ -181,10 +185,18 @@ macro_rules! boot_bl_image {
             $crate::hal::system::halt()
         }
 
+        /// # Safety
+        ///
+        /// Enter once from the preceding boot stage with exclusive access to
+        /// startup hardware, in privileged thread mode using MSP.
         #[doc(hidden)]
+        #[allow(unsafe_code, reason = "CPU entry owns the reset hardware claim")]
         #[unsafe(no_mangle)]
-        pub extern "C" fn Reset() -> ! {
-            $entry()
+        pub unsafe extern "C" fn Reset() -> ! {
+            // SAFETY: the boot stage entering this function supplies the reset
+            // contract. The image keeps interrupts masked through handoff.
+            let reset = unsafe { $crate::hal::startup::ResetEntry::claim() };
+            $entry(reset)
         }
 
         $crate::__hk32_eabi_runtime!(halt = Halt);
