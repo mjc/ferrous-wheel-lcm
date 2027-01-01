@@ -64,17 +64,17 @@
     "vesc-rust": {
       "flake": false,
       "locked": {
-        "lastModified": 1798811881,
-        "narHash": "sha256-qsEycOAMgp64GjzidcLxfScjm0/T6BxC2j0g4bZwDAg=",
+        "lastModified": 1798837829,
+        "narHash": "sha256-5kufF1nngP8NOzLsAv2E86yvcuiUZCE4sYUo5338Mlk=",
         "owner": "mjc",
         "repo": "vesc-rust",
-        "rev": "6dad433e1baf98c58fe4d21d28dea86b954ede32",
+        "rev": "6b796715ad9376a61ee7c19c0f8cb0ae05fc589d",
         "type": "github"
       },
       "original": {
         "owner": "mjc",
         "repo": "vesc-rust",
-        "rev": "6dad433e1baf98c58fe4d21d28dea86b954ede32",
+        "rev": "6b796715ad9376a61ee7c19c0f8cb0ae05fc589d",
         "type": "github"
       }
     }
