@@ -372,14 +372,16 @@ fn pixel_stream_30() {
         animations: [Effect::Solid; 5],
         ..Preferences::defaults()
     };
-    for delay in [6, 10, 15] {
+    // The third request is at +44 ms, the last additional read before
+    // the primary poll at +76 ms. Lose it once to exercise the RX timeout.
+    for (delay, drop_third) in [(6, false), (10, false), (15, false), (6, true)] {
         let mut cfg = EmuConfig {
             ride: Some(RideProbe {
                 imu_ms: Some(4),
                 level_after_ms: None,
                 drop_fourth: false,
                 parked_polls: None,
-                missing_primary_poll: None,
+                missing_primary_poll: drop_third.then_some(3),
             }),
             app_reply_delay_ms: delay,
             stop_after_refloat_polls: Some(110),
@@ -417,12 +419,24 @@ fn pixel_stream_30() {
         let max_gap = shown.windows(2).map(|p| p[1].0 - p[0].0).max().unwrap();
         let fps = shown.len() as f64 * 1000.0 / f64::from(end);
         println!(
-            "stream bytes={} delay={delay} ms stack={} frames={} elapsed={end} fps={fps:.2} max_gap={max_gap} ms imu={:?}",
+            "stream bytes={} drop_third={drop_third} delay={delay} ms stack={} frames={} elapsed={end} fps={fps:.2} max_gap={max_gap} ms imu={:?}",
             app.len(),
             res.app_stack_bytes,
             shown.len(),
             res.trace.imu
         );
+        if drop_third {
+            assert!(
+                res.trace
+                    .refloat
+                    .iter()
+                    .take(4)
+                    .map(|ms| ms - start)
+                    .eq([0, 22, 44, 76])
+            );
+            assert_eq!(shown[0].1, 0);
+            assert_eq!(shown[1].1, 2);
+        }
         assert!(fps > 28.0);
         assert!(max_gap <= 76);
         assert_eq!(res.ws2812_during_uart, 0);

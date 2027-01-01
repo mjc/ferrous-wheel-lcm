@@ -695,6 +695,13 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                             st.sim_ms - sent
                                 >= if st.imu_in_flight {
                                     st.ride.and_then(|r| r.imu_ms).unwrap_or(u32::MAX)
+                                } else if st.stream.is_some() {
+                                    // Pixel experiments specify the arrival of the last
+                                    // byte. Release earlier bytes in 1 ms groups at
+                                    // 115200 baud, 8N1. The current byte is already in RDR.
+                                    let remaining_bits = st.rx.len() as u32 * 10;
+                                    st.app_reply_delay_ms
+                                        .saturating_sub(remaining_bits * 1000 / 115_200)
                                 } else {
                                     st.app_reply_delay_ms
                                 }
@@ -1680,6 +1687,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                                 .is_some_and(|(first, after_last)| (first..after_last).contains(&poll))
                         });
                         if let Some(produce) = st.stream {
+                            if poll == 1 && frame != lcm_core::RGB_LCM_POLL_FRAME {
+                                return fail_hook(uc, "stream capability not advertised".to_owned());
+                            }
                             if let Some(reply) = produce(st.sim_ms - st.trace.refloat[0]) {
                                 st.queue_rx_bytes(&reply);
                             }
