@@ -733,6 +733,34 @@ mod pixel_stream {
     }
 
     #[test]
+    fn parked_stream_respects_startup_and_returns_to_the_local_idle_effect() {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+        let mut body = Vec::from(&parked_frame()[2..14]);
+        body.extend([100, 100, 100, b'R', b'G', b'B', 1, 0]);
+        body.extend([72; 30]);
+        for seq in 0..60 {
+            let request = app.next_poll_request();
+            if request.kind() == PollKind::Telemetry {
+                body[19] = seq;
+                app.observe_frame(request.kind(), Some(&seal(&body)), &mut p);
+            } else {
+                app.observe_frame(request.kind(), None, &mut p);
+            }
+            render(&mut app, &mut p, 76);
+            if seq == 0 {
+                assert_eq!(p.pixels, [[0; 3]; 10]);
+            }
+        }
+        assert_eq!(p.pixels, [[72; 3]; 10]);
+        let request = app.next_poll_request();
+        app.observe_frame(request.kind(), Some(&parked_frame()[..17]), &mut p);
+        render(&mut app, &mut p, 8);
+        assert_eq!(p.pixels, expected_solid_red(255));
+    }
+
+    #[test]
     fn auxiliary_pixels_do_not_advance_or_replace_telemetry() {
         let mut p = Mock::default();
         let mut app = App::new(&mut p);
@@ -741,6 +769,7 @@ mod pixel_stream {
         assert_eq!(&request.frame()[5..22], b"FWLCM_0_1_0+RGB1\0");
         app.observe_frame(request.kind(), Some(&packet(1, [255; 30])), &mut p);
         let before = app.telemetry.current();
+        app.lighting.observe_battery(Percent::MAX);
         let frame = packet(2, [42; 30]);
         let mut body = frame[2..frame.len() - 3].to_vec();
         body[5] = 46;
@@ -750,6 +779,7 @@ mod pixel_stream {
         render(&mut app, &mut p, 8);
         assert_eq!(p.pixels, [[42; 3]; 10]);
         assert_eq!(app.telemetry.current(), before);
+        assert_eq!(app.lighting.battery_soc().percent(), Some(Percent::MAX));
         assert_eq!(app.tick, 1);
         for i in [2, 3, 12, 15, 18] {
             let mut bad = body.clone();
