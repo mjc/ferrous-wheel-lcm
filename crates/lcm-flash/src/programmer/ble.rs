@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hk32f030m::PAGE_SIZE;
 use lcm_protocol::bridge::{
     CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET,
-    CMD_UPDATE_STATUS,
+    CMD_UPDATE_STATUS, UPDATE_STATUS_REPLY_LEN,
 };
 use lcm_protocol::update::ImageVersion;
 use lcm_protocol::update::{self, APP_SLOT_SIZE};
@@ -61,7 +61,7 @@ impl BridgeStatus {
     /// Decode the complete `CMD_UPDATE_STATUS` reply.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(
-            bytes.len() == 12 && bytes[0] == CMD_UPDATE_STATUS,
+            bytes.len() == UPDATE_STATUS_REPLY_LEN && bytes[0] == CMD_UPDATE_STATUS,
             "unexpected CMD_UPDATE_STATUS reply: {bytes:02x?}"
         );
         let [
@@ -77,7 +77,7 @@ impl BridgeStatus {
             confirm_v1,
             confirm_v2,
             confirm_v3,
-        ]: [u8; 12] = bytes
+        ]: [u8; UPDATE_STATUS_REPLY_LEN] = bytes
             .try_into()
             .context("validated status reply has unexpected length")?;
         let state = BridgeOtaState::from_wire_id(state_byte)

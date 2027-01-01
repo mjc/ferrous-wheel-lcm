@@ -18,6 +18,8 @@ pub const CMD_UPDATE_ENTER_OTA: u8 = 0x34;
 pub const CMD_UPDATE_RESET: u8 = 0x35;
 /// Query or arm the compile-time bundled `.lcm` image.
 pub const CMD_UPDATE_EMBEDDED: u8 = 0x36;
+/// Length in bytes of the `CMD_UPDATE_STATUS` response.
+pub const UPDATE_STATUS_REPLY_LEN: usize = 12;
 /// Queue a remote settings read from the LCM app.
 pub const CMD_SETTINGS_GET: u8 = 0x40;
 /// Queue a remote settings write to the LCM app.

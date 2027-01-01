@@ -22,6 +22,18 @@ Rectangle {
         settingsGet: 0x40, settingsSet: 0x41, settingsPoll: 0x42,
         settingsCancel: 0x43
     })
+    readonly property int settingsRequestTimeoutMs: 4000
+    readonly property int settingsReplyTimeoutMs: 3500
+    readonly property int updateResetTimeoutMs: 5000
+    readonly property int updateRecoveryTimeoutMs: 45000
+    readonly property int embeddedArmTimeoutMs: 15000
+    readonly property int requestTimeoutMs: 3000
+    readonly property int installHintDelayMs: 3000
+    readonly property int fastPollIntervalMs: 50
+    readonly property int resumePollIntervalMs: 150
+    readonly property int pendingPollMaxMs: 250
+    readonly property int pendingPollMinMs: 10
+    readonly property int pollTimerMaxMs: 1000
 
     // Brightness presets use descending wire IDs. Show levels from low to high.
     readonly property var brightnessLevels: [15, 40, 70, 100]
@@ -208,7 +220,7 @@ Rectangle {
             settingsFailed = false
             settingsMessage = msg
         }
-        settingsDeadline = Date.now() + 4000
+        settingsDeadline = Date.now() + settingsRequestTimeoutMs
         send([cmd.settingsSet, op, value])
     }
     function dispatchSettingsOp(kind, val) {
@@ -323,7 +335,7 @@ Rectangle {
         settingsPhase = "sending"
         settingsFailed = false
         settingsMessage = "Reading…"
-        settingsDeadline = Date.now() + 4000
+        settingsDeadline = Date.now() + settingsRequestTimeoutMs
         send([cmd.settingsGet])
     }
     function settingsWrite(op, value) {
@@ -497,7 +509,7 @@ Rectangle {
         confirmClear = false
         phase = "reset"
         failed = false
-        deadline = Date.now() + 5000
+        deadline = Date.now() + updateResetTimeoutMs
         message = "Discarding update…"
         send([cmd.updateReset])
     }
@@ -571,7 +583,7 @@ Rectangle {
         phase = "waiting"
         restartsLeft = maxRestarts
         retryAfter = 0
-        deadline = now + 45000
+        deadline = now + updateRecoveryTimeoutMs
         message = "Checking LCM update status…"
         send([cmd.updateStatus])
     }
@@ -586,7 +598,7 @@ Rectangle {
     function enterRecovery() {
         if (demoMode || !connected || phase !== "ready" || confirmClear) return
         restartsLeft = maxRestarts - 1
-        deadline = Date.now() + 45000
+        deadline = Date.now() + updateRecoveryTimeoutMs
         requestRestart()
     }
     property int updateState: 0
@@ -679,7 +691,7 @@ Rectangle {
             return
         }
         if (pending) {
-            if (now - sentAt >= 3000) {
+            if (now - sentAt >= requestTimeoutMs) {
                 var wasSettings = settingsBusy
                 resetLink()
                 if (wasSettings) {
@@ -698,7 +710,7 @@ Rectangle {
             nextPoll = now + (phase === "waiting" ? 150 : 1000)
             send([cmd.updateStatus])
         } else if (settingsPhase === "polling") {
-            nextPoll = now + 50
+            nextPoll = now + fastPollIntervalMs
             send([cmd.settingsPoll])
         } else if (live && !settingsAttempted && settingsAvailable
                    && !firmwareMenu.visible && !picker.visible && (!image || writeConfirmed)) {
@@ -738,7 +750,7 @@ Rectangle {
         var fresh = counterAdvanced || recent
         frames = rxFrames
         if (fresh && (app || loader)) lcmSeen = true
-        showInstallHint = !lcmSeen && now - listeningSince >= 3000
+        showInstallHint = !lcmSeen && now - listeningSince >= installHintDelayMs
         if (fresh && loader && settingsLoaded && !settingsBusy) resetSettings()
         if (fresh && app) {
             var age = recent ? rxAgeMs : 0
@@ -759,8 +771,8 @@ Rectangle {
             settingsPhase = "polling"
             settingsFailed = false
             settingsMessage = "Reading…"
-            settingsDeadline = now + 3500
-            nextPoll = now + 50
+            settingsDeadline = now + settingsReplyTimeoutMs
+            nextPoll = now + fastPollIntervalMs
             return
         }
         // Advance startup handshake steps on the next event-loop turn instead of sleeping 750 ms.
@@ -793,7 +805,7 @@ Rectangle {
         // Ignore cached frames. Once we see fresh traffic, treat later
         // dropouts as link errors for the rest of this connection.
         if (fresh && (app || loader)) lcmSeen = true
-        showInstallHint = !lcmSeen && now - listeningSince >= 3000
+        showInstallHint = !lcmSeen && now - listeningSince >= installHintDelayMs
         if (fresh && loader && settingsLoaded && !settingsBusy) resetSettings()
         if (fresh && app) {
             lastApp = now
@@ -812,7 +824,7 @@ Rectangle {
             return
         }
         var now = Date.now()
-        if (now - sentAt >= 3000 || (busy && now >= deadline)) {
+        if (now - sentAt >= requestTimeoutMs || (busy && now >= deadline)) {
             tick(now)
             return
         }
@@ -834,7 +846,7 @@ Rectangle {
                 if (useEmbedded) {
                     phase = "armEmbedded"
                     message = "Arming bundled firmware…"
-                    deadline = now + 15000
+                    deadline = now + embeddedArmTimeoutMs
                     send([cmd.updateEmbedded, 1])
                     return
                 }
@@ -910,8 +922,8 @@ Rectangle {
             }
             settingsSeq = b[2]
             settingsPhase = "polling"
-            settingsDeadline = now + 3500
-            nextPoll = now + 50
+            settingsDeadline = now + settingsReplyTimeoutMs
+            nextPoll = now + fastPollIntervalMs
             return
         }
         if (b[0] === cmd.settingsCancel) {
@@ -932,7 +944,7 @@ Rectangle {
             if (b[2] !== settingsSeq || b[3] !== settingsOp) return
             var sPhase = b[1]
             if (sPhase === 1 || sPhase === 2) {
-                nextPoll = now + 50
+                nextPoll = now + fastPollIntervalMs
                 return
             }
             if (sPhase === 5) {
@@ -1042,7 +1054,7 @@ Rectangle {
             phase = "waiting"
             retryAfter = now + 1500
             message = "Waiting for the LCM to restart…"
-            nextPoll = now + 150
+            nextPoll = now + resumePollIntervalMs
             return
         }
         if (b[0] === cmd.updateReset) {
@@ -1088,16 +1100,16 @@ Rectangle {
         pollTimer.stop()
         if (!root.pollingActive) return
         var now = Date.now()
-        var wait = root.pending ? Math.min(250, Math.max(10, root.sentAt + 3000 - now))
+        var wait = root.pending ? Math.min(root.pendingPollMaxMs, Math.max(root.pendingPollMinMs, root.sentAt + root.requestTimeoutMs - now))
                                 : Math.max(0, root.nextPoll - now)
         if (root.busy) wait = Math.min(wait, Math.max(0, root.deadline - now))
         if (root.settingsBusy) wait = Math.min(wait, Math.max(0, root.settingsDeadline - now))
         if (!root.pending && root.live && root.lastApp > 0)
             wait = Math.min(wait, Math.max(0, root.lastApp + 1500 - now))
         if (!root.pending && !root.lcmSeen && root.bridgeReady && root.listeningSince > 0
-                && !root.showInstallHint && root.listeningSince + 3000 > now)
-            wait = Math.min(wait, root.listeningSince + 3000 - now)
-        pollTimer.interval = Math.max(0, Math.min(1000, wait))
+                && !root.showInstallHint && root.listeningSince + root.installHintDelayMs > now)
+            wait = Math.min(wait, root.listeningSince + root.installHintDelayMs - now)
+        pollTimer.interval = Math.max(0, Math.min(root.pollTimerMaxMs, wait))
         pollTimer.start()
     }
     onPollingActiveChanged: schedulePoll()

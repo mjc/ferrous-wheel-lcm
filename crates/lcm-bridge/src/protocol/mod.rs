@@ -10,7 +10,7 @@ use crate::state::{
 pub use lcm_protocol::bridge::{
     CMD_HELLO, CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET,
     CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED, CMD_UPDATE_ENTER_OTA,
-    CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS,
+    CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, UPDATE_STATUS_REPLY_LEN,
 };
 
 /// Maximum age in milliseconds for a captured frame to count as live on initial connect.
@@ -29,7 +29,7 @@ const HELLO_ACTION_AUTO_SETTINGS: u8 = 0x01;
 const SETTINGS_ACK_LEN: usize = 3;
 const SETTINGS_POLL_LEN: usize = 14;
 const STATUS_HEADER_LEN: usize = 15;
-const UPDATE_STATUS_LEN: usize = 12;
+const UPDATE_STATUS_LEN: usize = UPDATE_STATUS_REPLY_LEN;
 const EMBEDDED_INFO_LEN: usize = 6;
 const EMBEDDED_ACTION_ARM: u8 = 0x01;
 
