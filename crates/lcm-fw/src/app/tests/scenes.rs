@@ -17,13 +17,6 @@ fn expected_solid_red(intensity: u8) -> [[u8; 3]; BAR_PIXELS] {
     pixels
 }
 
-fn step_continue(app: &mut App, p: &mut Mock) {
-    assert_eq!(
-        app.step(p, &mut [0; lcm_core::MAX_FRAME]),
-        AppAction::Continue
-    );
-}
-
 fn fault_frame(fault: u8) -> [u8; 24] {
     let mut payload = [0u8; 12];
     payload[0] = 36;

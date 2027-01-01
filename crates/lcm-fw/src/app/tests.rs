@@ -243,22 +243,29 @@ fn safe_telemetry() -> Telemetry {
     }
 }
 fn click_sequence(app: &mut App, p: &mut Mock, count: usize) {
-    let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
+    step_continue(app, p);
     for _ in 0..count {
         p.button = true;
-        let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
+        step_continue(app, p);
         p.button = false;
-        let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
+        step_continue(app, p);
     }
     // Wait > INTER_CLICK_MS (6 * 76 ms = 456 ms) so the next sequence starts fresh at click 1.
     for _ in 0..6 {
-        let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
+        step_continue(app, p);
     }
+}
+
+fn step_continue(app: &mut App, p: &mut Mock) {
+    assert_eq!(
+        app.step(p, &mut [0; lcm_core::MAX_FRAME]),
+        AppAction::Continue
+    );
 }
 
 fn flush_debounce(app: &mut App, p: &mut Mock) {
     for _ in 0..26 {
-        let _ = app.step(p, &mut [0; lcm_core::MAX_FRAME]);
+        step_continue(app, p);
     }
 }
 

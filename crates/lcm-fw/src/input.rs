@@ -118,6 +118,12 @@ impl Button {
         self.run.is_some()
     }
 
+    /// Return the current debounced button level, treating the boot-disarmed
+    /// state as pressed until a stable release has been observed.
+    pub(crate) const fn pressed(&self) -> bool {
+        !matches!(self.state, ButtonState::Released)
+    }
+
     /// Commit a shortcut only once a longer one is impossible. In the menu
     /// each release stands alone, even immediately after the entry click.
     pub(crate) fn take_action(&mut self, in_menu: bool) -> Option<ButtonAction> {

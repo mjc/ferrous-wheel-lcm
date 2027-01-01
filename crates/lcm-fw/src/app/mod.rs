@@ -472,7 +472,7 @@ impl App {
             self.apply_poll_result(PollKind::Telemetry, None, platform)
         } else {
             self.shutdown
-                .observe_button_without_poll(platform.button_pressed());
+                .observe_button_without_poll(self.button.pressed());
             AppAction::Continue
         }
     }
@@ -483,7 +483,7 @@ impl App {
         payload: Option<&[u8]>,
         platform: &mut P,
     ) -> AppAction {
-        let pressed = platform.button_pressed();
+        let pressed = self.button.pressed();
         let evidence = match kind {
             #[cfg(feature = "pixel-stream")]
             PollKind::Pixels => return AppAction::Continue,

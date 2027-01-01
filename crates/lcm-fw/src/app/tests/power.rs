@@ -1,5 +1,151 @@
 use super::*;
 
+fn motor_fault_frame(code: u8) -> [u8; 24] {
+    let mut payload = [0u8; 12];
+    payload[0] = 36;
+    payload[1] = 101;
+    payload[2] = 24;
+    payload[3] = lcm_core::RefloatState::FaultStartup.as_u8() & 0x0f;
+    payload[4] = code;
+    payload[10..12].copy_from_slice(&600i16.to_be_bytes());
+    frame(&payload)
+}
+
+fn tick_continue(app: &mut App, p: &mut Mock, ticks: usize) {
+    for _ in 0..ticks {
+        assert_eq!(
+            app.tick_1ms(p, Some(crate::uart::UartIdle::simulated())),
+            AppAction::Continue
+        );
+    }
+}
+
+fn observe_telemetry(app: &mut App, p: &mut Mock, frame: &[u8; 24]) -> AppAction {
+    let kind = loop {
+        let kind = app.next_poll_request().kind();
+        if kind == PollKind::Telemetry {
+            break kind;
+        }
+    };
+    app.observe_frame(kind, Some(&frame[..usize::from(frame[1]) + 5]), p)
+}
+
+#[test]
+fn sub_debounce_bounce_does_not_reset_a_held_shutdown() {
+    let mut p = Mock::default();
+    let mut app = App::new(&mut p);
+    let parked = parked_frame();
+
+    tick_continue(&mut app, &mut p, 6);
+    assert_eq!(
+        observe_telemetry(&mut app, &mut p, &parked),
+        AppAction::Continue
+    );
+    p.button = true;
+    tick_continue(&mut app, &mut p, 5);
+    assert_eq!(
+        observe_telemetry(&mut app, &mut p, &parked),
+        AppAction::Continue
+    );
+    let hold_before_bounce = app.shutdown.hold_step();
+    assert!(hold_before_bounce > 0);
+
+    p.button = false;
+    assert_eq!(
+        observe_telemetry(&mut app, &mut p, &parked),
+        AppAction::Continue
+    );
+    assert_eq!(app.shutdown.hold_step(), hold_before_bounce + 1);
+    p.button = true;
+    tick_continue(&mut app, &mut p, 5);
+}
+
+#[test]
+fn boot_release_and_fault_reply_do_not_cut_power_before_debounce() {
+    let mut p = Mock {
+        button: true,
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    tick_continue(&mut app, &mut p, 10);
+
+    p.button = false;
+    let fault = motor_fault_frame(3);
+    assert_eq!(
+        observe_telemetry(&mut app, &mut p, &fault),
+        AppAction::Continue
+    );
+    assert!(
+        app.telemetry.current().is_some(),
+        "fault frame was not accepted"
+    );
+    assert!(app.telemetry.fresh_input().fault());
+    assert_eq!(
+        app.tick_1ms(&mut p, Some(crate::uart::UartIdle::simulated())),
+        AppAction::Continue
+    );
+}
+
+#[test]
+fn debounced_new_press_still_kills_immediately_on_motor_fault() {
+    let mut p = Mock {
+        button: true,
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    tick_continue(&mut app, &mut p, 10);
+
+    p.button = false;
+    tick_continue(&mut app, &mut p, usize::from(crate::input::DEBOUNCE_MS));
+    let fault = motor_fault_frame(3);
+    assert_eq!(
+        observe_telemetry(&mut app, &mut p, &fault),
+        AppAction::Continue
+    );
+
+    p.button = true;
+    tick_continue(&mut app, &mut p, usize::from(crate::input::DEBOUNCE_MS) - 1);
+    assert_eq!(
+        app.tick_1ms(&mut p, Some(crate::uart::UartIdle::simulated())),
+        AppAction::Shutdown
+    );
+}
+
+#[test]
+fn debounced_hold_still_shuts_down_after_31_parked_samples() {
+    let mut p = Mock::default();
+    let mut app = App::new(&mut p);
+    let parked = parked_frame();
+
+    tick_continue(&mut app, &mut p, 6);
+    assert_eq!(
+        observe_telemetry(&mut app, &mut p, &parked),
+        AppAction::Continue
+    );
+    p.button = true;
+    tick_continue(&mut app, &mut p, usize::from(crate::input::DEBOUNCE_MS));
+    let pets_after_debounce = p.pets;
+    for _ in 0..30 {
+        assert_eq!(
+            observe_telemetry(&mut app, &mut p, &parked),
+            AppAction::Continue
+        );
+        tick_continue(
+            &mut app,
+            &mut p,
+            usize::try_from(crate::power::IDLE_TICK_MS).unwrap(),
+        );
+    }
+    assert_eq!(
+        p.pets,
+        pets_after_debounce + 30 * crate::power::IDLE_TICK_MS
+    );
+    assert_eq!(
+        observe_telemetry(&mut app, &mut p, &parked),
+        AppAction::Shutdown
+    );
+}
+
 #[test]
 fn shutdown_countdown_accelerates_until_power_off() {
     let mut p = Mock::default();
