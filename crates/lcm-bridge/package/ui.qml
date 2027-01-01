@@ -13,10 +13,15 @@ Rectangle {
     readonly property var commands: VescIf.commands()
     property bool connected: VescIf.isPortConnected()
     property string uartConfigPhase: ""
+    property bool uartSetupStatusVisible: false
     property int uartExpectedApp: -1
+    readonly property bool uartStatusVisible: !demoMode && !!message && !confirming && (
+        uartSetupStatusVisible || !writeConfirmed &&
+        (uartConfigPhase !== "" || busy || failed || live))
 
     function enableUartAfterInstall() {
         if (demoMode || !connected || uartConfigPhase !== "") return
+        uartSetupStatusVisible = false
         uartConfigPhase = "reading"
         uartConfigTimeout.restart()
         commands.getAppConf()
@@ -29,6 +34,7 @@ Rectangle {
         if (uartConfigPhase === "verifying") {
             uartConfigTimeout.stop()
             uartConfigPhase = ""
+            uartSetupStatusVisible = true
             message = app === uartExpectedApp && baud === 115200
                 ? "Firmware installed. UART enabled."
                 : "Firmware installed, but UART could not be verified. Check VESC app settings."
@@ -38,12 +44,14 @@ Rectangle {
         if (target !== 3 && target !== 4 && target !== 5) {
             uartConfigTimeout.stop()
             uartConfigPhase = ""
+            uartSetupStatusVisible = true
             message = "Firmware installed. Enable UART in VESC app settings."
             return
         }
         if (app === target && baud === 115200) {
             uartConfigTimeout.stop()
             uartConfigPhase = ""
+            uartSetupStatusVisible = true
             message = "Firmware installed. UART enabled."
             return
         }
@@ -60,6 +68,7 @@ Rectangle {
         interval: 5000
         onTriggered: {
             root.uartConfigPhase = ""
+            root.uartSetupStatusVisible = true
             root.message = "Firmware installed, but UART configuration timed out. Check VESC app settings."
         }
     }
@@ -1189,6 +1198,7 @@ Rectangle {
         function onPortConnectedChanged() {
             var wasBusy = root.busy
             root.uartConfigPhase = ""
+            root.uartSetupStatusVisible = false
             uartConfigTimeout.stop()
             root.connected = VescIf.isPortConnected()
             root.lcmSeen = false
@@ -2928,8 +2938,9 @@ Rectangle {
                     }
                 }
                 Copy {
+                    objectName: "uartSetupStatus"
                     Layout.fillWidth: true
-                    visible: !root.demoMode && !!root.message && !root.writeConfirmed && !root.confirming && (root.busy || root.failed || root.live)
+                    visible: root.uartStatusVisible
                     text: root.message
                     color: root.failed ? root.warning : root.busy ? root.secondary : root.good
                 }

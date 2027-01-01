@@ -1255,6 +1255,7 @@ TestCase {
         compare(VescIf.appConf.app, 6)
         compare(VescIf.configWrites, 1)
         compare(ui.message, "Firmware installed. Enable UART in VESC app settings.")
+        verify(ui.uartStatusVisible)
     }
 
     function test_confirmedInstallStartsUartSetupOnce() {
@@ -1266,9 +1267,11 @@ TestCase {
         ui.watchingExisting = false
         ui.showUpdatePhase(ui.uiPhaseCode.sending)
         compare(VescIf.configReads, 1)
+        verify(ui.uartStatusVisible)
         VescIf.appConf.updated()
         compare(VescIf.configWrites, 0)
         compare(ui.message, "Firmware installed. UART enabled.")
+        verify(ui.uartStatusVisible)
         ui.showUpdatePhase(ui.uiPhaseCode.done)
         compare(VescIf.configReads, 1)
     }
