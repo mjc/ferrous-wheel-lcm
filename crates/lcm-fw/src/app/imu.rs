@@ -6,13 +6,11 @@ pub(super) const IMU_STALE_MISSES: u8 = 4;
 
 const _: () = assert!(IMU_STALE_MISSES >= 2);
 
-/// Uses a 2-sample side-roll dwell (`~2.4 s` at the 1.2 s interleaved IMU cadence).
-/// `misses == IMU_STALE_MISSES` represents the initial/expired state with
-/// `orientation` and all output flags cleared.
-/// Previous-sample side-roll bit in `ImuTracker::flags` (2 consecutive ticks = 1 bit).
+/// Remember the previous valid sample until the next sample or expiry.
 const IMU_PREV_SIDE_ROLL: u8 = 1 << 3;
 
-/// 2-byte packed orientation tracker backed by IEEE-754 integer bit-range decoding.
+/// Two consecutive valid side-roll samples set the side-roll flag.
+/// All flags expire after `IMU_STALE_MISSES` missed polls.
 pub(super) struct ImuTracker {
     /// Bit 0: lifted, bit 1: rolled_on_side, bit 2: roll_negative, bit 3: prev_side_roll.
     flags: u8,

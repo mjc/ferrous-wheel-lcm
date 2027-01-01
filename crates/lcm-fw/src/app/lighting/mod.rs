@@ -6,33 +6,23 @@ mod headlights;
 mod overlays;
 
 use lcm_core::{
-    Display, DisplaySample, Headlight, HeadlightDir, Motion, Percent, Source, Telemetry,
-    anim::{
-        Animator, BAR_PIXELS, Effect, ceil_div_by_10, decay_pixels, fill_range, hsv_to_rgb,
-        pulse_half, rem_by_10, scale_u8, tri_wave,
-    },
-    battery::{BatteryAlert, BatterySoc},
-    fader::{BrightnessTracker, HeadlightFader, HeadlightMode},
-    prefs::{AnimSlot, Preferences},
+    Display, DisplaySample, Headlight, Percent, Telemetry,
+    anim::{Animator, BAR_PIXELS, Effect, fill_range},
+    battery::BatterySoc,
+    fader::{BrightnessTracker, HeadlightFader},
+    prefs::Preferences,
 };
 
-use super::Platform;
-use super::{charge::ChargeState, telemetry::is_disabled_refloat};
+use super::{Platform, charge::ChargeState};
 use crate::{menu::SettingSlot, power::IdleMode};
 
 /// Headlight slew step per 20 ms tick (`2% / 20 ms` ≈ `100 %/s`).
 const HEADLIGHT_RAMP_STEP: u8 = 2;
-/// Boot animation duration (`4,000 ms`, Surfdado/ALCM parity).
-const BOOT_ANIM_MS: u16 = 4_000;
 /// ALCM green/red toggle flash duration (`500 ms`).
 const TOGGLE_FLASH_MS: u16 = 500;
 /// Surfdado `< 10%` idle red flash interval (`10,000 ms`) & pulse width (`50 ms`).
 const LOW_BATT_FLASH_INTERVAL_MS: u16 = 10_000;
 const LOW_BATT_FLASH_WIDTH_MS: u16 = 50;
-const LOCK_BREATHE_INTENSITY: u8 = 96;
-/// Minimum red intensity for `CriticalBattery` pulse so 0% never goes black.
-const CRITICAL_MIN_INTENSITY: u8 = 64;
-const SLOT_INTENSITY: u8 = 200;
 
 /// Single-byte overlay priority returned by [`Lighting::classify_overlay`] so
 /// the 7 overlay checks run once per frame.
@@ -209,6 +199,16 @@ impl Lighting {
         }
     }
 
+    /// Advance headlight 4-factor fader (call at 20 ms cadence or per step).
+    #[inline(never)]
+    pub(super) fn update_headlights<P: Platform>(
+        &mut self,
+        platform: &mut P,
+        input: &LightingInput<'_>,
+    ) {
+        platform.set_headlights(self.headlight_output(input));
+    }
+
     /// Render status bar pixels (call at 4 ms / 250 Hz when UART is idle).
     #[inline(never)]
     pub(super) fn render_pixels<P: Platform>(
@@ -294,35 +294,6 @@ impl Lighting {
             s.paint(&mut self.pixels);
         }
         platform.show_pixels(&self.pixels);
-    }
-
-    #[inline(always)]
-    fn classify_overlay(
-        &self,
-        t: &DisplaySample,
-        input: &LightingInput<'_>,
-    ) -> Option<OverlayKind> {
-        let handtest = match t.source {
-            Source::Refloat { handtest, .. } => handtest,
-            Source::Vesc => false,
-        };
-        if input.flag(LIGHT_EXT_SHUTDOWN) {
-            Some(OverlayKind::ExtShutdown)
-        } else if input.mode == IdleMode::ShuttingDown && input.phase & 16 == 0 {
-            Some(OverlayKind::ShutdownFlash)
-        } else if input.active_slot.is_some() {
-            Some(OverlayKind::Menu)
-        } else if self.toggle_flash_ms != 0 {
-            Some(OverlayKind::ToggleFlash)
-        } else if handtest {
-            Some(OverlayKind::Handtest)
-        } else if input.flag(LIGHT_COMM_FAULT) {
-            Some(OverlayKind::CommFault)
-        } else if t.fault.is_some() {
-            Some(OverlayKind::Fault)
-        } else {
-            None
-        }
     }
 
     #[cfg(test)]

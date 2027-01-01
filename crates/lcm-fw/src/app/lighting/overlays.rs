@@ -1,8 +1,49 @@
 //! Status bar overlays.
 
-use super::*;
+use lcm_core::{
+    Display, DisplaySample, Source,
+    anim::{Effect, ceil_div_by_10, fill_range, rem_by_10, scale_u8, tri_wave},
+    prefs::AnimSlot,
+};
+
+use super::{
+    LIGHT_ADVANCE_ANIM, LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_MENU_MARKER, Lighting,
+    LightingInput, OverlayKind, Span, TOGGLE_FLASH_MS,
+};
+use crate::{menu::SettingSlot, power::IdleMode};
+
+const SLOT_INTENSITY: u8 = 200;
 
 impl Lighting {
+    #[inline(always)]
+    pub(super) fn classify_overlay(
+        &self,
+        t: &DisplaySample,
+        input: &LightingInput<'_>,
+    ) -> Option<OverlayKind> {
+        let handtest = match t.source {
+            Source::Refloat { handtest, .. } => handtest,
+            Source::Vesc => false,
+        };
+        if input.flag(LIGHT_EXT_SHUTDOWN) {
+            Some(OverlayKind::ExtShutdown)
+        } else if input.mode == IdleMode::ShuttingDown && input.phase & 16 == 0 {
+            Some(OverlayKind::ShutdownFlash)
+        } else if input.active_slot.is_some() {
+            Some(OverlayKind::Menu)
+        } else if self.toggle_flash_ms != 0 {
+            Some(OverlayKind::ToggleFlash)
+        } else if handtest {
+            Some(OverlayKind::Handtest)
+        } else if input.flag(LIGHT_COMM_FAULT) {
+            Some(OverlayKind::CommFault)
+        } else if t.fault.is_some() {
+            Some(OverlayKind::Fault)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn render_overlay(
         &mut self,
         kind: OverlayKind,

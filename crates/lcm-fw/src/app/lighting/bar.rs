@@ -1,6 +1,26 @@
 //! Status bar base scenes and animation.
 
-use super::*;
+use lcm_core::{
+    Display, DisplaySample, Motion,
+    anim::{Effect, ceil_div_by_10, decay_pixels, hsv_to_rgb, pulse_half, scale_u8, tri_wave},
+    battery::BatteryAlert,
+    prefs::AnimSlot,
+};
+
+use super::{
+    BarStyle, LIGHT_ADVANCE_ANIM, LIGHT_ROLL_NEG, LIGHT_SAFE, LOW_BATT_FLASH_INTERVAL_MS, Lighting,
+    LightingInput, Span,
+};
+use crate::{
+    app::{charge::ChargeState, telemetry::is_disabled_refloat},
+    power::IdleMode,
+};
+
+/// Boot animation duration (`4,000 ms`, Surfdado/ALCM parity).
+const BOOT_ANIM_MS: u16 = 4_000;
+const LOCK_BREATHE_INTENSITY: u8 = 96;
+/// Minimum red intensity for `CriticalBattery` pulse so 0% never goes black.
+const CRITICAL_MIN_INTENSITY: u8 = 64;
 
 impl Lighting {
     #[inline(always)]
