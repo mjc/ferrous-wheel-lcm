@@ -1,6 +1,7 @@
 //! Polled `USART1` driver (`PD1` TX / `PD6` RX on HK32F030M LCM boards).
 
 use super::mmio::{read, write};
+use super::time::MillisecondTick;
 pub use crate::regs::BaudDivider;
 use crate::regs::{USART1_BASE, usart1};
 use core::num::NonZeroU32;
@@ -15,6 +16,10 @@ pub enum RxPoll {
     /// A parity, framing, noise, or overrun error occurred and was cleared.
     Error,
 }
+
+/// The transmitter stayed busy until the write budget expired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransmitTimeout;
 
 /// Zero-sized capability proving `USART1` has been clocked and configured for
 /// `8N1` polling.
@@ -62,6 +67,33 @@ impl Uart1Ready {
         // SAFETY: `TXE` is set, so `USART1_TDR` accepts a byte.
         unsafe { write(USART1_BASE + usart1::TDR, u32::from(byte)) };
         true
+    }
+
+    /// Queue a slice of bytes for transmission within a shared tick budget.
+    ///
+    /// Successful writes do not spend a tick. A busy transmitter spends a
+    /// tick only when `SysTick` reports a rollover.
+    ///
+    /// # Errors
+    ///
+    /// A prefix may already have been transmitted when the budget expires.
+    #[inline]
+    pub fn write_all_before(
+        &self,
+        tick: &MillisecondTick,
+        bytes: &[u8],
+        mut ticks_left: NonZeroU32,
+    ) -> Result<(), TransmitTimeout> {
+        let mut pending = bytes.iter();
+        while let Some(&byte) = pending.as_slice().first() {
+            if self.try_write_byte(byte) {
+                let _ = pending.next();
+                continue;
+            }
+            ticks_left = NonZeroU32::new(ticks_left.get() - u32::from(tick.tick()))
+                .ok_or(TransmitTimeout)?;
+        }
+        Ok(())
     }
 
     /// Poll `USART1_ISR` once without blocking.

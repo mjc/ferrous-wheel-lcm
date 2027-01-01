@@ -52,6 +52,56 @@ pub unsafe fn init_hsi_32mhz(wait_limit: u32) {
     }
 }
 
+/// Reset causes captured and cleared once at reset entry.
+#[derive(Clone, Copy)]
+pub struct ResetFlags(u32);
+
+impl ResetFlags {
+    /// Read and clear the reset flags.
+    ///
+    /// # Safety
+    ///
+    /// Call once at reset entry with exclusive access to RCC.
+    #[inline]
+    #[must_use]
+    pub unsafe fn take() -> Self {
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "read and clear the reset flags as one sequence"
+        )]
+        // SAFETY: the caller owns RCC and its reset flags.
+        unsafe {
+            let csr = read(RCC_BASE + rcc::CSR);
+            write(RCC_BASE + rcc::CSR, csr | rcc::CSR_RMVF);
+            Self(csr)
+        }
+    }
+
+    /// Whether neither a watchdog nor a software reset caused this boot.
+    #[inline]
+    #[must_use]
+    pub const fn is_cold_boot(self) -> bool {
+        self.0 & (rcc::CSR_IWDGRSTF | rcc::CSR_SFTRSTF) == 0
+    }
+}
+
+/// Wait for HSI to become the system clock, resetting on timeout.
+///
+/// # Safety
+///
+/// RCC must be exclusively owned and HSI must have been enabled.
+#[inline]
+pub unsafe fn wait_for_hsi_clock(wait_limit: u32) {
+    let mut wait = wait_limit;
+    // SAFETY: caller owns RCC and has enabled HSI.
+    while unsafe { read(RCC_BASE + rcc::CFGR) } & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI {
+        if wait == 0 {
+            system::sys_reset();
+        }
+        wait -= 1;
+    }
+}
+
 /// Peripherals the app inherits from the bootloader.
 ///
 /// This minimal contract covers only the millisecond tick and `USART1`; it does
@@ -69,6 +119,46 @@ const _: () = {
 };
 
 impl BootPeripherals {
+    /// Initialize the 1 ms polling tick and USART1 at 115200 baud, 8N1.
+    ///
+    /// # Safety
+    ///
+    /// Call once with exclusive ownership of `SysTick` and `USART1` after enabling
+    /// their clocks at 32 MHz, with interrupts disabled.
+    #[inline]
+    #[must_use]
+    pub unsafe fn initialize_32mhz() -> Self {
+        const SYST_CSR: u32 = 0xe000_e010;
+        const SYST_RVR: u32 = 0xe000_e014;
+        const SYST_CVR: u32 = 0xe000_e018;
+        const RELOAD: u32 = crate::regs::SysTickReload::from_hz(
+            32_000_000,
+            core::num::NonZeroU32::new(1_000).unwrap(),
+        )
+        .raw();
+        const BAUD: u32 = crate::regs::BaudDivider::from_pclk(
+            32_000_000,
+            core::num::NonZeroU32::new(115_200).unwrap(),
+        )
+        .raw();
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "initialize the timer and UART before claiming their handles"
+        )]
+        // SAFETY: caller owns both clocked peripherals and guarantees their frequency.
+        unsafe {
+            write(SYST_RVR, RELOAD);
+            write(SYST_CVR, 0);
+            write(SYST_CSR, 5);
+            write(crate::regs::USART1_BASE + crate::regs::usart1::BRR, BAUD);
+            write(
+                crate::regs::USART1_BASE + crate::regs::usart1::CR1,
+                crate::regs::usart1::CR1_ENABLE_TX_RX,
+            );
+            Self::from_bootloader()
+        }
+    }
+
     /// Claim handles to the minimal peripherals initialized by the bootloader.
     ///
     /// # Safety

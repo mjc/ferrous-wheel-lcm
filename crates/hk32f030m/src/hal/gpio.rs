@@ -173,3 +173,48 @@ pub fn read_idr<const PORT: u32>() -> u32 {
     // SAFETY: `PORT + GPIO_IDR` is a compile-time validated read-only GPIO register.
     unsafe { read(PORT + GPIO_IDR) }
 }
+
+/// Proof that the startup GPIO lock sequence completed successfully.
+///
+/// This proof cannot be constructed without completing the lock sequence.
+pub struct PortsLocked(());
+
+/// Lock pins on all four ports before handing control to an application.
+///
+/// Ports A and B must confirm the lock. C and D are sequenced without requiring
+/// readback, as the vendor driver does not guarantee their lock readback.
+///
+/// # Safety
+///
+/// All GPIO clocks must be enabled, and the caller must exclusively own the
+/// port configuration registers until control is handed off.
+#[inline(always)]
+#[must_use]
+pub(super) unsafe fn lock_boot_ports() -> Option<PortsLocked> {
+    use crate::regs::{
+        GPIO_LCKR, GPIO_LCKR_ALL_PINS, GPIO_LCKR_LOCK_KEY, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE,
+        GPIOD_BASE,
+    };
+    let locked_val = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
+    let mut port = GPIOA_BASE;
+    while port <= GPIOD_BASE {
+        let lckr = port + GPIO_LCKR;
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "the lock requires an ordered sequence of writes and reads"
+        )]
+        // SAFETY: startup has enabled all GPIO clocks. This is the vendor lock sequence.
+        let r2 = unsafe {
+            write(lckr, locked_val);
+            write(lckr, GPIO_LCKR_ALL_PINS);
+            write(lckr, locked_val);
+            let _ = read(lckr);
+            read(lckr)
+        };
+        if port < GPIOC_BASE && (r2 & locked_val) != locked_val {
+            return None;
+        }
+        port += GPIOB_BASE - GPIOA_BASE;
+    }
+    Some(PortsLocked(()))
+}

@@ -57,15 +57,13 @@ const _: () = {
     assert!(core::mem::size_of::<RamcodeReady>() == 0);
 };
 
-/// Outcome of a single `.ramcode` main-flash page erase + program attempt.
+/// Failure to erase, program, or verify a main-flash page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum FlashProgramResult {
-    /// Page erased, programmed, and read-back verified.
-    Ok = 0,
+pub enum FlashProgramError {
     /// Rejected before `FLASH_CR.STRT` was ever set (target flash page untouched).
     RefusedBeforeErase = 1,
-    /// Failed after `FLASH_CR.STRT` was asserted (target flash page may be erased/partial).
+    /// Failed after `FLASH_CR.STRT` was asserted (target page may be erased or partial).
     FailedAfterErase = 2,
 }
 
@@ -188,7 +186,7 @@ macro_rules! flash_ramcode {
         use $crate::{
             MainFlashPage, PAGE_SIZE,
             hal::{
-                flash::{FlashProgramResult, RamcodeReady},
+                flash::{FlashProgramError, RamcodeReady},
                 mmio::{addr_to_usize, read, write},
             },
             memory::{SRAM_BASE, SRAM_END},
@@ -211,7 +209,15 @@ macro_rules! flash_ramcode {
             ready: &RamcodeReady,
             page: MainFlashPage,
             data: &[u16; PAGE_SIZE / 2],
-        ) -> FlashProgramResult {
+        ) -> Result<(), FlashProgramError> {
+            // Keep the C ABI status inside the SRAM call boundary.
+            #[repr(u8)]
+            enum RamStatus {
+                Ok = 0,
+                RefusedBeforeErase = 1,
+                FailedAfterErase = 2,
+            }
+
             // Nested so surrounding firmware code cannot call the SRAM routine directly.
             // SAFETY: copied into executable SRAM (`.ramcode`) before use. This function
             // and inlined helpers must have no calls or constant data references into busy flash,
@@ -221,7 +227,7 @@ macro_rules! flash_ramcode {
             unsafe extern "C" fn __hk32_program_ramcode(
                 page: MainFlashPage,
                 data: &[u16; PAGE_SIZE / 2],
-            ) -> FlashProgramResult {
+            ) -> RamStatus {
                 const CR: u32 = FLASH_CTRL_BASE + flash::CR;
                 const SR: u32 = FLASH_CTRL_BASE + flash::SR;
                 const IWDG_KR: u32 = IWDG_BASE + iwdg::KR;
@@ -233,7 +239,7 @@ macro_rules! flash_ramcode {
                 if src_addr < addr_to_usize(SRAM_BASE)
                     || src_addr > addr_to_usize(SRAM_END) - PAGE_SIZE
                 {
-                    return FlashProgramResult::RefusedBeforeErase;
+                    return RamStatus::RefusedBeforeErase;
                 }
 
                 // Never return to main flash while `FLASH_SR.BSY` is set.
@@ -280,7 +286,7 @@ macro_rules! flash_ramcode {
                     // `CR_LOCK` write below (never read-modify-write forbidden bits).
                     let result = 'flash: {
                         if (read(CR) & flash::CR_UNSAFE_AFTER_UNLOCK) != 0 {
-                            break 'flash FlashProgramResult::RefusedBeforeErase;
+                            break 'flash RamStatus::RefusedBeforeErase;
                         }
                         write(SR, flash::SR_CLEAR_ALL);
                         write(CR, flash::CR_PER);
@@ -289,7 +295,7 @@ macro_rules! flash_ramcode {
                         let sr = wait_idle_post_erase();
                         write(CR, 0);
                         if (sr & flash::SR_ERR_MASK) != 0 {
-                            break 'flash FlashProgramResult::FailedAfterErase;
+                            break 'flash RamStatus::FailedAfterErase;
                         }
                         const {
                             assert!(PAGE_SIZE.is_multiple_of(2));
@@ -309,11 +315,11 @@ macro_rules! flash_ramcode {
                             let sr = wait_idle_pre_erase();
                             write(CR, 0);
                             if (sr & flash::SR_ERR_MASK) != 0 {
-                                break 'flash FlashProgramResult::FailedAfterErase;
+                                break 'flash RamStatus::FailedAfterErase;
                             }
                             i = i.wrapping_add(1);
                         }
-                        FlashProgramResult::Ok
+                        RamStatus::Ok
                     };
                     write(CR, flash::CR_LOCK);
                     result
@@ -325,14 +331,11 @@ macro_rules! flash_ramcode {
             let ram_fn = $crate::hal::system::opaque_fn2(__hk32_program_ramcode);
             // SAFETY: caller guarantees writable app region destination and SRAM input.
             match unsafe { ram_fn(page, data) } {
-                FlashProgramResult::RefusedBeforeErase => {
-                    return FlashProgramResult::RefusedBeforeErase;
-                }
-                FlashProgramResult::FailedAfterErase => {
-                    return FlashProgramResult::FailedAfterErase;
-                }
-                FlashProgramResult::Ok => {}
-            }
+                RamStatus::Ok => Ok(()),
+                RamStatus::RefusedBeforeErase => Err(FlashProgramError::RefusedBeforeErase),
+                RamStatus::FailedAfterErase => Err(FlashProgramError::FailedAfterErase),
+            }?;
+
             let mut src = data.as_ptr();
             let mut dst = core::ptr::without_provenance::<u16>(addr_to_usize(page.address()));
             let end = src.wrapping_add(PAGE_SIZE / 2);
@@ -340,12 +343,12 @@ macro_rules! flash_ramcode {
                 // SAFETY: programming finished; `dst` spans the 128-byte aligned target flash
                 // page and `src` spans `data: &[u16; PAGE_SIZE / 2]`.
                 if unsafe { dst.read_volatile() != *src } {
-                    return FlashProgramResult::FailedAfterErase;
+                    return Err(FlashProgramError::FailedAfterErase);
                 }
                 src = src.wrapping_add(1);
                 dst = dst.wrapping_add(1);
             }
-            FlashProgramResult::Ok
+            Ok(())
         }
     };
 }

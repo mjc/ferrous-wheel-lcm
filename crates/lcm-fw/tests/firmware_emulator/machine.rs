@@ -19,6 +19,13 @@ pub enum FlashCut {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidManifestOffer {
+    CorruptMarker,
+    EvenEntry,
+    OutOfRangeEntry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pc5Policy {
     /// Legacy non-ADV2 behavior: reset PC5 LOW before configuring push-pull output.
     LowOutput,
@@ -44,6 +51,12 @@ pub struct EmuConfig {
     pub(super) sender_image: Option<[u8; APP_SLOT_SIZE]>,
     /// Corrupt one byte of the first bootloader response to exercise linked RX validation.
     pub(super) corrupt_first_response: Option<(usize, u8)>,
+    /// Send one manifest reply with an invalid field and valid UART framing.
+    pub(super) invalid_manifest_offer: Option<InvalidManifestOffer>,
+    /// Inject a line error after this many bytes of the first response, then queue a clean reply.
+    pub(super) first_response_line_error: Option<usize>,
+    /// Hold TXE low for this many milliseconds after the first bootloader TX byte.
+    pub(super) boot_tx_stall_ms: Option<u32>,
     /// Fill SRAM before reset code runs, to expose incomplete work-buffer initialization.
     pub(super) sram_fill: u8,
     pub(super) allow_flash_writes: bool,
@@ -83,6 +96,9 @@ impl EmuConfig {
             eeprom: [0xff; EEPROM_BYTES],
             sender_image: None,
             corrupt_first_response: None,
+            invalid_manifest_offer: None,
+            first_response_line_error: None,
+            boot_tx_stall_ms: None,
             sram_fill: 0,
             allow_flash_writes: false,
             allow_slot_b_standalone: false,
@@ -237,10 +253,15 @@ struct EmuState<'a> {
     eeprom_edits: Vec<(usize, u8)>,
     // UART & protocol state
     tx: Vec<u8>,
+    boot_tx_stall_ms: Option<u32>,
+    tx_ready_ms: u32,
     rdr: Option<u8>,
     rx: VecDeque<u8>,
     sender: Option<Sender<'a>>,
     corrupt_first_response: Option<(usize, u8)>,
+    invalid_manifest_offer: Option<InvalidManifestOffer>,
+    first_response_line_error: Option<usize>,
+    rx_bytes_before_error: Option<usize>,
     recovery_requests: usize,
     recovery_pages: Vec<u8>,
     recovery_request_frames: Vec<[u8; REQUEST_LEN]>,
@@ -560,10 +581,15 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         eeprom_writes: 0,
         eeprom_edits: Vec::new(),
         tx: Vec::new(),
+        boot_tx_stall_ms: cfg.boot_tx_stall_ms,
+        tx_ready_ms: 0,
         rdr: None,
         rx: VecDeque::new(),
         sender,
         corrupt_first_response: cfg.corrupt_first_response,
+        invalid_manifest_offer: cfg.invalid_manifest_offer,
+        first_response_line_error: cfg.first_response_line_error,
+        rx_bytes_before_error: None,
         recovery_requests: 0,
         recovery_pages: Vec::new(),
         recovery_request_frames: Vec::new(),
@@ -731,8 +757,18 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 // PC3 is active-low (0 = pressed, bit 3 = released).
                 put_u32(uc, addr, if pressed { 0 } else { 1 << 3 });
             } else if addr == UART + u64::from(usart1::ISR) {
-                let sr = usart1::ISR_TXE
-                    | usart1::ISR_TC
+                let tx_status = if st.sim_ms >= st.tx_ready_ms {
+                    usart1::ISR_TXE | usart1::ISR_TC
+                } else {
+                    0
+                };
+                let line_error = if st.rx_bytes_before_error == Some(0) {
+                    usart1::ISR_ERRORS
+                } else {
+                    0
+                };
+                let sr = tx_status
+                    | line_error
                     | if st.rdr.is_some()
                         && st.last_poll_ms.is_none_or(|sent| {
                             st.sim_ms - sent
@@ -757,6 +793,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 put_u32(uc, addr, sr);
             } else if addr == UART + u64::from(usart1::RDR) {
                 let byte = st.rdr.take().unwrap_or(0);
+                st.rx_bytes_before_error = st
+                    .rx_bytes_before_error
+                    .and_then(|remaining| remaining.checked_sub(1));
                 if let Some(next) = st.rx.pop_front() {
                     st.rdr = Some(next);
                 }
@@ -1552,6 +1591,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                                     .expect("erase flash page");
                             }
                             let st = uc.get_data_mut();
+                            if st.always_fail_flash_page == Some(failed_page) {
+                                st.flash_sr |= flash::SR_ERR_MASK;
+                            }
                             let replace_idx = st.erase_count;
                             st.erase_count += 1;
                             st.current_page_halfwords = 0;
@@ -1708,6 +1750,12 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 if st.power_off_seen {
                     return fail_hook(uc, "UART transmission after dropping PA2".to_owned());
                 }
+                if st.sim_ms < st.tx_ready_ms {
+                    return fail_hook(uc, "UART write while TXE is clear".to_owned());
+                }
+                if !in_app && let Some(stall) = st.boot_tx_stall_ms.take() {
+                    st.tx_ready_ms = st.sim_ms + stall;
+                }
                 st.tx.push(val32 as u8);
                 if st.tx.len() < 2 || st.tx.len() != usize::from(st.tx[1]) + SHORT_FRAME_OVERHEAD {
                     return true;
@@ -1793,6 +1841,36 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                                     st.first_response.get_or_insert(resp);
                                     if let Some((offset, mask)) = st.corrupt_first_response.take() {
                                         resp[offset] ^= mask;
+                                    }
+                                    if req[8] == MANIFEST_PAGE_INDEX
+                                        && let Some(invalid) = st.invalid_manifest_offer
+                                    {
+                                        let data_offset = RESPONSE_LEN - PAGE_SIZE - 3;
+                                        match invalid {
+                                            InvalidManifestOffer::CorruptMarker => {
+                                                resp[data_offset] ^= 1;
+                                            }
+                                            InvalidManifestOffer::EvenEntry => {
+                                                let entry = APP_BASE + 8;
+                                                resp[data_offset + MANIFEST_ENTRY_PC_OFFSET
+                                                    ..data_offset + MANIFEST_ENTRY_PC_OFFSET + 4]
+                                                    .copy_from_slice(&entry.to_le_bytes());
+                                            }
+                                            InvalidManifestOffer::OutOfRangeEntry => {
+                                                let entry = APP_BASE + APP_BODY_SIZE_U32 + 1;
+                                                resp[data_offset + MANIFEST_ENTRY_PC_OFFSET
+                                                    ..data_offset + MANIFEST_ENTRY_PC_OFFSET + 4]
+                                                    .copy_from_slice(&entry.to_le_bytes());
+                                            }
+                                        }
+                                        assert!(seal_short_frame(&mut resp));
+                                    }
+                                    if let Some(prefix) = st.first_response_line_error.take() {
+                                        st.queue_rx_bytes(&resp[..prefix]);
+                                        // Use a start-looking byte so the test also checks
+                                        // that reading RDR to clear the error discards it.
+                                        st.queue_rx_bytes(&[resp[0]]);
+                                        st.rx_bytes_before_error = Some(prefix);
                                     }
                                     st.queue_rx_bytes(&resp);
                                 }
