@@ -17,6 +17,10 @@ pub const BL_FNV_LEN: usize = 4;
 pub const BL_ENTRY_PC_OFFSET: usize = 4;
 /// Byte offset of the little-endian bootloader image length in the header.
 pub const BL_BODY_LEN_OFFSET: usize = 8;
+/// Byte offset of the bootloader version field in the header.
+pub const BL_VERSION_OFFSET: usize = 10;
+/// Byte offset of the first writable application page index in the header.
+pub const BL_APP_START_PAGE_OFFSET: usize = 11;
 /// 32-bit FNV-1a offset basis.
 pub const FNV1A_OFFSET_BASIS: u32 = 0x811c_9dc5;
 /// 32-bit FNV-1a prime multiplier.
@@ -57,12 +61,12 @@ impl BlHeader {
             | (u32::from(bytes[BL_ENTRY_PC_OFFSET + 3]) << 24);
         let body_len =
             u16::from(bytes[BL_BODY_LEN_OFFSET]) | (u16::from(bytes[BL_BODY_LEN_OFFSET + 1]) << 8);
-        let bl_version = bytes[10];
-        let app_start_page = bytes[11];
-        let fnv32 = u32::from(bytes[12])
-            | (u32::from(bytes[13]) << 8)
-            | (u32::from(bytes[14]) << 16)
-            | (u32::from(bytes[15]) << 24);
+        let bl_version = bytes[BL_VERSION_OFFSET];
+        let app_start_page = bytes[BL_APP_START_PAGE_OFFSET];
+        let fnv32 = u32::from(bytes[BL_FNV_OFFSET])
+            | (u32::from(bytes[BL_FNV_OFFSET + 1]) << 8)
+            | (u32::from(bytes[BL_FNV_OFFSET + 2]) << 16)
+            | (u32::from(bytes[BL_FNV_OFFSET + 3]) << 24);
         Self {
             magic,
             entry_pc,

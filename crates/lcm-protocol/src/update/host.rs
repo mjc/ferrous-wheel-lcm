@@ -6,8 +6,8 @@ use vesc_protocol::{BeWriter, LeWriter, parse_short_frame};
 use super::bootloader::{is_slot_b_header, verify_bl_slot};
 use super::layout::{
     APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET_U32, APP_SLOT_SIZE,
-    BL_SLOT_B_MAGIC, CRC_OFFSET, FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN, REQUEST_LEN,
-    REQUEST_PAYLOAD_LEN, RESPONSE_LEN, SLOT_B_BASE,
+    BL_SLOT_B_MAGIC, MANIFEST_CRC_OFFSET, MANIFEST_FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN,
+    REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN, SLOT_B_BASE,
 };
 use super::manifest::verify_app;
 use super::transfer::{Message, decode_request_payload, encode_page_response_into};
@@ -95,7 +95,8 @@ pub fn package_app_with_entry_into(
     out[app_body.len()..].fill(0xff);
     let size = u32::try_from(app_body.len()).unwrap_or(APP_BODY_SIZE_U32);
     {
-        let mut writer = LeWriter::new(&mut out[APP_BODY_SIZE..APP_BODY_SIZE + FIELDS_LEN]);
+        let mut writer =
+            LeWriter::new(&mut out[APP_BODY_SIZE..APP_BODY_SIZE + MANIFEST_FIELDS_LEN]);
         let _ = writer.write_bytes(MANIFEST_MAGIC);
         let _ = writer.write_u32(APP_BASE);
         let _ = writer.write_u32(version.get());
@@ -103,8 +104,8 @@ pub fn package_app_with_entry_into(
         let _ = writer.write_u32(entry_pc);
     }
     let (body, manifest) = out.split_at_mut(APP_BODY_SIZE);
-    let crc = crc_from(crc_from(0, &manifest[..FIELDS_LEN]), body);
-    let mut crc_writer = BeWriter::new(&mut manifest[CRC_OFFSET..]);
+    let crc = crc_from(crc_from(0, &manifest[..MANIFEST_FIELDS_LEN]), body);
+    let mut crc_writer = BeWriter::new(&mut manifest[MANIFEST_CRC_OFFSET..]);
     let _ = crc_writer.write_u16(crc);
     Ok(())
 }

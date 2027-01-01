@@ -4,7 +4,8 @@
 #![deny(warnings, clippy::pedantic)]
 
 use lcm_protocol::update::{
-    APP_BODY_SIZE, APP_MARKER, APP_MARKER_LEN, APP_SLOT_SIZE, V0_0_2_IMAGE_TAG,
+    APP_BODY_SIZE, APP_MARKER, APP_MARKER_LEN, APP_SLOT_SIZE, MANIFEST_VERSION_OFFSET,
+    V0_0_2_IMAGE_TAG,
 };
 use std::env;
 use std::fs;
@@ -72,10 +73,10 @@ fn validate_lcm_file(path: &PathBuf) {
         path.display()
     );
     let version = u32::from_le_bytes([
-        bytes[MANIFEST_OFFSET + 12],
-        bytes[MANIFEST_OFFSET + 13],
-        bytes[MANIFEST_OFFSET + 14],
-        bytes[MANIFEST_OFFSET + 15],
+        bytes[MANIFEST_OFFSET + MANIFEST_VERSION_OFFSET],
+        bytes[MANIFEST_OFFSET + MANIFEST_VERSION_OFFSET + 1],
+        bytes[MANIFEST_OFFSET + MANIFEST_VERSION_OFFSET + 2],
+        bytes[MANIFEST_OFFSET + MANIFEST_VERSION_OFFSET + 3],
     ]);
     assert!(
         version != 0,

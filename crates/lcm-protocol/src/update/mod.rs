@@ -23,9 +23,9 @@ pub const V0_0_2_IMAGE_TAG: &str = "v0.0.2";
 
 pub use crate::ImageVersion;
 pub use bootloader::{
-    BL_BODY_LEN_OFFSET, BL_ENTRY_PC_OFFSET, BL_FNV_LEN, BL_FNV_OFFSET, BL_MIN_LEN,
-    BL_VERSION_CURRENT, BlHeader, FNV1A_OFFSET_BASIS, FNV1A_PRIME, bootloader_fnv1a, fnv1a_update,
-    is_slot_b_header, seal_bl_image, verify_bl_slot,
+    BL_APP_START_PAGE_OFFSET, BL_BODY_LEN_OFFSET, BL_ENTRY_PC_OFFSET, BL_FNV_LEN, BL_FNV_OFFSET,
+    BL_MIN_LEN, BL_VERSION_CURRENT, BL_VERSION_OFFSET, BlHeader, FNV1A_OFFSET_BASIS, FNV1A_PRIME,
+    bootloader_fnv1a, fnv1a_update, is_slot_b_header, seal_bl_image, verify_bl_slot,
 };
 #[cfg(not(target_os = "none"))]
 pub use host::{

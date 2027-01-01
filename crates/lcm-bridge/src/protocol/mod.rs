@@ -33,6 +33,13 @@ const UPDATE_STATUS_LEN: usize = UPDATE_STATUS_REPLY_LEN;
 const EMBEDDED_INFO_LEN: usize = 6;
 const EMBEDDED_ACTION_ARM: u8 = 0x01;
 
+pub(crate) const PRESENCE_ABSENT: u8 = 0;
+pub(crate) const PRESENCE_PRESENT: u8 = 1;
+pub(crate) const UPDATE_BEGIN_STARTED: u8 = 0;
+pub(crate) const UPDATE_BEGIN_REJECTED: u8 = 1;
+pub(crate) const UPDATE_ARM_STARTED: u8 = 0;
+pub(crate) const UPDATE_ARM_ALREADY_ACTIVE: u8 = 1;
+
 const _: () = assert!(MAX_TX_CHUNK >= lcm_protocol::update::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
 
 wire_enum! {
@@ -341,7 +348,11 @@ fn encode_embedded_info(reply: &mut [u8], version: Option<u32>) -> Option<usize>
     let version_bytes = version.unwrap_or(0).to_le_bytes();
     *dst = [
         CMD_UPDATE_EMBEDDED,
-        u8::from(version.is_some()),
+        if version.is_some() {
+            PRESENCE_PRESENT
+        } else {
+            PRESENCE_ABSENT
+        },
         version_bytes[0],
         version_bytes[1],
         version_bytes[2],
@@ -363,7 +374,11 @@ fn encode_settings_poll(reply: &mut [u8], poll: SettingsPollSnapshot<'_>) -> Opt
         poll.phase.id(),
         poll.seq,
         poll.op,
-        u8::from(poll.has_snapshot),
+        if poll.has_snapshot {
+            PRESENCE_PRESENT
+        } else {
+            PRESENCE_ABSENT
+        },
         poll.status.id(),
         snap.guard_flags(),
         snap.pref_flags(),
@@ -401,7 +416,11 @@ fn encode_hello_into(dst: &mut [u8; HELLO_LEN], reply: HelloReply) -> usize {
         rx_age_ms[0],
         rx_age_ms[1],
         reply.hello.frame_kind.id(),
-        u8::from(has_embedded),
+        if has_embedded {
+            PRESENCE_PRESENT
+        } else {
+            PRESENCE_ABSENT
+        },
         embedded_version[0],
         embedded_version[1],
         embedded_version[2],
@@ -537,10 +556,10 @@ fn handle_update_command(
         UpdateCommand::Begin => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             if state.is_ota_active() || state.is_settings_in_flight() {
-                return Some(encode_ack(ack, CMD_UPDATE_BEGIN, 1));
+                return Some(encode_ack(ack, CMD_UPDATE_BEGIN, UPDATE_BEGIN_REJECTED));
             }
             state.update_begin();
-            Some(encode_ack(ack, CMD_UPDATE_BEGIN, 0))
+            Some(encode_ack(ack, CMD_UPDATE_BEGIN, UPDATE_BEGIN_STARTED))
         }
         UpdateCommand::Page(page) => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
@@ -582,13 +601,17 @@ fn handle_update_command(
         UpdateCommand::ArmEmbedded => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             if state.is_ota_active() || state.is_settings_in_flight() {
-                return Some(encode_ack(ack, CMD_UPDATE_EMBEDDED, 1));
+                return Some(encode_ack(
+                    ack,
+                    CMD_UPDATE_EMBEDDED,
+                    UPDATE_ARM_ALREADY_ACTIVE,
+                ));
             }
             let Some(app) = crate::embedded::EMBEDDED_APP else {
                 return Some(encode_ack(ack, CMD_UPDATE_EMBEDDED, 2));
             };
             let status = match state.update_arm_fallback(app.bytes, app.crc16) {
-                Ok(()) => 0,
+                Ok(()) => UPDATE_ARM_STARTED,
                 Err(_) => 3,
             };
             Some(encode_ack(ack, CMD_UPDATE_EMBEDDED, status))

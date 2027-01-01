@@ -87,6 +87,8 @@ Rectangle {
     readonly property var embeddedReplyCode: ({ armed: 0, alreadyActive: 1 })
     readonly property var embeddedInfoCode: ({ unavailable: 0, available: 1 })
     readonly property var updateBeginReplyCode: ({ started: 0, rejected: 1 })
+    readonly property var presenceCode: ({ absent: 0, present: 1 })
+    readonly property var settingsOpCode: ({ get: 0 })
     readonly property var helloAction: ({ autoReadSettings: 1 })
     readonly property var embeddedAction: ({ arm: 1 })
 
@@ -1023,7 +1025,7 @@ Rectangle {
                 return
             }
             if (sPhase === settingsPollPhaseCode.done) {
-                if (b[4] !== embeddedInfoCode.available) {
+                if (b[4] !== presenceCode.present) {
                     failPoll("No settings returned. Read the board again.", true)
                     return
                 }
@@ -1036,10 +1038,10 @@ Rectangle {
                 settingsTimedOut = false
                 settingsSeq = 0
                 if (inFlight === "preview" || inFlight === "clear") {
-                    if (settingsStatus === 7) {
+                    if (settingsStatus === settingsStatusCode.invalidValue) {
                         settingsPreviewUnsupported = true
                         settingsPreviewActive = false
-                    } else if (settingsStatus === 0) {
+                    } else if (settingsStatus === settingsStatusCode.ok) {
                         applySettingsSnapshot(b)
                     } else {
                         settingsPreviewActive = false
@@ -1048,10 +1050,10 @@ Rectangle {
                     return
                 }
                 applySettingsSnapshot(b)
-                if (settingsStatus !== 0) {
+                if (settingsStatus !== settingsStatusCode.ok) {
                     resetPreviewState()
                     finishSettings(settingsStatusError(settingsStatus), true)
-                } else if (b[3] === settingsStatusCode.ok) {
+                } else if (b[3] === settingsOpCode.get) {
                     finishSettings(settingsGuardReason(), false)
                 } else if (settingsPrefsSaved) {
                     finishSettings("Saved", false)
@@ -1116,7 +1118,7 @@ Rectangle {
         }
         if (b[0] === cmd.enterRecovery) {
             phase = "waiting"
-                retryAfter = now + updateRestartBackoffMs
+            retryAfter = now + updateRestartBackoffMs
             message = "Waiting for the LCM to restart…"
             nextPoll = now + resumePollIntervalMs
             return

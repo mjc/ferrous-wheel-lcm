@@ -7,8 +7,8 @@ use vesc_protocol::{BeWriter, LeWriter};
 use super::bootloader::{is_slot_b_header, verify_bl_slot};
 use super::layout::{
     APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET_U32, APP_MARKER, APP_MARKER_LEN,
-    APP_SLOT_SIZE, BL_SLOT_B_MAGIC, FIELDS_LEN, MANIFEST_APP_BASE_OFFSET,
-    MANIFEST_BODY_SIZE_OFFSET, MANIFEST_CRC_OFFSET, MANIFEST_ENTRY_PC_OFFSET, MANIFEST_MAGIC,
+    APP_SLOT_SIZE, BL_SLOT_B_MAGIC, MANIFEST_APP_BASE_OFFSET, MANIFEST_BODY_SIZE_OFFSET,
+    MANIFEST_CRC_OFFSET, MANIFEST_ENTRY_PC_OFFSET, MANIFEST_FIELDS_LEN, MANIFEST_MAGIC,
     MANIFEST_VERSION_OFFSET, MIN_APP_LEN_U32, SLOT_B_BASE,
 };
 use crate::ImageVersion;
@@ -25,7 +25,7 @@ pub(super) struct ParsedManifest {
 
 #[inline(never)]
 pub(super) fn parse_manifest(page: &[u8; PAGE_SIZE]) -> Option<ParsedManifest> {
-    let fields = &page[..FIELDS_LEN];
+    let fields = &page[..MANIFEST_FIELDS_LEN];
     if fields[..APP_MARKER_LEN] != *MANIFEST_MAGIC
         || u32::from_le_bytes([
             fields[MANIFEST_APP_BASE_OFFSET],
@@ -70,7 +70,7 @@ pub(super) fn parse_manifest(page: &[u8; PAGE_SIZE]) -> Option<ParsedManifest> {
 #[inline(never)]
 pub(super) fn verify_components(
     body: &[u8; APP_BODY_SIZE],
-    fields: &[u8; FIELDS_LEN],
+    fields: &[u8; MANIFEST_FIELDS_LEN],
     parsed: ParsedManifest,
 ) -> bool {
     let body_ok = if is_slot_b_header(body) {
@@ -95,14 +95,14 @@ pub(super) fn verify_components(
 #[inline(never)]
 pub(super) fn fill_manifest_page(scratch: &mut [u8; PAGE_SIZE], parsed: ParsedManifest) {
     scratch.fill(0xff);
-    let (fields, tail) = scratch.split_at_mut(FIELDS_LEN);
+    let (fields, tail) = scratch.split_at_mut(MANIFEST_FIELDS_LEN);
     let mut writer = LeWriter::new(fields);
     let _ = writer.write_bytes(MANIFEST_MAGIC);
     let _ = writer.write_u32(APP_BASE);
     let _ = writer.write_u32(parsed.version.get());
     let _ = writer.write_u32(u32::from(parsed.size));
     let _ = writer.write_u32(parsed.entry_pc);
-    let (_, crc_tail) = tail.split_at_mut(MANIFEST_CRC_OFFSET - FIELDS_LEN);
+    let (_, crc_tail) = tail.split_at_mut(MANIFEST_CRC_OFFSET - MANIFEST_FIELDS_LEN);
     let mut crc_writer = BeWriter::new(crc_tail);
     let _ = crc_writer.write_u16(parsed.crc);
 }
@@ -117,7 +117,7 @@ pub fn verify_app(slot: &[u8; APP_SLOT_SIZE]) -> Option<ImageVersion> {
     let (manifest_chunks, _) = manifest_page.as_chunks::<PAGE_SIZE>();
     let manifest = &manifest_chunks[0];
     let parsed = parse_manifest(manifest)?;
-    let (field_chunks, _) = manifest.as_chunks::<FIELDS_LEN>();
+    let (field_chunks, _) = manifest.as_chunks::<MANIFEST_FIELDS_LEN>();
     let fields = &field_chunks[0];
     verify_components(body, fields, parsed).then_some(parsed.version)
 }

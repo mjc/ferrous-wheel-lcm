@@ -113,8 +113,6 @@ pub const ENTER_OTA_FRAME: [u8; 10] = {
     f
 };
 
-pub(super) const FIELDS_LEN: usize = MANIFEST_FIELDS_LEN;
-pub(super) const CRC_OFFSET: usize = MANIFEST_CRC_OFFSET;
 pub(super) const DATA_OFFSET: usize = 13;
 pub(super) const APP_CODE_OFFSET_U32: u32 = 8;
 pub(super) const MIN_APP_LEN_U32: u32 = APP_CODE_OFFSET_U32 + 2;

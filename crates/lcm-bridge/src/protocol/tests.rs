@@ -2,27 +2,45 @@ use super::*;
 use crate::state::SettingsPhase;
 use lcm_protocol::PAGE_SIZE;
 use lcm_protocol::update as layout;
-use std::format;
+use std::{format, string::ToString};
 
 const UI_QML: &str = include_str!("../../package/ui.qml");
 
-fn assert_qml_fragment(fragment: &str) {
-    assert!(UI_QML.contains(fragment), "ui.qml is missing `{fragment}`");
+fn assert_qml_property(name: &str, value: impl std::fmt::Display) {
+    assert_qml_property_in(UI_QML, name, &value.to_string());
+}
+
+fn assert_qml_property_in(source: &str, name: &str, value: &str) {
+    let property = format!("readonly property int {name}: {value}");
+    assert!(
+        source.lines().any(|line| line.trim() == property),
+        "ui.qml is missing exact property `{property}`"
+    );
 }
 
 fn assert_qml_object_field(object: &str, name: &str, value: impl std::fmt::Display) {
+    assert_qml_object_field_in(UI_QML, object, name, &value.to_string());
+}
+
+fn assert_qml_object_field_in(source: &str, object: &str, name: &str, value: &str) {
     let declaration = format!("readonly property var {object}:");
-    let start = UI_QML
+    let start = source
         .find(&declaration)
         .unwrap_or_else(|| panic!("ui.qml is missing `{declaration}`"));
-    let tail = &UI_QML[start..];
+    let tail = &source[start..];
+    let (_, tail) = tail
+        .split_once("({")
+        .unwrap_or_else(|| panic!("ui.qml object `{object}` has no opening `({{`"));
     let end = tail
         .find("})")
         .unwrap_or_else(|| panic!("ui.qml object `{object}` is not closed"));
-    let field = format!("{name}: {value}");
+    let found = tail[..end]
+        .split(',')
+        .filter_map(|part| part.split_once(':'))
+        .any(|(field_name, field_value)| field_name.trim() == name && field_value.trim() == value);
     assert!(
-        tail[..end].contains(&field),
-        "ui.qml `{object}` is missing `{field}`"
+        found,
+        "ui.qml `{object}` is missing exact `{name}: {value}`"
     );
 }
 
@@ -132,45 +150,32 @@ fn ui_wire_constants_match_rust_protocol() {
         ("settingsPoll", CMD_SETTINGS_POLL),
         ("settingsCancel", CMD_SETTINGS_CANCEL),
     ] {
-        assert_qml_fragment(&format!("{name}: 0x{value:02x}"));
+        assert_qml_object_field("cmd", name, format_args!("0x{value:02x}"));
     }
 
-    assert_qml_fragment(&format!("appPageCount: {}", layout::APP_PAGES_U8));
-    assert_qml_fragment(&format!("appPageSizeBytes: {PAGE_SIZE}"));
-    assert_qml_fragment(&format!("appSlotSizeBytes: {}", layout::APP_SLOT_SIZE));
-    assert_qml_fragment(&format!(
-        "appManifestOffsetBytes: {}",
-        layout::APP_BODY_SIZE
-    ));
-    assert_qml_fragment(&format!("appBaseAddress: 0x{:08x}", layout::APP_BASE));
-    assert_qml_fragment(&format!(
-        "updateStatusReplyLength: {UPDATE_STATUS_REPLY_LEN}"
-    ));
-    assert_qml_fragment(&format!("settingsReplyLength: {SETTINGS_ACK_LEN}"));
-    assert_qml_fragment(&format!("settingsPollReplyLength: {SETTINGS_POLL_LEN}"));
-    assert_qml_fragment(&format!("embeddedInfoReplyLength: {EMBEDDED_INFO_LEN}"));
-    assert_qml_fragment(&format!("statusHeaderLength: {STATUS_HEADER_LEN}"));
-    assert_qml_fragment(&format!("maxCapturedFrameLength: {MAX_CAPTURED_FRAME}"));
-    assert_qml_fragment(&format!(
-        "maxBrightnessPercent: {}",
-        lcm_protocol::settings::BRIGHTNESS_MAX_PCT
-    ));
-    assert_qml_fragment(&format!(
-        "headlightPresetCount: {}",
-        lcm_protocol::settings::HEADLIGHT_PRESET_COUNT
-    ));
-    assert_qml_fragment(&format!(
-        "effectCount: {}",
-        lcm_protocol::settings::EFFECT_COUNT
-    ));
-    assert_qml_fragment(&format!(
-        "minimumDutyPercent: {}",
-        lcm_protocol::settings::DUTY_ALARM_MIN
-    ));
-    assert_qml_fragment(&format!(
-        "maximumDutyPercent: {}",
-        lcm_protocol::settings::DUTY_ALARM_MAX
-    ));
+    assert_qml_property("appPageCount", layout::APP_PAGES_U8);
+    assert_qml_property("appPageSizeBytes", PAGE_SIZE);
+    assert_qml_property("appSlotSizeBytes", layout::APP_SLOT_SIZE);
+    assert_qml_property("appManifestOffsetBytes", layout::APP_BODY_SIZE);
+    assert_qml_property("appBaseAddress", format_args!("0x{:08x}", layout::APP_BASE));
+    assert_qml_property("updateStatusReplyLength", UPDATE_STATUS_REPLY_LEN);
+    assert_qml_property("settingsReplyLength", SETTINGS_ACK_LEN);
+    assert_qml_property("settingsPollReplyLength", SETTINGS_POLL_LEN);
+    assert_qml_property("embeddedInfoReplyLength", EMBEDDED_INFO_LEN);
+    assert_qml_property("statusHeaderLength", STATUS_HEADER_LEN);
+    assert_qml_property("maxCapturedFrameLength", MAX_CAPTURED_FRAME);
+    assert_qml_property("liveFrameMaxAgeMs", LIVE_FRAME_MAX_AGE_MS);
+    assert_qml_property(
+        "maxBrightnessPercent",
+        lcm_protocol::settings::BRIGHTNESS_MAX_PCT,
+    );
+    assert_qml_property(
+        "headlightPresetCount",
+        lcm_protocol::settings::HEADLIGHT_PRESET_COUNT,
+    );
+    assert_qml_property("effectCount", lcm_protocol::settings::EFFECT_COUNT);
+    assert_qml_property("minimumDutyPercent", lcm_protocol::settings::DUTY_ALARM_MIN);
+    assert_qml_property("maximumDutyPercent", lcm_protocol::settings::DUTY_ALARM_MAX);
     for (name, offset) in [
         ("appBase", layout::MANIFEST_APP_BASE_OFFSET),
         ("version", layout::MANIFEST_VERSION_OFFSET),
@@ -188,16 +193,10 @@ fn ui_wire_constants_match_rust_protocol() {
     ] {
         assert_qml_object_field("bootloaderOffset", name, offset);
     }
-    assert_qml_fragment(&format!("appCodeOffsetBytes: {}", layout::APP_CODE_OFFSET));
-    assert_qml_fragment(&format!("minimumAppBodySizeBytes: {}", layout::MIN_APP_LEN));
-    assert_qml_fragment(&format!(
-        "minimumBootloaderImageSizeBytes: {}",
-        layout::BL_MIN_LEN
-    ));
-    assert_qml_fragment(&format!(
-        "bootloaderHeaderSizeBytes: {}",
-        layout::BL_HEADER_LEN
-    ));
+    assert_qml_property("appCodeOffsetBytes", layout::APP_CODE_OFFSET);
+    assert_qml_property("minimumAppBodySizeBytes", layout::MIN_APP_LEN);
+    assert_qml_property("minimumBootloaderImageSizeBytes", layout::BL_MIN_LEN);
+    assert_qml_property("bootloaderHeaderSizeBytes", layout::BL_HEADER_LEN);
 
     for (name, value) in [
         ("notStarted", u8::from(UartStatus::NotStarted)),
@@ -280,22 +279,50 @@ fn ui_wire_constants_match_rust_protocol() {
     ] {
         assert_qml_object_field("settingsStatusCode", name, u8::from(value));
     }
-    for (name, value) in [("armed", 0), ("alreadyActive", 1)] {
+    for (name, value) in [
+        ("armed", UPDATE_ARM_STARTED),
+        ("alreadyActive", UPDATE_ARM_ALREADY_ACTIVE),
+    ] {
         assert_qml_object_field("embeddedReplyCode", name, value);
     }
-    for (name, value) in [("unavailable", 0), ("available", 1)] {
+    for (name, value) in [("absent", PRESENCE_ABSENT), ("present", PRESENCE_PRESENT)] {
+        assert_qml_object_field("presenceCode", name, value);
+    }
+    for (name, value) in [
+        ("unavailable", PRESENCE_ABSENT),
+        ("available", PRESENCE_PRESENT),
+    ] {
         assert_qml_object_field("embeddedInfoCode", name, value);
     }
-    for (name, value) in [("started", 0), ("rejected", 1)] {
+    for (name, value) in [
+        ("started", UPDATE_BEGIN_STARTED),
+        ("rejected", UPDATE_BEGIN_REJECTED),
+    ] {
         assert_qml_object_field("updateBeginReplyCode", name, value);
     }
+    assert_qml_object_field(
+        "settingsOpCode",
+        "get",
+        lcm_protocol::settings::SettingsOp::Get.id(),
+    );
     assert_qml_object_field(
         "helloAction",
         "autoReadSettings",
         HELLO_ACTION_AUTO_SETTINGS,
     );
     assert_qml_object_field("embeddedAction", "arm", EMBEDDED_ACTION_ARM);
-    assert_qml_fragment("uploadProgressPageInterval: 9");
+}
+
+#[test]
+fn qml_drift_assertions_reject_numeric_prefixes() {
+    let qml =
+        "readonly property int appPageCount: 1120\nreadonly property var cmd: ({ status: 12 })";
+    assert!(
+        std::panic::catch_unwind(|| assert_qml_property_in(qml, "appPageCount", "112")).is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| assert_qml_object_field_in(qml, "cmd", "status", "1")).is_err()
+    );
 }
 
 #[cfg(not(target_arch = "arm"))]
