@@ -136,26 +136,33 @@ fn div_by_3(value: u8) -> u8 {
 
 /// Status-bar colors shared by the gauge and footpad indicators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BarColor {
-    Red,
-    Green,
-    Blue,
-    Teal,
-    Amber,
-    White,
-}
+struct BarColor(u8);
 
 impl BarColor {
+    const RED: Self = Self(1);
+    const GREEN: Self = Self(1 << 1);
+    const BLUE: Self = Self(1 << 2);
+    const DIM_GREEN: Self = Self(1 << 3);
+    const TEAL: Self = Self(Self::GREEN.0 | Self::BLUE.0);
+    const AMBER: Self = Self(Self::RED.0 | Self::DIM_GREEN.0);
+    const WHITE: Self = Self(Self::RED.0 | Self::TEAL.0);
+
+    fn has(self, channel: Self) -> bool {
+        self.0 & channel.0 != 0
+    }
+
     #[inline(always)]
     fn to_rgb(self, intensity: u8) -> [u8; 3] {
-        match self {
-            Self::Red => [intensity, 0, 0],
-            Self::Green => [0, intensity, 0],
-            Self::Blue => [0, 0, intensity],
-            Self::Teal => [0, intensity, intensity],
-            Self::Amber => [intensity, div_by_3(intensity), 0],
-            Self::White => [intensity; 3],
-        }
+        let red = if self.has(Self::RED) { intensity } else { 0 };
+        let green = if self.has(Self::GREEN) {
+            intensity
+        } else if self.has(Self::DIM_GREEN) {
+            div_by_3(intensity)
+        } else {
+            0
+        };
+        let blue = if self.has(Self::BLUE) { intensity } else { 0 };
+        [red, green, blue]
     }
 }
 
@@ -173,8 +180,7 @@ enum BarPattern {
     },
 }
 
-/// Paint a gauge directly from `color` + `intensity`, avoiding a duplicate
-/// `BarColor::to_rgb` jump table on Cortex-M0.
+/// Share the channel calculations across gauge modes on Cortex-M0.
 #[inline(never)]
 fn paint_gauge(
     pixels: &mut [[u8; 3]; BAR_PIXELS],
@@ -244,12 +250,12 @@ fn classify_battery_bar(percent: Percent, parked: bool) -> BarPattern {
             return BarPattern::Gauge {
                 count: 1,
                 lead_q16: None,
-                color: BarColor::Red,
+                color: BarColor::RED,
             };
         }
-        1..=BATTERY_RED_MAX_PCT => BarColor::Red,
-        BATTERY_AMBER_MIN_PCT..=BATTERY_AMBER_MAX_PCT => BarColor::Amber,
-        _ => BarColor::White,
+        1..=BATTERY_RED_MAX_PCT => BarColor::RED,
+        BATTERY_AMBER_MIN_PCT..=BATTERY_AMBER_MAX_PCT => BarColor::AMBER,
+        _ => BarColor::WHITE,
     };
     let (full, rem) = vesc_math::div_rem_const_u8::<10>(percent);
     BarPattern::Gauge {
@@ -351,9 +357,9 @@ impl Display {
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
         let color = if duty.get() >= duty_alarm.get() {
-            BarColor::Red
+            BarColor::RED
         } else {
-            BarColor::Green
+            BarColor::GREEN
         };
         paint_gauge(pixels, div_by_10(duty.get()), None, color, bar_intensity);
     }
@@ -372,8 +378,8 @@ impl Display {
             Some(base) => base,
             None => {
                 let color = match t.source {
-                    Source::Refloat { .. } => BarColor::Teal,
-                    Source::Vesc => BarColor::Blue,
+                    Source::Refloat { .. } => BarColor::TEAL,
+                    Source::Vesc => BarColor::BLUE,
                 };
                 color.to_rgb(bar_intensity)
             }
@@ -529,15 +535,15 @@ mod tests {
             );
 
             let expected_color = if pct <= 20 {
-                BarColor::Red
+                BarColor::RED
             } else if pct <= 40 {
-                BarColor::Amber
+                BarColor::AMBER
             } else {
-                BarColor::White
+                BarColor::WHITE
             };
             let mut expected = [[0u8; 3]; BAR_PIXELS];
             if pct == 0 {
-                expected[0] = BarColor::Red.to_rgb(bar_intensity);
+                expected[0] = BarColor::RED.to_rgb(bar_intensity);
             } else {
                 let full = usize::from(pct / 10);
                 let rem = pct % 10;
