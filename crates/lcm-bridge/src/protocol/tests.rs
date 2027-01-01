@@ -306,6 +306,8 @@ fn ui_wire_constants_match_rust_protocol() {
         "get",
         lcm_protocol::settings::SettingsOp::Get.id(),
     );
+    assert!(UI_QML.contains("b[14] > updateStateCode.error"));
+    assert!(UI_QML.contains("b[17] > settingsPollPhaseCode.unsupported"));
     assert_qml_object_field(
         "helloAction",
         "autoReadSettings",

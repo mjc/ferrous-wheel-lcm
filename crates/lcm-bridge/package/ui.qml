@@ -784,8 +784,8 @@ Rectangle {
     }
     function helloReply(b, now) {
         if (b.length !== helloReplyLength || b[1] !== uartStatusCode.ready || b[8] > frameKindCode.loader
-                || b[9] > embeddedInfoCode.available || b[14] > settingsReplyCode.invalidValue
-                || b[17] > settingsStatusCode.saveFailed) {
+                || b[9] > embeddedInfoCode.available || b[14] > updateStateCode.error
+                || b[17] > settingsPollPhaseCode.unsupported) {
             resetLink()
             linkState = b[1] === uartStatusCode.busy ? "UART busy" : "UART unavailable"
             if (busy) finish("Check the bridge and UART connection.", true)
