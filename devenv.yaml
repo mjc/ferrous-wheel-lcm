@@ -9,5 +9,5 @@ inputs:
       nixpkgs:
         follows: nixpkgs
   vesc-rust:
-    url: github:mjc/vesc-rust/34232a58d7e859f399f0a9026d02b6f7822c844e
+    url: github:mjc/vesc-rust/6dad433e1baf98c58fe4d21d28dea86b954ede32
     flake: false
