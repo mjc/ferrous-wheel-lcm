@@ -21,7 +21,6 @@ const CONFIRM_GAP_TICKS: u32 = 12;
 pub(super) enum Request {
     Manifest(Option<ImageVersion>),
     Body(BodyPage, u32),
-    Confirm(ImageVersion),
 }
 
 /// Only an intact reply with the requested header can expose a page.
@@ -38,7 +37,6 @@ impl<'a> VerifiedReply<'a> {
 }
 
 /// Retry invalid frames within the caller's shared poll budget.
-/// Confirmation sends consume the budget without receiving a reply.
 #[inline(always)]
 pub(super) fn exchange<'a>(
     uart: &Uart1Ready,
@@ -50,23 +48,22 @@ pub(super) fn exchange<'a>(
     let (page, version) = match request {
         Request::Manifest(version) => (RequestPage::MANIFEST, version.map_or(0, ImageVersion::get)),
         Request::Body(page, echoed_version) => (RequestPage::body(page), echoed_version),
-        Request::Confirm(version) => (RequestPage::CONFIRMATION, version.get()),
     };
     loop {
-        match exchange_wire(uart, tick, frame, page, version, remaining) {
-            Outcome::Exhausted => return None,
-            Outcome::NoVerifiedReply => continue,
-            Outcome::Verified
+        match drive_wire(uart, tick, frame, page, version, remaining) {
+            WireProgress::Stop => return None,
+            WireProgress::NextFrame => continue,
+            WireProgress::PageReady
                 if matches!(request, Request::Body(..)) && frame.echoed_version() != version =>
             {
                 continue;
             }
-            Outcome::Verified => return Some(VerifiedReply(frame)),
+            WireProgress::PageReady => return Some(VerifiedReply(frame)),
         }
     }
 }
 
-/// Send three completion frames with a gap after each successful send.
+/// Send up to three completion frames, with a gap after each successful send.
 pub(super) fn send_confirmations(
     uart: &Uart1Ready,
     tick: &MillisecondTick,
@@ -74,7 +71,15 @@ pub(super) fn send_confirmations(
     version: ImageVersion,
 ) {
     let mut remaining = CONFIRM_COUNT;
-    let _ = exchange(uart, tick, frame, Request::Confirm(version), &mut remaining);
+    while drive_wire(
+        uart,
+        tick,
+        frame,
+        RequestPage::CONFIRMATION,
+        version.get(),
+        &mut remaining,
+    ) == WireProgress::NextFrame
+    {}
 }
 
 #[derive(PartialEq, Eq)]
@@ -83,25 +88,27 @@ enum ExpectedReply {
     Page,
 }
 
+#[derive(PartialEq, Eq)]
 #[repr(u32)]
-enum Outcome {
-    Exhausted,
-    NoVerifiedReply,
-    Verified,
+enum WireProgress {
+    Stop,
+    /// The reply window or confirmation gap elapsed, or a frame was rejected.
+    NextFrame,
+    PageReady,
 }
 
 /// Send one frame, then pace a confirmation or validate a page reply.
 #[inline(never)]
-fn exchange_wire(
+fn drive_wire(
     uart: &Uart1Ready,
     tick: &MillisecondTick,
     frame: &mut RxFrame,
     page: RequestPage,
     version: u32,
     remaining: &mut u32,
-) -> Outcome {
+) -> WireProgress {
     let Some(rem) = remaining.checked_sub(1) else {
-        return Outcome::Exhausted;
+        return WireProgress::Stop;
     };
     *remaining = rem;
     let page = page.header();
@@ -118,7 +125,7 @@ fn exchange_wire(
         } else {
             timeout -= u32::from(tick.tick());
             if timeout == 0 {
-                return Outcome::Exhausted;
+                return WireProgress::Stop;
             }
         }
     }
@@ -133,10 +140,14 @@ fn exchange_wire(
         ExpectedReply::Page => RX_TIMEOUT_MS,
     };
     let mut used = 0usize;
-    while used < RESPONSE_LEN {
+    loop {
+        // Accept a complete page before charging another tick to its deadline.
+        if used >= RESPONSE_LEN {
+            break;
+        }
         ticks_left -= u32::from(tick.tick());
         if ticks_left == 0 {
-            return Outcome::NoVerifiedReply;
+            return WireProgress::NextFrame;
         }
         if reply == ExpectedReply::Page {
             match uart.poll_rx() {
@@ -148,8 +159,8 @@ fn exchange_wire(
     }
     // The receive cursor reaches the full length only after accepting the start marker.
     if frame.has_valid_response(page) {
-        Outcome::Verified
+        WireProgress::PageReady
     } else {
-        Outcome::NoVerifiedReply
+        WireProgress::NextFrame
     }
 }
