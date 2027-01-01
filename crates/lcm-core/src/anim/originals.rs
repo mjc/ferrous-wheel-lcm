@@ -90,9 +90,9 @@ impl RgbAccumulator {
 
     /// Blend one palette entry at the given strength, saturating each channel.
     #[inline(never)]
-    fn add_palette(&mut self, palette_index: u8, strength: u8) {
+    fn blend(self, palette_index: u8, strength: u8) -> Self {
         let Some(palette_rgb) = PAL.get(usize::from(palette_index)) else {
-            return;
+            return self;
         };
         let gain = gain_q8(strength);
         let mut channels = self.0.to_le_bytes();
@@ -100,15 +100,15 @@ impl RgbAccumulator {
             let scaled = (u32::from(component) * gain).to_le_bytes()[1];
             *channel = channel.saturating_add(scaled);
         }
-        self.0 = u32::from_le_bytes(channels);
+        Self(u32::from_le_bytes(channels))
     }
 }
 
 /// Render a pixel from one of the four original effects.
 #[inline(always)]
 pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensity: u8) -> [u8; 3] {
-    let mut accumulator = RgbAccumulator::background();
-    match effect {
+    let background = RgbAccumulator::background();
+    let color = match effect {
         super::Effect::Temper => {
             let distance = center_dist(pos);
             let local_phase = phase.wrapping_sub(distance.wrapping_mul(11 + (distance << 1)));
@@ -125,31 +125,32 @@ pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensit
             let palette_coordinate = saturate_u16_to_u8(palette_position);
             let palette_segment = palette_coordinate >> 6;
             let segment_fraction = (palette_coordinate & 63) << 2;
-            accumulator.add_palette(
-                palette_segment + 1,
-                scale_u8(heat_brightness, 255 - segment_fraction),
-            );
-            accumulator.add_palette(
-                (palette_segment + 2).min(4),
-                scale_u8(heat_brightness, segment_fraction),
-            );
-            accumulator.add_palette(
-                5,
-                scale_u8(
-                    squared_tent_falloff(
-                        i32::from(local_phase) - (174 - i32::from(distance) * 18),
-                        147,
+            background
+                .blend(
+                    palette_segment + 1,
+                    scale_u8(heat_brightness, 255 - segment_fraction),
+                )
+                .blend(
+                    (palette_segment + 2).min(4),
+                    scale_u8(heat_brightness, segment_fraction),
+                )
+                .blend(
+                    5,
+                    scale_u8(
+                        squared_tent_falloff(
+                            i32::from(local_phase) - (174 - i32::from(distance) * 18),
+                            147,
+                        ),
+                        163,
                     ),
-                    163,
-                ),
-            );
+                )
         }
         super::Effect::Interference => {
             let spatial_offset = i32::from(pos) * 36 - 162;
             let phase_value = i32::from(phase);
             let forward_phase = (spatial_offset - (phase_value << 1)).to_le_bytes()[0];
-            let offset_phase = (spatial_offset + (spatial_offset >> 3) + phase_value * 3 + 64)
-                .to_le_bytes()[0];
+            let offset_phase =
+                (spatial_offset + (spatial_offset >> 3) + phase_value * 3 + 64).to_le_bytes()[0];
             let forward_wave = tri_wave(forward_phase.wrapping_shl(1));
             let offset_wave = tri_wave(offset_phase.wrapping_shl(1));
             let signed_forward_wave = if forward_phase & 0x80 == 0 {
@@ -168,23 +169,27 @@ pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensit
                 21,
             );
             let wave_overlap = scale_u8(forward_wave, offset_wave);
-            accumulator.add_palette(if combined_wave < 0 { 6 } else { 7 }, lobe_strength);
-            accumulator.add_palette(
-                8,
-                scale_u8(square_intensity(square_intensity(wave_overlap)), 189),
-            );
+            background
+                .blend(if combined_wave < 0 { 6 } else { 7 }, lobe_strength)
+                .blend(
+                    8,
+                    scale_u8(square_intensity(square_intensity(wave_overlap)), 189),
+                )
         }
         super::Effect::EddyCurrent => {
             let phase_offset = pos.wrapping_mul(26);
-            let forward_current = square_intensity(
-                255 - scale_s4_position(phase.wrapping_sub(phase_offset), 31),
-            );
+            let forward_current =
+                square_intensity(255 - scale_s4_position(phase.wrapping_sub(phase_offset), 31));
             let reverse_current = square_intensity(
                 255 - scale_s4_position(phase.wrapping_add(phase_offset).wrapping_add(51), 31),
             );
-            accumulator.add_palette(9, forward_current);
-            accumulator.add_palette(10, reverse_current);
-            accumulator.add_palette(11, scale_s4_position(forward_current.min(reverse_current), 23));
+            background
+                .blend(9, forward_current)
+                .blend(10, reverse_current)
+                .blend(
+                    11,
+                    scale_s4_position(forward_current.min(reverse_current), 23),
+                )
         }
         super::Effect::Weld => {
             let arc_position = ((i32::from(phase) * 13) >> 4) - 24;
@@ -194,8 +199,9 @@ pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensit
                 square_intensity(255 - saturate_i32_to_u8(arc_distance << 2)),
                 ramp_s4_to_u8(arc_distance),
             );
-            accumulator.add_palette(12, trail_heat);
-            accumulator.add_palette(11, squared_tent_falloff(arc_distance, 159));
+            let mut accumulator = background
+                .blend(12, trail_heat)
+                .blend(11, squared_tent_falloff(arc_distance, 159));
             // Spark launch n is visible on phases 29+27n through 63+27n inclusive.
             // Windows overlap only their immediate neighbours.
             for launch_index in 0..7u8 {
@@ -211,16 +217,17 @@ pub(super) fn original_pixel(effect: super::Effect, pos: u8, phase: u8, intensit
                     };
                     let spark_fade = scale_u8(255 - spark_age * 7, 166);
                     let spark_distance = pixel_position - spark_position;
-                    accumulator.add_palette(
+                    accumulator = accumulator.blend(
                         2,
                         scale_u8(squared_tent_falloff(spark_distance, 212), spark_fade),
                     );
                 }
             }
+            accumulator
         }
         _ => return [0; 3],
-    }
-    scale_rgb(accumulator.0, intensity)
+    };
+    scale_rgb(color.0, intensity)
 }
 
 #[inline(always)]
