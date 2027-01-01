@@ -165,11 +165,9 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
 
     /// Drain up to [`MAX_DRAIN_POLLS`] stale RX bytes or errors and arm a request.
     pub fn begin(&mut self, port: &mut impl UartPort, request: R, now_ms: u8) {
-        let mut remaining = MAX_DRAIN_POLLS;
-        while remaining != 0 {
-            match port.poll_rx() {
-                RxByte::Empty => break,
-                RxByte::Byte(_) | RxByte::Error => remaining -= 1,
+        for _ in 0..MAX_DRAIN_POLLS {
+            if matches!(port.poll_rx(), RxByte::Empty) {
+                break;
             }
         }
         self.phase = Phase::Tx;
@@ -241,9 +239,7 @@ impl<K: Copy, R: UartRequest<Kind = K>> UartSession<K, R> {
 
     fn poll_rx_into(&mut self, port: &mut impl UartPort, rx_buf: &mut [u8]) -> Option<NonZeroU8> {
         let mut used_usize = usize::from(self.pos);
-        let mut budget = MAX_DRAIN_POLLS;
-        while budget != 0 {
-            budget -= 1;
+        for _ in 0..MAX_DRAIN_POLLS {
             let byte = match port.poll_rx() {
                 RxByte::Empty => break,
                 RxByte::Error => {

@@ -135,7 +135,11 @@ impl PollRequest {
     /// Poll result tag stored by the UART session.
     #[must_use]
     pub const fn kind(self) -> PollKind {
-        Exchange::from_poll(self).poll_kind()
+        match self {
+            Self::Telemetry(_) => PollKind::Telemetry,
+            Self::Imu => PollKind::Imu,
+            Self::Battery => PollKind::Battery,
+        }
     }
 
     /// Pre-sealed short request frame.
@@ -144,9 +148,11 @@ impl PollRequest {
         match self {
             #[cfg(feature = "pixel-stream")]
             Self::Telemetry(UniversalRequest::IdentifyRefloat) => &lcm_core::RGB_LCM_POLL_FRAME,
+            Self::Telemetry(UniversalRequest::VescValues) | Self::Battery => {
+                &VALUES_SETUP_SELECTIVE_REQUEST_FRAME
+            }
             Self::Telemetry(request) => request.frame(),
             Self::Imu => &COMM_GET_IMU_DATA_FRAME,
-            Self::Battery => &VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
         }
     }
 }
@@ -155,35 +161,10 @@ impl PollRequest {
 /// their frame but have different completion handlers.
 #[derive(Clone, Copy)]
 pub(crate) enum Exchange {
-    Telemetry(UniversalRequest),
-    Imu,
-    Battery,
+    Poll(PollRequest),
     SettingsReply,
     #[cfg(all(feature = "pixel-stream", target_os = "none"))]
     Pixels,
-}
-
-impl Exchange {
-    #[inline(always)]
-    const fn from_poll(poll: PollRequest) -> Self {
-        match poll {
-            PollRequest::Telemetry(req) => Self::Telemetry(req),
-            PollRequest::Imu => Self::Imu,
-            PollRequest::Battery => Self::Battery,
-        }
-    }
-
-    #[inline(always)]
-    const fn poll_kind(self) -> PollKind {
-        match self {
-            Self::Telemetry(_) => PollKind::Telemetry,
-            Self::Imu => PollKind::Imu,
-            Self::Battery => PollKind::Battery,
-            Self::SettingsReply => PollKind::SettingsReply,
-            #[cfg(all(feature = "pixel-stream", target_os = "none"))]
-            Self::Pixels => PollKind::Pixels,
-        }
-    }
 }
 
 impl crate::uart::UartRequest for Exchange {
@@ -191,11 +172,7 @@ impl crate::uart::UartRequest for Exchange {
 
     fn frame(self) -> Option<&'static [u8]> {
         match self {
-            Self::Telemetry(UniversalRequest::VescValues) | Self::Battery => {
-                Some(&VALUES_SETUP_SELECTIVE_REQUEST_FRAME)
-            }
-            Self::Telemetry(request) => Some(PollRequest::Telemetry(request).frame()),
-            Self::Imu => Some(PollRequest::Imu.frame()),
+            Self::Poll(request) => Some(request.frame()),
             Self::SettingsReply => None,
             #[cfg(all(feature = "pixel-stream", target_os = "none"))]
             Self::Pixels => Some(UniversalRequest::Refloat.frame()),
@@ -204,7 +181,12 @@ impl crate::uart::UartRequest for Exchange {
 
     #[cfg_attr(all(feature = "pixel-stream", target_os = "none"), inline(never))]
     fn kind(self) -> PollKind {
-        self.poll_kind()
+        match self {
+            Self::Poll(request) => request.kind(),
+            Self::SettingsReply => PollKind::SettingsReply,
+            #[cfg(all(feature = "pixel-stream", target_os = "none"))]
+            Self::Pixels => PollKind::Pixels,
+        }
     }
 }
 
@@ -378,7 +360,7 @@ impl App {
         {
             Exchange::SettingsReply
         } else {
-            Exchange::from_poll(self.next_poll_request())
+            Exchange::Poll(self.next_poll_request())
         }
     }
 
@@ -390,15 +372,13 @@ impl App {
     #[inline(never)]
     pub fn next_poll_request(&mut self) -> PollRequest {
         self.tick = self.tick.wrapping_add(1);
-        if self.tick.is_multiple_of(SLOW_SLOT_PERIOD) {
-            if (self.tick & SLOW_SLOT_PERIOD) != 0 && !self.telemetry.in_vesc_fallback() {
-                PollRequest::Battery
-            } else {
-                PollRequest::Imu
-            }
-        } else {
-            PollRequest::Telemetry(self.telemetry.request(self.menu.is_active()))
+        if !self.tick.is_multiple_of(SLOW_SLOT_PERIOD) {
+            return PollRequest::Telemetry(self.telemetry.request(self.menu.is_active()));
         }
+        if self.tick & SLOW_SLOT_PERIOD == 0 || self.telemetry.in_vesc_fallback() {
+            return PollRequest::Imu;
+        }
+        PollRequest::Battery
     }
 
     /// Ingest a completed UART reply (or `None` on timeout) for `kind` and

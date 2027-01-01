@@ -170,7 +170,7 @@ pub fn run_app() -> ! {
             if poll_div.tick_when(uart.is_idle()) {
                 let request = app.next_exchange(&mut frame);
                 #[cfg(feature = "imu-probe")]
-                if matches!(request, Exchange::Imu) {
+                if matches!(request, Exchange::Poll(crate::app::PollRequest::Imu)) {
                     pending = None;
                 }
                 uart.begin(&mut port, request, now_ms);

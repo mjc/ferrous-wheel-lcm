@@ -19,7 +19,7 @@ fn transport_preserves_each_poll_frame_and_reply_kind() {
         (PollRequest::Imu, PollKind::Imu),
         (PollRequest::Battery, PollKind::Battery),
     ] {
-        let exchange = Exchange::from_poll(poll);
+        let exchange = Exchange::Poll(poll);
         assert_eq!(exchange.frame(), Some(poll.frame()));
         assert_eq!(exchange.kind(), expected);
     }
@@ -28,8 +28,8 @@ fn transport_preserves_each_poll_frame_and_reply_kind() {
 #[test]
 fn selective_polls_share_bytes_but_keep_distinct_reply_tags() {
     use crate::uart::UartRequest;
-    let fallback = Exchange::from_poll(PollRequest::Telemetry(UniversalRequest::VescValues));
-    let battery = Exchange::from_poll(PollRequest::Battery);
+    let fallback = Exchange::Poll(PollRequest::Telemetry(UniversalRequest::VescValues));
+    let battery = Exchange::Poll(PollRequest::Battery);
     assert_eq!(
         fallback.frame(),
         Some(&VALUES_SETUP_SELECTIVE_REQUEST_FRAME[..])
