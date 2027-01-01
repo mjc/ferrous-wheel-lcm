@@ -1,6 +1,8 @@
 //! Debounced power button and parked shortcuts.
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroU8;
+
 #[cfg(not(target_os = "none"))]
 use crate::power::IDLE_TICK_MS;
 
@@ -34,9 +36,9 @@ pub struct ButtonSample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Button {
     timer_ms: u16,
-    state: ButtonState,
-    run: Option<ClickCount>,
     bounce: u8,
+    run: Option<ClickCount>,
+    state: ButtonState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,32 +48,50 @@ enum ButtonState {
     BootDisarmed,
 }
 
+/// Non-zero click count in `1..=MAX_CLICK_RUN`, niche-packed into 1 byte inside `Option`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-enum ClickCount {
-    One = 1,
-    Two = 2,
-    Three = 3,
-}
+struct ClickCount(NonZeroU8);
 
 impl ClickCount {
-    const fn next(self) -> Self {
-        match self {
-            Self::One => Self::Two,
-            Self::Two | Self::Three => Self::Three,
-        }
+    const ONE: Self = match NonZeroU8::new(1) {
+        Some(v) => Self(v),
+        #[expect(clippy::unreachable, reason = "1 is statically non-zero")]
+        None => unreachable!(),
+    };
+    const THREE: Self = match NonZeroU8::new(MAX_CLICK_RUN) {
+        Some(v) => Self(v),
+        #[expect(
+            clippy::unreachable,
+            reason = "MAX_CLICK_RUN (3) is statically non-zero"
+        )]
+        None => unreachable!(),
+    };
+
+    #[inline(always)]
+    const fn get(self) -> u8 {
+        self.0.get()
     }
 
-    const fn get(self) -> u8 {
-        match self {
-            Self::One => 1,
-            Self::Two => 2,
-            Self::Three => 3,
+    #[inline(always)]
+    const fn next_after(current: Option<Self>) -> Self {
+        let prev = match current {
+            Some(count) => count.get(),
+            None => 0,
+        };
+        let next = if prev >= MAX_CLICK_RUN {
+            MAX_CLICK_RUN
+        } else {
+            prev + 1
+        };
+        match NonZeroU8::new(next) {
+            Some(v) => Self(v),
+            None => Self::ONE,
         }
     }
 }
 
 const _: () = assert!(core::mem::size_of::<Button>() == 6);
+const _: () = assert!(core::mem::size_of::<Option<ClickCount>>() == 1);
 
 impl Default for Button {
     fn default() -> Self {
@@ -85,9 +105,9 @@ impl Button {
     pub const fn new() -> Self {
         Self {
             timer_ms: HOLD_MS,
-            state: ButtonState::BootDisarmed,
-            run: None,
             bounce: 0,
+            run: None,
+            state: ButtonState::BootDisarmed,
         }
     }
 
@@ -109,11 +129,11 @@ impl Button {
         };
         let action = if in_menu {
             ButtonAction::NextSetting
-        } else if run == ClickCount::Three {
+        } else if run == ClickCount::THREE {
             ButtonAction::OpenMenu
         } else if self.timer_ms < INTER_CLICK_MS {
             return None;
-        } else if run == ClickCount::One {
+        } else if run == ClickCount::ONE {
             ButtonAction::ToggleLights
         } else {
             ButtonAction::ToggleSound
@@ -155,29 +175,22 @@ impl Button {
             };
         }
         self.bounce = 0;
-        let prev_timer = self.timer_ms;
-        self.timer_ms = 0;
-        let click = match self.state {
-            ButtonState::Released => {
-                if prev_timer > INTER_CLICK_MS {
-                    self.run = None;
-                }
-                self.state = ButtonState::Pressed;
-                0
-            }
-            ButtonState::Pressed if prev_timer < HOLD_MS => {
-                let next = match self.run {
-                    Some(count) => count.next(),
-                    None => ClickCount::One,
-                };
-                self.run = Some(next);
-                self.state = ButtonState::Released;
-                next.get()
-            }
-            ButtonState::BootDisarmed | ButtonState::Pressed => {
+        let elapsed = core::mem::take(&mut self.timer_ms);
+        let click = if raw_pressed {
+            if elapsed > INTER_CLICK_MS {
                 self.run = None;
-                self.state = ButtonState::Released;
+            }
+            self.state = ButtonState::Pressed;
+            0
+        } else {
+            self.state = ButtonState::Released;
+            if elapsed >= HOLD_MS {
+                self.run = None;
                 0
+            } else {
+                let next = ClickCount::next_after(self.run);
+                self.run = Some(next);
+                next.get()
             }
         };
         ButtonSample {

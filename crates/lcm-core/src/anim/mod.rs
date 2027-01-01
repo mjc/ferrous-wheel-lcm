@@ -146,32 +146,19 @@ impl Effect {
     /// Return the phase increment for an original time-based effect.
     #[must_use]
     pub const fn original_speed(self) -> Option<u8> {
-        match self {
-            Self::Temper => Some(218),
-            Self::Interference => Some(146),
-            Self::EddyCurrent => Some(187),
-            Self::Weld => Some(175),
-            Self::Off
-            | Self::Solid
-            | Self::Battery
-            | Self::KnightRider
-            | Self::Fire
-            | Self::Rainbow
-            | Self::Breathe
-            | Self::Expand
-            | Self::Implode
-            | Self::Sparkle
-            | Self::Comet
-            | Self::Police
-            | Self::Wave
-            | Self::Classic
-            | Self::RainbowScan
-            | Self::RainbowMirror
-            | Self::RainbowBar
-            | Self::TheFuzz
-            | Self::Scroll120
-            | Self::ComplementaryWave
-            | Self::PersonalScan => None,
+        // Per-effect 16-bit phase increments for nominal 125 Hz ticks
+        // (`round(65536 / (125 * period_s))`):
+        // Temper 2.4s, Interference 3.6s, EddyCurrent 2.8s, Weld 3.0s.
+        const ORIGINAL_SPEED: [u8; 4] = [218, 146, 187, 175];
+        let idx = self.id().wrapping_sub(Self::Temper.id());
+        #[expect(
+            clippy::as_conversions,
+            reason = "const fn lacks usize::from in MSRV 1.89; idx is bounds-checked < 4"
+        )]
+        if idx < 4 {
+            Some(ORIGINAL_SPEED[idx as usize])
+        } else {
+            None
         }
     }
 

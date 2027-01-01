@@ -210,19 +210,26 @@ pub(crate) struct AdcReading {
 #[inline(never)]
 pub(crate) fn read_adc(adc: &Adc1, _idle: UartIdle<'_, crate::app::PollKind>) -> AdcReading {
     const CHANNELS: [AdcChannel; 3] = [
-        AdcChannel::Footpad1,
-        AdcChannel::Footpad2,
         AdcChannel::ChargeSense,
+        AdcChannel::Footpad2,
+        AdcChannel::Footpad1,
     ];
-    let [footpad1, footpad2, pd2_high] = CHANNELS.map(|ch| {
-        adc.read_raw(ch)
-            .is_some_and(|counts| counts >= FOOTPAD_THRESHOLD_COUNTS)
-    });
-    let footpads = match (footpad1, footpad2) {
-        (true, false) => FootpadState::Left,
-        (false, true) => FootpadState::Right,
-        (true, true) => FootpadState::Both,
-        (false, false) => FootpadState::None,
+    let mut bits: u8 = 0;
+    for ch in CHANNELS {
+        bits = (bits << 1)
+            | u8::from(
+                adc.read_raw(ch)
+                    .is_some_and(|counts| counts >= FOOTPAD_THRESHOLD_COUNTS),
+            );
+    }
+    let footpads = match bits & 3 {
+        1 => FootpadState::Left,
+        2 => FootpadState::Right,
+        3 => FootpadState::Both,
+        _ => FootpadState::None,
     };
-    AdcReading { footpads, pd2_high }
+    AdcReading {
+        footpads,
+        pd2_high: bits & 4 != 0,
+    }
 }

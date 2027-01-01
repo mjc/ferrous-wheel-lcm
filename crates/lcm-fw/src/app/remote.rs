@@ -137,16 +137,15 @@ impl App {
         denial: Option<SettingsStatus>,
         platform: &mut P,
     ) -> SettingsActionOutcome {
-        if action != SettingsAction::Get
-            && let Some(status) = denial
-        {
+        if action == SettingsAction::Get {
+            return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
+        }
+        if let Some(status) = denial {
             self.lighting.clear_previews();
             return SettingsActionOutcome::Immediate(status);
         }
         use lcm_core::prefs::Preferences;
-        if action != SettingsAction::Get {
-            self.idle.pause_for_config();
-        }
+        self.idle.pause_for_config();
         let p = &mut self.store.prefs;
         let changed = match action {
             SettingsAction::Get => return SettingsActionOutcome::Immediate(SettingsStatus::Ok),

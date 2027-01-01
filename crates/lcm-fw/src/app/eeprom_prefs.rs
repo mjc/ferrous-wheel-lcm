@@ -87,14 +87,19 @@ impl PrefsStore {
         platform: &mut impl Platform,
         raw: &mut [u8; PREFS_BYTES],
     ) {
-        for (record, next_first) in [(PRIMARY, false), (BACKUP, true)] {
+        self.primary_first = false;
+        loop {
+            let record = if self.primary_first { BACKUP } else { PRIMARY };
             if platform.read_eeprom_into(record, raw) && self.prefs.decode_into(raw) {
-                self.primary_first = next_first;
                 return;
             }
+            if self.primary_first {
+                self.primary_first = false;
+                self.prefs.reset_to_defaults(0);
+                return;
+            }
+            self.primary_first = true;
         }
-        self.primary_first = false;
-        self.prefs.reset_to_defaults(0);
     }
 
     #[cfg(test)]
