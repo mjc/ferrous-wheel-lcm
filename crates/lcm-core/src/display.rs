@@ -92,9 +92,10 @@ impl Headlight {
         }
     }
 
-    /// Wrap the bounded output of `slew_toward_i8` for internal fader updates.
+    /// Slewing stays between the endpoints and attenuation can only reduce magnitude.
     #[inline(always)]
-    pub(crate) const fn from_bounded_slew(value: i8) -> Self {
+    pub(crate) const fn from_fader(value: i8) -> Self {
+        debug_assert!(value.unsigned_abs() <= Percent::MAX.get());
         Self(value)
     }
 

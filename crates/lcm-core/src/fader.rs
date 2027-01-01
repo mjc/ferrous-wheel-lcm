@@ -140,11 +140,12 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
             self.phase = 0;
         }
         if mode == HeadlightMode::Off {
-            self.enable_att = self.enable_att.saturating_add(ENABLE_FADE_STEP);
-            if self.enable_att == u8::MAX {
+            if self.enable_att >= u8::MAX - ENABLE_FADE_STEP {
+                self.enable_att = u8::MAX;
                 self.current = Headlight::OFF;
                 return Headlight::OFF;
             }
+            self.enable_att += ENABLE_FADE_STEP;
             return self.scaled_output(u8::MAX - self.idle_att);
         }
 
@@ -153,11 +154,7 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
             self.enable_att = 0;
             let flash = tri_wave(self.phase.to_le_bytes()[1]);
             self.phase = self.phase.wrapping_add(SHUTDOWN_PHASE_STEP);
-            let sign = if self.current.signed_percent() < 0 {
-                -1
-            } else {
-                1
-            };
+            let sign = self.current.signed_percent();
             return directed(sign, scale_gain(Percent::MAX.get(), flash));
         }
 
@@ -185,12 +182,14 @@ impl<const STEP_RATE: u8> HeadlightFader<STEP_RATE> {
     fn slew_current(&mut self, target: Headlight) {
         let current = self.current.signed_percent();
         let target = target.signed_percent();
-        let target = if current != 0 && target != 0 && (current < 0) != (target < 0) {
+        // Only opposite, nonzero directions give a negative product. Widen
+        // first so even a full reversal (100 to -100) fits.
+        let target = if i16::from(current) * i16::from(target) < 0 {
             0
         } else {
             target
         };
-        self.current = Headlight::from_bounded_slew(slew_toward_i8(current, target, STEP_RATE));
+        self.current = Headlight::from_fader(slew_toward_i8(current, target, STEP_RATE));
     }
 
     fn scaled_output(&self, idle_gain: u8) -> Headlight {
@@ -213,11 +212,9 @@ const fn scale_gain(val: u8, gain: u8) -> u8 {
 
 #[inline(always)]
 fn directed(sign: i8, magnitude: u8) -> Headlight {
-    match Percent::try_new(magnitude) {
-        Some(percent) if sign < 0 => Headlight::reverse(percent),
-        Some(percent) => Headlight::forward(percent),
-        None => Headlight::forward(Percent::MAX),
-    }
+    // Each gain is at most unity, so a scaled percentage is still bounded.
+    let magnitude = magnitude.cast_signed();
+    Headlight::from_fader(if sign < 0 { -magnitude } else { magnitude })
 }
 
 /// Tracks Refloat brightness baselines and active overrides independently per channel.
@@ -305,6 +302,40 @@ mod tests {
     }
     fn brightness(value: u8) -> LcmBrightness {
         LcmBrightness::new(pct(value), pct(value), pct(value))
+    }
+
+    #[test]
+    fn attenuation_preserves_signed_percentage_bounds() {
+        for level in -100_i8..=100 {
+            for gain in 0..=u8::MAX {
+                let magnitude = scale_gain(level.unsigned_abs(), gain);
+                assert!(magnitude <= level.unsigned_abs());
+                let actual = directed(level, magnitude);
+                let percent = pct(magnitude);
+                let expected = if level < 0 {
+                    Headlight::reverse(percent)
+                } else {
+                    Headlight::forward(percent)
+                };
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn every_direction_change_slews_to_zero_first() {
+        for current in -100_i8..=100 {
+            for target in -100_i8..=100 {
+                let mut fader = HeadlightFader::<2>::new(Headlight::from_signed_clamped(current));
+                fader.slew_current(Headlight::from_signed_clamped(target));
+                let stop = (current < 0 && target > 0) || (current > 0 && target < 0);
+                let goal = if stop { 0 } else { target };
+                assert_eq!(
+                    fader.current().signed_percent(),
+                    slew_toward_i8(current, goal, 2)
+                );
+            }
+        }
     }
 
     #[test]
