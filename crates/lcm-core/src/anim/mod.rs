@@ -73,121 +73,60 @@ impl Effect {
     /// Number of stable effect identifiers (21 legacy IDs + 4 originals).
     pub const COUNT: u8 = 25;
 
-    /// Effect-ID mask for animations affected by a hue preview.
-    pub const HUE_PREVIEW_MASK: u32 = {
+    // Compile the named effects into a constant membership test on Cortex-M0.
+    const fn mask(mut effects: &[Self]) -> u32 {
+        const { assert!(Self::COUNT <= 32) }
         let mut mask = 0;
-        let mut id = 0;
-        while id < Self::COUNT {
-            if let Some(effect) = Self::from_wire_id(id)
-                && effect.accepts_hue_preview()
-            {
-                mask |= 1u32 << id;
-            }
-            id += 1;
+        while let [effect, rest @ ..] = effects {
+            mask |= 1 << effect.id();
+            effects = rest;
         }
         mask
-    };
+    }
 
-    /// Legacy wire IDs retired from pad/menu cycling while remaining valid in
-    /// saved preferences (`KnightRider`, `Rainbow`, `Implode`, `Police`,
-    /// `RainbowScan`, `RainbowMirror`, `Scroll120`, `ComplementaryWave`).
-    const HIDDEN_LEGACY_MASK: u32 =
-        (1 << 3) | (1 << 5) | (1 << 8) | (1 << 11) | (1 << 14) | (1 << 15) | (1 << 18) | (1 << 19);
+    const HIDDEN_LEGACY_MASK: u32 = Self::mask(&[
+        Self::KnightRider,
+        Self::Rainbow,
+        Self::Implode,
+        Self::Police,
+        Self::RainbowScan,
+        Self::RainbowMirror,
+        Self::Scroll120,
+        Self::ComplementaryWave,
+    ]);
+
+    /// Effect-ID mask for animations affected by a hue preview.
+    pub const HUE_PREVIEW_MASK: u32 = Self::mask(&[
+        Self::Solid,
+        Self::KnightRider,
+        Self::Breathe,
+        Self::Expand,
+        Self::Implode,
+        Self::Sparkle,
+        Self::Comet,
+        Self::Wave,
+        Self::Classic,
+        Self::RainbowScan,
+        Self::ComplementaryWave,
+        Self::PersonalScan,
+    ]);
 
     /// Return whether this legacy effect is retained for saved settings but hidden from cycling.
     #[must_use]
     pub const fn is_hidden_legacy(self) -> bool {
-        match self {
-            Self::KnightRider
-            | Self::Rainbow
-            | Self::Implode
-            | Self::Police
-            | Self::RainbowScan
-            | Self::RainbowMirror
-            | Self::Scroll120
-            | Self::ComplementaryWave => true,
-            Self::Off
-            | Self::Solid
-            | Self::Battery
-            | Self::Fire
-            | Self::Breathe
-            | Self::Expand
-            | Self::Sparkle
-            | Self::Comet
-            | Self::Wave
-            | Self::Classic
-            | Self::RainbowBar
-            | Self::TheFuzz
-            | Self::PersonalScan
-            | Self::Temper
-            | Self::Interference
-            | Self::EddyCurrent
-            | Self::Weld => false,
-        }
+        Self::HIDDEN_LEGACY_MASK & (1 << self.id()) != 0
     }
 
     /// Return whether this effect uses the rider's personal hue.
     #[must_use]
     pub const fn uses_personal_hue(self) -> bool {
-        match self {
-            Self::PersonalScan => true,
-            Self::Off
-            | Self::Solid
-            | Self::Battery
-            | Self::KnightRider
-            | Self::Fire
-            | Self::Rainbow
-            | Self::Breathe
-            | Self::Expand
-            | Self::Implode
-            | Self::Sparkle
-            | Self::Comet
-            | Self::Police
-            | Self::Wave
-            | Self::Classic
-            | Self::RainbowScan
-            | Self::RainbowMirror
-            | Self::RainbowBar
-            | Self::TheFuzz
-            | Self::Scroll120
-            | Self::ComplementaryWave
-            | Self::Temper
-            | Self::Interference
-            | Self::EddyCurrent
-            | Self::Weld => false,
-        }
+        (Self::HUE_PREVIEW_MASK >> self.id()) & 1 != 0
     }
 
     /// Return whether a hue preview affects this effect's rendered colors.
     #[must_use]
     pub const fn accepts_hue_preview(self) -> bool {
-        match self {
-            Self::Solid
-            | Self::KnightRider
-            | Self::Breathe
-            | Self::Expand
-            | Self::Implode
-            | Self::Sparkle
-            | Self::Comet
-            | Self::Wave
-            | Self::Classic
-            | Self::RainbowScan
-            | Self::ComplementaryWave
-            | Self::PersonalScan => true,
-            Self::Off
-            | Self::Battery
-            | Self::Fire
-            | Self::Rainbow
-            | Self::Police
-            | Self::RainbowMirror
-            | Self::RainbowBar
-            | Self::TheFuzz
-            | Self::Scroll120
-            | Self::Temper
-            | Self::Interference
-            | Self::EddyCurrent
-            | Self::Weld => false,
-        }
+        self.uses_personal_hue()
     }
 
     /// Return the phase increment for an original time-based effect.

@@ -186,7 +186,7 @@ impl Lighting {
                 };
                 let mut selected = input.prefs.animation(slot);
                 if self.preview_hue.is_some() {
-                    if (Effect::HUE_PREVIEW_MASK >> selected.id()) & 1 == 0 {
+                    if !selected.uses_personal_hue() {
                         selected = Effect::Solid;
                     }
                 } else {

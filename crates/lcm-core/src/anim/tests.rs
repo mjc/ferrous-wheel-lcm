@@ -23,6 +23,23 @@ fn hsv_matches_all_six_regions_at_every_value() {
 }
 
 #[test]
+fn personal_hue_matches_the_rendered_colors() {
+    for id in 0..Effect::COUNT {
+        let effect = Effect::from_wire_id(id).unwrap();
+        let mut red = Animator::new();
+        let mut green = Animator::new();
+        let mut a = [[0; 3]; BAR_PIXELS];
+        let mut b = a;
+        let changes_color = (0..=u8::MAX).any(|_| {
+            red.render_effect(effect, 0, 255, &mut a);
+            green.render_effect(effect, 86, 255, &mut b);
+            a != b
+        });
+        assert_eq!(effect.uses_personal_hue(), changes_color, "{effect:?}");
+    }
+}
+
+#[test]
 fn every_effect_renders_and_advances_phase() {
     assert_eq!(Effect::COUNT, 25);
     let mut animator = Animator::new();
