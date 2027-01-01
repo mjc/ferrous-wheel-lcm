@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Boot animation duration (`4,000 ms`, Surfdado/ALCM parity).
-const BOOT_ANIM_MS: u16 = 4_000;
+pub(super) const BOOT_ANIM_MS: u16 = 4_000;
 const LOCK_BREATHE_INTENSITY: u8 = 96;
 /// Minimum red intensity for `CriticalBattery` pulse so 0% never goes black.
 const CRITICAL_MIN_INTENSITY: u8 = 64;
@@ -36,6 +36,28 @@ enum BaseScene {
 }
 
 impl Lighting {
+    fn charging_bar(&self, input: &LightingInput<'_>, status_intensity: u8) -> Option<Span> {
+        let intensity = status_intensity.max(128);
+        if input.charge_state == ChargeState::Full {
+            return Span::solid([
+                scale_u8(50, intensity),
+                scale_u8(150, intensity),
+                scale_u8(50, intensity),
+            ]);
+        }
+        let pulse = pulse_half(intensity, input.phase);
+        // An unknown charge level must not appear as a low battery.
+        let Some(soc) = self.battery.percent() else {
+            return Span::bar(1, [pulse; 3]);
+        };
+        let color = match soc.get() {
+            ..20 => [pulse, 0, 0],
+            20..50 => [pulse, pulse >> 1, 0],
+            _ => [0, pulse, 0],
+        };
+        Span::bar(ceil_div_by_10(soc.get()).max(1), color)
+    }
+
     #[inline(always)]
     pub(super) fn render_base_or_advance(
         &mut self,
@@ -47,10 +69,7 @@ impl Lighting {
     ) -> Option<Span> {
         let status_intensity = style.intensity;
         let overlay_active = style.overlay.is_some();
-        let riding = match t.motion {
-            Motion::Riding { .. } => true,
-            Motion::Parked { .. } => false,
-        };
+        let riding = matches!(t.motion, Motion::Riding { .. });
         let locked = is_disabled_refloat(t);
         let flywheel = t.is_flywheel();
         if riding
@@ -67,59 +86,36 @@ impl Lighting {
             || input.active_slot.is_some()
             || input.charge_state != ChargeState::None
         {
-            self.boot_ms_elapsed = BOOT_ANIM_MS;
+            self.boot_ms_remaining = 0;
         }
-        let boot_active = self.boot_ms_elapsed < BOOT_ANIM_MS && input.flag(LIGHT_SAFE);
+        // An overlay ends boot, but the covered animation still advances this frame.
+        let boot_active = self.boot_ms_remaining != 0;
         if overlay_active {
-            self.boot_ms_elapsed = BOOT_ANIM_MS;
+            self.boot_ms_remaining = 0;
         }
 
         if input.charge_state != ChargeState::None && !has_preview {
             if overlay_active {
                 return None;
             }
-            let intensity = status_intensity.max(128);
-            return if input.charge_state == ChargeState::Full {
-                Span::solid([
-                    scale_u8(50, intensity),
-                    scale_u8(150, intensity),
-                    scale_u8(50, intensity),
-                ])
-            } else {
-                let pulse = pulse_half(intensity, input.phase);
-                let (count, rgb) = match self.battery.percent() {
-                    Some(pct) => {
-                        let bounded = pct.get();
-                        let rgb = if bounded < 20 {
-                            [pulse, 0, 0]
-                        } else if bounded < 50 {
-                            [pulse, pulse >> 1, 0]
-                        } else {
-                            [0, pulse, 0]
-                        };
-                        (ceil_div_by_10(bounded).max(1), rgb)
-                    }
-                    // Unknown SoC (e.g. out-of-range VESC battery_level) must not fake <20% red.
-                    None => (1, [pulse, pulse, pulse]),
-                };
-                Span::bar(count, rgb)
-            };
+            return self.charging_bar(input, status_intensity);
         }
         if flywheel {
-            if !overlay_active {
-                #[cfg(not(target_os = "none"))]
-                if advance_after {
-                    self.animator
-                        .render_flywheel(status_intensity.max(64), &mut self.pixels);
-                    return None;
-                }
-                let _ = advance_after;
-                self.animator.render_flywheel_paced(
-                    status_intensity.max(64),
-                    input.flag(LIGHT_ADVANCE_ANIM),
-                    &mut self.pixels,
-                );
+            if overlay_active {
+                return None;
             }
+            #[cfg(not(target_os = "none"))]
+            if advance_after {
+                self.animator
+                    .render_flywheel(status_intensity.max(64), &mut self.pixels);
+                return None;
+            }
+            let _ = advance_after;
+            self.animator.render_flywheel_paced(
+                status_intensity.max(64),
+                input.flag(LIGHT_ADVANCE_ANIM),
+                &mut self.pixels,
+            );
             return None;
         }
 
@@ -127,19 +123,20 @@ impl Lighting {
             && let Some(duty) =
                 Display::high_duty_override(t.motion, Some(input.prefs.duty_alert_pct))
         {
-            if !overlay_active {
-                Display::paint_duty_bar(
-                    duty,
-                    input.prefs.duty_alert_pct,
-                    status_intensity,
-                    &mut self.pixels,
-                );
+            if overlay_active {
+                return None;
             }
+            Display::paint_duty_bar(
+                duty,
+                input.prefs.duty_alert_pct,
+                status_intensity,
+                &mut self.pixels,
+            );
             return None;
         }
         let hue = self.preview_hue.unwrap_or(input.prefs.personal_color_hue);
         if self.battery.alert() == BatteryAlert::Critical {
-            self.boot_ms_elapsed = BOOT_ANIM_MS;
+            self.boot_ms_remaining = 0;
             if overlay_active {
                 return None;
             }
@@ -155,7 +152,7 @@ impl Lighting {
             };
         }
         let base = if locked {
-            self.boot_ms_elapsed = BOOT_ANIM_MS;
+            self.boot_ms_remaining = 0;
             BaseScene::Animation {
                 effect: Effect::Breathe,
                 hue: 0,
@@ -165,19 +162,17 @@ impl Lighting {
         } else if !t.pads.is_clear()
             && let Some(scale) = Display::footpad_fade_scale(t.motion, t.erpm)
         {
-            self.boot_ms_elapsed = BOOT_ANIM_MS;
+            self.boot_ms_remaining = 0;
             BaseScene::Pads(scale)
         } else if !has_preview && !input.prefs.enable_status_leds() {
-            self.boot_ms_elapsed = BOOT_ANIM_MS;
+            self.boot_ms_remaining = 0;
             BaseScene::Fade
         } else {
             let effect = if let Some(preview) = self.preview_effect {
-                self.boot_ms_elapsed = BOOT_ANIM_MS;
+                self.boot_ms_remaining = 0;
                 preview
             } else {
-                if boot_active {
-                    self.boot_ms_elapsed = self.boot_ms_elapsed.saturating_add(input.dt_ms);
-                }
+                self.boot_ms_remaining = self.boot_ms_remaining.saturating_sub(input.dt_ms);
                 let slot = if input.mode == IdleMode::Dozing {
                     AnimSlot::Doze
                 } else if input.mode >= IdleMode::ShuttingDown {

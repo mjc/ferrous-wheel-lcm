@@ -107,7 +107,7 @@ impl Span {
 /// brightness arbitration, board-agnostic VESC SoC, timers, and pixel buffer.
 #[repr(C)]
 pub(super) struct Lighting {
-    boot_ms_elapsed: u16,
+    boot_ms_remaining: u16,
     toggle_flash_ms: u16,
     low_batt_timer_ms: u16,
     battery_polls_left: u8,
@@ -137,7 +137,7 @@ impl Lighting {
             battery: BatterySoc::UNKNOWN,
             #[cfg(feature = "mercury")]
             mercury: mercury::Mercury::default(),
-            boot_ms_elapsed: 0,
+            boot_ms_remaining: bar::BOOT_ANIM_MS,
             toggle_flash_ms: 0,
             low_batt_timer_ms: 0,
             battery_polls_left: 0,

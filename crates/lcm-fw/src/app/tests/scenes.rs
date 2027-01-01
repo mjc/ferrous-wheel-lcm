@@ -56,8 +56,17 @@ fn boot_animation_is_one_shot_and_does_not_repeat_at_tick_257() {
     assert_eq!(app.tick, 1);
     assert_eq!(p.pixels, boot_pixels);
 
-    // Advance past 4,000 ms boot duration + ~750 ms fade-to-black.
-    for _ in 2..=95 {
+    // The 53rd frame starts at 3,952 ms. Only the next frame should fade.
+    for _ in 2..=53 {
+        step_continue(&mut app, &mut p);
+    }
+    assert_eq!(p.pixels, boot_pixels);
+    step_continue(&mut app, &mut p);
+    let mut first_fade = boot_pixels;
+    lcm_core::anim::decay_pixels(&mut first_fade);
+    assert_eq!(p.pixels, first_fade);
+
+    for _ in 55..=95 {
         step_continue(&mut app, &mut p);
     }
     assert_eq!(p.pixels, [[0; 3]; BAR_PIXELS]);
