@@ -45,6 +45,7 @@ Rectangle {
     readonly property int appPageCount: 112
     readonly property int appPageSizeBytes: 128
     readonly property int updateStatusReplyLength: 12
+    readonly property int helloReplyLength: 18
     readonly property int appSlotSizeBytes: 14336
     readonly property int appManifestOffsetBytes: 14208
     readonly property int appBaseAddress: 0x08000800
@@ -217,14 +218,14 @@ Rectangle {
     }
     function settingsStatusError(code) {
         switch (code) {
-        case 1: return "Not saved: board is moving."
-        case 2: return "Not saved: telemetry is stale."
-        case 3: return "Not saved: board is locked."
-        case 4: return "Not saved: footpad active."
-        case 5: return "Not saved: local menu is open."
-        case 6: return "Not saved: fault active."
-        case 7: return "Not saved: invalid value."
-        case 8: return "Changes won’t survive a restart. Try again."
+        case settingsStatusCode.notStationary: return "Not saved: board is moving."
+        case settingsStatusCode.staleTelemetry: return "Not saved: telemetry is stale."
+        case settingsStatusCode.locked: return "Not saved: board is locked."
+        case settingsStatusCode.padsActive: return "Not saved: footpad active."
+        case settingsStatusCode.menuActive: return "Not saved: local menu is open."
+        case settingsStatusCode.faultActive: return "Not saved: fault active."
+        case settingsStatusCode.invalidValue: return "Not saved: invalid value."
+        case settingsStatusCode.saveFailed: return "Changes won’t survive a restart. Try again."
         default: return "Not saved."
         }
     }
@@ -782,7 +783,7 @@ Rectangle {
         }
     }
     function helloReply(b, now) {
-        if (b.length !== 18 || b[1] !== uartStatusCode.ready || b[8] > frameKindCode.loader
+        if (b.length !== helloReplyLength || b[1] !== uartStatusCode.ready || b[8] > frameKindCode.loader
                 || b[9] > embeddedInfoCode.available || b[14] > settingsReplyCode.invalidValue
                 || b[17] > settingsStatusCode.saveFailed) {
             resetLink()

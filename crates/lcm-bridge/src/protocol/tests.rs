@@ -159,6 +159,7 @@ fn ui_wire_constants_match_rust_protocol() {
     assert_qml_property("appManifestOffsetBytes", layout::APP_BODY_SIZE);
     assert_qml_property("appBaseAddress", format_args!("0x{:08x}", layout::APP_BASE));
     assert_qml_property("updateStatusReplyLength", UPDATE_STATUS_REPLY_LEN);
+    assert_qml_property("helloReplyLength", HELLO_LEN);
     assert_qml_property("settingsReplyLength", SETTINGS_ACK_LEN);
     assert_qml_property("settingsPollReplyLength", SETTINGS_POLL_LEN);
     assert_qml_property("embeddedInfoReplyLength", EMBEDDED_INFO_LEN);
