@@ -156,7 +156,7 @@ fn enum_wire_codes_match_protocol() {
 }
 
 #[test]
-fn qml_command_and_layout_constants_match_rust_protocol() {
+fn qml_source_contract_command_and_layout_constants_match_rust_protocol() {
     for (name, value) in [
         ("none", UiUpdateError::None.id()),
         ("firmwareFailed", UiUpdateError::FirmwareFailed.id()),
@@ -236,7 +236,7 @@ fn qml_command_and_layout_constants_match_rust_protocol() {
 }
 
 #[test]
-fn qml_status_codes_match_rust_protocol() {
+fn qml_source_contract_status_codes_match_rust_protocol() {
     for (name, value) in [
         ("notStarted", u8::from(UartStatus::NotStarted)),
         ("ready", u8::from(UartStatus::Ready)),
@@ -325,7 +325,7 @@ fn ui_reply_codes_match_rust_protocol() {
 }
 
 #[test]
-fn qml_settings_protocol_constants_match_rust() {
+fn qml_source_contract_settings_protocol_constants_match_rust() {
     use lcm_protocol::settings::{self, SettingsOp};
 
     for (name, value) in [
@@ -398,7 +398,7 @@ fn qml_settings_protocol_constants_match_rust() {
 }
 
 #[test]
-fn qml_request_offsets_and_header_lengths_match_rust() {
+fn qml_source_contract_request_offsets_and_header_lengths_match_rust() {
     assert_qml_property("uiIntentHeaderLength", UI_INTENT_ACK_LEN);
     assert_qml_property("uiPageHeaderLength", UI_PREFIX_LEN);
     for (request_name, expected) in [
@@ -445,7 +445,7 @@ fn qml_request_offsets_and_header_lengths_match_rust() {
 }
 
 #[test]
-fn qml_hello_offsets_find_encoded_reply_fields() {
+fn qml_source_offsets_select_expected_hello_reply_bytes() {
     let hello = HelloSnapshot {
         uart_status: UartStatus::Ready,
         rx_frames: 0x4433_2211,
@@ -489,7 +489,7 @@ fn qml_hello_offsets_find_encoded_reply_fields() {
 }
 
 #[test]
-fn qml_ui_offsets_find_encoded_snapshot_fields() {
+fn qml_source_offsets_select_expected_ui_snapshot_bytes() {
     use lcm_protocol::settings::{SettingsSnapshot, SettingsSnapshotFields, SettingsStatus};
 
     let cached = SettingsSnapshot::from_trusted_parts(SettingsSnapshotFields {
@@ -571,7 +571,7 @@ fn qml_ui_offsets_find_encoded_snapshot_fields() {
 }
 
 #[test]
-fn qml_legacy_reply_codes_match_rust_protocol() {
+fn qml_source_contract_legacy_reply_codes_match_rust_protocol() {
     for (name, value) in [
         ("armed", UPDATE_ARM_STARTED),
         ("alreadyActive", UPDATE_ARM_ALREADY_ACTIVE),
@@ -775,7 +775,7 @@ fn ui_settings_are_serialized_in_bridge_and_session_open_cancels_them() {
 }
 
 #[test]
-fn qml_delegates_update_and_settings_transitions_to_the_session_command() {
+fn qml_source_contract_keeps_update_and_settings_intents_on_session_command() {
     assert!(UI_QML.contains("sendUiIntent(uiIntent.beginImage"));
     assert!(UI_QML.contains("settingsIntent(uiSettingsKind.commit"));
     assert!(UI_QML.contains("settingsIntent(uiSettingsKind.preview"));
@@ -789,10 +789,10 @@ fn qml_delegates_update_and_settings_transitions_to_the_session_command() {
 }
 
 #[test]
-fn qml_ui_packet_shapes_are_decoded_and_replied_to_by_handle_command() {
+fn ui_session_packet_shapes_are_decoded_and_replied_to_by_handle_command() {
     fn command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8; MAX_REPLY_LEN]) -> usize {
         handle_command(state, packet, reply)
-            .unwrap_or_else(|| panic!("QML packet was not decoded: {packet:?}"))
+            .unwrap_or_else(|| panic!("UI-session packet was not decoded: {packet:?}"))
     }
 
     fn intent(
@@ -820,13 +820,8 @@ fn qml_ui_packet_shapes_are_decoded_and_replied_to_by_handle_command() {
         reply[2]
     }
 
-    // These shapes mirror QML's send, sendUiIntent, sendPage and tick
-    // constructors. Every reply is produced by this bridge's actual parser.
-    assert!(UI_QML.contains("var packet = new Uint8Array(uiIntentHeaderLength + args.length)"));
-    assert!(UI_QML.contains("packet.set(args, uiRequestOffset.intentPayload)"));
-    assert!(UI_QML.contains("packet[uiRequestOffset.page] = page"));
-    assert!(UI_QML.contains("packet.set(image.subarray("));
-
+    // The packets below are built independently and exercise the Rust parser.
+    // They do not execute or prove QML's JavaScript packet constructors.
     let mut state = BridgeState::new();
     let mut reply = [0; MAX_REPLY_LEN];
     assert_eq!(
@@ -883,21 +878,41 @@ fn qml_ui_packet_shapes_are_decoded_and_replied_to_by_handle_command() {
         UI_STATUS_OK
     );
 
-    // Remaining QML intents are parsed even when state preconditions fail.
-    // The ACK preserves the request ID for QML correlation.
+    // Remaining protocol intents are parsed even when state preconditions fail.
+    // The ACK preserves the request ID used by a QML caller for correlation.
     let mut fresh = BridgeState::new();
     assert_eq!(
         command(&mut fresh, &[CMD_UI_SESSION, UI_OPEN], &mut reply),
         UI_PREFIX_LEN
     );
     let fresh_token = SessionToken::from_raw(u16::from_le_bytes([reply[3], reply[4]]));
-    for (request_id, kind, args) in [
-        (8, UI_ARM_EMBEDDED, &[][..]),
-        (9, UI_RETRY_RECOVERY, &[][..]),
-    ] {
-        let status = intent(&mut fresh, fresh_token, request_id, kind, args, &mut reply);
-        assert!(status <= UI_STATUS_IGNORED);
-    }
+    let arm_status = intent(
+        &mut fresh,
+        fresh_token,
+        8,
+        UI_ARM_EMBEDDED,
+        &[],
+        &mut reply,
+    );
+    assert_eq!(
+        arm_status,
+        if crate::embedded::EMBEDDED_APP.is_some() {
+            UI_STATUS_OK
+        } else {
+            UI_STATUS_INVALID
+        }
+    );
+    assert_eq!(
+        intent(
+            &mut fresh,
+            fresh_token,
+            9,
+            UI_RETRY_RECOVERY,
+            &[],
+            &mut reply,
+        ),
+        UI_STATUS_STATE
+    );
 }
 
 #[test]
@@ -1001,7 +1016,7 @@ fn abandoned_legacy_loading_upload_expires_before_reopened_ui_settings() {
 }
 
 #[test]
-fn qml_drift_assertions_reject_numeric_prefixes() {
+fn qml_source_contract_assertions_reject_numeric_prefixes() {
     let qml =
         "readonly property int appPageCount: 1120\nreadonly property var cmd: ({ status: 12 })";
     assert!(
