@@ -96,6 +96,7 @@ pub type PowerButton = ActiveLow<Input<GPIOC_BASE, 3>>;
 
 /// PA2 is low but VDD may persist. Reject bounce on both edges of PC3
 /// before requesting a warm reset (the shim reasserts PA2 on that path).
+#[inline(always)]
 pub fn wait_for_wake(tick: &MillisecondTick) -> ! {
     const STABLE_MS: u32 = 50;
     // Edge 0 requires release, edge 1 requires a new press. Keep the

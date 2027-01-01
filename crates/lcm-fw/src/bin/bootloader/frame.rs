@@ -4,7 +4,7 @@ use lcm_protocol::update::RESPONSE_LEN;
 
 const DATA_OFFSET: usize = 13;
 
-/// `buf[1..5]` is at offset 4, `buf[5..9]` is at offset 8, `buf[9..13]` (`rawver`)
+/// `buf[1..5]` is at offset 4, `buf[5..9]` is at offset 8, `buf[9..13]` (`echoed_version`)
 /// is at offset 12, and `buf[13..141]` (`data`) is at offset 16, so all header words
 /// and page data are 4-byte aligned on Cortex-M0 (eliminating `__aeabi_uread4`).
 #[repr(C, align(4))]
@@ -85,7 +85,7 @@ impl RxFrame {
     }
 
     #[inline(always)]
-    pub(super) fn rawver(&self) -> u32 {
+    pub(super) fn echoed_version(&self) -> u32 {
         self.read_word::<12>()
     }
 
@@ -107,21 +107,16 @@ impl RxFrame {
 #[inline(always)]
 pub(super) fn init_work_ff(slot: &mut core::mem::MaybeUninit<WorkBuf>) -> &mut WorkBuf {
     let ptr = slot.as_mut_ptr().cast::<u32>();
-    let mut i = 0usize;
-    loop {
-        #[expect(
-            unsafe_code,
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "volatile word init avoids __aeabi_memset*"
-        )]
-        // SAFETY: `WorkBuf` is 4-byte aligned plain-byte storage of `WORK_WORDS * 4` bytes;
-        // volatile word stores initialize every byte to `0xff` without linking `__aeabi_memset*`.
-        unsafe {
-            ptr.add(i).write_volatile(u32::MAX)
-        };
-        i += 1;
-        if i == WORK_WORDS {
-            break;
+    #[expect(
+        unsafe_code,
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "volatile word init avoids __aeabi_memset*"
+    )]
+    // SAFETY: `WorkBuf` is 4-byte aligned plain-byte storage of `WORK_WORDS * 4` bytes;
+    // volatile word stores initialize every byte to `0xff` without linking `__aeabi_memset*`.
+    unsafe {
+        for word in 0..WORK_WORDS {
+            ptr.add(word).write_volatile(u32::MAX);
         }
     }
     #[expect(unsafe_code, reason = "all bytes of WorkBuf initialized above")]

@@ -3,17 +3,14 @@ use super::{
     ResetFlags, button,
     frame::{WorkBuf, init_work_ff},
     led, manifest,
-    transport::{ExchangeOutcome, exchange},
+    transport::{Request, exchange},
 };
 use hk32f030m::hal::{
     flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
     time::MillisecondTick,
     usart::Uart1Ready,
 };
-use lcm_protocol::update::{
-    APP_WRITABLE_MASK, BOOTLOADER_WRPR_MASK, BodyPage, DONE_PAGE_INDEX, MANIFEST_PAGE_INDEX,
-    PageIndex,
-};
+use lcm_protocol::update::{BOOTLOADER_WRPR_MASK, BodyPage, PageIndex};
 
 const MAINTENANCE_POLLS: u32 = 600;
 const RECOVERY_POLLS: u32 = 20;
@@ -24,15 +21,45 @@ mod ramcode {
 }
 
 #[inline(never)]
-fn replace_page(ramcode: &RamcodeReady, page: PageIndex, data: &FlashPage) -> bool {
+fn program_page(ramcode: &RamcodeReady, page: PageIndex, data: &FlashPage) -> Option<()> {
     #[expect(unsafe_code, reason = "invoke .ramcode page writer with IRQs disabled")]
     // SAFETY: `PageIndex` maps only to application pages; RAMcode is resident
     // and interrupts remain masked throughout the bootloader.
-    match unsafe {
+    let outcome = unsafe {
         ramcode::program_and_verify_main_page(ramcode, page.flash_page(), data.as_halfwords())
-    } {
-        FlashProgramResult::Ok => true,
-        FlashProgramResult::RefusedBeforeErase | FlashProgramResult::FailedAfterErase => false,
+    };
+    (outcome == FlashProgramResult::Ok).then_some(())
+}
+
+// Consuming this state drops the only bootable entry before touching flash.
+struct BeforeErase(Option<manifest::BootableApp>);
+
+impl BeforeErase {
+    fn boot(self) -> Option<manifest::VerifiedEntry> {
+        self.0.map(|app| app.entry)
+    }
+
+    fn invalidate<'a>(
+        self,
+        ramcode: &'a RamcodeReady,
+        erased: &FlashPage,
+    ) -> Option<InvalidatedFlash<'a>> {
+        program_page(ramcode, PageIndex::MANIFEST, erased)?;
+        Some(InvalidatedFlash(ramcode))
+    }
+}
+
+struct InvalidatedFlash<'a>(&'a RamcodeReady);
+
+impl InvalidatedFlash<'_> {
+    fn write_body(&self, page: BodyPage, data: &FlashPage) -> Option<()> {
+        program_page(self.0, page.as_page_index(), data)
+    }
+
+    fn commit(self, header: &FlashPage) -> Option<manifest::BootableApp> {
+        let verified = manifest::verify(header)?;
+        program_page(self.0, PageIndex::MANIFEST, header)?;
+        Some(verified)
     }
 }
 
@@ -42,31 +69,34 @@ pub(super) fn maintenance(
     tick: &MillisecondTick,
     reset_flags: ResetFlags,
 ) -> Option<manifest::VerifiedEntry> {
-    let mut poll_budget = if !reset_flags.is_cold_boot() {
-        RECOVERY_POLLS
-    } else {
+    let mut poll_budget = if reset_flags.is_cold_boot() {
         0
+    } else {
+        RECOVERY_POLLS
     };
     if button::recovery_requested(tick) {
         led(true);
         button::wait_for_release(tick);
         poll_budget = MAINTENANCE_POLLS;
     }
-    let installed = manifest::installed();
-    let initial = installed.as_ref().map(|app| app.entry);
-    // Only refuse to boot (and power off on recovery timeout) when flash holds NO valid app.
-    // On an IWDG reset with a valid app, offer a brief recovery window so an armed bridge can
-    // recover a crash-looping app, then boot the valid app instead of dropping PA2.
+    let fallback = BeforeErase(manifest::installed());
+    let current_version = fallback.0.as_ref().map(|app| app.version);
+    // WRPR is active low. The bootloader occupies the contiguous low bits,
+    // so any larger bitmap protects at least one app page. After this guard
+    // only Slot A can still be protected.
     const {
-        assert!(APP_WRITABLE_MASK == !0x0f);
+        assert!(BOOTLOADER_WRPR_MASK.trailing_ones() == BOOTLOADER_WRPR_MASK.count_ones());
     }
-    if (!flash::wrpr()) >> 4 != 0 {
-        return initial;
+    let protected = !flash::wrpr();
+    if protected > BOOTLOADER_WRPR_MASK {
+        return fallback.boot();
     }
-    if initial.is_none() {
+    // Always allow full recovery with no bootable app. A warm reset with
+    // a valid app offers a short rescue window before booting that app.
+    if current_version.is_none() {
         poll_budget = MAINTENANCE_POLLS;
     } else if poll_budget == 0 {
-        return initial;
+        return fallback.boot();
     }
     led(true);
     // Only maintenance polls can need the flash writer.
@@ -78,80 +108,58 @@ pub(super) fn maintenance(
 
     let mut storage = core::mem::MaybeUninit::<WorkBuf>::uninit();
     let work = init_work_ff(&mut storage);
-    let current_version = installed.map_or(0, |app| app.version.get());
 
     // A timeout can still boot the installed app until its manifest is erased.
     let mut remaining = poll_budget;
-    loop {
-        match exchange(
+    let (header, transfer_version) = loop {
+        let Some(reply) = exchange(
             uart,
             tick,
             &mut work.rx0,
-            MANIFEST_PAGE_INDEX,
-            current_version,
+            Request::Manifest(current_version),
             &mut remaining,
-        ) {
-            ExchangeOutcome::Exhausted => return initial,
-            ExchangeOutcome::Verified => match manifest::target(work.rx0.data()) {
-                None => continue,
-                Some(manifest::UpdateTarget::Bootloader)
-                    if flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK =>
-                {
-                    // Keep the working app when Slot A cannot be updated.
-                    return initial;
-                }
-                Some(_) => break,
-            },
-            ExchangeOutcome::Retry => {}
+        ) else {
+            return fallback.boot();
+        };
+        let Some(header) = manifest::header(reply.data()) else {
+            continue;
+        };
+        if header.requires_bootloader_write() && protected != 0 {
+            // Keep the working app when Slot A cannot be updated.
+            return fallback.boot();
         }
-    }
+        break (reply.data(), reply.echoed_version());
+    };
 
     // Phase 2: invalidate flash manifest page BEFORE programming body page 0.
-    // `work.rx1.data()` is still all `0xff`; `work.rx0` keeps the manifest without copying.
-    if !replace_page(&ramcode, PageIndex::MANIFEST, work.rx1.data()) {
-        return None;
-    }
-    let transfer_version = work.rx0.rawver();
+    // `work.rx1.data()` is still all `0xff`; the verified reply borrows the manifest.
+    let invalidated = fallback.invalidate(&ramcode, work.rx1.data())?;
     remaining = MAINTENANCE_POLLS;
     let mut page = BodyPage::FIRST;
     loop {
-        match exchange(
+        let reply = exchange(
             uart,
             tick,
             &mut work.rx1,
-            page.as_u8(),
-            transfer_version,
+            Request::Body(page, transfer_version),
             &mut remaining,
-        ) {
-            ExchangeOutcome::Exhausted => return None,
-            ExchangeOutcome::Retry => continue,
-            ExchangeOutcome::Verified if work.rx1.rawver() != transfer_version => continue,
-            ExchangeOutcome::Verified => {}
-        }
-        if !replace_page(&ramcode, page.as_page_index(), work.rx1.data()) {
-            return None;
-        }
+        )?;
+        invalidated.write_body(page, reply.data())?;
         let Some(next) = page.next() else { break };
         page = next;
     }
 
     // Verify full body CRC-16 and entry address BEFORE committing manifest page.
-    let header = work.rx0.data();
-    let installed = manifest::verify(header)?;
-    if !replace_page(&ramcode, PageIndex::MANIFEST, header) {
-        return None;
-    }
+    let installed = invalidated.commit(header)?;
 
     // Phase 3: transmit 3x CONFIRM frames spaced by >= 10 ms.
     remaining = CONFIRM_COUNT;
-    while exchange(
+    let _ = exchange(
         uart,
         tick,
         &mut work.rx1,
-        DONE_PAGE_INDEX,
-        installed.version.get(),
+        Request::Confirm(installed.version),
         &mut remaining,
-    ) != ExchangeOutcome::Exhausted
-    {}
+    );
     Some(installed.entry)
 }

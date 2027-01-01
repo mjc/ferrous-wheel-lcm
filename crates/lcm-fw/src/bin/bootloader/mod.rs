@@ -1,6 +1,5 @@
 //! Stage-1 hardware initialization, recovery indication and handoff.
 mod button;
-mod crc;
 mod frame;
 mod install;
 mod manifest;
@@ -31,12 +30,12 @@ const CLOCK_WAIT_LIMIT: u32 = 1 << 16;
 
 #[expect(
     clippy::panic,
-    reason = "non-zero frequency constants are compile-time checked"
+    reason = "non-zero timing constants are compile-time checked"
 )]
 const fn nonzero_u32(value: u32) -> core::num::NonZeroU32 {
     match core::num::NonZeroU32::new(value) {
         Some(value) => value,
-        None => panic!("frequency and poll-budget constants must be nonzero"),
+        None => panic!("timing constants must be nonzero"),
     }
 }
 const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
@@ -64,8 +63,8 @@ fn led(on: bool) {
 struct ResetFlags(u32);
 
 impl ResetFlags {
-    const SFT: u32 = 1;
-    const IWDG: u32 = 2;
+    const SFT: u32 = rcc::CSR_SFTRSTF;
+    const IWDG: u32 = rcc::CSR_IWDGRSTF;
 
     #[inline(always)]
     const fn is_cold_boot(self) -> bool {
@@ -91,7 +90,7 @@ const SYST_RELOAD_1KHZ: u32 = SysTickReload::from_hz(32_000_000, nonzero_u32(1_0
 const USART1_BRR_115200: u32 = BaudDivider::from_pclk(32_000_000, nonzero_u32(115_200)).raw();
 
 #[inline(always)]
-fn lock_ports() -> bool {
+fn lock_ports() -> Option<PortsLocked> {
     let locked_val = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
     let mut port = GPIOA_BASE;
     while port <= GPIOD_BASE {
@@ -114,11 +113,28 @@ fn lock_ports() -> bool {
         // Only require confirmation on ports A and B; HK32F030M's vendor driver
         // (`GPIO_PinLockConfig`) does not guarantee `GPIOx_LCKR` lock readback on C/D.
         if port < GPIOC_BASE && (r2 & locked_val) != locked_val {
-            return false;
+            return None;
         }
         port += GPIOB_BASE - GPIOA_BASE;
     }
-    true
+    Some(PortsLocked)
+}
+
+struct PortsLocked;
+
+#[inline(always)]
+fn boot_verified_app(entry: manifest::VerifiedEntry, _ports_locked: PortsLocked) -> ! {
+    // Arm software IWDG (~3.0 s: Div256 + 1335) before booting app, then jump.
+    Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
+    #[expect(
+        unsafe_code,
+        reason = "jump to verified app Thumb entry with locked GPIO"
+    )]
+    // SAFETY: `entry` is produced only by full manifest verification; `_ports_locked`
+    // is produced only after the GPIO lock sequence succeeds. IRQs remain disabled.
+    unsafe {
+        system::jump_with_msp(hk32f030m::INITIAL_MSP, entry.address())
+    }
 }
 
 #[inline(always)]
@@ -133,7 +149,7 @@ fn bootloader_main() -> ! {
     let reset_flags = unsafe {
         let csr = mmio::read(RCC_BASE + rcc::CSR);
         mmio::write(RCC_BASE + rcc::CSR, csr | rcc::CSR_RMVF);
-        ResetFlags((csr >> 28) & 7)
+        ResetFlags(csr)
     };
     #[expect(unsafe_code, reason = "reset-entry 32 MHz HSI and 2 WS flash init")]
     // SAFETY: interrupts are masked at reset entry before flash/clock dividers depend on HSI.
@@ -194,19 +210,9 @@ fn bootloader_main() -> ! {
     };
 
     if let Some(entry) = maintenance(&periph.uart1, &periph.tick, reset_flags)
-        && lock_ports()
+        && let Some(ports_locked) = lock_ports()
     {
-        // Arm software IWDG (~3.0 s: Div256 + 1335) before booting app, then jump.
-        Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
-        #[expect(
-            unsafe_code,
-            reason = "jump to verified app Thumb entry with locked GPIO"
-        )]
-        // SAFETY: Only full verification yields a VerifiedEntry. GPIO is locked
-        // and IRQs remain disabled.
-        unsafe {
-            system::jump_with_msp(hk32f030m::INITIAL_MSP, entry.address())
-        }
+        boot_verified_app(entry, ports_locked);
     }
     power_off(&periph.tick);
 }

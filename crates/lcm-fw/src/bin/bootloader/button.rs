@@ -1,39 +1,63 @@
 //! Sample the active-low power button during cold boot and recovery.
+use super::nonzero_u32;
+use core::num::NonZeroU32;
+use hk32f030m::hal::time::MillisecondTick;
 use hk32f030m::{
-    hal::{gpio, time::MillisecondTick},
+    hal::gpio,
     regs::{GPIOC_BASE, Pin},
 };
 
-const COLD_BOOT_WAIT_MS: u32 = 500;
-const RELEASE_DEBOUNCE_MS: u32 = 50;
-const HOLD_MS: u32 = 4_000;
-const RELEASE_WAIT_MS: u32 = 10 << 10;
+const COLD_BOOT_WAIT_MS: NonZeroU32 = nonzero_u32(500);
+const RELEASE_DEBOUNCE_MS: NonZeroU32 = nonzero_u32(50);
+const HOLD_MS: NonZeroU32 = nonzero_u32(4_000);
+const RELEASE_WAIT_MS: NonZeroU32 = nonzero_u32(10_240);
+
+// PC3 is active low. Compare the sampled pin with its electrical level.
+const BUTTON_BIT: u32 = Pin::<GPIOC_BASE, 3>::new().bit();
+struct ButtonLevel(u32);
+
+impl ButtonLevel {
+    const RELEASED: Self = Self(BUTTON_BIT);
+    const PRESSED: Self = Self(0);
+}
 
 pub(super) fn wait_for_wake_press(tick: &MillisecondTick) {
+    // Count released samples until the first press or the settle deadline.
     let _ = wait_button(
         tick,
-        Pin::<GPIOC_BASE, 3>::new().bit(),
+        ButtonLevel::RELEASED,
         COLD_BOOT_WAIT_MS,
-        1,
+        NonZeroU32::MIN,
     );
 }
 
 pub(super) fn recovery_requested(tick: &MillisecondTick) -> bool {
-    wait_button(tick, 0, HOLD_MS, RELEASE_DEBOUNCE_MS)
+    wait_button(tick, ButtonLevel::PRESSED, HOLD_MS, RELEASE_DEBOUNCE_MS)
 }
 
 pub(super) fn wait_for_release(tick: &MillisecondTick) {
-    let _ = wait_button(tick, 0, RELEASE_WAIT_MS, RELEASE_DEBOUNCE_MS);
+    let _ = wait_button(
+        tick,
+        ButtonLevel::PRESSED,
+        RELEASE_WAIT_MS,
+        RELEASE_DEBOUNCE_MS,
+    );
 }
 
 /// Count matching samples up to the limit. A sustained opposite level
 /// ends the wait early (50 released samples during recovery, one at cold boot).
 #[inline(never)]
-fn wait_button(tick: &MillisecondTick, want_high_bit: u32, mut left: u32, tolerance: u32) -> bool {
-    const BUTTON_BIT: u32 = Pin::<GPIOC_BASE, 3>::new().bit();
+fn wait_button(
+    tick: &MillisecondTick,
+    want: ButtonLevel,
+    samples: NonZeroU32,
+    tolerance: NonZeroU32,
+) -> bool {
+    let mut left = samples.get();
+    let tolerance = tolerance.get();
     let mut miss = tolerance;
     loop {
-        if (gpio::read_idr::<GPIOC_BASE>() ^ want_high_bit) & BUTTON_BIT == 0 {
+        if (gpio::read_idr::<GPIOC_BASE>() ^ want.0) & BUTTON_BIT == 0 {
             miss = tolerance;
             left -= 1;
         } else {

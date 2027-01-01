@@ -1,16 +1,13 @@
 //! A header can start a transfer. Only a verified body can supply a jump address.
-use super::crc::crc16;
-use hk32f030m::{
-    PAGE_SIZE,
-    hal::flash::{self, FlashPage},
-};
+use hk32f030m::hal::flash::{self, FlashPage};
 use lcm_protocol::update::{
     APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET, ImageVersion, MANIFEST_MAGIC,
     MIN_APP_LEN,
 };
+use vesc_protocol::crc16_update;
 
 const FIELDS_LEN: usize = 24;
-const CRC_OFFSET: usize = PAGE_SIZE - 2;
+
 const APP_CODE_OFFSET_U32: u32 = 8;
 const APP_ENTRY_PC: u32 = APP_BASE + APP_CODE_OFFSET_U32 + 1;
 const MIN_APP_LEN_U32: u32 = APP_CODE_OFFSET_U32 + 2;
@@ -54,12 +51,11 @@ const MAGIC_HI: u32 = u32::from_le_bytes([
     MANIFEST_MAGIC[7],
 ]);
 
-struct ParsedManifest {
+pub(super) struct ParsedManifest {
     version: ImageVersion,
     entry: u32,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct VerifiedEntry(u32);
 
 impl VerifiedEntry {
@@ -78,20 +74,16 @@ enum Check {
     Full,
 }
 
-pub(super) enum UpdateTarget {
-    App,
-    Bootloader,
+impl ParsedManifest {
+    // Only the app has its Reset vector immediately after the magic.
+    // The updater reserves its first 128 bytes for the boot header.
+    pub(super) fn requires_bootloader_write(&self) -> bool {
+        self.entry != APP_ENTRY_PC
+    }
 }
 
-pub(super) fn target(manifest: &FlashPage) -> Option<UpdateTarget> {
-    // lcm-app.ld fixes Reset at APP_BASE + 8. The updater starts with
-    // a 128-byte .bl_header, so its entry differs from the app's.
-    let parsed = verify_manifest(manifest, Check::Header)?;
-    Some(if parsed.entry == APP_ENTRY_PC {
-        UpdateTarget::App
-    } else {
-        UpdateTarget::Bootloader
-    })
+pub(super) fn header(manifest: &FlashPage) -> Option<ParsedManifest> {
+    verify_manifest(manifest, Check::Header)
 }
 
 #[inline(never)]
@@ -101,7 +93,7 @@ fn verify_manifest(manifest: &FlashPage, check: Check) -> Option<ParsedManifest>
     let base = APP_BASE;
     let m0 = read_u32_le::<FIELDS_LEN, 0>(fields);
     let m1 = read_u32_le::<FIELDS_LEN, 4>(fields);
-    if m0 != MAGIC_LO || m1 != MAGIC_HI || read_u32_le::<FIELDS_LEN, 8>(fields) != base {
+    if read_u32_le::<FIELDS_LEN, 8>(fields) != base || m0 != MAGIC_LO || m1 != MAGIC_HI {
         return None;
     }
     let size = read_u32_le::<FIELDS_LEN, 16>(fields);
@@ -128,12 +120,9 @@ fn verify_manifest(manifest: &FlashPage, check: Check) -> Option<ParsedManifest>
         if (entry_pc & 1) == 0 || entry_pc <= base + min_entry_off || entry_pc >= base + size {
             return None;
         }
-        #[expect(unsafe_code, reason = "fixed nonempty header and body")]
-        // SAFETY: both slices have fixed, nonzero lengths.
-        let calc = unsafe { crc16(crc16(0, fields), body) };
-        let (_, tail) = page.split_first_chunk::<CRC_OFFSET>()?;
-        let (crc_bytes, _) = tail.split_first_chunk::<2>()?;
-        if calc != u32::from(u16::from_be_bytes(*crc_bytes)) {
+        let calc = crc16_update(crc16_update(0, fields), body);
+        let (_, crc_bytes) = page.split_last_chunk::<2>()?;
+        if calc != u16::from_be_bytes(*crc_bytes) {
             return None;
         }
     }

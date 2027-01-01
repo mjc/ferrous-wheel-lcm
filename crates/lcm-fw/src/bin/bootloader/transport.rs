@@ -1,11 +1,16 @@
 //! Bounded UART page requests and installation confirmations.
-use super::{crc::crc16, frame::RxFrame, nonzero_u32};
+use super::{frame::RxFrame, nonzero_u32};
 use hk32f030m::hal::{
+    flash::FlashPage,
     time::MillisecondTick,
     usart::{RxPoll, Uart1Ready},
 };
 use lcm_fw::board::TX_TIMEOUT_MS;
-use lcm_protocol::update::{FRAME_PREFIX, REQUEST_LEN, RESPONSE_LEN};
+use lcm_protocol::update::{
+    BodyPage, DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion, MANIFEST_PAGE_INDEX, REQUEST_LEN,
+    RESPONSE_LEN,
+};
+use vesc_protocol::crc16_update;
 
 const RX_TIMEOUT_MS: u32 = 150;
 const MAX_DRAIN_POLLS: core::num::NonZeroU32 = nonzero_u32(64);
@@ -19,33 +24,80 @@ const HDR_W2_BASE: u32 = u32::from_le_bytes([FRAME_PREFIX[3], FRAME_PREFIX[4], 0
 
 const _: () = {
     assert!(11 + HDR_W1_RX_DELTA == 139);
+    // Only confirmation requests have the top bit set in the page byte.
+    assert!(MANIFEST_PAGE_INDEX < 128 && DONE_PAGE_INDEX == 0xff);
 };
 
-#[repr(u32)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ExchangeOutcome {
-    Exhausted = 0,
-    Retry = 1,
-    Verified = 2,
+#[derive(Clone, Copy)]
+pub(super) enum Request {
+    Manifest(Option<ImageVersion>),
+    Body(BodyPage, u32),
+    Confirm(ImageVersion),
 }
 
-/// Consume one poll from `remaining`, blink the status LED, transmit one control frame
-/// (`page`, `version`), then either wait `CONFIRM_GAP_TICKS` (`DONE_PAGE_INDEX`) or
-/// receive & validate the 144-byte page response.
+/// Only an intact reply with the requested header can expose a page.
+pub(super) struct VerifiedReply<'a>(&'a RxFrame);
+
+impl<'a> VerifiedReply<'a> {
+    pub(super) fn data(&self) -> &'a FlashPage {
+        self.0.data()
+    }
+
+    pub(super) fn echoed_version(&self) -> u32 {
+        self.0.echoed_version()
+    }
+}
+
+/// Retry invalid frames within the caller's shared poll budget.
+/// Confirmations deliberately time out after the inter-frame gap.
+#[inline(always)]
+pub(super) fn exchange<'a>(
+    uart: &Uart1Ready,
+    tick: &MillisecondTick,
+    frame: &'a mut RxFrame,
+    request: Request,
+    remaining: &mut u32,
+) -> Option<VerifiedReply<'a>> {
+    let (page, version) = match request {
+        Request::Manifest(version) => (MANIFEST_PAGE_INDEX, version.map_or(0, ImageVersion::get)),
+        Request::Body(page, echoed_version) => (page.as_u8(), echoed_version),
+        Request::Confirm(version) => (DONE_PAGE_INDEX, version.get()),
+    };
+    loop {
+        match exchange_wire(uart, tick, frame, page, version, remaining) {
+            Outcome::Exhausted => return None,
+            Outcome::Retry => continue,
+            Outcome::Verified
+                if matches!(request, Request::Body(..)) && frame.echoed_version() != version =>
+            {
+                continue;
+            }
+            Outcome::Verified => return Some(VerifiedReply(frame)),
+        }
+    }
+}
+
+#[repr(u32)]
+enum Outcome {
+    Exhausted,
+    Retry,
+    Verified,
+}
+
+/// Encode one wire request, transmit it, and wait for either the confirmation gap or a reply.
 #[inline(never)]
-pub(super) fn exchange(
+fn exchange_wire(
     uart: &Uart1Ready,
     tick: &MillisecondTick,
     frame: &mut RxFrame,
     page: u8,
     version: u32,
     remaining: &mut u32,
-) -> ExchangeOutcome {
+) -> Outcome {
     let Some(rem) = remaining.checked_sub(1) else {
-        return ExchangeOutcome::Exhausted;
+        return Outcome::Exhausted;
     };
     *remaining = rem;
-    // Write `version` while it is still live in `r2` to avoid a stack spill.
     frame.write_word::<12>(version);
 
     let w2 = HDR_W2_BASE | (u32::from(page) << 24);
@@ -53,11 +105,8 @@ pub(super) fn exchange(
     frame.write_word::<4>(HDR_W1_TX);
     frame.write_word::<8>(w2);
     let rx = &mut frame.buf;
-    #[expect(unsafe_code, reason = "fixed request header")]
-    // SAFETY: the request header has 11 bytes.
-    let c = unsafe { crc16(0, &rx[2..13]) };
-    rx[13] = (c >> 8).to_le_bytes()[0];
-    rx[14] = c.to_le_bytes()[0];
+    let checksum = crc16_update(0, &rx[2..13]);
+    rx[13..15].copy_from_slice(&checksum.to_be_bytes());
     rx[15] = 3;
 
     // Bound the RX drain so a permanently faulted RX line cannot hang bootloader.
@@ -71,14 +120,14 @@ pub(super) fn exchange(
         } else {
             timeout -= u32::from(tick.tick());
             if timeout == 0 {
-                return ExchangeOutcome::Exhausted;
+                return Outcome::Exhausted;
             }
         }
     }
 
-    // The page occupies the high byte. Only DONE (0xff) has its top bit set.
-    let is_done = w2.cast_signed() < 0;
-    let mut rx_timeout = if is_done {
+    // The page is the high byte of the second header word.
+    let confirm = w2.cast_signed() < 0;
+    let mut rx_timeout = if confirm {
         CONFIRM_GAP_TICKS
     } else {
         RX_TIMEOUT_MS
@@ -87,9 +136,9 @@ pub(super) fn exchange(
     while used < RESPONSE_LEN {
         rx_timeout -= u32::from(tick.tick());
         if rx_timeout == 0 {
-            return ExchangeOutcome::Retry;
+            return Outcome::Retry;
         }
-        if !is_done {
+        if !confirm {
             match uart.poll_rx() {
                 RxPoll::Empty => (),
                 RxPoll::Error => used = 0,
@@ -106,16 +155,10 @@ pub(super) fn exchange(
     if frame.read_word::<4>() == HDR_W1_TX + HDR_W1_RX_DELTA
         && frame.read_word::<8>() == w2
         && frame.buf[RESPONSE_LEN - 1] == 3
-        && {
-            #[expect(unsafe_code, reason = "fixed response header and payload")]
-            // SAFETY: the response range has 141 bytes.
-            unsafe {
-                crc16(0, &frame.buf[2..143]) == 0
-            }
-        }
+        && crc16_update(0, &frame.buf[2..143]) == 0
     {
-        ExchangeOutcome::Verified
+        Outcome::Verified
     } else {
-        ExchangeOutcome::Retry
+        Outcome::Retry
     }
 }
