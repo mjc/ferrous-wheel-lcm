@@ -28,6 +28,7 @@ fn zero_arg_command() -> impl Strategy<Value = (u8, Command<'static>)> {
                 auto_read_settings: false,
             },
         )),
+        Just((CMD_UPDATE_BEGIN, Command::Update(UpdateCommand::Begin))),
         Just((CMD_UPDATE_STATUS, Command::Update(UpdateCommand::Status))),
         Just((
             CMD_UPDATE_ENTER_OTA,
@@ -45,20 +46,6 @@ fn zero_arg_command() -> impl Strategy<Value = (u8, Command<'static>)> {
             Command::Settings(SettingsCommand::Cancel),
         )),
     ]
-}
-
-#[test]
-fn update_begin_parses_bound_image_identity_and_rejects_bad_lengths() {
-    let packet = [CMD_UPDATE_BEGIN, 0x78, 0x56, 0x34, 0x12, 0xab, 0xcd];
-    assert_eq!(
-        Command::parse(&packet),
-        Some(Command::Update(UpdateCommand::Begin {
-            version: 0x1234_5678,
-            crc16: 0xabcd,
-        }))
-    );
-    assert_eq!(Command::parse(&packet[..6]), None);
-    assert_eq!(Command::parse(&[packet.as_slice(), &[0]].concat()), None);
 }
 
 fn frame_kind_strategy() -> impl Strategy<Value = FrameKind> {

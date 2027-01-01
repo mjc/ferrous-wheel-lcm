@@ -161,10 +161,7 @@ impl PageStatus {
 /// Decoded firmware update command (`0x30..=0x35`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateCommand<'a> {
-    Begin {
-        version: u32,
-        crc16: u16,
-    },
+    Begin,
     Page(
         Result<
             (
@@ -221,13 +218,9 @@ impl<'a> Command<'a> {
                     )
                 }
             }
-            CMD_UPDATE_BEGIN => {
-                let version = u32::from_le_bytes(reader.read_array::<4>().ok()?);
-                let crc16 = u16::from_be_bytes(reader.read_array::<2>().ok()?);
-                reader
-                    .is_empty()
-                    .then_some(Self::Update(UpdateCommand::Begin { version, crc16 }))
-            }
+            CMD_UPDATE_BEGIN => reader
+                .is_empty()
+                .then_some(Self::Update(UpdateCommand::Begin)),
             CMD_UPDATE_PAGE => {
                 let page = reader
                     .read_u8()
@@ -541,13 +534,13 @@ fn handle_update_command(
     reply: &mut [u8],
 ) -> Option<usize> {
     match command {
-        UpdateCommand::Begin { version, crc16 } => {
+        UpdateCommand::Begin => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            if state.is_settings_in_flight() {
+            if state.is_ota_active() || state.is_settings_in_flight() {
                 return Some(encode_ack(ack, CMD_UPDATE_BEGIN, 1));
             }
-            let accepted = state.update_begin_bound(version, crc16);
-            Some(encode_ack(ack, CMD_UPDATE_BEGIN, u8::from(!accepted)))
+            state.update_begin();
+            Some(encode_ack(ack, CMD_UPDATE_BEGIN, 0))
         }
         UpdateCommand::Page(page) => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
