@@ -27,10 +27,6 @@ impl App {
 
 impl Due {
     pub(crate) fn qualify(self, app: &App) -> Result<Ready<'_>, Self> {
-        #[cfg(feature = "pixel-stream")]
-        if app.streaming() {
-            return Err(self);
-        }
         // The display can retain the last riding sample after a missed poll.
         if app.telemetry.is_riding()
             && app.store.prefs.enable_status_leds()

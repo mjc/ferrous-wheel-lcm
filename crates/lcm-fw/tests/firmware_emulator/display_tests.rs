@@ -372,12 +372,23 @@ fn pixel_stream_30() {
         animations: [Effect::Solid; 5],
         ..Preferences::defaults()
     };
-    // The third request is at +44 ms, the last additional read before
-    // the primary poll at +76 ms. Lose it once to exercise the RX timeout.
-    for (delay, drop_third) in [(6, false), (10, false), (15, false), (6, true)] {
+    // Lose the last additional read before a primary poll in one run.
+    let cases: &[(u32, u32, bool)] = if cfg!(feature = "mercury") {
+        &[
+            (6, 3, false),
+            (6, 6, false),
+            (10, 4, false),
+            (10, 8, false),
+            (15, 4, false),
+            (6, 4, true),
+        ]
+    } else {
+        &[(6, 4, false), (10, 4, false), (15, 4, false), (6, 4, true)]
+    };
+    for &(delay, imu, drop_third) in cases {
         let mut cfg = EmuConfig {
             ride: Some(RideProbe {
-                imu_ms: Some(4),
+                imu_ms: Some(imu),
                 level_after_ms: None,
                 drop_fourth: false,
                 parked_polls: None,
@@ -418,42 +429,52 @@ fn pixel_stream_30() {
         }
         let max_gap = shown.windows(2).map(|p| p[1].0 - p[0].0).max().unwrap();
         let fps = shown.len() as f64 * 1000.0 / f64::from(end);
+        let rate = res.trace.received.len() as f64 * 1000.0 / f64::from(end);
         println!(
-            "stream bytes={} drop_third={drop_third} delay={delay} ms stack={} frames={} elapsed={end} fps={fps:.2} max_gap={max_gap} ms imu={:?}",
+            "stream bytes={} RGB={delay}ms IMU={imu}ms loss={drop_third} stack={} frames={} elapsed={end} fps={fps:.2} max_gap={max_gap}ms IMU_rate={rate:.2}",
             app.len(),
             res.app_stack_bytes,
-            shown.len(),
-            res.trace.imu
+            shown.len()
         );
-        if drop_third {
-            assert!(
-                res.trace
-                    .refloat
-                    .iter()
-                    .take(4)
-                    .map(|ms| ms - start)
-                    .eq([0, 22, 44, 76])
-            );
-            assert_eq!(shown[0].1, 0);
-            assert_eq!(shown[1].1, 2);
-        }
         assert!(fps > 28.0);
         assert!(max_gap <= 76);
         assert_eq!(res.ws2812_during_uart, 0);
         assert!(res.periods_ms.iter().all(|&dt| dt <= 1));
-        for ms in res.trace.primary.iter().chain(&res.trace.imu) {
-            assert!(
-                matches!((ms - start) % 76, 0 | 22 | 44),
-                "poll drift at {}",
-                ms - start
-            );
+        if drop_third {
+            assert_eq!(res.trace.refloat[3] - start, 76);
+            assert_eq!(shown[0].1, 0);
+            assert_eq!(shown[1].1, 2);
         }
+        // Refloat and cmd 51 timestamps exclude IMU exchanges. Every 16th
+        // primary tick must still be a regular IMU poll.
+        let primary: Vec<_> = res
+            .trace
+            .primary
+            .iter()
+            .map(|ms| ms - start)
+            .filter(|ms| ms % 76 == 0)
+            .collect();
         assert!(
-            res.trace
-                .imu
-                .iter()
-                .map(|ms| ms - start)
-                .eq([15 * 76, 31 * 76])
+            primary
+                .into_iter()
+                .eq((0..=end / 76).filter(|i| i % 16 != 15).map(|i| i * 76))
         );
+        for i in [15, 31] {
+            assert!(res.trace.imu.contains(&(start + i * 76)));
+        }
+        for ms in &res.trace.refloat {
+            let offset = (ms - start) % 76;
+            if cfg!(feature = "mercury") {
+                assert!(matches!(offset, 0 | 22..=44));
+            } else {
+                assert!(matches!(offset, 0 | 22 | 44));
+            }
+        }
+        if cfg!(feature = "mercury") {
+            let min_rate = if delay == 15 { 44.0 } else { 49.0 };
+            assert!((min_rate..51.0).contains(&rate));
+        } else {
+            assert_eq!(res.trace.imu.len(), 2);
+        }
     }
 }

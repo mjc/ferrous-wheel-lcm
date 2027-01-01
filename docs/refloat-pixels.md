@@ -26,7 +26,7 @@ Send full-range RGB. The LCM applies status brightness and converts RGB to GRB. 
 
 ## Timing and fallback
 
-The first valid frame starts streaming. While streaming, the LCM can ask for the latest frame 22 and 44 ms after each 76 ms housekeeping slot. These extra requests use the same short Refloat poll. Their replies do not advance the battery, shutdown or telemetry counters.
+The first valid frame starts streaming. While streaming, the LCM can ask for the latest frame 22 and 44 ms after each 76 ms housekeeping slot. With the fast IMU probe enabled, the second read can start at 40 ms. Either read can wait for an in-flight IMU reply until the 44 ms cutoff. These extra requests use the same short Refloat poll. Their replies do not advance the battery, shutdown or telemetry counters.
 
 Omit the relay to return to local lighting. A missing or invalid pixel reply also ends streaming. If the sequence stops changing, the LCM returns to local lighting after 120 ms. A new sequence on a regular poll can restart it.
 
