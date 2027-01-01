@@ -1,8 +1,6 @@
 //! Select a boot entry or install an update, committing the manifest last.
 use super::{
-    button,
     frame::{WorkBuf, init_work_ff},
-    hardware::recovery_led,
     manifest,
     transport::{Request, exchange},
 };
@@ -10,6 +8,7 @@ use hk32f030m::hal::{
     flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
     startup::PolledHardware,
 };
+use lcm_fw::board::boot::{recovery_led, recovery_requested, wait_for_recovery_release};
 use lcm_protocol::update::{BOOTLOADER_WRPR_MASK, BodyPage, PageIndex};
 
 const MAINTENANCE_POLLS: u32 = 600;
@@ -73,9 +72,9 @@ pub(super) fn maintenance(hardware: &PolledHardware) -> Option<manifest::Verifie
     } else {
         RECOVERY_POLLS
     };
-    if button::recovery_requested(tick) {
+    if recovery_requested(hardware) {
         recovery_led(hardware, true);
-        button::wait_for_release(tick);
+        wait_for_recovery_release(hardware);
         poll_budget = MAINTENANCE_POLLS;
     }
     let fallback = BeforeErase(manifest::installed());

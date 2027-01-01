@@ -1,13 +1,12 @@
 //! Stage-1 hardware initialization, recovery indication and handoff.
-mod button;
 mod frame;
 mod hardware;
 mod install;
 mod manifest;
 mod transport;
 
-use hardware::WakePending;
 use hk32f030m::hal::startup::ResetEntry;
+use lcm_fw::board::boot;
 use lcm_protocol::update::{BL_SLOT_A_MAGIC, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8};
 
 #[expect(
@@ -30,10 +29,10 @@ hk32f030m::boot_bl_image!(
 
 #[inline(always)]
 fn bootloader_main(reset: ResetEntry) -> ! {
-    let board = WakePending::start(reset).latch_power();
+    let board = boot::start(reset);
 
-    match board.prepare_handoff() {
+    match hardware::prepare_handoff(board) {
         Ok(handoff) => handoff.boot(),
-        Err(shutdown) => shutdown.power_off(),
+        Err(board) => boot::park(board),
     }
 }

@@ -1547,6 +1547,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                                     .expect("erase flash page");
                             }
                             let st = uc.get_data_mut();
+                            if st.always_fail_flash_page == Some(failed_page) {
+                                st.flash_sr |= flash::SR_ERR_MASK;
+                            }
                             let replace_idx = st.erase_count;
                             st.erase_count += 1;
                             st.current_page_halfwords = 0;

@@ -388,10 +388,13 @@ unsafe fn apply_ops(offset: usize, base: u32, port_shift: u32, table: *const u8)
             cursor = cursor.add(RECORD_LEN);
             let address = base | ((tag & 0xc0) << port_shift) | (tag & 0x3c);
             let shift = (tag & 3) << 3;
-            mmio::write(
-                address,
-                (mmio::read(address) & !(clear << shift)) | (set << shift),
-            );
+            let current = mmio::read(address);
+            // Only change configured bits that differ from their requested level.
+            // Inherited GPIO may be locked, so do not write matching registers.
+            let changed_bits = (current ^ (set << shift)) & (clear << shift);
+            if changed_bits != 0 {
+                mmio::write(address, current ^ changed_bits);
+            }
         }
     }
 }

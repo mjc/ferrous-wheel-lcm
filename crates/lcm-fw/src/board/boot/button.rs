@@ -1,5 +1,4 @@
 //! Sample the active-low power button during cold boot and recovery.
-use super::nonzero_u32;
 use core::num::NonZeroU32;
 use hk32f030m::hal::time::MillisecondTick;
 use hk32f030m::{
@@ -7,10 +6,10 @@ use hk32f030m::{
     regs::{GPIOC_BASE, Pin},
 };
 
-const COLD_BOOT_WAIT_MS: NonZeroU32 = nonzero_u32(500);
-const RELEASE_DEBOUNCE_MS: NonZeroU32 = nonzero_u32(50);
-const HOLD_MS: NonZeroU32 = nonzero_u32(4_000);
-const RELEASE_WAIT_MS: NonZeroU32 = nonzero_u32(10_240);
+const COLD_BOOT_WAIT_MS: NonZeroU32 = NonZeroU32::new(500).unwrap();
+const RELEASE_DEBOUNCE_MS: NonZeroU32 = NonZeroU32::new(50).unwrap();
+const HOLD_MS: NonZeroU32 = NonZeroU32::new(4_000).unwrap();
+const RELEASE_WAIT_MS: NonZeroU32 = NonZeroU32::new(10_240).unwrap();
 
 // PC3 is active low. Compare the sampled pin with its electrical level.
 const BUTTON_BIT: u32 = Pin::<GPIOC_BASE, 3>::new().bit();

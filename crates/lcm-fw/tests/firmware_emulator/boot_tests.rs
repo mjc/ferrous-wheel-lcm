@@ -917,6 +917,62 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
 }
 
 #[test]
+fn slot_b_exhausted_retry_parks_until_fresh_press() {
+    let bins = build_firmware();
+    let updater = package_app(ImageVersion::try_new(99).unwrap(), &bins.updater).unwrap();
+    let flash = build_flash_image(&bins.shim, &[0xff; BL_SIZE], &updater);
+    let failed_page = u8::try_from(SHIM_SIZE / PAGE_SIZE + 1).unwrap();
+    let config = |reset_csr, fault, off_presses: &'static [Range<u32>]| EmuConfig {
+        reset_csr,
+        wrpr: u32::MAX,
+        hold_ms: 0,
+        allow_flash_writes: true,
+        writable_flash_range: BL_BASE as u64..ROM + FLASH_SIZE as u64,
+        allow_slot_b_standalone: true,
+        stop_after_refloat_polls: None,
+        always_fail_flash_page: fault,
+        stop_on_iwdg_expire: fault.is_some(),
+        off_presses,
+        ..EmuConfig::cold_boot()
+    };
+
+    // A held button plus a short release cannot restart the failed update.
+    let parked = run_unicorn(
+        &flash,
+        config(0, Some(failed_page), &[0..11, 60..115, 165..214]),
+    );
+    assert_eq!(parked.stop_reason, Some(StopReason::PowerOff));
+    assert_eq!(parked.off_ms, OFF_OBSERVATION_MS);
+    assert!(parked.power_off_iwdg_pets >= OFF_OBSERVATION_MS as usize);
+    assert_eq!(parked.erase_count, 6, "three passes across two pages");
+    assert_eq!(&parked.flash[..SHIM_SIZE], &flash[..SHIM_SIZE]);
+    assert_eq!(&parked.flash[BOOTLOADER_SIZE..], &flash[BOOTLOADER_SIZE..]);
+    assert!(parked.power_latched && parked.power_off_seen);
+
+    // A stable release and fresh press authorize another attempt.
+    let wake = run_unicorn(
+        &flash,
+        config(0, Some(failed_page), &[0..11, 60..115, 165..214, 215..265]),
+    );
+    assert_eq!(wake.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(wake.off_ms, 264);
+    assert_eq!(wake.erase_count, parked.erase_count);
+    assert_eq!(wake.flash, parked.flash);
+
+    // The same Slot B still recovers when the fault clears after the wake.
+    let recovered = run_unicorn(&wake.flash, config(rcc::CSR_SFTRSTF, None, &[]));
+    assert_eq!(recovered.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(
+        &recovered.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
+        bins.bootloader.as_slice()
+    );
+    assert_eq!(
+        verify_app(recovered.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
+        None
+    );
+}
+
+#[test]
 fn unicorn_legacy_shim_migrator_stops_after_retries_when_page_never_verifies() {
     const LEGACY_BL_SIZE: usize = 2_560;
     const LEGACY_APP_SLOT_SIZE: usize = 13_824;

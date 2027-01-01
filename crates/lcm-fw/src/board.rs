@@ -18,6 +18,9 @@
 //! - `PD5`: `SWDIO` (strictly preserved)
 #![forbid(unsafe_code)]
 
+/// Board setup and shutdown shared by both bootloader slots.
+pub mod boot;
+
 use crate::signal::{ActiveHigh, ActiveInput, ActiveLow, ActiveOutput};
 use crate::uart::{RxByte, UartIdle, UartPort};
 use core::convert::Infallible;

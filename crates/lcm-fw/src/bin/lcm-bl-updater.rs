@@ -14,33 +14,23 @@ fn main() {}
 #[cfg(all(target_os = "none", feature = "bl-updater"))]
 mod target {
     use hk32f030m::hal::{
-        clock,
         flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
-        iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
-        mmio,
+        iwdg::Watchdog,
         startup::ResetEntry,
         system,
     };
-    use hk32f030m::regs::{
-        AhbClocks, GPIO_BSRR, GPIO_MODER, GPIOA_BASE, Pin, PinMode, RCC_BASE, rcc,
-    };
     use hk32f030m::{MainFlashPage, MainFlashPageRange, PAGE_SIZE};
+    use lcm_fw::board::boot;
     use lcm_protocol::update::{
         BL_BASE, BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC, BL_VERSION_CURRENT,
         BOOTLOADER_PAGES_U8, BOOTLOADER_WRPR_MASK, PageIndex, SHIM_PAGES_U8, verify_bl_slot,
     };
 
-    const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
-
     mod ramcode {
         hk32f030m::flash_ramcode!();
     }
 
-    const CLOCK_WAIT_LIMIT: u32 = 100_000;
     const MAX_RETRIES: u8 = 3;
-    const PA2_BIT: u32 = Pin::<GPIOA_BASE, 2>::new().bit();
-    const PA2_MODER_MASK: u32 = 0b11 << (2 * 2);
-    const PA2_MODER_OUT: u32 = (PinMode::Output as u32) << (2 * 2);
     const NEW_BL: &[u8] = include_bytes!(env!("LCM_BL_IMAGE_PATH"));
 
     // Materialize the erased tail once at link time. Only the sealed prefix
@@ -192,54 +182,6 @@ mod target {
         }
     }
 
-    #[inline(never)]
-    fn init_clocks_and_latch() {
-        #[expect(
-            unsafe_code,
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "reset-entry clock, PA2 latch, and IWDG init sequence"
-        )]
-        // SAFETY: runs at entry with interrupts disabled; leaves Option Bytes and SWD untouched.
-        unsafe {
-            clock::init_hsi_32mhz(CLOCK_WAIT_LIMIT);
-            // Match bootloader flash interface timing (32 MHz / 8 = 4 MHz) and HCLK/PCLK = /1.
-            let fdiv = RCC_BASE + rcc::FLASH_CLK_DIV;
-            mmio::write(
-                fdiv,
-                (mmio::read(fdiv) & !rcc::FLASH_CLK_DIV_MASK) | rcc::FLASH_CLK_DIV_8,
-            );
-            let cfgr = RCC_BASE + rcc::CFGR;
-            let cfgr_clear = rcc::CFGR_HSI_PRESCALER_MASK | (rcc::CFGR_HSI_PRESCALER_MASK << 8);
-            mmio::write(cfgr, mmio::read(cfgr) & !cfgr_clear);
-            let mut wait = CLOCK_WAIT_LIMIT;
-            while mmio::read(cfgr) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI {
-                if wait == 0 {
-                    system::sys_reset();
-                }
-                wait -= 1;
-            }
-            // Latch PA2 high immediately so power stays on during flash replacement.
-            let ahb = RCC_BASE + rcc::AHBENR;
-            mmio::write(ahb, mmio::read(ahb) | AhbClocks::GPIOA.bits());
-            let _ = mmio::read(ahb);
-            hk32f030m::cortex_m::asm::dsb();
-            mmio::write(GPIOA_BASE + GPIO_BSRR, PA2_BIT);
-            // HK32F030MF4P6 resets GPIOA_MODER to 0x0000_FFFC (PA1..PA7 = 0b11 analog),
-            // so always clear PA2 MODER[5:4] before setting 0b01 output mode.
-            let moder = mmio::read(GPIOA_BASE + GPIO_MODER);
-            if (moder & PA2_MODER_MASK) != PA2_MODER_OUT {
-                mmio::write(
-                    GPIOA_BASE + GPIO_MODER,
-                    (moder & !PA2_MODER_MASK) | PA2_MODER_OUT,
-                );
-                mmio::write(GPIOA_BASE + GPIO_BSRR, PA2_BIT);
-            }
-            // Arm software IWDG (~3 s) on every updater boot (including warm resets
-            // where `lcm-shim` already set PA2 to output) so halt() cannot wedge PA2 ON.
-            Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
-        }
-    }
-
     fn slot_a_matches_image() -> bool {
         SlotA::pages()
             .zip(NewImage::pages())
@@ -287,8 +229,9 @@ mod target {
         Err(last_err)
     }
 
-    fn updater_main(_reset: ResetEntry) -> ! {
-        init_clocks_and_latch();
+    fn updater_main(reset: ResetEntry) -> ! {
+        let board = boot::start(reset);
+        boot::arm_watchdog();
 
         // Never run if the embedded Slot A image itself fails validation.
         if NEW_BL.len() > BL_SIZE
@@ -300,7 +243,7 @@ mod target {
             )
             .is_none()
         {
-            system::halt();
+            boot::park(board);
         }
 
         #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
@@ -317,16 +260,18 @@ mod target {
         // Slot B intact when Slot A is invalid, since it may be the only image.
         if !slot_a_matches && flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK {
             if verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_none() {
-                system::halt();
+                boot::park(board);
             }
             let buf = fill_erased(&mut buf_slot);
-            let _ = write_page(&ramcode, PageIndex::MANIFEST.flash_page(), buf);
+            if write_page(&ramcode, PageIndex::MANIFEST.flash_page(), buf).is_err() {
+                boot::park(board);
+            }
             system::sys_reset()
         }
 
         if !slot_a_matches && install_slot_a(&ramcode, header_page, &mut buf_slot).is_err() {
-            // Keep Slot B intact so the next reset retries cleanly.
-            system::halt();
+            // Preserve Slot B and let a fresh wake authorize another attempt.
+            boot::park(board);
         }
 
         // Cleanup: erase app manifest (page 127) first, then Slot B header (page 16).
