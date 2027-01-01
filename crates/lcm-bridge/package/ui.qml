@@ -12,6 +12,62 @@ Rectangle {
     property string tabTitle: "Ferrous Wheel"
     readonly property var commands: VescIf.commands()
     property bool connected: VescIf.isPortConnected()
+    property string uartConfigPhase: ""
+    property int uartExpectedApp: -1
+
+    function enableUartAfterInstall() {
+        if (demoMode || !connected || uartConfigPhase !== "") return
+        uartConfigPhase = "reading"
+        uartConfigTimeout.restart()
+        commands.getAppConf()
+    }
+    function handleUartConfig() {
+        if (uartConfigPhase !== "reading" && uartConfigPhase !== "verifying") return
+        var config = VescIf.appConfig()
+        var app = config.getParamEnum("app_to_use")
+        var baud = config.getParamInt("app_uart_baudrate")
+        if (uartConfigPhase === "verifying") {
+            uartConfigTimeout.stop()
+            uartConfigPhase = ""
+            message = app === uartExpectedApp && baud === 115200
+                ? "Firmware installed. UART enabled."
+                : "Firmware installed, but UART could not be verified. Check VESC app settings."
+            return
+        }
+        var target = app === 0 ? 3 : app === 1 ? 4 : app === 2 ? 5 : app
+        if (target !== 3 && target !== 4 && target !== 5) {
+            uartConfigTimeout.stop()
+            uartConfigPhase = ""
+            message = "Firmware installed. Enable UART in VESC app settings."
+            return
+        }
+        if (app === target && baud === 115200) {
+            uartConfigTimeout.stop()
+            uartConfigPhase = ""
+            message = "Firmware installed. UART enabled."
+            return
+        }
+        uartExpectedApp = target
+        uartConfigPhase = "writing"
+        config.updateParamEnum("app_to_use", target, null)
+        config.updateParamInt("app_uart_baudrate", 115200, null)
+        message = "Firmware installed. Enabling UART…"
+        uartConfigTimeout.restart()
+        commands.setAppConf()
+    }
+    Timer {
+        id: uartConfigTimeout
+        interval: 5000
+        onTriggered: {
+            root.uartConfigPhase = ""
+            root.message = "Firmware installed, but UART configuration timed out. Check VESC app settings."
+        }
+    }
+    Connections {
+        target: VescIf.appConfig()
+        function onUpdated() { root.handleUartConfig() }
+    }
+
 
     // Keep the UI names aligned with lcm_protocol::bridge command IDs.
     readonly property var cmd: ({
@@ -952,6 +1008,7 @@ Rectangle {
             if (!watchingExisting) writeConfirmed = true
             lastCommit = formatVersion(confirmedVersion)
             message = "Firmware installed."
+            if (wasPhase !== uiPhaseCode.done && !watchingExisting) enableUartAfterInstall()
             break
         case uiPhaseCode.error:
             failed = true
@@ -1115,6 +1172,12 @@ Rectangle {
 
     Connections {
         target: root.commands
+        function onAckReceived(message) {
+            if (root.uartConfigPhase !== "writing" || message !== "App config write OK") return
+            root.uartConfigPhase = "verifying"
+            uartConfigTimeout.restart()
+            root.commands.getAppConf()
+        }
         function onCustomAppDataReceived(data) {
             var wasPending = root.pending
             root.receive(data)
@@ -1125,6 +1188,8 @@ Rectangle {
         target: VescIf
         function onPortConnectedChanged() {
             var wasBusy = root.busy
+            root.uartConfigPhase = ""
+            uartConfigTimeout.stop()
             root.connected = VescIf.isPortConnected()
             root.lcmSeen = false
             root.resetLink()

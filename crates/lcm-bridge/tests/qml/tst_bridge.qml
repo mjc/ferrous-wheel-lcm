@@ -1223,4 +1223,54 @@ TestCase {
         verify(!ui.settingsBusy && !ui.settingsLoaded && ui.settingsFailed)
         compare(VescIf.sent.length, 0)
     }
+    function test_installEnablesUartAndVerifiesReadback() {
+        VescIf.configReads = 0
+        VescIf.configWrites = 0
+        VescIf.appConf.app = 0
+        VescIf.appConf.baud = 9600
+        ui.enableUartAfterInstall()
+        compare(VescIf.configReads, 1)
+        VescIf.appConf.updated()
+        compare(VescIf.appConf.app, 3)
+        compare(VescIf.appConf.baud, 115200)
+        compare(VescIf.configWrites, 1)
+        VescIf.ackReceived("App config write OK")
+        compare(VescIf.configReads, 2)
+        VescIf.appConf.updated()
+        compare(ui.message, "Firmware installed. UART enabled.")
+    }
+
+    function test_installPreservesPpmAndRejectsUnsupportedMode() {
+        VescIf.configWrites = 0
+        VescIf.appConf.app = 1
+        VescIf.appConf.baud = 115200
+        ui.enableUartAfterInstall()
+        VescIf.appConf.updated()
+        compare(VescIf.appConf.app, 4)
+        compare(VescIf.configWrites, 1)
+        ui.uartConfigPhase = ""
+        VescIf.appConf.app = 6
+        ui.enableUartAfterInstall()
+        VescIf.appConf.updated()
+        compare(VescIf.appConf.app, 6)
+        compare(VescIf.configWrites, 1)
+        compare(ui.message, "Firmware installed. Enable UART in VESC app settings.")
+    }
+
+    function test_confirmedInstallStartsUartSetupOnce() {
+        VescIf.configReads = 0
+        VescIf.configWrites = 0
+        VescIf.appConf.app = 3
+        VescIf.appConf.baud = 115200
+        ui.uiPhase = ui.uiPhaseCode.done
+        ui.watchingExisting = false
+        ui.showUpdatePhase(ui.uiPhaseCode.sending)
+        compare(VescIf.configReads, 1)
+        VescIf.appConf.updated()
+        compare(VescIf.configWrites, 0)
+        compare(ui.message, "Firmware installed. UART enabled.")
+        ui.showUpdatePhase(ui.uiPhaseCode.done)
+        compare(VescIf.configReads, 1)
+    }
+
 }

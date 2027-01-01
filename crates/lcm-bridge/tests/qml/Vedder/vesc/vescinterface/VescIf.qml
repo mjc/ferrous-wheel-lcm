@@ -6,6 +6,21 @@ QtObject {
     property int sessionToken: 0
     signal portConnectedChanged()
     signal customAppDataReceived(var data)
+    signal ackReceived(string message)
+    property var appConf: QtObject {
+        property int app: 0
+        property int baud: 115200
+        signal updated()
+        function getParamEnum(name) { return app }
+        function getParamInt(name) { return baud }
+        function updateParamEnum(name, value, source) { app = value }
+        function updateParamInt(name, value, source) { baud = value }
+    }
+    property int configReads: 0
+    property int configWrites: 0
+    function appConfig() { return appConf }
+    function getAppConf() { configReads++ }
+    function setAppConf() { configWrites++ }
     function commands() { return this }
     function isPortConnected() { return connected }
     function sendCustomAppData(data) { sent.push(new Uint8Array(data)) }
