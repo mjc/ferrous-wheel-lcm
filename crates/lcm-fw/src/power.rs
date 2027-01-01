@@ -89,6 +89,12 @@ pub struct IdleTimer {
     mode: IdleMode,
 }
 
+/// Furthest point a parked telemetry tick may reach.
+pub(crate) enum IdleLimit {
+    Doze,
+    PowerOff,
+}
+
 impl IdleTimer {
     /// Create a fresh idle timer in [`IdleMode::Active`].
     #[inline(always)]
@@ -190,21 +196,33 @@ impl IdleTimer {
     ///   advances and clamps below [`IdleMode::ShuttingDown`] so unconfirmed or
     ///   non-Refloat telemetry can never finish an automatic shutdown.
     pub fn update(&mut self, pressed: bool, evidence: ShutdownEvidence) -> IdleMode {
-        if pressed {
-            *self = Self::new();
-        } else {
-            match evidence {
-                ShutdownEvidence::Unsafe => *self = Self::new(),
-                ShutdownEvidence::Parked if self.ticks < IDLE_OFF_AT => {
-                    self.set_ticks(self.ticks + 1)
-                }
-                ShutdownEvidence::Parked => {}
-                ShutdownEvidence::Missing if self.ticks >= IDLE_SHUTDOWN_AT => {
-                    self.set_ticks(IDLE_SHUTDOWN_AT - 1);
-                }
-                ShutdownEvidence::Missing => {}
+        self.update_limited(pressed, evidence, IdleLimit::PowerOff)
+    }
+
+    // Only a fresh parked sample advances the countdown. Clamp before
+    // classifying so a charger can never produce a transient shutdown mode.
+    pub(crate) fn update_limited(
+        &mut self,
+        pressed: bool,
+        evidence: ShutdownEvidence,
+        limit: IdleLimit,
+    ) -> IdleMode {
+        match (pressed, evidence) {
+            (true, _) | (_, ShutdownEvidence::Unsafe) => {
+                *self = Self::new();
+                return IdleMode::Active;
             }
+            (_, ShutdownEvidence::Missing) => {
+                self.hold_dozing();
+                return self.mode();
+            }
+            (_, ShutdownEvidence::Parked) => {}
         }
+        let last = match limit {
+            IdleLimit::Doze => IDLE_SHUTDOWN_AT - 1,
+            IdleLimit::PowerOff => IDLE_OFF_AT,
+        };
+        self.set_ticks((self.ticks + 1).min(last));
         self.mode()
     }
 }
@@ -239,7 +257,7 @@ impl Shutdown {
     #[must_use]
     pub const fn hold_step(&self) -> u8 {
         match self.state {
-            Some(state) => state.get().saturating_sub(1),
+            Some(state) => state.get() - 1,
             None => 0,
         }
     }
@@ -248,7 +266,7 @@ impl Shutdown {
     /// releasing the button immediately cancels any in-progress hold, while
     /// keeping the button pressed pauses without advancing toward shutdown.
     pub fn observe_button_without_poll(&mut self, pressed: bool) {
-        self.arm_on_release(pressed);
+        let _ = self.armed_press(pressed);
     }
 
     /// Require a released button followed by 31 non-unsafe samples.
@@ -257,21 +275,18 @@ impl Shutdown {
     /// (no Refloat/FOB telemetry, or stationary generic VESC fallback with no
     /// active riding guard) qualify for deliberate manual shutdown.
     pub fn update(&mut self, pressed: bool, evidence: ShutdownEvidence) -> bool {
-        if self.arm_on_release(pressed) {
+        let Some(state) = self.armed_press(pressed) else {
             return false;
-        }
+        };
         if evidence == ShutdownEvidence::Unsafe {
             self.state = None;
             return false;
         }
-        match self.state {
-            None => false,
-            Some(state) if state.get() >= SHUTDOWN_HOLD_SAMPLES => true,
-            Some(state) => {
-                self.state = NonZeroU8::new(state.get() + 1);
-                false
-            }
+        if state.get() >= SHUTDOWN_HOLD_SAMPLES {
+            return true;
         }
+        self.state = NonZeroU8::new(state.get() + 1);
+        false
     }
 
     /// Allow an immediate shutdown on a fresh button press while a fault is active.
@@ -279,19 +294,16 @@ impl Shutdown {
     /// A button that has not been observed released since boot (or since the hold was
     /// disarmed) never triggers an immediate kill.
     pub fn immediate_fault_kill(&mut self, pressed: bool, fault_active: bool) -> bool {
-        if self.arm_on_release(pressed) {
-            return false;
-        }
-        fault_active && self.state.is_some()
+        self.armed_press(pressed).is_some() && fault_active
     }
 
     #[inline(always)]
-    fn arm_on_release(&mut self, pressed: bool) -> bool {
+    fn armed_press(&mut self, pressed: bool) -> Option<NonZeroU8> {
         if pressed {
-            false
+            self.state
         } else {
             self.state = NonZeroU8::new(1);
-            true
+            None
         }
     }
 }

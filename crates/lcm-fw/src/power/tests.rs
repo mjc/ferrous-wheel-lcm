@@ -242,6 +242,45 @@ fn idle_tier_durations_match_76ms_slot_targets() {
 }
 
 #[test]
+fn idle_limit_matches_the_guarded_countdown_at_every_tick() {
+    for ticks in 0..=IDLE_OFF_AT {
+        for evidence in [
+            ShutdownEvidence::Parked,
+            ShutdownEvidence::Unsafe,
+            ShutdownEvidence::Missing,
+        ] {
+            for pressed in [false, true] {
+                for dropped in [false, true] {
+                    let mut timer = IdleTimer {
+                        ticks,
+                        mode: model_idle_mode(ticks),
+                    };
+                    let limit = if dropped {
+                        IdleLimit::PowerOff
+                    } else {
+                        IdleLimit::Doze
+                    };
+                    let mode = timer.update_limited(pressed, evidence, limit);
+                    let mut expected = match (pressed, evidence) {
+                        (true, _) | (_, ShutdownEvidence::Unsafe) => 0,
+                        (_, ShutdownEvidence::Missing) => ticks.min(IDLE_SHUTDOWN_AT - 1),
+                        (_, ShutdownEvidence::Parked) => (ticks + 1).min(IDLE_OFF_AT),
+                    };
+                    if !dropped && model_idle_mode(expected) >= IdleMode::ShuttingDown {
+                        expected = IDLE_SHUTDOWN_AT - 1;
+                    }
+                    assert_eq!(timer.ticks(), expected);
+                    assert_eq!(mode, model_idle_mode(expected));
+                    if mode == IdleMode::Off {
+                        assert!(dropped && !pressed && evidence == ShutdownEvidence::Parked);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn real_cadence_seven_polls_plus_one_imu_tracks_76ms_targets() {
     for phase in 0u32..8 {
         let mut timer = IdleTimer::new();

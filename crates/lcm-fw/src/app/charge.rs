@@ -1,5 +1,6 @@
 //! Charging and pack-voltage state.
 
+use crate::power::IdleLimit;
 use core::num::NonZeroU32;
 use lcm_core::{DisplaySample, RefloatState, Source};
 
@@ -102,6 +103,14 @@ impl VoltageDropWatch {
             self.drop_dwell = 0;
         }
         false
+    }
+
+    pub(super) const fn idle_limit(&self) -> IdleLimit {
+        if self.has_dropped() {
+            IdleLimit::PowerOff
+        } else {
+            IdleLimit::Doze
+        }
     }
 
     pub(super) const fn has_dropped(&self) -> bool {

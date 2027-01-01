@@ -5,6 +5,7 @@ use super::imu::IMU_STALE_MISSES;
 use super::lighting::scale_pct_to_u8 as scale_percent;
 use super::*;
 use crate::menu::SettingSlot;
+use crate::power::ShutdownEvidence;
 use crate::tests::strategies::{arb_brightness, arb_footpad, arb_refloat_state};
 use core::num::NonZeroU8;
 use lcm_core::anim::{Animator, BAR_PIXELS, Effect};

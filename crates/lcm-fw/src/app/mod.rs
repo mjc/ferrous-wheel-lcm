@@ -42,7 +42,7 @@ use crate::{
     divider::Divider,
     input::{Button, ButtonAction, ButtonSample},
     menu::{SettingSlot, SlotCue, SlotEditor},
-    power::{IdleMode, IdleTimer, Shutdown, ShutdownEvidence},
+    power::{IdleMode, IdleTimer, Shutdown},
     uart::UartIdle,
 };
 
@@ -553,10 +553,11 @@ impl App {
                 let _ = self.idle.observe_imu_slot(pressed, safe);
             }
             Some(ev) => {
-                let mode = self.idle.update(pressed, ev);
-                if mode >= IdleMode::ShuttingDown && !self.voltage_watch.has_dropped() {
-                    self.idle.hold_dozing();
-                } else if mode == IdleMode::Off && ev == ShutdownEvidence::Parked {
+                if self
+                    .idle
+                    .update_limited(pressed, ev, self.voltage_watch.idle_limit())
+                    == IdleMode::Off
+                {
                     return self.shutdown_outputs(platform, PARKED_SHUTDOWN_CHIRP_MS);
                 }
             }
