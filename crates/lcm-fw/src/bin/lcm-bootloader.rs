@@ -656,12 +656,15 @@ mod target {
         }
     }
 
-    // Code golf: this skips the empty-slice check, so `bytes` must not be empty
-    // even though the signature does not enforce it.
-    /// Non-empty CRC-16/XMODEM helper returning a masked `u16` (saves the empty-slice
-    /// check and caller `uxth` compared to `vesc_protocol::crc16_update`).
+    // Code golf: the unsafe non-empty precondition skips the empty-slice check
+    // and caller `uxth` compared to `vesc_protocol::crc16_update`.
+    /// CRC-16/XMODEM helper returning a masked `u16`.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must not be empty.
     #[inline(never)]
-    fn crc16(mut crc: u32, bytes: &[u8]) -> u32 {
+    unsafe fn crc16(mut crc: u32, bytes: &[u8]) -> u32 {
         let mut ptr = bytes.as_ptr();
         let end = ptr.wrapping_add(bytes.len());
         loop {
@@ -713,7 +716,9 @@ mod target {
             if (entry_pc & 1) == 0 || entry_pc <= base + min_entry_off || entry_pc >= base + size {
                 return None;
             }
-            let calc = crc16(crc16(0, fields), body);
+            #[expect(unsafe_code, reason = "both image CRC slices are non-empty")]
+            // SAFETY: fields is the fixed non-empty header and body has a validated image length.
+            let calc = unsafe { crc16(unsafe { crc16(0, fields) }, body) };
             let (_, tail) = page.split_first_chunk::<CRC_OFFSET>()?;
             let (crc_bytes, _) = tail.split_first_chunk::<2>()?;
             if calc != u32::from(u16::from_be_bytes(*crc_bytes)) {
@@ -774,7 +779,9 @@ mod target {
         frame.write_word::<4>(HDR_W1_TX);
         frame.write_word::<8>(w2);
         let rx = &mut frame.buf;
-        let c = crc16(0, &rx[2..13]);
+        #[expect(unsafe_code, reason = "frame header CRC slice is non-empty")]
+        // SAFETY: the fixed header range contains 11 bytes.
+        let c = unsafe { crc16(0, &rx[2..13]) };
         rx[13] = (c >> 8).to_le_bytes()[0];
         rx[14] = c.to_le_bytes()[0];
         rx[15] = 3;
@@ -827,7 +834,13 @@ mod target {
         if frame.read_word::<4>() == HDR_W1_TX + HDR_W1_RX_DELTA
             && frame.read_word::<8>() == w2
             && frame.buf[RESPONSE_LEN - 1] == 3
-            && crc16(0, &frame.buf[2..143]) == 0
+            && {
+                #[expect(unsafe_code, reason = "fixed response CRC slice is non-empty")]
+                // SAFETY: the fixed response range contains 141 bytes.
+                unsafe {
+                    crc16(0, &frame.buf[2..143]) == 0
+                }
+            }
         {
             ExchangeOutcome::Verified
         } else {
