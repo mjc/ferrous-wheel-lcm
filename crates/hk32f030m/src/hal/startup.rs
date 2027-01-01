@@ -109,6 +109,20 @@ impl GpioUpdate {
     }
 }
 
+// Both alternate-function registers must survive the conversion from PortConfig.
+const _: () = {
+    use crate::regs::{AlternateFunction, GPIOC_BASE};
+
+    let config = PortConfig::<GPIOC_BASE>::empty()
+        .alternate::<0>(AlternateFunction::Af1)
+        .alternate::<8>(AlternateFunction::Af1);
+    let updates = GpioUpdate::new(config);
+    assert!(updates.0[1].fields.clear() == config.afrl().clear());
+    assert!(updates.0[1].fields.set() == config.afrl().set());
+    assert!(updates.0[2].fields.clear() == config.afrh().clear());
+    assert!(updates.0[2].fields.set() == config.afrh().set());
+};
+
 // HSI with undivided AHB/APB, a /8 flash clock and HSI-clocked USART1.
 // Enabling clocks here does not configure GPIO or start USART1.
 const CLOCK_SETUP: [Update; 5] = [
