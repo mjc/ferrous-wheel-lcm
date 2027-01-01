@@ -1,18 +1,22 @@
 use super::*;
 
-fn render_production_bar(
-    telemetry: &Telemetry,
-    prefs: &Preferences,
+struct RenderCase {
     soc: Option<u8>,
     charge_state: super::super::charge::ChargeState,
     mode: IdleMode,
     active_slot: Option<SettingSlot>,
     flags: u8,
     phase: u8,
+}
+
+fn render_production_bar(
+    telemetry: &Telemetry,
+    prefs: &Preferences,
+    case: RenderCase,
 ) -> [[u8; 3]; BAR_PIXELS] {
     let mut lighting = super::super::lighting::Lighting::new();
     lighting.observe_sample(telemetry, None);
-    if let Some(soc) = soc {
+    if let Some(soc) = case.soc {
         lighting.observe_battery(Percent::try_new(soc).unwrap());
     }
     let display = telemetry.display_sample();
@@ -22,11 +26,11 @@ fn render_production_bar(
         &super::super::lighting::LightingInput {
             telemetry: Some(&display),
             prefs,
-            mode,
-            active_slot,
-            charge_state,
-            flags,
-            phase,
+            mode: case.mode,
+            active_slot: case.active_slot,
+            charge_state: case.charge_state,
+            flags: case.flags,
+            phase: case.phase,
             dt_ms: 4,
         },
     );
@@ -60,12 +64,14 @@ fn lock_indicator_beats_footpads_and_status_leds_off() {
     let pixels = render_production_bar(
         &telemetry,
         &prefs,
-        None,
-        super::super::charge::ChargeState::None,
-        IdleMode::Parked,
-        None,
-        super::super::lighting::LIGHT_SAFE,
-        0,
+        RenderCase {
+            soc: None,
+            charge_state: super::super::charge::ChargeState::None,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 0,
+        },
     );
     let mut expected = [[0; 3]; BAR_PIXELS];
     Animator::new().render_effect(Effect::Breathe, 0, 96, &mut expected);
@@ -80,12 +86,14 @@ fn critical_battery_is_visible_when_parked_and_charging_takes_priority() {
     let critical = render_production_bar(
         &telemetry,
         &prefs,
-        Some(3),
-        super::super::charge::ChargeState::None,
-        IdleMode::Parked,
-        None,
-        super::super::lighting::LIGHT_SAFE,
-        phase,
+        RenderCase {
+            soc: Some(3),
+            charge_state: super::super::charge::ChargeState::None,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase,
+        },
     );
     assert!(
         critical
@@ -96,12 +104,14 @@ fn critical_battery_is_visible_when_parked_and_charging_takes_priority() {
     let charging = render_production_bar(
         &telemetry,
         &prefs,
-        Some(3),
-        super::super::charge::ChargeState::Charging,
-        IdleMode::Parked,
-        None,
-        super::super::lighting::LIGHT_SAFE,
-        phase,
+        RenderCase {
+            soc: Some(3),
+            charge_state: super::super::charge::ChargeState::Charging,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase,
+        },
     );
     let pulse = lcm_core::anim::pulse_half(128, phase);
     let mut expected = [[0; 3]; BAR_PIXELS];
@@ -123,12 +133,14 @@ fn fault_handtest_and_menu_overlay_precedence_is_preserved() {
     let fault_pixels = render_production_bar(
         &fault,
         &prefs,
-        Some(50),
-        ChargeState::Charging,
-        IdleMode::Parked,
-        None,
-        super::super::lighting::LIGHT_SAFE,
-        0,
+        RenderCase {
+            soc: Some(50),
+            charge_state: ChargeState::Charging,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 0,
+        },
     );
     let mut expected_fault = [[0; 3]; BAR_PIXELS];
     expected_fault[..3].fill([255, 0, 0]);
@@ -144,12 +156,14 @@ fn fault_handtest_and_menu_overlay_precedence_is_preserved() {
     let handtest_pixels = render_production_bar(
         &handtest,
         &prefs,
-        None,
-        ChargeState::None,
-        IdleMode::Parked,
-        None,
-        super::super::lighting::LIGHT_SAFE,
-        12,
+        RenderCase {
+            soc: None,
+            charge_state: ChargeState::None,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 12,
+        },
     );
     let mut expected_handtest = [[0; 3]; BAR_PIXELS];
     Animator::new().render_handtest_idle(FootpadState::Left, 12, 128, &mut expected_handtest);
@@ -161,12 +175,14 @@ fn fault_handtest_and_menu_overlay_precedence_is_preserved() {
     let menu_pixels = render_production_bar(
         &handtest,
         &prefs,
-        None,
-        ChargeState::None,
-        IdleMode::Active,
-        Some(SettingSlot::DutyAlarm),
-        super::super::lighting::LIGHT_SAFE,
-        2,
+        RenderCase {
+            soc: None,
+            charge_state: ChargeState::None,
+            mode: IdleMode::Active,
+            active_slot: Some(SettingSlot::DutyAlarm),
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 2,
+        },
     );
     assert_eq!(&menu_pixels[..7], &[[255, 0, 0]; 7]);
     assert_eq!(&menu_pixels[7..], &[[0; 3]; BAR_PIXELS - 7]);
@@ -174,23 +190,27 @@ fn fault_handtest_and_menu_overlay_precedence_is_preserved() {
     let shutdown_pixels = render_production_bar(
         &handtest,
         &prefs,
-        None,
-        ChargeState::None,
-        IdleMode::ShuttingDown,
-        Some(SettingSlot::DutyAlarm),
-        super::super::lighting::LIGHT_SAFE,
-        0,
+        RenderCase {
+            soc: None,
+            charge_state: ChargeState::None,
+            mode: IdleMode::ShuttingDown,
+            active_slot: Some(SettingSlot::DutyAlarm),
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 0,
+        },
     );
     assert_eq!(shutdown_pixels, [[255, 0, 0]; BAR_PIXELS]);
     let menu_returns = render_production_bar(
         &handtest,
         &prefs,
-        None,
-        ChargeState::None,
-        IdleMode::ShuttingDown,
-        Some(SettingSlot::DutyAlarm),
-        super::super::lighting::LIGHT_SAFE,
-        16,
+        RenderCase {
+            soc: None,
+            charge_state: ChargeState::None,
+            mode: IdleMode::ShuttingDown,
+            active_slot: Some(SettingSlot::DutyAlarm),
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 16,
+        },
     );
     assert_eq!(&menu_returns[..7], &[[255, 0, 0]; 7]);
     assert_eq!(&menu_returns[7..], &[[0; 3]; BAR_PIXELS - 7]);
@@ -206,12 +226,14 @@ fn status_leds_off_is_dark_but_footpads_still_render() {
         render_production_bar(
             &telemetry,
             &prefs,
-            None,
-            super::super::charge::ChargeState::None,
-            IdleMode::Parked,
-            None,
-            super::super::lighting::LIGHT_SAFE,
-            0,
+            RenderCase {
+                soc: None,
+                charge_state: super::super::charge::ChargeState::None,
+                mode: IdleMode::Parked,
+                active_slot: None,
+                flags: super::super::lighting::LIGHT_SAFE,
+                phase: 0,
+            },
         ),
         [[0; 3]; BAR_PIXELS]
     );
@@ -220,12 +242,14 @@ fn status_leds_off_is_dark_but_footpads_still_render() {
     let pads = render_production_bar(
         &telemetry,
         &prefs,
-        None,
-        super::super::charge::ChargeState::None,
-        IdleMode::Parked,
-        None,
-        super::super::lighting::LIGHT_SAFE,
-        0,
+        RenderCase {
+            soc: None,
+            charge_state: super::super::charge::ChargeState::None,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 0,
+        },
     );
     assert!(pads.iter().any(|pixel| *pixel != [0; 3]));
 }
