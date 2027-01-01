@@ -122,6 +122,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     )?;
     rows.push(updater.row);
     update::seal_bl_updater(&mut updater.bytes)?;
+    replace_file(&updater.path, &updater.bytes)?;
     let app = compile_and_audit(
         BuildSpec {
             root: &root,
