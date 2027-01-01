@@ -292,18 +292,26 @@ fn vesc_packet(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn parked_refloat_reply(voltage: u16) -> Vec<u8> {
+fn refloat_reply(voltage: u16, riding: bool) -> Vec<u8> {
     let flags = LcmFlags {
-        state: RefloatState::FaultStartup,
-        footpad: FootpadState::None,
+        state: if riding {
+            RefloatState::Running
+        } else {
+            RefloatState::FaultStartup
+        },
+        footpad: if riding {
+            FootpadState::Both
+        } else {
+            FootpadState::None
+        },
         handtest: false,
     };
     let brightness = LcmBrightness::parse([90, 15, 50]).expect("valid brightness");
     let sample = LcmSample::try_new(
         flags,
         0,
-        0,
-        0,
+        if riding { 40 } else { 0 },
+        if riding { 3200 } else { 0 },
         0,
         Decivolts::try_new(voltage).expect("valid voltage"),
         LcmExtension::Lighting {

@@ -130,3 +130,114 @@ fn uart_reply_and_imu_timeout_share_the_same_frame_period() {
         frames.len()
     );
 }
+
+#[test]
+#[ignore = "linked ARM IMU throughput experiment"]
+fn ride_imu_50() {
+    let bins = build_firmware();
+    let root = target_root();
+    let cache =
+        target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref()).join("lcm-shim-emu-cache");
+    let path = compile_one(&root, &cache, "lcm-app", &["--features", "imu-probe"], None);
+    let app = fs::read(path).unwrap();
+    println!("baseline={} probe={}", bins.app.len(), app.len());
+    let max_gap = |xs: &[u32]| xs.windows(2).map(|w| w[1] - w[0]).max().unwrap_or_default();
+    // 40 normal intervals include two regular IMU slots and three battery slots.
+    let expected: Vec<_> = (0..=40)
+        .filter(|i| !matches!(i, 15 | 31))
+        .map(|i| i * 76)
+        .collect();
+    for (case, delay) in [
+        ("baseline", Some(3)),
+        ("fast", Some(3)),
+        ("fast", Some(6)),
+        ("fast", Some(8)),
+        ("slow", Some(12)),
+        ("slow", Some(25)),
+        ("silent", None),
+        ("lost", Some(3)),
+        ("off", Some(3)),
+    ] {
+        let binary = if case == "baseline" { &bins.app } else { &app };
+        let image = package_app(ImageVersion::try_new(1).unwrap(), binary).unwrap();
+        let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
+        let mut cfg = EmuConfig {
+            ride: Some(RideProbe {
+                imu_ms: delay,
+                drop_fourth: case == "lost",
+            }),
+            decivolts: 800,
+            app_reply_delay_ms: 3,
+            stop_after_refloat_polls: Some(36),
+            max_insns: 200_000_000,
+            ..EmuConfig::cold_boot()
+        };
+        if case == "off" {
+            let mut prefs = Preferences::defaults();
+            prefs.apply_bar_effect(Effect::Off);
+            cfg.eeprom[..PREFS_BYTES].copy_from_slice(&prefs.encode());
+        }
+        let res = run_unicorn(&flash, cfg);
+        if case == "off" {
+            // The normal boot helper requires PA1 to illuminate.
+            assert_eq!(res.stop_reason, Some(StopReason::RefloatPollsReached));
+            assert_eq!(res.app_led_on_writes, 0);
+            assert_eq!(res.ws2812_during_uart, 0);
+            assert!(!res.grb.is_empty());
+        } else {
+            assert_app_running_cleanly(&res);
+        }
+        let t = &res.trace;
+        let times: Vec<_> = t.primary.iter().map(|ms| ms - t.primary[0]).collect();
+        let elapsed = times.last().copied().unwrap();
+        let hz = f64::from(u32::try_from(t.received.len()).unwrap()) * 1000.0 / f64::from(elapsed);
+        println!(
+            "{case} delay={delay:?} stack={} elapsed={elapsed} requests={} replies={} rate={hz:.2} max_gap={} frames={} max_led_gap={} watchdog={} overlap={}",
+            res.app_stack_bytes,
+            t.imu.len(),
+            t.received.len(),
+            max_gap(&t.received),
+            t.leds.len(),
+            max_gap(&t.leds),
+            res.periods_ms.iter().max().unwrap(),
+            res.ws2812_during_uart
+        );
+        assert!(res.periods_ms.iter().all(|&dt| dt <= 1));
+        assert_eq!(res.grb.len(), t.leds.len() * 30);
+        assert_eq!(times.len(), expected.len());
+        if case == "lost" {
+            // The first timeout can extend one interval. No subsequent probe
+            // may run and shift another primary exchange.
+            println!("interval spanning timeout: {} ms", times[1]);
+            assert!(times[1] <= 91);
+            assert!(
+                times
+                    .windows(2)
+                    .skip(1)
+                    .zip(expected.windows(2).skip(1))
+                    .all(|(a, b)| a[1] - a[0] == b[1] - b[0])
+            );
+            assert_eq!(t.imu.len(), 6);
+            assert_eq!(t.received.len(), 5);
+            continue;
+        }
+        assert_eq!(times, expected);
+        match case {
+            "fast" => {
+                assert!((49.0..=51.0).contains(&hz));
+                assert_eq!(t.imu.len(), t.received.len());
+                assert!(max_gap(&t.received) <= 32);
+                assert!(max_gap(&t.leds) <= 12);
+            }
+            "off" => {
+                assert!(res.grb.iter().all(|&b| b == 0));
+                assert_eq!(t.imu.len(), 2);
+            }
+            "baseline" => assert_eq!(t.imu.len(), 2),
+            _ => {
+                assert_eq!(t.imu.len(), 3);
+                assert!(max_gap(&t.leds) <= 36);
+            }
+        }
+    }
+}

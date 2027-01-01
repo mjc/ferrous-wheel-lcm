@@ -31,6 +31,8 @@ refloat-protocol = { workspace = true }
 default = []
 bl-updater = []
 shim-migrator = []
+# Linked ARM emulator timing experiment only.
+imu-probe = []
 emulator = ["dep:unicorn-engine"]
 
 [[bin]]

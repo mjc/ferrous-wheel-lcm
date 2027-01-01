@@ -29,6 +29,12 @@ impl<const PERIOD: u8> Divider<PERIOD> {
         Self { rem: 0 }
     }
 
+    /// Number of ticks after this one strictly before the next deadline.
+    #[cfg(all(target_os = "none", feature = "imu-probe"))]
+    pub(crate) const fn spare_ticks(&self) -> u8 {
+        self.rem
+    }
+
     /// Advance by one tick and return `true` when `PERIOD` ticks have elapsed.
     #[inline(always)]
     pub fn tick(&mut self) -> bool {

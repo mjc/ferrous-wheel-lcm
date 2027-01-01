@@ -46,6 +46,8 @@ pub struct EmuConfig {
     pub(super) cut: Option<FlashCut>,
     /// Delay RXNE on app replies to exercise scheduling across tick boundaries.
     pub(super) app_reply_delay_ms: u32,
+    /// Enable riding replies and provide a fixed IMU delay (None drops replies).
+    pub(super) ride: Option<RideProbe>,
     pub(super) stop_after_refloat_polls: Option<usize>,
     pub(super) inject_enter_ota_at_poll: Option<usize>,
     pub(super) adc_charge_raw: u16,
@@ -74,6 +76,7 @@ impl EmuConfig {
             writable_flash_range: APP_ROM..ROM + FLASH_SIZE as u64,
             cut: None,
             app_reply_delay_ms: 0,
+            ride: None,
             stop_after_refloat_polls: Some(8),
             inject_enter_ota_at_poll: None,
             adc_charge_raw: 0,
@@ -94,7 +97,24 @@ impl EmuConfig {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct RideProbe {
+    pub(super) imu_ms: Option<u32>,
+    pub(super) drop_fourth: bool,
+}
+
+#[derive(Default, Clone)]
+pub struct RideTrace {
+    pub(super) primary: Vec<u32>,
+    pub(super) imu: Vec<u32>,
+    pub(super) received: Vec<u32>,
+    pub(super) leds: Vec<u32>,
+}
+
 struct EmuState<'a> {
+    ride: Option<RideProbe>,
+    trace: RideTrace,
+    imu_in_flight: bool,
     wrpr: u32,
     allow_flash_writes: bool,
     allow_slot_b_standalone: bool,
@@ -220,6 +240,9 @@ impl EmuState<'_> {
         let byte = self.grb.last_mut().unwrap();
         *byte = (*byte << 1) | bit;
         self.bit_count += 1;
+        if self.ride.is_some() && self.bit_count.is_multiple_of(240) {
+            self.trace.leds.push(self.sim_ms);
+        }
     }
 
     fn finish_bl_pulse(&mut self) {
@@ -249,6 +272,7 @@ impl EmuState<'_> {
 }
 
 pub struct EmuResult {
+    pub(super) trace: RideTrace,
     pub(super) flash: [u8; FLASH_SIZE],
     pub(super) eeprom: [u8; EEPROM_BYTES],
     pub(super) stop_reason: Option<StopReason>,
@@ -416,6 +440,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         sim_ms: 0,
         last_poll_ms: None,
         app_reply_delay_ms: cfg.app_reply_delay_ms,
+        ride: cfg.ride,
+        trace: RideTrace::default(),
+        imu_in_flight: false,
         poll_periods_ms: Vec::new(),
         in_app: false,
         app_instructions: count_app_instructions.then_some(0),
@@ -654,9 +681,14 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 let sr = usart1::ISR_TXE
                     | usart1::ISR_TC
                     | if st.rdr.is_some()
-                        && st
-                            .last_poll_ms
-                            .is_none_or(|sent| st.sim_ms - sent >= st.app_reply_delay_ms)
+                        && st.last_poll_ms.is_none_or(|sent| {
+                            st.sim_ms - sent
+                                >= if st.imu_in_flight {
+                                    st.ride.and_then(|r| r.imu_ms).unwrap_or(u32::MAX)
+                                } else {
+                                    st.app_reply_delay_ms
+                                }
+                        })
                     {
                         usart1::ISR_RXNE
                     } else {
@@ -667,6 +699,10 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 let byte = st.rdr.take().unwrap_or(0);
                 if let Some(next) = st.rx.pop_front() {
                     st.rdr = Some(next);
+                }
+                if st.imu_in_flight && st.rdr.is_none() {
+                    st.trace.received.push(st.sim_ms);
+                    st.imu_in_flight = false;
                 }
                 put_u32(uc, addr, u32::from(byte));
             } else if addr == ADC1 + u64::from(adc1::ISR) {
@@ -1615,11 +1651,14 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     if let Some(prev) = st.last_poll_ms.replace(st.sim_ms) {
                         st.poll_periods_ms.push(st.sim_ms - prev);
                     }
+                    if st.ride.is_some() {
+                        st.trace.primary.push(st.sim_ms);
+                    }
                     st.refloat_polls += 1;
                     if st.inject_enter_ota_at_poll == Some(st.refloat_polls) {
                         st.queue_rx_bytes(&ENTER_OTA_FRAME);
                     } else {
-                        let reply = parked_refloat_reply(st.decivolts);
+                        let reply = refloat_reply(st.decivolts, st.ride.is_some());
                         st.queue_rx_bytes(&reply);
                     }
                     if st.stop_after_refloat_polls == Some(st.refloat_polls) {
@@ -1662,6 +1701,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     }
                 } else if frame == lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME {
                     // Dedicated cmd 51 battery SoC query: respond with exact VESC battery_level (80%).
+                    if in_app && st.ride.is_some() {
+                        st.trace.primary.push(st.sim_ms);
+                    }
                     if in_app && let Some(prev) = st.last_poll_ms.replace(st.sim_ms) {
                         st.poll_periods_ms.push(st.sim_ms - prev);
                     }
@@ -1676,6 +1718,17 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     let reply = vesc_packet(&payload);
                     st.queue_rx_bytes(&reply);
                 } else if in_app && frame == lcm_core::imu::COMM_GET_IMU_DATA_FRAME {
+                    if let Some(probe) = st.ride {
+                        st.trace.imu.push(st.sim_ms);
+                        if probe.imu_ms.is_some() && !(probe.drop_fourth && st.trace.imu.len() == 4) {
+                            let mut payload = [0u8; 11];
+                            payload[..3].copy_from_slice(&[65, 0, 3]);
+                            let roll = if st.sim_ms % 800 < 400 { 0.2_f32 } else { -0.2 };
+                            payload[3..7].copy_from_slice(&roll.to_be_bytes());
+                            st.imu_in_flight = true;
+                            st.queue_rx_bytes(&vesc_packet(&payload));
+                        }
+                    }
                     if let Some(prev) = st.last_poll_ms.replace(st.sim_ms) {
                         st.poll_periods_ms.push(st.sim_ms - prev);
                     }
@@ -1771,6 +1824,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         iwdg_sr_cleared_seen: st.iwdg_sr_cleared_seen,
         iwdg_initial_reload_seen: st.iwdg_initial_reload_seen,
         app_iwdg_pets: st.app_iwdg_pets,
+        trace: st.trace.clone(),
         periods_ms: st.periods_ms.clone(),
         poll_periods_ms: st.poll_periods_ms.clone(),
         power_off_iwdg_pets: st.power_off_iwdg_pets,

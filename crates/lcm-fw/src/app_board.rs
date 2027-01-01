@@ -114,6 +114,9 @@ pub fn run_app() -> ! {
         app.load_prefs_with_buf(&mut platform, prefs_buf);
     }
     let mut uart = UartSession::<PollKind, Exchange>::new();
+    #[cfg(feature = "imu-probe")]
+    let (mut probe_due, mut probe_start, mut probe_ok, mut probe_timer) =
+        (false, None, true, Divider::<20>::fire_first());
     let mut now_ms: u8 = 0;
     let mut poll_div = Divider::<POLL_PERIOD_MS>::fire_first();
     let mut adc_div = Divider::<ADC_PERIOD_MS>::fire_first();
@@ -127,6 +130,20 @@ pub fn run_app() -> ! {
             now_ms,
         ) {
             let payload = len.map(|len| &frame[..usize::from(len.get())]);
+            #[cfg(feature = "imu-probe")]
+            if let Some(sent) = probe_start.take() {
+                // Fail closed for this run. Never age the normal battery, button,
+                // idle or orientation trackers on an extra exchange.
+                probe_ok = now_ms.wrapping_sub(sent) <= 8
+                    && payload
+                        .and_then(vesc_protocol::parse_short_frame)
+                        .and_then(lcm_core::imu::decode_imu_flags)
+                        .is_some();
+                AppAction::Continue
+            } else {
+                app.observe_frame(kind, payload, &mut platform)
+            }
+            #[cfg(not(feature = "imu-probe"))]
             app.observe_frame(kind, payload, &mut platform)
         } else {
             AppAction::Continue
@@ -145,12 +162,39 @@ pub fn run_app() -> ! {
                 });
             }
 
+            #[cfg(feature = "imu-probe")]
+            if probe_timer.tick() {
+                probe_due = true;
+            }
             if poll_div.tick_when(uart.is_idle()) {
                 let request = app.next_exchange(&mut frame);
+                #[cfg(feature = "imu-probe")]
+                if matches!(request, Exchange::Poll(crate::app::PollRequest::Imu)) {
+                    probe_due = false;
+                }
                 uart.begin(&mut port, request, now_ms);
             }
 
             action = app.tick_1ms(&mut platform, uart.idle_window());
+
+            // Let any due pixel transfer finish first. Reserve a 2 ms margin
+            // beyond the 8 ms target. The first slow reply can still overrun.
+            #[cfg(feature = "imu-probe")]
+            if action == AppAction::Continue
+                && probe_due
+                && probe_ok
+                && uart.is_idle()
+                && poll_div.spare_ticks() >= 10
+                && app.probe_ride()
+            {
+                probe_due = false;
+                probe_start = Some(now_ms);
+                uart.begin(
+                    &mut port,
+                    Exchange::Poll(crate::app::PollRequest::Imu),
+                    now_ms,
+                );
+            }
         }
 
         match action {

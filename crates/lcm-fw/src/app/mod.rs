@@ -332,6 +332,16 @@ impl App {
         }
     }
 
+    #[cfg(all(feature = "imu-probe", target_os = "none"))]
+    pub(crate) fn probe_ride(&self) -> bool {
+        self.telemetry.is_fresh()
+            && self.store.prefs.enable_status_leds()
+            && self
+                .telemetry
+                .current_ref()
+                .is_some_and(|t| matches!(t.motion, Motion::Riding { .. }))
+    }
+
     /// A queued settings reply takes this slot without advancing the poll schedule.
     pub(crate) fn next_exchange(&mut self, frame: &mut [u8; lcm_core::MAX_FRAME]) -> Exchange {
         if let Some(reply) = frame.first_chunk_mut::<{ settings::RESPONSE_FRAME_LEN }>()
