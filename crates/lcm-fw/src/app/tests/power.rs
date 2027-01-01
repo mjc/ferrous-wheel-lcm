@@ -370,7 +370,7 @@ fn full_charge_reminds_once_per_hour_and_resets_when_unplugged() {
     assert!(!charge.take_full_reminder());
 
     // Silent through 59:59.980, fires once at exactly 1 hour (3,600,000 ms).
-    let ticks_per_hour = u32::from(crate::app::trackers::FULL_CHARGE_REMINDER_SECS) * 50;
+    let ticks_per_hour = u32::from(crate::app::charge::FULL_CHARGE_REMINDER_SECS) * 50;
     for _ in 0..ticks_per_hour - 1 {
         assert_eq!(charge.update(None, true, true, 20), ChargeState::Full);
         assert!(!charge.take_full_reminder());
@@ -458,7 +458,7 @@ fn full_charge_reminder_waits_when_pending_tone_is_occupied() {
     });
     app.lighting.observe_battery(Percent::MAX);
 
-    let ticks_per_hour = u32::from(crate::app::trackers::FULL_CHARGE_REMINDER_SECS) * 50;
+    let ticks_per_hour = u32::from(crate::app::charge::FULL_CHARGE_REMINDER_SECS) * 50;
     for _ in 0..100 + ticks_per_hour - 1 {
         let _ = app.charge.update_20ms(None, true, true);
     }

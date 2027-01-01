@@ -13,7 +13,7 @@ use lcm_core::{
 };
 
 use super::Platform;
-use super::trackers::{ChargeState, is_disabled_refloat};
+use super::{charge::ChargeState, telemetry::is_disabled_refloat};
 use crate::{menu::SettingSlot, power::IdleMode};
 
 /// Headlight slew step per 20 ms tick (`2% / 20 ms` ≈ `100 %/s`).

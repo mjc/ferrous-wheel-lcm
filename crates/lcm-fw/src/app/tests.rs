@@ -1,8 +1,8 @@
 extern crate std;
 
 use super::eeprom_prefs::MAX_WRITE_ATTEMPTS;
+use super::imu::IMU_STALE_MISSES;
 use super::lighting::scale_pct_to_u8 as scale_percent;
-use super::trackers::IMU_STALE_MISSES;
 use super::*;
 use crate::menu::SettingSlot;
 use crate::tests::strategies::{arb_brightness, arb_footpad, arb_refloat_state};

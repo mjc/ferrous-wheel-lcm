@@ -330,7 +330,7 @@ fn display_scene_precedence_and_override_state_advancement() {
             prefs: &direct_prefs,
             mode: IdleMode::Active,
             active_slot: Some(SettingSlot::DutyAlarm),
-            charge_state: super::super::trackers::ChargeState::None,
+            charge_state: super::super::charge::ChargeState::None,
             flags: super::super::lighting::LIGHT_SAFE,
             phase: 2,
             dt_ms: 76,
@@ -350,7 +350,7 @@ fn display_scene_precedence_and_override_state_advancement() {
             prefs: &direct_prefs,
             mode: IdleMode::ShuttingDown,
             active_slot: Some(SettingSlot::DutyAlarm),
-            charge_state: super::super::trackers::ChargeState::None,
+            charge_state: super::super::charge::ChargeState::None,
             flags: super::super::lighting::LIGHT_SAFE,
             phase: 8,
             dt_ms: 76,
@@ -453,8 +453,8 @@ fn arb_setting_slot() -> impl Strategy<Value = SettingSlot> {
     )
 }
 
-fn arb_charge_state() -> impl Strategy<Value = super::super::trackers::ChargeState> {
-    use super::super::trackers::ChargeState;
+fn arb_charge_state() -> impl Strategy<Value = super::super::charge::ChargeState> {
+    use super::super::charge::ChargeState;
     prop::sample::select(&[ChargeState::None, ChargeState::Charging, ChargeState::Full][..])
 }
 

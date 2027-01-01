@@ -866,10 +866,7 @@ fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_re
     });
     assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     assert!(!app.store.prefs.active_low_charge_sense());
-    assert_eq!(
-        app.charge.state(),
-        super::super::trackers::ChargeState::None
-    );
+    assert_eq!(app.charge.state(), super::super::charge::ChargeState::None);
 
     // A PD2 >= 2.5 V reading is treated as evidence of an ADV2 active-low pull-up and persists it.
     app.observe_adc(AdcState {
@@ -897,15 +894,12 @@ fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_re
     assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     assert_eq!(
         app.charge.state(),
-        super::super::trackers::ChargeState::Charging
+        super::super::charge::ChargeState::Charging
     );
     for _ in 0..30 {
         assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     }
-    assert_eq!(
-        app.charge.state(),
-        super::super::trackers::ChargeState::Full
-    );
+    assert_eq!(app.charge.state(), super::super::charge::ChargeState::Full);
 }
 
 #[test]

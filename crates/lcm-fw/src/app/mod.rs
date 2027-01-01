@@ -2,12 +2,14 @@
 #![forbid(unsafe_code)]
 
 mod bms;
+mod charge;
 mod eeprom_prefs;
+mod imu;
 mod lighting;
 mod remote;
+mod telemetry;
 #[cfg(test)]
 mod tests;
-mod trackers;
 
 use hk32f030m::EepromRegion;
 
@@ -23,14 +25,14 @@ use lcm_protocol::{
 use vesc_protocol::parse_short_frame;
 
 use self::bms::BmsState;
+use self::charge::{ChargeState, ChargeTracker, VoltageDropWatch};
 use self::eeprom_prefs::PrefsStore;
+use self::imu::ImuTracker;
 use self::lighting::{
     LIGHT_ADVANCE_ANIM, LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_SAFE, Lighting, LightingInput,
 };
-pub use self::trackers::AdcState;
-use self::trackers::{
-    ChargeState, ChargeTracker, FreshInput, ImuTracker, TelemetryTracker, VoltageDropWatch,
-};
+pub use self::telemetry::AdcState;
+use self::telemetry::{FreshInput, TelemetryTracker};
 use crate::{
     buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
     divider::Divider,
