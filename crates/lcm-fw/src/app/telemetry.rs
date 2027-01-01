@@ -283,7 +283,8 @@ impl TelemetryTracker {
                     Source::Vesc => {
                         telemetry.pads = adc_pads;
                         let still = telemetry.erpm == 0
-                            && telemetry.input_current.as_centiamps().unsigned_abs() <= 100;
+                            && telemetry.input_current.as_centiamps().unsigned_abs()
+                                <= lcm_core::PARKED_MAX_INPUT_CENTIAMPS;
                         let evidence =
                             if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
                                 ShutdownEvidence::Missing
