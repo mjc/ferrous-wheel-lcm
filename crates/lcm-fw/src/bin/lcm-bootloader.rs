@@ -664,6 +664,7 @@ mod target {
     ///
     /// `bytes` must not be empty.
     #[inline(never)]
+    #[expect(unsafe_code, reason = "the helper requires non-empty input")]
     unsafe fn crc16(mut crc: u32, bytes: &[u8]) -> u32 {
         let mut ptr = bytes.as_ptr();
         let end = ptr.wrapping_add(bytes.len());
