@@ -250,9 +250,7 @@ impl Shutdown {
     /// releasing the button immediately cancels any in-progress hold, while
     /// keeping the button pressed pauses without advancing toward shutdown.
     pub fn observe_button_without_poll(&mut self, pressed: bool) {
-        if !pressed {
-            self.state = NonZeroU8::new(1);
-        }
+        self.arm_on_release(pressed);
     }
 
     /// Require a released button followed by 31 non-unsafe samples.
@@ -261,8 +259,7 @@ impl Shutdown {
     /// (no Refloat/FOB telemetry, or stationary generic VESC fallback with no
     /// active riding guard) qualify for deliberate manual shutdown.
     pub fn update(&mut self, pressed: bool, evidence: ShutdownEvidence) -> bool {
-        if !pressed {
-            self.state = NonZeroU8::new(1);
+        if self.arm_on_release(pressed) {
             return false;
         }
         if evidence == ShutdownEvidence::Unsafe {
@@ -284,11 +281,20 @@ impl Shutdown {
     /// A button that has not been observed released since boot (or since the hold was
     /// disarmed) never triggers an immediate kill.
     pub fn immediate_fault_kill(&mut self, pressed: bool, fault_active: bool) -> bool {
-        if !pressed {
-            self.state = NonZeroU8::new(1);
+        if self.arm_on_release(pressed) {
             return false;
         }
         fault_active && self.state.is_some()
+    }
+
+    #[inline(always)]
+    fn arm_on_release(&mut self, pressed: bool) -> bool {
+        if pressed {
+            false
+        } else {
+            self.state = NonZeroU8::new(1);
+            true
+        }
     }
 }
 
@@ -361,6 +367,13 @@ pub struct CommHealth {
     silent_since_boot_ms: u32,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommState {
+    Silent,
+    Alive { misses: u8 },
+}
+
 #[cfg(not(test))]
 const _: () = assert!(core::mem::size_of::<CommHealth>() == 1);
 
@@ -385,8 +398,9 @@ impl CommHealth {
     /// Record a missed VESC poll, saturating at `0x7f`.
     #[inline(always)]
     pub fn record_miss(&mut self) {
-        if self.state & 0x7f < 0x7f {
-            self.state = self.state.wrapping_add(1);
+        let misses = self.state & 0x7f;
+        if misses < 0x7f {
+            self.state = (self.state & 0x80) | (misses + 1);
         }
     }
 
@@ -395,8 +409,11 @@ impl CommHealth {
     #[cfg(not(target_os = "none"))]
     pub fn tick_ms(&mut self, dt_ms: u32) {
         #[cfg(test)]
-        if self.state & 0x80 == 0 {
-            self.silent_since_boot_ms = self.silent_since_boot_ms.saturating_add(dt_ms);
+        match self.state() {
+            CommState::Silent => {
+                self.silent_since_boot_ms = self.silent_since_boot_ms.saturating_add(dt_ms);
+            }
+            CommState::Alive { .. } => {}
         }
         #[cfg(not(test))]
         let _ = dt_ms;
@@ -407,7 +424,10 @@ impl CommHealth {
     #[inline(always)]
     #[must_use]
     pub const fn vesc_ever_alive(self) -> bool {
-        self.state & 0x80 != 0
+        match self.state() {
+            CommState::Silent => false,
+            CommState::Alive { .. } => true,
+        }
     }
 
     /// Consecutive missed polls since the last valid reply (or boot).
@@ -415,7 +435,10 @@ impl CommHealth {
     #[inline(always)]
     #[must_use]
     pub const fn consecutive_misses(self) -> u8 {
-        self.state & 0x7f
+        match self.state() {
+            CommState::Silent => self.state,
+            CommState::Alive { misses } => misses,
+        }
     }
 
     /// Milliseconds elapsed since boot with no valid VESC reply (freezes once alive).
@@ -430,7 +453,20 @@ impl CommHealth {
     #[inline(always)]
     #[must_use]
     pub const fn comm_timeout_fault(self) -> bool {
+        // High bit is `Alive`, low 7 bits are `misses`; equivalent to
+        // matching `CommState::Alive { misses } if misses >= COMM_TIMEOUT_MISSES`.
         self.state >= (0x80 | COMM_TIMEOUT_MISSES)
+    }
+
+    #[cfg(test)]
+    const fn state(self) -> CommState {
+        if self.state & 0x80 == 0 {
+            CommState::Silent
+        } else {
+            CommState::Alive {
+                misses: self.state & 0x7f,
+            }
+        }
     }
 }
 

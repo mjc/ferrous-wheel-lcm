@@ -98,13 +98,25 @@ impl SlotCue {
     }
 }
 
-/// Compact 8-byte parked setting-slot editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PadMode {
+    Idle,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenSlot {
+    slot: SettingSlot,
+    mode: PadMode,
+    marker_ms: u16,
+    elapsed_ms: u16,
+}
+
+/// Compact parked setting-slot editor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SlotEditor {
-    slot: Option<SettingSlot>,
-    last_pad: FootpadState,
-    elapsed_ms: u16,
-    marker_ms: u16,
+    open: Option<OpenSlot>,
 }
 
 const _: () = assert!(core::mem::size_of::<SlotEditor>() <= 8);
@@ -113,42 +125,47 @@ impl SlotEditor {
     /// Create a closed slot editor.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            slot: None,
-            last_pad: FootpadState::None,
-            elapsed_ms: 0,
-            marker_ms: 0,
-        }
+        Self { open: None }
     }
 
     /// Return whether a setting slot is currently open.
     #[inline(always)]
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.slot.is_some()
+        self.open.is_some()
     }
 
     /// Return the currently open setting slot, if any.
     #[inline(always)]
     #[must_use]
     pub const fn active_slot(&self) -> Option<SettingSlot> {
-        self.slot
+        match self.open {
+            Some(open) => Some(open.slot),
+            None => None,
+        }
     }
 
     pub(crate) const fn show_marker(&self) -> bool {
-        self.marker_ms != 0
+        match self.open {
+            Some(open) => open.marker_ms != 0,
+            None => false,
+        }
     }
 
     /// Open a setting and announce its number for one second or until an edit.
+    #[inline(always)]
     pub fn open(&mut self, slot: SettingSlot, pads: FootpadState) -> u8 {
-        self.slot = Some(slot);
-        self.last_pad = if pads == FootpadState::Both {
-            FootpadState::None
-        } else {
-            pads
+        let mode = match pads {
+            FootpadState::Left => PadMode::Left,
+            FootpadState::Right => PadMode::Right,
+            FootpadState::None | FootpadState::Both => PadMode::Idle,
         };
-        self.elapsed_ms = 0;
-        self.marker_ms = 1_000;
+        self.open = Some(OpenSlot {
+            slot,
+            mode,
+            marker_ms: 1_000,
+            elapsed_ms: 0,
+        });
         slot.number()
     }
 
@@ -156,8 +173,7 @@ impl SlotEditor {
     ///
     /// Returns `Some(beep_count)` when switching slots, or `None` when closing.
     pub fn step_next(&mut self, pads: FootpadState) -> Option<u8> {
-        let next = self.slot.and_then(SettingSlot::next);
-        match next {
+        match self.active_slot().and_then(SettingSlot::next) {
             Some(slot) => Some(self.open(slot, pads)),
             None => {
                 self.close();
@@ -169,8 +185,7 @@ impl SlotEditor {
     /// Close any open slot immediately.
     #[inline(always)]
     pub fn close(&mut self) {
-        self.slot = None;
-        self.marker_ms = 0;
+        self.open = None;
     }
 
     /// Process stationary footpad input and inactivity timeout for `dt_ms`.
@@ -183,55 +198,51 @@ impl SlotEditor {
         stationary_pads: Option<FootpadState>,
         dt_ms: u16,
     ) -> (bool, SlotCue) {
-        let Some(slot) = self.slot else {
+        let Some(open) = &mut self.open else {
             return (false, SlotCue::NONE);
         };
-        let pads = match stationary_pads {
+        let slot = open.slot;
+        let next_mode = match stationary_pads {
             None | Some(FootpadState::Both) => {
-                self.close();
+                self.open = None;
                 return (false, SlotCue::EXIT);
             }
-            Some(pads) => pads,
+            Some(FootpadState::None) => PadMode::Idle,
+            Some(FootpadState::Left) => PadMode::Left,
+            Some(FootpadState::Right) => PadMode::Right,
         };
-
-        self.marker_ms = self.marker_ms.saturating_sub(dt_ms);
-        let prev = core::mem::replace(&mut self.last_pad, pads);
-        if pads == FootpadState::None {
-            // Idle time and held-repeat time are mutually exclusive. Start a
-            // fresh idle interval on release instead of carrying held time.
-            self.elapsed_ms = if prev == FootpadState::None {
-                self.elapsed_ms.saturating_add(dt_ms)
-            } else {
-                dt_ms
-            };
-            if self.elapsed_ms >= SLOT_TIMEOUT_MS {
-                self.close();
-                return (false, SlotCue::EXIT);
-            }
-            return (false, SlotCue::NONE);
-        }
-
-        let trigger = if pads != prev {
-            self.elapsed_ms = 0;
-            true
-        } else if slot == SettingSlot::BarLook {
-            self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms);
-            if self.elapsed_ms >= BAR_LOOK_REPEAT_MS {
-                self.elapsed_ms = 0;
-                true
-            } else {
-                false
-            }
+        open.marker_ms = open.marker_ms.saturating_sub(dt_ms);
+        let changed = next_mode != open.mode;
+        open.mode = next_mode;
+        let elapsed = if changed {
+            dt_ms
         } else {
-            self.elapsed_ms = 0;
-            false
+            open.elapsed_ms.saturating_add(dt_ms)
         };
-        if !trigger {
-            return (false, SlotCue::NONE);
-        }
-
-        self.marker_ms = 0;
-        apply_edit(prefs, slot, pads == FootpadState::Right)
+        let right = match next_mode {
+            PadMode::Idle => {
+                if elapsed >= SLOT_TIMEOUT_MS {
+                    self.open = None;
+                    return (false, SlotCue::EXIT);
+                }
+                open.elapsed_ms = elapsed;
+                return (false, SlotCue::NONE);
+            }
+            PadMode::Left | PadMode::Right => {
+                if !changed && (slot != SettingSlot::BarLook || elapsed < BAR_LOOK_REPEAT_MS) {
+                    open.elapsed_ms = if slot == SettingSlot::BarLook {
+                        elapsed
+                    } else {
+                        0
+                    };
+                    return (false, SlotCue::NONE);
+                }
+                open.elapsed_ms = 0;
+                next_mode == PadMode::Right
+            }
+        };
+        open.marker_ms = 0;
+        apply_edit(prefs, slot, right)
     }
 }
 

@@ -10,6 +10,27 @@ use lcm_protocol::settings::{
     SettingsAction, SettingsRequest, SettingsSnapshot, SettingsStatus,
 };
 
+enum SettingsActionOutcome {
+    Immediate(SettingsStatus),
+    Saved(bool),
+}
+
+impl SettingsActionOutcome {
+    fn finish(self, mut guard_flags: u8) -> (SettingsStatus, u8) {
+        match self {
+            Self::Immediate(status) => (status, guard_flags),
+            Self::Saved(true) => {
+                guard_flags |= GUARD_PREFS_SAVED;
+                (SettingsStatus::Ok, guard_flags)
+            }
+            Self::Saved(false) => {
+                guard_flags &= !GUARD_PREFS_SAVED;
+                (SettingsStatus::SaveFailed, guard_flags)
+            }
+        }
+    }
+}
+
 /// Queued remote settings response capturing the authoritative guard byte
 /// computed when the request was handled.
 #[derive(Clone, Copy)]
@@ -98,8 +119,10 @@ impl App {
         req: SettingsRequest,
         platform: &mut P,
     ) {
-        let (mut guard_flags, denial) = self.settings_write_gate();
-        let status = self.apply_settings_action(req.action, denial, &mut guard_flags, platform);
+        let (guard_flags, denial) = self.settings_write_gate();
+        let (status, guard_flags) = self
+            .apply_settings_action(req.action, denial, platform)
+            .finish(guard_flags);
         self.pending_settings = Some(PendingSettings {
             seq: req.seq,
             status,
@@ -112,31 +135,31 @@ impl App {
         &mut self,
         action: SettingsAction,
         denial: Option<SettingsStatus>,
-        guard_flags: &mut u8,
         platform: &mut P,
-    ) -> SettingsStatus {
-        if action == SettingsAction::Get {
-            return SettingsStatus::Ok;
-        }
-        if let Some(status) = denial {
+    ) -> SettingsActionOutcome {
+        if action != SettingsAction::Get
+            && let Some(status) = denial
+        {
             self.lighting.clear_previews();
-            return status;
+            return SettingsActionOutcome::Immediate(status);
         }
         use lcm_core::prefs::Preferences;
-        self.idle.pause_for_config();
+        if action != SettingsAction::Get {
+            self.idle.pause_for_config();
+        }
         let p = &mut self.store.prefs;
         let changed = match action {
-            SettingsAction::Get => return SettingsStatus::Ok,
+            SettingsAction::Get => return SettingsActionOutcome::Immediate(SettingsStatus::Ok),
             SettingsAction::PreviewBarEffect(opt) => {
                 match opt.and_then(Effect::from_wire_id) {
                     Some(effect) => self.lighting.set_preview_effect(Some(effect)),
                     None => self.lighting.clear_previews(),
                 }
-                return SettingsStatus::Ok;
+                return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
             }
             SettingsAction::PreviewPersonalColor(hue) => {
                 self.lighting.set_preview_hue(Some(hue));
-                return SettingsStatus::Ok;
+                return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
             }
             SettingsAction::SetBrightness(raw) => {
                 if let Some(preset) = HeadlightPreset::from_wire_id(raw) {
@@ -151,13 +174,13 @@ impl App {
             }
             SettingsAction::SetBarEffect(raw) => {
                 if let Some(effect) = Effect::from_wire_id(raw) {
-                    let old_idle = p.animations[1];
-                    let old_ride = p.animations[2];
+                    let old_idle = p.animation(AnimSlot::Idle);
+                    let old_ride = p.animation(AnimSlot::Ride);
                     let old_flags = p.flags;
                     p.apply_bar_effect(effect);
                     self.lighting.set_preview_effect(None);
-                    p.animations[1] != old_idle
-                        || p.animations[2] != old_ride
+                    p.animation(AnimSlot::Idle) != old_idle
+                        || p.animation(AnimSlot::Ride) != old_ride
                         || p.flags != old_flags
                 } else {
                     false
@@ -198,12 +221,6 @@ impl App {
         if changed || self.store.is_dirty() {
             self.store.mark_dirty();
         }
-        if self.store.flush_now(platform) {
-            *guard_flags |= GUARD_PREFS_SAVED;
-            SettingsStatus::Ok
-        } else {
-            *guard_flags &= !GUARD_PREFS_SAVED;
-            SettingsStatus::SaveFailed
-        }
+        SettingsActionOutcome::Saved(self.store.flush_now(platform))
     }
 }

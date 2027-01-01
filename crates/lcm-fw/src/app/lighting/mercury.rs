@@ -98,7 +98,7 @@ impl Mercury {
         // A real carve interrupts the gauge immediately, even between ticks.
         let tolerance = match self.reminder {
             Reminder::Showing(_) => 8,
-            _ => 0,
+            Reminder::Level(_) => 0,
         };
         if offset > tolerance {
             self.reminder = Reminder::Level(0);
@@ -128,7 +128,7 @@ impl Mercury {
                 Reminder::Level(0)
             }
             Reminder::Showing(left) => Reminder::Showing(left - 1),
-            _ if pool.target != 0 => Reminder::Level(0),
+            Reminder::Level(_) if pool.target != 0 => Reminder::Level(0),
             Reminder::Level(n) if n >= LEVEL_TICKS - 1 && self.ride_ticks == RIDE_TICKS => {
                 Reminder::Showing(DISPLAY_TICKS)
             }

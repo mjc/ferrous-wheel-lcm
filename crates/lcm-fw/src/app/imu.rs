@@ -1,21 +1,44 @@
 //! Freshness-tracked IMU orientation.
 
+use core::num::NonZeroU8;
+
 use lcm_core::imu::ImuFlags;
 
 pub(super) const IMU_STALE_MISSES: u8 = 4;
+const IMU_PREV_SIDE_ROLL: u8 = 1 << 3;
 
 const _: () = assert!(IMU_STALE_MISSES >= 2);
-
-/// Remember the previous valid sample until the next sample or expiry.
-const IMU_PREV_SIDE_ROLL: u8 = 1 << 3;
 
 /// Two consecutive valid side-roll samples set the side-roll flag.
 /// All flags expire after `IMU_STALE_MISSES` missed polls.
 pub(super) struct ImuTracker {
-    /// Bit 0: lifted, bit 1: rolled_on_side, bit 2: roll_negative, bit 3: prev_side_roll.
-    flags: u8,
-    /// Remaining missed IMU slots before flags expire (`0` = stale/initial, all-zero).
-    fresh_left: u8,
+    flags: TrackerFlags,
+    /// Remaining missed IMU slots before flags expire.
+    fresh_left: Option<NonZeroU8>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TrackerFlags(u8);
+
+impl TrackerFlags {
+    const PREVIOUS_SIDE_ROLL: u8 = IMU_PREV_SIDE_ROLL;
+    const ORIENTATION: u8 = ImuFlags::LIFTED | ImuFlags::SIDE_ROLL | ImuFlags::ROLL_NEGATIVE;
+
+    const fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+
+    fn set(&mut self, flag: u8) {
+        self.0 |= flag;
+    }
+
+    fn retain(&mut self, flags: u8) {
+        self.0 &= flags;
+    }
+
+    const fn orientation(self) -> u8 {
+        self.0 & Self::ORIENTATION
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<ImuTracker>() == 2);
@@ -23,49 +46,50 @@ const _: () = assert!(core::mem::size_of::<ImuTracker>() == 2);
 impl ImuTracker {
     pub(super) const fn new() -> Self {
         Self {
-            flags: 0,
-            fresh_left: 0,
+            flags: TrackerFlags(0),
+            fresh_left: None,
         }
     }
 
     #[cfg(test)]
     pub(super) const fn lifted(&self) -> bool {
-        self.flags & ImuFlags::LIFTED != 0
+        self.flags.has(ImuFlags::LIFTED)
     }
 
     #[cfg(test)]
     pub(super) const fn rolled_on_side(&self) -> bool {
-        self.flags & ImuFlags::SIDE_ROLL != 0
+        self.flags.has(ImuFlags::SIDE_ROLL)
     }
 
     #[cfg(test)]
     pub(super) const fn roll_negative(&self) -> bool {
-        self.flags & ImuFlags::ROLL_NEGATIVE != 0
+        self.flags.has(ImuFlags::ROLL_NEGATIVE)
     }
 
     /// Return the three orientation bits (`LIFTED | SIDE_ROLL | ROLL_NEGATIVE`)
     /// already aligned to bits `0..=2` of [`super::lighting::LightingInput::flags`].
     #[inline(always)]
     pub(super) const fn light_flags(&self) -> u8 {
-        self.flags & (ImuFlags::LIFTED | ImuFlags::SIDE_ROLL | ImuFlags::ROLL_NEGATIVE)
+        self.flags.orientation()
     }
 
     #[inline(always)]
     pub(super) fn observe(&mut self, flags: Option<ImuFlags>) {
         if let Some(decoded) = flags {
-            self.fresh_left = IMU_STALE_MISSES;
-            let mut next = decoded.bits() & (ImuFlags::LIFTED | ImuFlags::ROLL_NEGATIVE);
+            self.fresh_left = NonZeroU8::new(IMU_STALE_MISSES);
+            let mut next = TrackerFlags(decoded.bits());
+            next.retain(ImuFlags::LIFTED | ImuFlags::ROLL_NEGATIVE);
             if decoded.is_side_roll() {
-                next |= IMU_PREV_SIDE_ROLL;
-                if self.flags & IMU_PREV_SIDE_ROLL != 0 {
-                    next |= ImuFlags::SIDE_ROLL;
+                next.set(TrackerFlags::PREVIOUS_SIDE_ROLL);
+                if self.flags.has(TrackerFlags::PREVIOUS_SIDE_ROLL) {
+                    next.set(ImuFlags::SIDE_ROLL);
                 }
             }
             self.flags = next;
-        } else if let Some(next) = self.fresh_left.checked_sub(1) {
-            self.fresh_left = next;
-            if next == 0 {
-                self.flags = 0;
+        } else if let Some(left) = self.fresh_left {
+            self.fresh_left = NonZeroU8::new(left.get() - 1);
+            if self.fresh_left.is_none() {
+                self.flags = TrackerFlags::default();
             }
         }
     }

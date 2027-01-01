@@ -214,23 +214,15 @@ pub(crate) fn read_adc(adc: &Adc1, _idle: UartIdle<'_, crate::app::PollKind>) ->
         AdcChannel::Footpad2,
         AdcChannel::ChargeSense,
     ];
-    let mut bits: u8 = 0;
-    for (i, &ch) in CHANNELS.iter().enumerate() {
-        if adc
-            .read_raw(ch)
+    let [footpad1, footpad2, pd2_high] = CHANNELS.map(|ch| {
+        adc.read_raw(ch)
             .is_some_and(|counts| counts >= FOOTPAD_THRESHOLD_COUNTS)
-        {
-            bits |= 1 << i;
-        }
-    }
-    let footpads = match bits & 3 {
-        1 => FootpadState::Left,
-        2 => FootpadState::Right,
-        3 => FootpadState::Both,
-        _ => FootpadState::None,
+    });
+    let footpads = match (footpad1, footpad2) {
+        (true, false) => FootpadState::Left,
+        (false, true) => FootpadState::Right,
+        (true, true) => FootpadState::Both,
+        (false, false) => FootpadState::None,
     };
-    AdcReading {
-        footpads,
-        pd2_high: bits & 4 != 0,
-    }
+    AdcReading { footpads, pd2_high }
 }
