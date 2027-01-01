@@ -1,5 +1,331 @@
 use super::*;
 
+struct RenderCase {
+    soc: Option<u8>,
+    charge_state: super::super::charge::ChargeState,
+    mode: IdleMode,
+    active_slot: Option<SettingSlot>,
+    flags: u8,
+    phase: u8,
+}
+
+fn render_production_bar(
+    telemetry: &Telemetry,
+    prefs: &Preferences,
+    case: RenderCase,
+) -> [[u8; 3]; BAR_PIXELS] {
+    let mut lighting = super::super::lighting::Lighting::new();
+    lighting.observe_sample(telemetry, None);
+    if let Some(soc) = case.soc {
+        lighting.observe_battery(Percent::try_new(soc).unwrap());
+    }
+    let display = telemetry.display_sample();
+    let mut p = Mock::default();
+    lighting.render_pixels(
+        &mut p,
+        &super::super::lighting::LightingInput {
+            telemetry: Some(&display),
+            prefs,
+            mode: case.mode,
+            active_slot: case.active_slot,
+            charge_state: case.charge_state,
+            flags: case.flags,
+            phase: case.phase,
+            dt_ms: 4,
+        },
+    );
+    p.pixels
+}
+
+fn handtest_frame(pads: FootpadState) -> [u8; 24] {
+    let mut payload = [0u8; 12];
+    payload[0] = 36;
+    payload[1] = 101;
+    payload[2] = 24;
+    payload[3] =
+        (lcm_core::RefloatState::FaultStartup.as_u8() & 0x0f) | ((pads.id() & 0x03) << 4) | 0x80;
+    payload[4] = 3;
+    payload[10..12].copy_from_slice(&600i16.to_be_bytes());
+    frame(&payload)
+}
+
+#[test]
+fn lock_indicator_beats_footpads_and_status_leds_off() {
+    let mut prefs = Preferences::defaults();
+    prefs.set_flag(Preferences::FLAG_STATUS_LEDS, false);
+    let mut telemetry = safe_telemetry();
+    telemetry.source = Source::Refloat {
+        state: lcm_core::RefloatState::Disabled,
+        handtest: false,
+        brightness: None,
+    };
+    telemetry.pads = FootpadState::Left;
+
+    let pixels = render_production_bar(
+        &telemetry,
+        &prefs,
+        RenderCase {
+            soc: None,
+            charge_state: super::super::charge::ChargeState::None,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 0,
+        },
+    );
+    let mut expected = [[0; 3]; BAR_PIXELS];
+    Animator::new().render_effect(Effect::Breathe, 0, 96, &mut expected);
+    assert_eq!(pixels, expected, "Lock must beat footpads and status-off");
+}
+
+#[test]
+fn critical_battery_is_visible_when_parked_and_charging_takes_priority() {
+    let prefs = Preferences::defaults();
+    let telemetry = safe_telemetry();
+    let phase = 64;
+    let critical = render_production_bar(
+        &telemetry,
+        &prefs,
+        RenderCase {
+            soc: Some(3),
+            charge_state: super::super::charge::ChargeState::None,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase,
+        },
+    );
+    assert!(
+        critical
+            .iter()
+            .all(|pixel| pixel[0] > 0 && pixel[1..] == [0, 0])
+    );
+
+    let charging = render_production_bar(
+        &telemetry,
+        &prefs,
+        RenderCase {
+            soc: Some(3),
+            charge_state: super::super::charge::ChargeState::Charging,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase,
+        },
+    );
+    let pulse = lcm_core::anim::pulse_half(128, phase);
+    let mut expected = [[0; 3]; BAR_PIXELS];
+    expected[0] = [pulse, 0, 0];
+    assert_eq!(
+        charging, expected,
+        "charging progress must beat critical pulse"
+    );
+}
+
+#[test]
+fn fault_handtest_and_menu_overlay_precedence_is_preserved() {
+    use super::super::charge::ChargeState;
+
+    let prefs = Preferences::defaults();
+    let mut fault = safe_telemetry();
+    fault.fault = Some(NonZeroU8::new(3).unwrap());
+
+    let fault_pixels = render_production_bar(
+        &fault,
+        &prefs,
+        RenderCase {
+            soc: Some(50),
+            charge_state: ChargeState::Charging,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 0,
+        },
+    );
+    let mut expected_fault = [[0; 3]; BAR_PIXELS];
+    expected_fault[..3].fill([255, 0, 0]);
+    assert_eq!(fault_pixels, expected_fault, "Fault must beat Charging");
+
+    let mut handtest = fault;
+    handtest.source = Source::Refloat {
+        state: lcm_core::RefloatState::FaultStartup,
+        handtest: true,
+        brightness: None,
+    };
+    handtest.pads = FootpadState::Left;
+    let handtest_pixels = render_production_bar(
+        &handtest,
+        &prefs,
+        RenderCase {
+            soc: None,
+            charge_state: ChargeState::None,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 12,
+        },
+    );
+    let mut expected_handtest = [[0; 3]; BAR_PIXELS];
+    Animator::new().render_handtest_idle(FootpadState::Left, 12, 128, &mut expected_handtest);
+    assert_eq!(
+        handtest_pixels, expected_handtest,
+        "Handtest must beat Fault"
+    );
+
+    let menu_pixels = render_production_bar(
+        &handtest,
+        &prefs,
+        RenderCase {
+            soc: None,
+            charge_state: ChargeState::None,
+            mode: IdleMode::Active,
+            active_slot: Some(SettingSlot::DutyAlarm),
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 2,
+        },
+    );
+    assert_eq!(&menu_pixels[..7], &[[255, 0, 0]; 7]);
+    assert_eq!(&menu_pixels[7..], &[[0; 3]; BAR_PIXELS - 7]);
+
+    let shutdown_pixels = render_production_bar(
+        &handtest,
+        &prefs,
+        RenderCase {
+            soc: None,
+            charge_state: ChargeState::None,
+            mode: IdleMode::ShuttingDown,
+            active_slot: Some(SettingSlot::DutyAlarm),
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 0,
+        },
+    );
+    assert_eq!(shutdown_pixels, [[255, 0, 0]; BAR_PIXELS]);
+    let menu_returns = render_production_bar(
+        &handtest,
+        &prefs,
+        RenderCase {
+            soc: None,
+            charge_state: ChargeState::None,
+            mode: IdleMode::ShuttingDown,
+            active_slot: Some(SettingSlot::DutyAlarm),
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 16,
+        },
+    );
+    assert_eq!(&menu_returns[..7], &[[255, 0, 0]; 7]);
+    assert_eq!(&menu_returns[7..], &[[0; 3]; BAR_PIXELS - 7]);
+}
+
+#[test]
+fn status_leds_off_is_dark_but_footpads_still_render() {
+    let mut prefs = Preferences::defaults();
+    prefs.set_flag(Preferences::FLAG_STATUS_LEDS, false);
+    let mut telemetry = safe_telemetry();
+
+    assert_eq!(
+        render_production_bar(
+            &telemetry,
+            &prefs,
+            RenderCase {
+                soc: None,
+                charge_state: super::super::charge::ChargeState::None,
+                mode: IdleMode::Parked,
+                active_slot: None,
+                flags: super::super::lighting::LIGHT_SAFE,
+                phase: 0,
+            },
+        ),
+        [[0; 3]; BAR_PIXELS]
+    );
+
+    telemetry.pads = FootpadState::Left;
+    let pads = render_production_bar(
+        &telemetry,
+        &prefs,
+        RenderCase {
+            soc: None,
+            charge_state: super::super::charge::ChargeState::None,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            flags: super::super::lighting::LIGHT_SAFE,
+            phase: 0,
+        },
+    );
+    assert!(pads.iter().any(|pixel| *pixel != [0; 3]));
+}
+
+#[test]
+fn overlay_does_not_stop_the_hidden_animation_from_advancing() {
+    let mut prefs = Preferences::defaults();
+    prefs.set_animation(AnimSlot::Ride, Effect::Rainbow);
+    let mut telemetry = safe_telemetry();
+    telemetry.fault = Some(NonZeroU8::new(2).unwrap());
+    let mut lighting = super::super::lighting::Lighting::new();
+    lighting.observe_sample(&telemetry, None);
+    let mut p = Mock::default();
+    let fault_display = telemetry.display_sample();
+    for _ in 0..2 {
+        lighting.render_pixels(
+            &mut p,
+            &super::super::lighting::LightingInput {
+                telemetry: Some(&fault_display),
+                prefs: &prefs,
+                mode: IdleMode::Parked,
+                active_slot: None,
+                charge_state: super::super::charge::ChargeState::None,
+                flags: super::super::lighting::LIGHT_ADVANCE_ANIM,
+                phase: 0,
+                dt_ms: 4,
+            },
+        );
+    }
+    telemetry.fault = None;
+    lighting.observe_sample(&telemetry, None);
+    let display = telemetry.display_sample();
+    lighting.render_pixels(
+        &mut p,
+        &super::super::lighting::LightingInput {
+            telemetry: Some(&display),
+            prefs: &prefs,
+            mode: IdleMode::Parked,
+            active_slot: None,
+            charge_state: super::super::charge::ChargeState::None,
+            flags: super::super::lighting::LIGHT_ADVANCE_ANIM,
+            phase: 0,
+            dt_ms: 4,
+        },
+    );
+
+    let mut expected = [[0; 3]; BAR_PIXELS];
+    let mut animator = Animator::new();
+    let intensity = lcm_core::anim::scale_pct_to_u8(prefs.status_brightness);
+    for _ in 0..3 {
+        animator.render_effect_paced(Effect::Rainbow, 0, intensity, true, &mut expected);
+    }
+    assert_eq!(p.pixels, expected);
+}
+
+#[test]
+fn handtest_closes_an_open_menu_and_keeps_its_overlay() {
+    let mut p = Mock {
+        reply: Some(parked_frame()),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    app.store.prefs = Preferences::defaults();
+    flush_debounce(&mut app, &mut p);
+    click_sequence(&mut app, &mut p, 4);
+    assert!(app.menu.is_active());
+
+    p.reply = Some(handtest_frame(FootpadState::Right));
+    assert_eq!(
+        app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
+        AppAction::Continue
+    );
+    assert!(!app.menu.is_active());
+    assert!(p.pixels.iter().any(|pixel| *pixel != [0; 3]));
+}
+
 #[test]
 fn preview_and_output_paths_drive_buzzer_led_and_refloat_charging_display() {
     let mut p = Mock {
@@ -24,7 +350,7 @@ fn preview_and_output_paths_drive_buzzer_led_and_refloat_charging_display() {
     });
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert!(p.pixels.iter().any(|pixel| *pixel != [0; 3]));
-    assert!(p.buzz);
+    assert!(p.buzz_seen);
     assert!(p.led);
     assert_eq!(p.delay, crate::power::IDLE_TICK_MS);
 }
@@ -113,7 +439,7 @@ fn framed_imu_suppresses_lifted_light_tracks_side_roll_and_expires_on_miss() {
     p.reply = Some(frame(&payload));
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert!(app.imu.lifted());
-    assert_eq!(app.lighting.fader_target(), Headlight::OFF);
+    assert_eq!(p.lights.signed_percent(), 92, "fader starts its 20 ms ramp");
     // Next IMU slot is tick 32 (after battery slot at tick 24); 2 samples satisfy dwell.
     for _ in 0..15 {
         p.reply = Some(parked_frame());
@@ -485,7 +811,9 @@ proptest! {
                 break;
             }
         }
-        prop_assert_eq!(p.lights.signed_percent(), if erpm < 0 { -2 } else { 2 });
+        // The 76 ms host frame advances the 20 ms fader divider three or four
+        // times depending on its phase; the first visible step is 6 percent.
+        prop_assert_eq!(p.lights.signed_percent(), if erpm < 0 { -6 } else { 6 });
     }
 
     #[test]
@@ -552,7 +880,25 @@ proptest! {
             if !has_tel {
                 prop_assert_eq!(p.lights, Headlight::OFF);
             } else if !preview && (!hl_on || (safe && lifted) || (flywheel && pads.is_clear())) {
-                prop_assert_eq!(lighting.fader_target(), Headlight::OFF);
+                for _ in 0..200 {
+                    lighting.update_headlights(
+                        &mut p,
+                        &super::super::lighting::LightingInput {
+                            telemetry: Some(&t.display_sample()),
+                            prefs: &prefs,
+                            mode,
+                            active_slot: None,
+                            charge_state: super::super::charge::ChargeState::None,
+                            flags,
+                            phase: 0,
+                            dt_ms: 20,
+                        },
+                    );
+                    if p.lights == Headlight::OFF {
+                        break;
+                    }
+                }
+                prop_assert_eq!(p.lights, Headlight::OFF);
             }
         }
     }
@@ -724,4 +1070,64 @@ fn charging_with_unknown_soc_pulses_white_not_red() {
     assert!(p.pixels[0][0] > 0);
     assert_eq!(p.pixels[0][1], 0);
     assert_eq!(p.pixels[0][2], 0);
+}
+
+#[test]
+fn charging_at_zero_soc_keeps_one_red_pixel_on_the_production_renderer() {
+    use super::super::charge::ChargeState;
+
+    let render = |soc: Option<u8>, state: ChargeState, brightness: u8| {
+        let mut lighting = super::super::lighting::Lighting::new();
+        let mut prefs = Preferences::defaults();
+        prefs.status_brightness = Percent::try_new(brightness).unwrap();
+        prefs.set_animation(AnimSlot::Idle, Effect::Off);
+        let mut p = Mock::default();
+        let parked = safe_telemetry();
+        lighting.observe_sample(&parked, None);
+        if let Some(soc) = soc {
+            lighting.observe_battery(Percent::try_new(soc).unwrap());
+        }
+        lighting.render_pixels(
+            &mut p,
+            &super::super::lighting::LightingInput {
+                telemetry: Some(&parked.display_sample()),
+                prefs: &prefs,
+                mode: IdleMode::Parked,
+                active_slot: None,
+                charge_state: state,
+                flags: super::super::lighting::LIGHT_SAFE,
+                phase: 64,
+                dt_ms: 4,
+            },
+        );
+        p.pixels
+    };
+
+    let mut one_red = [[0; 3]; BAR_PIXELS];
+    one_red[0] = [192, 0, 0];
+    assert_eq!(render(Some(0), ChargeState::Charging, 100), one_red);
+    assert_eq!(render(Some(1), ChargeState::Charging, 100), one_red);
+    assert_eq!(render(Some(10), ChargeState::Charging, 100), one_red);
+
+    let mut two_orange = [[0; 3]; BAR_PIXELS];
+    two_orange[0] = [192, 96, 0];
+    two_orange[1] = [192, 96, 0];
+    assert_eq!(render(Some(20), ChargeState::Charging, 100), two_orange);
+
+    let mut one_white = [[0; 3]; BAR_PIXELS];
+    one_white[0] = [192; 3];
+    assert_eq!(render(None, ChargeState::Charging, 100), one_white);
+
+    assert_eq!(
+        render(Some(100), ChargeState::Full, 100),
+        [[50, 150, 50]; BAR_PIXELS]
+    );
+
+    let mut dim_red = [[0; 3]; BAR_PIXELS];
+    dim_red[0] = [96, 0, 0];
+    assert_eq!(render(Some(0), ChargeState::Charging, 0), dim_red);
+
+    let mut noncharging = [[0; 3]; BAR_PIXELS];
+    noncharging[..8].fill([255; 3]);
+    assert_eq!(render(Some(80), ChargeState::None, 100), noncharging);
 }

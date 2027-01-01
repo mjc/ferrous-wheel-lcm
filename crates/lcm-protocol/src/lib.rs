@@ -24,6 +24,8 @@ pub const fn crc(bytes: &[u8]) -> u16 {
 }
 
 pub use hk32f030m::PAGE_SIZE;
+/// BLE command IDs used by the LCM bridge package.
+pub mod bridge;
 /// Remote settings read/write wire protocol.
 pub mod settings;
 /// Firmware update wire format, image verification and installation.

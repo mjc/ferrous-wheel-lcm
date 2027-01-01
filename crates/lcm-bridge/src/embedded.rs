@@ -22,10 +22,10 @@ const EMBEDDED_CRC16: u16 = lcm_protocol::crc(EMBEDDED_BYTES);
 #[cfg(lcm_embedded_app)]
 const EMBEDDED_VERSION: update::ImageVersion = update::ImageVersion::new(
     core::num::NonZeroU32::new(u32::from_le_bytes([
-        EMBEDDED_BYTES[update::APP_BODY_SIZE + 12],
-        EMBEDDED_BYTES[update::APP_BODY_SIZE + 13],
-        EMBEDDED_BYTES[update::APP_BODY_SIZE + 14],
-        EMBEDDED_BYTES[update::APP_BODY_SIZE + 15],
+        EMBEDDED_BYTES[update::APP_BODY_SIZE + update::MANIFEST_VERSION_OFFSET],
+        EMBEDDED_BYTES[update::APP_BODY_SIZE + update::MANIFEST_VERSION_OFFSET + 1],
+        EMBEDDED_BYTES[update::APP_BODY_SIZE + update::MANIFEST_VERSION_OFFSET + 2],
+        EMBEDDED_BYTES[update::APP_BODY_SIZE + update::MANIFEST_VERSION_OFFSET + 3],
     ]))
     .unwrap(),
 );

@@ -6,7 +6,7 @@ use clap::Args;
 use hk32f030m::{SRAM_BASE, SRAM_END};
 use lcm_protocol::update::{
     APP_BASE, APP_BODY_SIZE_U32, BL_BASE, BL_SIZE, BOOTLOADER_SIZE, ImageVersion, SHIM_BASE,
-    SHIM_SIZE, SLOT_B_BASE,
+    SHIM_SIZE, SLOT_B_BASE, V0_0_2_IMAGE_ID, V0_0_2_IMAGE_TAG,
 };
 use std::{
     borrow::Cow,
@@ -33,11 +33,9 @@ fn firmware_llvm_args() -> impl Iterator<Item = &'static str> {
 
 // Image IDs are non-zero integers on the wire. Only named releases have a
 // separate display label, so existing custom image numbers stay unambiguous.
-const V0_0_2_IMAGE_ID: u32 = 2;
-
 pub(super) fn image_tag(version: ImageVersion) -> Cow<'static, str> {
     match version.get() {
-        V0_0_2_IMAGE_ID => Cow::Borrowed("v0.0.2"),
+        V0_0_2_IMAGE_ID => Cow::Borrowed(V0_0_2_IMAGE_TAG),
         id => Cow::Owned(format!("v{id}")),
     }
 }
@@ -124,6 +122,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     )?;
     rows.push(updater.row);
     update::seal_bl_updater(&mut updater.bytes)?;
+    replace_file(&updater.path, &updater.bytes)?;
     let app = compile_and_audit(
         BuildSpec {
             root: &root,

@@ -38,9 +38,9 @@ mod target {
     use lcm_fw::signal::ActiveOutput;
     use lcm_protocol::update::{
         APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET, APP_WRITABLE_MASK,
-        BL_SLOT_A_MAGIC, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8, DONE_PAGE_INDEX, FRAME_PREFIX,
-        ImageVersion, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX, MIN_APP_LEN, PageIndex, REQUEST_LEN,
-        RESPONSE_LEN,
+        BL_SLOT_A_MAGIC, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8, BOOTLOADER_WRPR_MASK,
+        DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX,
+        MIN_APP_LEN, PageIndex, REQUEST_LEN, RESPONSE_LEN,
     };
     use vesc_leds::Grb;
 
@@ -60,6 +60,7 @@ mod target {
     const CRC_OFFSET: usize = PAGE_SIZE - 2;
     const DATA_OFFSET: usize = 13;
     const APP_CODE_OFFSET_U32: u32 = 8;
+    const APP_ENTRY_PC: u32 = APP_BASE + APP_CODE_OFFSET_U32 + 1;
     const MIN_APP_LEN_U32: u32 = APP_CODE_OFFSET_U32 + 2;
 
     #[expect(
@@ -75,6 +76,11 @@ mod target {
     const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
     const AF1: AlternateFunction = AlternateFunction::Af1;
     const AF3: AlternateFunction = AlternateFunction::Af3;
+    // Yes, this is code golf: Slot A is only 1,792 bytes, so the spots marked
+    // "code golf" below trade readability for flash. It is intentional.
+    //
+    // Code golf: the fixed header bytes are prebuilt as words so that one store
+    // (TX) or one compare (RX) replaces a byte-by-byte loop.
     // Aligned 32-bit header words for `RxFrame` (`_pad: [u8; 3]` puts `buf[1..5]` at offset 4
     // and `buf[5..9]` at offset 8). `139 - 11 == 128`, so RX word 1 is `HDR_W1_TX + 128`.
     const HDR_W1_TX: u32 =
@@ -119,6 +125,9 @@ mod target {
         .otype::<6>(OutputType::OpenDrain)
         .mode::<6>(PinMode::AlternateFunction);
 
+    // Code golf: register setup is a byte-packed table run by one small
+    // interpreter (`apply_ops`) instead of separate read-modify-write code for
+    // each register. The `const fn` builders check every entry at compile time.
     /// Packed 3-byte GPIO read-modify-write operation `[meta, clear_byte, set_byte]`:
     /// - `meta[7:6]`: port index (`0=A, 1=B, 2=C, 3=D`) -> `GPIOA_BASE | ((meta & 0xc0) << 4)`
     /// - `meta[5:2]`: register offset (`0x00..=0x3c`, aligned to 4) -> `meta & 0x3c`
@@ -517,6 +526,8 @@ mod target {
         MANIFEST_MAGIC[7],
     ]);
 
+    // Code golf: the padding exists only so header words and page data can be
+    // accessed as aligned words through the raw helpers below.
     /// `buf[1..5]` is at offset 4, `buf[5..9]` is at offset 8, `buf[9..13]` (`rawver`)
     /// is at offset 12, and `buf[13..141]` (`data`) is at offset 16, so all header words
     /// and page data are 4-byte aligned on Cortex-M0 (eliminating `__aeabi_uread4`).
@@ -618,6 +629,7 @@ mod target {
         }
     }
 
+    // Code golf: a volatile word loop keeps `__aeabi_memset` out of the image.
     #[inline(always)]
     fn init_work_ff(slot: &mut core::mem::MaybeUninit<WorkBuf>) -> &mut WorkBuf {
         let ptr = slot.as_mut_ptr().cast::<u32>();
@@ -645,10 +657,16 @@ mod target {
         }
     }
 
-    /// Non-empty CRC-16/XMODEM helper returning a masked `u16` (saves the empty-slice
-    /// check and caller `uxth` compared to `vesc_protocol::crc16_update`).
+    // Code golf: the unsafe non-empty precondition skips the empty-slice check
+    // and caller `uxth` compared to `vesc_protocol::crc16_update`.
+    /// CRC-16/XMODEM helper returning a masked `u16`.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must not be empty.
     #[inline(never)]
-    fn crc16(mut crc: u32, bytes: &[u8]) -> u32 {
+    #[expect(unsafe_code, reason = "the helper requires non-empty input")]
+    unsafe fn crc16(mut crc: u32, bytes: &[u8]) -> u32 {
         let mut ptr = bytes.as_ptr();
         let end = ptr.wrapping_add(bytes.len());
         loop {
@@ -700,7 +718,12 @@ mod target {
             if (entry_pc & 1) == 0 || entry_pc <= base + min_entry_off || entry_pc >= base + size {
                 return None;
             }
-            let calc = crc16(crc16(0, fields), body);
+            #[expect(unsafe_code, reason = "fixed image header CRC slice is non-empty")]
+            // SAFETY: `fields` is the fixed non-empty image header.
+            let header_crc = unsafe { crc16(0, fields) };
+            #[expect(unsafe_code, reason = "validated image body CRC slice is non-empty")]
+            // SAFETY: the validated image length makes `body` non-empty.
+            let calc = unsafe { crc16(header_crc, body) };
             let (_, tail) = page.split_first_chunk::<CRC_OFFSET>()?;
             let (crc_bytes, _) = tail.split_first_chunk::<2>()?;
             if calc != u32::from(u16::from_be_bytes(*crc_bytes)) {
@@ -761,7 +784,9 @@ mod target {
         frame.write_word::<4>(HDR_W1_TX);
         frame.write_word::<8>(w2);
         let rx = &mut frame.buf;
-        let c = crc16(0, &rx[2..13]);
+        #[expect(unsafe_code, reason = "frame header CRC slice is non-empty")]
+        // SAFETY: the fixed header range contains 11 bytes.
+        let c = unsafe { crc16(0, &rx[2..13]) };
         rx[13] = (c >> 8).to_le_bytes()[0];
         rx[14] = c.to_le_bytes()[0];
         rx[15] = 3;
@@ -782,6 +807,9 @@ mod target {
             }
         }
 
+        // Code golf: `page` is the top byte of `w2`, so the sign bit is set only for
+        // `DONE_PAGE_INDEX` (0xff); real page indexes are below 128. The receive loop
+        // below also serves as the post-confirm delay: when done it only counts down.
         let is_done = w2.cast_signed() < 0;
         let mut rx_timeout = if is_done {
             CONFIRM_GAP_TICKS
@@ -811,7 +839,13 @@ mod target {
         if frame.read_word::<4>() == HDR_W1_TX + HDR_W1_RX_DELTA
             && frame.read_word::<8>() == w2
             && frame.buf[RESPONSE_LEN - 1] == 3
-            && crc16(0, &frame.buf[2..143]) == 0
+            && {
+                #[expect(unsafe_code, reason = "fixed response CRC slice is non-empty")]
+                // SAFETY: the fixed response range contains 141 bytes.
+                unsafe {
+                    crc16(0, &frame.buf[2..143]) == 0
+                }
+            }
         {
             ExchangeOutcome::Verified
         } else {
@@ -903,7 +937,16 @@ mod target {
                     ExchangeOutcome::Exhausted => return boot_entry,
                     ExchangeOutcome::Retry => {}
                     ExchangeOutcome::Verified => {
-                        if verify_manifest(work.rx0.data(), false).is_some() {
+                        if let Some((_, entry_pc)) = verify_manifest(work.rx0.data(), false) {
+                            // App Reset is fixed at APP_BASE + 8 by lcm-app.ld.
+                            // The updater reserves its first 128 bytes for .bl_header,
+                            // so its manifest entry differs. Refuse it before erasing
+                            // the working app whenever any Slot A page is protected.
+                            if entry_pc != APP_ENTRY_PC
+                                && flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK
+                            {
+                                return boot_entry;
+                            }
                             break;
                         }
                     }

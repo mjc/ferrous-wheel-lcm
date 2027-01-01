@@ -1,7 +1,7 @@
 use hk32f030m::PAGE_SIZE;
 use vesc_protocol::{LeWriter, parse_short_frame, seal_short_frame};
 
-use super::layout::{CRC_OFFSET, DATA_OFFSET};
+use super::layout::{DATA_OFFSET, MANIFEST_CRC_OFFSET};
 use super::*;
 
 fn body() -> [u8; MIN_APP_LEN] {
@@ -246,7 +246,7 @@ fn every_pre_commit_power_cut_leaves_no_bootable_partial_image() {
 #[test]
 fn verify_rejects_corrupt_crc_and_invalid_entry_or_marker() {
     let mut image = package_app(ImageVersion::try_new(7).unwrap(), &body()).unwrap();
-    image[APP_BODY_SIZE + CRC_OFFSET] ^= 1;
+    image[APP_BODY_SIZE + MANIFEST_CRC_OFFSET] ^= 1;
     assert_eq!(verify_app(&image), None);
     let image = package_app_with_entry(
         ImageVersion::try_new(7).unwrap(),

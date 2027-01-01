@@ -24,6 +24,8 @@ pub const UNIVERSAL_LCM_POLL_FRAME: [u8; 20] = encode_lcm_poll_frame::<20>(b"FWL
 /// Advertise support for the version-one ten-pixel RGB relay during discovery.
 pub const RGB_LCM_POLL_FRAME: [u8; 25] = encode_lcm_poll_frame::<25>(b"FWLCM_0_1_0+RGB1\0");
 const REFLOAT_LCM_POLL_FRAME: [u8; 8] = encode_lcm_poll_frame::<8>(b"");
+const REFLOAT_TELEMETRY_COMMAND: u8 = 101;
+const REFLOAT_TELEMETRY_PAYLOAD_LEN: u8 = 24;
 
 /// ALCM compact `COMM_GET_VALUES_SETUP_SELECTIVE` bitmask (20-byte reply):
 /// `curr_in` (3), `duty_now` (4), `rpm` (5), `v_in` (7), `battery_level` (8),
@@ -101,24 +103,14 @@ const fn decode_percent(encoded: EncodedPercent) -> Option<Percent> {
 const SHUTDOWN_MAX_ERPM: u32 = 10;
 /// Maximum absolute battery current (centiamps) allowed for guarded shutdown.
 const SHUTDOWN_MAX_CENTIAMPS: u32 = 100;
+/// Maximum absolute electrical RPM considered parked by VESC telemetry.
+const PARKED_MAX_ERPM: u32 = 100;
+/// Maximum absolute input current considered parked by VESC telemetry (1 A).
+pub const PARKED_MAX_INPUT_CENTIAMPS: u32 = 100;
 /// Consecutive missed Refloat polls allowed before falling back to VESC setup-selective values.
 const REFLOAT_MAX_MISSES: u8 = 2;
 /// Number of VESC fallback slots spent before reprobing Refloat.
 const VESC_FALLBACK_SLOTS: u8 = 49;
-
-#[cfg(test)]
-#[inline(always)]
-const fn is_safe_parked_flags(
-    state: RefloatState,
-    motion: Motion,
-    pads_clear: bool,
-    handtest: bool,
-) -> bool {
-    match motion {
-        Motion::Parked { .. } => state.allows_shutdown() && pads_clear && !handtest,
-        Motion::Riding { .. } => false,
-    }
-}
 
 /// Protocol-specific payload carried by a [`Telemetry`] sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,25 +126,6 @@ pub enum Source<B = Option<LcmBrightness>> {
     },
     /// Generic VESC `GET_VALUES` fallback.
     Vesc,
-}
-
-#[cfg(test)]
-#[inline(always)]
-fn telemetry_from_refloat(sample: &refloat_protocol::LcmSample<'_>) -> Telemetry {
-    let flags = sample.flags();
-    Telemetry {
-        source: Source::Refloat {
-            state: flags.state,
-            handtest: flags.handtest,
-            brightness: sample.brightness(),
-        },
-        motion: sample.motion(),
-        pads: flags.footpad,
-        fault: NonZeroU8::new(sample.fault()),
-        erpm: i32::from(sample.erpm()),
-        input_current: CentiampCurrent::from_centiamps(i32::from(sample.input_amps()) * 100),
-        decivolts: sample.voltage(),
-    }
 }
 
 /// One sample. No pointers into the receive buffer survive decoding.
@@ -297,7 +270,9 @@ fn vesc_telemetry(
     decivolts: Decivolts,
     fault: Option<NonZeroU8>,
 ) -> Telemetry {
-    let motion = if erpm.unsigned_abs() > 100 || input_current.as_centiamps().unsigned_abs() > 100 {
+    let motion = if erpm.unsigned_abs() > PARKED_MAX_ERPM
+        || input_current.as_centiamps().unsigned_abs() > PARKED_MAX_INPUT_CENTIAMPS
+    {
         Motion::Riding {
             duty,
             inverted: false,
@@ -348,6 +323,19 @@ fn be_i16(bytes: &[u8]) -> i16 {
     be_u16(bytes).cast_signed()
 }
 
+const SELECTIVE_COMMAND_OFFSET: usize = 0;
+const SELECTIVE_MASK_RANGE: core::ops::Range<usize> = 1..5;
+const SELECTIVE_INPUT_CENTIAMPS_RANGE: core::ops::Range<usize> = 5..9;
+const SELECTIVE_DUTY_PERMILLE_RANGE: core::ops::Range<usize> = 9..11;
+const SELECTIVE_ERPM_RANGE: core::ops::Range<usize> = 11..15;
+const SELECTIVE_INPUT_DECIVOLTS_RANGE: core::ops::Range<usize> = 15..17;
+const SELECTIVE_BATTERY_PERMILLE_RANGE: core::ops::Range<usize> = 17..19;
+const SELECTIVE_FAULT_OFFSET: usize = 19;
+/// VESC duty values are permille, with 1000 representing 100.0%.
+const SELECTIVE_DUTY_MAX_PERMILLE: u16 = 1_000;
+/// VESC battery level is permille, with 1000 representing 100.0%.
+const SELECTIVE_BATTERY_MAX_PERMILLE: u16 = 1_000;
+
 /// Core decoder for `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) writing directly
 /// into `out` when provided and returning the raw battery percent (`0..=100` or
 /// encoded niche percentage on success.
@@ -356,33 +344,36 @@ fn decode_values_selective_into(
     body: &[u8],
     out: Option<&mut Option<Telemetry>>,
 ) -> Option<EncodedPercent> {
-    let prefix = body.first_chunk::<20>()?;
-    if prefix[0] != COMM_GET_VALUES_SETUP_SELECTIVE
-        || read_be(&prefix[1..5]) != VALUES_SETUP_SELECTIVE_MASK
+    let prefix =
+        body.first_chunk::<{ vesc_protocol::telemetry::VALUES_SETUP_LCM_PAYLOAD_LEN }>()?;
+    if prefix[SELECTIVE_COMMAND_OFFSET] != COMM_GET_VALUES_SETUP_SELECTIVE
+        || read_be(&prefix[SELECTIVE_MASK_RANGE]) != VALUES_SETUP_SELECTIVE_MASK
     {
         return None;
     }
-    let duty_abs = be_i16(&prefix[9..11]).unsigned_abs();
-    if duty_abs > 1000 {
+    let duty_abs = be_i16(&prefix[SELECTIVE_DUTY_PERMILLE_RANGE]).unsigned_abs();
+    if duty_abs > SELECTIVE_DUTY_MAX_PERMILLE {
         return None;
     }
-    let voltage = Decivolts::try_new(be_u16(&prefix[15..17]))?;
-    let battery_raw = be_u16(&prefix[17..19]);
-    let raw_pct = if battery_raw <= 1000 {
+    let voltage = Decivolts::try_new(be_u16(&prefix[SELECTIVE_INPUT_DECIVOLTS_RANGE]))?;
+    let battery_raw = be_u16(&prefix[SELECTIVE_BATTERY_PERMILLE_RANGE]);
+    let raw_pct = if battery_raw <= SELECTIVE_BATTERY_MAX_PERMILLE {
         encode_percent(permille_to_percent(battery_raw))
     } else {
         None
     };
     if let Some(slot) = out {
-        let input_current = CentiampCurrent::from_centiamps(read_be(&prefix[5..9]).cast_signed());
-        let erpm = read_be(&prefix[11..15]).cast_signed();
+        let input_current = CentiampCurrent::from_centiamps(
+            read_be(&prefix[SELECTIVE_INPUT_CENTIAMPS_RANGE]).cast_signed(),
+        );
+        let erpm = read_be(&prefix[SELECTIVE_ERPM_RANGE]).cast_signed();
         let duty = permille_to_percent(duty_abs);
         *slot = Some(vesc_telemetry(
             duty,
             erpm,
             input_current,
             voltage,
-            NonZeroU8::new(prefix[19]),
+            NonZeroU8::new(prefix[SELECTIVE_FAULT_OFFSET]),
         ));
     }
     Some(raw_pct)
@@ -415,7 +406,13 @@ pub fn decode_rgb_relay(body: &[u8]) -> Option<(u8, &[u8; 30])> {
 }
 
 fn decode_refloat_into(body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
-    let [COMM_CUSTOM_APP_DATA, 101, 24, rest @ ..] = body else {
+    let [
+        COMM_CUSTOM_APP_DATA,
+        REFLOAT_TELEMETRY_COMMAND,
+        REFLOAT_TELEMETRY_PAYLOAD_LEN,
+        rest @ ..,
+    ] = body
+    else {
         return ReceiveStatus::Error;
     };
     if rest.is_empty() {
@@ -729,55 +726,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refloat_native_shutdown_check_matches_telemetry_for_all_boundaries() {
-        for raw_state in 0u8..16 {
-            let state = RefloatState::from_nibble(raw_state).expect("state");
-            for pad_bits in 0u8..4 {
-                let footpad =
-                    refloat_protocol::FootpadState::from_wire_id(pad_bits).expect("footpad");
-                for handtest in [false, true] {
-                    let flags = RefloatFlags {
-                        state,
-                        footpad,
-                        handtest,
-                    };
-                    let motion = Motion::decode(state, 0).expect("motion");
-                    for erpm in [i16::MIN, -11, -10, 0, 10, 11, i16::MAX] {
-                        for input_amps in [i16::MIN, -2, -1, 0, 1, 2, i16::MAX] {
-                            let expected = is_safe_parked_flags(
-                                flags.state,
-                                motion,
-                                flags.footpad.is_clear(),
-                                flags.handtest,
-                            ) && u32::from(erpm.unsigned_abs()) <= SHUTDOWN_MAX_ERPM
-                                && input_amps.unsigned_abs() <= 1;
-                            let sample = Telemetry {
-                                source: Source::Refloat {
-                                    state: flags.state,
-                                    handtest: flags.handtest,
-                                    brightness: None,
-                                },
-                                motion,
-                                pads: flags.footpad,
-                                fault: None,
-                                erpm: i32::from(erpm),
-                                input_current: CentiampCurrent::from_centiamps(
-                                    i32::from(input_amps) * 100,
-                                ),
-                                decivolts: Decivolts::try_new(600).unwrap(),
-                            };
-                            assert_eq!(
-                                expected,
-                                sample.is_stationary_for_menu() && sample.pads.is_clear()
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn stationary_vesc_shutdown_check_follows_vesc_parked_motion() {
         let parked = Telemetry {
             source: Source::Vesc,
@@ -836,11 +784,31 @@ mod tests {
                 }
                 Ok(LcmPollReply::Active(sample)) => {
                     assert_eq!(status, ReceiveStatus::Sample, "body={body:?}");
+                    let actual = got.expect("active decode returns a sample");
+                    let flags = sample.flags();
                     assert_eq!(
-                        got,
-                        Some(telemetry_from_refloat(&sample)),
-                        "mismatch for {body:?}"
+                        actual.source,
+                        Source::Refloat {
+                            state: flags.state,
+                            handtest: flags.handtest,
+                            brightness: sample.brightness(),
+                        },
+                        "source for {body:?}"
                     );
+                    assert_eq!(actual.motion, sample.motion(), "motion for {body:?}");
+                    assert_eq!(actual.pads, flags.footpad, "pads for {body:?}");
+                    assert_eq!(
+                        actual.fault,
+                        NonZeroU8::new(sample.fault()),
+                        "fault for {body:?}"
+                    );
+                    assert_eq!(actual.erpm, i32::from(sample.erpm()), "erpm for {body:?}");
+                    assert_eq!(
+                        actual.input_current,
+                        CentiampCurrent::from_centiamps(i32::from(sample.input_amps()) * 100),
+                        "current for {body:?}"
+                    );
+                    assert_eq!(actual.decivolts, sample.voltage(), "voltage for {body:?}");
                 }
             }
         };

@@ -174,7 +174,7 @@ fn run_audit(args: &AuditArgs) -> Result<()> {
         );
     } else {
         let loaded = firmware::load_main_flash(&args.image)?;
-        firmware::validate_standalone_vectors(&loaded.bytes)?;
+        firmware::validate_standalone_vectors(&loaded)?;
         audit::verify_binary(
             audit::Policy::Standalone,
             FLASH_BASE,
@@ -197,7 +197,7 @@ fn run_flash(args: &FlashArgs) -> Result<()> {
         (false, None) => bail!("pass --probe VID:PID:SERIAL to select an ST-Link"),
     };
     let loaded = firmware::load_main_flash(&args.image)?;
-    firmware::validate_standalone_vectors(&loaded.bytes)?;
+    firmware::validate_standalone_vectors(&loaded)?;
     audit::verify_binary(
         audit::Policy::Standalone,
         FLASH_BASE,

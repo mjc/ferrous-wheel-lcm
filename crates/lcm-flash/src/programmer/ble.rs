@@ -2,6 +2,10 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use hk32f030m::PAGE_SIZE;
+use lcm_protocol::bridge::{
+    CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET,
+    CMD_UPDATE_STATUS, UPDATE_STATUS_REPLY_LEN,
+};
 use lcm_protocol::update::ImageVersion;
 use lcm_protocol::update::{self, APP_SLOT_SIZE};
 use std::{
@@ -14,14 +18,11 @@ use vescpkg_client::{
     AppDataExchangeError, AppDataReply, DeviceTarget, VescSession, open_vesc_session,
 };
 
-const CMD_UPDATE_BEGIN: u8 = 0x30;
-const CMD_UPDATE_PAGE: u8 = 0x31;
-const CMD_UPDATE_ARM: u8 = 0x32;
-const CMD_UPDATE_STATUS: u8 = 0x33;
-const CMD_UPDATE_ENTER_OTA: u8 = 0x34;
-const CMD_UPDATE_RESET: u8 = 0x35;
 const PAGE_MAX_ATTEMPTS: u8 = 3;
 const PAGE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+const BOOTLOADER_UPDATE_TIMEOUT: Duration = Duration::from_secs(45);
+const ENTER_OTA_RETRY_INTERVAL: Duration = Duration::from_millis(1_500);
+const OTA_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const _: () = assert!(APP_SLOT_SIZE.is_multiple_of(PAGE_SIZE));
 const _: () = assert!(APP_SLOT_SIZE / PAGE_SIZE == 112);
 const _: () = assert!(update::APP_PAGES_U8 == 112);
@@ -63,7 +64,7 @@ impl BridgeStatus {
     /// Decode the complete `CMD_UPDATE_STATUS` reply.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(
-            bytes.len() == 12 && bytes[0] == CMD_UPDATE_STATUS,
+            bytes.len() == UPDATE_STATUS_REPLY_LEN && bytes[0] == CMD_UPDATE_STATUS,
             "unexpected CMD_UPDATE_STATUS reply: {bytes:02x?}"
         );
         let [
@@ -79,7 +80,7 @@ impl BridgeStatus {
             confirm_v1,
             confirm_v2,
             confirm_v3,
-        ]: [u8; 12] = bytes
+        ]: [u8; UPDATE_STATUS_REPLY_LEN] = bytes
             .try_into()
             .context("validated status reply has unexpected length")?;
         let state = BridgeOtaState::from_wire_id(state_byte)
@@ -162,9 +163,7 @@ pub fn update(
         let page_idx = update::PageIndex::try_new(page_idx)
             .context("compiled app page range exceeds bootloader index")?;
         let command = update_page_command(page_idx, bytes);
-        send_page_with_retry(page, || {
-            exchange_ack(&mut session, &command, [CMD_UPDATE_PAGE, command[1]])
-        })?;
+        send_page_with_retry(page, || exchange_page_ack(&mut session, &command, page_idx))?;
     }
     let arm = update_arm_command(image);
     if let Err(mismatch) =
@@ -177,11 +176,11 @@ pub fn update(
     }
     let mut reboot_attempts = 0u8;
     let mut last_enter_ota: Option<Instant> = None;
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + BOOTLOADER_UPDATE_TIMEOUT;
     while Instant::now() < deadline {
         let status = exchange_status(&mut session).context("CMD_UPDATE_STATUS")?;
         let enter_ready =
-            last_enter_ota.is_none_or(|sent| sent.elapsed() >= Duration::from_millis(1_500));
+            last_enter_ota.is_none_or(|sent| sent.elapsed() >= ENTER_OTA_RETRY_INTERVAL);
         if trigger_reboot
             && status.state == BridgeOtaState::Armed
             && status.pages_sent == 0
@@ -228,7 +227,7 @@ pub fn update(
                 status.req_version
             ),
             BridgeOtaState::Armed | BridgeOtaState::Sending => {
-                thread::sleep(Duration::from_millis(150));
+                thread::sleep(OTA_STATUS_POLL_INTERVAL);
             }
             BridgeOtaState::Idle | BridgeOtaState::Loading => bail!(
                 "bridge reset to {:?} before bootloader CONFIRM (pages_sent={})",
@@ -289,6 +288,16 @@ fn exchange_ack<const N: usize>(
     })
 }
 
+fn exchange_page_ack(
+    session: &mut VescSession,
+    payload: &[u8],
+    expected_page: update::PageIndex,
+) -> Result<std::result::Result<(), AckMismatch>> {
+    exchange_with(session, payload, |reply| {
+        classify_page_ack_reply(expected_page, reply)
+    })
+}
+
 fn send_page_with_retry(
     page: usize,
     mut send: impl FnMut() -> Result<std::result::Result<(), AckMismatch>>,
@@ -328,6 +337,28 @@ fn classify_ack_reply(
         None => AppDataReply::Ignore,
         Some(_) if reply == expected => AppDataReply::Match(Ok(())),
         Some(_) => AppDataReply::Match(Err(AckMismatch::from_reply(reply))),
+    }
+}
+
+fn classify_page_ack_reply(
+    expected_page: update::PageIndex,
+    reply: &[u8],
+) -> AppDataReply<std::result::Result<(), AckMismatch>, Infallible> {
+    match reply {
+        [CMD_UPDATE_PAGE, 0xfe..=0xff] => AppDataReply::Match(Err(AckMismatch::from_reply(reply))),
+        [CMD_UPDATE_PAGE, page] if *page < update::APP_PAGES_U8 => {
+            if *page < expected_page.as_u8() {
+                AppDataReply::Ignore
+            } else if *page == expected_page.as_u8() {
+                AppDataReply::Match(Ok(()))
+            } else {
+                AppDataReply::Match(Err(AckMismatch::from_reply(reply)))
+            }
+        }
+        [CMD_UPDATE_PAGE, _] | [CMD_UPDATE_PAGE, ..] => {
+            AppDataReply::Match(Err(AckMismatch::from_reply(reply)))
+        }
+        _ => AppDataReply::Ignore,
     }
 }
 
@@ -421,6 +452,143 @@ mod update_tests {
             result.unwrap_err().to_string(),
             "bridge rejected app page 109: [31, ff]"
         );
+    }
+
+    #[test]
+    fn page_ack_ignores_late_previous_page_and_accepts_current_page() {
+        let current = update::PageIndex::try_new(11).unwrap();
+        assert_eq!(
+            classify_page_ack_reply(current, &[CMD_UPDATE_PAGE, 10]),
+            AppDataReply::Ignore
+        );
+        assert_eq!(
+            classify_page_ack_reply(current, &[CMD_UPDATE_PAGE, 11]),
+            AppDataReply::Match(Ok(()))
+        );
+    }
+
+    #[test]
+    fn page_exchange_ignores_late_previous_page_then_accepts_current_page() {
+        let previous = short_reply(&[
+            vesc_protocol::comm::COMM_CUSTOM_APP_DATA,
+            CMD_UPDATE_PAGE,
+            10,
+        ]);
+        let current_reply = short_reply(&[
+            vesc_protocol::comm::COMM_CUSTOM_APP_DATA,
+            CMD_UPDATE_PAGE,
+            11,
+        ]);
+        let mut replies = Vec::from(previous);
+        replies.extend_from_slice(&current_reply);
+        let mut session = VescSession::from_stream(
+            Box::new(RepeatingReplies::new(replies, Duration::from_millis(10))),
+            Box::new(Vec::<u8>::new()),
+        );
+
+        assert_eq!(
+            exchange_page_ack(
+                &mut session,
+                &[CMD_UPDATE_PAGE, 11],
+                update::PageIndex::try_new(11).unwrap(),
+            )
+            .unwrap(),
+            Ok(())
+        );
+        session.disconnect().unwrap();
+    }
+
+    #[test]
+    fn page_ack_rejections_fail_immediately() {
+        let current = update::PageIndex::try_new(11).unwrap();
+        for status in [0xfe, 0xff] {
+            assert_eq!(
+                classify_page_ack_reply(current, &[CMD_UPDATE_PAGE, status]),
+                AppDataReply::Match(Err(AckMismatch::from_reply(&[CMD_UPDATE_PAGE, status,])))
+            );
+        }
+    }
+
+    #[test]
+    fn page_ack_for_unsent_later_page_fails_immediately() {
+        let current = update::PageIndex::try_new(11).unwrap();
+        assert_eq!(
+            classify_page_ack_reply(current, &[CMD_UPDATE_PAGE, 12]),
+            AppDataReply::Match(Err(AckMismatch::from_reply(&[CMD_UPDATE_PAGE, 12])))
+        );
+    }
+
+    #[test]
+    fn malformed_page_ack_fails_immediately() {
+        let current = update::PageIndex::try_new(11).unwrap();
+        for reply in [&[CMD_UPDATE_PAGE][..], &[CMD_UPDATE_PAGE, 11, 0][..]] {
+            assert_eq!(
+                classify_page_ack_reply(current, reply),
+                AppDataReply::Match(Err(AckMismatch::from_reply(reply)))
+            );
+        }
+    }
+
+    #[test]
+    fn endless_late_page_acks_remain_ignored_until_fixed_deadline() {
+        let mut session = VescSession::from_stream(
+            Box::new(RepeatingReplies::new(
+                Vec::from(short_reply(&[
+                    vesc_protocol::comm::COMM_CUSTOM_APP_DATA,
+                    CMD_UPDATE_PAGE,
+                    10,
+                ])),
+                Duration::from_millis(10),
+            )),
+            Box::new(Vec::<u8>::new()),
+        );
+        let started = Instant::now();
+        let result = exchange_page_ack(
+            &mut session,
+            &[CMD_UPDATE_PAGE, 11],
+            update::PageIndex::try_new(11).unwrap(),
+        );
+        let elapsed = started.elapsed();
+        assert!(result.unwrap_err().to_string().contains("ReplyTimeout"));
+        assert!(elapsed >= Duration::from_secs(3));
+        assert!(elapsed < Duration::from_secs(4));
+        session.disconnect().unwrap();
+    }
+
+    fn short_reply(payload: &[u8; 3]) -> [u8; 8] {
+        let mut frame = [0; 8];
+        frame[2..5].copy_from_slice(payload);
+        assert!(vesc_protocol::seal_short_frame(&mut frame));
+        frame
+    }
+
+    struct RepeatingReplies {
+        bytes: Vec<u8>,
+        offset: usize,
+        read_delay: Duration,
+    }
+
+    impl RepeatingReplies {
+        fn new(bytes: Vec<u8>, read_delay: Duration) -> Self {
+            Self {
+                bytes,
+                offset: 0,
+                read_delay,
+            }
+        }
+    }
+
+    impl std::io::Read for RepeatingReplies {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            thread::sleep(self.read_delay);
+            let count = output.len().min(self.bytes.len() - self.offset);
+            output[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
+            self.offset += count;
+            if self.offset == self.bytes.len() {
+                self.offset = 0;
+            }
+            Ok(count)
+        }
     }
 
     #[test]

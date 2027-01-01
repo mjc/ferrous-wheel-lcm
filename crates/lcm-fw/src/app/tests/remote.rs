@@ -891,23 +891,24 @@ fn save_failed_reloads_debounce_instead_of_burning_retries() {
     assert_eq!(r.status, SettingsStatus::SaveFailed);
     assert_eq!(p.writes.len(), 1);
 
-    // 24 steps = 96 * 20 ms ticks (< 100-tick debounce): attempt 2 must not fire yet.
-    for _ in 0..24 {
+    // 26 frames contain 98.8 headlight-divider updates, so attempt 2 stays pending.
+    for _ in 0..26 {
         assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     }
     assert_eq!(p.writes.len(), 1);
 
-    // Step 25 hits the 100-tick debounce boundary and triggers attempt 2.
+    // Frame 27 crosses the 100-update debounce boundary and triggers attempt 2.
     assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     assert_eq!(p.writes.len(), 2);
 
-    // Next 24 steps keep attempt 3 waiting for another full debounce interval.
-    for _ in 0..24 {
+    // The retry boundary starts at a different 20 ms divider phase, so 25 frames
+    // remain below the next 100-update interval.
+    for _ in 0..25 {
         assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     }
     assert_eq!(p.writes.len(), 2);
 
-    // Step 50 triggers final attempt 3 and stops retrying.
+    // Frame 53 triggers final attempt 3 and stops retrying.
     assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
     assert_eq!(p.writes.len(), usize::from(MAX_WRITE_ATTEMPTS));
     for _ in 0..30 {

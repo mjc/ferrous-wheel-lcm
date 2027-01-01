@@ -22,7 +22,7 @@ SECTIONS {
     .data : { *(.data .data.*) } > RAM AT> ROM
     .bss (NOLOAD) : { *(.bss .bss.*) } > RAM
 }
-ASSERT(SIZEOF(.bl_header) == 128, "header page must isolate page 20")
-ASSERT(ADDR(.text) >= image_base + 128, "updater code must start on page 21+")
+ASSERT(SIZEOF(.bl_header) == 128, "header page must isolate page 16")
+ASSERT(ADDR(.text) >= image_base + 128, "updater code must start on page 17+")
 ASSERT(SIZEOF(.data) == 0 && SIZEOF(.bss) == 0, "startup has no static initializers")
 ASSERT(SIZEOF(.ramcode) <= 256, "leave at least 1792 B for the stack")

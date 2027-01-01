@@ -45,6 +45,8 @@ use crate::{
 };
 
 const SHUTDOWN_CHIRP_MS: u32 = 50;
+/// Longer buzzer-on duration used when shutdown follows a parked state.
+const PARKED_SHUTDOWN_CHIRP_MS: u32 = 80;
 // One in eight polls is reserved for slow VESC queries (alternating IMU and battery SoC).
 const SLOW_SLOT_PERIOD: u8 = 8;
 const _: () = assert!(SLOW_SLOT_PERIOD.is_power_of_two());
@@ -470,7 +472,7 @@ impl App {
             self.apply_poll_result(PollKind::Telemetry, None, platform)
         } else {
             self.shutdown
-                .observe_button_without_poll(platform.button_pressed());
+                .observe_button_without_poll(self.button.pressed());
             AppAction::Continue
         }
     }
@@ -481,7 +483,7 @@ impl App {
         payload: Option<&[u8]>,
         platform: &mut P,
     ) -> AppAction {
-        let pressed = platform.button_pressed();
+        let pressed = self.button.pressed();
         let evidence = match kind {
             #[cfg(feature = "pixel-stream")]
             PollKind::Pixels => return AppAction::Continue,
@@ -546,7 +548,7 @@ impl App {
                 if mode >= IdleMode::ShuttingDown && !self.voltage_watch.has_dropped() {
                     self.idle.hold_dozing();
                 } else if mode == IdleMode::Off && ev == ShutdownEvidence::Parked {
-                    return self.shutdown_outputs(platform, 80);
+                    return self.shutdown_outputs(platform, PARKED_SHUTDOWN_CHIRP_MS);
                 }
             }
         }
@@ -653,11 +655,10 @@ impl App {
         AppAction::Continue
     }
 
-    /// Process one synchronous 76 ms foreground tick (host unit tests and `lcm-sim`).
+    /// Drive one synchronous poll through the shipped 1 ms foreground loop.
     #[cfg(not(target_os = "none"))]
     #[inline(never)]
     pub fn step<P: Platform>(&mut self, platform: &mut P, rx: &mut [u8]) -> AppAction {
-        platform.pet_watchdog();
         let mut settings_tx = [0u8; lcm_core::MAX_FRAME];
         use crate::uart::UartRequest;
         let request = self.next_exchange(&mut settings_tx);
@@ -672,64 +673,11 @@ impl App {
             return action;
         }
 
-        #[cfg(feature = "pixel-stream")]
-        self.lighting
-            .stream
-            .elapse(crate::power::IDLE_TICK_MS.to_le_bytes()[0]);
-        let dt_ms = crate::power::IDLE_TICK_MS_U16;
-        self.telemetry.tick_comm_ms(crate::power::IDLE_TICK_MS);
-        let pressed = platform.button_pressed();
-        let sample = self.button.sample(pressed);
-        let input = self.telemetry.fresh_input();
-
-        if self
-            .shutdown
-            .immediate_fault_kill(pressed, input.fault() && self.telemetry.allows_fault_kill())
-        {
-            return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
-        }
-        let ext_active = self.bms.tick_external_shutdown_ms(dt_ms);
-        self.handle_button_and_slots(sample, input, dt_ms);
-
-        let mode = self.current_idle_mode();
-        self.store.tick_debounce_20ms(4);
-        let charger_present = self.store.prefs.active_low_charge_sense() && !self.adc.pd2_high;
-        self.charge.update(
-            self.telemetry.current_ref(),
-            charger_present,
-            self.lighting.battery_soc().is_full(),
-            dt_ms,
-        );
-        if self.pending_tone.is_none() && self.charge.take_full_reminder() {
-            self.pending_tone = Some(ToneId::Ack);
-        }
-        self.phase = self.tick;
-
-        let flags = self.lighting_flags(ext_active, input);
-        let light_in = LightingInput {
-            telemetry: self.telemetry.current_ref(),
-            prefs: &self.store.prefs,
-            mode,
-            active_slot: self.menu.active_slot(),
-            charge_state: self.charge.state(),
-            flags,
-            phase: self.phase,
-            dt_ms,
-        };
-        self.lighting.render(platform, light_in);
-
-        if mode != IdleMode::Off {
-            self.step_buzzer(platform, input, mode, ext_active, pressed);
-            self.bms.tick_heartbeat_ms(dt_ms);
-            platform.set_status_led(self.status_led_on(
-                mode,
-                ext_active,
-                self.telemetry.current_ref().is_some(),
-            ));
-        }
-
-        if self.store.flush_debounced(platform) {
-            self.pending_tone = Some(ToneId::Nack);
+        for _ in 0..crate::power::IDLE_TICK_MS {
+            let action = self.tick_1ms(platform, Some(UartIdle::simulated()));
+            if action != AppAction::Continue {
+                return action;
+            }
         }
         platform.finish_frame();
         AppAction::Continue
@@ -774,15 +722,6 @@ impl App {
         !self.store.prefs.idle_timeout_enabled()
             || self.menu.is_active()
             || self.charge.state() != ChargeState::None
-    }
-
-    #[cfg(not(target_os = "none"))]
-    fn current_idle_mode(&self) -> IdleMode {
-        if self.idle_inhibited() {
-            IdleMode::Active
-        } else {
-            self.idle.mode()
-        }
     }
 
     fn status_led_on(&self, mode: IdleMode, ext_active: bool, has_telemetry: bool) -> bool {

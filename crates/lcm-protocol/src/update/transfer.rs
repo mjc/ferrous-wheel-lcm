@@ -6,7 +6,7 @@ use vesc_protocol::{LeWriter, parse_short_frame, seal_short_frame};
 #[cfg(not(target_os = "none"))]
 use super::layout::CONFIRM_LEN;
 use super::layout::{
-    APP_BODY_SIZE, BodyPage, DATA_OFFSET, DONE_PAGE_INDEX, FIELDS_LEN, FRAME_PREFIX,
+    APP_BODY_SIZE, BodyPage, DATA_OFFSET, DONE_PAGE_INDEX, FRAME_PREFIX, MANIFEST_FIELDS_LEN,
     MANIFEST_PAGE_INDEX, PageIndex, REQUEST_LEN, REQUEST_PAYLOAD_LEN, RESPONSE_LEN, Storage,
 };
 use super::manifest::{
@@ -187,7 +187,7 @@ impl Installer {
                     let (scratch_chunks, _) = frame.as_chunks_mut::<PAGE_SIZE>();
                     let scratch = &mut scratch_chunks[0];
                     fill_manifest_page(scratch, manifest.parsed);
-                    let (field_chunks, _) = scratch.as_chunks::<FIELDS_LEN>();
+                    let (field_chunks, _) = scratch.as_chunks::<MANIFEST_FIELDS_LEN>();
                     let fields = &field_chunks[0];
                     let (body_chunks, _) = flash.app_slot().as_chunks::<APP_BODY_SIZE>();
                     let body = &body_chunks[0];

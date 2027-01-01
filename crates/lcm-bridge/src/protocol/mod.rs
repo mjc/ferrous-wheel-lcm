@@ -7,36 +7,14 @@ use vescpkg_rs::UartError;
 use crate::state::{
     BridgeState, HelloSnapshot, SettingsPollSnapshot, StatusSnapshot, UpdateSnapshot,
 };
+pub use lcm_protocol::bridge::{
+    CMD_HELLO, CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET,
+    CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED, CMD_UPDATE_ENTER_OTA,
+    CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, UPDATE_STATUS_REPLY_LEN,
+};
 
-/// Command ID: read bridge status and the latest valid VESC frame seen from the LCM.
-pub const CMD_STATUS: u8 = 0x01;
-/// Command ID: compact startup/liveness status, embedded firmware version, and
-/// optional auto-queued fresh settings read (`[0x02]` or `[0x02, 0x01]`).
-pub const CMD_HELLO: u8 = 0x02;
 /// Maximum age in milliseconds for a captured frame to count as live on initial connect.
 pub const LIVE_FRAME_MAX_AGE_MS: u16 = 1_500;
-/// Begin loading a Rev 3 single-slot image.
-pub const CMD_UPDATE_BEGIN: u8 = 0x30;
-/// Upload one 128-byte Rev 3 application page.
-pub const CMD_UPDATE_PAGE: u8 = 0x31;
-/// Verify CRC-16 and arm Rev 3 page serving.
-pub const CMD_UPDATE_ARM: u8 = 0x32;
-/// Query Rev 3 staging and recovery progress.
-pub const CMD_UPDATE_STATUS: u8 = 0x33;
-/// Queue the Rev 3 app command that enters bootloader recovery.
-pub const CMD_UPDATE_ENTER_OTA: u8 = 0x34;
-/// Reset Rev 3 staging state.
-pub const CMD_UPDATE_RESET: u8 = 0x35;
-/// Query (`[0x36]`) or arm (`[0x36, 0x01]`) the compile-time bundled `.lcm` image.
-pub const CMD_UPDATE_EMBEDDED: u8 = 0x36;
-/// Queue a remote settings read from the LCM app (`[0x40]`).
-pub const CMD_SETTINGS_GET: u8 = 0x40;
-/// Queue a remote settings write to the LCM app (`[0x41, op, value]`).
-pub const CMD_SETTINGS_SET: u8 = 0x41;
-/// Poll remote settings request state and last verified snapshot (`[0x42]`).
-pub const CMD_SETTINGS_POLL: u8 = 0x42;
-/// Cancel any in-flight remote settings request (`[0x43]`).
-pub const CMD_SETTINGS_CANCEL: u8 = 0x43;
 
 /// Maximum UART TX frame built by the worker (Rev 3 page response).
 pub const MAX_TX_CHUNK: usize = lcm_protocol::update::RESPONSE_LEN;
@@ -51,9 +29,16 @@ const HELLO_ACTION_AUTO_SETTINGS: u8 = 0x01;
 const SETTINGS_ACK_LEN: usize = 3;
 const SETTINGS_POLL_LEN: usize = 14;
 const STATUS_HEADER_LEN: usize = 15;
-const UPDATE_STATUS_LEN: usize = 12;
+const UPDATE_STATUS_LEN: usize = UPDATE_STATUS_REPLY_LEN;
 const EMBEDDED_INFO_LEN: usize = 6;
 const EMBEDDED_ACTION_ARM: u8 = 0x01;
+
+pub const PRESENCE_ABSENT: u8 = 0;
+pub const PRESENCE_PRESENT: u8 = 1;
+pub const UPDATE_BEGIN_STARTED: u8 = 0;
+pub const UPDATE_BEGIN_REJECTED: u8 = 1;
+pub const UPDATE_ARM_STARTED: u8 = 0;
+pub const UPDATE_ARM_ALREADY_ACTIVE: u8 = 1;
 
 const _: () = assert!(MAX_TX_CHUNK >= lcm_protocol::update::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
 
@@ -363,7 +348,11 @@ fn encode_embedded_info(reply: &mut [u8], version: Option<u32>) -> Option<usize>
     let version_bytes = version.unwrap_or(0).to_le_bytes();
     *dst = [
         CMD_UPDATE_EMBEDDED,
-        u8::from(version.is_some()),
+        if version.is_some() {
+            PRESENCE_PRESENT
+        } else {
+            PRESENCE_ABSENT
+        },
         version_bytes[0],
         version_bytes[1],
         version_bytes[2],
@@ -385,7 +374,11 @@ fn encode_settings_poll(reply: &mut [u8], poll: SettingsPollSnapshot<'_>) -> Opt
         poll.phase.id(),
         poll.seq,
         poll.op,
-        u8::from(poll.has_snapshot),
+        if poll.has_snapshot {
+            PRESENCE_PRESENT
+        } else {
+            PRESENCE_ABSENT
+        },
         poll.status.id(),
         snap.guard_flags(),
         snap.pref_flags(),
@@ -423,7 +416,11 @@ fn encode_hello_into(dst: &mut [u8; HELLO_LEN], reply: HelloReply) -> usize {
         rx_age_ms[0],
         rx_age_ms[1],
         reply.hello.frame_kind.id(),
-        u8::from(has_embedded),
+        if has_embedded {
+            PRESENCE_PRESENT
+        } else {
+            PRESENCE_ABSENT
+        },
         embedded_version[0],
         embedded_version[1],
         embedded_version[2],
@@ -559,10 +556,10 @@ fn handle_update_command(
         UpdateCommand::Begin => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             if state.is_ota_active() || state.is_settings_in_flight() {
-                return Some(encode_ack(ack, CMD_UPDATE_BEGIN, 1));
+                return Some(encode_ack(ack, CMD_UPDATE_BEGIN, UPDATE_BEGIN_REJECTED));
             }
             state.update_begin();
-            Some(encode_ack(ack, CMD_UPDATE_BEGIN, 0))
+            Some(encode_ack(ack, CMD_UPDATE_BEGIN, UPDATE_BEGIN_STARTED))
         }
         UpdateCommand::Page(page) => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
@@ -604,13 +601,17 @@ fn handle_update_command(
         UpdateCommand::ArmEmbedded => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             if state.is_ota_active() || state.is_settings_in_flight() {
-                return Some(encode_ack(ack, CMD_UPDATE_EMBEDDED, 1));
+                return Some(encode_ack(
+                    ack,
+                    CMD_UPDATE_EMBEDDED,
+                    UPDATE_ARM_ALREADY_ACTIVE,
+                ));
             }
             let Some(app) = crate::embedded::EMBEDDED_APP else {
                 return Some(encode_ack(ack, CMD_UPDATE_EMBEDDED, 2));
             };
             let status = match state.update_arm_fallback(app.bytes, app.crc16) {
-                Ok(()) => 0,
+                Ok(()) => UPDATE_ARM_STARTED,
                 Err(_) => 3,
             };
             Some(encode_ack(ack, CMD_UPDATE_EMBEDDED, status))

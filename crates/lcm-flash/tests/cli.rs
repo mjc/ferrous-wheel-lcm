@@ -83,6 +83,42 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> String {
 }
 
 #[test]
+fn audit_and_flash_dry_run_reject_missing_reset_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vector_only = Vec::new();
+    vector_only.extend_from_slice(&0x2000_0800u32.to_le_bytes());
+    vector_only.extend_from_slice(&0x0800_0009u32.to_le_bytes());
+    let bin = write_file(dir.path(), "vector-only.bin", &vector_only);
+    for args in [vec!["audit", &bin], vec!["flash", "--dry-run", &bin]] {
+        let output = run(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "unexpected success: {stderr}");
+        assert!(
+            stderr.contains("reset handler is not in the image"),
+            "stderr: {stderr}"
+        );
+    }
+
+    let gap_hex = [
+        hex_record(0, 0x04, &0x0800u16.to_be_bytes()),
+        hex_record(0, 0x00, &vector_only),
+        hex_record(12, 0x00, &[0xfe, 0xe7]),
+        hex_record(0, 0x01, &[]),
+    ]
+    .join("\n");
+    let hex = write_file(dir.path(), "handler-gap.hex", gap_hex.as_bytes());
+    for args in [vec!["audit", &hex], vec!["flash", "--dry-run", &hex]] {
+        let output = run(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "unexpected success: {stderr}");
+        assert!(
+            stderr.contains("reset handler is not in the image"),
+            "stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn flash_dry_run_accepts_valid_bin_and_intel_hex_offline() {
     let dir = tempfile::tempdir().unwrap();
     // Safe GPIOD RMW touching PD1/PD6 while preserving PD5 (SWDIO).

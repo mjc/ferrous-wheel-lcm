@@ -6,6 +6,10 @@ use crate::chip::{
 use anyhow::{Result, ensure};
 use std::fmt;
 
+const IWDG_CUSTOM_RELOAD_KEY: u32 = 0x5b1e;
+const LSI_FOLLOWS_LSION_KEY: u32 = 0x369c;
+const CPU_DEBUG_CLOCK_DISABLED_KEY: u32 = 0x12de;
+
 /// Decoded snapshot of the `FLASH_WRPR` write-protection register.
 ///
 /// Each bit covers a flash write-protection group where `1` means writable and
@@ -26,7 +30,7 @@ impl WriteProtection {
         self.0 == u32::MAX
     }
 
-    /// Whether only the 2.5 KiB bootloader region is write-protected (`0xffff_ffe0`).
+    /// Whether only the 2 KiB bootloader region is write-protected (`0xffff_fff0`).
     #[must_use]
     pub const fn is_loader_only(self) -> bool {
         self.0 == LOADER_PROTECTED
@@ -38,7 +42,7 @@ impl WriteProtection {
         if self.is_unprotected() {
             "main flash unprotected"
         } else if self.is_loader_only() {
-            "2.5 KiB bootloader protected"
+            "2 KiB bootloader protected"
         } else {
             "unexpected protection layout (SWD writes blocked)"
         }
@@ -364,7 +368,7 @@ impl OptionBytes {
         let wrp_bits = u32::from_le_bytes(self.wrp_bytes());
         let wrp_summary = match wrp_bits {
             u32::MAX => "all sectors unprotected",
-            LOADER_PROTECTED => "first 2.5 KiB protected (bootloader only)",
+            LOADER_PROTECTED => "first 2 KiB protected (bootloader only)",
             _ => "custom write protection active (0 = protected)",
         };
         writeln!(
@@ -381,7 +385,7 @@ impl OptionBytes {
         let ob4 = self.ob4();
         let iwdg_rl_iv = ob4 & 0x0fff;
         let iwdg_ini_key = (ob4 >> 16) & 0xffff;
-        let iwdg_key_status = if iwdg_ini_key == 0x5b1e {
+        let iwdg_key_status = if iwdg_ini_key == IWDG_CUSTOM_RELOAD_KEY {
             "enabled (custom hardware IWDG reload)"
         } else {
             "disabled (default IWDG reload)"
@@ -396,12 +400,12 @@ impl OptionBytes {
         let ob5 = self.ob5();
         let lsi_lp_ctl = ob5 & 0xffff;
         let dbg_clk_ctl = (ob5 >> 16) & 0xffff;
-        let lsi_status = if lsi_lp_ctl == 0x369c {
+        let lsi_status = if lsi_lp_ctl == LSI_FOLLOWS_LSION_KEY {
             "LSI follows LSION in Stop/Standby"
         } else {
             "LSI stays active in Stop/Standby"
         };
-        let dbg_status = if dbg_clk_ctl == 0x12de {
+        let dbg_status = if dbg_clk_ctl == CPU_DEBUG_CLOCK_DISABLED_KEY {
             "CPU debug clock disabled"
         } else {
             "CPU debug clock enabled"

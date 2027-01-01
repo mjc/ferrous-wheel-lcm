@@ -75,9 +75,11 @@
 //! 4. **Pass 3 — Walk basic blocks** (`scan_thumb_blocks`): steps through
 //!    each basic block with a small abstract register file (`KnownValue`)
 //!    tracking constants and read-modify-write (RMW) bitmasks, resetting
-//!    state at block boundaries and caller-saved registers across calls. It
+//!    state at block boundaries and clearing unknown indirect-call state. It
 //!    checks every store (`STR`/`STRH`/`STRB`/`STMIA`) and common helper-call
 //!    argument conventions (`write(reg, val)` and `field(reg, mask, val)`).
+//!    Narrow accesses that overlap protected flash or GPIO register words are
+//!    rejected so byte-lane and unaligned writes cannot bypass register rules.
 //!
 //! # What this verifier does NOT guarantee
 //!
@@ -89,11 +91,12 @@
 use super::thumb::{self, AluOp, ArithOp, CallKind, ExtendOp, Insn, LowRegList, Reg, ShiftOp};
 use crate::chip::{
     CHARGER_ENABLE_PIN, FLASH_CR, FLASH_CTRL_BASE, FLASH_CTRL_END, FLASH_OPTKEYR,
-    FlashCrOptionBits, GPIO_BASE, GPIO_END, GpioAddress, GpioPort, GpioRegister,
-    HK32_SWD_AFRL_MASK, HK32_SWD_MOD_MASK, HK32_SWD_MODER_AF, HK32_SWD_OTYPE_MASK, IOMUX_BASE,
-    IOMUX_END, IWDG_BASE, IWDG_END, IWDG_KEY_RELOAD, IWDG_KR, OPT_BYTES_BASE, OPT_BYTES_END,
-    OPT_BYTES_WORD_END, PERIPH_START, RCC_BASE, RCC_END, SWD_AFRH_MASK, SWD_MOD_MASK, SWD_MODER_AF,
-    SWD_OTYPE_MASK, SYSCFG_BASE, SYSCFG_END, VECTORS_LEN, overlaps_u32,
+    FlashCrOptionBits, GPIO_AFRH, GPIO_AFRL, GPIO_BASE, GPIO_BSRR, GPIO_END, GPIO_MODER, GPIO_ODR,
+    GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GpioAddress, GpioPort, GpioRegister, HK32_SWD_AFRL_MASK,
+    HK32_SWD_MOD_MASK, HK32_SWD_MODER_AF, HK32_SWD_OTYPE_MASK, IOMUX_BASE, IOMUX_END, IWDG_BASE,
+    IWDG_END, IWDG_KEY_RELOAD, IWDG_KR, OPT_BYTES_BASE, OPT_BYTES_END, OPT_BYTES_WORD_END,
+    PERIPH_START, RCC_BASE, RCC_END, SWD_AFRH_MASK, SWD_MOD_MASK, SWD_MODER_AF, SWD_OTYPE_MASK,
+    SYSCFG_BASE, SYSCFG_END, VECTORS_LEN, overlaps_u32,
 };
 use hk32f030m::regs::{flash, rcc};
 use std::fmt;
@@ -305,6 +308,14 @@ pub enum AuditError {
     /// A firmware app writes a value to `GPIOC_BSRR` that may set `PC5` HIGH.
     #[error("app attempts forbidden GPIOC_BSRR write (may set PC5 charge gate) at {pc:#010x}")]
     ForbiddenAppGpiocBsrrWrite {
+        /// Address of the offending instruction.
+        pc: u32,
+        /// Store destination address.
+        addr: u32,
+    },
+    /// A byte or halfword store overlaps a GPIO configuration register word.
+    #[error("partial GPIO configuration write ({addr:#010x}) at {pc:#010x}")]
+    ForbiddenPartialGpioWrite {
         /// Address of the offending instruction.
         pc: u32,
         /// Store destination address.

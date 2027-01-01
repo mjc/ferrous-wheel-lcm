@@ -713,6 +713,96 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
 }
 
 #[test]
+fn unicorn_protected_bootloader_update_safety() {
+    let bins = build_firmware();
+    // Keep this fixture in a harmless Thumb loop after the PVAPP marker so
+    // unrelated app behavior cannot affect the flash safety observations.
+    let mut safe_app = bins.app.clone();
+    safe_app[8..10].copy_from_slice(&0xe7feu16.to_le_bytes());
+    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &safe_app).unwrap();
+    let updater = package_app(ImageVersion::try_new(99).unwrap(), &bins.updater).unwrap();
+    assert_ne!(
+        u32::from_le_bytes(
+            updater[APP_BODY_SIZE + 20..APP_BODY_SIZE + 24]
+                .try_into()
+                .unwrap()
+        ),
+        APP_BASE + 9,
+        "updater manifest entry must differ from the fixed app Reset entry"
+    );
+
+    for wrpr in [0xffff_fff0, 0xffff_fffd] {
+        let flash = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
+        let mut cfg = EmuConfig::cold_boot();
+        cfg.wrpr = wrpr;
+        cfg.reset_csr = rcc::CSR_IWDGRSTF;
+        cfg.allow_flash_writes = true;
+        cfg.allow_slot_b_standalone = true;
+        cfg.sender_image = Some(updater);
+        cfg.stop_after_refloat_polls = None;
+        let refused = run_unicorn(&flash, cfg);
+        assert!(
+            refused.confirms.is_empty(),
+            "WRPR={wrpr:#x}: {:?}",
+            refused.confirms
+        );
+        assert_eq!(refused.erase_count, 0, "WRPR={wrpr:#x}");
+        assert_eq!(refused.flash, flash, "WRPR={wrpr:#x}");
+    }
+
+    // The updater guard protects devices whose installed bootloader predates it.
+    // Page 4 differs from the embedded image, while the old Slot A remains valid.
+    let mut old_bl = bins.bootloader.clone();
+    old_bl[10] = 0;
+    old_bl[2 * PAGE_SIZE + 32] ^= 0x01;
+    seal_bl_image(&mut old_bl, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).unwrap();
+    let mut old_slot = [0xff; BL_SIZE];
+    old_slot[..old_bl.len()].copy_from_slice(&old_bl);
+    for wrpr in [0xffff_fff0, 0xffff_fffd] {
+        let flash = build_flash_image(&bins.shim, &old_slot, &updater);
+        let mut cfg = EmuConfig::cold_boot();
+        cfg.wrpr = wrpr;
+        cfg.allow_flash_writes = true;
+        cfg.allow_slot_b_standalone = true;
+        cfg.writable_flash_range = BL_BASE as u64..ROM + FLASH_SIZE as u64;
+        let retired = run_unicorn(&flash, cfg);
+        assert_eq!(retired.stop_reason, Some(StopReason::SysResetReq));
+        assert_eq!(
+            retired.erase_count, 1,
+            "only manifest cleanup, WRPR={wrpr:#x}"
+        );
+        assert_eq!(retired.confirms, Vec::<u32>::new());
+        assert_eq!(
+            &retired.flash[SHIM_SIZE..SHIM_SIZE + BL_SIZE],
+            &old_slot,
+            "protected Slot A must remain untouched, WRPR={wrpr:#x}"
+        );
+        assert_eq!(
+            verify_app(retired.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
+            None,
+            "updater manifest must be retired, WRPR={wrpr:#x}"
+        );
+    }
+
+    // App updates remain valid with bootloader-only protection.
+    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &safe_app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
+    let mut cfg = EmuConfig::cold_boot();
+    cfg.wrpr = 0xffff_fff0;
+    cfg.reset_csr = rcc::CSR_IWDGRSTF;
+    cfg.allow_flash_writes = true;
+    cfg.allow_slot_b_standalone = true;
+    cfg.sender_image = Some(app_v2);
+    cfg.stop_after_refloat_polls = None;
+    let updated = run_unicorn(&flash, cfg);
+    assert_eq!(updated.confirms, vec![2, 2, 2]);
+    assert_eq!(
+        verify_app(updated.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
+        Some(ImageVersion::try_new(2).unwrap())
+    );
+}
+
+#[test]
 fn unicorn_legacy_shim_migrator_end_to_end() {
     const LEGACY_BL_SIZE: usize = 2_560;
     const LEGACY_APP_SLOT_SIZE: usize = 13_824;
@@ -751,8 +841,8 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
         bins.bootloader.as_slice()
     );
     assert_eq!(
-        verify_app(migrated.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
-        None,
+        &migrated.flash[FLASH_SIZE - PAGE_SIZE..],
+        &[0xff; PAGE_SIZE],
         "page 127 manifest must be erased after migration"
     );
 
@@ -769,6 +859,47 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
     println!(
         "[unicorn_legacy_shim_migrator] migrated 16 pages ({} erases, {} halfwords), erased page 127, rebooted into lcm-shim -> FWBL -> PVAPP004 app!",
         migrated.erase_count, migrated.halfword_writes
+    );
+}
+
+#[test]
+fn unicorn_legacy_shim_migrator_stops_after_retries_when_page_never_verifies() {
+    const LEGACY_BL_SIZE: usize = 2_560;
+    const LEGACY_APP_SLOT_SIZE: usize = 13_824;
+    const FAILED_PAGE: u8 = 2;
+
+    let bins = build_firmware();
+    let migrator_slot = build_migrator_legacy_slot(bins);
+    let mut flash = [0xa5u8; FLASH_SIZE];
+    flash[LEGACY_BL_SIZE..LEGACY_BL_SIZE + LEGACY_APP_SLOT_SIZE].copy_from_slice(&migrator_slot);
+    let mig_reset = u32::from_le_bytes(migrator_slot[4..8].try_into().unwrap());
+    flash[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
+    flash[4..8].copy_from_slice(&mig_reset.to_le_bytes());
+
+    let cfg = EmuConfig {
+        wrpr: u32::MAX,
+        allow_flash_writes: true,
+        allow_slot_b_standalone: true,
+        writable_flash_range: ROM..ROM + FLASH_SIZE as u64,
+        stop_after_refloat_polls: None,
+        iwdg_already_armed: true,
+        legacy_handoff: true,
+        stop_on_iwdg_expire: true,
+        always_fail_flash_page: Some(FAILED_PAGE),
+        max_insns: 10_000_000,
+        ..EmuConfig::cold_boot()
+    };
+    let failed = run_unicorn(&flash, cfg);
+
+    assert_eq!(failed.stop_reason, Some(StopReason::IwdgExpired));
+    assert!(
+        failed.power_latched,
+        "PA2 should remain latched until watchdog reset"
+    );
+    assert_eq!(
+        &failed.flash[FLASH_SIZE - PAGE_SIZE..],
+        &[LEGACY_MANIFEST_FILL; PAGE_SIZE],
+        "failed migration must not erase its PVAPP003 manifest"
     );
 }
 
@@ -836,4 +967,152 @@ fn delayed_uart_replies_defer_adc_without_losing_samples() {
     );
     assert_app_running_cleanly(&res);
     assert_eq!(res.adc_reads, 7 * 3);
+}
+
+#[test]
+fn bootloader_rejects_each_corrupted_response_header_version_terminator_and_crc() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(0x1234_5678).unwrap(), &bins.app)
+        .expect("package versioned app");
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let mut manifest_crc_input = Vec::with_capacity(APP_BODY_SIZE + 24);
+    manifest_crc_input.extend_from_slice(&image[APP_BODY_SIZE..APP_BODY_SIZE + 24]);
+    manifest_crc_input.extend_from_slice(&image[..APP_BODY_SIZE]);
+    assert_eq!(
+        vesc_protocol::crc16(&manifest_crc_input),
+        u16::from_be_bytes(image[APP_SLOT_SIZE - 2..].try_into().unwrap()),
+        "the reference CRC over manifest fields followed by the full body must match the package"
+    );
+
+    // Response bytes 0..=8 are framing/header/page; 9..=12 are version,
+    // 141..=142 are CRC, and 143 is the terminator. Mutate one byte after the
+    // independent host Sender sealed the response, then require full install.
+    for offset in [
+        141usize, 142, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 143,
+    ] {
+        let mut cfg = EmuConfig::cold_boot();
+        cfg.reset_csr = rcc::CSR_SFTRSTF;
+        cfg.hold_ms = 0;
+        cfg.allow_flash_writes = true;
+        cfg.sender_image = Some(image);
+        cfg.corrupt_first_response = Some((offset, 1));
+        cfg.sram_fill = 0xa5;
+        let res = run_unicorn(&flash, cfg);
+        assert_app_running_cleanly(&res);
+        for request in &res.recovery_request_frames {
+            assert_eq!(
+                vesc_protocol::crc16(&request[2..15]),
+                0,
+                "bootloader request frame CRC must match the independent protocol reference"
+            );
+        }
+        let response = res.first_response.expect("captured Sender response");
+        assert_eq!(
+            vesc_protocol::crc16(&response[2..143]),
+            0,
+            "response frame CRC span must match the independent protocol reference"
+        );
+        assert_eq!(res.confirms, vec![0x1234_5678; 3], "offset {offset}");
+        assert_eq!(
+            res.recovery_requests,
+            usize::from(BODY_PAGES) + 2,
+            "the corrupted first reply must be retried before all page requests; offset {offset}"
+        );
+        assert_eq!(
+            verify_app(res.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
+            Some(ImageVersion::try_new(0x1234_5678).unwrap()),
+            "page data/version offsets or response validation failed at byte {offset}"
+        );
+        assert_eq!(
+            &res.flash[BOOTLOADER_SIZE..],
+            image.as_slice(),
+            "the padded/aligned RX view must install every manifest and page byte at offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn bootloader_work_buffer_invalidation_is_ff_with_dirty_sram() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(7).unwrap(), &bins.app).expect("package app");
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let mut cfg = EmuConfig::cold_boot();
+    cfg.reset_csr = rcc::CSR_SFTRSTF;
+    cfg.hold_ms = 0;
+    cfg.allow_flash_writes = true;
+    cfg.sender_image = Some(image);
+    cfg.sram_fill = 0xa5;
+    cfg.cut = Some(FlashCut::Program {
+        replace: 0,
+        halfwords: 1,
+    });
+    let res = run_unicorn(&flash, cfg);
+    assert_eq!(res.stop_reason, Some(StopReason::PowerCut));
+    assert!(res.cut_hit);
+    assert_eq!(
+        &res.flash[BOOTLOADER_SIZE + APP_BODY_SIZE..BOOTLOADER_SIZE + APP_BODY_SIZE + 2],
+        &[0xff, 0xff],
+        "the first invalidation halfword must come from the all-0xff work page despite dirty SRAM"
+    );
+}
+
+#[test]
+fn bootloader_requests_every_real_page_then_confirms_and_waits() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(9).unwrap(), &bins.app).expect("package app");
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let mut cfg = EmuConfig::cold_boot();
+    cfg.reset_csr = rcc::CSR_SFTRSTF;
+    cfg.hold_ms = 0;
+    cfg.allow_flash_writes = true;
+    cfg.sender_image = Some(image);
+    let res = run_unicorn(&flash, cfg);
+
+    assert_app_running_cleanly(&res);
+    let expected_pages = std::iter::once(MANIFEST_PAGE_INDEX)
+        .chain(0..BODY_PAGES)
+        .collect::<Vec<_>>();
+    assert_eq!(res.recovery_pages, expected_pages);
+    assert_eq!(res.confirms, vec![9; 3]);
+    assert_eq!(res.confirm_ms.len(), 3);
+    for pair in res.confirm_ms.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(
+            (10..50).contains(&gap),
+            "done-page confirmation gap must be 10–49 ms, observed {gap} ms"
+        );
+    }
+    assert_eq!(res.recovery_requests, usize::from(BODY_PAGES) + 1);
+}
+
+#[test]
+fn bootloader_packed_register_table_leaves_swd_configuration_intact() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(10).unwrap(), &bins.app).expect("package app");
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let mut cfg = EmuConfig::cold_boot();
+    cfg.reset_csr = rcc::CSR_SFTRSTF;
+    cfg.hold_ms = 0;
+    cfg.allow_flash_writes = true;
+    cfg.sender_image = Some(image);
+    let res = run_unicorn(&flash, cfg);
+
+    assert_app_running_cleanly(&res);
+    assert_eq!(res.boot_rcc_ahbenr, 0x001e_0000);
+    assert_eq!(res.boot_rcc_apb2enr, 0x0000_4000);
+    assert_eq!(
+        res.boot_gpio_config,
+        std::collections::HashMap::from([
+            (u64::from(GPIOA_BASE + GPIO_MODER), 0x2800_ff54),
+            (u64::from(GPIOB_BASE + GPIO_MODER), 0x0000_0a00),
+            (u64::from(GPIOB_BASE + GPIO_AFRL), 0x0003_0000),
+            (u64::from(GPIOC_BASE + GPIO_MODER), 0x0000_5300),
+            (u64::from(GPIOC_BASE + GPIO_PUPDR), 0x0000_0040),
+            (u64::from(GPIOD_BASE + GPIO_MODER), 0x0000_29f8),
+            (u64::from(GPIOD_BASE + GPIO_OTYPER), 0x0000_0040),
+            (u64::from(GPIOD_BASE + GPIO_OSPEEDR), 0x0000_0100),
+            (u64::from(GPIOD_BASE + GPIO_AFRL), 0x0100_0010),
+        ]),
+        "the packed startup table must produce expected register values, preserving reset SWD fields"
+    );
 }

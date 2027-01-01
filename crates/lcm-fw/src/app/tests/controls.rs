@@ -251,10 +251,16 @@ fn saved_headlight_preset_survives_reboot_without_remote_brightness() {
 
     // Reboot into a fresh App using persisted EEPROM and Refloat frames with no brightness.
     let mut rebooted = App::new(&mut p);
-    let _ = rebooted.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+    let expected = Headlight::forward(lcm_core::prefs::HeadlightPreset::Bright.percent());
+    for _ in 0..200 {
+        let _ = rebooted.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
+        if p.lights == expected {
+            break;
+        }
+    }
     assert_eq!(
-        rebooted.lighting.fader_target(),
-        Headlight::forward(lcm_core::prefs::HeadlightPreset::Bright.percent())
+        p.lights, expected,
+        "persisted headlight setting reaches output"
     );
 }
 
@@ -441,7 +447,11 @@ fn both_pads_on_click_release_override_menu_entry_and_advance() {
             Some(FootpadState::Both)
         );
         assert!(!app.menu.is_active());
-        assert!(!app.button.has_clicks());
+        assert_eq!(
+            app.button.has_clicks(),
+            already_open,
+            "the 1 kHz path keeps a click queued only when advancing an open menu"
+        );
     }
 }
 

@@ -25,33 +25,6 @@ pub struct AdcState {
 
 const _: () = assert!(core::mem::size_of::<AdcState>() == 2);
 
-/// Fresh telemetry legality for parked shortcuts, idle display, and menu navigation.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TelemetryAccess {
-    /// Missing, stale, VESC fallback, or non-stationary Refloat reading.
-    Unsafe,
-    /// A fresh, stationary sample carries the original contact state.
-    Stationary(FootpadState),
-}
-
-#[cfg(test)]
-impl TelemetryAccess {
-    pub(super) const fn stationary_pads(self) -> Option<FootpadState> {
-        match self {
-            Self::Stationary(pads) => Some(pads),
-            Self::Unsafe => None,
-        }
-    }
-
-    pub(super) const fn allows_parked_actions(self) -> bool {
-        match self {
-            Self::Stationary(pads) => pads.is_clear(),
-            Self::Unsafe => false,
-        }
-    }
-}
-
 /// A fresh poll carries the control inputs computed from that sample. After
 /// the first miss, only the miss count remains, even while display data lives.
 #[derive(Clone, Copy)]
@@ -118,15 +91,6 @@ impl FreshInput {
         }
     }
 
-    #[cfg(test)]
-    pub(super) const fn access(self) -> TelemetryAccess {
-        if self.0 & FI_STATIONARY != 0 {
-            TelemetryAccess::Stationary(self.pads())
-        } else {
-            TelemetryAccess::Unsafe
-        }
-    }
-
     #[inline(always)]
     pub(super) const fn allows_parked_actions(self) -> bool {
         (self.0 & FI_STATIONARY != 0) && (self.0 & 0x03 == 0)
@@ -162,10 +126,6 @@ impl FreshInput {
 pub(super) struct TelemetryTracker {
     link: Link<()>,
     current: Option<DisplaySample>,
-    // Property tests compare the derived access bits against the original
-    // values, which are deliberately unavailable to production consumers.
-    #[cfg(test)]
-    observed: Option<Telemetry>,
     freshness: Freshness,
     /// Sticky riding guard: `false` initially or after fresh parked/stationary telemetry;
     /// `true` after active riding, charging, footpads, handtest, or moving/loaded VESC.
@@ -178,8 +138,6 @@ impl TelemetryTracker {
         Self {
             link: Link::streaming(),
             current: None,
-            #[cfg(test)]
-            observed: None,
             freshness: Freshness::Unavailable,
             missing_shutdown_blocked: false,
             comm: CommHealth::new(),
@@ -198,12 +156,8 @@ impl TelemetryTracker {
     }
 
     #[cfg(test)]
-    pub(super) fn current(&self) -> Option<Telemetry> {
-        assert_eq!(
-            self.current,
-            self.observed.as_ref().map(Telemetry::display_sample)
-        );
-        self.observed
+    pub(super) const fn current(&self) -> Option<lcm_core::DisplaySample> {
+        self.current
     }
 
     #[cfg(any(feature = "mercury", all(feature = "imu-probe", target_os = "none")))]
@@ -219,9 +173,9 @@ impl TelemetryTracker {
     }
 
     #[cfg(test)]
-    pub(super) const fn fresh_current(&self) -> Option<&Telemetry> {
+    pub(super) const fn fresh_current(&self) -> Option<&DisplaySample> {
         if self.is_fresh() {
-            self.observed.as_ref()
+            self.current.as_ref()
         } else {
             None
         }
@@ -229,11 +183,6 @@ impl TelemetryTracker {
 
     pub(super) const fn comm_timeout_fault(&self) -> bool {
         self.comm.comm_timeout_fault()
-    }
-
-    #[cfg(not(target_os = "none"))]
-    pub(super) fn tick_comm_ms(&mut self, dt_ms: u32) {
-        self.comm.tick_ms(dt_ms);
     }
 
     pub(super) const fn fresh_input(&self) -> FreshInput {
@@ -298,10 +247,6 @@ impl TelemetryTracker {
 
     fn clear_sample(&mut self) {
         self.current = None;
-        #[cfg(test)]
-        {
-            self.observed = None;
-        }
     }
 
     #[cfg(test)]
@@ -338,7 +283,8 @@ impl TelemetryTracker {
                     Source::Vesc => {
                         telemetry.pads = adc_pads;
                         let still = telemetry.erpm == 0
-                            && telemetry.input_current.as_centiamps().unsigned_abs() <= 100;
+                            && telemetry.input_current.as_centiamps().unsigned_abs()
+                                <= lcm_core::PARKED_MAX_INPUT_CENTIAMPS;
                         let evidence =
                             if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
                                 ShutdownEvidence::Missing
@@ -366,10 +312,6 @@ impl TelemetryTracker {
                 ));
                 on_sample(telemetry, battery);
                 self.current = Some(telemetry.display_sample());
-                #[cfg(test)]
-                {
-                    self.observed = sample;
-                }
                 self.missing_shutdown_blocked = evidence == ShutdownEvidence::Unsafe;
                 evidence
             }

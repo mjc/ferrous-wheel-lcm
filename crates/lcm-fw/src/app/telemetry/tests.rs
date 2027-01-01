@@ -12,9 +12,7 @@ use refloat_protocol::{
 };
 use vesc_protocol::comm::COMM_GET_VALUES;
 
-use super::{
-    AdcState, TELEMETRY_STALE_MISSES, TelemetryAccess, TelemetryTracker, is_disabled_refloat,
-};
+use super::{AdcState, TELEMETRY_STALE_MISSES, TelemetryTracker, is_disabled_refloat};
 use crate::power::ShutdownEvidence;
 
 #[derive(Clone, Copy)]
@@ -216,16 +214,6 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
-    fn telemetry_access_predicates_match_contract(pads in prop::option::of(arb_footpad())) {
-        let access = match pads {
-            Some(p) => TelemetryAccess::Stationary(p),
-            None => TelemetryAccess::Unsafe,
-        };
-        prop_assert_eq!(access.stationary_pads(), pads);
-        prop_assert_eq!(access.allows_parked_actions(), pads == Some(FootpadState::None));
-    }
-
-    #[test]
     fn fresh_input_bit_packing_round_trips(
         pads in arb_footpad(),
         stationary in any::<bool>(),
@@ -235,14 +223,6 @@ proptest! {
     ) {
         let fi = super::FreshInput::new(pads, stationary, control_ok, locked, fault);
         prop_assert_eq!(fi.pads(), pads);
-        prop_assert_eq!(
-            fi.access(),
-            if stationary {
-                TelemetryAccess::Stationary(pads)
-            } else {
-                TelemetryAccess::Unsafe
-            }
-        );
         prop_assert_eq!(fi.allows_parked_actions(), stationary && pads.is_clear());
         prop_assert_eq!(fi.control_pads(), control_ok.then_some(pads));
         prop_assert_eq!(fi.locked(), locked);
@@ -297,26 +277,15 @@ proptest! {
         prop_assert_eq!(t_plain.is_stationary_for_settings(), t_relay.is_stationary_for_settings());
         prop_assert_eq!(t_plain.allows_fault_kill(), t_relay.allows_fault_kill());
 
-        let sample = t_plain.fresh_current().expect("valid sample");
-        prop_assert_eq!(t_plain.current(), Some(*sample));
+        let Some(sample) = t_plain.current() else {
+            prop_assert!(false, "valid Refloat reply must be retained for display");
+            return Ok(());
+        };
+        prop_assert_eq!(sample.pads, pads);
+        assert!(matches!(sample.source, Source::Refloat { state: got, handtest: got_handtest, .. } if got == state && got_handtest == handtest));
         prop_assert_eq!(t_plain.fresh_input().locked(), state == RefloatState::Disabled);
         prop_assert_eq!(t_plain.fresh_input().fault(), fault != 0);
-        prop_assert_eq!(
-            t_plain.allows_enter_ota(),
-            sample.is_stationary_for_menu() && sample.pads.is_clear()
-        );
-        prop_assert_eq!(
-            t_plain.is_stationary_for_settings(),
-            sample.is_stationary_for_menu()
-        );
-        prop_assert_eq!(
-            ev_plain,
-            if sample.is_stationary_for_menu() && sample.pads.is_clear() {
-                ShutdownEvidence::Parked
-            } else {
-                ShutdownEvidence::Unsafe
-            }
-        );
+        prop_assert_eq!(ev_plain, ev_relay);
     }
 
     #[test]
@@ -385,6 +354,7 @@ proptest! {
         let mut tracker = TelemetryTracker::new();
         let mut blocked = false;
         let mut consecutive_misses = 0u16;
+        let mut expected_settings_stationary = false;
 
         for event in events {
             match event {
@@ -432,10 +402,17 @@ proptest! {
                     let ev = tracker.observe_poll(Some(&buf[..len]));
                     if tracker.is_fresh() {
                         consecutive_misses = 0;
-                        let sample = tracker.fresh_current().unwrap();
-                        blocked = !(sample.is_stationary_for_menu() && sample.pads.is_clear());
+                        let motion = Motion::decode(state, duty_or_pitch.to_le_bytes()[0]);
+                        let stationary = matches!(motion, Ok(Motion::Parked { .. }))
+                            && state.allows_shutdown()
+                            && !handtest
+                            && erpm.unsigned_abs() <= 10
+                            && input_amps.unsigned_abs() <= 1;
+                        expected_settings_stationary = stationary;
+                        blocked = !(stationary && pads.is_clear());
                         prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Parked });
                     } else {
+                        expected_settings_stationary = false;
                         consecutive_misses = consecutive_misses.saturating_add(1);
                         prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Missing });
                     }
@@ -444,6 +421,7 @@ proptest! {
                     let _ = tracker.request(false);
                     let ev = tracker.observe_poll(Some(&disabled_header_payload()));
                     prop_assert!(!tracker.is_fresh());
+                    expected_settings_stationary = false;
                     prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Missing });
                 }
                 TrackerEvent::Vesc { fault, erpm, input_centiamps, adc_pads } => {
@@ -452,10 +430,13 @@ proptest! {
                     let ev = tracker.observe_poll_with_adc(Some(&payload), adc_pads);
                     if tracker.is_fresh() {
                         consecutive_misses = 0;
-                        let sample = tracker.fresh_current().unwrap();
-                        blocked = !(sample.is_stationary_vesc_for_shutdown() && adc_pads.is_clear());
+                        let stationary = erpm.unsigned_abs() <= 100
+                            && input_centiamps.unsigned_abs() <= 100;
+                        expected_settings_stationary = erpm == 0 && input_centiamps.unsigned_abs() <= 100;
+                        blocked = !(stationary && adc_pads.is_clear());
                         prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Missing });
                     } else {
+                        expected_settings_stationary = false;
                         consecutive_misses = consecutive_misses.saturating_add(1);
                         prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Missing });
                     }
@@ -465,23 +446,18 @@ proptest! {
                     let ev = tracker.observe_poll(None);
                     consecutive_misses = consecutive_misses.saturating_add(1);
                     prop_assert!(!tracker.is_fresh());
+                    expected_settings_stationary = false;
                     prop_assert_eq!(ev, if blocked { ShutdownEvidence::Unsafe } else { ShutdownEvidence::Missing });
                 }
                 TrackerEvent::Malformed(bytes) => {
                     let _ = tracker.request(false);
                     let _ = tracker.observe_poll(Some(&bytes));
                     if !tracker.is_fresh() {
+                        expected_settings_stationary = false;
                         consecutive_misses = consecutive_misses.saturating_add(1);
                     } else {
                         consecutive_misses = 0;
-                        if let Some(s) = tracker.fresh_current() {
-                            blocked = match s.source {
-                                Source::Vesc => !(s.is_stationary_vesc_for_shutdown() && s.pads.is_clear()),
-                                Source::Refloat { .. } => {
-                                    !(s.is_stationary_for_menu() && s.pads.is_clear())
-                                }
-                            };
-                        }
+                        // A malformed response cannot replace or refresh the display sample.
                     }
                 }
             }
@@ -496,25 +472,16 @@ proptest! {
                 prop_assert_eq!(tracker.current(), None);
             }
             let input = tracker.fresh_input();
+            prop_assert_eq!(tracker.is_stationary_for_settings(), expected_settings_stationary);
+            prop_assert_eq!(
+                tracker.allows_enter_ota(),
+                expected_settings_stationary && input.pads().is_clear()
+            );
             if let Some(s) = tracker.fresh_current() {
                 prop_assert_eq!(input.pads(), s.pads);
                 prop_assert_eq!(input.locked(), is_disabled_refloat(s));
                 prop_assert_eq!(input.fault(), s.fault.is_some());
                 prop_assert_eq!(input.control_pads(), tracker.is_stationary_for_settings().then_some(s.pads));
-                match s.source {
-                    Source::Vesc => {
-                        let strict_still = s.erpm == 0 && s.input_current.as_centiamps().unsigned_abs() <= 100;
-                        prop_assert_eq!(tracker.is_stationary_for_settings(), strict_still);
-                        prop_assert_eq!(tracker.allows_enter_ota(), strict_still && s.pads.is_clear());
-                    }
-                    Source::Refloat { .. } => {
-                        prop_assert_eq!(tracker.is_stationary_for_settings(), s.is_stationary_for_menu());
-                        prop_assert_eq!(
-                            tracker.allows_enter_ota(),
-                            s.is_stationary_for_menu() && s.pads.is_clear()
-                        );
-                    }
-                }
             } else {
                 prop_assert_eq!(input.pads(), FootpadState::None);
                 prop_assert_eq!(input.control_pads(), None);
@@ -537,7 +504,8 @@ fn initial_state_is_unavailable_and_blocks_ota() {
     assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
 
     let input = tracker.fresh_input();
-    assert_eq!(input.access(), TelemetryAccess::Unsafe);
+    assert_eq!(input.control_pads(), None);
+    assert!(!input.allows_parked_actions());
     assert!(!input.locked());
     assert!(!input.fault());
 }
@@ -554,7 +522,8 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
         ShutdownEvidence::Unsafe
     );
     let input = tracker.fresh_input();
-    assert_eq!(input.access(), TelemetryAccess::Unsafe);
+    assert_eq!(input.control_pads(), None);
+    assert!(!input.allows_parked_actions());
     assert!(!input.locked());
     assert!(!tracker.allows_enter_ota());
 
@@ -563,26 +532,12 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
     let evidence = poll_refloat(&mut tracker, &locked_payload);
     let sample = tracker.fresh_current().expect("active disabled sample");
     assert!(is_disabled_refloat(sample));
-    let expected_parked = sample.is_stationary_for_menu() && sample.pads.is_clear();
-    assert_eq!(
-        evidence,
-        if expected_parked {
-            ShutdownEvidence::Parked
-        } else {
-            ShutdownEvidence::Unsafe
-        }
-    );
+    assert_eq!(evidence, ShutdownEvidence::Parked);
     let input = tracker.fresh_input();
     assert!(input.locked());
-    assert_eq!(
-        input.access(),
-        if expected_parked {
-            TelemetryAccess::Stationary(FootpadState::None)
-        } else {
-            TelemetryAccess::Unsafe
-        }
-    );
-    assert_eq!(tracker.allows_enter_ota(), expected_parked);
+    assert_eq!(input.control_pads(), Some(FootpadState::None));
+    assert!(input.allows_parked_actions());
+    assert!(tracker.allows_enter_ota());
 }
 
 #[test]
@@ -615,7 +570,8 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     assert_eq!(sample.source, Source::Vesc);
     assert_eq!(sample.fault, NonZeroU8::new(3));
     let input = tracker.fresh_input();
-    assert_eq!(input.access(), TelemetryAccess::Unsafe);
+    assert_eq!(input.control_pads(), Some(FootpadState::None));
+    assert!(!input.allows_parked_actions());
     assert!(!input.locked());
     assert!(input.fault());
     // Stationary VESC fallback with clear ADC pads allows manual shutdown (Missing) and OTA.

@@ -126,20 +126,12 @@ fn ext_op_strategy() -> impl Strategy<Value = ExtOp> {
 enum CommOp {
     Reply,
     Miss,
-    TickMs(u32),
 }
 
 fn comm_op_strategy() -> impl Strategy<Value = CommOp> {
     prop_oneof![
         2 => Just(CommOp::Reply),
         4 => Just(CommOp::Miss),
-        3 => prop_oneof![
-            1 => Just(0u32),
-            3 => 1u32..=1000,
-            1 => Just(30_000u32),
-            2 => 59_999u32..=60_001,
-            1 => (u32::MAX - 20)..=u32::MAX,
-        ].prop_map(CommOp::TickMs),
     ]
 }
 
@@ -415,14 +407,8 @@ fn comm_health_faults_only_after_alive_and_five_misses() {
         health.record_miss();
     }
     assert!(!health.comm_timeout_fault());
-    health.tick_ms(30_000);
-    health.tick_ms(1);
-    assert_eq!(health.silent_since_boot_ms(), 30_001);
-
     health.record_reply();
     assert!(health.vesc_ever_alive());
-    health.tick_ms(5_000);
-    assert_eq!(health.silent_since_boot_ms(), 30_001);
 
     for expected in 1..COMM_TIMEOUT_MISSES {
         health.record_miss();
@@ -634,7 +620,6 @@ proptest! {
         let mut health = CommHealth::new();
         let mut ever_alive = false;
         let mut misses = 0u8;
-        let mut silent_ms = 0u32;
 
         for op in ops {
             match op {
@@ -647,16 +632,9 @@ proptest! {
                     health.record_miss();
                     misses = misses.saturating_add(1);
                 }
-                CommOp::TickMs(dt_ms) => {
-                    health.tick_ms(dt_ms);
-                    if !ever_alive {
-                        silent_ms = silent_ms.saturating_add(dt_ms);
-                    }
-                }
             }
             prop_assert_eq!(health.vesc_ever_alive(), ever_alive);
             prop_assert_eq!(health.consecutive_misses(), misses);
-            prop_assert_eq!(health.silent_since_boot_ms(), silent_ms);
             prop_assert_eq!(
                 health.comm_timeout_fault(),
                 ever_alive && misses >= COMM_TIMEOUT_MISSES

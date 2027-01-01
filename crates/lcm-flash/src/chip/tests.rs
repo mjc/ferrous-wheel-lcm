@@ -104,6 +104,24 @@ fn write_protection_classifies_and_formats_register_values() {
 }
 
 #[test]
+fn bootloader_protection_text_matches_update_layout() {
+    let bootloader_kib = lcm_protocol::update::BOOTLOADER_SIZE / 1024;
+    let protection = WriteProtection(LOADER_PROTECTED);
+    assert_eq!(
+        protection.status_text(),
+        format!("{bootloader_kib} KiB bootloader protected")
+    );
+
+    let option_bytes = OptionBytes {
+        obr: 0,
+        words: [0, 0, 0xffff_fff0, 0xffff_ffff, 0, 0],
+    };
+    assert!(option_bytes.format_summary().contains(&format!(
+        "first {bootloader_kib} KiB protected (bootloader only)"
+    )));
+}
+
+#[test]
 fn option_bytes_decodes_fields_and_formats_summary() {
     let ob = OptionBytes {
         obr: 0,

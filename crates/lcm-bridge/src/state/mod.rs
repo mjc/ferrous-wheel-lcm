@@ -8,6 +8,8 @@ mod update_session;
 use lcm_protocol::settings::{self, SettingsAction};
 use lcm_protocol::update::Message as UpdateMessage;
 
+#[cfg(test)]
+pub use self::settings_session::SettingsPhase;
 pub use self::settings_session::SettingsPollSnapshot;
 use self::settings_session::SettingsSession;
 use self::update_session::UpdateSession;

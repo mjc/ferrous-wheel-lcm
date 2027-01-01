@@ -33,6 +33,7 @@ lcm-fw = { path = "../lcm-fw" }
 vescpkg-rs = { workspace = true, features = ["macros", "global-allocator", "test-support"] }
 
 [build-dependencies]
+lcm-protocol = { path = "../lcm-protocol" }
 vescpkg-build-support = { workspace = true }
 
 [features]

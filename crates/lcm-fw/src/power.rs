@@ -14,8 +14,6 @@ pub const IDLE_TICK_MS: u32 = {
     assert!(FRAME.as_secs() == 0 && FRAME.subsec_millis() > 0);
     FRAME.subsec_millis()
 };
-#[cfg(not(target_os = "none"))]
-pub(crate) const IDLE_TICK_MS_U16: u16 = 76;
 const _: () = assert!(IDLE_TICK_MS == 76);
 
 /// Convert physical durations at compile time. Missed polls count samples separately.
@@ -363,8 +361,6 @@ pub const COMM_TIMEOUT_MISSES: u8 = 5;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CommHealth {
     state: u8,
-    #[cfg(test)]
-    silent_since_boot_ms: u32,
 }
 
 #[cfg(test)]
@@ -382,11 +378,7 @@ impl CommHealth {
     #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            state: 0,
-            #[cfg(test)]
-            silent_since_boot_ms: 0,
-        }
+        Self { state: 0 }
     }
 
     /// Record a valid VESC reply, marking the VESC alive and clearing any comm-timeout fault.
@@ -402,21 +394,6 @@ impl CommHealth {
         if misses < 0x7f {
             self.state = (self.state & 0x80) | (misses + 1);
         }
-    }
-
-    /// Advance boot-silence time by `dt_ms` while no valid VESC reply has ever arrived.
-    #[inline(always)]
-    #[cfg(not(target_os = "none"))]
-    pub fn tick_ms(&mut self, dt_ms: u32) {
-        #[cfg(test)]
-        match self.state() {
-            CommState::Silent => {
-                self.silent_since_boot_ms = self.silent_since_boot_ms.saturating_add(dt_ms);
-            }
-            CommState::Alive { .. } => {}
-        }
-        #[cfg(not(test))]
-        let _ = dt_ms;
     }
 
     /// Whether at least one valid VESC reply has been observed since boot.
@@ -439,14 +416,6 @@ impl CommHealth {
             CommState::Silent => self.state,
             CommState::Alive { misses } => misses,
         }
-    }
-
-    /// Milliseconds elapsed since boot with no valid VESC reply (freezes once alive).
-    #[cfg(test)]
-    #[inline(always)]
-    #[must_use]
-    pub const fn silent_since_boot_ms(self) -> u32 {
-        self.silent_since_boot_ms
     }
 
     /// Whether a VESC comm-timeout fault is active (`vesc_ever_alive` and `>= 5` misses).

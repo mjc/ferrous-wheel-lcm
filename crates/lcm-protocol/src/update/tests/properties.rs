@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use hk32f030m::{FLASH_END, PAGE_SIZE};
 use proptest::prelude::*;
 
-use super::super::layout::{APP_CODE_OFFSET_U32, FIELDS_LEN};
+use super::super::layout::{APP_CODE_OFFSET_U32, MANIFEST_CRC_OFFSET, MANIFEST_FIELDS_LEN};
 use super::*;
 
 fn ref_crc16_xmodem(bytes: &[u8]) -> u16 {
@@ -24,15 +24,15 @@ fn ref_crc16_xmodem(bytes: &[u8]) -> u16 {
 }
 
 fn ref_slot_crc(slot: &[u8; APP_SLOT_SIZE]) -> u16 {
-    let mut buf = Vec::with_capacity(FIELDS_LEN + APP_BODY_SIZE);
-    buf.extend_from_slice(&slot[APP_BODY_SIZE..APP_BODY_SIZE + FIELDS_LEN]);
+    let mut buf = Vec::with_capacity(MANIFEST_FIELDS_LEN + APP_BODY_SIZE);
+    buf.extend_from_slice(&slot[APP_BODY_SIZE..APP_BODY_SIZE + MANIFEST_FIELDS_LEN]);
     buf.extend_from_slice(&slot[..APP_BODY_SIZE]);
     ref_crc16_xmodem(&buf)
 }
 
 fn reseal_manifest_crc(slot: &mut [u8; APP_SLOT_SIZE]) {
     let crc = ref_slot_crc(slot);
-    slot[APP_BODY_SIZE + CRC_OFFSET..].copy_from_slice(&crc.to_be_bytes());
+    slot[APP_BODY_SIZE + MANIFEST_CRC_OFFSET..].copy_from_slice(&crc.to_be_bytes());
 }
 
 fn build_valid_body(len: usize, reset_offset_half: u32, seed: u8) -> Vec<u8> {
@@ -187,8 +187,8 @@ proptest! {
             &manifest[20..24],
             &(APP_BASE + APP_CODE_OFFSET_U32 + 1).to_le_bytes()
         );
-        prop_assert!(manifest[FIELDS_LEN..CRC_OFFSET].iter().all(|&x| x == 0xff));
-        prop_assert_eq!(&manifest[CRC_OFFSET..], &ref_slot_crc(&slot).to_be_bytes());
+        prop_assert!(manifest[MANIFEST_FIELDS_LEN..MANIFEST_CRC_OFFSET].iter().all(|&x| x == 0xff));
+        prop_assert_eq!(&manifest[MANIFEST_CRC_OFFSET..], &ref_slot_crc(&slot).to_be_bytes());
 
         prop_assert_eq!(verify_app(&slot), Some(ver));
     }
@@ -201,8 +201,8 @@ proptest! {
         seed in any::<u8>(),
         byte_idx in prop_oneof![
             0..APP_BODY_SIZE,
-            APP_BODY_SIZE..(APP_BODY_SIZE + FIELDS_LEN),
-            (APP_BODY_SIZE + CRC_OFFSET)..APP_SLOT_SIZE,
+            APP_BODY_SIZE..(APP_BODY_SIZE + MANIFEST_FIELDS_LEN),
+            (APP_BODY_SIZE + MANIFEST_CRC_OFFSET)..APP_SLOT_SIZE,
         ],
         bit in 0..8u8,
     ) {

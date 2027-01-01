@@ -306,15 +306,23 @@ proptest! {
 
         let sp_ok = (SRAM_BASE + 4..=SRAM_END).contains(&sp) && sp % 4 == 0;
         let reset_target = reset & !1;
-        let reset_ok = (reset & 1) == 1 && (FLASH_BASE + 8..FLASH_END).contains(&reset_target);
-        prop_assert_eq!(validate_standalone_vectors(&img).is_ok(), sp_ok && reset_ok);
+        let reset_offset = reset_target.saturating_sub(FLASH_BASE) as usize;
+        let handler_ok = reset_offset + 2 <= img.len()
+            && u16::from_le_bytes([img[reset_offset], img[reset_offset + 1]]) != 0xffff
+            && (!matches!(u16::from_le_bytes([img[reset_offset], img[reset_offset + 1]]) >> 11, 0b11101..=0b11111)
+                || reset_offset + 4 <= img.len());
+        let reset_ok = (reset & 1) == 1
+            && (FLASH_BASE + 8..FLASH_END).contains(&reset_target)
+            && handler_ok;
+        let loaded = load_raw_bin(&img).unwrap();
+        prop_assert_eq!(validate_standalone_vectors(&loaded).is_ok(), sp_ok && reset_ok);
     }
 
     #[test]
     fn validate_standalone_vectors_rejects_short_inputs(
         data in proptest::collection::vec(any::<u8>(), 0..8),
     ) {
-        prop_assert!(validate_standalone_vectors(&data).is_err());
+        prop_assert!(load_raw_bin(&data).is_err() || validate_standalone_vectors(&load_raw_bin(&data).unwrap()).is_err());
     }
 }
 

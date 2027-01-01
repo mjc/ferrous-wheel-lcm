@@ -3,9 +3,6 @@
 
 use core::num::NonZeroU8;
 
-#[cfg(not(target_os = "none"))]
-use crate::power::IDLE_TICK_MS;
-
 /// Consecutive identical 1 ms samples required before the debounced button state flips.
 pub const DEBOUNCE_MS: u8 = 5;
 /// Maximum released gap (in ms) between chained clicks (`1x -> 2x -> 3x`).
@@ -121,6 +118,12 @@ impl Button {
         self.run.is_some()
     }
 
+    /// Return the current debounced button level, treating the boot-disarmed
+    /// state as pressed until a stable release has been observed.
+    pub(crate) const fn pressed(&self) -> bool {
+        !matches!(self.state, ButtonState::Released)
+    }
+
     /// Commit a shortcut only once a longer one is impossible. In the menu
     /// each release stands alone, even immediately after the entry click.
     pub(crate) fn take_action(&mut self, in_menu: bool) -> Option<ButtonAction> {
@@ -145,13 +148,6 @@ impl Button {
     /// Sample the normalized active-low button (`true` = pressed) at 1 kHz (1 ms cadence).
     pub fn sample_ms(&mut self, raw_pressed: bool) -> ButtonSample {
         self.step(raw_pressed, 1, DEBOUNCE_MS)
-    }
-
-    /// Sample the normalized button once per host 76 ms foreground tick (`App::step`).
-    #[cfg(not(target_os = "none"))]
-    pub fn sample(&mut self, pressed: bool) -> ButtonSample {
-        let [lo, hi, ..] = IDLE_TICK_MS.to_le_bytes();
-        self.step(pressed, u16::from_le_bytes([lo, hi]), 1)
     }
 
     fn step(&mut self, raw_pressed: bool, dt_ms: u16, debounce_ticks: u8) -> ButtonSample {
@@ -507,19 +503,5 @@ mod tests {
             prop_assert_eq!(click_ms(&mut b, holds[0]), 1);
         }
 
-        #[test]
-        fn legacy_76ms_sampling_matches_reference_model(
-            samples in prop::collection::vec(any::<bool>(), 0..=80),
-        ) {
-            let mut dut = Button::new();
-            let [lo, hi, ..] = IDLE_TICK_MS.to_le_bytes();
-            let mut model = ButtonModel::new(u16::from_le_bytes([lo, hi]), 1);
-
-            for raw in samples {
-                let got = dut.sample(raw);
-                let exp = model.sample(raw);
-                prop_assert_eq!(got, exp);
-            }
-        }
     }
 }

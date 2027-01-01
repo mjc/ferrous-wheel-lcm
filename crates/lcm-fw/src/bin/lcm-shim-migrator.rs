@@ -33,7 +33,10 @@ mod target {
     const SHIM_BYTES: &[u8] = include_bytes!(env!("LCM_SHIM_IMAGE_PATH"));
     const BL_BYTES: &[u8] = include_bytes!(env!("LCM_BL_IMAGE_PATH"));
     const SHIM_CRC16: u16 = vesc_protocol::crc16(SHIM_BYTES);
+    // Legacy protection covers shim plus Slot A pages 0 through 19.
+    const LEGACY_SHIM_BL_WRPR_MASK: u32 = 0x1f;
     const MAX_PAGE_RETRIES: u8 = 4;
+    const MAX_MIGRATION_ATTEMPTS: u8 = 3;
 
     hk32f030m::boot_image!(marker = LEGACY_APP_MARKER, entry = migrate_main);
     mod ramcode {
@@ -123,7 +126,7 @@ mod target {
         if !verify_embedded_shim()
             || BL_BYTES.len() > BL_SIZE
             || verify_bl_slot(BL_BYTES, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_none()
-            || (flash::wrpr() & 0x1f) != 0x1f
+            || (flash::wrpr() & LEGACY_SHIM_BL_WRPR_MASK) != LEGACY_SHIM_BL_WRPR_MASK
         {
             system::halt();
         }
@@ -138,7 +141,10 @@ mod target {
         // cannot boot from power loss from the first page-2 erase until page 1 finishes
         // (~16 page writes, ~1.5-3 s worst-case at 4 MHz flash clock). Page 0 is unchanged
         // on matching vector tables and is skipped by `page_matches`.
-        loop {
+        let mut migration_attempt = 0u8;
+        let mut migrated = false;
+        while migration_attempt < MAX_MIGRATION_ATTEMPTS {
+            migration_attempt += 1;
             let mut all_ok = true;
 
             // Phase 1: Slot A (pages 2..16).
@@ -150,8 +156,13 @@ mod target {
                 fill_expected_page(&mut buf.bytes, phys);
                 if !page_matches(page, &buf.bytes) && !write_page_checked(&ramcode, page, &buf) {
                     all_ok = false;
+                    break;
                 }
                 phys += 1;
+            }
+
+            if !all_ok {
+                continue;
             }
 
             // Phase 2: Stage-0 shim (page 1, then page 0 last).
@@ -164,7 +175,12 @@ mod target {
                 fill_expected_page(&mut buf.bytes, s);
                 if !page_matches(page, &buf.bytes) && !write_page_checked(&ramcode, page, &buf) {
                     all_ok = false;
+                    break;
                 }
+            }
+
+            if !all_ok {
+                continue;
             }
 
             // Phase 3: Full readback verify across all 16 pages + Slot A CRC-16.
@@ -182,8 +198,16 @@ mod target {
             }
             if all_ok && verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_some()
             {
+                migrated = true;
                 break;
             }
+        }
+
+        if !migrated {
+            // A failed in-place boot-chain rewrite cannot be rolled back safely. Keep the
+            // PVAPP003 manifest intact and stop touching flash; the watchdog will reset
+            // the device instead of leaving PA2 latched HIGH while retries run forever.
+            system::halt();
         }
 
         // All 16 pages (0x0800_0000..0x0800_0800) are verified!

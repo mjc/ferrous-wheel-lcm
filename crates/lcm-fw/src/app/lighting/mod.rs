@@ -27,6 +27,8 @@ const TOGGLE_FLASH_MS: u16 = 500;
 /// Surfdado `< 10%` idle red flash interval (`10,000 ms`) & pulse width (`50 ms`).
 const LOW_BATT_FLASH_INTERVAL_MS: u16 = 10_000;
 const LOW_BATT_FLASH_WIDTH_MS: u16 = 50;
+/// Battery percentage below which the status bar flashes red while idle.
+const LOW_BATT_FLASH_THRESHOLD_PERCENT: u8 = 10;
 
 /// Single-byte overlay priority returned by [`Lighting::classify_overlay`] so
 /// the 7 overlay checks run once per frame.
@@ -119,8 +121,6 @@ pub(super) struct Lighting {
     pub(super) mercury: mercury::Mercury,
     animator: Animator,
     fader: HeadlightFader<HEADLIGHT_RAMP_STEP>,
-    #[cfg(test)]
-    fader_target: Headlight,
     pixels: [[u8; 3]; BAR_PIXELS],
     #[cfg(feature = "pixel-stream")]
     pub(super) stream: stream::PixelStream,
@@ -143,8 +143,6 @@ impl Lighting {
             toggle_flash_enabled: false,
             preview_effect: None,
             preview_hue: None,
-            #[cfg(test)]
-            fader_target: Headlight::OFF,
             pixels: Default::default(),
             #[cfg(feature = "pixel-stream")]
             stream: stream::PixelStream::default(),
@@ -232,8 +230,8 @@ impl Lighting {
         self.render_pixels_mode(platform, input, false);
     }
 
-    /// Convenience combined update for host tests (`App::step`).
-    #[cfg(not(target_os = "none"))]
+    /// Render a single frame for isolated lighting tests and host previews.
+    #[cfg(test)]
     pub(super) fn render<P: Platform>(&mut self, platform: &mut P, input: LightingInput<'_>) {
         self.update_headlights(platform, &input);
         self.render_pixels_mode(platform, &input, true);
@@ -257,7 +255,10 @@ impl Lighting {
                 .effective_status(input.prefs.status_brightness);
             let status_intensity = lcm_core::anim::scale_pct_to_u8(status_pct);
 
-            let is_low_batt = self.battery.percent().is_some_and(|p| p.get() < 10);
+            let is_low_batt = self
+                .battery
+                .percent()
+                .is_some_and(|p| p.get() < LOW_BATT_FLASH_THRESHOLD_PERCENT);
             if input.flag(LIGHT_SAFE) && is_low_batt {
                 let next = self.low_batt_timer_ms.wrapping_add(input.dt_ms);
                 self.low_batt_timer_ms =
@@ -327,11 +328,6 @@ impl Lighting {
     #[cfg(test)]
     pub(super) const fn effective_status(&self, saved: Percent) -> Percent {
         self.brightness.effective_status(saved)
-    }
-
-    #[cfg(test)]
-    pub(super) const fn fader_target(&self) -> Headlight {
-        self.fader_target
     }
 }
 

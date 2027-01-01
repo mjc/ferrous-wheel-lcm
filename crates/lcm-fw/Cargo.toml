@@ -16,6 +16,9 @@ lcm-protocol = { path = "../lcm-protocol" }
 vesc-protocol = { workspace = true }
 vesc-math = { workspace = true }
 
+[build-dependencies]
+lcm-protocol = { path = "../lcm-protocol" }
+
 [target.'cfg(target_os = "none")'.dependencies]
 vesc-leds = { workspace = true, features = ["hk32f030m"] }
 

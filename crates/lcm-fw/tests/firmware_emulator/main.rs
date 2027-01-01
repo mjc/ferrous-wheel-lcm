@@ -62,6 +62,8 @@ use vesc_protocol::seal_short_frame;
 
 const BODY_PAGES: u8 = MANIFEST_PAGE_INDEX;
 const HALFWORDS_PER_PAGE: usize = PAGE_SIZE / 2;
+/// Fill byte for the legacy manifest page (physical page 127) in migrator fixtures.
+const LEGACY_MANIFEST_FILL: u8 = 0x5a;
 
 const ROM: u64 = FLASH_BASE as u64;
 const APP_ROM: u64 = APP_BASE as u64;
@@ -242,6 +244,8 @@ fn build_migrator_legacy_slot(bins: &FirmwareBinaries) -> [u8; 13_824] {
     );
     let mut slot = [0xffu8; 13_824];
     slot[..raw.len()].copy_from_slice(&raw);
+    // Stand in for the legacy manifest so tests can tell an erased page from an untouched one.
+    slot[13_824 - PAGE_SIZE..].fill(LEGACY_MANIFEST_FILL);
     slot
 }
 
