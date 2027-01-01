@@ -12,6 +12,7 @@ pub mod gpio;
 pub mod iwdg;
 #[doc(hidden)]
 pub mod mmio;
+pub mod startup;
 pub mod system;
 pub mod tim1;
 pub mod time;

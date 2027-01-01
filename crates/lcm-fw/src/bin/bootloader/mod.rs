@@ -23,7 +23,7 @@ use lcm_fw::{
     signal::ActiveOutput,
 };
 use lcm_protocol::update::{BL_SLOT_A_MAGIC, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8};
-use registers::{GPIOC_RESET_MASK, RegOpSection, apply_reg_ops};
+use registers::{GPIOC_RESET_MASK, STARTUP};
 use vesc_leds::Grb;
 
 const CLOCK_WAIT_LIMIT: u32 = 1 << 16;
@@ -161,9 +161,9 @@ fn bootloader_main() -> ! {
         clippy::multiple_unsafe_ops_per_block,
         reason = "apply verified RCC divider and clock-gate table"
     )]
-    // SAFETY: `RegOpSection::Rcc` configures clock dividers and enables GPIO/USART1 clocks.
+    // SAFETY: Reset entry owns RCC and has initialized HSI and flash timing.
     unsafe {
-        apply_reg_ops(RegOpSection::Rcc);
+        STARTUP.configure_clocks();
         let mut wait = CLOCK_WAIT_LIMIT;
         while mmio::read(RCC_BASE + rcc::CFGR) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI {
             if wait == 0 {
@@ -177,7 +177,7 @@ fn bootloader_main() -> ! {
         clippy::multiple_unsafe_ops_per_block,
         reason = "initialize SysTick and USART1 before claiming handles"
     )]
-    // SAFETY: `SysTick` and `USART1` are clocked by `RegOpSection::Rcc`; initialize
+    // SAFETY: `SysTick` and `USART1` are clocked after RCC setup. Initialize
     // 1 ms tick and 115200 8N1 polling before claiming `BootPeripherals`.
     let periph = unsafe {
         mmio::write(SYST_RVR, SYST_RELOAD_1KHZ);
@@ -189,9 +189,9 @@ fn bootloader_main() -> ! {
     };
     gpio::reset_pins::<GPIOC_BASE, GPIOC_RESET_MASK>();
     #[expect(unsafe_code, reason = "apply verified pre-boot PORT_C table")]
-    // SAFETY: `RegOpSection::PreGpio` holds compile-time SWD-checked `PORT_C` ops.
+    // SAFETY: GPIO clocks are enabled and reset entry owns GPIO. Headlights are preset low.
     unsafe {
-        apply_reg_ops(RegOpSection::PreGpio)
+        STARTUP.configure_first_gpio()
     };
 
     if reset_flags.is_cold_boot() {
@@ -204,9 +204,9 @@ fn bootloader_main() -> ! {
     gpio::set_pins::<GPIOA_BASE, 0x0006>();
     gpio::reset_pins::<GPIOD_BASE, { 1 << 4 }>();
     #[expect(unsafe_code, reason = "apply verified post-boot PORT_A/B/D table")]
-    // SAFETY: `RegOpSection::PostGpio` holds compile-time SWD-checked `PORT_A/B/D` ops.
+    // SAFETY: GPIO clocks are enabled and reset entry owns GPIO. Output levels are preset above.
     unsafe {
-        apply_reg_ops(RegOpSection::PostGpio)
+        STARTUP.configure_second_gpio()
     };
 
     if let Some(entry) = maintenance(&periph.uart1, &periph.tick, reset_flags)
