@@ -886,6 +886,14 @@ fn bootloader_rejects_each_corrupted_response_header_version_terminator_and_crc(
     let image = package_app(ImageVersion::try_new(0x1234_5678).unwrap(), &bins.app)
         .expect("package versioned app");
     let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let mut manifest_crc_input = Vec::with_capacity(APP_BODY_SIZE + 24);
+    manifest_crc_input.extend_from_slice(&image[APP_BODY_SIZE..APP_BODY_SIZE + 24]);
+    manifest_crc_input.extend_from_slice(&image[..APP_BODY_SIZE]);
+    assert_eq!(
+        vesc_protocol::crc16(&manifest_crc_input),
+        u16::from_be_bytes(image[APP_SLOT_SIZE - 2..].try_into().unwrap()),
+        "the reference CRC over manifest fields followed by the full body must match the package"
+    );
 
     // Response bytes 0..=8 are framing/header/page; 9..=12 are version,
     // 141..=142 are CRC, and 143 is the terminator. Mutate one byte after the
@@ -902,6 +910,19 @@ fn bootloader_rejects_each_corrupted_response_header_version_terminator_and_crc(
         cfg.sram_fill = 0xa5;
         let res = run_unicorn(&flash, cfg);
         assert_app_running_cleanly(&res);
+        for request in &res.recovery_request_frames {
+            assert_eq!(
+                vesc_protocol::crc16(&request[2..15]),
+                0,
+                "bootloader request frame CRC must match the independent protocol reference"
+            );
+        }
+        let response = res.first_response.expect("captured Sender response");
+        assert_eq!(
+            vesc_protocol::crc16(&response[2..143]),
+            0,
+            "response frame CRC span must match the independent protocol reference"
+        );
         assert_eq!(res.confirms, vec![0x1234_5678; 3], "offset {offset}");
         assert_eq!(
             res.recovery_requests,

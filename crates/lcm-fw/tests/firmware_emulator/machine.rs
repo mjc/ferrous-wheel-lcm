@@ -239,6 +239,8 @@ struct EmuState<'a> {
     corrupt_first_response: Option<(usize, u8)>,
     recovery_requests: usize,
     recovery_pages: Vec<u8>,
+    recovery_request_frames: Vec<[u8; REQUEST_LEN]>,
+    first_response: Option<[u8; RESPONSE_LEN]>,
     ignored_recovery_polls: usize,
     confirms: Vec<u32>,
     confirm_ms: Vec<u32>,
@@ -347,6 +349,8 @@ pub struct EmuResult {
     pub(super) halfword_writes: usize,
     pub(super) recovery_requests: usize,
     pub(super) recovery_pages: Vec<u8>,
+    pub(super) recovery_request_frames: Vec<[u8; REQUEST_LEN]>,
+    pub(super) first_response: Option<[u8; RESPONSE_LEN]>,
     pub(super) ignored_recovery_polls: usize,
     pub(super) confirms: Vec<u32>,
     pub(super) confirm_ms: Vec<u32>,
@@ -557,6 +561,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         corrupt_first_response: cfg.corrupt_first_response,
         recovery_requests: 0,
         recovery_pages: Vec::new(),
+        recovery_request_frames: Vec::new(),
+        first_response: None,
         ignored_recovery_polls: 0,
         confirms: Vec::new(),
         confirm_ms: Vec::new(),
@@ -1773,10 +1779,12 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         st.recovery_requests += 1;
                         st.recovery_pages.push(frame[8]);
                         let req: [u8; REQUEST_LEN] = frame.try_into().unwrap();
+                        st.recovery_request_frames.push(req);
                         if let Some(ref sender) = st.sender {
                             let mut resp = [0u8; RESPONSE_LEN];
                             match sender.respond(&req, &mut resp) {
                                 Ok(true) => {
+                                    st.first_response.get_or_insert(resp);
                                     if let Some((offset, mask)) = st.corrupt_first_response.take() {
                                         resp[offset] ^= mask;
                                     }
@@ -1955,6 +1963,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         halfword_writes: st.halfword_writes,
         recovery_requests: st.recovery_requests,
         recovery_pages: st.recovery_pages.clone(),
+        recovery_request_frames: st.recovery_request_frames.clone(),
+        first_response: st.first_response,
         ignored_recovery_polls: st.ignored_recovery_polls,
         confirms: st.confirms.clone(),
         confirm_ms: st.confirm_ms.clone(),
