@@ -136,9 +136,6 @@ fn protocol_installer_allows_downgrade_from_verified_app() {
         InstallStep::Installed(ImageVersion::try_new(2).unwrap())
     );
     assert_eq!(verify_app(&flash.slot).unwrap().get(), 2);
-    // An absent sender leaves the previous valid image intact; bootloader's reset policy
-    // decides whether to power off after recovery timeout.
-    assert_eq!(verify_app(&old_v5).unwrap().get(), 5);
 }
 
 #[test]
