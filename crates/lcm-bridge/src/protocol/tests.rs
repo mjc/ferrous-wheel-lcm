@@ -507,6 +507,8 @@ fn qml_delegates_update_and_settings_transitions_to_the_session_command() {
     assert!(!UI_QML.contains("send([cmd.settingsPoll"));
     assert!(!UI_QML.contains("function requestRestart"));
     assert!(!UI_QML.contains("property double deadline"));
+    assert!(UI_QML.contains("bridgeTxState = b[14]"));
+    assert!(UI_QML.contains("if (b[14] !== updateStateCode.idle) nextPoll = 0"));
 }
 
 #[test]
@@ -569,6 +571,44 @@ fn ui_commands_preflight_reply_space_before_mutating_session_state() {
     let mut short = [0xa5; UI_INTENT_ACK_LEN - 1];
     assert_eq!(handle_command(&mut state, &begin, &mut short), None);
     assert_eq!(state.update_snapshot().state, OtaState::Idle);
+}
+
+#[test]
+fn abandoned_legacy_loading_upload_expires_before_reopened_ui_settings() {
+    let mut state = BridgeState::new();
+    state.update_begin();
+
+    let mut reply = [0; MAX_REPLY_LEN];
+    handle_command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply).unwrap();
+    let first_token = ui_token(&reply);
+    let (snapshot, len) = ui_poll(&mut state, first_token);
+    assert_eq!(len, UI_POLL_REPLY_LEN);
+    assert_eq!(snapshot[5], UiUpdatePhase::ExternalLoading.id());
+
+    state.tick_ui(30_000);
+    state.tick_ui(30_000);
+    state.tick_ui(30_000);
+    assert_eq!(state.update_snapshot().state, OtaState::Idle);
+
+    handle_command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply).unwrap();
+    let token = ui_token(&reply);
+    let token_bytes = token.to_le_bytes();
+    let read = [
+        CMD_UI_SESSION,
+        UI_INTENT,
+        token_bytes[0],
+        token_bytes[1],
+        1,
+        UI_SETTINGS,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(
+        handle_command(&mut state, &read, &mut reply),
+        Some(UI_INTENT_ACK_LEN)
+    );
+    assert_eq!(reply[2], UI_STATUS_OK);
 }
 
 #[test]

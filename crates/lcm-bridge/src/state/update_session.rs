@@ -9,9 +9,12 @@ use crate::staging::{ArmError, FrameStatus, SessionGen, StagedImage, WritePageEr
 
 use super::{TxAction, UpdateSnapshot};
 
+const LOADING_TIMEOUT_MS: u32 = 90_000;
+
 /// Single owner for firmware update session state inside [`super::BridgeState`].
 pub(super) struct UpdateSession {
     staging: StagedImage,
+    loading_remaining_ms: u32,
 }
 
 impl UpdateSession {
@@ -19,6 +22,7 @@ impl UpdateSession {
     {
         vescpkg_rs::init_in_place!(Self {
             staging: StagedImage::init_in_place(),
+            loading_remaining_ms: 0,
         })
     }
 
@@ -26,6 +30,7 @@ impl UpdateSession {
     pub(super) const fn new() -> Self {
         Self {
             staging: StagedImage::new(),
+            loading_remaining_ms: 0,
         }
     }
 
@@ -39,17 +44,25 @@ impl UpdateSession {
 
     pub(super) fn begin(&mut self) {
         self.staging.begin();
+        self.restart_loading_timeout();
     }
 
     pub(super) fn write_page(&mut self, page: PageIndex, bytes: &[u8; PAGE_SIZE]) -> PageStatus {
         match self.staging.write_page(page, bytes) {
-            Ok(()) => PageStatus::Accepted(page),
+            Ok(()) => {
+                self.restart_loading_timeout();
+                PageStatus::Accepted(page)
+            }
             Err(WritePageError::NotLoading) => PageStatus::Rejected,
         }
     }
 
     pub(super) fn arm(&mut self, crc16: u16) -> Result<(), ArmError> {
-        self.staging.arm(crc16)
+        let result = self.staging.arm(crc16);
+        if result.is_ok() {
+            self.loading_remaining_ms = 0;
+        }
+        result
     }
 
     pub(super) fn arm_fallback(
@@ -57,11 +70,36 @@ impl UpdateSession {
         image: &'static [u8; update::APP_SLOT_SIZE],
         crc16: u16,
     ) -> Result<(), ArmError> {
-        self.staging.arm_fallback(image, crc16)
+        let result = self.staging.arm_fallback(image, crc16);
+        if result.is_ok() {
+            self.loading_remaining_ms = 0;
+        }
+        result
     }
 
     pub(super) fn reset(&mut self) {
         self.staging.reset();
+        self.loading_remaining_ms = 0;
+    }
+
+    pub(super) fn touch_loading(&mut self) {
+        if self.state() == crate::protocol::OtaState::Loading {
+            self.restart_loading_timeout();
+        }
+    }
+
+    pub(super) fn tick_loading(&mut self, elapsed_ms: u16) {
+        if self.state() != crate::protocol::OtaState::Loading {
+            self.loading_remaining_ms = 0;
+            return;
+        }
+        if u32::from(elapsed_ms) >= self.loading_remaining_ms {
+            self.reset();
+        } else {
+            self.loading_remaining_ms = self
+                .loading_remaining_ms
+                .saturating_sub(u32::from(elapsed_ms));
+        }
     }
 
     pub(super) fn queue_enter_ota(&mut self) -> bool {
@@ -100,5 +138,9 @@ impl UpdateSession {
             req_version,
             confirm_version,
         }
+    }
+
+    fn restart_loading_timeout(&mut self) {
+        self.loading_remaining_ms = LOADING_TIMEOUT_MS;
     }
 }

@@ -424,6 +424,7 @@ impl BridgeState {
     ) -> Result<PageDecision, SessionError> {
         let decision = self.ui.accept_page(token, page)?;
         if decision == PageDecision::Duplicate {
+            self.update.touch_loading();
             return Ok(decision);
         }
         let page_index =
@@ -515,6 +516,7 @@ impl BridgeState {
     }
 
     pub(crate) fn tick_ui(&mut self, elapsed_ms: u16) {
+        self.update.tick_loading(elapsed_ms);
         let update = self.update.snapshot();
         let effects = self.ui.advance(
             elapsed_ms,

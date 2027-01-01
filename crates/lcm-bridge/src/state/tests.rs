@@ -33,6 +33,53 @@ fn init_in_place_matches_new() {
 }
 
 #[test]
+fn loading_timeout_is_refreshed_by_an_accepted_page() {
+    let mut state = BridgeState::new();
+    state.update_begin();
+    state.tick_ui(60_000);
+
+    let page = lcm_protocol::update::PageIndex::try_new(0).unwrap();
+    assert_eq!(
+        state.update_write_page(page, &[0x5a; lcm_protocol::PAGE_SIZE]),
+        PageStatus::Accepted(page)
+    );
+    state.tick_ui(60_000);
+    assert_eq!(state.update_snapshot().state, OtaState::Loading);
+    state.tick_ui(30_000);
+    assert_eq!(state.update_snapshot().state, OtaState::Idle);
+}
+
+#[test]
+fn loading_timeout_stops_when_the_image_is_armed() {
+    let mut state = BridgeState::new();
+    let mut body = [0x5a_u8; 256];
+    body[..lcm_protocol::update::APP_MARKER_LEN].copy_from_slice(lcm_protocol::update::APP_MARKER);
+    let image = lcm_protocol::update::package_app(
+        lcm_protocol::update::ImageVersion::try_new(9).unwrap(),
+        &body,
+    )
+    .unwrap();
+    state.update_begin();
+    for page in 0..lcm_protocol::update::APP_PAGES_U8 {
+        let index = lcm_protocol::update::PageIndex::try_new(page).unwrap();
+        let start = usize::from(page) * lcm_protocol::PAGE_SIZE;
+        let page_bytes = <&[u8; lcm_protocol::PAGE_SIZE]>::try_from(
+            &image[start..start + lcm_protocol::PAGE_SIZE],
+        )
+        .unwrap();
+        assert_eq!(
+            state.update_write_page(index, page_bytes),
+            PageStatus::Accepted(index)
+        );
+    }
+    assert_eq!(state.update_arm(lcm_protocol::crc(&image)), Ok(()));
+
+    state.tick_ui(60_000);
+    state.tick_ui(30_000);
+    assert_eq!(state.update_snapshot().state, OtaState::Armed);
+}
+
+#[test]
 fn status_keeps_last_good_frame_through_partial_corrupt_and_missing_end_resync() {
     let mut state = BridgeState::new();
     let mut tx = [0_u8; MAX_TX_CHUNK];

@@ -740,11 +740,10 @@ Rectangle {
             if (!wasLive) ++seenFrames
         }
         live = app && lastApp > 0 && now - lastApp < liveFrameMaxAgeMs
-        bridgeTxState = b[14] === updateStateCode.armed || b[14] === updateStateCode.sending
-            ? b[14] : 0
+        bridgeTxState = b[14]
         linkState = live ? "LCM connected"
             : loader && fresh ? "Recovery mode" : "Waiting for LCM"
-        if (b[14] >= updateStateCode.armed) nextPoll = 0
+        if (b[14] !== updateStateCode.idle) nextPoll = 0
     }
     function embeddedInfoReply(b) {
         if (b.length !== embeddedInfoReplyLength) return
