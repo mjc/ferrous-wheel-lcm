@@ -42,6 +42,10 @@ pub struct EmuConfig {
     pub(super) decivolts: u16,
     pub(super) eeprom: [u8; EEPROM_BYTES],
     pub(super) sender_image: Option<[u8; APP_SLOT_SIZE]>,
+    /// Corrupt one byte of the first bootloader response to exercise linked RX validation.
+    pub(super) corrupt_first_response: Option<(usize, u8)>,
+    /// Fill SRAM before reset code runs, to expose incomplete work-buffer initialization.
+    pub(super) sram_fill: u8,
     pub(super) allow_flash_writes: bool,
     pub(super) allow_slot_b_standalone: bool,
     pub(super) writable_flash_range: Range<u64>,
@@ -76,6 +80,8 @@ impl EmuConfig {
             decivolts: 600,
             eeprom: [0xff; EEPROM_BYTES],
             sender_image: None,
+            corrupt_first_response: None,
+            sram_fill: 0,
             allow_flash_writes: false,
             allow_slot_b_standalone: false,
             writable_flash_range: APP_ROM..ROM + FLASH_SIZE as u64,
@@ -164,6 +170,9 @@ struct EmuState<'a> {
     ramcode_max_offset: u64,
     rcc_ahbenr: u32,
     rcc_apb2enr: u32,
+    boot_rcc_ahbenr: u32,
+    boot_rcc_apb2enr: u32,
+    boot_gpio_config: HashMap<u64, u32>,
     csr_cleared: bool,
     // Watchdog state
     iwdg_enabled: bool,
@@ -227,9 +236,12 @@ struct EmuState<'a> {
     rdr: Option<u8>,
     rx: VecDeque<u8>,
     sender: Option<Sender<'a>>,
+    corrupt_first_response: Option<(usize, u8)>,
     recovery_requests: usize,
+    recovery_pages: Vec<u8>,
     ignored_recovery_polls: usize,
     confirms: Vec<u32>,
+    confirm_ms: Vec<u32>,
     refloat_polls: usize,
     other_vesc_frames: usize,
     stop_after_refloat_polls: Option<usize>,
@@ -334,12 +346,17 @@ pub struct EmuResult {
     pub(super) erase_count: usize,
     pub(super) halfword_writes: usize,
     pub(super) recovery_requests: usize,
+    pub(super) recovery_pages: Vec<u8>,
     pub(super) ignored_recovery_polls: usize,
     pub(super) confirms: Vec<u32>,
+    pub(super) confirm_ms: Vec<u32>,
     pub(super) refloat_polls: usize,
     pub(super) other_vesc_frames: usize,
     pub(super) cut_hit: bool,
     pub(super) rcc_apb2enr: u32,
+    pub(super) boot_rcc_ahbenr: u32,
+    pub(super) boot_rcc_apb2enr: u32,
+    pub(super) boot_gpio_config: HashMap<u64, u32>,
 }
 
 fn fail_hook(uc: &mut Unicorn<'_, EmuState<'_>>, msg: String) -> bool {
@@ -470,6 +487,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
             0
         },
         rcc_apb2enr: 0,
+        boot_rcc_ahbenr: 0,
+        boot_rcc_apb2enr: 0,
+        boot_gpio_config: HashMap::new(),
         csr_cleared: false,
         iwdg_enabled: cfg.iwdg_already_armed,
         stop_on_iwdg_expire: cfg.stop_on_iwdg_expire,
@@ -534,9 +554,12 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         rdr: None,
         rx: VecDeque::new(),
         sender,
+        corrupt_first_response: cfg.corrupt_first_response,
         recovery_requests: 0,
+        recovery_pages: Vec::new(),
         ignored_recovery_polls: 0,
         confirms: Vec::new(),
+        confirm_ms: Vec::new(),
         refloat_polls: 0,
         other_vesc_frames: 0,
         stop_after_refloat_polls: cfg.stop_after_refloat_polls,
@@ -562,6 +585,10 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         (0xe000_e000, 4_096),
     ] {
         cpu.mem_map(start, size, Prot::ALL).expect("map region");
+    }
+    if cfg.sram_fill != 0 {
+        cpu.mem_write(RAM, &vec![cfg.sram_fill; SRAM_BYTES as usize])
+            .expect("fill SRAM before reset");
     }
 
     cpu.mem_write(EEPROM, &cfg.eeprom)
@@ -857,13 +884,20 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
             } else if addr == RCC_AHBENR {
                 let st = uc.get_data_mut();
                 st.rcc_ahbenr = val32;
+                if !in_app {
+                    st.boot_rcc_ahbenr = val32;
+                }
                 if pc_now < ROM + SHIM_SIZE as u64
                     && (val32 & hk32f030m::regs::AhbClocks::GPIOA.bits()) != 0
                 {
                     st.ahb_gpioa_enabled_in_shim = true;
                 }
             } else if addr == RCC_APB2ENR {
-                uc.get_data_mut().rcc_apb2enr = val32;
+                let st = uc.get_data_mut();
+                st.rcc_apb2enr = val32;
+                if !in_app {
+                    st.boot_rcc_apb2enr = val32;
+                }
             }
 
             // Trap 3: GPIO SWD preservation, PC5 mode, and post-LCKR lock enforcement.
@@ -886,6 +920,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         | GPIO_LCKR
                 );
                 if is_config_reg {
+                    if !in_app && offset != GPIO_LCKR {
+                        uc.get_data_mut().boot_gpio_config.insert(addr, val32);
+                    }
                     if in_app {
                         return fail_hook(
                             uc,
@@ -1731,13 +1768,20 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                             return fail_hook(uc, "expected bootloader CONFIRM event".to_owned());
                         };
                         st.confirms.push(version.get());
+                        st.confirm_ms.push(st.sim_ms);
                     } else {
                         st.recovery_requests += 1;
+                        st.recovery_pages.push(frame[8]);
                         let req: [u8; REQUEST_LEN] = frame.try_into().unwrap();
                         if let Some(ref sender) = st.sender {
                             let mut resp = [0u8; RESPONSE_LEN];
                             match sender.respond(&req, &mut resp) {
-                                Ok(true) => st.queue_rx_bytes(&resp),
+                                Ok(true) => {
+                                    if let Some((offset, mask)) = st.corrupt_first_response.take() {
+                                        resp[offset] ^= mask;
+                                    }
+                                    st.queue_rx_bytes(&resp);
+                                }
                                 Ok(false) => {}
                                 Err(err) => {
                                     return fail_hook(
@@ -1910,12 +1954,17 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         erase_count: st.erase_count,
         halfword_writes: st.halfword_writes,
         recovery_requests: st.recovery_requests,
+        recovery_pages: st.recovery_pages.clone(),
         ignored_recovery_polls: st.ignored_recovery_polls,
         confirms: st.confirms.clone(),
+        confirm_ms: st.confirm_ms.clone(),
         refloat_polls: st.refloat_polls,
         other_vesc_frames: st.other_vesc_frames,
         cut_hit: st.cut_hit,
         rcc_apb2enr: st.rcc_apb2enr,
+        boot_rcc_ahbenr: st.boot_rcc_ahbenr,
+        boot_rcc_apb2enr: st.boot_rcc_apb2enr,
+        boot_gpio_config: st.boot_gpio_config.clone(),
     }
 }
 

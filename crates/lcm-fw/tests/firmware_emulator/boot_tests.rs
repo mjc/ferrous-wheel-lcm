@@ -879,3 +879,130 @@ fn delayed_uart_replies_defer_adc_without_losing_samples() {
     assert_app_running_cleanly(&res);
     assert_eq!(res.adc_reads, 7 * 3);
 }
+
+#[test]
+fn bootloader_rejects_each_corrupted_response_header_version_terminator_and_crc() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(0x1234_5678).unwrap(), &bins.app)
+        .expect("package versioned app");
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+
+    // Response bytes 0..=8 are framing/header/page; 9..=12 are version,
+    // 141..=142 are CRC, and 143 is the terminator. Mutate one byte after the
+    // independent host Sender sealed the response, then require full install.
+    for offset in [
+        141usize, 142, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 143,
+    ] {
+        let mut cfg = EmuConfig::cold_boot();
+        cfg.reset_csr = rcc::CSR_SFTRSTF;
+        cfg.hold_ms = 0;
+        cfg.allow_flash_writes = true;
+        cfg.sender_image = Some(image);
+        cfg.corrupt_first_response = Some((offset, 1));
+        cfg.sram_fill = 0xa5;
+        let res = run_unicorn(&flash, cfg);
+        assert_app_running_cleanly(&res);
+        assert_eq!(res.confirms, vec![0x1234_5678; 3], "offset {offset}");
+        assert_eq!(
+            res.recovery_requests,
+            usize::from(BODY_PAGES) + 2,
+            "the corrupted first reply must be retried before all page requests; offset {offset}"
+        );
+        assert_eq!(
+            verify_app(res.flash[BOOTLOADER_SIZE..].try_into().unwrap()),
+            Some(ImageVersion::try_new(0x1234_5678).unwrap()),
+            "page data/version offsets or response validation failed at byte {offset}"
+        );
+        assert_eq!(
+            &res.flash[BOOTLOADER_SIZE..],
+            image.as_slice(),
+            "the padded/aligned RX view must install every manifest and page byte at offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn bootloader_work_buffer_invalidation_is_ff_with_dirty_sram() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(7).unwrap(), &bins.app).expect("package app");
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let mut cfg = EmuConfig::cold_boot();
+    cfg.reset_csr = rcc::CSR_SFTRSTF;
+    cfg.hold_ms = 0;
+    cfg.allow_flash_writes = true;
+    cfg.sender_image = Some(image);
+    cfg.sram_fill = 0xa5;
+    cfg.cut = Some(FlashCut::Program {
+        replace: 0,
+        halfwords: 1,
+    });
+    let res = run_unicorn(&flash, cfg);
+    assert_eq!(res.stop_reason, Some(StopReason::PowerCut));
+    assert!(res.cut_hit);
+    assert_eq!(
+        &res.flash[BOOTLOADER_SIZE + APP_BODY_SIZE..BOOTLOADER_SIZE + APP_BODY_SIZE + 2],
+        &[0xff, 0xff],
+        "the first invalidation halfword must come from the all-0xff work page despite dirty SRAM"
+    );
+}
+
+#[test]
+fn bootloader_requests_every_real_page_then_confirms_and_waits() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(9).unwrap(), &bins.app).expect("package app");
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let mut cfg = EmuConfig::cold_boot();
+    cfg.reset_csr = rcc::CSR_SFTRSTF;
+    cfg.hold_ms = 0;
+    cfg.allow_flash_writes = true;
+    cfg.sender_image = Some(image);
+    let res = run_unicorn(&flash, cfg);
+
+    assert_app_running_cleanly(&res);
+    let expected_pages = std::iter::once(MANIFEST_PAGE_INDEX)
+        .chain(0..BODY_PAGES)
+        .collect::<Vec<_>>();
+    assert_eq!(res.recovery_pages, expected_pages);
+    assert_eq!(res.confirms, vec![9; 3]);
+    assert_eq!(res.confirm_ms.len(), 3);
+    for pair in res.confirm_ms.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(
+            (10..50).contains(&gap),
+            "done-page confirmation gap must be 10–49 ms, observed {gap} ms"
+        );
+    }
+    assert_eq!(res.recovery_requests, usize::from(BODY_PAGES) + 1);
+}
+
+#[test]
+fn bootloader_packed_register_table_leaves_swd_configuration_intact() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(10).unwrap(), &bins.app).expect("package app");
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let mut cfg = EmuConfig::cold_boot();
+    cfg.reset_csr = rcc::CSR_SFTRSTF;
+    cfg.hold_ms = 0;
+    cfg.allow_flash_writes = true;
+    cfg.sender_image = Some(image);
+    let res = run_unicorn(&flash, cfg);
+
+    assert_app_running_cleanly(&res);
+    assert_eq!(res.boot_rcc_ahbenr, 0x001e_0000);
+    assert_eq!(res.boot_rcc_apb2enr, 0x0000_4000);
+    assert_eq!(
+        res.boot_gpio_config,
+        std::collections::HashMap::from([
+            (u64::from(GPIOA_BASE + GPIO_MODER), 0x2800_ff54),
+            (u64::from(GPIOB_BASE + GPIO_MODER), 0x0000_0a00),
+            (u64::from(GPIOB_BASE + GPIO_AFRL), 0x0003_0000),
+            (u64::from(GPIOC_BASE + GPIO_MODER), 0x0000_5300),
+            (u64::from(GPIOC_BASE + GPIO_PUPDR), 0x0000_0040),
+            (u64::from(GPIOD_BASE + GPIO_MODER), 0x0000_29f8),
+            (u64::from(GPIOD_BASE + GPIO_OTYPER), 0x0000_0040),
+            (u64::from(GPIOD_BASE + GPIO_OSPEEDR), 0x0000_0100),
+            (u64::from(GPIOD_BASE + GPIO_AFRL), 0x0100_0010),
+        ]),
+        "the packed startup table must produce expected register values, preserving reset SWD fields"
+    );
+}
