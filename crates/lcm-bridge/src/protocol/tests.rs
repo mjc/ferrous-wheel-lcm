@@ -788,38 +788,38 @@ fn qml_source_contract_keeps_update_and_settings_intents_on_session_command() {
     assert_eq!(UI_QML.matches("property bool confirming:").count(), 1);
 }
 
+fn command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8; MAX_REPLY_LEN]) -> usize {
+    handle_command(state, packet, reply)
+        .unwrap_or_else(|| panic!("UI-session packet was not decoded: {packet:?}"))
+}
+
+fn intent(
+    state: &mut BridgeState,
+    token: SessionToken,
+    request_id: u8,
+    kind: u8,
+    args: &[u8],
+    reply: &mut [u8; MAX_REPLY_LEN],
+) -> u8 {
+    let token_bytes = token.as_u16().to_le_bytes();
+    let mut packet = std::vec::Vec::with_capacity(6 + args.len());
+    packet.extend_from_slice(&[
+        CMD_UI_SESSION,
+        UI_INTENT,
+        token_bytes[0],
+        token_bytes[1],
+        request_id,
+        kind,
+    ]);
+    packet.extend_from_slice(args);
+    assert_eq!(command(state, &packet, reply), UI_INTENT_ACK_LEN);
+    assert_eq!(&reply[..2], &[CMD_UI_SESSION, UI_INTENT]);
+    assert_eq!(reply[5], request_id);
+    reply[2]
+}
+
 #[test]
 fn ui_session_packet_shapes_are_decoded_and_replied_to_by_handle_command() {
-    fn command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8; MAX_REPLY_LEN]) -> usize {
-        handle_command(state, packet, reply)
-            .unwrap_or_else(|| panic!("UI-session packet was not decoded: {packet:?}"))
-    }
-
-    fn intent(
-        state: &mut BridgeState,
-        token: SessionToken,
-        request_id: u8,
-        kind: u8,
-        args: &[u8],
-        reply: &mut [u8; MAX_REPLY_LEN],
-    ) -> u8 {
-        let token_bytes = token.as_u16().to_le_bytes();
-        let mut packet = std::vec::Vec::with_capacity(6 + args.len());
-        packet.extend_from_slice(&[
-            CMD_UI_SESSION,
-            UI_INTENT,
-            token_bytes[0],
-            token_bytes[1],
-            request_id,
-            kind,
-        ]);
-        packet.extend_from_slice(args);
-        assert_eq!(command(state, &packet, reply), UI_INTENT_ACK_LEN);
-        assert_eq!(&reply[..2], &[CMD_UI_SESSION, UI_INTENT]);
-        assert_eq!(reply[5], request_id);
-        reply[2]
-    }
-
     // The packets below are built independently and exercise the Rust parser.
     // They do not execute or prove QML's JavaScript packet constructors.
     let mut state = BridgeState::new();
