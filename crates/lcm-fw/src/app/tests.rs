@@ -40,6 +40,36 @@ fn status_bar_with_options(
     Display::paint_battery_bar(percent, t, bar_intensity, slow_ride_battery, pixels);
 }
 
+#[test]
+fn shutdown_countdown_schedule_matches_previous_spacing() {
+    let mut legacy_mask = 0_u32;
+    let mut step = 4_u32;
+    while step <= 30 {
+        legacy_mask |= 1 << step;
+        let gap = if step < 14 {
+            5
+        } else if step < 21 {
+            4
+        } else if step < 26 {
+            3
+        } else if step < 28 {
+            2
+        } else {
+            1
+        };
+        step += gap;
+    }
+
+    assert_eq!(SHUTDOWN_TICK_MASK, legacy_mask);
+    for hold_step in 0..=31 {
+        assert_eq!(
+            shutdown_tick_due(hold_step),
+            (legacy_mask >> hold_step) & 1 != 0,
+            "shutdown tick schedule changed at hold step {hold_step}"
+        );
+    }
+}
+
 #[derive(Default)]
 struct Mock {
     reply: Option<[u8; 24]>,
