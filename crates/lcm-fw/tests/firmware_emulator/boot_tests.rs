@@ -740,6 +740,7 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
     // Change the final body page as well. Pairing must reach that page while
     // still skipping every matching body page between it and the header.
     let mut older_with_changed_tail = older_bl.clone();
+    older_with_changed_tail.resize(BL_SIZE, 0xff);
     older_with_changed_tail[BL_SIZE - 1] ^= 1;
     seal_bl_image(
         &mut older_with_changed_tail,

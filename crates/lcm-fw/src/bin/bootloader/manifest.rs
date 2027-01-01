@@ -107,17 +107,17 @@ fn verify_manifest(manifest: &FlashPage, check: Check) -> Option<ParsedManifest>
         // `PVAPP004` manifest CRC-16 below covers the entire body; `lcm-shim` verifies
         // `FWB2`'s header FNV-1a on Slot B fallback, so only check header/entry bounds here.
         let w0 = read_u32_le::<APP_BODY_SIZE, 0>(body);
-        let min_entry_off = if w0 == u32::from_le_bytes(*lcm_protocol::update::BL_SLOT_B_MAGIC) {
-            if read_u32_le::<APP_BODY_SIZE, 4>(body) != entry_pc {
+        let (expected_w1, min_entry_off) =
+            if w0 == u32::from_le_bytes(*lcm_protocol::update::BL_SLOT_B_MAGIC) {
+                (entry_pc, 16u32)
+            } else if w0 == m0 {
+                (m1, APP_CODE_OFFSET_U32)
+            } else {
                 return None;
-            }
-            16u32
-        } else {
-            if w0 != m0 || read_u32_le::<APP_BODY_SIZE, 4>(body) != m1 {
-                return None;
-            }
-            APP_CODE_OFFSET_U32
-        };
+            };
+        if read_u32_le::<APP_BODY_SIZE, 4>(body) != expected_w1 {
+            return None;
+        }
         if (entry_pc & 1) == 0 || entry_pc <= base + min_entry_off || entry_pc >= base + size {
             return None;
         }

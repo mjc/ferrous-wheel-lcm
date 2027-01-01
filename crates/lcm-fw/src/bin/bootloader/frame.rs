@@ -189,6 +189,9 @@ impl RxFrame {
 
 #[inline(always)]
 pub(super) fn init_work_ff(slot: &mut core::mem::MaybeUninit<WorkBuf>) -> &mut WorkBuf {
+    const {
+        assert!(WORK_WORDS > 0);
+    }
     let ptr = slot.as_mut_ptr().cast::<u32>();
     #[expect(
         unsafe_code,
@@ -198,8 +201,13 @@ pub(super) fn init_work_ff(slot: &mut core::mem::MaybeUninit<WorkBuf>) -> &mut W
     // SAFETY: `WorkBuf` is 4-byte aligned plain-byte storage of `WORK_WORDS * 4` bytes;
     // volatile word stores initialize every byte to `0xff` without linking `__aeabi_memset*`.
     unsafe {
-        for word in 0..WORK_WORDS {
+        let mut word = 0usize;
+        loop {
             ptr.add(word).write_volatile(u32::MAX);
+            word += 1;
+            if word == WORK_WORDS {
+                break;
+            }
         }
     }
     #[expect(unsafe_code, reason = "all bytes of WorkBuf initialized above")]
