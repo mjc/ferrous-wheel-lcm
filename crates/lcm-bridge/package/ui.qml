@@ -20,27 +20,23 @@ Rectangle {
         updateStatus: 0x33, enterRecovery: 0x34, updateReset: 0x35,
         updateEmbedded: 0x36,
         settingsGet: 0x40, settingsSet: 0x41, settingsPoll: 0x42,
-        settingsCancel: 0x43
+        settingsCancel: 0x43, ui: 0x44
     })
-    readonly property int settingsRequestTimeoutMs: 4000
-    readonly property int settingsReplyTimeoutMs: 3500
-    readonly property int updateResetTimeoutMs: 5000
-    readonly property int updateRecoveryTimeoutMs: 45000
+    readonly property var uiSub: ({ open: 0, poll: 1, page: 2, intent: 3 })
+    readonly property var uiIntent: ({ beginImage: 0, armEmbedded: 1, retryRecovery: 2, resetUpdate: 3, settings: 4, cancelSettings: 5 })
+    readonly property var uiSettingsKind: ({ read: 0, preview: 1, clearPreview: 2, commit: 3 })
+    readonly property var uiPhaseCode: ({ idle: 0, upload: 1, waiting: 2, ready: 3, sending: 4, done: 5, error: 6, externalLoading: 7 })
+    readonly property var updateErrorCode: ({ none: 0, firmwareFailed: 1, versionMismatch: 2, unconfirmed: 3, interrupted: 4 })
+    readonly property var uiStatusCode: ({ ok: 0, stale: 1, busy: 2, invalid: 3, state: 4, duplicate: 5, queued: 6, ignored: 7 })
+    readonly property int uiPollReplyLength: 37
     readonly property int requestTimeoutMs: 3000
     readonly property int installHintDelayMs: 3000
-    readonly property int fastPollIntervalMs: 50
-    readonly property int resumePollIntervalMs: 150
     readonly property int pendingPollMaxMs: 250
     readonly property int pendingPollMinMs: 10
     readonly property int pollTimerMaxMs: 1000
-    readonly property int updatePreflightTimeoutMs: 15000
     readonly property int uploadProgressPageInterval: 9
-    readonly property int updateTransferTimeoutMs: 120000
-    readonly property int updateRestartBackoffMs: 1500
-    readonly property int busyPollIntervalMs: 200
     readonly property int waitingPollIntervalMs: 150
     readonly property int idlePollIntervalMs: 750
-    readonly property int updatePollIntervalMs: 1000
     readonly property int liveFrameMaxAgeMs: 1500
     readonly property int appPageCount: 112
     readonly property int appPageSizeBytes: 128
@@ -89,7 +85,50 @@ Rectangle {
     readonly property var embeddedInfoCode: ({ unavailable: 0, available: 1 })
     readonly property var updateBeginReplyCode: ({ started: 0, rejected: 1 })
     readonly property var presenceCode: ({ absent: 0, present: 1 })
-    readonly property var settingsOpCode: ({ get: 0 })
+    readonly property var settingsOpCode: ({
+        get: 0, setBrightness: 1, setBarEffect: 2, setDutyAlarm: 3,
+        setIdleTimeout: 4, setLights: 5, setSound: 6, setPersonalColor: 7,
+        previewPersonalColor: 8
+    })
+    readonly property var settingsKindCode: ({ none: 255 })
+    readonly property var helloOffset: ({
+        command: 0, uartStatus: 1, rxFrames: 2, rxAgeLow: 6, rxAgeHigh: 7,
+        frameKind: 8, embeddedPresence: 9, embeddedVersion: 10, updateState: 14,
+        settingsPollPhase: 17
+    })
+    readonly property var uiReplyOffset: ({
+        command: 0, subcommand: 1, status: 2, sessionTokenLow: 3,
+        sessionTokenHigh: 4, requestId: 5, page: 5,
+        uiPhase: 5, updateState: 6, pagesSent: 7, uploadPage: 8,
+        confirmedVersion: 13, settingsPollPhase: 21, settingsOp: 23,
+        settingsStatus: 25, settingsGuardFlags: 26, settingsPrefFlags: 27,
+        settingsPreset: 28, settingsHeadlightPct: 29, settingsIdleEffect: 30,
+        settingsRideEffect: 31, settingsDutyPct: 32, settingsPersonalHue: 33,
+        pollFlags: 34, uartStatus: 35, settingsKind: 36
+    })
+    readonly property var uiRequestOffset: ({
+        command: 0, subcommand: 1, sessionTokenLow: 2, sessionTokenHigh: 3,
+        requestId: 4, intentKind: 5, page: 4, intentPayload: 6, pageData: 5
+    })
+    readonly property int uiIntentHeaderLength: 6
+    readonly property int uiPageHeaderLength: 5
+    readonly property var uiPollFlag: ({
+        lcmLive: 0x01, watchingExisting: 0x02, settingsAttempted: 0x04,
+        previewUnsupported: 0x08, settingsLoaded: 0x10,
+        updateErrorShift: 5, updateErrorMask: 0xe0
+    })
+    readonly property var settingsGuardFlag: ({
+        canWrite: 0x01, telemetryFresh: 0x02, stationary: 0x04,
+        locked: 0x08, padsActive: 0x10, menuActive: 0x20,
+        faultActive: 0x40, prefsSaved: 0x80
+    })
+    readonly property var settingsPrefFlag: ({
+        beep: 0x01, headlights: 0x02, statusLeds: 0x04,
+        dutyAlerts: 0x08, idleTimeout: 0x10
+    })
+    readonly property int settingsPrefFlagsMask: 0x1f
+    readonly property int settingsPreviewFlag: 0x80
+    readonly property int settingsClearPreviewValue: 0xff
     readonly property var helloAction: ({ autoReadSettings: 1 })
     readonly property var embeddedAction: ({ arm: 1 })
 
@@ -107,11 +146,10 @@ Rectangle {
     readonly property var dutyStops: [70, 80, 90, 95]
 
     property bool settingsAttempted: false
-    property string settingsPhase: "idle" // "idle" | "sending" | "polling"
-    readonly property bool settingsBusy: settingsPhase !== "idle"
-    property int settingsSeq: 0
+    property int settingsPollPhase: 0
+    property int settingsCurrentKind: settingsKindCode.none
+    readonly property bool settingsBusy: settingsCurrentKind !== settingsKindCode.none
     property int settingsOp: 0
-    property double settingsDeadline: 0
     property bool settingsLoaded: false
     property bool settingsUnsupported: false
     property bool settingsTimedOut: false
@@ -128,13 +166,19 @@ Rectangle {
     property int settingsDraftHue: 0
     property bool settingsPreviewActive: false
     property bool settingsPreviewCommitted: false
-    property string settingsPendingKind: "" // "" | "previewEffect" | "previewHue" | "clearPreview" | "applyEffect" | "applyHue"
-    property int settingsPendingVal: 0
-    property string settingsInFlightKind: "" // "" | "preview" | "clear" | "commit"
     property bool settingsPreviewUnsupported: false
     property string settingsMessage: ""
     property bool settingsFailed: false
+    property int settingsExpectedKind: settingsKindCode.none
+    property var settingsQueued: null
+    // Set until this connection has read the board itself.
+    property bool settingsReadDue: true
+    property bool settingsRejected: false
 
+    readonly property string settingsInFlightKind: settingsCurrentKind === 0 ? "read"
+        : settingsCurrentKind === 1 ? "preview"
+        : settingsCurrentKind === 2 ? "clear"
+        : settingsCurrentKind === 3 ? "commit" : ""
     readonly property var visibleEffects: {
         var list = []
         for (var i = 0; i < effectNames.length; ++i) {
@@ -154,21 +198,22 @@ Rectangle {
     readonly property int displayDutyPct: demoMode ? demoDutyPct : settingsDutyPct
     readonly property int displayPersonalHue: demoMode ? demoPersonalHue : settingsPersonalHue
 
-    readonly property bool settingsCanWrite: settingsLoaded && (settingsGuardFlags & 0x01) !== 0
-    readonly property bool settingsPrefsSaved: settingsLoaded && (settingsGuardFlags & 0x80) !== 0
-    readonly property bool settingsSoundOn: (displayPrefFlags & 0x01) !== 0
-    readonly property bool settingsHeadlightsOn: (displayPrefFlags & 0x02) !== 0
-    readonly property bool settingsStatusLedsOn: (displayPrefFlags & 0x04) !== 0
-    readonly property bool settingsDutyAlertsOn: (displayPrefFlags & 0x08) !== 0
-    readonly property bool settingsIdleOn: (displayPrefFlags & 0x10) !== 0
+    readonly property bool settingsCanWrite: settingsLoaded && (settingsGuardFlags & settingsGuardFlag.canWrite) !== 0
+    readonly property bool settingsPrefsSaved: settingsLoaded && (settingsGuardFlags & settingsGuardFlag.prefsSaved) !== 0
+    readonly property bool settingsSoundOn: (displayPrefFlags & settingsPrefFlag.beep) !== 0
+    readonly property bool settingsHeadlightsOn: (displayPrefFlags & settingsPrefFlag.headlights) !== 0
+    readonly property bool settingsStatusLedsOn: (displayPrefFlags & settingsPrefFlag.statusLeds) !== 0
+    readonly property bool settingsDutyAlertsOn: (displayPrefFlags & settingsPrefFlag.dutyAlerts) !== 0
+    readonly property bool settingsIdleOn: (displayPrefFlags & settingsPrefFlag.idleTimeout) !== 0
     readonly property bool settingsEditable: settingsAvailable && settingsCanWrite && !settingsUnsupported
         && (!lastApp || live)
     readonly property bool settingsCanEditPopup: !confirming && !demoMode && connected && bridgeReady
-        && !busy && bridgeTxState < 2 && settingsCanWrite && !settingsUnsupported
+        && !busy && bridgeTxState < updateStateCode.armed && settingsCanWrite && !settingsUnsupported
         && (!lastApp || live)
         && (settingsBusy
             ? (settingsInFlightKind === "preview" || settingsInFlightKind === "clear")
-            : (!pending || pending === cmd.status || pending === cmd.hello || pending === cmd.updateEmbedded))
+            : (!pending || (pending === cmd.ui && pendingSubcommand === uiSub.poll)
+               || pending === cmd.hello || pending === cmd.updateEmbedded))
 
     function hueRgb(hue) {
         var h = Math.max(0, Math.min(255, Math.round(hue)))
@@ -202,12 +247,12 @@ Rectangle {
     function settingsGuardReason() {
         if (!settingsLoaded) return ""
         var g = settingsGuardFlags
-        if ((g & 0x02) === 0) return "Read-only: waiting for fresh telemetry."
-        if ((g & 0x08) !== 0) return "Read-only: board is locked."
-        if ((g & 0x40) !== 0) return "Read-only: fault active."
-        if ((g & 0x04) === 0) return "Read-only: board is moving."
-        if ((g & 0x10) !== 0) return "Read-only: footpad active."
-        if ((g & 0x20) !== 0) return "Read-only: local menu is open."
+        if ((g & settingsGuardFlag.telemetryFresh) === 0) return "Read-only: waiting for fresh telemetry."
+        if ((g & settingsGuardFlag.locked) !== 0) return "Read-only: board is locked."
+        if ((g & settingsGuardFlag.faultActive) !== 0) return "Read-only: fault active."
+        if ((g & settingsGuardFlag.stationary) === 0) return "Read-only: board is moving."
+        if ((g & settingsGuardFlag.padsActive) !== 0) return "Read-only: footpad active."
+        if ((g & settingsGuardFlag.menuActive) !== 0) return "Read-only: local menu is open."
         return ""
     }
     function settingsBannerText() {
@@ -232,190 +277,109 @@ Rectangle {
     function effectName(id) {
         return id >= 0 && id < effectNames.length ? effectNames[id] : ("#" + id)
     }
-    function clearPendingSettings() {
-        settingsPendingKind = ""
-        settingsPendingVal = 0
-    }
-    function resetPreviewState() {
-        settingsPreviewActive = false
-        settingsPreviewCommitted = false
-        settingsInFlightKind = ""
-        clearPendingSettings()
+    function settingsIntent(kind, op, value) {
+        var isPreview = kind === uiSettingsKind.preview || kind === uiSettingsKind.clearPreview
+        // Drags outrun BLE. Keep one request on the link and only the newest next one.
+        if (pending === cmd.ui && pendingSubcommand === uiSub.intent) {
+            if (!isPreview || !settingsQueued || settingsQueued[0] !== uiSettingsKind.commit)
+                settingsQueued = [kind, op, value]
+            return
+        }
+        if (!sendUiIntent(uiIntent.settings, [kind, op, value])) return
+        settingsCurrentKind = kind
+        // The bridge runs a queued commit last, so its result is the one to report.
+        if (!isPreview || settingsExpectedKind !== uiSettingsKind.commit) settingsExpectedKind = kind
+        if (isPreview) return
+        settingsUnsupported = false
+        settingsTimedOut = false
+        settingsFailed = false
+        settingsMessage = kind === uiSettingsKind.read ? "Reading…" : "Saving…"
     }
     function queueSettingsOp(kind, val) {
         if (demoMode) {
-            if (kind === "applyEffect") applyDemoSetting(2, val)
-            else if (kind === "applyHue") applyDemoSetting(7, val)
+            if (kind === "applyEffect") applyDemoSetting(settingsOpCode.setBarEffect, val)
+            else if (kind === "applyHue") applyDemoSetting(settingsOpCode.setPersonalColor, val)
             return
         }
-        if ((kind === "previewEffect" || kind === "previewHue") && settingsPreviewUnsupported)
-            return
-        if (kind === "clearPreview" && settingsPreviewUnsupported) {
+        var isApply = kind === "applyEffect" || kind === "applyHue"
+        if (isApply || kind === "clearPreview") settingsPreviewActive = false
+        else if (!settingsPreviewUnsupported) settingsPreviewActive = true
+        if (!settingsEditable && !settingsCanEditPopup) {
             settingsPreviewActive = false
+            if (isApply) failSettings(settingsGuardReason() || "Not saved. Read the board again.")
             return
         }
-        if (settingsEditable) {
-            dispatchSettingsOp(kind, val)
-            return
-        }
-        if (settingsBusy && connected && bridgeReady && settingsCanWrite && !settingsUnsupported
-                && !busy && !confirming && !demoMode && bridgeTxState < 2 && (!lastApp || live)) {
-            if ((settingsPendingKind === "applyEffect" || settingsPendingKind === "applyHue")
-                    && (kind === "previewEffect" || kind === "previewHue" || kind === "clearPreview"))
-                return
-            settingsPendingKind = kind
-            settingsPendingVal = val
-        }
+        if (!isApply && settingsPreviewUnsupported) return
+        if (kind === "previewEffect") settingsIntent(uiSettingsKind.preview, settingsOpCode.setBarEffect, settingsPreviewFlag | val)
+        else if (kind === "previewHue") settingsIntent(uiSettingsKind.preview, settingsOpCode.previewPersonalColor, val)
+        else if (kind === "clearPreview") settingsIntent(uiSettingsKind.clearPreview, settingsOpCode.setBarEffect, settingsClearPreviewValue)
+        else if (kind === "applyEffect") settingsIntent(uiSettingsKind.commit, settingsOpCode.setBarEffect, val)
+        else if (kind === "applyHue") settingsIntent(uiSettingsKind.commit, settingsOpCode.setPersonalColor, val)
     }
-    function sendSettings(op, value, kind, previewActive, msg) {
-        settingsOp = op
-        settingsSeq = 0
-        settingsTimedOut = false
-        settingsInFlightKind = kind
-        settingsPreviewActive = previewActive
-        settingsPhase = "sending"
-        if (msg !== undefined) {
-            settingsFailed = false
-            settingsMessage = msg
-        }
-        settingsDeadline = Date.now() + settingsRequestTimeoutMs
-        send([cmd.settingsSet, op, value])
-    }
-    function dispatchSettingsOp(kind, val) {
-        if (kind === "previewEffect") {
-            sendSettings(2, 0x80 | val, "preview", true)
-        } else if (kind === "previewHue") {
-            sendSettings(8, val, "preview", true)
-        } else if (kind === "clearPreview") {
-            sendSettings(2, 0xff, "clear", false)
-        } else if (kind === "applyEffect") {
-            settingsPreviewActive = false
-            settingsWrite(2, val)
-        } else if (kind === "applyHue") {
-            settingsPreviewActive = false
-            settingsWrite(7, val)
-        }
-    }
-    function flushPendingSettings() {
-        if (!settingsPendingKind) return
-        var kind = settingsPendingKind
-        var val = settingsPendingVal
-        clearPendingSettings()
-        if (!settingsEditable) {
-            if (kind === "applyEffect" || kind === "applyHue") {
-                resetPreviewState()
-                finishSettings(settingsGuardReason() || "Not saved. Read the board again.", true)
-            }
-            return
-        }
-        if ((kind === "previewEffect" || kind === "previewHue" || kind === "clearPreview")
-                && settingsPreviewUnsupported)
-            return
-        dispatchSettingsOp(kind, val)
-    }
-    function selectBundle() {
-        if (!embeddedVersion || busy || settingsBusy || demoMode) return
-        image = null
-        version = embeddedVersion
-        useEmbedded = true
-        filename = "Universal LCM " + formatVersion(version) + " (bundled)"
-        confirming = writeConfirmed = false
-        fileError = ""
-    }
-    function resetSettings() {
-        resetPreviewState()
-        effects.close()
-        personalColor.close()
-        firmwareMenu.close()
-        settingsAttempted = false
-        settingsPhase = "idle"
-        settingsSeq = 0
-        settingsOp = 0
-        settingsDeadline = 0
-        settingsLoaded = false
-        settingsUnsupported = false
-        settingsTimedOut = false
-        settingsStatus = 0
-        settingsGuardFlags = 0
-        settingsPrefFlags = 0
-        settingsPreset = 0
-        settingsHeadlightPct = 0
-        settingsIdleEffect = 0
-        settingsRideEffect = 0
-        settingsDutyPct = 70
-        settingsPersonalHue = 0
-        settingsDraftEffect = 2
-        settingsDraftHue = 0
-        settingsPreviewUnsupported = false
-        settingsMessage = ""
-        settingsFailed = false
-    }
-    function finishSettings(text, error) {
-        settingsPhase = "idle"
-        settingsInFlightKind = ""
-        settingsMessage = text
-        settingsFailed = error
-        nextPoll = 0
-        if (!error) flushPendingSettings()
-        else clearPendingSettings()
-    }
-    function finishPreview(shouldFlush) {
-        settingsPhase = "idle"
-        settingsInFlightKind = ""
-        nextPoll = 0
-        if (shouldFlush) flushPendingSettings()
-        else clearPendingSettings()
-    }
-    function applySettingsSnapshot(b) {
-        settingsGuardFlags = b[6]
-        settingsPrefFlags = b[7]
-        settingsPreset = b[8]
-        settingsHeadlightPct = b[9]
-        settingsIdleEffect = b[10]
-        settingsRideEffect = b[11]
-        settingsDutyPct = b[12]
-        settingsPersonalHue = b[13]
-        settingsLoaded = true
-    }
-    // A tap supersedes an idle status or bundle query. receive() ignores
-    // the displaced reply because it has a different command byte.
-    readonly property bool settingsAvailable: !confirming && !demoMode && connected && bridgeReady
-        && !busy && bridgeTxState < 2 && !settingsBusy
-        && (!pending || pending === cmd.status || pending === cmd.hello || pending === cmd.updateEmbedded)
     function settingsRead() {
         if (!settingsAvailable) return
+        settingsReadDue = false
+        settingsRejected = false
         settingsAttempted = true
-        settingsInFlightKind = ""
-        settingsOp = 0
-        settingsSeq = 0
-        settingsUnsupported = false
-        settingsTimedOut = false
-        settingsPhase = "sending"
-        settingsFailed = false
-        settingsMessage = "Reading…"
-        settingsDeadline = Date.now() + settingsRequestTimeoutMs
-        send([cmd.settingsGet])
+        settingsIntent(uiSettingsKind.read, settingsOpCode.get, 0)
     }
     function settingsWrite(op, value) {
         if (demoMode) {
             applyDemoSetting(op, value)
             return
         }
-        if (!settingsEditable) return
-        sendSettings(op, value, "commit", false, "Saving…")
+        if (settingsEditable) settingsIntent(uiSettingsKind.commit, op, value)
     }
     function settingsCancel() {
         if (!connected || !settingsBusy) return
-        if (pending === cmd.settingsGet || pending === cmd.settingsSet || pending === cmd.settingsPoll)
-            pending = 0
-        resetPreviewState()
-        settingsPhase = "idle"
-        settingsSeq = 0
+        var wasRead = settingsExpectedKind === uiSettingsKind.read
         settingsLoaded = false
-        settingsMessage = settingsOp ? "Save unconfirmed. Read the board again." : "Read cancelled."
-        settingsFailed = true
-        if (!pending) send([cmd.settingsCancel])
+        failSettings(wasRead ? "Read cancelled." : "Save unconfirmed. Read the board again.")
+        sendUiIntent(uiIntent.cancelSettings, [])
     }
+    function failSettings(text) {
+        settingsCurrentKind = settingsKindCode.none
+        settingsExpectedKind = settingsKindCode.none
+        settingsQueued = null
+        settingsPreviewActive = false
+        settingsMessage = text
+        settingsFailed = true
+    }
+    // The bridge owns the request. Report its result once, when it stops running.
+    function finishSettings() {
+        var kind = settingsExpectedKind
+        settingsExpectedKind = settingsKindCode.none
+        if (settingsPollPhase === settingsPollPhaseCode.unsupported) {
+            settingsUnsupported = true
+            failSettings("This LCM app can’t change settings remotely. Update to LCM v0.0.2 or later.")
+        } else if (settingsPollPhase === settingsPollPhaseCode.timeout) {
+            settingsTimedOut = true
+            failSettings("No settings reply from the LCM. Check the connection and retry.")
+        } else if (kind === uiSettingsKind.preview || kind === uiSettingsKind.clearPreview) {
+            if (settingsStatus !== settingsStatusCode.ok) settingsPreviewActive = false
+        } else if (settingsPollPhase !== settingsPollPhaseCode.done) {
+            failSettings("Request interrupted. Read the board again.")
+        } else if (!settingsLoaded) {
+            failSettings("No settings returned. Read the board again.")
+        } else if (settingsStatus !== settingsStatusCode.ok) {
+            failSettings(settingsStatusError(settingsStatus))
+        } else if (kind === uiSettingsKind.read) {
+            settingsMessage = settingsGuardReason()
+            settingsFailed = false
+        } else if (settingsPrefsSaved) {
+            settingsMessage = "Saved"
+            settingsFailed = false
+        } else {
+            failSettings("Save unconfirmed. Read the board again.")
+        }
+    }
+    // A tap supersedes an idle poll or hello. receive() ignores the displaced reply.
+    readonly property bool settingsPendingSafe: !pending || pending === cmd.hello
+        || pending === cmd.updateEmbedded
+        || (pending === cmd.ui && pendingSubcommand === uiSub.poll)
+    readonly property bool settingsAvailable: sessionToken !== 0 && !confirming && !demoMode
+        && connected && bridgeReady && !busy && bridgeTxState < updateStateCode.armed && !settingsBusy
+        && settingsPendingSafe
 
     property var image: null
     property bool useEmbedded: false
@@ -426,17 +390,45 @@ Rectangle {
     property double version: 0
     property string fileError
     property bool confirming: false
-    property string phase: "idle"
-    readonly property bool busy: phase !== "idle"
-    property string message
+    property string message: ""
     property bool failed: false
     property int pending: 0
+    property int pendingSubcommand: -1
+    property var pendingPacket: null
+    property int pendingRetries: 0
+    property int pendingRequestId: 0
+    property int requestSequence: 0
     property double sentAt: 0
-    property double deadline: 0
     property double nextPoll: 0
+    property double nextHello: 0
+    property int sessionToken: 0
+    property int uiPhase: 0
+    readonly property var uiPhaseNames: ["idle", "upload", "waiting", "ready", "sending", "done", "error", "externalLoading"]
+    readonly property string phase: uiPhase >= 0 && uiPhase < uiPhaseNames.length ? uiPhaseNames[uiPhase] : "error"
+    readonly property bool updateStartPending: pending === cmd.ui && pendingSubcommand === uiSub.intent
+        && pendingPacket && (pendingPacket[uiRequestOffset.intentKind] === uiIntent.beginImage
+                             || pendingPacket[uiRequestOffset.intentKind] === uiIntent.armEmbedded)
+    property bool updateAwaitingSnapshot: false
+    readonly property bool busy: uiPhase === uiPhaseCode.upload || uiPhase === uiPhaseCode.waiting
+        || uiPhase === uiPhaseCode.ready || uiPhase === uiPhaseCode.sending
+        || uiPhase === uiPhaseCode.externalLoading || updateStartPending || updateAwaitingSnapshot
     property int page: 0
-    property string lastCommit
+    property double imageCrc16: 0
+    property string lastCommit: ""
     property bool writeConfirmed: false
+    property int updateState: 0
+    property int updateError: updateErrorCode.none
+    property int pagesSent: 0
+    property double confirmedVersion: 0
+    property bool demoMode: false
+    property int demoPrefFlags: settingsPrefFlagsMask
+    property int demoPreset: 0
+    property int demoHeadlightPct: 100
+    property int demoIdleEffect: 2
+    property int demoRideEffect: 5
+    property int demoDutyPct: 80
+    property int demoPersonalHue: 0
+    property bool messageStale: false
     property int bridgeTxState: 0
     property bool confirmClear: false
     property bool watchingExisting: false
@@ -477,6 +469,7 @@ Rectangle {
         message = ""
         writeConfirmed = false
         image = null
+        imageCrc16 = 0
         useEmbedded = false
         version = 0
         fileError = "Choose a valid .lcm file."
@@ -521,57 +514,24 @@ Rectangle {
             return
         }
         image = bytes
+        imageCrc16 = crc(bytes, 0, bytes.length, 0)
         filename = path.split("/").pop()
         version = appVersion
         fileError = ""
     }
 
     function finish(text, error) {
-        phase = "idle"
-        pending = 0
+        clearPending()
         message = text
         failed = error
         nextPoll = 0
     }
-    function clearBridgeState() {
-        bridgeTxState = 0
-        confirmClear = false
-    }
-    function watchBridge() {
-        if (demoMode || settingsBusy || busy || !connected || !bridgeReady || bridgeTxState < 2) return
-        confirming = false
-        confirmClear = false
-        resetSettings()
-        watchingExisting = true
-        restartsLeft = 0
-        var sending = bridgeTxState === 3
-        clearBridgeState()
-        phase = sending ? "waiting" : "ready"
-        deadline = Date.now() + updateTransferTimeoutMs
-        failed = false
-        message = sending
-                ? "Installing firmware (" + pagesSent + " / " + appPageCount + "). Keep power on."
-                : "Firmware ready. Restart the LCM to install it."
-        nextPoll = 0
-    }
-    function clearBridge() {
-        if (demoMode || settingsBusy || !connected || !bridgeReady) return
-        var ready = phase === "ready"
-        if (!ready && (busy || bridgeTxState < 2)) return
-        if (!confirmClear) {
-            confirmClear = true
-            message = !ready && bridgeTxState === 3
-                    ? "The LCM is writing firmware. Discarding now may require recovery. Keep power on."
-                    : "Discarding this update can interrupt a write. Keep power on."
-            failed = true
-            return
-        }
-        confirmClear = false
-        phase = "reset"
-        failed = false
-        deadline = Date.now() + updateResetTimeoutMs
-        message = "Discarding update…"
-        send([cmd.updateReset])
+    function clearPending() {
+        pending = 0
+        pendingSubcommand = -1
+        pendingPacket = null
+        pendingRetries = 0
+        pendingRequestId = 0
     }
     function clearTraffic() {
         frames = -1
@@ -579,8 +539,53 @@ Rectangle {
         lastApp = 0
         linkState = "Waiting for LCM"
     }
+    function resetSettings() {
+        // Closing a popup clears its preview, so drop the preview first.
+        settingsPreviewActive = false
+        effects.close()
+        personalColor.close()
+        firmwareMenu.close()
+        settingsReadDue = true
+        settingsRejected = false
+        settingsAttempted = false
+        settingsCurrentKind = settingsKindCode.none
+        settingsExpectedKind = settingsKindCode.none
+        settingsQueued = null
+        settingsPollPhase = settingsPollPhaseCode.idle
+        settingsOp = 0
+        settingsLoaded = false
+        settingsUnsupported = false
+        settingsTimedOut = false
+        settingsStatus = 0
+        settingsGuardFlags = 0
+        settingsPrefFlags = 0
+        settingsPreset = 0
+        settingsHeadlightPct = 0
+        settingsIdleEffect = 0
+        settingsRideEffect = 0
+        settingsDutyPct = 70
+        settingsPersonalHue = 0
+        settingsDraftEffect = 2
+        settingsDraftHue = 0
+        settingsPreviewCommitted = false
+        settingsPreviewUnsupported = false
+        settingsMessage = ""
+        settingsFailed = false
+    }
     function resetLink() {
+        clearPending()
         resetSettings()
+        sessionToken = 0
+        uiPhase = uiPhaseCode.idle
+        updateAwaitingSnapshot = false
+        updateState = 0
+        updateError = updateErrorCode.none
+        pagesSent = 0
+        page = 0
+        confirmedVersion = 0
+        bridgeTxState = 0
+        watchingExisting = false
+        confirmClear = false
         confirming = bridgeReady = false
         showInstallHint = false
         embeddedChecked = false
@@ -596,117 +601,150 @@ Rectangle {
     }
     function send(bytes) {
         if (demoMode) return
-        pending = bytes[0]
+        var packet = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+        pendingSubcommand = packet[uiRequestOffset.command] === cmd.ui ? packet[uiRequestOffset.subcommand] : -1
+        pendingRequestId = packet[uiRequestOffset.command] === cmd.ui && packet[uiRequestOffset.subcommand] === uiSub.intent
+            ? packet[uiRequestOffset.requestId] : 0
+        pendingPacket = packet
+        pendingRetries = 0
         sentAt = Date.now()
-        commands.sendCustomAppData(new Uint8Array(bytes).buffer)
+        pending = packet[uiRequestOffset.command]
+        commands.sendCustomAppData(packet.buffer)
         schedulePoll()
     }
-    function startUpload() {
-        if (demoMode || busy || settingsBusy || !connected || !bridgeReady || !hasSelection || writeConfirmed || !confirming || bridgeTxState >= 2) return
-        confirming = false
-        clearBridgeState()
-        watchingExisting = false
-        updateState = 0
-        pagesSent = 0
-        confirmedVersion = 0
-        resetSettings()
-        phase = "preflight"
-        page = 0
-        failed = false
-        message = "Checking the bridge…"
-        deadline = Date.now() + updatePreflightTimeoutMs
-        nextPoll = 0
-        send([cmd.updateStatus])
+    function sendUiIntent(kind, args) {
+        if (!sessionToken) return false
+        var packet = new Uint8Array(uiIntentHeaderLength + args.length)
+        requestSequence = requestSequence >= 255 ? 1 : requestSequence + 1
+        packet[uiRequestOffset.command] = cmd.ui
+        packet[uiRequestOffset.subcommand] = uiSub.intent
+        packet[uiRequestOffset.sessionTokenLow] = sessionToken & 255
+        packet[uiRequestOffset.sessionTokenHigh] = (sessionToken >> 8) & 255
+        packet[uiRequestOffset.requestId] = requestSequence
+        packet[uiRequestOffset.intentKind] = kind
+        packet.set(args, uiRequestOffset.intentPayload)
+        send(packet)
+        return true
     }
-
-    function sendPage() {
-        if (page >= appPageCount) {
-            var c16 = crc(image, 0, image.length, 0)
-            send([cmd.updateArm, (c16 >> 8) & 255, c16 & 255])
+    // Opening a session makes the bridge drop a partial upload and adopt any
+    // update that is still armed or sending.
+    function reopenSession() {
+        sessionToken = 0
+        nextPoll = 0
+    }
+    function selectBundle() {
+        if (!embeddedVersion || busy || settingsBusy || demoMode) return
+        image = null
+        imageCrc16 = 0
+        version = embeddedVersion
+        useEmbedded = true
+        filename = "Universal LCM " + formatVersion(version) + " (bundled)"
+        confirming = writeConfirmed = false
+        fileError = ""
+    }
+    function watchBridge() {
+        if (demoMode || settingsBusy || busy || !connected || !bridgeReady || bridgeTxState < updateStateCode.armed) return
+        confirming = false
+        confirmClear = false
+        message = "Checking LCM update status…"
+        failed = false
+        clearPending()
+        reopenSession()
+        schedulePoll()
+    }
+    readonly property bool canDiscard: phase === "ready" || phase === "externalLoading"
+        || (phase === "sending" && watchingExisting) || (!busy && bridgeTxState >= updateStateCode.armed)
+    function clearBridge() {
+        if (demoMode || settingsBusy || !sessionToken || !connected || !bridgeReady || !canDiscard) return
+        if (!confirmClear) {
+            confirmClear = true
+            message = updateState === updateStateCode.sending
+                    ? "The LCM is writing firmware. Discarding now may require recovery. Keep power on."
+                    : "Discarding this update can interrupt a write. Keep power on."
+            failed = true
             return
         }
-        var packet = new Uint8Array(appPageSizeBytes + 2)
-        packet[0] = cmd.updatePage
-        packet[1] = page
-        packet.set(image.subarray(page * appPageSizeBytes, (page + 1) * appPageSizeBytes), 2)
+        confirmClear = false
+        message = "Discarding update…"
+        failed = false
+        sendUiIntent(uiIntent.resetUpdate, [])
+    }
+    function startUpload() {
+        if (demoMode || busy || settingsBusy || !connected || !bridgeReady || !hasSelection
+                || writeConfirmed || !confirming || bridgeTxState >= updateStateCode.armed || !sessionToken) return
+        confirming = false
+        confirmClear = false
+        page = 0
+        failed = false
+        updateAwaitingSnapshot = true
+        resetSettings()
+        if (useEmbedded) {
+            message = "Arming bundled firmware…"
+            sendUiIntent(uiIntent.armEmbedded, [])
+        } else {
+            message = "Preparing upload…"
+            sendUiIntent(uiIntent.beginImage, [
+                version & 255, (version >>> 8) & 255,
+                (version >>> 16) & 255, (version >>> 24) & 255,
+                imageCrc16 & 255, (imageCrc16 >>> 8) & 255
+            ])
+        }
+    }
+    function sendPage() {
+        if (!image || page >= appPageCount || !sessionToken) return
+        var packet = new Uint8Array(appPageSizeBytes + uiPageHeaderLength)
+        packet[uiRequestOffset.command] = cmd.ui
+        packet[uiRequestOffset.subcommand] = uiSub.page
+        packet[uiRequestOffset.sessionTokenLow] = sessionToken & 255
+        packet[uiRequestOffset.sessionTokenHigh] = (sessionToken >> 8) & 255
+        packet[uiRequestOffset.page] = page
+        packet.set(image.subarray(page * appPageSizeBytes, (page + 1) * appPageSizeBytes), uiRequestOffset.pageData)
         send(packet)
     }
-
-    // Match the BLE updater. Only a newly staged, explicitly confirmed image
-    // gets automatic recovery requests. Watching an existing session is passive.
-    readonly property int maxRestarts: 6
-    property int restartsLeft: 0
-    property double retryAfter: 0
-
-    function startTransfer(now) {
-        nextPoll = 0
-        phase = "waiting"
-        restartsLeft = maxRestarts
-        retryAfter = 0
-        deadline = now + updateRecoveryTimeoutMs
-        message = "Checking LCM update status…"
-        send([cmd.updateStatus])
-    }
-
-    function requestRestart() {
-        nextPoll = 0
-        phase = "restarting"
-        message = "Waiting for the LCM to restart…"
-        send([cmd.enterRecovery])
-    }
-
     function enterRecovery() {
         if (demoMode || !connected || phase !== "ready" || confirmClear) return
-        restartsLeft = maxRestarts - 1
-        deadline = Date.now() + updateRecoveryTimeoutMs
-        requestRestart()
+        sendUiIntent(uiIntent.retryRecovery, [])
     }
-    property int updateState: 0
-    property int pagesSent: 0
-    property double confirmedVersion: 0
-    property bool demoMode: false
-    property int demoPrefFlags: 0x1f
-    property int demoPreset: 0
-    property int demoHeadlightPct: 100
-    property int demoIdleEffect: 2
-    property int demoRideEffect: 5
-    property int demoDutyPct: 80
-    property int demoPersonalHue: 0
 
     function formatVersion(id) {
         return id === 2 ? "v0.0.2" : "v" + id
     }
     function applyDemoSetting(op, value) {
-        if (op === 1) {
+        if (op === settingsOpCode.setBrightness) {
             if (value >= 0 && value <= 3) {
                 demoPreset = value
                 demoHeadlightPct = brightnessLevels[3 - value]
             }
-        } else if (op === 2) {
-            if (value === 0xff || (value & 0x80) !== 0) return
+        } else if (op === settingsOpCode.setBarEffect) {
+            if (value === settingsClearPreviewValue || (value & settingsPreviewFlag) !== 0) return
             if (value >= 0 && value < effectNames.length) {
                 demoIdleEffect = value
                 demoRideEffect = value === 2 ? 5 : value
-                demoPrefFlags = value === 0 ? (demoPrefFlags & ~0x04) : (demoPrefFlags | 0x04)
+                demoPrefFlags = value === 0 ? (demoPrefFlags & ~settingsPrefFlag.statusLeds)
+                    : (demoPrefFlags | settingsPrefFlag.statusLeds)
             }
-        } else if (op === 3) {
+        } else if (op === settingsOpCode.setDutyAlarm) {
             if (dutyStops.indexOf(value) >= 0) {
                 demoDutyPct = value
-                demoPrefFlags |= 0x08
+                demoPrefFlags |= settingsPrefFlag.dutyAlerts
             }
-        } else if (op === 4) {
-            demoPrefFlags = value ? (demoPrefFlags | 0x10) : (demoPrefFlags & ~0x10)
-        } else if (op === 5) {
-            demoPrefFlags = value ? (demoPrefFlags | 0x06) : (demoPrefFlags & ~0x06)
-        } else if (op === 6) {
-            demoPrefFlags = value ? (demoPrefFlags | 0x01) : (demoPrefFlags & ~0x01)
-        } else if (op === 7) {
+        } else if (op === settingsOpCode.setIdleTimeout) {
+            demoPrefFlags = value ? (demoPrefFlags | settingsPrefFlag.idleTimeout)
+                : (demoPrefFlags & ~settingsPrefFlag.idleTimeout)
+        } else if (op === settingsOpCode.setLights) {
+            demoPrefFlags = value ? (demoPrefFlags | settingsPrefFlag.headlights | settingsPrefFlag.statusLeds)
+                : (demoPrefFlags & ~(settingsPrefFlag.headlights | settingsPrefFlag.statusLeds))
+        } else if (op === settingsOpCode.setSound) {
+            demoPrefFlags = value ? (demoPrefFlags | settingsPrefFlag.beep)
+                : (demoPrefFlags & ~settingsPrefFlag.beep)
+        } else if (op === settingsOpCode.setPersonalColor) {
             demoPersonalHue = Math.max(0, Math.min(255, Math.round(value)))
         }
     }
     function enterDemo() {
-        if (busy || settingsBusy || confirming || bridgeTxState >= 2) return
-        demoPrefFlags = 0x1f
+        if (busy || settingsBusy || confirming || bridgeTxState >= updateStateCode.armed) return
+        clearPending()
+        demoPrefFlags = settingsPrefFlagsMask
         demoPreset = 0
         demoHeadlightPct = 100
         demoIdleEffect = 2
@@ -725,6 +763,8 @@ Rectangle {
         demoMode = false
         settingsDraftEffect = settingsIdleEffect
         settingsDraftHue = settingsPersonalHue
+        nextPoll = 0
+        schedulePoll()
     }
 
     function tick(now) {
@@ -733,405 +773,343 @@ Rectangle {
             live = false
             linkState = "Waiting for LCM"
         }
-        if (busy && now >= deadline) {
-            if (phase === "reset") finish("Discard unconfirmed. Check the connection.", true)
-            else finish("Update unconfirmed. Keep power on and check the bridge.", true)
-            return
-        }
-        if (settingsBusy && now >= settingsDeadline) {
-            var canCancel = pending === 0 || pending === cmd.settingsGet
-                || pending === cmd.settingsSet || pending === cmd.settingsPoll
-            settingsTimedOut = true
-            settingsLoaded = false
-            settingsSeq = 0
-            pending = 0
-            resetPreviewState()
-            if (canCancel) send([cmd.settingsCancel])
-            finishSettings("No settings reply from the LCM. Check the connection and retry.", true)
-            return
-        }
         if (pending) {
-            if (now - sentAt >= requestTimeoutMs) {
-                var wasSettings = settingsBusy
-                resetLink()
-                if (wasSettings) {
-                    settingsTimedOut = true
-                    settingsSeq = 0
-                    finishSettings("No bridge reply. Check the connection and retry.", true)
-                }
-                if (busy) finish("No bridge reply. Keep power on.", true)
-                else pending = 0
-            }
+            if (now - sentAt >= requestTimeoutMs) requestTimedOut(now)
             return
         }
         if (now < nextPoll) return
-        nextPoll = now + (busy ? busyPollIntervalMs : !live && !showInstallHint ? waitingPollIntervalMs : idlePollIntervalMs)
-        if (phase === "waiting" || phase === "ready") {
-            nextPoll = now + (phase === "waiting" ? waitingPollIntervalMs : updatePollIntervalMs)
-            send([cmd.updateStatus])
-        } else if (settingsPhase === "polling") {
-            nextPoll = now + fastPollIntervalMs
-            send([cmd.settingsPoll])
-        } else if (live && !settingsAttempted && settingsAvailable
-                   && !firmwareMenu.visible && !picker.visible && (!image || writeConfirmed)) {
-            settingsRead()
-        } else if (!busy) {
-            var wantSettings = !settingsAttempted && !confirming && !settingsBusy
-                && !firmwareMenu.visible && !picker.visible && (!image || writeConfirmed)
-                && bridgeTxState < 2
-            send(wantSettings ? [cmd.hello, helloAction.autoReadSettings] : [cmd.hello])
+        nextPoll = now + (busy || settingsBusy || (!live && !showInstallHint)
+            ? waitingPollIntervalMs : idlePollIntervalMs)
+        if (!sessionToken) {
+            send([cmd.ui, uiSub.open])
+        } else if (!busy && !settingsBusy && now >= nextHello) {
+            nextPoll = now
+            send([cmd.hello])
+        } else {
+            send([cmd.ui, uiSub.poll, sessionToken & 255, (sessionToken >> 8) & 255])
+        }
+    }
+    function requestTimedOut(now) {
+        var subcommand = pendingSubcommand
+        var packet = pendingPacket
+        if (subcommand === uiSub.page && pendingRetries < 1) {
+            ++pendingRetries
+            sentAt = now
+            commands.sendCustomAppData(packet.buffer)
+            return
+        }
+        clearPending()
+        nextPoll = 0
+        var intent = subcommand === uiSub.intent ? packet[uiRequestOffset.intentKind] : -1
+        if (busy) {
+            // The bridge keeps an armed update going without this page.
+            message = "No bridge reply. Keep power on."
+            failed = true
+            messageStale = true
+            if (subcommand === uiSub.page || intent === uiIntent.beginImage
+                    || intent === uiIntent.armEmbedded)
+                reopenSession()
+            return
+        }
+        var wasSettings = settingsBusy
+        resetLink()
+        if (wasSettings) {
+            settingsTimedOut = true
+            // Wait for the user to retry, as with any other failed read.
+            settingsReadDue = false
+            settingsRejected = true
+            failSettings("No bridge reply. Check the connection and retry.")
         }
     }
     function helloReply(b, now) {
-        if (b.length !== helloReplyLength || b[1] !== uartStatusCode.ready || b[8] > frameKindCode.loader
-                || b[9] > embeddedInfoCode.available || b[14] > updateStateCode.error
-                || b[17] > settingsPollPhaseCode.unsupported) {
-            resetLink()
-            linkState = b[1] === uartStatusCode.busy ? "UART busy" : "UART unavailable"
-            if (busy) finish("Check the bridge and UART connection.", true)
+        if (b.length !== helloReplyLength || b[helloOffset.uartStatus] !== uartStatusCode.ready
+                || b[helloOffset.frameKind] > frameKindCode.loader
+                || b[helloOffset.embeddedPresence] > embeddedInfoCode.available
+                || b[helloOffset.updateState] > updateStateCode.error
+                || b[helloOffset.settingsPollPhase] > settingsPollPhaseCode.unsupported) {
+            uartFailed(b[helloOffset.uartStatus])
             return
         }
-        var wasBridgeReady = bridgeReady
-        var wasLive = live
-        if (!bridgeReady) listeningSince = now
+        if (!bridgeReady || !listeningSince) listeningSince = now
         bridgeReady = true
         if (!embeddedChecked) {
             embeddedChecked = true
-            embeddedVersion = b[9] === embeddedInfoCode.available ? u32(b, 10) : 0
-            if (embeddedVersion > 0 && !image && !fileError && !busy) {
-                selectBundle()
-            }
+            embeddedVersion = b[helloOffset.embeddedPresence] === embeddedInfoCode.available
+                ? u32(b, helloOffset.embeddedVersion) : 0
+            if (embeddedVersion > 0 && !image && !fileError && !busy) selectBundle()
         }
-        var rxFrames = u32(b, 2)
-        var rxAgeMs = b[6] | (b[7] << 8)
-        var kind = b[8]
-        var app = kind === frameKindCode.app
-        var loader = kind === frameKindCode.loader
-        var counterAdvanced = frames >= 0 && rxFrames > frames
+        var rxFrames = u32(b, helloOffset.rxFrames)
+        var rxAgeMs = b[helloOffset.rxAgeLow] | (b[helloOffset.rxAgeHigh] << 8)
+        var app = b[helloOffset.frameKind] === frameKindCode.app
+        var loader = b[helloOffset.frameKind] === frameKindCode.loader
         var recent = rxFrames > 0 && rxAgeMs < liveFrameMaxAgeMs
-        var fresh = counterAdvanced || recent
+        var fresh = recent || (frames >= 0 && rxFrames > frames)
         frames = rxFrames
         if (fresh && (app || loader)) lcmSeen = true
         showInstallHint = !lcmSeen && now - listeningSince >= installHintDelayMs
-        if (fresh && loader && settingsLoaded && !settingsBusy) resetSettings()
         if (fresh && app) {
-            var age = recent ? rxAgeMs : 0
-            lastApp = Math.max(1, now - age)
+            lastApp = Math.max(1, now - (recent ? rxAgeMs : 0))
             ++seenFrames
         }
         live = app && lastApp > 0 && now - lastApp < liveFrameMaxAgeMs
         linkState = live ? "LCM connected" : loader && fresh ? "Recovery mode" : "Waiting for LCM"
-        var settingsAck = b[15]
-        var settingsSeqReply = b[16]
-        if (settingsAck === settingsReplyCode.queued && !settingsBusy && !busy && !confirming) {
-            settingsAttempted = true
-            settingsInFlightKind = ""
-            settingsOp = 0
-            settingsSeq = settingsSeqReply
-            settingsUnsupported = false
-            settingsTimedOut = false
-            settingsPhase = "polling"
-            settingsFailed = false
-            settingsMessage = "Reading…"
-            settingsDeadline = now + settingsReplyTimeoutMs
-            nextPoll = now + fastPollIntervalMs
-            return
-        }
-        // Advance startup handshake steps on the next event-loop turn instead of sleeping 750 ms.
-        if (!wasBridgeReady || (!wasLive && live && !settingsAttempted)) nextPoll = 0
+        nextHello = now + (live || showInstallHint ? idlePollIntervalMs : waitingPollIntervalMs)
     }
-    function statusReply(b, now) {
-        if (b.length < statusHeaderLength || b.length !== statusHeaderLength + b[14]
-                || b[14] > maxCapturedFrameLength || b[1] !== uartStatusCode.ready) {
-            resetLink()
-            linkState = b[1] === uartStatusCode.busy ? "UART busy" : "UART unavailable"
-            if (busy) finish("Check the bridge and UART connection.", true)
+    function uartFailed(status) {
+        // The session is still valid. Only the LCM side of the bridge is down.
+        bridgeReady = false
+        clearTraffic()
+        linkState = status === uartStatusCode.busy ? "UART busy" : "UART unavailable"
+        if (busy) {
+            message = "Check the bridge and UART connection."
+            failed = true
+            messageStale = true
+        }
+    }
+    function applyUiSnapshot(b, now) {
+        if (b.length !== uiPollReplyLength || b[uiReplyOffset.status] !== uiStatusCode.ok
+                || b[uiReplyOffset.uiPhase] > uiPhaseCode.externalLoading
+                || b[uiReplyOffset.updateState] > updateStateCode.error
+                || ((b[uiReplyOffset.pollFlags] & uiPollFlag.updateErrorMask) >> uiPollFlag.updateErrorShift) > updateErrorCode.interrupted
+                || b[uiReplyOffset.pagesSent] > appPageCount || b[uiReplyOffset.uploadPage] > appPageCount
+                || b[uiReplyOffset.settingsPollPhase] > settingsPollPhaseCode.unsupported
+                || b[uiReplyOffset.settingsStatus] > settingsStatusCode.saveFailed
+                || b[uiReplyOffset.settingsPreset] >= headlightPresetCount
+                || b[uiReplyOffset.settingsHeadlightPct] > maxBrightnessPercent
+                || b[uiReplyOffset.settingsIdleEffect] >= effectCount
+                || b[uiReplyOffset.settingsRideEffect] >= effectCount
+                || b[uiReplyOffset.settingsDutyPct] < minimumDutyPercent
+                || b[uiReplyOffset.settingsDutyPct] > maximumDutyPercent) {
+            finish("Unexpected bridge state.", true)
+            messageStale = true
             return
         }
-        var wasBridgeReady = bridgeReady
-        var wasLive = live
-        if (!bridgeReady) listeningSince = now
-        bridgeReady = true
-        var n = u32(b, 10)
-        var fresh = frames >= 0 && n > frames
-        frames = n
-        // CMD_STATUS contains only CRC-checked short frames.
-        var f = b.subarray(15)
-        var framed = f[0] === 2 && f[1] + 5 === f.length && f[f.length - 1] === 3
-        var loader = framed && f.length === 16 && f[2] === 36 && f[3] === 245
-                         && f[4] === 80 && f[5] === 86 && f[6] === 3
-        var app = framed && ((f.length === 6 && f[2] === 4)
-                  || (f.length === 10 && f[2] === 51)
-                  || (f.length === 8 && f[2] === 65)
-                  || (f[2] === 36 && f[3] === 101 && f[4] === 24)
-                  || ((f.length === 20 || f.length === 21) && f[2] === 36 && f[3] === 245 && f[4] === 80 && f[5] === 86 && f[6] === 252))
-        // Ignore cached frames. Once we see fresh traffic, treat later
-        // dropouts as link errors for the rest of this connection.
-        if (fresh && (app || loader)) lcmSeen = true
-        showInstallHint = !lcmSeen && now - listeningSince >= installHintDelayMs
-        if (fresh && loader && settingsLoaded && !settingsBusy) resetSettings()
-        if (fresh && app) {
-            lastApp = now
-            ++seenFrames
+        if (b[uiReplyOffset.uartStatus] !== uartStatusCode.ready) {
+            applyUpdateSnapshot(b)
+            applySettingsSnapshot(b)
+            uartFailed(b[uiReplyOffset.uartStatus])
+            return
         }
-        live = app && lastApp > 0 && now - lastApp < liveFrameMaxAgeMs
-        linkState = live ? "LCM connected" : loader && fresh ? "Recovery mode" : "Waiting for LCM"
-        // Advance startup handshake steps on the next timer tick instead of sleeping 750 ms.
-        if (!wasBridgeReady || (!wasLive && live && !settingsAttempted)) nextPoll = 0
+        if (!bridgeReady) {
+            bridgeReady = true
+            listeningSince = now
+        }
+        applyUpdateSnapshot(b)
+        applySettingsSnapshot(b)
+        if ((b[uiReplyOffset.pollFlags] & uiPollFlag.lcmLive) !== 0) {
+            live = true
+            lastApp = now
+            lcmSeen = true
+            showInstallHint = false
+            linkState = "LCM connected"
+        } else if (updateState === updateStateCode.sending) {
+            linkState = "Recovery mode"
+        }
+        if (live && !settingsAttempted && !firmwareMenu.visible && !picker.visible
+                && (!image || writeConfirmed)) settingsRead()
+    }
+    function applyUpdateSnapshot(b) {
+        updateAwaitingSnapshot = false
+        var wasPhase = uiPhase
+        var wasPagesSent = pagesSent
+        uiPhase = b[uiReplyOffset.uiPhase]
+        updateState = b[uiReplyOffset.updateState]
+        pagesSent = b[uiReplyOffset.pagesSent]
+        page = b[uiReplyOffset.uploadPage]
+        confirmedVersion = u32(b, uiReplyOffset.confirmedVersion)
+        updateError = (b[uiReplyOffset.pollFlags] & uiPollFlag.updateErrorMask) >> uiPollFlag.updateErrorShift
+        watchingExisting = (b[uiReplyOffset.pollFlags] & uiPollFlag.watchingExisting) !== 0
+        bridgeTxState = updateState === updateStateCode.armed || updateState === updateStateCode.sending
+            ? updateState : 0
+        var phaseChanged = wasPhase !== uiPhase
+        if (phaseChanged) confirmClear = false
+        if (confirmClear || !(phaseChanged || wasPagesSent !== pagesSent || messageStale)) return
+        messageStale = false
+        showUpdatePhase(wasPhase)
+    }
+    function showUpdatePhase(wasPhase) {
+        var wasFailed = failed
+        failed = false
+        switch (uiPhase) {
+        case uiPhaseCode.upload:
+            message = "Uploading page " + page + " / " + appPageCount
+            break
+        case uiPhaseCode.waiting:
+            message = "Waiting for the LCM to restart…"
+            break
+        case uiPhaseCode.ready:
+            message = watchingExisting
+                ? "An update is already queued. Restart the LCM to install it, or discard it."
+                : "LCM hasn’t restarted. Park the board, release both footpads and retry, or hold the power button for four seconds at startup."
+            break
+        case uiPhaseCode.sending:
+            message = "Installing firmware (" + pagesSent + " / " + appPageCount + "). Keep power on."
+            break
+        case uiPhaseCode.externalLoading:
+            message = "Another client is uploading firmware. Wait for it or discard it."
+            break
+        case uiPhaseCode.done:
+            if (!watchingExisting) writeConfirmed = true
+            lastCommit = formatVersion(confirmedVersion)
+            message = "Firmware installed."
+            break
+        case uiPhaseCode.error:
+            failed = true
+            if (updateError === updateErrorCode.firmwareFailed ||
+                    (updateError === updateErrorCode.none && updateState === updateStateCode.error))
+                message = "Update failed. Check the board before retrying."
+            else if (updateError === updateErrorCode.versionMismatch ||
+                     (updateError === updateErrorCode.none && updateState === updateStateCode.done))
+                message = "The LCM reported an incomplete installation or a different version."
+            else if (updateError === updateErrorCode.unconfirmed ||
+                     (updateError === updateErrorCode.none && (updateState === updateStateCode.armed || updateState === updateStateCode.sending)))
+                message = "Update unconfirmed. Keep power on and check the bridge."
+            else
+                message = "Bridge reset before update completed. Retry."
+            break
+        default:
+            if (wasPhase === uiPhaseCode.idle || wasFailed) {
+                failed = wasFailed
+            } else if (wasPhase === uiPhaseCode.upload || wasPhase === uiPhaseCode.waiting) {
+                message = "Bridge reset before update completed. Retry."
+                failed = true
+            } else if (wasPhase !== uiPhaseCode.done) {
+                message = ""
+            }
+        }
+    }
+    function applySettingsSnapshot(b) {
+        var wasLoaded = settingsLoaded
+        var wasBusy = settingsBusy
+        var attempted = (b[uiReplyOffset.pollFlags] & uiPollFlag.settingsAttempted) !== 0
+        settingsPollPhase = b[uiReplyOffset.settingsPollPhase]
+        settingsOp = b[uiReplyOffset.settingsOp]
+        settingsStatus = b[uiReplyOffset.settingsStatus]
+        settingsCurrentKind = b[uiReplyOffset.settingsKind]
+        settingsPreviewUnsupported = (b[uiReplyOffset.pollFlags] & uiPollFlag.previewUnsupported) !== 0
+        if (settingsPreviewUnsupported) settingsPreviewActive = false
+        // The bridge drops its copy when the LCM runs its loader.
+        if (wasLoaded && !attempted && !settingsReadDue) resetSettings()
+        settingsAttempted = (attempted || settingsRejected) && !settingsReadDue
+        settingsLoaded = (b[uiReplyOffset.pollFlags] & uiPollFlag.settingsLoaded) !== 0 && !settingsReadDue
+        settingsGuardFlags = b[uiReplyOffset.settingsGuardFlags]
+        settingsPrefFlags = b[uiReplyOffset.settingsPrefFlags]
+        settingsPreset = b[uiReplyOffset.settingsPreset]
+        settingsHeadlightPct = b[uiReplyOffset.settingsHeadlightPct]
+        settingsIdleEffect = b[uiReplyOffset.settingsIdleEffect]
+        settingsRideEffect = b[uiReplyOffset.settingsRideEffect]
+        settingsDutyPct = b[uiReplyOffset.settingsDutyPct]
+        settingsPersonalHue = b[uiReplyOffset.settingsPersonalHue]
+        if (wasBusy && !settingsBusy) finishSettings()
+    }
+    function failUiIntent(packet, status) {
+        var intent = packet[uiRequestOffset.intentKind]
+        if (intent === uiIntent.beginImage || intent === uiIntent.armEmbedded)
+            updateAwaitingSnapshot = false
+        if (status === uiStatusCode.stale) reopenSession()
+        if (intent === uiIntent.settings) {
+            settingsRejected = true
+            failSettings(status === uiStatusCode.stale ? "Bridge session expired. Retry."
+                : status === uiStatusCode.busy ? "Wait for the firmware update or current settings request to finish."
+                : status === uiStatusCode.state ? "Read the board before changing settings."
+                : status === uiStatusCode.invalid ? "Invalid setting value."
+                : "Settings unavailable.")
+            if (status === uiStatusCode.stale && packet[uiRequestOffset.intentPayload] === uiSettingsKind.read) {
+                settingsReadDue = true
+                settingsRejected = false
+            }
+            return
+        }
+        if (intent === uiIntent.cancelSettings) return
+        if (status === uiStatusCode.stale)
+            finish("Bridge session expired. Retry.", true)
+        else if (intent === uiIntent.armEmbedded && status === uiStatusCode.invalid)
+            finish("Bundled firmware unavailable. Choose a .lcm file instead.", true)
+        else if (status === uiStatusCode.busy)
+            finish("Another update is already active on the bridge. Watch it finish or discard it.", true)
+        else
+            finish("Bridge rejected the request. Reconnect and retry.", true)
+    }
+    // BLE can deliver a reply after its request was retried or replaced.
+    function isReplyToPending(b) {
+        if (!pending || b[uiReplyOffset.command] !== pending) return false
+        if (pending !== cmd.ui) return true
+        if (b.length < uiPageHeaderLength || b[uiReplyOffset.subcommand] !== pendingSubcommand) return false
+        if (pendingSubcommand === uiSub.open) return true
+        if ((b[uiReplyOffset.sessionTokenLow] | (b[uiReplyOffset.sessionTokenHigh] << 8)) !== sessionToken) return false
+        if (pendingSubcommand === uiSub.intent)
+            return b.length === uiIntentHeaderLength && b[uiReplyOffset.requestId] === pendingRequestId
+        if (pendingSubcommand === uiSub.page)
+            return b.length === uiIntentHeaderLength && b[uiReplyOffset.page] === page
+        return true
     }
     function receive(data) {
         var b = new Uint8Array(data)
-        if (!pending || b[0] !== pending) return
         if (demoMode) {
-            pending = 0
+            clearPending()
             return
         }
+        if (!isReplyToPending(b)) return
+        var subcommand = pendingSubcommand
+        var packet = pendingPacket
         var now = Date.now()
-        if (now - sentAt >= requestTimeoutMs || (busy && now >= deadline)) {
-            tick(now)
-            return
-        }
-        pending = 0
-        if (b[0] === cmd.updateStatus) {
-            if (b.length !== updateStatusReplyLength || b[1] > updateStateCode.error || b[2] > appPageCount) { finish("Unexpected status.", true); return }
-            updateState = b[1]
-            pagesSent = b[2]
-            confirmedVersion = u32(b, 8)
-            if (phase === "preflight") {
-                if (updateState === updateStateCode.armed || updateState === updateStateCode.sending) {
-                    bridgeTxState = updateState
-                    confirmClear = false
-                    finish(updateState === updateStateCode.sending
-                           ? "An update is in progress (" + pagesSent + " / " + appPageCount + "). Watch it finish or discard it."
-                           : "An update is already queued. Watch it finish or discard it.", true)
-                    return
-                }
-                if (useEmbedded) {
-                    phase = "armEmbedded"
-                    message = "Arming bundled firmware…"
-                    deadline = now + updatePreflightTimeoutMs
-                    send([cmd.updateEmbedded, embeddedAction.arm])
-                    return
-                }
-                phase = "updateBegin"
-                page = 0
-                message = "Preparing upload…"
-                deadline = now + updateTransferTimeoutMs
-                send([cmd.updateBegin])
-                return
-            }
-            var monitoring = phase === "waiting" || phase === "ready"
-            if (monitoring && updateState === updateStateCode.done) {
-                var expectedVersion = watchingExisting ? confirmedVersion : version
-                if (confirmedVersion > 0 && confirmedVersion === expectedVersion && pagesSent === appPageCount) {
-                    if (!watchingExisting) writeConfirmed = true
-                    lastCommit = formatVersion(confirmedVersion)
-                    watchingExisting = false
-                    finish("Firmware installed.", false)
-                } else {
-                    watchingExisting = false
-                    finish("The LCM reported an incomplete installation or a different version.", true)
-                }
-            } else if (monitoring && updateState === updateStateCode.sending) {
-                phase = "waiting"
-                restartsLeft = 0
-                confirmClear = false
-                message = "Installing firmware (" + pagesSent + " / " + appPageCount + "). Keep power on."
-            } else if (monitoring && updateState === updateStateCode.error) {
-                watchingExisting = false
-                finish("Update failed. Check the board before retrying.", true)
-            } else if (monitoring && (updateState === updateStateCode.idle || updateState === updateStateCode.loading)) {
-                watchingExisting = false
-                finish("Bridge reset before update completed. Retry.", true)
-            } else if (phase === "waiting" && updateState === updateStateCode.armed) {
-                if (now < retryAfter) return
-                if (pagesSent === 0 && restartsLeft > 0) {
-                    --restartsLeft
-                    requestRestart()
-                } else {
-                    phase = "ready"
-                    deadline = now + updateTransferTimeoutMs
-                    message = "LCM hasn’t restarted. Park the board, release both footpads and retry, or hold the power button for four seconds at startup."
-                }
-            }
-            return
-        }
-        if (b[0] === cmd.status) return statusReply(b, now)
-        if (b[0] === cmd.hello) return helloReply(b, now)
-        if (b[0] === cmd.settingsGet || b[0] === cmd.settingsSet) {
-            if (b.length !== 3) {
-                finishSettings("Unexpected settings reply.", true)
-                return
-            }
-            if (b[1] !== settingsReplyCode.queued) {
-                if ((settingsInFlightKind === "preview" || settingsInFlightKind === "clear")
-                        && b[1] === settingsReplyCode.invalidValue) {
-                    settingsPreviewUnsupported = true
-                    settingsPreviewActive = false
-                    finishPreview(true)
-                    return
-                }
-                var err = "Settings unavailable."
-                if (b[1] === settingsReplyCode.busyUpdate) err = "Wait for the firmware update to finish."
-                else if (b[1] === settingsReplyCode.busyRequest) err = "Another settings request is in flight."
-                else if (b[1] === settingsReplyCode.uartUnavailable) err = "UART is unavailable."
-                else if (b[1] === settingsReplyCode.notRead) {
-                    settingsLoaded = false
-                    err = "Read the board before changing settings."
-                }
-                else if (b[1] === settingsReplyCode.invalidValue) err = "Invalid setting value."
-                resetPreviewState()
-                finishSettings(err, true)
-                return
-            }
-            settingsSeq = b[2]
-            settingsPhase = "polling"
-            settingsDeadline = now + settingsReplyTimeoutMs
-            nextPoll = now + fastPollIntervalMs
-            return
-        }
-        if (b[0] === cmd.settingsCancel) {
-            return
-        }
-        if (b[0] === cmd.settingsPoll) {
-            function failPoll(msg, clearLoaded) {
-                if (clearLoaded) settingsLoaded = false
-                settingsSeq = 0
-                resetPreviewState()
-                finishSettings(msg, true)
-            }
-            if (b.length !== settingsPollReplyLength || b[1] > settingsPollPhaseCode.unsupported
-                    || b[5] > settingsStatusCode.saveFailed || b[8] >= headlightPresetCount
-                    || b[9] > maxBrightnessPercent || b[10] >= effectCount || b[11] >= effectCount
-                    || b[12] < minimumDutyPercent || b[12] > maximumDutyPercent) {
-                failPoll("Unexpected settings status.", true)
-                return
-            }
-            if (settingsPhase !== "polling") return
-            if (b[2] !== settingsSeq || b[3] !== settingsOp) return
-            var sPhase = b[1]
-            if (sPhase === settingsPollPhaseCode.queued || sPhase === settingsPollPhaseCode.waitingReply) {
-                nextPoll = now + fastPollIntervalMs
-                return
-            }
-            if (sPhase === settingsPollPhaseCode.unsupported) {
-                settingsUnsupported = true
-                settingsTimedOut = false
-                failPoll("This LCM app can’t change settings remotely. Update to LCM v0.0.2 or later.", true)
-                return
-            }
-            if (sPhase === settingsPollPhaseCode.timeout) {
-                settingsTimedOut = true
-                failPoll("No settings reply from the LCM. Check the connection and retry.", true)
-                return
-            }
-            if (sPhase === settingsPollPhaseCode.done) {
-                if (b[4] !== presenceCode.present) {
-                    failPoll("No settings returned. Read the board again.", true)
-                    return
-                }
-                lastApp = now
-                live = true
-                linkState = "LCM connected"
-                var inFlight = settingsInFlightKind
-                settingsStatus = b[5]
-                settingsUnsupported = false
-                settingsTimedOut = false
-                settingsSeq = 0
-                if (inFlight === "preview" || inFlight === "clear") {
-                    if (settingsStatus === settingsStatusCode.invalidValue) {
-                        settingsPreviewUnsupported = true
-                        settingsPreviewActive = false
-                    } else if (settingsStatus === settingsStatusCode.ok) {
-                        applySettingsSnapshot(b)
-                    } else {
-                        settingsPreviewActive = false
-                    }
-                    finishPreview(true)
-                    return
-                }
-                applySettingsSnapshot(b)
-                if (settingsStatus !== settingsStatusCode.ok) {
-                    resetPreviewState()
-                    finishSettings(settingsStatusError(settingsStatus), true)
-                } else if (b[3] === settingsOpCode.get) {
-                    finishSettings(settingsGuardReason(), false)
-                } else if (settingsPrefsSaved) {
-                    finishSettings("Saved", false)
-                } else {
-                    finishSettings("Save unconfirmed. Read the board again.", true)
-                }
-                return
-            }
-            failPoll("Request interrupted. Read the board again.", true)
-            return
-        }
-        if (b[0] === cmd.updateEmbedded) {
-            if (phase !== "armEmbedded") {
-                if (b.length !== 6) return
-                embeddedChecked = true
-                embeddedVersion = b[1] === embeddedInfoCode.available ? u32(b, 2) : 0
-                if (embeddedVersion > 0 && !image && !fileError && !busy) {
-                    selectBundle()
-                }
+        clearPending()
+        if (b[helloOffset.command] === cmd.hello) {
+            helloReply(b, now)
+        } else if (subcommand === uiSub.open) {
+            if (b[uiReplyOffset.status] === uiStatusCode.ok) {
+                sessionToken = b[uiReplyOffset.sessionTokenLow] | (b[uiReplyOffset.sessionTokenHigh] << 8)
                 nextPoll = 0
-                return
+            } else {
+                finish("Could not open the bridge session.", true)
             }
-            if (b.length === 2 && b[1] === embeddedReplyCode.armed) {
-                startTransfer(now)
-                return
-            }
-            if (b.length === 2 && b[1] === embeddedReplyCode.alreadyActive) {
-                bridgeTxState = 2
-                confirmClear = false
-                finish("Another update is already active on the bridge. Watch it finish or discard it.", true)
-                return
-            }
-            finish("Bundled firmware unavailable. Choose a .lcm file instead.", true)
-            return
+        } else if (subcommand === uiSub.poll) {
+            if (b[uiReplyOffset.status] === uiStatusCode.stale) reopenSession()
+            else applyUiSnapshot(b, now)
+        } else if (subcommand === uiSub.page) {
+            pageReply(b[uiReplyOffset.status])
+        } else if (subcommand === uiSub.intent) {
+            intentReply(packet, b[uiReplyOffset.status])
         }
-        var expected = b[0] === cmd.updatePage ? page : 0
-        if (b.length !== 2 || b[1] !== expected) {
-            if (b[0] === cmd.updateBegin && b[1] === updateBeginReplyCode.rejected) {
-                bridgeTxState = 2
-                confirmClear = false
-                finish("Another update is already active on the bridge. Watch it finish or discard it.", true)
-                return
-            }
-            finish("Bridge rejected the request. Reconnect and retry.", true)
-            return
-        }
-        if (b[0] === cmd.updateBegin) {
-            phase = "upload"
+        schedulePoll()
+    }
+    function pageReply(status) {
+        if (status !== uiStatusCode.ok && status !== uiStatusCode.duplicate) {
+            updateAwaitingSnapshot = false
             page = 0
+            uiPhase = uiPhaseCode.idle
+            finish("Bridge rejected the upload. Reconnect and retry.", true)
+            reopenSession()
+            return
+        }
+        ++page
+        if (page % uploadProgressPageInterval === 0) message = "Uploading page " + page + " / " + appPageCount
+        if (page < appPageCount) sendPage()
+        else nextPoll = 0
+    }
+    function intentReply(packet, status) {
+        nextPoll = 0
+        if (status !== uiStatusCode.ok && status !== uiStatusCode.queued && status !== uiStatusCode.ignored) {
+            failUiIntent(packet, status)
+            return
+        }
+        switch (packet[uiRequestOffset.intentKind]) {
+        case uiIntent.beginImage:
+            uiPhase = uiPhaseCode.upload
+            showUpdatePhase(uiPhaseCode.idle)
             sendPage()
-            return
-        }
-        if (b[0] === cmd.updatePage) {
-            ++page
-            if (page % uploadProgressPageInterval === 0) message = "Uploading page " + page + " / " + appPageCount
-            sendPage()
-            return
-        }
-        if (b[0] === cmd.updateArm) {
-            startTransfer(now)
-            return
-        }
-        if (b[0] === cmd.enterRecovery) {
-            phase = "waiting"
-            retryAfter = now + updateRestartBackoffMs
-            message = "Waiting for the LCM to restart…"
-            nextPoll = now + resumePollIntervalMs
-            return
-        }
-        if (b[0] === cmd.updateReset) {
-            clearBridgeState()
-            updateState = 0
-            pagesSent = 0
-            confirmedVersion = 0
-            watchingExisting = false
+            break
+        case uiIntent.resetUpdate:
+            uiPhase = uiPhaseCode.idle
             finish("Update discarded.", false)
-            return
+            break
+        case uiIntent.settings:
+            if (settingsQueued) {
+                var next = settingsQueued
+                settingsQueued = null
+                settingsIntent(next[0], next[1], next[2])
+            }
+            break
         }
     }
 
@@ -1146,18 +1124,16 @@ Rectangle {
     Connections {
         target: VescIf
         function onPortConnectedChanged() {
+            var wasBusy = root.busy
             root.connected = VescIf.isPortConnected()
             root.lcmSeen = false
             root.resetLink()
             root.writeConfirmed = false
             root.lastCommit = ""
-            root.clearBridgeState()
-            root.updateState = 0
-            root.pagesSent = 0
-            root.confirmedVersion = 0
-            root.watchingExisting = false
             root.confirming = false
-            root.finish(root.busy ? "Connection changed. Reconnect to check the bridge." : "", root.busy)
+            root.message = wasBusy ? "Connection changed. Reconnect to check the bridge." : ""
+            root.failed = wasBusy
+            root.nextPoll = 0
             root.schedulePoll()
         }
     }
@@ -1169,8 +1145,6 @@ Rectangle {
         var now = Date.now()
         var wait = root.pending ? Math.min(root.pendingPollMaxMs, Math.max(root.pendingPollMinMs, root.sentAt + root.requestTimeoutMs - now))
                                 : Math.max(0, root.nextPoll - now)
-        if (root.busy) wait = Math.min(wait, Math.max(0, root.deadline - now))
-        if (root.settingsBusy) wait = Math.min(wait, Math.max(0, root.settingsDeadline - now))
         if (!root.pending && root.live && root.lastApp > 0)
             wait = Math.min(wait, Math.max(0, root.lastApp + root.liveFrameMaxAgeMs - now))
         if (!root.pending && !root.lcmSeen && root.bridgeReady && root.listeningSince > 0
@@ -2218,7 +2192,7 @@ Rectangle {
     readonly property color peach: "#ffad7e"
     readonly property color good: dark ? "#75e5c1" : "#087353"
     readonly property color warning: dark ? "#ffb08c" : "#a33411"
-    readonly property bool transferring: phase === "upload" || (phase === "waiting" && updateState === updateStateCode.sending)
+    readonly property bool transferring: phase === "upload" || phase === "sending"
     readonly property int progressPages: phase === "upload" ? page : pagesSent
     readonly property int margin: width < 360 ? 16 : 20
 
@@ -2411,7 +2385,7 @@ Rectangle {
         Overlay.modal: Rectangle { color: root.dark ? "#99090812" : "#55151322" }
         onClosed: {
             if (!root.demoMode && !root.settingsPreviewCommitted
-                    && (root.settingsPreviewActive || root.settingsPendingKind === sp.previewKind)) {
+                    && root.settingsPreviewActive) {
                 root.queueSettingsOp("clearPreview", 0)
             }
         }
@@ -2866,8 +2840,8 @@ Rectangle {
                                 font.weight: Font.DemiBold
                                 text: root.demoMode ? "Demo mode"
                                       : !root.connected ? "Disconnected"
-                                      : root.phase === "reset" ? "Discarding update"
-                                      : root.busy && root.phase !== "ready" ? "Updating LCM"
+                                      : root.phase === "ready" ? "Firmware ready"
+                                      : root.busy ? "Updating LCM"
                                       : root.linkState
                             }
                         }
@@ -2882,7 +2856,7 @@ Rectangle {
                     }
                     Action {
                         objectName: "demoToggle"
-                        visible: root.demoMode || (!root.busy && !root.confirming && root.bridgeTxState < 2)
+                        visible: root.demoMode || (!root.busy && !root.confirming && root.bridgeTxState < root.updateStateCode.armed)
                         enabled: root.demoMode || !root.settingsBusy
                         text: root.demoMode ? "Exit demo" : "Demo"
                         onClicked: root.demoMode ? root.exitDemo() : root.enterDemo()
@@ -2944,7 +2918,7 @@ Rectangle {
                 Copy {
                     objectName: "selectionStatus"
                     Layout.fillWidth: true
-                    visible: !root.demoMode && !root.busy && root.bridgeTxState < 2
+                    visible: !root.demoMode && !root.busy && root.bridgeTxState < root.updateStateCode.armed
                              && !(root.writeConfirmed && root.hasSelection && !root.confirming)
                              && (root.confirming || !!root.fileError || !!root.image || root.writeConfirmed)
                     color: root.fileError ? root.warning : root.writeConfirmed ? root.good : root.secondary
@@ -2957,13 +2931,13 @@ Rectangle {
                 RowLayout {
                     id: recoveryRow
                     readonly property bool isReady: root.phase === "ready"
-                    visible: !root.demoMode && (isReady || (!root.busy && root.bridgeTxState >= 2))
+                    visible: !root.demoMode && root.canDiscard
                     Layout.fillWidth: true
                     spacing: 8
                     Action {
                         objectName: recoveryRow.isReady ? "enterRecovery" : "watchBridge"
                         Layout.fillWidth: true
-                        visible: !root.confirmClear
+                        visible: !root.confirmClear && (recoveryRow.isReady || !root.busy)
                         primary: true
                         text: recoveryRow.isReady ? "Restart LCM" : "Watch update"
                         symbol: recoveryRow.isReady ? "" : "pulse"
@@ -2983,13 +2957,14 @@ Rectangle {
                         text: "Cancel"
                         onClicked: {
                             root.confirmClear = false
-                            root.message = recoveryRow.isReady ? "Firmware ready. Restart the LCM to install it." : ""
+                            root.message = ""
                             root.failed = false
+                            root.messageStale = true
                         }
                     }
                 }
                 RowLayout {
-                    visible: !root.demoMode && !root.busy && root.bridgeTxState < 2
+                    visible: !root.demoMode && !root.busy && root.bridgeTxState < root.updateStateCode.armed
                     Layout.fillWidth: true
                     spacing: 8
                     Action {
@@ -3038,7 +3013,8 @@ Rectangle {
                 }
                 ColumnLayout {
                     objectName: "settingsPanel"
-                    visible: root.demoMode || (!root.busy && !root.confirming && root.bridgeTxState < 2
+                    visible: root.demoMode || (!root.busy && !root.confirming
+                        && root.bridgeTxState < root.updateStateCode.armed
                              && !root.showInstallHint)
                     Layout.fillWidth: true
                     spacing: 0
@@ -3109,14 +3085,14 @@ Rectangle {
                                     objectName: "toggleLights"
                                     text: "Lights"
                                     on: root.settingsHeadlightsOn
-                                    onClicked: root.settingsWrite(5, on ? 0 : 1)
+                                    onClicked: root.settingsWrite(root.settingsOpCode.setLights, on ? 0 : 1)
                                 }
                                 Rectangle { implicitWidth: 1; implicitHeight: 24; color: root.line }
                                 SwitchRow {
                                     objectName: "toggleSound"
                                     text: "Sound"
                                     on: root.settingsSoundOn
-                                    onClicked: root.settingsWrite(6, on ? 0 : 1)
+                                    onClicked: root.settingsWrite(root.settingsOpCode.setSound, on ? 0 : 1)
                                 }
                             }
                             Rule {}
@@ -3124,7 +3100,7 @@ Rectangle {
                                 title: "Brightness"
                                 options: root.brightnessLevels
                                 current: root.displayHeadlightPct
-                                operation: 1
+                                operation: root.settingsOpCode.setBrightness
                             }
                             Rule {}
                             NavRow {
@@ -3160,14 +3136,14 @@ Rectangle {
                                 options: root.dutyStops
                                 current: root.displayDutyPct
                                 active: root.settingsDutyAlertsOn
-                                operation: 3
+                                operation: root.settingsOpCode.setDutyAlarm
                             }
                             Rule {}
                             SwitchRow {
                                 objectName: "toggleIdle"
                                 text: "Idle shutoff"
                                 on: root.settingsIdleOn
-                                onClicked: root.settingsWrite(4, on ? 0 : 1)
+                                onClicked: root.settingsWrite(root.settingsOpCode.setIdleTimeout, on ? 0 : 1)
                             }
                         }
                     }

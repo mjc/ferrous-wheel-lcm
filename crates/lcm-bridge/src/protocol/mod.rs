@@ -1,5 +1,11 @@
 //! Wire protocol types, BLE command parser, reply encoder, and UART recovery codec.
 
+mod ui;
+
+pub use ui::UiCommand;
+#[cfg(test)]
+use ui::encode_snapshot as encode_ui_snapshot;
+
 use lcm_protocol::settings::SettingsAction;
 use vesc_protocol::{LeReader, wire_enum};
 use vescpkg_rs::UartError;
@@ -7,10 +13,13 @@ use vescpkg_rs::UartError;
 use crate::state::{
     BridgeState, HelloSnapshot, SettingsPollSnapshot, StatusSnapshot, UpdateSnapshot,
 };
+#[cfg(test)]
+use crate::state::{SessionToken, SettingsIntent, SettingsIntentKind, UiSnapshot};
 pub use lcm_protocol::bridge::{
     CMD_HELLO, CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET,
-    CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED, CMD_UPDATE_ENTER_OTA,
-    CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, UPDATE_STATUS_REPLY_LEN,
+    CMD_STATUS, CMD_UI_SESSION, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED,
+    CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS,
+    UPDATE_STATUS_REPLY_LEN,
 };
 
 /// Maximum age in milliseconds for a captured frame to count as live on initial connect.
@@ -32,7 +41,27 @@ const STATUS_HEADER_LEN: usize = 15;
 const UPDATE_STATUS_LEN: usize = UPDATE_STATUS_REPLY_LEN;
 const EMBEDDED_INFO_LEN: usize = 6;
 const EMBEDDED_ACTION_ARM: u8 = 0x01;
-
+const UI_PREFIX_LEN: usize = 5;
+const UI_INTENT_ACK_LEN: usize = UI_PREFIX_LEN + 1;
+const UI_POLL_REPLY_LEN: usize = 37;
+const UI_OPEN: u8 = 0;
+const UI_POLL: u8 = 1;
+const UI_PAGE: u8 = 2;
+const UI_INTENT: u8 = 3;
+const UI_BEGIN_IMAGE: u8 = 0;
+const UI_ARM_EMBEDDED: u8 = 1;
+const UI_RETRY_RECOVERY: u8 = 2;
+const UI_RESET_UPDATE: u8 = 3;
+const UI_SETTINGS: u8 = 4;
+const UI_CANCEL_SETTINGS: u8 = 5;
+const UI_STATUS_OK: u8 = 0;
+const UI_STATUS_STALE: u8 = 1;
+const UI_STATUS_BUSY: u8 = 2;
+const UI_STATUS_INVALID: u8 = 3;
+const UI_STATUS_STATE: u8 = 4;
+const UI_STATUS_DUPLICATE: u8 = 5;
+const UI_STATUS_QUEUED: u8 = 6;
+const UI_STATUS_IGNORED: u8 = 7;
 pub const PRESENCE_ABSENT: u8 = 0;
 pub const PRESENCE_PRESENT: u8 = 1;
 pub const UPDATE_BEGIN_STARTED: u8 = 0;
@@ -204,6 +233,7 @@ pub enum Command<'a> {
     Hello { auto_read_settings: bool },
     Update(UpdateCommand<'a>),
     Settings(SettingsCommand),
+    Ui(UiCommand<'a>),
 }
 
 impl<'a> Command<'a> {
@@ -281,6 +311,7 @@ impl<'a> Command<'a> {
             CMD_SETTINGS_CANCEL => reader
                 .is_empty()
                 .then_some(Self::Settings(SettingsCommand::Cancel)),
+            CMD_UI_SESSION => ui::parse_command(&mut reader).map(Self::Ui),
             _ => None,
         }
     }
@@ -509,6 +540,7 @@ pub fn handle_command(state: &mut BridgeState, packet: &[u8], reply: &mut [u8]) 
         }
         Command::Update(command) => handle_update_command(state, command, reply),
         Command::Settings(command) => handle_settings_command(state, command, reply),
+        Command::Ui(command) => ui::handle_command(state, command, reply),
     }
 }
 

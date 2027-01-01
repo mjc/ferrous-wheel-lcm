@@ -5,10 +5,13 @@ mod settings_session;
 mod tests;
 mod update_session;
 
+pub use crate::ui_session::{
+    OpenResult, PageDecision, SessionError, SessionToken, SettingsIntent, SettingsIntentKind,
+    SettingsRequest, UiSession, UiUpdatePhase,
+};
 use lcm_protocol::settings::{self, SettingsAction};
 use lcm_protocol::update::Message as UpdateMessage;
 
-#[cfg(test)]
 pub use self::settings_session::SettingsPhase;
 pub use self::settings_session::SettingsPollSnapshot;
 use self::settings_session::SettingsSession;
@@ -94,6 +97,47 @@ pub struct UpdateSnapshot {
     pub(crate) confirm_version: u32,
 }
 
+impl UpdateSnapshot {
+    fn for_ui_session(mut self, phase: UiUpdatePhase) -> Self {
+        if phase == UiUpdatePhase::Idle && matches!(self.state, OtaState::Done | OtaState::Error) {
+            self.state = OtaState::Idle;
+            self.pages_sent = 0;
+        }
+        self
+    }
+}
+
+/// Compact state returned to the current QML UI session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiSnapshot<'a> {
+    pub(crate) update_phase: UiUpdatePhase,
+    pub(crate) update: UpdateSnapshot,
+    pub(crate) target_version: u32,
+    pub(crate) upload_page: u8,
+    pub(crate) flags: UiSnapshotFlags,
+    pub(crate) settings_current: Option<SettingsIntent>,
+    pub(crate) settings: SettingsPollSnapshot<'a>,
+    pub(crate) uart_status: UartStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiSnapshotFlags(u8);
+
+impl UiSnapshotFlags {
+    const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn from_bits_for_test(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
 /// Read-only snapshot of bridge status counters and latest captured frame for `CMD_STATUS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusSnapshot<'a> {
@@ -126,6 +170,7 @@ pub struct BridgeState {
     capture: CapturedFrame,
     update: UpdateSession,
     settings: SettingsSession,
+    ui: UiSession,
 }
 
 const _: () = assert!(core::mem::size_of::<BridgeState>() <= 20_480);
@@ -152,6 +197,7 @@ impl BridgeState {
             capture: CapturedFrame::init_in_place(),
             update: UpdateSession::init_in_place(),
             settings: SettingsSession::init_in_place(),
+            ui: UiSession::new(),
         })
     }
 
@@ -169,6 +215,7 @@ impl BridgeState {
             capture: CapturedFrame::new(),
             update: UpdateSession::new(),
             settings: SettingsSession::new(),
+            ui: UiSession::new(),
         }
     }
 
@@ -202,7 +249,18 @@ impl BridgeState {
                 let _ = self.settings.handle_response(response);
                 TxAction::ReplySelectiveValues
             }
-            DecodedPayload::Update(event) => self.update.handle_rx_event(event, ota_reply),
+            DecodedPayload::Update(event) => {
+                let was_sending = self.update.state() == OtaState::Sending;
+                let action = self.update.handle_rx_event(event, ota_reply);
+                if !was_sending && self.update.state() == OtaState::Sending {
+                    self.settings.invalidate_cache();
+                    self.ui.invalidate_settings();
+                } else if !self.settings.is_in_flight() {
+                    // The loader is running, so the app must be read again.
+                    self.ui.invalidate_settings();
+                }
+                action
+            }
             DecodedPayload::ImuPoll | DecodedPayload::Other => TxAction::None,
         }
     }
@@ -335,6 +393,149 @@ impl BridgeState {
         self.settings.cancel();
     }
 
+    pub(crate) fn ui_open(&mut self) -> OpenResult {
+        let result = self
+            .ui
+            .open(self.update.state(), self.settings.is_in_flight());
+        if result.effects.cancel_settings {
+            self.settings.cancel();
+        }
+        if result.effects.reset_update {
+            self.update.reset();
+        }
+        result
+    }
+
+    pub(crate) fn ui_snapshot(&mut self, token: SessionToken) -> Option<UiSnapshot<'_>> {
+        if !self.ui.touch(token) {
+            return None;
+        }
+        Some(UiSnapshot {
+            update_phase: self.ui.update_phase(),
+            update: self
+                .update_snapshot()
+                .for_ui_session(self.ui.update_phase()),
+            target_version: self.ui.target_version(),
+            upload_page: self.ui.upload_page(),
+            flags: UiSnapshotFlags::from_bits(
+                u8::from(self.is_app_live())
+                    | (u8::from(self.ui.watching_existing()) << 1)
+                    | (u8::from(self.ui.settings_attempted()) << 2)
+                    | (u8::from(self.ui.preview_unsupported()) << 3)
+                    | (u8::from(self.ui.settings_loaded()) << 4)
+                    // The upper three bits were reserved; legacy clients mask the lower five.
+                    | (self.ui.update_error().id() << 5),
+            ),
+            settings_current: self.ui.settings_current(),
+            settings: self.settings_snapshot(),
+            uart_status: self.uart_status,
+        })
+    }
+
+    pub(crate) fn ui_begin_image(
+        &mut self,
+        token: SessionToken,
+        version: u32,
+        crc16: u16,
+    ) -> Result<(), SessionError> {
+        let update_busy = self.is_update_busy();
+        let settings_busy = self.is_settings_in_flight();
+        self.ui
+            .begin_image(token, version, crc16, update_busy, settings_busy)?;
+        self.update.begin();
+        Ok(())
+    }
+
+    pub(crate) fn ui_accept_page(
+        &mut self,
+        token: SessionToken,
+        page: u8,
+        bytes: &[u8; lcm_protocol::PAGE_SIZE],
+    ) -> Result<PageDecision, SessionError> {
+        let decision = self.ui.accept_page(token, page)?;
+        if decision == PageDecision::Duplicate {
+            self.update.touch_loading();
+            return Ok(decision);
+        }
+        let page_index =
+            lcm_protocol::update::PageIndex::try_new(page).ok_or(SessionError::PageOutOfRange)?;
+        if self.update.write_page(page_index, bytes) != PageStatus::Accepted(page_index) {
+            let _ = self.ui.fail_upload(token);
+            self.update.reset();
+            return Err(SessionError::NotUploading);
+        }
+        if let PageDecision::Complete { crc16 } = decision {
+            let armed = self.update.arm(crc16).is_ok();
+            self.ui.image_armed(token, armed)?;
+            if !armed {
+                self.update.reset();
+                return Err(SessionError::InvalidImage);
+            }
+        }
+        Ok(decision)
+    }
+
+    pub(crate) fn ui_arm_embedded(&mut self, token: SessionToken) -> Result<(), SessionError> {
+        if self.is_update_busy() || self.is_settings_in_flight() {
+            return Err(SessionError::Busy);
+        }
+        self.ui
+            .touch(token)
+            .then_some(())
+            .ok_or(SessionError::StaleToken)?;
+        let app = crate::embedded::EMBEDDED_APP.ok_or(SessionError::InvalidImage)?;
+        self.ui
+            .embedded_armed(token, app.version.get(), false, false)?;
+        if self.update.arm_fallback(app.bytes, app.crc16).is_err() {
+            let _ = self.ui.reset_update(token);
+            self.update.reset();
+            return Err(SessionError::InvalidImage);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ui_retry_recovery(&mut self, token: SessionToken) -> Result<(), SessionError> {
+        self.ui.retry_recovery(token)
+    }
+
+    pub(crate) fn ui_reset_update(&mut self, token: SessionToken) -> Result<(), SessionError> {
+        self.ui.reset_update(token)?;
+        self.update.reset();
+        Ok(())
+    }
+
+    pub(crate) fn ui_queue_settings(
+        &mut self,
+        token: SessionToken,
+        intent: SettingsIntent,
+    ) -> Result<SettingsRequest, SessionError> {
+        if !self.ui.touch(token) {
+            return Err(SessionError::StaleToken);
+        }
+        if self.is_update_busy() {
+            return Err(SessionError::Busy);
+        }
+        if intent.kind != SettingsIntentKind::Read && !self.ui.settings_loaded() {
+            return Err(SessionError::NotRead);
+        }
+        if settings_action(intent).is_none() {
+            return Err(SessionError::InvalidIntent);
+        }
+        let bridge_busy = self.settings.is_in_flight();
+        let request = self.ui.queue_settings(token, intent, bridge_busy)?;
+        if let SettingsRequest::Start(intent) = request {
+            let action = settings_action(intent).ok_or(SessionError::InvalidIntent)?;
+            self.settings.queue(action);
+        }
+        Ok(request)
+    }
+
+    pub(crate) fn ui_cancel_settings(&mut self, token: SessionToken) -> Result<(), SessionError> {
+        self.ui.cancel_settings(token)?;
+        self.settings.cancel();
+        Ok(())
+    }
+
     pub(crate) fn record_settings_sent(&mut self, seq: u8, written: u16) {
         self.record_tx_bytes(written);
         self.settings.record_tx_sent(seq, written);
@@ -342,6 +543,51 @@ impl BridgeState {
 
     pub(crate) fn tick_settings(&mut self) {
         self.settings.tick();
+    }
+
+    pub(crate) fn tick_ui(&mut self, elapsed_ms: u16) {
+        self.update.tick_loading(elapsed_ms);
+        let update = self.update.snapshot();
+        let effects = self.ui.advance(
+            elapsed_ms,
+            update.state,
+            update.pages_sent,
+            update.confirm_version,
+        );
+        if effects.cancel_settings {
+            self.settings.cancel();
+        }
+        if effects.reset_update {
+            self.update.reset();
+        }
+        if effects.enter_ota {
+            let _ = self.update.queue_enter_ota();
+        }
+
+        if let Some(current) = self.ui.settings_current() {
+            let phase = self.settings.poll_snapshot().phase;
+            if matches!(
+                phase,
+                SettingsPhase::Done | SettingsPhase::Timeout | SettingsPhase::Unsupported
+            ) {
+                let settings = self.settings.poll_snapshot();
+                if phase == SettingsPhase::Done && settings.has_snapshot {
+                    self.ui.set_settings_loaded(true);
+                } else if phase != SettingsPhase::Done || !settings.has_snapshot {
+                    self.ui.set_settings_loaded(false);
+                }
+                let preview_unsupported = current.kind == SettingsIntentKind::Preview
+                    || current.kind == SettingsIntentKind::ClearPreview;
+                let preview_unsupported = preview_unsupported
+                    && (phase == SettingsPhase::Unsupported
+                        || settings.status == lcm_protocol::settings::SettingsStatus::InvalidValue);
+                if let Some(next) = self.ui.settings_finished(preview_unsupported)
+                    && let Some(action) = settings_action(next)
+                {
+                    self.settings.queue(action);
+                }
+            }
+        }
     }
 
     pub(crate) fn advance_rx_age_ms(&mut self, elapsed_ms: u16) {
@@ -381,6 +627,16 @@ impl BridgeState {
             frame_kind: self.last_frame_kind,
             ota_state: self.update.state(),
         }
+    }
+}
+
+fn settings_action(intent: SettingsIntent) -> Option<SettingsAction> {
+    match intent.kind {
+        SettingsIntentKind::Read => Some(SettingsAction::Get),
+        SettingsIntentKind::Preview
+        | SettingsIntentKind::ClearPreview
+        | SettingsIntentKind::Commit => SettingsAction::from_raw(intent.op, intent.value)
+            .filter(|action| *action != SettingsAction::Get),
     }
 }
 

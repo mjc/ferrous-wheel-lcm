@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui_session::UiUpdateError;
 use vescpkg_rs::pin_init::PtrPinWith;
 
 fn short_frame(payload: u8) -> [u8; 6] {
@@ -25,11 +26,154 @@ fn feed(state: &mut BridgeState, bytes: &[u8], tx: &mut [u8; MAX_TX_CHUNK]) {
 }
 
 #[test]
+fn loader_traffic_invalidates_idle_ui_settings() {
+    let mut state = BridgeState::new();
+    let token = state.ui.open(OtaState::Idle, false).token;
+    let read = SettingsIntent::new(SettingsIntentKind::Read, 0, 0);
+    assert!(state.ui.queue_settings(token, read, false).is_ok());
+    state.ui.settings_finished(false);
+    state.ui.set_settings_loaded(true);
+    let mut request = [0_u8; lcm_protocol::update::REQUEST_LEN];
+    request[1] = 11;
+    request[2..7].copy_from_slice(&lcm_protocol::update::FRAME_PREFIX);
+    request[8] = 7;
+    request[9..13].copy_from_slice(&5_u32.to_le_bytes());
+    assert!(vesc_protocol::seal_short_frame(&mut request));
+    feed(&mut state, &request, &mut [0; MAX_TX_CHUNK]);
+    assert!(!state.ui.settings_loaded());
+    assert!(!state.ui.settings_attempted());
+}
+
+#[test]
+fn ui_snapshot_encodes_rust_update_error_in_reserved_poll_flag_bits() {
+    let mut state = BridgeState::new();
+    let token = state.ui.open(OtaState::Idle, false).token;
+    assert!(state.ui.embedded_armed(token, 9, false, false).is_ok());
+    state
+        .ui
+        .advance(1, OtaState::Done, lcm_protocol::update::APP_PAGES_U8 - 1, 9);
+
+    let Some(snapshot) = state.ui_snapshot(token) else {
+        panic!("active UI session must return a snapshot");
+    };
+    assert_eq!(
+        (snapshot.flags.bits() & 0xe0) >> 5,
+        UiUpdateError::VersionMismatch.id()
+    );
+}
+
+#[test]
+fn idle_ui_session_hides_previous_terminal_update_state() {
+    for state in [OtaState::Done, OtaState::Error] {
+        let update = UpdateSnapshot {
+            state,
+            pages_sent: 112,
+            req_page: 0,
+            req_version: 2,
+            confirm_version: 2,
+        };
+        let idle = update.for_ui_session(UiUpdatePhase::Idle);
+        assert_eq!(idle.state, OtaState::Idle);
+        assert_eq!(idle.pages_sent, 0);
+        assert_eq!(update.for_ui_session(UiUpdatePhase::Error), update);
+    }
+    let active = UpdateSnapshot {
+        state: OtaState::Sending,
+        pages_sent: 42,
+        req_page: 42,
+        req_version: 2,
+        confirm_version: 0,
+    };
+    assert_eq!(active.for_ui_session(UiUpdatePhase::Idle), active);
+}
+
+#[test]
 fn init_in_place_matches_new() {
     let pinned = std::boxed::Box::pin_with(BridgeState::init_in_place()).unwrap();
     let fresh = BridgeState::new();
     assert_eq!(pinned.status_snapshot(), fresh.status_snapshot());
     assert_eq!(pinned.update_snapshot(), fresh.update_snapshot());
+}
+
+#[test]
+fn loading_timeout_is_refreshed_by_an_accepted_page() {
+    let mut state = BridgeState::new();
+    state.update_begin();
+    state.tick_ui(60_000);
+
+    let page = lcm_protocol::update::PageIndex::try_new(0).unwrap();
+    assert_eq!(
+        state.update_write_page(page, &[0x5a; lcm_protocol::PAGE_SIZE]),
+        PageStatus::Accepted(page)
+    );
+    state.tick_ui(60_000);
+    assert_eq!(state.update_snapshot().state, OtaState::Loading);
+    state.tick_ui(30_000);
+    assert_eq!(state.update_snapshot().state, OtaState::Idle);
+}
+
+#[test]
+fn ui_upload_expiry_is_reported_even_while_polls_renew_the_session() {
+    let mut state = BridgeState::new();
+    let token = state.ui_open().token;
+    state.ui_begin_image(token, 19, 0x9d37).unwrap();
+    assert_eq!(
+        state.ui_accept_page(token, 0, &[0x5a; lcm_protocol::PAGE_SIZE]),
+        Ok(PageDecision::Accepted)
+    );
+
+    for elapsed_seconds in 1..=90 {
+        state.tick_ui(1_000);
+        let snapshot = state
+            .ui_snapshot(token)
+            .expect("a poll renews the active UI session lease");
+        if elapsed_seconds < 90 {
+            assert_eq!(snapshot.update_phase, UiUpdatePhase::Uploading);
+        } else {
+            assert_eq!(snapshot.update_phase, UiUpdatePhase::Error);
+            assert_eq!(
+                (snapshot.flags.bits() & 0xe0) >> 5,
+                UiUpdateError::Interrupted.id()
+            );
+        }
+    }
+    assert_eq!(state.update_snapshot().state, OtaState::Idle);
+
+    state.ui_begin_image(token, 20, 0x2718).unwrap();
+    assert_eq!(
+        state.ui_snapshot(token).unwrap().update_phase,
+        UiUpdatePhase::Uploading
+    );
+}
+
+#[test]
+fn loading_timeout_stops_when_the_image_is_armed() {
+    let mut state = BridgeState::new();
+    let mut body = [0x5a_u8; 256];
+    body[..lcm_protocol::update::APP_MARKER_LEN].copy_from_slice(lcm_protocol::update::APP_MARKER);
+    let image = lcm_protocol::update::package_app(
+        lcm_protocol::update::ImageVersion::try_new(9).unwrap(),
+        &body,
+    )
+    .unwrap();
+    state.update_begin();
+    for page in 0..lcm_protocol::update::APP_PAGES_U8 {
+        let index = lcm_protocol::update::PageIndex::try_new(page).unwrap();
+        let start = usize::from(page) * lcm_protocol::PAGE_SIZE;
+        let page_bytes = <&[u8; lcm_protocol::PAGE_SIZE]>::try_from(
+            &image[start..start + lcm_protocol::PAGE_SIZE],
+        )
+        .unwrap();
+        assert_eq!(
+            state.update_write_page(index, page_bytes),
+            PageStatus::Accepted(index)
+        );
+    }
+    assert_eq!(state.update_arm(lcm_protocol::crc(&image)), Ok(()));
+
+    state.tick_ui(60_000);
+    state.tick_ui(30_000);
+    assert_eq!(state.update_snapshot().state, OtaState::Armed);
 }
 
 #[test]

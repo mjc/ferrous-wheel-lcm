@@ -137,6 +137,11 @@ impl SettingsSession {
         self.flight = Flight::Idle;
     }
 
+    pub(super) fn invalidate_cache(&mut self) {
+        self.cached = None;
+        self.cancel();
+    }
+
     #[expect(
         clippy::expect_used,
         reason = "the fixed output array is larger than REQUEST_FRAME_LEN"
