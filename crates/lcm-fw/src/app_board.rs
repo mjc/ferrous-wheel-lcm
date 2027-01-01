@@ -129,7 +129,7 @@ pub fn run_app() -> ! {
     let mut uart = UartSession::<PollKind, Exchange>::new();
     #[cfg(feature = "imu-probe")]
     // A new sample can become due before the previous reply arrives.
-    let (mut probe_due, mut deadline) = (false, probe::IDLE);
+    let (mut pending, mut deadline) = (None, probe::IDLE);
     let mut now_ms: u8 = 0;
     let mut poll_div = Divider::<POLL_PERIOD_MS>::fire_first();
     let mut adc_div = Divider::<ADC_PERIOD_MS>::fire_first();
@@ -180,14 +180,14 @@ pub fn run_app() -> ! {
             }
 
             #[cfg(feature = "imu-probe")]
-            if app.headlights_due() {
-                probe_due = true;
+            if let Some(due) = app.ride_imu_due() {
+                pending = Some(due);
             }
             if poll_div.tick_when(uart.is_idle()) {
                 let request = app.next_exchange(&mut frame);
                 #[cfg(feature = "imu-probe")]
                 if matches!(request, Exchange::Poll(crate::app::PollRequest::Imu)) {
-                    probe_due = false;
+                    pending = None;
                 }
                 uart.begin(&mut port, request, now_ms);
             }
@@ -197,20 +197,23 @@ pub fn run_app() -> ! {
             // Let any due pixel transfer finish first. Reserve a 2 ms margin
             // beyond the 8 ms target. The first slow reply can still overrun.
             #[cfg(feature = "imu-probe")]
-            if action == AppAction::Continue
-                && probe_due
-                && deadline == probe::IDLE
-                && uart.is_idle()
-                && poll_div.spare_ticks() >= probe::MIN_SPARE
-                && app.probe_ride()
-            {
-                probe_due = false;
-                deadline = poll_div.spare_ticks() - probe::REPLY_MS;
-                uart.begin(
-                    &mut port,
-                    Exchange::Poll(crate::app::PollRequest::Imu),
-                    now_ms,
-                );
+            match pending {
+                Some(due)
+                    if action == AppAction::Continue
+                        && deadline == probe::IDLE
+                        && uart.is_idle()
+                        && poll_div.spare_ticks() >= probe::MIN_SPARE =>
+                {
+                    match due.qualify(&app) {
+                        Ok(sample) => {
+                            pending = None;
+                            deadline = poll_div.spare_ticks() - probe::REPLY_MS;
+                            sample.begin(&mut uart, &mut port, now_ms);
+                        }
+                        Err(due) => pending = Some(due),
+                    }
+                }
+                _ => {}
             }
         }
 

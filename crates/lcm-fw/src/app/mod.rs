@@ -7,6 +7,8 @@ mod eeprom_prefs;
 mod imu;
 mod lighting;
 mod remote;
+#[cfg(all(feature = "imu-probe", target_os = "none"))]
+mod ride_imu;
 mod telemetry;
 #[cfg(test)]
 mod tests;
@@ -330,23 +332,6 @@ impl App {
                 .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
             self.store.mark_dirty();
         }
-    }
-
-    #[cfg(all(feature = "imu-probe", target_os = "none"))]
-    pub(crate) const fn headlights_due(&self) -> bool {
-        // The IMU probe shares this divider before tick_1ms advances it.
-        const _: () = assert!(HEADLIGHT_PERIOD_MS == 20);
-        self.headlight_div.spare_ticks() == 0
-    }
-
-    #[cfg(all(feature = "imu-probe", target_os = "none"))]
-    pub(crate) fn probe_ride(&self) -> bool {
-        self.telemetry.is_fresh()
-            && self.store.prefs.enable_status_leds()
-            && self
-                .telemetry
-                .current_ref()
-                .is_some_and(|t| matches!(t.motion, Motion::Riding { .. }))
     }
 
     /// A queued settings reply takes this slot without advancing the poll schedule.

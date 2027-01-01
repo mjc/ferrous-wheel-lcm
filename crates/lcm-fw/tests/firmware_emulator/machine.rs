@@ -1654,14 +1654,12 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     if let Some(prev) = st.last_poll_ms.replace(st.sim_ms) {
                         st.poll_periods_ms.push(st.sim_ms - prev);
                     }
-                    let poll = st.refloat_polls + 1;
                     if st.ride.is_some() {
                         st.trace.refloat.push(st.sim_ms);
-                    }
-                    if st.ride.is_some() {
                         st.trace.primary.push(st.sim_ms);
                     }
                     st.refloat_polls += 1;
+                    let poll = st.refloat_polls;
                     if st.inject_enter_ota_at_poll == Some(st.refloat_polls) {
                         st.queue_rx_bytes(&ENTER_OTA_FRAME);
                     } else if !st
