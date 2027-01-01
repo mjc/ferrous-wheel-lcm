@@ -4,6 +4,21 @@ use crate::chip::FLASH_BASE;
 use crate::firmware::update::{test_app_image, test_bl_image, test_shim_image};
 use lcm_protocol::update::ImageVersion;
 
+fn reference_crc16_xmodem(bytes: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &byte in bytes {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
 #[test]
 fn default_build_uses_the_v0_0_2_manifest_id() {
     let cli = Cli::try_parse_from(["lcm-flash", "build"]).unwrap();
@@ -187,6 +202,20 @@ fn build_custom_app_and_update_bundle_are_offline_validated_and_never_overwrite(
         u32::from_le_bytes(manifest[20..24].try_into().unwrap()),
         lcm_protocol::update::APP_BASE + lcm_protocol::update::APP_CODE_OFFSET as u32 + 1
     );
+    let mut crc_input = Vec::with_capacity(
+        lcm_protocol::update::MANIFEST_FIELDS_LEN + lcm_protocol::update::APP_BODY_SIZE,
+    );
+    crc_input.extend_from_slice(&manifest[..lcm_protocol::update::MANIFEST_FIELDS_LEN]);
+    crc_input.extend_from_slice(&packaged[..lcm_protocol::update::APP_BODY_SIZE]);
+    let expected_crc = reference_crc16_xmodem(&crc_input);
+    let crc_offset = lcm_protocol::update::MANIFEST_CRC_OFFSET;
+    assert_eq!(
+        u16::from_be_bytes(manifest[crc_offset..crc_offset + 2].try_into().unwrap()),
+        expected_crc
+    );
+    assert!(manifest[lcm_protocol::update::MANIFEST_FIELDS_LEN..crc_offset]
+        .iter()
+        .all(|&byte| byte == 0xff));
     assert!(dispatch(build_args()?.command).is_err());
 
     let bundle_path = dir.path().join("first-install.bin");
