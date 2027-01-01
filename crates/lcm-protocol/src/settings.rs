@@ -159,18 +159,11 @@ pub enum SettingsAction {
     PreviewPersonalColor(u8),
 }
 
-const fn bool_from_raw(value: u8) -> Option<bool> {
-    match value {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    }
-}
-
 const fn bool_action(op: SettingsOp, value: u8) -> Option<SettingsAction> {
-    let Some(enabled) = bool_from_raw(value) else {
+    if value > 1 {
         return None;
-    };
+    }
+    let enabled = value != 0;
     match op {
         SettingsOp::SetIdleTimeout => Some(SettingsAction::SetIdleTimeout(enabled)),
         SettingsOp::SetLights => Some(SettingsAction::SetLights(enabled)),

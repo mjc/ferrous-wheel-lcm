@@ -10,6 +10,10 @@ use lcm_protocol::settings::{
     SettingsAction, SettingsRequest, SettingsSnapshot, SettingsStatus,
 };
 
+// Bind successful authorization to this app until the write finishes.
+// A later poll or button update cannot invalidate the checks mid-write.
+struct WriteGrant<'a>(&'a mut App);
+
 enum SettingsActionOutcome {
     Immediate(SettingsStatus),
     Saved(bool),
@@ -65,7 +69,7 @@ impl App {
         });
     }
 
-    fn settings_write_gate(&self) -> (u8, Option<SettingsStatus>) {
+    fn settings_write_gate(&self) -> (u8, Result<(), SettingsStatus>) {
         let fresh = self.telemetry.is_fresh();
         let mut flags = self.telemetry.fresh_input().settings_guard_flags();
         if fresh {
@@ -80,23 +84,23 @@ impl App {
         if !self.store.is_dirty() {
             flags |= GUARD_PREFS_SAVED;
         }
-        let denial = if !fresh {
-            Some(SettingsStatus::StaleTelemetry)
+        let permission = if !fresh {
+            Err(SettingsStatus::StaleTelemetry)
         } else if flags & settings::GUARD_LOCKED != 0 {
-            Some(SettingsStatus::Locked)
+            Err(SettingsStatus::Locked)
         } else if flags & settings::GUARD_FAULT_ACTIVE != 0 {
-            Some(SettingsStatus::FaultActive)
+            Err(SettingsStatus::FaultActive)
         } else if flags & settings::GUARD_STATIONARY == 0 {
-            Some(SettingsStatus::NotStationary)
+            Err(SettingsStatus::NotStationary)
         } else if flags & settings::GUARD_PADS_ACTIVE != 0 {
-            Some(SettingsStatus::PadsActive)
+            Err(SettingsStatus::PadsActive)
         } else if flags & settings::GUARD_MENU_ACTIVE != 0 {
-            Some(SettingsStatus::MenuActive)
+            Err(SettingsStatus::MenuActive)
         } else {
             flags |= GUARD_CAN_WRITE;
-            None
+            Ok(())
         };
-        (flags, denial)
+        (flags, permission)
     }
 
     fn settings_snapshot(&self, guard_flags: u8) -> SettingsSnapshot {
@@ -119,45 +123,46 @@ impl App {
         req: SettingsRequest,
         platform: &mut P,
     ) {
-        let (guard_flags, denial) = self.settings_write_gate();
-        let (status, guard_flags) = self
-            .apply_settings_action(req.action, denial, platform)
-            .finish(guard_flags);
+        let (guard_flags, permission) = self.settings_write_gate();
+        let permission = permission.map(|()| WriteGrant(self));
+        let outcome = if req.action == SettingsAction::Get {
+            SettingsActionOutcome::Immediate(SettingsStatus::Ok)
+        } else {
+            match permission {
+                Ok(grant) => grant.apply(req.action, platform),
+                Err(status) => {
+                    self.lighting.clear_previews();
+                    SettingsActionOutcome::Immediate(status)
+                }
+            }
+        };
+        let (status, guard_flags) = outcome.finish(guard_flags);
         self.pending_settings = Some(PendingSettings {
             seq: req.seq,
             status,
             guard_flags,
         });
     }
+}
 
+impl WriteGrant<'_> {
     #[inline(always)]
-    fn apply_settings_action<P: Platform>(
-        &mut self,
-        action: SettingsAction,
-        denial: Option<SettingsStatus>,
-        platform: &mut P,
-    ) -> SettingsActionOutcome {
-        if action == SettingsAction::Get {
-            return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
-        }
-        if let Some(status) = denial {
-            self.lighting.clear_previews();
-            return SettingsActionOutcome::Immediate(status);
-        }
+    fn apply<P: Platform>(self, action: SettingsAction, platform: &mut P) -> SettingsActionOutcome {
         use lcm_core::prefs::Preferences;
-        self.idle.pause_for_config();
-        let p = &mut self.store.prefs;
+        let app = self.0;
+        app.idle.pause_for_config();
+        let p = &mut app.store.prefs;
         let changed = match action {
             SettingsAction::Get => return SettingsActionOutcome::Immediate(SettingsStatus::Ok),
             SettingsAction::PreviewBarEffect(opt) => {
                 match opt.and_then(Effect::from_wire_id) {
-                    Some(effect) => self.lighting.set_preview_effect(Some(effect)),
-                    None => self.lighting.clear_previews(),
+                    Some(effect) => app.lighting.set_preview_effect(Some(effect)),
+                    None => app.lighting.clear_previews(),
                 }
                 return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
             }
             SettingsAction::PreviewPersonalColor(hue) => {
-                self.lighting.set_preview_hue(Some(hue));
+                app.lighting.set_preview_hue(Some(hue));
                 return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
             }
             SettingsAction::SetBrightness(raw) => {
@@ -165,7 +170,7 @@ impl App {
                     let pct = preset.percent();
                     let diff = p.headlight_preset != preset || p.headlight_brightness != pct;
                     p.apply_headlight_preset(preset);
-                    self.lighting.set_local_headlight(pct);
+                    app.lighting.set_local_headlight(pct);
                     diff
                 } else {
                     false
@@ -177,7 +182,7 @@ impl App {
                     let old_ride = p.animation(AnimSlot::Ride);
                     let old_flags = p.flags;
                     p.apply_bar_effect(effect);
-                    self.lighting.set_preview_effect(None);
+                    app.lighting.set_preview_effect(None);
                     p.animation(AnimSlot::Idle) != old_idle
                         || p.animation(AnimSlot::Ride) != old_ride
                         || p.flags != old_flags
@@ -197,7 +202,7 @@ impl App {
             SettingsAction::SetPersonalColor(hue) => {
                 let diff = p.personal_color_hue != hue;
                 p.personal_color_hue = hue;
-                self.lighting.set_preview_hue(None);
+                app.lighting.set_preview_hue(None);
                 diff
             }
             SettingsAction::SetIdleTimeout(on)
@@ -206,7 +211,7 @@ impl App {
                 let mask = match action {
                     SettingsAction::SetIdleTimeout(_) => Preferences::FLAG_IDLE_TIMEOUT,
                     SettingsAction::SetLights(_) => {
-                        self.lighting.trigger_toggle_flash(on);
+                        app.lighting.trigger_toggle_flash(on);
                         Preferences::FLAG_HEADLIGHTS | Preferences::FLAG_STATUS_LEDS
                     }
                     _ => Preferences::FLAG_BEEP,
@@ -217,9 +222,9 @@ impl App {
                 diff
             }
         };
-        if changed || self.store.is_dirty() {
-            self.store.mark_dirty();
+        if changed || app.store.is_dirty() {
+            app.store.mark_dirty();
         }
-        SettingsActionOutcome::Saved(self.store.flush_now(platform))
+        SettingsActionOutcome::Saved(app.store.flush_now(platform))
     }
 }
