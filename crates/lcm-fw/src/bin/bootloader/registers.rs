@@ -40,6 +40,21 @@ const PORT_D: PortConfig<GPIOD_BASE> = PortConfig::empty()
     .otype::<6>(OutputType::OpenDrain)
     .mode::<6>(PinMode::AlternateFunction);
 
+const fn byte_lane(value: u32, lane: u8) -> u8 {
+    let bytes = value.to_le_bytes();
+    #[expect(
+        clippy::panic,
+        reason = "the lane is checked when building the register table"
+    )]
+    match lane {
+        0 => bytes[0],
+        1 => bytes[1],
+        2 => bytes[2],
+        3 => bytes[3],
+        _ => panic!("invalid byte lane"),
+    }
+}
+
 /// Packed 3-byte GPIO read-modify-write operation `[meta, clear_byte, set_byte]`:
 /// - `meta[7:6]`: port index (`0=A, 1=B, 2=C, 3=D`) -> `GPIOA_BASE | ((meta & 0xc0) << 4)`
 /// - `meta[5:2]`: register offset (`0x00..=0x3c`, aligned to 4) -> `meta & 0x3c`
@@ -55,16 +70,8 @@ const fn gpio_rmw_op(port_idx: u8, reg_off: u32, lane: u8, update: RegisterUpdat
     };
     assert!(reg_off <= 0x3c && reg_off.is_multiple_of(4));
     assert!(lane < 4);
-    let clear_bytes = update.clear().to_le_bytes();
-    let set_bytes = update.set().to_le_bytes();
-    #[expect(clippy::panic, reason = "compile-time const table builder check")]
-    let (clear, set) = match lane {
-        0 => (clear_bytes[0], set_bytes[0]),
-        1 => (clear_bytes[1], set_bytes[1]),
-        2 => (clear_bytes[2], set_bytes[2]),
-        3 => (clear_bytes[3], set_bytes[3]),
-        _ => panic!("invalid byte lane"),
-    };
+    let clear = byte_lane(update.clear(), lane);
+    let set = byte_lane(update.set(), lane);
     assert!(clear != 0);
     let shift = u32::from_le_bytes([lane, 0, 0, 0]) << 3;
     let clear32 = u32::from_le_bytes([clear, 0, 0, 0]) << shift;
@@ -87,33 +94,43 @@ const fn rcc_rmw_op(reg_off: u32, lane: u8, clear32: u32, set32: u32) -> [u8; 3]
     assert!(reg_off <= 0xfc && reg_off.is_multiple_of(4));
     assert!(lane < 4);
     assert!(set32 & !clear32 == 0);
-    let clear_bytes = clear32.to_le_bytes();
-    let set_bytes = set32.to_le_bytes();
-    #[expect(clippy::panic, reason = "compile-time const table builder check")]
-    let (clear, set) = match lane {
-        0 => (clear_bytes[0], set_bytes[0]),
-        1 => (clear_bytes[1], set_bytes[1]),
-        2 => (clear_bytes[2], set_bytes[2]),
-        3 => (clear_bytes[3], set_bytes[3]),
-        _ => panic!("invalid byte lane"),
-    };
+    let clear = byte_lane(clear32, lane);
+    let set = byte_lane(set32, lane);
     assert!(clear != 0);
     [reg_off.to_le_bytes()[0] | lane, clear, set]
 }
 
 const REG_OPS_END: u8 = 0xff;
+const REG_OP_LEN: usize = 3;
+const RCC_OP_COUNT: usize = 6;
+const POST_GPIO_OP_COUNT: usize = 9;
 const RCC_OPS_START: usize = 0;
-const PRE_GPIO_START: usize = 6 * 3 + 1;
+const PRE_GPIO_START: usize = RCC_OP_COUNT * REG_OP_LEN + 1;
 const PRE_GPIO: &[[u8; 3]] = &[
     gpio_rmw_op(2, GPIO_PUPDR, 0, PORT_C.pupdr()),
     gpio_rmw_op(2, GPIO_PUPDR, 1, PORT_C.pupdr()),
     gpio_rmw_op(2, GPIO_MODER, 0, PORT_C.moder()),
     gpio_rmw_op(2, GPIO_MODER, 1, PORT_C.moder()),
 ];
-const POST_GPIO_START: usize = PRE_GPIO_START + PRE_GPIO.len() * 3 + 1;
-const REG_OPS_LEN: usize = POST_GPIO_START + 9 * 3 + 1;
+const POST_GPIO_START: usize = PRE_GPIO_START + PRE_GPIO.len() * REG_OP_LEN + 1;
+const REG_OPS_LEN: usize = POST_GPIO_START + POST_GPIO_OP_COUNT * REG_OP_LEN + 1;
+
+const fn append_ops(flat: &mut [u8; REG_OPS_LEN], mut out: usize, ops: &[[u8; 3]]) -> usize {
+    let mut i = 0;
+    while i < ops.len() {
+        let op = ops[i];
+        assert!(op[0] != REG_OPS_END);
+        flat[out] = op[0];
+        flat[out + 1] = op[1];
+        flat[out + 2] = op[2];
+        out += REG_OP_LEN;
+        i += 1;
+    }
+    out
+}
+
 const REG_OPS: [u8; REG_OPS_LEN] = {
-    let rcc_ops: [[u8; 3]; 6] = [
+    let rcc_ops: [[u8; 3]; RCC_OP_COUNT] = [
         rcc_rmw_op(
             rcc::FLASH_CLK_DIV,
             1,
@@ -131,7 +148,7 @@ const REG_OPS: [u8; REG_OPS_LEN] = {
         ),
         rcc_rmw_op(rcc::APB2ENR, 1, rcc::APB2ENR_USART1, rcc::APB2ENR_USART1),
     ];
-    let post_ops: [[u8; 3]; 9] = [
+    let post_ops: [[u8; 3]; POST_GPIO_OP_COUNT] = [
         gpio_rmw_op(0, GPIO_MODER, 0, PORT_A.moder()),
         gpio_rmw_op(1, GPIO_AFRL, 2, PORT_B.afrl()),
         gpio_rmw_op(1, GPIO_MODER, 1, PORT_B.moder()),
@@ -143,38 +160,13 @@ const REG_OPS: [u8; REG_OPS_LEN] = {
         gpio_rmw_op(3, GPIO_MODER, 1, PORT_D.moder()),
     ];
     let mut flat = [REG_OPS_END; REG_OPS_LEN];
-    let mut out = 0usize;
-    let mut i = 0usize;
-    while i < rcc_ops.len() {
-        assert!(rcc_ops[i][0] != REG_OPS_END);
-        flat[out] = rcc_ops[i][0];
-        flat[out + 1] = rcc_ops[i][1];
-        flat[out + 2] = rcc_ops[i][2];
-        out += 3;
-        i += 1;
-    }
+    let mut out = append_ops(&mut flat, 0, &rcc_ops);
     out += 1; // REG_OPS_END sentinel
     assert!(out == PRE_GPIO_START);
-    i = 0;
-    while i < PRE_GPIO.len() {
-        assert!(PRE_GPIO[i][0] != REG_OPS_END);
-        flat[out] = PRE_GPIO[i][0];
-        flat[out + 1] = PRE_GPIO[i][1];
-        flat[out + 2] = PRE_GPIO[i][2];
-        out += 3;
-        i += 1;
-    }
+    out = append_ops(&mut flat, out, PRE_GPIO);
     out += 1; // REG_OPS_END sentinel
     assert!(out == POST_GPIO_START);
-    i = 0;
-    while i < post_ops.len() {
-        assert!(post_ops[i][0] != REG_OPS_END);
-        flat[out] = post_ops[i][0];
-        flat[out + 1] = post_ops[i][1];
-        flat[out + 2] = post_ops[i][2];
-        out += 3;
-        i += 1;
-    }
+    out = append_ops(&mut flat, out, &post_ops);
     assert!(out + 1 == REG_OPS_LEN);
     flat
 };
@@ -192,7 +184,7 @@ const fn verify_reg_ops(ops: &[u8], start: usize, want_tag: u8, want_clear: u32,
             clear |= u32::from_le_bytes([c, 0, 0, 0]) << shift;
             set |= u32::from_le_bytes([s, 0, 0, 0]) << shift;
         }
-        i += 3;
+        i += REG_OP_LEN;
     }
     assert!(clear == want_clear && set == want_set);
 }
@@ -354,7 +346,7 @@ unsafe fn apply_ops(section: RegOpSection, base: u32, hi_shift: u32) {
             let m32 = u32::from(m);
             let c = u32::from(*ptr.add(1));
             let s = u32::from(*ptr.add(2));
-            ptr = ptr.add(3);
+            ptr = ptr.add(REG_OP_LEN);
             let addr = base | ((m32 & 0xc0) << hi_shift) | (m32 & 0x3c);
             let shift = (m32 & 3) << 3;
             mmio::write(addr, (mmio::read(addr) & !(c << shift)) | (s << shift));
