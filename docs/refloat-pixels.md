@@ -26,14 +26,16 @@ Send full-range RGB. The LCM applies status brightness and converts RGB to GRB. 
 
 ## Timing and fallback
 
-The first valid frame starts streaming. While streaming, the LCM can ask for the latest frame 22 and 44 ms after each 76 ms housekeeping slot. With the fast IMU probe enabled, the second read can start at 40 ms. Either read can wait for an in-flight IMU reply until the 44 ms cutoff. These extra requests use the same short Refloat poll. Their replies do not advance the battery, shutdown or telemetry counters.
+The first valid frame starts streaming. While streaming, the LCM can ask for the latest frame 22 and 44 ms after each 76 ms housekeeping slot. These extra requests use the same short Refloat poll. Their replies do not advance the battery, shutdown or telemetry counters.
 
-Omit the relay to return to local lighting. A missing or invalid pixel reply also ends streaming. If the sequence stops changing, the LCM returns to local lighting after 120 ms. A new sequence on a regular poll can restart it.
+While Refloat drives the bar, the LCM pauses the extra 50 Hz IMU requests used by Mercury. The regular orientation poll still runs every 16 slots (1.216 seconds). Headlights follow signed motor speed from normal telemetry. Reversing leaves the pixel order unchanged, so Refloat decides whether to mirror the animation.
 
-Run the linked ARM test with a simulated 30 Hz sender.
+Omit the relay to return to local lighting. A missing or invalid pixel reply also ends streaming. If the sequence stops changing, the LCM returns to local lighting after 120 ms. During a ride, Mercury can resume fast sampling as soon as the stream ends. A new sequence on a regular poll restarts streaming.
+
+Run the linked ARM test with a simulated 30 Hz sender and check the handoff to Mercury.
 
 ```sh
-cargo test -p lcm-fw --features emulator,pixel-stream --test firmware_emulator pixel_stream_30 -- --ignored --nocapture
+cargo test -p lcm-fw --features emulator,pixel-stream,mercury --test firmware_emulator pixel_stream_30 -- --ignored --nocapture
 ```
 
 See the [wire decoder](../crates/lcm-core/src/wire.rs), [frame lifetime](../crates/lcm-fw/src/app/lighting/stream.rs) and [simulated sender](../crates/lcm-fw/tests/firmware_emulator/display_tests.rs).

@@ -647,7 +647,12 @@ mod pixel_stream {
     use super::*;
 
     fn packet(seq: u8, pixels: [u8; 30]) -> Vec<u8> {
+        packet_at_speed(seq, pixels, 0)
+    }
+
+    fn packet_at_speed(seq: u8, pixels: [u8; 30], erpm: i16) -> Vec<u8> {
         let mut body = Vec::from(&riding_frame(35)[2..14]);
+        body[6..8].copy_from_slice(&erpm.to_be_bytes());
         body.extend([100, 100, 100, b'R', b'G', b'B', 1, seq]);
         body.extend(pixels);
         seal(&body)
@@ -666,6 +671,32 @@ mod pixel_stream {
                 app.tick_1ms(p, Some(crate::uart::UartIdle::simulated())),
                 AppAction::Continue
             );
+        }
+    }
+
+    #[test]
+    fn reversing_with_a_live_stream_swaps_lights_and_preserves_pixel_order() {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+        app.store.prefs.headlight_brightness = Percent::try_new(4).unwrap();
+        let rgb = core::array::from_fn(|i| (i + 1) as u8);
+        for (seq, (erpm, after_40ms, after_80ms)) in (0u8..).zip([
+            (101_i16, 4, 4),
+            (-100, 4, 4),
+            (-101, 0, -4),
+            (0, -4, -4),
+            (100, -4, -4),
+            (101, 0, 4),
+        ]) {
+            let request = app.next_poll_request();
+            let frame = packet_at_speed(seq, rgb, erpm);
+            app.observe_frame(request.kind(), Some(&frame), &mut p);
+            for expected in [after_40ms, after_80ms] {
+                render(&mut app, &mut p, 40);
+                assert_eq!(p.lights.signed_percent(), expected, "at {erpm} ERPM");
+                assert_eq!(p.pixels.as_flattened(), rgb);
+            }
         }
     }
 

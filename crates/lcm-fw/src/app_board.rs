@@ -120,8 +120,6 @@ pub fn run_app() -> ! {
     #[cfg(feature = "imu-probe")]
     // A new sample can become due before the previous reply arrives.
     let (mut pending, mut probe) = (None, Probe::Idle);
-    #[cfg(all(feature = "pixel-stream", feature = "imu-probe"))]
-    let mut pixels_due = false;
     let mut now_ms: u8 = 0;
     let mut poll_div = Divider::<POLL_PERIOD_MS>::fire_first();
     let mut adc_div = Divider::<ADC_PERIOD_MS>::fire_first();
@@ -178,37 +176,19 @@ pub fn run_app() -> ! {
 
             action = app.tick_1ms(&mut platform, uart.idle_window());
 
-            // After firing, the divider holds 75 ticks. Leave 32 ms for
-            // transmission and the RX timeout before the next primary poll.
+            // Pixel reads and fast IMU probes are mutually exclusive. Poll
+            // at +22 and +44 ms, leaving 32 ms before the next primary slot.
             #[cfg(feature = "pixel-stream")]
             {
                 const FIRST: u8 = POLL_PERIOD_MS - 1 - 22;
                 const LAST: u8 = POLL_PERIOD_MS - 1 - 44;
                 const _: () = assert!(LAST > crate::uart::RX_TIMEOUT_MS);
-                let spare = poll_div.spare_ticks();
-                #[cfg(not(feature = "imu-probe"))]
-                let due = matches!(spare, FIRST | LAST);
-                // Allow an IMU reply to finish. Start the second window four
-                // ticks early, and discard anything still pending after +44.
-                #[cfg(feature = "imu-probe")]
-                let due = {
-                    const SECOND: u8 = LAST + 4;
-                    const EXPIRED: u8 = LAST - 1;
-                    match spare {
-                        FIRST | SECOND => pixels_due = true,
-                        EXPIRED => pixels_due = false,
-                        _ => {}
-                    }
-                    pixels_due
-                };
-                if due && action == AppAction::Continue && uart.is_idle() {
-                    #[cfg(feature = "imu-probe")]
-                    {
-                        pixels_due = false;
-                    }
-                    if app.streaming() {
-                        uart.begin(&mut port, Exchange::Pixels, now_ms);
-                    }
+                if matches!(poll_div.spare_ticks(), FIRST | LAST)
+                    && action == AppAction::Continue
+                    && uart.is_idle()
+                    && app.streaming()
+                {
+                    uart.begin(&mut port, Exchange::Pixels, now_ms);
                 }
             }
 

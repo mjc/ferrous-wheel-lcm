@@ -27,6 +27,12 @@ impl App {
 
 impl Due {
     pub(crate) fn qualify(self, app: &App) -> Result<Ready<'_>, Self> {
+        // A primary reply can transfer the bar to Refloat while this
+        // request waits for the UART. Check before granting the sample.
+        #[cfg(feature = "pixel-stream")]
+        if app.streaming() {
+            return Err(self);
+        }
         // The display can retain the last riding sample after a missed poll.
         if app.telemetry.is_riding()
             && app.store.prefs.enable_status_leds()
