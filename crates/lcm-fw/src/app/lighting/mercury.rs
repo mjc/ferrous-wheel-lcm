@@ -1,6 +1,9 @@
 //! Ride bar driven by valid IMU replies. One pixel is 16 position units
 //! (four degrees). Positive roll moves toward higher LED indices.
 
+use core::num::NonZeroU8;
+
+use super::Span;
 use lcm_core::{Display, Percent, anim::BAR_PIXELS, imu::ImuSample};
 
 const _: () = assert!(super::super::HEADLIGHT_PERIOD_MS == 20);
@@ -17,18 +20,24 @@ pub(in crate::app) struct Mercury {
     visible: bool,
 }
 
-#[derive(Default)]
-enum Reminder {
-    #[default]
-    Waiting,
+pub(super) enum Reminder {
     Level(u8),
     Showing(u8),
 }
 
+impl Default for Reminder {
+    fn default() -> Self {
+        Self::Level(0)
+    }
+}
+
+// Zero remaining ticks encodes a missing sample without a separate tag.
+const _: () = assert!(core::mem::size_of::<Option<Pool>>() == 3);
+
 struct Pool {
     position: i8,
     target: i8,
-    age: u8,
+    remaining: NonZeroU8,
 }
 
 impl Pool {
@@ -54,9 +63,11 @@ impl Pool {
 }
 
 impl Mercury {
+    const FRESH: NonZeroU8 = NonZeroU8::new(4).unwrap();
+
     pub(in crate::app) fn clear(&mut self) {
         self.pool = None;
-        self.reminder = Reminder::Waiting;
+        self.reminder = Reminder::Level(0);
     }
 
     /// A regular IMU slot replaces a due probe. Only the guarded fast stream
@@ -76,12 +87,12 @@ impl Mercury {
         let target = if roll < 0 { -offset } else { offset };
         if let Some(pool) = &mut self.pool {
             pool.target = target;
-            pool.age = 0;
+            pool.remaining = Self::FRESH;
         } else {
             self.pool = Some(Pool {
                 position: target,
                 target,
-                age: 0,
+                remaining: Self::FRESH,
             });
         }
         // A real carve interrupts the gauge immediately, even between ticks.
@@ -90,7 +101,7 @@ impl Mercury {
             _ => 0,
         };
         if offset > tolerance {
-            self.reminder = Reminder::Waiting;
+            self.reminder = Reminder::Level(0);
         }
     }
 
@@ -101,48 +112,48 @@ impl Mercury {
         }
         self.ride_ticks = (self.ride_ticks + 1).min(RIDE_TICKS);
         let Some(pool) = &mut self.pool else { return };
-        pool.age += 1;
-        if pool.age >= 4 {
+        let Some(next) = NonZeroU8::new(pool.remaining.get() - 1) else {
             self.clear();
             return;
-        }
+        };
+        pool.remaining = next;
         pool.advance();
         if !self.visible || !battery_known {
-            self.reminder = Reminder::Waiting;
+            self.reminder = Reminder::Level(0);
             return;
         }
         self.reminder = match self.reminder {
             Reminder::Showing(1) => {
                 self.ride_ticks = 0;
-                Reminder::Waiting
+                Reminder::Level(0)
             }
             Reminder::Showing(left) => Reminder::Showing(left - 1),
-            _ if pool.target != 0 => Reminder::Waiting,
+            _ if pool.target != 0 => Reminder::Level(0),
             Reminder::Level(n) if n >= LEVEL_TICKS - 1 && self.ride_ticks == RIDE_TICKS => {
                 Reminder::Showing(DISPLAY_TICKS)
             }
             Reminder::Level(n) => Reminder::Level(n.saturating_add(1)),
-            Reminder::Waiting => Reminder::Level(1),
         };
     }
 
-    pub(super) fn begin_frame(&mut self) {
+    // Only a visible Mercury frame puts the reminder back. Overlays and
+    // a dark bar therefore restart the straight-riding interval.
+    pub(super) fn begin_frame(&mut self) -> Reminder {
         self.visible = false;
-    }
-
-    pub(super) fn end_frame(&mut self) {
-        if !self.visible {
-            self.reminder = Reminder::Waiting;
-        }
+        core::mem::take(&mut self.reminder)
     }
 
     pub(super) fn paint(
         &mut self,
+        reminder: Reminder,
         intensity: u8,
         charge: Option<Percent>,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        self.visible = intensity != 0;
+    ) -> Option<Span> {
+        if intensity != 0 {
+            self.visible = true;
+            self.reminder = reminder;
+        }
         if let Reminder::Showing(_) = self.reminder
             && let Some(soc) = charge
         {
@@ -151,8 +162,9 @@ impl Mercury {
             pool.paint(intensity, pixels);
         } else {
             // Uniform blue means no roll. Never draw an invented level sample.
-            pixels.fill([0, 0, intensity >> 3]);
+            return Span::solid([0, 0, intensity >> 3]);
         }
+        None
     }
 }
 

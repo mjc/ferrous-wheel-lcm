@@ -8,9 +8,10 @@ fn sample(deg: f32) -> ImuSample {
 
 fn render(m: &mut Mercury, brightness: u8, soc: Option<Percent>) -> [[u8; 3]; BAR_PIXELS] {
     let mut pixels = [[0; 3]; BAR_PIXELS];
-    m.begin_frame();
-    m.paint(brightness, soc, &mut pixels);
-    m.end_frame();
+    let reminder = m.begin_frame();
+    if let Some(span) = m.paint(reminder, brightness, soc, &mut pixels) {
+        span.paint(&mut pixels);
+    }
     pixels
 }
 
@@ -87,10 +88,9 @@ fn stop_pauses_the_clock_and_a_carve_or_overlay_restarts_qualification() {
     ride(&mut m, 3.5, 1);
     assert!(matches!(m.reminder, Reminder::Showing(149)));
     m.observe(sample(5.0));
-    assert!(matches!(m.reminder, Reminder::Waiting));
+    assert!(matches!(m.reminder, Reminder::Level(0)));
     ride(&mut m, 0.0, 100);
-    m.begin_frame();
-    m.end_frame();
+    let _ = m.begin_frame(); // An overlay owns this frame.
     // The next visible frame starts a new qualification period.
     render(&mut m, 255, Some(Percent::MAX));
     ride(&mut m, 0.0, 99);
@@ -116,11 +116,11 @@ fn reminder_respects_darkness_and_unknown_charge_and_preserves_fractional_led() 
     }
     assert_eq!(render(&mut m, 255, None)[0], [0, 0, 31]);
     assert_eq!(render(&mut m, 0, Some(Percent::MAX)), [[0; 3]; 10]);
-    assert!(matches!(m.reminder, Reminder::Waiting));
+    assert!(matches!(m.reminder, Reminder::Level(0)));
     for _ in 0..200 {
         m.observe(sample(0.0));
         m.tick(true, false);
         render(&mut m, 255, None);
     }
-    assert!(matches!(m.reminder, Reminder::Waiting));
+    assert!(matches!(m.reminder, Reminder::Level(0)));
 }

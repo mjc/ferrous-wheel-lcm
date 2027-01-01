@@ -102,8 +102,6 @@ impl Span {
 /// brightness arbitration, board-agnostic VESC SoC, timers, and pixel buffer.
 #[repr(C)]
 pub(super) struct Lighting {
-    #[cfg(feature = "mercury")]
-    pub(super) mercury: mercury::Mercury,
     boot_ms_elapsed: u16,
     toggle_flash_ms: u16,
     low_batt_timer_ms: u16,
@@ -114,6 +112,9 @@ pub(super) struct Lighting {
     preview_hue: Option<u8>,
     brightness: BrightnessTracker,
     display: Display,
+    // Keep the timers and brightness fields in range of short Thumb loads.
+    #[cfg(feature = "mercury")]
+    pub(super) mercury: mercury::Mercury,
     animator: Animator,
     fader: HeadlightFader<HEADLIGHT_RAMP_STEP>,
     #[cfg(test)]
@@ -241,7 +242,7 @@ impl Lighting {
         self.toggle_flash_ms = self.toggle_flash_ms.saturating_sub(input.dt_ms);
 
         #[cfg(feature = "mercury")]
-        self.mercury.begin_frame();
+        let reminder = self.mercury.begin_frame();
         let (span, style) = if let Some(t) = input.telemetry {
             // Ingest observes direction before publishing the display sample.
             debug_assert!(self.display.direction().is_some());
@@ -268,7 +269,14 @@ impl Lighting {
                 intensity: status_intensity,
             };
             (
-                self.render_base_or_advance(t, input, style, advance_after),
+                self.render_base_or_advance(
+                    t,
+                    input,
+                    style,
+                    advance_after,
+                    #[cfg(feature = "mercury")]
+                    reminder,
+                ),
                 style,
             )
         } else {
@@ -293,8 +301,7 @@ impl Lighting {
                 },
             )
         };
-        #[cfg(feature = "mercury")]
-        self.mercury.end_frame();
+
         let span = if let Some(kind) = style.overlay {
             self.render_overlay(kind, input, style.intensity, advance_after)
         } else {

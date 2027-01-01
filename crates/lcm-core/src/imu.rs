@@ -86,8 +86,10 @@ impl ImuSample {
         } else {
             // significand * 2^(exponent - 134) radians, 917/4 quarter-degrees per radian.
             let mantissa = u32::from(magnitude & 127) | 128;
-            let shift = 136 - (magnitude >> 7);
-            ((mantissa * 917 + (1 << (shift - 1))) >> shift).to_le_bytes()[0].cast_signed()
+            // Keep one extra bit so the rounding increment is always 1.
+            let shift = 135 - (magnitude >> 7);
+            let doubled = (mantissa * 917) >> shift;
+            ((doubled + 1) >> 1).to_le_bytes()[0].cast_signed()
         };
         if self.roll.cast_signed() < 0 {
             -units

@@ -30,13 +30,16 @@ impl Lighting {
         input: &LightingInput<'_>,
         style: BarStyle,
         advance_after: bool,
+        #[cfg(feature = "mercury")] reminder: super::mercury::Reminder,
     ) -> Option<Span> {
         let status_intensity = style.intensity;
         let overlay_active = style.overlay.is_some();
-        if match t.motion {
+        let riding = match t.motion {
             Motion::Riding { .. } => true,
             Motion::Parked { .. } => false,
-        } || t.is_flywheel()
+        };
+        if riding
+            || t.is_flywheel()
             || t.fault.is_some()
             || is_disabled_refloat(t)
             || input.active_slot.is_some()
@@ -164,17 +167,17 @@ impl Lighting {
                     };
                     let selected = input.prefs.animation(slot);
                     #[cfg(feature = "mercury")]
-                    if slot == AnimSlot::Ride
-                        && selected != Effect::Off
-                        && let Motion::Riding { .. } = t.motion
+                    if riding
                         && !overlay_active
+                        && selected != Effect::Off
+                        && slot == AnimSlot::Ride
                     {
-                        self.mercury.paint(
+                        return self.mercury.paint(
+                            reminder,
                             status_intensity,
                             self.battery.percent(),
                             &mut self.pixels,
                         );
-                        return None;
                     }
                     selected
                 };
