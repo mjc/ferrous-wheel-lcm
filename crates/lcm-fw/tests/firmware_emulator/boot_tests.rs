@@ -773,6 +773,48 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
 }
 
 #[test]
+fn unicorn_legacy_shim_migrator_stops_after_retries_when_page_never_verifies() {
+    const LEGACY_BL_SIZE: usize = 2_560;
+    const LEGACY_APP_SLOT_SIZE: usize = 13_824;
+    const FAILED_PAGE: u8 = 2;
+
+    let bins = build_firmware();
+    let migrator_slot = build_migrator_legacy_slot(bins);
+    let mut flash = [0xa5u8; FLASH_SIZE];
+    flash[LEGACY_BL_SIZE..LEGACY_BL_SIZE + LEGACY_APP_SLOT_SIZE].copy_from_slice(&migrator_slot);
+    let mig_reset = u32::from_le_bytes(migrator_slot[4..8].try_into().unwrap());
+    flash[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
+    flash[4..8].copy_from_slice(&mig_reset.to_le_bytes());
+
+    let cfg = EmuConfig {
+        wrpr: u32::MAX,
+        allow_flash_writes: true,
+        allow_slot_b_standalone: true,
+        writable_flash_range: ROM..ROM + FLASH_SIZE as u64,
+        stop_after_refloat_polls: None,
+        iwdg_already_armed: true,
+        legacy_handoff: true,
+        stop_on_iwdg_expire: true,
+        always_fail_flash_page: Some(FAILED_PAGE),
+        max_insns: 10_000_000,
+        ..EmuConfig::cold_boot()
+    };
+    let failed = run_unicorn(&flash, cfg);
+
+    assert_eq!(failed.stop_reason, Some(StopReason::IwdgExpired));
+    assert!(
+        failed.power_latched,
+        "PA2 should remain latched until watchdog reset"
+    );
+    let manifest_start = usize::from(MANIFEST_PAGE_INDEX) * PAGE_SIZE;
+    assert_eq!(
+        &failed.flash[manifest_start..manifest_start + PAGE_SIZE],
+        &[0xa5; PAGE_SIZE],
+        "failed migration must not erase its PVAPP003 manifest"
+    );
+}
+
+#[test]
 fn wake_requires_stable_release_and_new_press_after_shutdown() {
     let bins = build_firmware();
     let image = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).unwrap();

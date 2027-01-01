@@ -46,6 +46,8 @@ pub struct EmuConfig {
     pub(super) allow_slot_b_standalone: bool,
     pub(super) writable_flash_range: Range<u64>,
     pub(super) cut: Option<FlashCut>,
+    /// Ignore every erase and program operation targeting this physical page.
+    pub(super) always_fail_flash_page: Option<u8>,
     /// Delay RXNE on app replies to exercise scheduling across tick boundaries.
     pub(super) app_reply_delay_ms: u32,
     /// Enable riding replies and provide a fixed IMU delay (None drops replies).
@@ -129,6 +131,7 @@ struct EmuState<'a> {
     allow_slot_b_standalone: bool,
     writable_flash_range: Range<u64>,
     cut: Option<FlashCut>,
+    always_fail_flash_page: Option<u8>,
     cut_hit: bool,
     held_ticks: u32,
     hold_bounce_ranges: &'static [(u32, u32)],
@@ -426,6 +429,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         allow_slot_b_standalone: cfg.allow_slot_b_standalone,
         writable_flash_range: cfg.writable_flash_range,
         cut: cfg.cut,
+        always_fail_flash_page: cfg.always_fail_flash_page,
         cut_hit: false,
         held_ticks: cfg.hold_ms,
         hold_bounce_ranges: cfg.hold_bounce_ranges,
@@ -1492,8 +1496,12 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                                     format!("flash erase hit write-protected page: {dest:#x} (WRPR={wrpr:#x})"),
                                 );
                             }
-                            uc.mem_write(dest, &[0xff; PAGE_SIZE])
-                                .expect("erase flash page");
+                            let failed_page = u8::try_from((dest - ROM) / PAGE_SIZE as u64)
+                                .expect("main flash page index fits in u8");
+                            if uc.get_data().always_fail_flash_page != Some(failed_page) {
+                                uc.mem_write(dest, &[0xff; PAGE_SIZE])
+                                    .expect("erase flash page");
+                            }
                             let st = uc.get_data_mut();
                             let replace_idx = st.erase_count;
                             st.erase_count += 1;
@@ -1626,6 +1634,11 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 let st = uc.get_data_mut();
                 st.halfword_writes += 1;
                 st.current_page_halfwords += 1;
+                let page = u8::try_from((addr - ROM) / PAGE_SIZE as u64)
+                    .expect("main flash page index fits in u8");
+                if st.always_fail_flash_page == Some(page) {
+                    return true;
+                }
                 let replace_idx = st.erase_count.saturating_sub(1);
                 if st.cut
                     == Some(FlashCut::Program {
