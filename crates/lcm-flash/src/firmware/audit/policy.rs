@@ -118,7 +118,11 @@ fn step_insn(
         Insn::BranchExchange {
             kind: CallKind::Link,
             ..
-        } => regs.clear_arg_regs(),
+        } => {
+            check_helper_call(policy, pc, regs)?;
+            // No callee summary can be proved for an indirect target.
+            regs.clear_all();
+        }
         Insn::BranchExchange {
             kind: CallKind::Tail,
             ..
@@ -218,6 +222,15 @@ fn check_store(
     // - App: allow only known writes/RMWs restricted to CR_STRT | CR_LOCK
     //   (needed by data EEPROM); forbid PG, PER, Option Byte bits, and unknown writes.
     if overlaps_u32(addr, end, FLASH_CR, FLASH_CR + 4) {
+        if width != 4 {
+            return Err(match policy {
+                Policy::Standalone => AuditError::ForbiddenFlashCrOptionBits {
+                    pc,
+                    bits: FlashCrOptionBits::all(),
+                },
+                Policy::App => AuditError::ForbiddenAppFlashCrWrite { pc, addr },
+            });
+        }
         match policy {
             Policy::Standalone => {
                 let offending_raw = match val {
@@ -289,6 +302,18 @@ fn check_allowed_bits(value: KnownValue, register: u32, allowed_bits: u32) -> bo
 
 fn check_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Result<(), AuditError> {
     check_standalone_gpio_store(pc, addr, end, val)?;
+    if end > addr && end - addr != 4 && GpioAddress::from_addr(addr).port == Some(GpioPort::C) {
+        for (offset, odr) in [(0x14, true), (0x18, false)] {
+            let protected = GpioPort::C.base() + offset;
+            if overlaps_u32(addr, end, protected, protected + 4) {
+                return Err(if odr {
+                    AuditError::ForbiddenAppGpiocOdrWrite { pc, addr }
+                } else {
+                    AuditError::ForbiddenAppGpiocBsrrWrite { pc, addr }
+                });
+            }
+        }
+    }
     if overlaps_u32(addr, end, FLASH_CTRL_BASE, FLASH_CTRL_END) {
         let allowed_reg = addr == FLASH_KEYR
             || addr == FLASH_SR
@@ -401,6 +426,28 @@ fn check_standalone_gpio_store(
         return Ok(());
     }
     let gpio = GpioAddress::from_addr(addr);
+    if end - addr != 4
+        && let Some(port) = gpio.port
+    {
+        for (offset, register) in [
+            (0x00, GpioRegister::Moder),
+            (0x04, GpioRegister::Otyper),
+            (0x08, GpioRegister::Ospeedr),
+            (0x0c, GpioRegister::Pupdr),
+            (0x20, GpioRegister::AfrL),
+            (0x24, GpioRegister::AfrH),
+        ] {
+            let protected = port.base() + offset;
+            if overlaps_u32(addr, end, protected, protected + 4) {
+                return Err(AuditError::ForbiddenSwdWrite {
+                    pc,
+                    pin_name: "partial GPIO configuration write",
+                    register,
+                    value: val.as_const().unwrap_or_default(),
+                });
+            }
+        }
+    }
     let (Some(port), Some(register)) = (gpio.port, gpio.register) else {
         return Ok(());
     };

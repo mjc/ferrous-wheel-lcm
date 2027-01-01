@@ -90,11 +90,6 @@ impl RegFile {
         self.0.fill(KnownValue::Unknown);
     }
 
-    /// Clear `r0..=r3` (arguments / return values clobbered by calls).
-    pub(super) fn clear_arg_regs(&mut self) {
-        self.0[..4].fill(KnownValue::Unknown);
-    }
-
     /// Clear every register except the subset of `r4..=r7` encoded in
     /// `preserved_mask` (bits `4..=7`).
     pub(super) fn keep_only_callee_saved(&mut self, preserved_mask: CalleeSavedSet) {

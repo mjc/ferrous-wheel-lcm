@@ -185,6 +185,81 @@ fn app_allows_gpioa_bsrr_brr_and_usart_tx() {
 }
 
 #[test]
+fn audit_rejects_partial_protected_register_stores() {
+    // STRB r1, [r0, #1] to FLASH_CR + 1 sets OPTWRE (bit 9).
+    let flash_cr_byte = build_thumb_image(
+        FLASH_BASE,
+        None,
+        &[0x4801, 0x2102, 0x7041, 0xe7fe],
+        &[FLASH_CR],
+    );
+    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &flash_cr_byte).is_err());
+    assert!(verify_binary(Policy::App, FLASH_BASE, &flash_cr_byte).is_err());
+
+    // A byte store into GPIOB_MODER + 1 can alter protected PB5 mode bits.
+    let gpio_moder_byte = build_thumb_image(
+        FLASH_BASE,
+        None,
+        &[0x4801, 0x2100, 0x7041, 0xe7fe],
+        &[GPIOB_BASE + GPIO_MODER],
+    );
+    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &gpio_moder_byte).is_err());
+    assert!(verify_binary(Policy::App, FLASH_BASE, &gpio_moder_byte).is_err());
+
+    // App policy must reject narrow writes to PC5-sensitive ODR and BSRR too.
+    for offset in [0x14, 0x18] {
+        let img = build_thumb_image(
+            APP_BASE,
+            Some(APP_MARKER),
+            &[0x4801, 0x2100, 0x7041, 0xe7fe],
+            &[GPIOC_BASE + offset],
+        );
+        assert!(verify_binary(Policy::App, APP_BASE, &img).is_err());
+    }
+}
+
+#[test]
+fn protected_flash_registers_reject_every_store_width() {
+    for store in [0x7001, 0x8001, 0x6001] {
+        for target in [OPT_BYTES_BASE, FLASH_OPTKEYR] {
+            let img = build_thumb_image(
+                FLASH_BASE,
+                None,
+                &[0x4801, 0x2100, store, 0xe7fe],
+                &[target],
+            );
+            assert!(verify_binary(Policy::Standalone, FLASH_BASE, &img).is_err());
+            assert!(verify_binary(Policy::App, FLASH_BASE, &img).is_err());
+        }
+    }
+
+    // Full-word writes that leave FLASH_CR clear remain valid.
+    let safe = build_thumb_image(
+        FLASH_BASE,
+        None,
+        &[0x4801, 0x2100, 0x6001, 0xe7fe],
+        &[FLASH_CR],
+    );
+    verify_binary(Policy::Standalone, FLASH_BASE, &safe).unwrap();
+}
+
+#[test]
+fn indirect_call_checks_mmio_helpers_and_clears_all_register_facts() {
+    // r0 = GPIOB_MODER, r1 = 0, then BLX r2. The call follows the common
+    // write(addr, value) convention and must not hide the protected write.
+    let img = build_thumb_image(
+        FLASH_BASE,
+        None,
+        &[0x4801, 0x2100, 0x4790, 0xe7fe],
+        &[GPIOB_BASE + GPIO_MODER],
+    );
+    assert!(matches!(
+        verify_binary(Policy::Standalone, FLASH_BASE, &img),
+        Err(AuditError::ForbiddenSwdWrite { .. })
+    ));
+}
+
+#[test]
 fn app_rejects_gpioa_moder_via_literal_and_shift() {
     // Shift: movs r0, #0x48; lsls r0, #24; movs r1, #0x14; str r1, [r0, #0]; b .
     let shift = build_thumb_image(

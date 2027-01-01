@@ -75,9 +75,11 @@
 //! 4. **Pass 3 — Walk basic blocks** (`scan_thumb_blocks`): steps through
 //!    each basic block with a small abstract register file (`KnownValue`)
 //!    tracking constants and read-modify-write (RMW) bitmasks, resetting
-//!    state at block boundaries and caller-saved registers across calls. It
+//!    state at block boundaries and clearing unknown indirect-call state. It
 //!    checks every store (`STR`/`STRH`/`STRB`/`STMIA`) and common helper-call
 //!    argument conventions (`write(reg, val)` and `field(reg, mask, val)`).
+//!    Narrow accesses that overlap protected flash or GPIO register words are
+//!    rejected so byte-lane and unaligned writes cannot bypass register rules.
 //!
 //! # What this verifier does NOT guarantee
 //!
