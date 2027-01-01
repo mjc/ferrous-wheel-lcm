@@ -44,6 +44,8 @@ pub struct EmuConfig {
     pub(super) sender_image: Option<[u8; APP_SLOT_SIZE]>,
     /// Corrupt one byte of the first bootloader response to exercise linked RX validation.
     pub(super) corrupt_first_response: Option<(usize, u8)>,
+    /// Send manifest replies with intact UART framing but an invalid manifest marker.
+    pub(super) invalid_manifest_offer: bool,
     /// Inject a line error after this many bytes of the first response, then queue a clean reply.
     pub(super) first_response_line_error: Option<usize>,
     /// Hold TXE low for this many milliseconds after the first bootloader TX byte.
@@ -85,6 +87,7 @@ impl EmuConfig {
             eeprom: [0xff; EEPROM_BYTES],
             sender_image: None,
             corrupt_first_response: None,
+            invalid_manifest_offer: false,
             first_response_line_error: None,
             boot_tx_stall_ms: None,
             sram_fill: 0,
@@ -245,6 +248,7 @@ struct EmuState<'a> {
     rx: VecDeque<u8>,
     sender: Option<Sender<'a>>,
     corrupt_first_response: Option<(usize, u8)>,
+    invalid_manifest_offer: bool,
     first_response_line_error: Option<usize>,
     rx_bytes_before_error: Option<usize>,
     recovery_requests: usize,
@@ -571,6 +575,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         rx: VecDeque::new(),
         sender,
         corrupt_first_response: cfg.corrupt_first_response,
+        invalid_manifest_offer: cfg.invalid_manifest_offer,
         first_response_line_error: cfg.first_response_line_error,
         rx_bytes_before_error: None,
         recovery_requests: 0,
@@ -1823,6 +1828,10 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                                     st.first_response.get_or_insert(resp);
                                     if let Some((offset, mask)) = st.corrupt_first_response.take() {
                                         resp[offset] ^= mask;
+                                    }
+                                    if st.invalid_manifest_offer && req[8] == MANIFEST_PAGE_INDEX {
+                                        resp[RESPONSE_LEN - PAGE_SIZE - 3] ^= 1;
+                                        assert!(seal_short_frame(&mut resp));
                                     }
                                     if let Some(prefix) = st.first_response_line_error.take() {
                                         st.queue_rx_bytes(&resp[..prefix]);

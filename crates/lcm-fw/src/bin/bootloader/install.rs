@@ -1,8 +1,8 @@
 //! Select a boot entry or install an update, committing the manifest last.
-use core::iter::repeat_n;
+use core::iter::{RepeatN, repeat_n};
 
 use super::{
-    frame::{WorkBuf, init_work_ff},
+    frame::{RxFrame, WorkBuf, init_work_ff},
     manifest,
     transport::{Request, exchange, send_confirmations},
 };
@@ -11,12 +11,14 @@ use hk32f030m::{
     hal::{
         flash::{self, FlashPage, FlashProgramError, RamcodeReady},
         startup::PolledHardware,
+        time::MillisecondTick,
+        usart::Uart1Ready,
     },
 };
 use lcm_fw::board::boot::{
     SlotInstall, recovery_led, recovery_requested, wait_for_recovery_release,
 };
-use lcm_protocol::update::{BOOTLOADER_WRPR_MASK, BodyPage, SLOT_B_BASE};
+use lcm_protocol::update::{BOOTLOADER_WRPR_MASK, BodyPage, ImageVersion, SLOT_B_BASE};
 
 const MAINTENANCE_POLLS: usize = 600;
 const RECOVERY_POLLS: usize = 20;
@@ -54,6 +56,80 @@ impl BeforeErase {
     ) -> Option<SlotInstall<SLOT_B_BASE>> {
         SlotInstall::begin(|page| program_page(ramcode, page, erased)).ok()
     }
+}
+
+/// A checked manifest and the wire version needed to request its body pages.
+struct InstallOffer<'a> {
+    page: &'a FlashPage,
+    requires_bootloader_write: bool,
+    transfer_version: u32,
+}
+
+impl InstallOffer<'_> {
+    fn commit(
+        self,
+        slot: SlotInstall<SLOT_B_BASE>,
+        ramcode: &RamcodeReady,
+    ) -> Option<manifest::BootableApp> {
+        let app = manifest::verify(self.page)?;
+        slot.commit(|page| program_page(ramcode, page, self.page))
+            .ok()?;
+        Some(app)
+    }
+}
+
+#[inline]
+fn receive_offer<'a>(
+    uart: &Uart1Ready,
+    tick: &MillisecondTick,
+    frame: &'a mut RxFrame,
+    current_version: Option<ImageVersion>,
+    remaining: &mut RepeatN<()>,
+) -> Option<InstallOffer<'a>> {
+    let (requires_bootloader_write, transfer_version) = loop {
+        let reply = exchange(
+            uart,
+            tick,
+            frame,
+            Request::Manifest(current_version),
+            remaining,
+        )?;
+        if let Some(manifest) = manifest::header(reply.data()) {
+            break (manifest.requires_bootloader_write(), reply.echoed_version());
+        }
+    };
+    Some(InstallOffer {
+        page: frame.data(),
+        requires_bootloader_write,
+        transfer_version,
+    })
+}
+
+#[inline]
+fn receive_body(
+    slot: &SlotInstall<SLOT_B_BASE>,
+    offer: &InstallOffer<'_>,
+    uart: &Uart1Ready,
+    tick: &MillisecondTick,
+    ramcode: &RamcodeReady,
+    frame: &mut RxFrame,
+) -> Option<()> {
+    BodyPage::all()
+        .try_fold(repeat_n((), MAINTENANCE_POLLS), |mut remaining, page| {
+            let reply = exchange(
+                uart,
+                tick,
+                frame,
+                Request::Body(page, offer.transfer_version),
+                &mut remaining,
+            )?;
+            slot.write_body(page.into(), |target| {
+                program_page(ramcode, target, reply.data())
+            })
+            .ok()?;
+            Some(remaining)
+        })
+        .map(|_| ())
 }
 
 #[inline(always)]
@@ -102,51 +178,26 @@ pub(super) fn maintenance(hardware: &PolledHardware) -> Option<manifest::Verifie
     let work = init_work_ff(&mut storage);
 
     // A timeout can still boot the installed app until its manifest is erased.
-    let mut remaining = repeat_n((), poll_budget);
-    let (header, transfer_version) = loop {
-        let Some(reply) = exchange(
-            uart,
-            tick,
-            &mut work.rx0,
-            Request::Manifest(current_version),
-            &mut remaining,
-        ) else {
-            return fallback.boot();
-        };
-        let Some(header) = manifest::header(reply.data()) else {
-            continue;
-        };
-        if header.requires_bootloader_write() && protected != 0 {
-            // Keep the working app when Slot A cannot be updated.
-            return fallback.boot();
-        }
-        break (reply.data(), reply.echoed_version());
+    let Some(offer) = receive_offer(
+        uart,
+        tick,
+        &mut work.rx0,
+        current_version,
+        &mut repeat_n((), poll_budget),
+    ) else {
+        return fallback.boot();
     };
+    if offer.requires_bootloader_write && protected != 0 {
+        return fallback.boot();
+    }
 
-    // Phase 2: invalidate flash manifest page BEFORE programming body page 0.
-    // `work.rx1.data()` is still all `0xff`; the verified reply borrows the manifest.
-    let invalidated = fallback.invalidate(&ramcode, work.rx1.data())?;
-    BodyPage::all().try_fold(repeat_n((), MAINTENANCE_POLLS), |mut remaining, page| {
-        let reply = exchange(
-            uart,
-            tick,
-            &mut work.rx1,
-            Request::Body(page, transfer_version),
-            &mut remaining,
-        )?;
-        invalidated
-            .write_body(page.into(), |target| {
-                program_page(&ramcode, target, reply.data())
-            })
-            .ok()?;
-        Some(remaining)
-    })?;
+    // The offer keeps the manifest in rx0. Use the erased data from rx1 to
+    // invalidate the installed manifest before reusing rx1 for body pages.
+    let slot = fallback.invalidate(&ramcode, work.rx1.data())?;
+    receive_body(&slot, &offer, uart, tick, &ramcode, &mut work.rx1)?;
 
     // Verify full body CRC-16 and entry address BEFORE committing manifest page.
-    let installed = manifest::verify(header)?;
-    invalidated
-        .commit(|page| program_page(&ramcode, page, header))
-        .ok()?;
+    let installed = offer.commit(slot, &ramcode)?;
 
     // Phase 3: transmit 3x CONFIRM frames spaced by >= 10 ms.
     send_confirmations(uart, tick, &mut work.rx1, installed.version);

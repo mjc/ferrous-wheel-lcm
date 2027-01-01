@@ -1234,6 +1234,30 @@ fn bootloader_work_buffer_invalidation_is_ff_with_dirty_sram() {
 }
 
 #[test]
+fn bootloader_keeps_the_installed_app_when_manifest_offers_are_invalid() {
+    let bins = build_firmware();
+    let installed = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let offered = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &installed);
+    let result = run_unicorn(
+        &flash,
+        EmuConfig {
+            reset_csr: rcc::CSR_SFTRSTF,
+            hold_ms: 0,
+            sender_image: Some(offered),
+            allow_flash_writes: true,
+            invalid_manifest_offer: true,
+            ..EmuConfig::cold_boot()
+        },
+    );
+
+    assert_app_running_cleanly(&result);
+    assert_eq!(result.recovery_pages, [MANIFEST_PAGE_INDEX; 20]);
+    assert_eq!(result.erase_count, 0);
+    assert_eq!(result.flash, flash);
+}
+
+#[test]
 fn bootloader_resynchronizes_after_a_line_error_without_resending_the_request() {
     let bins = build_firmware();
     let image = package_app(ImageVersion::try_new(9).unwrap(), &bins.app).unwrap();
