@@ -157,6 +157,8 @@ fn ride_imu_50() {
         ("silent", None),
         ("lost", Some(3)),
         ("off", Some(3)),
+        ("parked", Some(3)),
+        ("stale", Some(3)),
     ] {
         let binary = if case == "baseline" { &bins.app } else { &app };
         let image = package_app(ImageVersion::try_new(1).unwrap(), binary).unwrap();
@@ -165,10 +167,16 @@ fn ride_imu_50() {
             ride: Some(RideProbe {
                 imu_ms: delay,
                 drop_fourth: case == "lost",
+                parked_polls: (case == "parked").then_some((7, 14)),
+                missing_primary_poll: (case == "stale").then_some(7),
             }),
             decivolts: 800,
             app_reply_delay_ms: 3,
-            stop_after_refloat_polls: Some(36),
+            stop_after_refloat_polls: Some(if matches!(case, "parked" | "stale") {
+                20
+            } else {
+                36
+            }),
             max_insns: 200_000_000,
             ..EmuConfig::cold_boot()
         };
@@ -204,6 +212,56 @@ fn ride_imu_50() {
         );
         assert!(res.periods_ms.iter().all(|&dt| dt <= 1));
         assert_eq!(res.grb.len(), t.leds.len() * 30);
+        if case == "parked" {
+            let parked_start = t.refloat[6];
+            let riding_again = t.refloat[13];
+            assert!(
+                t.imu
+                    .iter()
+                    .all(|&at| at < parked_start || at >= riding_again),
+                "IMU requests during parked polls 7..13: {:?}",
+                t.imu
+            );
+            let resumed: Vec<_> = t
+                .imu
+                .iter()
+                .copied()
+                .filter(|&at| at >= riding_again)
+                .collect();
+            assert!(
+                !resumed.is_empty(),
+                "fast IMU polling did not resume after parking"
+            );
+            assert!(
+                max_gap(&resumed) <= 32,
+                "fast IMU polling did not resume: {resumed:?}"
+            );
+            continue;
+        }
+        if case == "stale" {
+            let missing = t.refloat[6];
+            let fresh_again = t.refloat[7];
+            assert!(
+                t.imu.iter().all(|&at| at < missing || at >= fresh_again),
+                "IMU requests during missing primary telemetry: {:?}",
+                t.imu
+            );
+            let resumed: Vec<_> = t
+                .imu
+                .iter()
+                .copied()
+                .filter(|&at| at >= fresh_again)
+                .collect();
+            assert!(
+                !resumed.is_empty(),
+                "fast IMU polling did not resume after stale telemetry"
+            );
+            assert!(
+                max_gap(&resumed) <= 32,
+                "fast IMU polling did not resume: {resumed:?}"
+            );
+            continue;
+        }
         assert_eq!(times.len(), expected.len());
         if case == "lost" {
             // The first timeout can extend one interval. No subsequent probe

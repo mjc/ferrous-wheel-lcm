@@ -101,11 +101,14 @@ impl EmuConfig {
 pub struct RideProbe {
     pub(super) imu_ms: Option<u32>,
     pub(super) drop_fourth: bool,
+    pub(super) parked_polls: Option<(usize, usize)>,
+    pub(super) missing_primary_poll: Option<usize>,
 }
 
 #[derive(Default, Clone)]
 pub struct RideTrace {
     pub(super) primary: Vec<u32>,
+    pub(super) refloat: Vec<u32>,
     pub(super) imu: Vec<u32>,
     pub(super) received: Vec<u32>,
     pub(super) leds: Vec<u32>,
@@ -1651,14 +1654,26 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     if let Some(prev) = st.last_poll_ms.replace(st.sim_ms) {
                         st.poll_periods_ms.push(st.sim_ms - prev);
                     }
+                    let poll = st.refloat_polls + 1;
+                    if st.ride.is_some() {
+                        st.trace.refloat.push(st.sim_ms);
+                    }
                     if st.ride.is_some() {
                         st.trace.primary.push(st.sim_ms);
                     }
                     st.refloat_polls += 1;
                     if st.inject_enter_ota_at_poll == Some(st.refloat_polls) {
                         st.queue_rx_bytes(&ENTER_OTA_FRAME);
-                    } else {
-                        let reply = refloat_reply(st.decivolts, st.ride.is_some());
+                    } else if !st
+                        .ride
+                        .is_some_and(|probe| probe.missing_primary_poll == Some(poll))
+                    {
+                        let riding = st.ride.is_some_and(|probe| {
+                            !probe
+                                .parked_polls
+                                .is_some_and(|(first, after_last)| (first..after_last).contains(&poll))
+                        });
+                        let reply = refloat_reply(st.decivolts, riding);
                         st.queue_rx_bytes(&reply);
                     }
                     if st.stop_after_refloat_polls == Some(st.refloat_polls) {
