@@ -150,6 +150,8 @@ proptest! {
             "__aeabi_idivmod",
             "__aeabi_uldivmod",
             "__aeabi_ldivmod",
+            "__aeabi_uread4",
+            "__aeabi_uwrite4",
             "memcmp",
             "bcmp",
             "slice_index_fail",

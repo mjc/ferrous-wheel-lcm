@@ -21,6 +21,8 @@ fn audit_checks_entire_demangled_symbols_and_requires_reset() {
         "__aeabi_uidivmod",
         "__aeabi_uldivmod",
         "__aeabi_ldivmod",
+        "__aeabi_uread4",
+        "__aeabi_uwrite4",
     ] {
         let error = audit_symbols(&format!("{clean}\n08002c10 t {symbol}"), path).unwrap_err();
         assert!(error.to_string().contains(symbol));

@@ -43,6 +43,11 @@ impl OptionalSlot {
     const fn is_empty(self) -> bool {
         self.0 == u8::MAX
     }
+
+    #[inline(always)]
+    const fn equals(self, value: Percent) -> bool {
+        self.0 == value.get()
+    }
 }
 
 /// Baseline and active override for one independent brightness channel.
@@ -62,7 +67,7 @@ impl Channel {
     fn observe(&mut self, value: Percent) {
         if self.baseline.is_empty() {
             self.baseline.set(value);
-        } else if self.baseline.get() != Some(value) {
+        } else if !self.baseline.equals(value) {
             self.baseline.set(value);
             self.active.set(value);
         }

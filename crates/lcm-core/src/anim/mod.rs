@@ -153,7 +153,7 @@ impl Effect {
         let idx = self.id().wrapping_sub(Self::Temper.id());
         #[expect(
             clippy::as_conversions,
-            reason = "const fn lacks usize::from in MSRV 1.89; idx is bounds-checked < 4"
+            reason = "const fn lacks usize::from; idx is bounds-checked < 4"
         )]
         if idx < 4 {
             Some(ORIGINAL_SPEED[idx as usize])
