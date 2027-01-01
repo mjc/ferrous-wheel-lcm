@@ -341,6 +341,7 @@ proptest! {
             let _ = tracker.request(false);
             let _ = tracker.observe_poll(None);
             prop_assert_eq!(tracker.fresh_current(), None);
+            prop_assert_eq!(tracker.fresh_input(), super::FreshInput::NONE);
             if miss < usize::from(TELEMETRY_STALE_MISSES) {
                 prop_assert_eq!(tracker.current(), expected);
             } else {

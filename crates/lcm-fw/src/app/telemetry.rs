@@ -25,13 +25,39 @@ pub struct AdcState {
 
 const _: () = assert!(core::mem::size_of::<AdcState>() == 2);
 
-/// A fresh poll carries the control inputs computed from that sample. After
-/// the first miss, only the miss count remains, even while display data lives.
-#[derive(Clone, Copy)]
-enum Freshness {
-    Unavailable,
-    Cached(u8),
-    Fresh(FreshInput),
+/// Only fresh replies can authorize controls. The display can keep the last
+/// sample until its remaining poll budget runs out.
+struct Freshness {
+    remaining: u8,
+    input: FreshInput,
+}
+
+impl Freshness {
+    const UNAVAILABLE: Self = Self {
+        remaining: 0,
+        input: FreshInput::NONE,
+    };
+
+    const fn from_sample(input: FreshInput) -> Self {
+        Self {
+            remaining: TELEMETRY_STALE_MISSES,
+            input,
+        }
+    }
+
+    const fn is_fresh(&self) -> bool {
+        self.remaining == TELEMETRY_STALE_MISSES
+    }
+
+    /// Return true once, when the last display sample expires.
+    fn record_miss(&mut self) -> bool {
+        if self.remaining == 0 {
+            return false;
+        }
+        self.input = FreshInput::NONE;
+        self.remaining -= 1;
+        self.remaining == 0
+    }
 }
 
 /// Bit-packed 1-byte view of fresh telemetry inputs consumed during one control tick.
@@ -56,6 +82,8 @@ const FI_PADS_ACTIVE: u8 = GUARD_PADS_ACTIVE;
 const FI_FAULT: u8 = GUARD_FAULT_ACTIVE;
 
 impl FreshInput {
+    const NONE: Self = Self(0);
+
     #[inline(always)]
     const fn new(
         pads: FootpadState,
@@ -147,7 +175,7 @@ impl TelemetryTracker {
         Self {
             link: Link::streaming(),
             current: None,
-            freshness: Freshness::Unavailable,
+            freshness: Freshness::UNAVAILABLE,
             missing_shutdown_blocked: false,
             comm: CommHealth::new(),
         }
@@ -198,11 +226,7 @@ impl TelemetryTracker {
     }
 
     pub(super) const fn fresh_input(&self) -> FreshInput {
-        match self.freshness {
-            Freshness::Fresh(input) => input,
-            // A missing reply cannot report a motor fault or authorize a one-tap shutdown.
-            Freshness::Unavailable | Freshness::Cached(_) => FreshInput(0),
-        }
+        self.freshness.input
     }
 
     const fn missing_evidence(&self) -> ShutdownEvidence {
@@ -231,10 +255,7 @@ impl TelemetryTracker {
 
     #[inline(always)]
     pub(super) const fn is_fresh(&self) -> bool {
-        match self.freshness {
-            Freshness::Fresh(_) => true,
-            Freshness::Unavailable | Freshness::Cached(_) => false,
-        }
+        self.freshness.is_fresh()
     }
 
     #[cfg(test)]
@@ -287,7 +308,7 @@ impl TelemetryTracker {
             ReceiveStatus::Sample => {
                 self.comm.record_reply();
                 let Some(telemetry) = sample.as_mut() else {
-                    self.freshness = Freshness::Unavailable;
+                    self.freshness = Freshness::UNAVAILABLE;
                     self.missing_shutdown_blocked = true;
                     return ShutdownEvidence::Unsafe;
                 };
@@ -315,7 +336,7 @@ impl TelemetryTracker {
                         (stationary, stationary, evidence)
                     }
                 };
-                self.freshness = Freshness::Fresh(FreshInput::new(
+                self.freshness = Freshness::from_sample(FreshInput::new(
                     telemetry.pads,
                     stationary,
                     control_ok,
@@ -330,23 +351,14 @@ impl TelemetryTracker {
             ReceiveStatus::Disabled => {
                 self.clear_sample();
                 self.comm.record_reply();
-                self.freshness = Freshness::Unavailable;
+                self.freshness = Freshness::UNAVAILABLE;
                 self.missing_evidence()
             }
             ReceiveStatus::Error => {
                 self.comm.record_miss();
-                self.freshness = match self.freshness {
-                    Freshness::Fresh(_) => Freshness::Cached(1),
-                    Freshness::Unavailable => Freshness::Unavailable,
-                    Freshness::Cached(misses) => {
-                        if misses + 1 < TELEMETRY_STALE_MISSES {
-                            Freshness::Cached(misses + 1)
-                        } else {
-                            self.clear_sample();
-                            Freshness::Unavailable
-                        }
-                    }
-                };
+                if self.freshness.record_miss() {
+                    self.clear_sample();
+                }
                 self.missing_evidence()
             }
         }
