@@ -61,27 +61,16 @@ const WS2812_PERIOD_MS: u8 = 4;
 const ANIM_DIV_FRAMES: u8 = 2;
 const PHASE_SUB_DIV: u8 = 3;
 
-/// Scheduled hold steps for the accelerating shutdown countdown (`4..=30`).
-const SHUTDOWN_TICK_STEPS: [u8; 9] = [4, 9, 14, 18, 22, 25, 28, 29, 30];
-
-/// Build the countdown lookup mask at compile time so the hot path stays a shift-and-test.
-const fn shutdown_tick_mask(steps: &[u8; 9]) -> u32 {
-    let mut mask: u32 = 0;
-    let mut index = 0;
-    while index < steps.len() {
-        mask |= 1 << steps[index];
-        index += 1;
+/// The nine hold steps at which the shutdown countdown ticks, packed at compile time.
+const SHUTDOWN_TICK_MASK: u32 = {
+    let mut steps: &[u8] = &[4, 9, 14, 18, 22, 25, 28, 29, 30];
+    let mut mask = 0;
+    while let [step, rest @ ..] = steps {
+        mask |= 1 << *step;
+        steps = rest;
     }
     mask
-}
-
-const SHUTDOWN_TICK_MASK: u32 = shutdown_tick_mask(&SHUTDOWN_TICK_STEPS);
-
-/// Whether the countdown should play its menu tick at this hold step.
-#[inline(always)]
-const fn shutdown_tick_due(hold_step: u8) -> bool {
-    (SHUTDOWN_TICK_MASK >> hold_step) & 1 != 0
-}
+};
 
 /// Map battery state of charge to `1..=4` audible pips (`0..=25`, `26..=50`, `51..=75`, `76..=100`).
 const fn battery_pips(pct: Percent) -> u8 {
@@ -761,7 +750,8 @@ impl App {
         let hold_step = self.shutdown.hold_step();
         if hold_step != self.last_hold_step {
             self.last_hold_step = hold_step;
-            if shutdown_tick_due(hold_step) && tone.is_none() {
+            let tick_due = (SHUTDOWN_TICK_MASK >> hold_step) & 1 != 0;
+            if tick_due && tone.is_none() {
                 tone = Some(ToneId::MenuTick);
             }
         }

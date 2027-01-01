@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn shutdown_countdown_accelerates_until_power_off() {
+    let mut p = Mock::default();
+    let mut app = App::new(&mut p);
+    let input = app.telemetry.fresh_input();
+    let mut ticks = Vec::new();
+
+    for step in 0..=30 {
+        let pressed = step != 0;
+        assert!(!app.shutdown.update(pressed, ShutdownEvidence::Parked));
+        assert_eq!(app.shutdown.hold_step(), step);
+
+        // Sample the buzzer throughout the hold step, including the gaps between ticks.
+        p.buzz_seen = false;
+        for _ in 0..8 {
+            app.step_buzzer(&mut p, input, IdleMode::Active, false, pressed);
+        }
+        if p.buzz_seen {
+            ticks.push(step);
+        }
+    }
+
+    assert_eq!(ticks, [4, 9, 14, 18, 22, 25, 28, 29, 30]);
+    assert!(app.shutdown.update(true, ShutdownEvidence::Parked));
+}
+
+#[test]
 fn continuous_button_hold_reaches_shutdown_when_parked_and_never_while_riding() {
     // Production build with fresh parked Refloat stream reaches Shutdown at 31 held samples.
     let mut p = Mock {
