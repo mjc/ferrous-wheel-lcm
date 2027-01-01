@@ -303,7 +303,7 @@ fn check_allowed_bits(value: KnownValue, register: u32, allowed_bits: u32) -> bo
 fn check_app_store(pc: u32, addr: u32, end: u32, val: KnownValue) -> Result<(), AuditError> {
     check_standalone_gpio_store(pc, addr, end, val)?;
     if end > addr && end - addr != 4 && GpioAddress::from_addr(addr).port == Some(GpioPort::C) {
-        for (offset, odr) in [(0x14, true), (0x18, false)] {
+        for (offset, odr) in [(GPIO_ODR, true), (GPIO_BSRR, false)] {
             let protected = GpioPort::C.base() + offset;
             if overlaps_u32(addr, end, protected, protected + 4) {
                 return Err(if odr {
@@ -429,7 +429,14 @@ fn check_standalone_gpio_store(
     if end - addr != 4
         && let Some(port) = gpio.port
     {
-        for offset in [0x00, 0x04, 0x08, 0x0c, 0x20, 0x24] {
+        for offset in [
+            GPIO_MODER,
+            GPIO_OTYPER,
+            GPIO_OSPEEDR,
+            GPIO_PUPDR,
+            GPIO_AFRL,
+            GPIO_AFRH,
+        ] {
             let protected = port.base() + offset;
             if overlaps_u32(addr, end, protected, protected + 4) {
                 return Err(AuditError::ForbiddenPartialGpioWrite { pc, addr });

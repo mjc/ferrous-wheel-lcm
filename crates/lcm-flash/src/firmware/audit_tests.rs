@@ -1,7 +1,7 @@
 use super::*;
 use crate::chip::{
-    CHARGER_ENABLE_PIN, FLASH_BASE, GPIO_AFRL, GPIO_BRR, GPIO_MODER, GPIOA_BASE, GPIOB_BASE,
-    GPIOC_BASE, GPIOD_BASE, INITIAL_MSP, OPT_KEY1, OPT_KEY2,
+    CHARGER_ENABLE_PIN, FLASH_BASE, GPIO_BRR, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE,
+    INITIAL_MSP, OPT_KEY1, OPT_KEY2,
 };
 const CODE_OFFSET: usize = VECTORS_LEN + 8;
 use lcm_protocol::update::{APP_BASE, APP_MARKER, BOOTLOADER_MARKER};
@@ -186,50 +186,82 @@ fn app_allows_gpioa_bsrr_brr_and_usart_tx() {
 
 #[test]
 fn audit_rejects_partial_protected_register_stores() {
-    // STRB r1, [r0, #1] to FLASH_CR + 1 sets OPTWRE (bit 9).
-    let flash_cr_byte = build_thumb_image(
-        FLASH_BASE,
-        None,
-        &[0x4801, 0x2102, 0x7041, 0xe7fe],
-        &[FLASH_CR],
-    );
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &flash_cr_byte).is_err());
-    assert!(verify_binary(Policy::App, FLASH_BASE, &flash_cr_byte).is_err());
+    // STRB r1, [r0, #1] and STRH r1, [r0, #2].
+    for store in [0x7041, 0x8041] {
+        let image = |base, marker, target| {
+            build_thumb_image(base, marker, &[0x4801, 0x2102, store, 0xe7fe], &[target])
+        };
 
-    // A byte store into GPIOB_MODER + 1 can alter protected PB5 mode bits.
-    let gpio_moder_byte = build_thumb_image(
-        FLASH_BASE,
-        None,
-        &[0x4801, 0x2100, 0x7041, 0xe7fe],
-        &[GPIOB_BASE + GPIO_MODER],
-    );
-    assert!(verify_binary(Policy::Standalone, FLASH_BASE, &gpio_moder_byte).is_err());
-    assert!(verify_binary(Policy::App, FLASH_BASE, &gpio_moder_byte).is_err());
+        // The byte store reaches OPTWRE (bit 9) through FLASH_CR + 1.
+        let flash_cr = image(FLASH_BASE, None, FLASH_CR);
+        assert!(matches!(
+            verify_binary(Policy::Standalone, FLASH_BASE, &flash_cr),
+            Err(AuditError::ForbiddenFlashCrOptionBits { .. })
+        ));
+        assert!(matches!(
+            verify_binary(Policy::App, FLASH_BASE, &flash_cr),
+            Err(AuditError::ForbiddenAppFlashCrWrite { .. })
+        ));
 
-    // App policy must reject narrow writes to PC5-sensitive ODR and BSRR too.
-    for offset in [0x14, 0x18] {
-        let img = build_thumb_image(
-            APP_BASE,
-            Some(APP_MARKER),
-            &[0x4801, 0x2100, 0x7041, 0xe7fe],
-            &[GPIOC_BASE + offset],
-        );
-        assert!(verify_binary(Policy::App, APP_BASE, &img).is_err());
+        for register in [
+            GPIO_MODER,
+            GPIO_OTYPER,
+            GPIO_OSPEEDR,
+            GPIO_PUPDR,
+            GPIO_AFRL,
+            GPIO_AFRH,
+        ] {
+            for port in [GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE] {
+                let gpio = image(FLASH_BASE, None, port + register);
+                for policy in [Policy::Standalone, Policy::App] {
+                    assert!(matches!(
+                        verify_binary(policy, FLASH_BASE, &gpio),
+                        Err(AuditError::ForbiddenPartialGpioWrite { .. })
+                    ));
+                }
+            }
+        }
+
+        // Apps must not reach the PC5 charger output through ODR or BSRR.
+        let odr = image(APP_BASE, Some(APP_MARKER), GPIOC_BASE + GPIO_ODR);
+        assert!(matches!(
+            verify_binary(Policy::App, APP_BASE, &odr),
+            Err(AuditError::ForbiddenAppGpiocOdrWrite { .. })
+        ));
+        let bsrr = image(APP_BASE, Some(APP_MARKER), GPIOC_BASE + GPIO_BSRR);
+        assert!(matches!(
+            verify_binary(Policy::App, APP_BASE, &bsrr),
+            Err(AuditError::ForbiddenAppGpiocBsrrWrite { .. })
+        ));
+
+        // Output writes on ports without a protected output stay allowed.
+        let port_a = image(FLASH_BASE, None, GPIOA_BASE + GPIO_ODR);
+        verify_binary(Policy::Standalone, FLASH_BASE, &port_a).unwrap();
     }
 }
 
 #[test]
 fn protected_flash_registers_reject_every_store_width() {
+    // ldr r0, =target - 8; adds r0, #8; movs r1, #0; store r1, [r0]; b .
+    // Computing the address keeps the literal scan from rejecting it first.
     for store in [0x7001, 0x8001, 0x6001] {
-        for target in [OPT_BYTES_BASE, FLASH_OPTKEYR] {
-            let img = build_thumb_image(
-                FLASH_BASE,
-                None,
-                &[0x4801, 0x2100, store, 0xe7fe],
-                &[target],
-            );
-            assert!(verify_binary(Policy::Standalone, FLASH_BASE, &img).is_err());
-            assert!(verify_binary(Policy::App, FLASH_BASE, &img).is_err());
+        for policy in [Policy::Standalone, Policy::App] {
+            let image = |target: u32| {
+                build_thumb_image(
+                    FLASH_BASE,
+                    None,
+                    &[0x4802, 0x3008, 0x2100, store, 0xe7fe, 0x46c0],
+                    &[target - 8],
+                )
+            };
+            assert!(matches!(
+                verify_binary(policy, FLASH_BASE, &image(OPT_BYTES_BASE)),
+                Err(AuditError::ForbiddenOptionBytesWrite { .. })
+            ));
+            assert!(matches!(
+                verify_binary(policy, FLASH_BASE, &image(FLASH_OPTKEYR)),
+                Err(AuditError::ForbiddenOptKeyRegWrite { .. })
+            ));
         }
     }
 
@@ -244,7 +276,7 @@ fn protected_flash_registers_reject_every_store_width() {
 }
 
 #[test]
-fn indirect_call_checks_mmio_helpers_and_clears_all_register_facts() {
+fn indirect_call_checks_mmio_helpers() {
     // r0 = GPIOB_MODER, r1 = 0, then BLX r2. The call follows the common
     // write(addr, value) convention and must not hide the protected write.
     let img = build_thumb_image(
@@ -257,6 +289,32 @@ fn indirect_call_checks_mmio_helpers_and_clears_all_register_facts() {
         verify_binary(Policy::Standalone, FLASH_BASE, &img),
         Err(AuditError::ForbiddenSwdWrite { .. })
     ));
+}
+
+#[test]
+fn indirect_call_forgets_r4_and_r12() {
+    // Set a register to 0, BLX r3, then store that register to GPIOC_BSRR.
+    // The callee may have changed it to set PC5, so the store must be rejected.
+    let through_r12 = [
+        0x2100, 0x468c, 0x4798, 0x4802, 0x4662, 0x6002, 0xe7fe, 0x46c0,
+    ];
+    let through_r4 = [
+        0x2400, 0x46c0, 0x4798, 0x4802, 0x46c0, 0x6004, 0xe7fe, 0x46c0,
+    ];
+    for insns in [through_r12, through_r4] {
+        let pool = [GPIOC_BASE + GPIO_BSRR];
+        let img = build_thumb_image(APP_BASE, Some(APP_MARKER), &insns, &pool);
+        assert!(matches!(
+            verify_binary(Policy::App, APP_BASE, &img),
+            Err(AuditError::ForbiddenAppGpiocBsrrWrite { .. })
+        ));
+
+        // Without the call the same known-zero store is allowed.
+        let mut no_call = insns;
+        no_call[2] = 0x46c0;
+        let img = build_thumb_image(APP_BASE, Some(APP_MARKER), &no_call, &pool);
+        verify_binary(Policy::App, APP_BASE, &img).unwrap();
+    }
 }
 
 #[test]
