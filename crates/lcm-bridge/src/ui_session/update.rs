@@ -1,6 +1,9 @@
 //! Firmware update state machine and session operations.
 
-use super::{PageDecision, SessionEffects, SessionError, SessionToken, UiSession, UiUpdatePhase};
+use super::{
+    PageDecision, SessionEffects, SessionError, SessionToken, UiSession, UiUpdateError,
+    UiUpdatePhase,
+};
 use crate::protocol::OtaState;
 
 const UPDATE_RECOVERY_TIMEOUT_MS: u32 = 45_000;
@@ -13,6 +16,7 @@ pub(super) const UPDATE_PAGE_COUNT: u8 = lcm_protocol::update::APP_PAGES_U8;
 #[derive(Clone, Copy)]
 pub(super) struct UpdateFlow {
     pub(super) phase: UiUpdatePhase,
+    pub(super) error: UiUpdateError,
     pub(super) target_version: u32,
     pub(super) expected_crc16: u16,
     pub(super) next_page: u8,
@@ -27,6 +31,7 @@ impl UpdateFlow {
     pub(super) const fn idle() -> Self {
         Self {
             phase: UiUpdatePhase::Idle,
+            error: UiUpdateError::None,
             target_version: 0,
             expected_crc16: 0,
             next_page: 0,
@@ -40,6 +45,7 @@ impl UpdateFlow {
 
     fn begin_waiting(&mut self, target_version: u32, crc16: u16, restarts: u8) {
         self.phase = UiUpdatePhase::Waiting;
+        self.error = UiUpdateError::None;
         self.target_version = target_version;
         self.expected_crc16 = crc16;
         self.restarts_left = restarts;
@@ -75,6 +81,7 @@ impl UpdateFlow {
             },
             OtaState::Error => Self {
                 phase: UiUpdatePhase::Error,
+                error: UiUpdateError::FirmwareFailed,
                 watching_existing: true,
                 ..Self::idle()
             },
@@ -110,14 +117,21 @@ impl UpdateFlow {
                         self.phase = if version_matches && pages_sent == UPDATE_PAGE_COUNT {
                             UiUpdatePhase::Done
                         } else {
+                            self.error = UiUpdateError::VersionMismatch;
                             UiUpdatePhase::Error
                         };
                     }
-                    OtaState::Error | OtaState::Idle | OtaState::Loading => {
+                    OtaState::Error => {
+                        self.error = UiUpdateError::FirmwareFailed;
+                        self.phase = UiUpdatePhase::Error;
+                    }
+                    OtaState::Idle | OtaState::Loading => {
+                        self.error = UiUpdateError::Interrupted;
                         self.phase = UiUpdatePhase::Error;
                     }
                     OtaState::Armed => {
                         if self.phase == UiUpdatePhase::Sending {
+                            self.error = UiUpdateError::Unconfirmed;
                             self.phase = UiUpdatePhase::Error;
                         }
                     }
@@ -219,6 +233,7 @@ impl UiSession {
                 MAX_AUTOMATIC_RESTARTS,
             );
         } else {
+            self.update.error = UiUpdateError::Interrupted;
             self.update.phase = UiUpdatePhase::Error;
         }
         Ok(())
@@ -272,6 +287,10 @@ impl UiSession {
         self.update.phase
     }
 
+    pub(crate) const fn update_error(&self) -> UiUpdateError {
+        self.update.error
+    }
+
     pub(crate) const fn target_version(&self) -> u32 {
         self.update.target_version
     }
@@ -291,14 +310,7 @@ impl UiSession {
         if self.update.phase != UiUpdatePhase::Uploading {
             return Err(SessionError::NotUploading);
         }
-        self.update.phase = UiUpdatePhase::Error;
-        Ok(())
-    }
-
-    pub(crate) fn fail_update(&mut self, token: SessionToken) -> Result<(), SessionError> {
-        if !self.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
+        self.update.error = UiUpdateError::Interrupted;
         self.update.phase = UiUpdatePhase::Error;
         Ok(())
     }
@@ -334,6 +346,7 @@ impl UiSession {
         }
         if self.update.phase == UiUpdatePhase::Waiting {
             if elapsed >= self.update.recovery_remaining_ms {
+                self.update.error = UiUpdateError::Unconfirmed;
                 self.update.phase = UiUpdatePhase::Error;
                 return effects;
             }
@@ -359,6 +372,7 @@ impl UiSession {
             || self.update.phase == UiUpdatePhase::Sending
         {
             if elapsed >= self.update.ready_remaining_ms {
+                self.update.error = UiUpdateError::Unconfirmed;
                 self.update.phase = UiUpdatePhase::Error;
             } else {
                 self.update.ready_remaining_ms =

@@ -26,6 +26,7 @@ Rectangle {
     readonly property var uiIntent: ({ beginImage: 0, armEmbedded: 1, retryRecovery: 2, resetUpdate: 3, settings: 4, cancelSettings: 5 })
     readonly property var uiSettingsKind: ({ read: 0, preview: 1, clearPreview: 2, commit: 3 })
     readonly property var uiPhaseCode: ({ idle: 0, upload: 1, waiting: 2, ready: 3, sending: 4, done: 5, error: 6, externalLoading: 7 })
+    readonly property var updateErrorCode: ({ none: 0, firmwareFailed: 1, versionMismatch: 2, unconfirmed: 3, interrupted: 4 })
     readonly property var uiStatusCode: ({ ok: 0, stale: 1, busy: 2, invalid: 3, state: 4, duplicate: 5, queued: 6, ignored: 7 })
     readonly property int uiPollReplyLength: 37
     readonly property int requestTimeoutMs: 3000
@@ -113,7 +114,8 @@ Rectangle {
     readonly property int uiPageHeaderLength: 5
     readonly property var uiPollFlag: ({
         lcmLive: 0x01, watchingExisting: 0x02, settingsAttempted: 0x04,
-        previewUnsupported: 0x08, settingsLoaded: 0x10
+        previewUnsupported: 0x08, settingsLoaded: 0x10,
+        updateErrorShift: 5, updateErrorMask: 0xe0
     })
     readonly property var settingsGuardFlag: ({
         canWrite: 0x01, telemetryFresh: 0x02, stationary: 0x04,
@@ -403,12 +405,19 @@ Rectangle {
     property int uiPhase: 0
     readonly property var uiPhaseNames: ["idle", "upload", "waiting", "ready", "sending", "done", "error", "externalLoading"]
     readonly property string phase: uiPhase >= 0 && uiPhase < uiPhaseNames.length ? uiPhaseNames[uiPhase] : "error"
-    readonly property bool busy: uiPhase === 1 || uiPhase === 2 || uiPhase === 3 || uiPhase === 4 || uiPhase === 7
+    readonly property bool updateStartPending: pending === cmd.ui && pendingSubcommand === uiSub.intent
+        && pendingPacket && (pendingPacket[uiRequestOffset.intentKind] === uiIntent.beginImage
+                             || pendingPacket[uiRequestOffset.intentKind] === uiIntent.armEmbedded)
+    property bool updateAwaitingSnapshot: false
+    readonly property bool busy: uiPhase === uiPhaseCode.upload || uiPhase === uiPhaseCode.waiting
+        || uiPhase === uiPhaseCode.ready || uiPhase === uiPhaseCode.sending
+        || uiPhase === uiPhaseCode.externalLoading || updateStartPending || updateAwaitingSnapshot
     property int page: 0
     property double imageCrc16: 0
     property string lastCommit: ""
     property bool writeConfirmed: false
     property int updateState: 0
+    property int updateError: updateErrorCode.none
     property int pagesSent: 0
     property double confirmedVersion: 0
     property bool demoMode: false
@@ -568,7 +577,9 @@ Rectangle {
         resetSettings()
         sessionToken = 0
         uiPhase = uiPhaseCode.idle
+        updateAwaitingSnapshot = false
         updateState = 0
+        updateError = updateErrorCode.none
         pagesSent = 0
         page = 0
         confirmedVersion = 0
@@ -663,20 +674,15 @@ Rectangle {
                 || writeConfirmed || !confirming || bridgeTxState >= updateStateCode.armed || !sessionToken) return
         confirming = false
         confirmClear = false
-        watchingExisting = false
-        updateState = 0
-        pagesSent = 0
-        confirmedVersion = 0
         page = 0
         failed = false
+        updateAwaitingSnapshot = true
         resetSettings()
         if (useEmbedded) {
             message = "Arming bundled firmware…"
-            uiPhase = uiPhaseCode.waiting
             sendUiIntent(uiIntent.armEmbedded, [])
         } else {
             message = "Preparing upload…"
-            uiPhase = uiPhaseCode.upload
             sendUiIntent(uiIntent.beginImage, [
                 version & 255, (version >>> 8) & 255,
                 (version >>> 16) & 255, (version >>> 24) & 255,
@@ -864,6 +870,7 @@ Rectangle {
         if (b.length !== uiPollReplyLength || b[uiReplyOffset.status] !== uiStatusCode.ok
                 || b[uiReplyOffset.uiPhase] > uiPhaseCode.externalLoading
                 || b[uiReplyOffset.updateState] > updateStateCode.error
+                || ((b[uiReplyOffset.pollFlags] & uiPollFlag.updateErrorMask) >> uiPollFlag.updateErrorShift) > updateErrorCode.interrupted
                 || b[uiReplyOffset.pagesSent] > appPageCount || b[uiReplyOffset.uploadPage] > appPageCount
                 || b[uiReplyOffset.settingsPollPhase] > settingsPollPhaseCode.unsupported
                 || b[uiReplyOffset.settingsStatus] > settingsStatusCode.saveFailed
@@ -878,6 +885,7 @@ Rectangle {
             return
         }
         if (b[uiReplyOffset.uartStatus] !== uartStatusCode.ready) {
+            applyUpdateSnapshot(b)
             applySettingsSnapshot(b)
             uartFailed(b[uiReplyOffset.uartStatus])
             return
@@ -901,6 +909,7 @@ Rectangle {
                 && (!image || writeConfirmed)) settingsRead()
     }
     function applyUpdateSnapshot(b) {
+        updateAwaitingSnapshot = false
         var wasPhase = uiPhase
         var wasPagesSent = pagesSent
         uiPhase = b[uiReplyOffset.uiPhase]
@@ -908,15 +917,8 @@ Rectangle {
         pagesSent = b[uiReplyOffset.pagesSent]
         page = b[uiReplyOffset.uploadPage]
         confirmedVersion = u32(b, uiReplyOffset.confirmedVersion)
+        updateError = (b[uiReplyOffset.pollFlags] & uiPollFlag.updateErrorMask) >> uiPollFlag.updateErrorShift
         watchingExisting = (b[uiReplyOffset.pollFlags] & uiPollFlag.watchingExisting) !== 0
-        // A result from before this connection is not news. Show only what we watched.
-        if (wasPhase === uiPhaseCode.idle && (uiPhase === uiPhaseCode.done || uiPhase === uiPhaseCode.error)) {
-            uiPhase = uiPhaseCode.idle
-            if (updateState === updateStateCode.done || updateState === updateStateCode.error) {
-                updateState = updateStateCode.idle
-                pagesSent = 0
-            }
-        }
         bridgeTxState = updateState === updateStateCode.armed || updateState === updateStateCode.sending
             ? updateState : 0
         var phaseChanged = wasPhase !== uiPhase
@@ -953,11 +955,14 @@ Rectangle {
             break
         case uiPhaseCode.error:
             failed = true
-            if (updateState === updateStateCode.error)
+            if (updateError === updateErrorCode.firmwareFailed ||
+                    (updateError === updateErrorCode.none && updateState === updateStateCode.error))
                 message = "Update failed. Check the board before retrying."
-            else if (updateState === updateStateCode.done)
+            else if (updateError === updateErrorCode.versionMismatch ||
+                     (updateError === updateErrorCode.none && updateState === updateStateCode.done))
                 message = "The LCM reported an incomplete installation or a different version."
-            else if (updateState === updateStateCode.armed || updateState === updateStateCode.sending)
+            else if (updateError === updateErrorCode.unconfirmed ||
+                     (updateError === updateErrorCode.none && (updateState === updateStateCode.armed || updateState === updateStateCode.sending)))
                 message = "Update unconfirmed. Keep power on and check the bridge."
             else
                 message = "Bridge reset before update completed. Retry."
@@ -999,6 +1004,8 @@ Rectangle {
     }
     function failUiIntent(packet, status) {
         var intent = packet[uiRequestOffset.intentKind]
+        if (intent === uiIntent.beginImage || intent === uiIntent.armEmbedded)
+            updateAwaitingSnapshot = false
         if (status === uiStatusCode.stale) reopenSession()
         if (intent === uiIntent.settings) {
             settingsRejected = true
@@ -1014,7 +1021,6 @@ Rectangle {
             return
         }
         if (intent === uiIntent.cancelSettings) return
-        if (intent === uiIntent.beginImage || intent === uiIntent.armEmbedded) uiPhase = uiPhaseCode.idle
         if (status === uiStatusCode.stale)
             finish("Bridge session expired. Retry.", true)
         else if (intent === uiIntent.armEmbedded && status === uiStatusCode.invalid)
@@ -1069,6 +1075,8 @@ Rectangle {
     }
     function pageReply(status) {
         if (status !== uiStatusCode.ok && status !== uiStatusCode.duplicate) {
+            updateAwaitingSnapshot = false
+            page = 0
             uiPhase = uiPhaseCode.idle
             finish("Bridge rejected the upload. Reconnect and retry.", true)
             reopenSession()
@@ -1091,11 +1099,6 @@ Rectangle {
             break
         case uiIntent.resetUpdate:
             uiPhase = uiPhaseCode.idle
-            updateState = 0
-            pagesSent = 0
-            confirmedVersion = 0
-            bridgeTxState = 0
-            watchingExisting = false
             finish("Update discarded.", false)
             break
         case uiIntent.settings:

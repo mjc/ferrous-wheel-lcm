@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui_session::UiUpdateError;
 use vescpkg_rs::pin_init::PtrPinWith;
 
 fn short_frame(payload: u8) -> [u8; 6] {
@@ -41,6 +42,24 @@ fn loader_traffic_invalidates_idle_ui_settings() {
     feed(&mut state, &request, &mut [0; MAX_TX_CHUNK]);
     assert!(!state.ui.settings_loaded());
     assert!(!state.ui.settings_attempted());
+}
+
+#[test]
+fn ui_snapshot_encodes_rust_update_error_in_reserved_poll_flag_bits() {
+    let mut state = BridgeState::new();
+    let token = state.ui.open(OtaState::Idle, false).token;
+    assert!(state.ui.embedded_armed(token, 9, false, false).is_ok());
+    state
+        .ui
+        .advance(1, OtaState::Done, lcm_protocol::update::APP_PAGES_U8 - 1, 9);
+
+    let Some(snapshot) = state.ui_snapshot(token) else {
+        panic!("active UI session must return a snapshot");
+    };
+    assert_eq!(
+        (snapshot.flags.bits() & 0xe0) >> 5,
+        UiUpdateError::VersionMismatch.id()
+    );
 }
 
 #[test]

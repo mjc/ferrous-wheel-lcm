@@ -31,6 +31,29 @@ pub enum UiUpdatePhase {
     ExternalLoading = 7,
 }
 
+/// VESC-side classification for a failed update outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UiUpdateError {
+    None = 0,
+    FirmwareFailed = 1,
+    VersionMismatch = 2,
+    Unconfirmed = 3,
+    Interrupted = 4,
+}
+
+impl UiUpdateError {
+    pub(crate) const fn id(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::FirmwareFailed => 1,
+            Self::VersionMismatch => 2,
+            Self::Unconfirmed => 3,
+            Self::Interrupted => 4,
+        }
+    }
+}
+
 impl UiUpdatePhase {
     pub(crate) const fn id(self) -> u8 {
         match self {
@@ -155,10 +178,21 @@ impl UiSession {
         if self.update.phase == UiUpdatePhase::Uploading {
             self.update = update::UpdateFlow::idle();
             effects.reset_update = true;
-        } else if self.update.phase == UiUpdatePhase::Idle
-            || (self.update.phase == UiUpdatePhase::Error && ota_state.is_active())
-        {
+        } else if matches!(
+            self.update.phase,
+            UiUpdatePhase::Idle | UiUpdatePhase::Done | UiUpdatePhase::Error
+        ) && matches!(
+            ota_state,
+            OtaState::Loading | OtaState::Armed | OtaState::Sending
+        ) {
             self.update.adopt(ota_state);
+        } else if matches!(
+            self.update.phase,
+            UiUpdatePhase::Done | UiUpdatePhase::Error
+        ) {
+            // Terminal results belong to the UI session that observed them.
+            // A new session can adopt active work, but must not replay an old result.
+            self.update = update::UpdateFlow::idle();
         }
         OpenResult {
             token: SessionToken(self.active_token),
@@ -179,7 +213,7 @@ impl UiSession {
 mod tests {
     use super::{
         PageDecision, SessionError, SessionToken, SettingsIntent, SettingsIntentKind,
-        SettingsRequest, UPDATE_PAGE_COUNT, UiSession, UiUpdatePhase,
+        SettingsRequest, UPDATE_PAGE_COUNT, UiSession, UiUpdateError, UiUpdatePhase,
     };
     use crate::protocol::OtaState;
 
@@ -307,14 +341,17 @@ mod tests {
         assert_eq!(session.embedded_armed(token, 9, false, false), Ok(()));
         session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT - 1, 9);
         assert_eq!(session.update_phase(), UiUpdatePhase::Error);
+        assert_eq!(session.update_error(), UiUpdateError::VersionMismatch);
 
         assert_eq!(session.embedded_armed(token, 9, false, false), Ok(()));
         session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT, 8);
         assert_eq!(session.update_phase(), UiUpdatePhase::Error);
+        assert_eq!(session.update_error(), UiUpdateError::VersionMismatch);
 
         assert_eq!(session.embedded_armed(token, 9, false, false), Ok(()));
         session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT, 9);
         assert_eq!(session.update_phase(), UiUpdatePhase::Done);
+        assert_eq!(session.update_error(), UiUpdateError::None);
     }
 
     #[test]
@@ -334,6 +371,34 @@ mod tests {
         let next = session.open(OtaState::Sending, false);
         assert!(!next.effects.reset_update);
         assert_eq!(session.update_phase(), UiUpdatePhase::Sending);
+    }
+
+    #[test]
+    fn new_ui_session_suppresses_terminal_results_but_adopts_active_updates() {
+        let (mut session, token) = opened(OtaState::Idle);
+        assert_eq!(session.embedded_armed(token, 9, false, false), Ok(()));
+        session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT, 9);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Done);
+
+        let reopened = session.open(OtaState::Done, false);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Idle);
+        assert_eq!(session.update_error(), UiUpdateError::None);
+        assert!(!reopened.effects.reset_update);
+
+        let active = session.open(OtaState::Armed, false);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Ready);
+        assert!(session.watching_existing());
+        assert!(!active.effects.reset_update);
+
+        let (mut failed, _) = opened(OtaState::Loading);
+        assert_eq!(failed.update_phase(), UiUpdatePhase::ExternalLoading);
+        failed.advance(1, OtaState::Error, 0, 0);
+        assert_eq!(failed.update_phase(), UiUpdatePhase::Error);
+        assert_eq!(failed.update_error(), UiUpdateError::FirmwareFailed);
+        let reopened = failed.open(OtaState::Idle, false);
+        assert_eq!(failed.update_phase(), UiUpdatePhase::Idle);
+        assert_eq!(failed.update_error(), UiUpdateError::None);
+        assert!(!reopened.effects.reset_update);
     }
 
     #[test]
@@ -385,16 +450,19 @@ mod tests {
         let effects = waiting.advance(45_000, OtaState::Armed, 0, 0);
         assert!(!effects.enter_ota);
         assert_eq!(waiting.update_phase(), UiUpdatePhase::Error);
+        assert_eq!(waiting.update_error(), UiUpdateError::Unconfirmed);
 
         let (mut ready, _) = opened(OtaState::Armed);
         ready.advance(60_000, OtaState::Armed, 0, 0);
         ready.advance(60_000, OtaState::Armed, 0, 0);
         assert_eq!(ready.update_phase(), UiUpdatePhase::Error);
+        assert_eq!(ready.update_error(), UiUpdateError::Unconfirmed);
 
         let (mut sending, _) = opened(OtaState::Sending);
         sending.advance(60_000, OtaState::Sending, 1, 0);
         sending.advance(60_000, OtaState::Sending, 1, 0);
         assert_eq!(sending.update_phase(), UiUpdatePhase::Error);
+        assert_eq!(sending.update_error(), UiUpdateError::Unconfirmed);
     }
 
     #[test]

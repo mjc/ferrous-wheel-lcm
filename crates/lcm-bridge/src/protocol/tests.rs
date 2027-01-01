@@ -1,6 +1,6 @@
 use super::*;
 use crate::state::SettingsPhase;
-use crate::ui_session::UiUpdatePhase;
+use crate::ui_session::{UiUpdateError, UiUpdatePhase};
 use lcm_protocol::PAGE_SIZE;
 use lcm_protocol::update as layout;
 use std::{format, string::ToString};
@@ -157,6 +157,17 @@ fn enum_wire_codes_match_protocol() {
 
 #[test]
 fn qml_command_and_layout_constants_match_rust_protocol() {
+    for (name, value) in [
+        ("none", UiUpdateError::None.id()),
+        ("firmwareFailed", UiUpdateError::FirmwareFailed.id()),
+        ("versionMismatch", UiUpdateError::VersionMismatch.id()),
+        ("unconfirmed", UiUpdateError::Unconfirmed.id()),
+        ("interrupted", UiUpdateError::Interrupted.id()),
+    ] {
+        assert_qml_object_field("updateErrorCode", name, value);
+    }
+    assert_qml_object_field("uiPollFlag", "updateErrorShift", 5);
+    assert_qml_object_field("uiPollFlag", "updateErrorMask", "0xe0");
     for (name, value) in [
         ("status", CMD_STATUS),
         ("hello", CMD_HELLO),
@@ -502,7 +513,7 @@ fn qml_ui_offsets_find_encoded_snapshot_fields() {
         },
         target_version: 0x3433_3231,
         upload_page: 0x41,
-        flags: crate::state::UiSnapshotFlags::from_bits_for_test(0x1f),
+        flags: crate::state::UiSnapshotFlags::from_bits_for_test(0x1f | (3 << 5)),
         settings_current: Some(SettingsIntent::new(SettingsIntentKind::Commit, 0x52, 0x63)),
         settings: SettingsPollSnapshot {
             phase: SettingsPhase::Done,
@@ -547,7 +558,7 @@ fn qml_ui_offsets_find_encoded_snapshot_fields() {
         ("settingsRideEffect", 13),
         ("settingsDutyPct", 87),
         ("settingsPersonalHue", 0x49),
-        ("pollFlags", 0x1f),
+        ("pollFlags", 0x7f),
         ("uartStatus", UartStatus::Ready.id()),
         ("settingsKind", SettingsIntentKind::Commit as u8),
     ] {

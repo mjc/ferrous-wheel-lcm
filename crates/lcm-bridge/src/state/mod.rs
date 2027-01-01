@@ -410,7 +410,9 @@ impl BridgeState {
                     | (u8::from(self.ui.watching_existing()) << 1)
                     | (u8::from(self.ui.settings_attempted()) << 2)
                     | (u8::from(self.ui.preview_unsupported()) << 3)
-                    | (u8::from(self.ui.settings_loaded()) << 4),
+                    | (u8::from(self.ui.settings_loaded()) << 4)
+                    // The upper three bits were reserved; legacy clients mask the lower five.
+                    | (self.ui.update_error().id() << 5),
             ),
             settings_current: self.ui.settings_current(),
             settings: self.settings_snapshot(),
@@ -473,7 +475,7 @@ impl BridgeState {
         self.ui
             .embedded_armed(token, app.version.get(), false, false)?;
         if self.update.arm_fallback(app.bytes, app.crc16).is_err() {
-            let _ = self.ui.fail_update(token);
+            let _ = self.ui.reset_update(token);
             self.update.reset();
             return Err(SessionError::InvalidImage);
         }
