@@ -216,12 +216,15 @@ proptest! {
     #[test]
     fn fresh_input_bit_packing_round_trips(
         pads in arb_footpad(),
-        stationary in any::<bool>(),
-        control_ok in any::<bool>(),
+        (eligibility, stationary, control_ok) in prop_oneof![
+            Just((super::ControlEligibility::Ineligible, false, false)),
+            Just((super::ControlEligibility::GenericVesc, false, true)),
+            Just((super::ControlEligibility::StationaryRefloat, true, true)),
+        ],
         locked in any::<bool>(),
         fault in any::<bool>(),
     ) {
-        let fi = super::FreshInput::new(pads, stationary, control_ok, locked, fault);
+        let fi = super::FreshInput::from(super::ControlInputs { pads, eligibility, locked, fault });
         prop_assert_eq!(fi.pads(), pads);
         prop_assert_eq!(fi.allows_parked_actions(), stationary && pads.is_clear());
         prop_assert_eq!(fi.allows_parked_display(), control_ok && pads.is_clear());
