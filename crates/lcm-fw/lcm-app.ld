@@ -6,7 +6,13 @@ MEMORY {
 }
 SECTIONS {
     .marker : { KEEP(*(.marker)) } > ROM
-    .text : { KEEP(*(.text.Reset)) *(.text .text.*) *(.rodata .rodata.*) } > ROM
+    /* Fill alignment gaps with Thumb UDF #0 (little endian). LLD's default
+       0xd4d4 decodes as a conditional branch into unrelated code. */
+    .text : {
+        KEEP(*(.text.Reset))
+        *(.text .text.*)
+        *(.rodata .rodata.*)
+    } > ROM =0x00de00de
     /DISCARD/ : { *(.ARM.exidx* .ARM.extab*) }
     .ramcode : ALIGN(4) {
         ram_start = .;

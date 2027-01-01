@@ -939,6 +939,34 @@ fn encode_bl(pc: u32, target: u32) -> (u16, u16) {
 }
 
 #[test]
+fn thumb_padding_must_not_create_a_branch_into_an_eeprom_write() {
+    // The app linker fills gaps with UDF #0. LLD's default 0xd4d4 is a
+    // real BMI: at offset 86 it jumps to the literal load at offset 2,
+    // skipping the assignment to r7. The auditor must honor that edge.
+    let image = |value, padding| {
+        let mut code = [0x46c0; 44]; // NOPs up to the aligned literal pool
+        code[0] = movs_imm(7, value);
+        code[1] = ldr_lit(3, 21); // aligned PC + 84 = offset 88
+        code[2] = str_imm(7, 3, 0);
+        code[3] = 0x4770; // bx lr
+        code[43] = padding;
+        build_thumb_image(APP_BASE, Some(APP_MARKER), &code, &[FLASH_ECR])
+    };
+    let udf = 0xde00;
+    verify_binary(Policy::App, APP_BASE, &image(0, udf)).unwrap();
+    for rejected in [image(0, 0xd4d4), image(1, udf)] {
+        assert!(matches!(
+            verify_binary(Policy::App, APP_BASE, &rejected),
+            Err(AuditError::ForbiddenAppPeripheralWrite {
+                peripheral: AppPeripheral::FlashCtrl,
+                addr: FLASH_ECR,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn bl_preserves_proven_callee_saved_constants_and_rejects_rogue_callees() {
     // Caller pattern matching LLVM hoisting `movs r4, #0` across `bl callee`:
     //   [0] movs r4, #0
