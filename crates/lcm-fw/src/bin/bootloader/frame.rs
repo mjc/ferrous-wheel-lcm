@@ -1,5 +1,8 @@
 //! Aligned UART frame storage shared by the installer and transport.
-use hk32f030m::{PAGE_SIZE, hal::flash::FlashPage};
+use hk32f030m::{
+    PAGE_SIZE,
+    hal::{flash::FlashPage, usart::RxPoll},
+};
 use lcm_protocol::update::{
     BodyPage, DONE_PAGE_INDEX, FRAME_PREFIX, MANIFEST_PAGE_INDEX, REQUEST_LEN, RESPONSE_LEN,
 };
@@ -10,6 +13,7 @@ const DATA_OFFSET: usize = 13;
 const REQUEST_CHECKSUM_OFFSET: usize = 13;
 const REQUEST_END_OFFSET: usize = 15;
 const RESPONSE_CRC_END: usize = RESPONSE_LEN - 1;
+const FRAME_START: u8 = 2;
 
 const fn first_header_word(frame_len: usize) -> u32 {
     let payload_len = frame_len - SHORT_FRAME_OVERHEAD;
@@ -109,7 +113,7 @@ impl RxFrame {
     /// Build the complete request in the receive buffer and return its wire bytes.
     #[inline(always)]
     pub(super) fn prepare_request(&mut self, page: PageHeader, version: u32) -> &[u8] {
-        self.start[WIRE_OFFSET] = 2;
+        self.start[WIRE_OFFSET] = FRAME_START;
         self.prefix = const { first_header_word(REQUEST_LEN) };
         self.page_header = page;
         self.version = version;
@@ -122,15 +126,27 @@ impl RxFrame {
         &wire[..REQUEST_LEN]
     }
 
-    /// Add a byte to the response, resynchronizing at the frame start marker.
-    #[inline(always)]
-    pub(super) fn push_response_byte(&mut self, used: usize, byte: u8) -> usize {
-        self.wire_mut()[used] = byte;
-        if used != 0 || byte == 2 {
-            used + 1
-        } else {
-            used
-        }
+    /// Find a complete response within the input stream.
+    #[inline]
+    pub(super) fn read_response(&mut self, mut incoming: impl Iterator<Item = RxPoll>) -> bool {
+        let mut used = 0;
+        incoming
+            .find(|&event| {
+                used = match event {
+                    RxPoll::Empty => used,
+                    RxPoll::Error => 0,
+                    RxPoll::Byte(byte) => {
+                        self.wire_mut()[used] = byte;
+                        if used != 0 || byte == FRAME_START {
+                            used + 1
+                        } else {
+                            used
+                        }
+                    }
+                };
+                used >= RESPONSE_LEN
+            })
+            .is_some()
     }
 
     /// Check the echoed request headers, frame terminator and response CRC.

@@ -44,6 +44,8 @@ pub struct EmuConfig {
     pub(super) sender_image: Option<[u8; APP_SLOT_SIZE]>,
     /// Corrupt one byte of the first bootloader response to exercise linked RX validation.
     pub(super) corrupt_first_response: Option<(usize, u8)>,
+    /// Inject a line error after this many bytes of the first response, then queue a clean reply.
+    pub(super) first_response_line_error: Option<usize>,
     /// Hold TXE low for this many milliseconds after the first bootloader TX byte.
     pub(super) boot_tx_stall_ms: Option<u32>,
     /// Fill SRAM before reset code runs, to expose incomplete work-buffer initialization.
@@ -83,6 +85,7 @@ impl EmuConfig {
             eeprom: [0xff; EEPROM_BYTES],
             sender_image: None,
             corrupt_first_response: None,
+            first_response_line_error: None,
             boot_tx_stall_ms: None,
             sram_fill: 0,
             allow_flash_writes: false,
@@ -242,6 +245,8 @@ struct EmuState<'a> {
     rx: VecDeque<u8>,
     sender: Option<Sender<'a>>,
     corrupt_first_response: Option<(usize, u8)>,
+    first_response_line_error: Option<usize>,
+    rx_bytes_before_error: Option<usize>,
     recovery_requests: usize,
     recovery_pages: Vec<u8>,
     recovery_request_frames: Vec<[u8; REQUEST_LEN]>,
@@ -566,6 +571,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         rx: VecDeque::new(),
         sender,
         corrupt_first_response: cfg.corrupt_first_response,
+        first_response_line_error: cfg.first_response_line_error,
+        rx_bytes_before_error: None,
         recovery_requests: 0,
         recovery_pages: Vec::new(),
         recovery_request_frames: Vec::new(),
@@ -738,7 +745,13 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 } else {
                     0
                 };
+                let line_error = if st.rx_bytes_before_error == Some(0) {
+                    usart1::ISR_ERRORS
+                } else {
+                    0
+                };
                 let sr = tx_status
+                    | line_error
                     | if st.rdr.is_some()
                         && st.last_poll_ms.is_none_or(|sent| {
                             st.sim_ms - sent
@@ -763,6 +776,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 put_u32(uc, addr, sr);
             } else if addr == UART + u64::from(usart1::RDR) {
                 let byte = st.rdr.take().unwrap_or(0);
+                st.rx_bytes_before_error = st
+                    .rx_bytes_before_error
+                    .and_then(|remaining| remaining.checked_sub(1));
                 if let Some(next) = st.rx.pop_front() {
                     st.rdr = Some(next);
                 }
@@ -1807,6 +1823,13 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                                     st.first_response.get_or_insert(resp);
                                     if let Some((offset, mask)) = st.corrupt_first_response.take() {
                                         resp[offset] ^= mask;
+                                    }
+                                    if let Some(prefix) = st.first_response_line_error.take() {
+                                        st.queue_rx_bytes(&resp[..prefix]);
+                                        // Use a start-looking byte so the test also checks
+                                        // that reading RDR to clear the error discards it.
+                                        st.queue_rx_bytes(&[resp[0]]);
+                                        st.rx_bytes_before_error = Some(prefix);
                                     }
                                     st.queue_rx_bytes(&resp);
                                 }

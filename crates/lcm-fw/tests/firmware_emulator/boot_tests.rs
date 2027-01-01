@@ -1234,6 +1234,31 @@ fn bootloader_work_buffer_invalidation_is_ff_with_dirty_sram() {
 }
 
 #[test]
+fn bootloader_resynchronizes_after_a_line_error_without_resending_the_request() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(9).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let result = run_unicorn(
+        &flash,
+        EmuConfig {
+            reset_csr: rcc::CSR_SFTRSTF,
+            hold_ms: 0,
+            sender_image: Some(image),
+            allow_flash_writes: true,
+            first_response_line_error: Some(8),
+            ..EmuConfig::cold_boot()
+        },
+    );
+
+    assert_app_running_cleanly(&result);
+    let expected_pages = std::iter::once(MANIFEST_PAGE_INDEX)
+        .chain(0..BODY_PAGES)
+        .collect::<Vec<_>>();
+    assert_eq!(result.recovery_pages, expected_pages);
+    assert_eq!(result.confirms, [9; 3]);
+}
+
+#[test]
 fn bootloader_uart_retries_pending_byte_until_the_transmit_budget_expires() {
     let bins = build_firmware();
     let image = package_app(ImageVersion::try_new(9).unwrap(), &bins.app).unwrap();

@@ -5,13 +5,9 @@ use super::{
     frame::{RequestPage, RxFrame},
     nonzero_u32,
 };
-use hk32f030m::hal::{
-    flash::FlashPage,
-    time::MillisecondTick,
-    usart::{RxPoll, Uart1Ready},
-};
+use hk32f030m::hal::{flash::FlashPage, time::MillisecondTick, usart::Uart1Ready};
 use lcm_fw::board::TX_TIMEOUT_MS;
-use lcm_protocol::update::{BodyPage, ImageVersion, RESPONSE_LEN};
+use lcm_protocol::update::{BodyPage, ImageVersion};
 
 const CONFIRM_COUNT: u32 = 3;
 const RX_TIMEOUT_MS: u32 = 150;
@@ -118,23 +114,13 @@ fn drive_wire(
     }
 
     let mut ticks_left = RX_TIMEOUT_MS;
-    // An error discards the partial frame. A complete frame ends the poll stream.
-    let mut used = 0;
-    let full = from_fn(|| {
+    let incoming = from_fn(|| {
         if tick.tick() {
             ticks_left = ticks_left.checked_sub(1)?;
         }
         (ticks_left != 0).then(|| uart.poll_rx())
-    })
-    .map(|event| {
-        used = match event {
-            RxPoll::Empty => used,
-            RxPoll::Error => 0,
-            RxPoll::Byte(byte) => frame.push_response_byte(used, byte),
-        };
-        used
-    })
-    .any(|used| used >= RESPONSE_LEN);
+    });
+    let full = frame.read_response(incoming);
     if full && frame.has_valid_response(page) {
         WireProgress::PageReady
     } else {
