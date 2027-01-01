@@ -5,7 +5,7 @@ use super::{
     transport::{Request, exchange},
 };
 use hk32f030m::hal::{
-    flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
+    flash::{self, FlashPage, RamcodeReady},
     startup::PolledHardware,
 };
 use lcm_fw::board::boot::{recovery_led, recovery_requested, wait_for_recovery_release};
@@ -24,10 +24,10 @@ fn program_page(ramcode: &RamcodeReady, page: PageIndex, data: &FlashPage) -> Op
     #[expect(unsafe_code, reason = "invoke .ramcode page writer with IRQs disabled")]
     // SAFETY: `PageIndex` maps only to application pages; RAMcode is resident
     // and interrupts remain masked throughout the bootloader.
-    let outcome = unsafe {
+    unsafe {
         ramcode::program_and_verify_main_page(ramcode, page.flash_page(), data.as_halfwords())
-    };
-    (outcome == FlashProgramResult::Ok).then_some(())
+    }
+    .ok()
 }
 
 // Consuming this state drops the only bootable entry before touching flash.

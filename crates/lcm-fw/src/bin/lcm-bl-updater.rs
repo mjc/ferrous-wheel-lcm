@@ -14,7 +14,7 @@ fn main() {}
 #[cfg(all(target_os = "none", feature = "bl-updater"))]
 mod target {
     use hk32f030m::hal::{
-        flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
+        flash::{self, FlashPage, FlashProgramError, RamcodeReady},
         iwdg::Watchdog,
         startup::ResetEntry,
         system,
@@ -30,7 +30,7 @@ mod target {
         hk32f030m::flash_ramcode!();
     }
 
-    const MAX_RETRIES: u8 = 3;
+    const MAX_ATTEMPTS: u8 = 3;
     const NEW_BL: &[u8] = include_bytes!(env!("LCM_BL_IMAGE_PATH"));
 
     // Materialize the erased tail once at link time. Only the sealed prefix
@@ -75,7 +75,7 @@ mod target {
                 .all(|(i, &byte)| byte == expected[i])
         }
 
-        fn write(self, ramcode: &RamcodeReady, data: &FlashPage) -> Result<(), InstallError> {
+        fn write(self, ramcode: &RamcodeReady, data: &FlashPage) -> Result<(), FlashProgramError> {
             write_page(ramcode, self.0, data)
         }
     }
@@ -155,12 +155,16 @@ mod target {
         }
     }
 
-    #[repr(u8)]
     enum InstallError {
-        RefusedBeforeErase = 1,
-        FailedAfterErase = 2,
-        InvalidImage = 3,
-        NoAttempts = 4,
+        Flash,
+        InvalidImage,
+        AttemptsExhausted,
+    }
+
+    impl From<FlashProgramError> for InstallError {
+        fn from(_: FlashProgramError) -> Self {
+            Self::Flash
+        }
     }
 
     #[inline(never)]
@@ -168,17 +172,13 @@ mod target {
         ramcode: &RamcodeReady,
         page: MainFlashPage,
         data: &FlashPage,
-    ) -> Result<(), InstallError> {
+    ) -> Result<(), FlashProgramError> {
         Watchdog::pet();
         #[expect(unsafe_code, reason = "invoke .ramcode page writer with IRQs disabled")]
         // SAFETY: `page` is validated outside `lcm-shim` (pages 2..16, 16, or 127),
         // `data` is 4-byte aligned in SRAM, and interrupts remain masked.
-        let result =
-            unsafe { ramcode::program_and_verify_main_page(ramcode, page, data.as_halfwords()) };
-        match result {
-            FlashProgramResult::Ok => Ok(()),
-            FlashProgramResult::RefusedBeforeErase => Err(InstallError::RefusedBeforeErase),
-            FlashProgramResult::FailedAfterErase => Err(InstallError::FailedAfterErase),
+        unsafe {
+            ramcode::program_and_verify_main_page(ramcode, page, data.as_halfwords())
         }
     }
 
@@ -219,29 +219,17 @@ mod target {
         header_page: SlotAPage,
         buf_slot: &mut core::mem::MaybeUninit<FlashPage>,
     ) -> Result<(), InstallError> {
-        let mut last_err = InstallError::NoAttempts;
-        for _ in 0..MAX_RETRIES {
-            match install_slot_a_once(ramcode, header_page, buf_slot) {
-                Ok(()) => return Ok(()),
-                Err(err) => last_err = err,
-            }
-        }
-        Err(last_err)
+        (0..MAX_ATTEMPTS)
+            .find_map(|_| install_slot_a_once(ramcode, header_page, buf_slot).ok())
+            .ok_or(InstallError::AttemptsExhausted)
     }
 
     fn update_slot_a() -> Result<(), InstallError> {
-        // Never run if the embedded Slot A image itself fails validation.
-        if NEW_BL.len() > BL_SIZE
-            || verify_bl_slot(
-                &NEW_BL_PADDED[..NEW_BL.len()],
-                BL_SLOT_A_MAGIC,
-                BL_BASE,
-                BL_SIZE,
-            )
-            .is_none()
-        {
-            return Err(InstallError::InvalidImage);
-        }
+        let embedded = NEW_BL_PADDED
+            .get(..NEW_BL.len())
+            .ok_or(InstallError::InvalidImage)?;
+        verify_bl_slot(embedded, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)
+            .ok_or(InstallError::InvalidImage)?;
 
         #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
@@ -254,11 +242,12 @@ mod target {
             if flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK {
                 verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)
                     .ok_or(InstallError::InvalidImage)?;
-                return write_page(
+                write_page(
                     &ramcode,
                     PageIndex::MANIFEST.flash_page(),
                     fill_erased(&mut buf_slot),
-                );
+                )?;
+                return Ok(());
             }
             install_slot_a(&ramcode, SlotA::header(), &mut buf_slot)?;
         }

@@ -16,7 +16,7 @@ fn main() {}
 #[cfg(all(target_os = "none", feature = "shim-migrator"))]
 mod target {
     use hk32f030m::hal::{
-        flash::{self, FlashPage, FlashProgramResult, RamcodeReady},
+        flash::{self, FlashPage, RamcodeReady},
         gpio,
         iwdg::Watchdog,
         system,
@@ -104,7 +104,7 @@ mod target {
             let res = unsafe {
                 ramcode::program_and_verify_main_page(ramcode, page, data.as_halfwords())
             };
-            if res == FlashProgramResult::Ok && page_matches(page, &data.bytes) {
+            if res.is_ok() && page_matches(page, &data.bytes) {
                 return true;
             }
         }
