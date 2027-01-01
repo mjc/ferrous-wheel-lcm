@@ -236,7 +236,8 @@ TestCase {
         deliver(VescIf.pageReply(retry, 0))
         compare(ui.page, 1)
 
-        for (var i = 1; i < ui.appPageCount; ++i) {
+        compare(ui.appPageCount, 112, "the complete firmware image has 112 pages")
+        for (var i = 1; i < 112; ++i) {
             page = sent()
             compare(page[4], i)
             compare(page.length, ui.appPageSizeBytes + 5)
@@ -250,7 +251,7 @@ TestCase {
             deliver(VescIf.pageReply(page, 0))
             compare(ui.page, i + 1)
         }
-        compare(ui.page, ui.appPageCount)
+        compare(ui.page, 112)
         verify(!ui.writeConfirmed, "page ACKs alone do not confirm installation")
 
         ui.nextPoll = 0
@@ -1079,6 +1080,27 @@ TestCase {
         deliver(helloReply(43, 120, 1))
         verify(ui.live && ui.lcmSeen)
         compare(ui.seenFrames, 1)
+    }
+
+    function test_firstInstallWarningTracksFreshTrafficAndReconnect() {
+        visible = true
+        ui.visible = true
+        var warning = findChild(ui, "firstInstallWarning")
+        verify(warning)
+        ui.helloReply(new Uint8Array(helloReply(42, 1500, 1)), 1000)
+        verify(!ui.lcmSeen && !ui.showInstallHint && !warning.visible)
+        ui.helloReply(new Uint8Array(helloReply(42, 1500, 1)), 3999)
+        verify(!ui.lcmSeen && !ui.showInstallHint && !warning.visible)
+        ui.helloReply(new Uint8Array(helloReply(42, 1500, 1)), 4000)
+        verify(!ui.lcmSeen && ui.showInstallHint && warning.visible)
+        ui.helloReply(new Uint8Array(helloReply(43, 40, 1)), 4001)
+        verify(ui.lcmSeen && !ui.showInstallHint && !warning.visible)
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        VescIf.connected = true
+        VescIf.portConnectedChanged()
+        verify(!ui.lcmSeen && !ui.showInstallHint && !warning.visible)
+        visible = false
     }
 
     function test_malformedSettingsSnapshotFailsClosed() {
