@@ -1,11 +1,7 @@
 //! Ride bar driven by valid IMU replies. One pixel is 16 position units
 //! (four degrees). Positive roll moves toward higher LED indices.
 
-use lcm_core::{
-    Display, Percent,
-    anim::{BAR_PIXELS, scale_u8},
-    imu::ImuSample,
-};
+use lcm_core::{Display, Percent, anim::BAR_PIXELS, imu::ImuSample};
 
 const _: () = assert!(super::super::HEADLIGHT_PERIOD_MS == 20);
 const RIDE_TICKS: u16 = 120 * 50;
@@ -40,7 +36,7 @@ impl Pool {
         // Approach by one quarter of the remaining distance, rounding away
         // from zero so even the last fraction of a pixel settles exactly.
         let delta = i16::from(self.target) - i16::from(self.position);
-        let step = ((delta.unsigned_abs() + 3) >> 2).to_le_bytes()[0].cast_signed();
+        let step = delta.unsigned_abs().div_ceil(4).to_le_bytes()[0].cast_signed();
         self.position += if delta < 0 { -step } else { step };
     }
 
@@ -49,8 +45,8 @@ impl Pool {
         for pixel in pixels {
             // A two-pixel silver core with a one-pixel feather on dim blue.
             let distance = self.position.abs_diff(center);
-            let gain = 255_u8.saturating_sub(distance.saturating_sub(8).saturating_mul(16));
-            let silver = scale_u8(intensity, gain);
+            let weight = 24_u8.saturating_sub(distance).min(16);
+            let silver = ((u16::from(intensity) * u16::from(weight)) >> 4).to_le_bytes()[0];
             *pixel = [silver, silver, silver.max(intensity >> 3)];
             center += 16;
         }

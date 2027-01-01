@@ -214,6 +214,19 @@ fn ride_imu_50() {
         );
         assert!(res.periods_ms.iter().all(|&dt| dt <= 1));
         assert_eq!(res.grb.len(), t.leds.len() * 30);
+        #[cfg(feature = "mercury")]
+        if matches!(case, "lost" | "silent" | "slow") {
+            // A later ordinary IMU poll must not revive a disarmed stream.
+            let frames = res.grb.as_chunks::<30>().0;
+            for (&ms, frame) in t.leds.iter().zip(frames) {
+                if ms > t.primary[0] + 200 {
+                    assert!(
+                        frame.as_chunks::<3>().0.iter().all(|p| *p == [0, 0, 6]),
+                        "{case} {ms} ms: {frame:?}"
+                    );
+                }
+            }
+        }
         assert_eq!(times.len(), expected.len());
         if case == "lost" {
             // The first timeout can extend one interval. No subsequent probe

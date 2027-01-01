@@ -179,7 +179,8 @@ pub fn run_app() -> ! {
             // Let any due pixel transfer finish first. Reserve a 2 ms margin
             // beyond the 8 ms target. The first slow reply can still overrun.
             #[cfg(feature = "imu-probe")]
-            if matches!(probe, Probe::Idle)
+            if pending.is_some()
+                && matches!(probe, Probe::Idle)
                 && action == AppAction::Continue
                 && let Some(window) = Window::reserve(&mut uart, poll_div.spare_ticks())
                 && let Some(due) = pending.take()
