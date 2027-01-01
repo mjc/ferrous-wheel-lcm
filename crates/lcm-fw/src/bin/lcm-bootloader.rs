@@ -38,8 +38,8 @@ mod target {
     use lcm_fw::signal::ActiveOutput;
     use lcm_protocol::update::{
         APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET, APP_WRITABLE_MASK,
-        BL_SLOT_A_MAGIC, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8, BOOTLOADER_WRPR_MASK,
-        BodyPage, DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX,
+        BL_SLOT_A_MAGIC, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8, BOOTLOADER_WRPR_MASK, BodyPage,
+        DONE_PAGE_INDEX, FRAME_PREFIX, ImageVersion, MANIFEST_MAGIC, MANIFEST_PAGE_INDEX,
         MIN_APP_LEN, PageIndex, REQUEST_LEN, RESPONSE_LEN,
     };
     use vesc_leds::Grb;
@@ -683,84 +683,120 @@ mod target {
         }
     }
 
-    #[derive(Clone, Copy)]
-    struct ParsedManifest {
-        version: ImageVersion,
-        entry: u32,
-    }
+    /// A header can start a transfer. Only a verified body can supply a jump address.
+    mod manifest {
+        use super::{
+            APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET_U32, CRC_OFFSET,
+            FIELDS_LEN, FlashPage, ImageVersion, MAGIC_HI, MAGIC_LO, MIN_APP_LEN_U32, crc16, flash,
+            read_u32_le,
+        };
 
-    #[derive(Clone, Copy)]
-    struct BootableApp {
-        version: ImageVersion,
-        entry: u32,
-    }
+        struct ParsedManifest {
+            version: ImageVersion,
+            entry: u32,
+        }
 
-    #[inline(never)]
-    fn verify_manifest(manifest: &FlashPage, check_body: bool) -> Option<ParsedManifest> {
-        let page = &manifest.bytes;
-        let (fields, _) = page.split_first_chunk::<FIELDS_LEN>()?;
-        let base = APP_BASE;
-        let m0 = read_u32_le::<FIELDS_LEN, 0>(fields);
-        let m1 = read_u32_le::<FIELDS_LEN, 4>(fields);
-        if m0 != MAGIC_LO || m1 != MAGIC_HI || read_u32_le::<FIELDS_LEN, 8>(fields) != base {
-            return None;
+        #[derive(Clone, Copy)]
+        pub(super) struct VerifiedEntry(u32);
+
+        impl VerifiedEntry {
+            pub(super) fn address(self) -> u32 {
+                self.0
+            }
         }
-        let size = read_u32_le::<FIELDS_LEN, 16>(fields);
-        if !(MIN_APP_LEN_U32..=APP_BODY_SIZE_U32).contains(&size) {
-            return None;
+
+        pub(super) struct BootableApp {
+            pub(super) version: ImageVersion,
+            pub(super) entry: VerifiedEntry,
         }
-        let entry_pc = read_u32_le::<FIELDS_LEN, 20>(fields);
-        if check_body {
-            let body = flash::main_flash::<APP_BASE, APP_BODY_SIZE>();
-            // `PVAPP004` manifest CRC-16 below covers the entire body; `lcm-shim` verifies
-            // `FWB2`'s header FNV-1a on Slot B fallback, so only check header/entry bounds here.
-            let w0 = read_u32_le::<APP_BODY_SIZE, 0>(body);
-            let min_entry_off = if w0 == u32::from_le_bytes(*lcm_protocol::update::BL_SLOT_B_MAGIC)
-            {
-                if read_u32_le::<APP_BODY_SIZE, 4>(body) != entry_pc {
-                    return None;
-                }
-                16u32
+
+        enum Check {
+            Header,
+            Full,
+        }
+
+        pub(super) enum UpdateTarget {
+            App,
+            Bootloader,
+        }
+
+        pub(super) fn target(manifest: &FlashPage) -> Option<UpdateTarget> {
+            // lcm-app.ld fixes Reset at APP_BASE + 8. The updater starts with
+            // a 128-byte .bl_header, so its entry differs from the app's.
+            let parsed = verify_manifest(manifest, Check::Header)?;
+            Some(if parsed.entry == super::APP_ENTRY_PC {
+                UpdateTarget::App
             } else {
-                if w0 != m0 || read_u32_le::<APP_BODY_SIZE, 4>(body) != m1 {
+                UpdateTarget::Bootloader
+            })
+        }
+
+        #[inline(never)]
+        fn verify_manifest(manifest: &FlashPage, check: Check) -> Option<ParsedManifest> {
+            let page = &manifest.bytes;
+            let (fields, _) = page.split_first_chunk::<FIELDS_LEN>()?;
+            let base = APP_BASE;
+            let m0 = read_u32_le::<FIELDS_LEN, 0>(fields);
+            let m1 = read_u32_le::<FIELDS_LEN, 4>(fields);
+            if m0 != MAGIC_LO || m1 != MAGIC_HI || read_u32_le::<FIELDS_LEN, 8>(fields) != base {
+                return None;
+            }
+            let size = read_u32_le::<FIELDS_LEN, 16>(fields);
+            if !(MIN_APP_LEN_U32..=APP_BODY_SIZE_U32).contains(&size) {
+                return None;
+            }
+            let entry_pc = read_u32_le::<FIELDS_LEN, 20>(fields);
+            if matches!(check, Check::Full) {
+                let body = flash::main_flash::<APP_BASE, APP_BODY_SIZE>();
+                // `PVAPP004` manifest CRC-16 below covers the entire body; `lcm-shim` verifies
+                // `FWB2`'s header FNV-1a on Slot B fallback, so only check header/entry bounds here.
+                let w0 = read_u32_le::<APP_BODY_SIZE, 0>(body);
+                let min_entry_off =
+                    if w0 == u32::from_le_bytes(*lcm_protocol::update::BL_SLOT_B_MAGIC) {
+                        if read_u32_le::<APP_BODY_SIZE, 4>(body) != entry_pc {
+                            return None;
+                        }
+                        16u32
+                    } else {
+                        if w0 != m0 || read_u32_le::<APP_BODY_SIZE, 4>(body) != m1 {
+                            return None;
+                        }
+                        APP_CODE_OFFSET_U32
+                    };
+                if (entry_pc & 1) == 0
+                    || entry_pc <= base + min_entry_off
+                    || entry_pc >= base + size
+                {
                     return None;
                 }
-                APP_CODE_OFFSET_U32
-            };
-            if (entry_pc & 1) == 0 || entry_pc <= base + min_entry_off || entry_pc >= base + size {
-                return None;
+                #[expect(unsafe_code, reason = "fixed nonempty header and body")]
+                // SAFETY: both slices have fixed, nonzero lengths.
+                let calc = unsafe { crc16(crc16(0, fields), body) };
+                let (_, tail) = page.split_first_chunk::<CRC_OFFSET>()?;
+                let (crc_bytes, _) = tail.split_first_chunk::<2>()?;
+                if calc != u32::from(u16::from_be_bytes(*crc_bytes)) {
+                    return None;
+                }
             }
-            #[expect(unsafe_code, reason = "fixed image header CRC slice is non-empty")]
-            // SAFETY: `fields` is the fixed non-empty image header.
-            let header_crc = unsafe { crc16(0, fields) };
-            #[expect(unsafe_code, reason = "validated image body CRC slice is non-empty")]
-            // SAFETY: the validated image length makes `body` non-empty.
-            let calc = unsafe { crc16(header_crc, body) };
-            let (_, tail) = page.split_first_chunk::<CRC_OFFSET>()?;
-            let (crc_bytes, _) = tail.split_first_chunk::<2>()?;
-            if calc != u32::from(u16::from_be_bytes(*crc_bytes)) {
-                return None;
-            }
+            ImageVersion::try_new(read_u32_le::<FIELDS_LEN, 12>(fields)).map(|version| {
+                ParsedManifest {
+                    version,
+                    entry: entry_pc,
+                }
+            })
         }
-        ImageVersion::try_new(read_u32_le::<FIELDS_LEN, 12>(fields)).map(|version| ParsedManifest {
-            version,
-            entry: entry_pc,
-        })
-    }
 
-    #[inline(always)]
-    fn verify_bootable(manifest: &FlashPage) -> Option<BootableApp> {
-        let parsed = verify_manifest(manifest, true)?;
-        Some(BootableApp {
-            version: parsed.version,
-            entry: parsed.entry,
-        })
-    }
+        pub(super) fn verify(manifest: &FlashPage) -> Option<BootableApp> {
+            let parsed = verify_manifest(manifest, Check::Full)?;
+            Some(BootableApp {
+                version: parsed.version,
+                entry: VerifiedEntry(parsed.entry),
+            })
+        }
 
-    #[inline(always)]
-    fn verify_flash_app() -> Option<BootableApp> {
-        let manifest = flash::main_flash_page::<{ APP_BASE + APP_BODY_SIZE_U32 }>();
-        verify_bootable(manifest)
+        pub(super) fn installed() -> Option<BootableApp> {
+            verify(flash::main_flash_page::<{ APP_BASE + APP_BODY_SIZE_U32 }>())
+        }
     }
 
     #[repr(u32)]
@@ -910,7 +946,7 @@ mod target {
         uart: &Uart1Ready,
         tick: &MillisecondTick,
         reset_flags: ResetFlags,
-    ) -> Option<BootableApp> {
+    ) -> Option<manifest::VerifiedEntry> {
         let mut poll_budget = if !reset_flags.is_cold_boot() {
             RECOVERY_POLLS
         } else {
@@ -921,110 +957,108 @@ mod target {
             let _ = wait_button(tick, 0, RELEASE_WAIT_MS, RELEASE_DEBOUNCE_MS);
             poll_budget = MAINTENANCE_POLLS;
         }
-        let initial = verify_flash_app();
+        let installed = manifest::installed();
+        let initial = installed.as_ref().map(|app| app.entry);
         // Only refuse to boot (and power off on recovery timeout) when flash holds NO valid app.
         // On an IWDG reset with a valid app, offer a brief recovery window so an armed bridge can
         // recover a crash-looping app, then boot the valid app instead of dropping PA2.
-        let mut boot_entry = initial;
         const {
             assert!(APP_WRITABLE_MASK == !0x0f);
         }
-        if (!flash::wrpr()) >> 4 == 0 {
-            if boot_entry.is_none() {
-                poll_budget = MAINTENANCE_POLLS;
-            } else if poll_budget == 0 {
-                return boot_entry;
-            }
-            led(true);
-            // Only maintenance polls can need the flash writer.
-            #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
-            // SAFETY: this is the sole copy during reset, before any flash write.
-            // IRQs are masked and the linker reserves the low 256 bytes of SRAM
-            // separately from the stack. The source lies in readable main flash.
-            let ramcode = unsafe { flash::copy_ramcode() };
+        if (!flash::wrpr()) >> 4 != 0 {
+            return initial;
+        }
+        if initial.is_none() {
+            poll_budget = MAINTENANCE_POLLS;
+        } else if poll_budget == 0 {
+            return initial;
+        }
+        led(true);
+        // Only maintenance polls can need the flash writer.
+        #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
+        // SAFETY: this is the sole copy during reset, before any flash write.
+        // IRQs are masked and the linker reserves the low 256 bytes of SRAM
+        // separately from the stack. The source lies in readable main flash.
+        let ramcode = unsafe { flash::copy_ramcode() };
 
-            let mut storage = core::mem::MaybeUninit::<WorkBuf>::uninit();
-            let work = init_work_ff(&mut storage);
-            let mut ver = initial.map_or(0, |app| app.version.get());
+        let mut storage = core::mem::MaybeUninit::<WorkBuf>::uninit();
+        let work = init_work_ff(&mut storage);
+        let current_version = installed.map_or(0, |app| app.version.get());
 
-            // Phase 1: only materialize the borrowed counter when polling starts.
-            let mut remaining = poll_budget;
-            loop {
-                match exchange(
-                    uart,
-                    tick,
-                    &mut work.rx0,
-                    MANIFEST_PAGE_INDEX,
-                    ver,
-                    &mut remaining,
-                ) {
-                    ExchangeOutcome::Exhausted => return boot_entry,
-                    ExchangeOutcome::Retry => {}
-                    ExchangeOutcome::Verified => {
-                        if let Some(parsed) = verify_manifest(work.rx0.data(), false) {
-                            // App Reset is fixed at APP_BASE + 8 by lcm-app.ld.
-                            // The updater reserves its first 128 bytes for .bl_header,
-                            // so its manifest entry differs. Refuse it before erasing
-                            // the working app whenever any Slot A page is protected.
-                            if parsed.entry != APP_ENTRY_PC
-                                && flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK
-                            {
-                                return boot_entry;
-                            }
-                            break;
-                        }
+        // A timeout can still boot the installed app until its manifest is erased.
+        let mut remaining = poll_budget;
+        loop {
+            match exchange(
+                uart,
+                tick,
+                &mut work.rx0,
+                MANIFEST_PAGE_INDEX,
+                current_version,
+                &mut remaining,
+            ) {
+                ExchangeOutcome::Exhausted => return initial,
+                ExchangeOutcome::Verified => match manifest::target(work.rx0.data()) {
+                    None => continue,
+                    Some(manifest::UpdateTarget::Bootloader)
+                        if flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK =>
+                    {
+                        // Keep the working app when Slot A cannot be updated.
+                        return initial;
                     }
-                }
+                    Some(_) => break,
+                },
+                ExchangeOutcome::Retry => {}
             }
+        }
 
-            // Phase 2: invalidate flash manifest page BEFORE programming body page 0.
-            // `work.rx1.data()` is still all `0xff`; `work.rx0` keeps the manifest without copying.
-            if !replace_page(&ramcode, PageIndex::MANIFEST, work.rx1.data()) {
-                return None;
-            }
-            ver = work.rx0.rawver();
-            remaining = MAINTENANCE_POLLS;
-            let mut page = BodyPage::FIRST;
-            loop {
-                match exchange(uart, tick, &mut work.rx1, page.as_u8(), ver, &mut remaining) {
-                    ExchangeOutcome::Exhausted => return None,
-                    ExchangeOutcome::Retry => {}
-                    ExchangeOutcome::Verified => {
-                        if work.rx1.rawver() == ver {
-                            if !replace_page(&ramcode, page.as_page_index(), work.rx1.data()) {
-                                return None;
-                            }
-                            match page.next() {
-                                Some(next) => page = next,
-                                None => break,
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Verify full body CRC-16 and entry address BEFORE committing manifest page.
-            let manifest = work.rx0.data();
-            let installed = verify_bootable(manifest)?;
-            if !replace_page(&ramcode, PageIndex::MANIFEST, manifest) {
-                return None;
-            }
-            boot_entry = Some(installed);
-
-            // Phase 3: transmit 3x CONFIRM frames spaced by >= 10 ms.
-            remaining = CONFIRM_COUNT;
-            while exchange(
+        // Phase 2: invalidate flash manifest page BEFORE programming body page 0.
+        // `work.rx1.data()` is still all `0xff`; `work.rx0` keeps the manifest without copying.
+        if !replace_page(&ramcode, PageIndex::MANIFEST, work.rx1.data()) {
+            return None;
+        }
+        let transfer_version = work.rx0.rawver();
+        remaining = MAINTENANCE_POLLS;
+        let mut page = BodyPage::FIRST;
+        loop {
+            match exchange(
                 uart,
                 tick,
                 &mut work.rx1,
-                DONE_PAGE_INDEX,
-                installed.version.get(),
+                page.as_u8(),
+                transfer_version,
                 &mut remaining,
-            ) != ExchangeOutcome::Exhausted
-            {}
-            return boot_entry;
+            ) {
+                ExchangeOutcome::Exhausted => return None,
+                ExchangeOutcome::Retry => continue,
+                ExchangeOutcome::Verified if work.rx1.rawver() != transfer_version => continue,
+                ExchangeOutcome::Verified => {}
+            }
+            if !replace_page(&ramcode, page.as_page_index(), work.rx1.data()) {
+                return None;
+            }
+            let Some(next) = page.next() else { break };
+            page = next;
         }
-        boot_entry
+
+        // Verify full body CRC-16 and entry address BEFORE committing manifest page.
+        let header = work.rx0.data();
+        let installed = manifest::verify(header)?;
+        if !replace_page(&ramcode, PageIndex::MANIFEST, header) {
+            return None;
+        }
+
+        // Phase 3: transmit 3x CONFIRM frames spaced by >= 10 ms.
+        remaining = CONFIRM_COUNT;
+        while exchange(
+            uart,
+            tick,
+            &mut work.rx1,
+            DONE_PAGE_INDEX,
+            installed.version.get(),
+            &mut remaining,
+        ) != ExchangeOutcome::Exhausted
+        {}
+        Some(installed.entry)
     }
 
     #[inline(always)]
@@ -1152,7 +1186,7 @@ mod target {
             apply_reg_ops(RegOpSection::PostGpio)
         };
 
-        if let Some(app) = maintenance(&periph.uart1, &periph.tick, reset_flags)
+        if let Some(entry) = maintenance(&periph.uart1, &periph.tick, reset_flags)
             && lock_ports()
         {
             // Arm software IWDG (~3.0 s: Div256 + 1335) before booting app, then jump.
@@ -1161,9 +1195,10 @@ mod target {
                 unsafe_code,
                 reason = "jump to verified app Thumb entry with locked GPIO"
             )]
-            // SAFETY: verify_flash_app validated `entry_pc`; GPIO is locked and IRQs remain disabled.
+            // SAFETY: Only full verification yields a VerifiedEntry. GPIO is locked
+            // and IRQs remain disabled.
             unsafe {
-                system::jump_with_msp(hk32f030m::INITIAL_MSP, app.entry)
+                system::jump_with_msp(hk32f030m::INITIAL_MSP, entry.address())
             }
         }
         power_off(&periph.tick);
