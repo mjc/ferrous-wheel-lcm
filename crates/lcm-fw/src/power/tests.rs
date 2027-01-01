@@ -438,6 +438,22 @@ fn external_shutdown_waits_four_seconds_then_recovers() {
 }
 
 #[test]
+fn missed_polls_saturate_without_changing_whether_a_reply_was_seen() {
+    let mut health = CommHealth::new();
+    for alive in [false, true] {
+        if alive {
+            health.record_reply();
+        }
+        for _ in 0..256 {
+            health.record_miss();
+        }
+        assert_eq!(health.consecutive_misses(), 127);
+        assert_eq!(health.vesc_ever_alive(), alive);
+        assert_eq!(health.comm_timeout_fault(), alive);
+    }
+}
+
+#[test]
 fn comm_health_faults_only_after_alive_and_five_misses() {
     assert_eq!(COMM_TIMEOUT_MISSES, 5);
 

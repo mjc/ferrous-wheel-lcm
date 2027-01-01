@@ -402,9 +402,9 @@ impl CommHealth {
     /// Record a missed VESC poll, saturating at `0x7f`.
     #[inline(always)]
     pub fn record_miss(&mut self) {
-        let misses = self.state & 0x7f;
-        if misses < 0x7f {
-            self.state = (self.state & 0x80) | (misses + 1);
+        // Saturate before a carry can change the link's alive bit.
+        if self.state & 0x7f != 0x7f {
+            self.state += 1;
         }
     }
 
