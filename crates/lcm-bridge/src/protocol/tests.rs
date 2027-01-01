@@ -1,8 +1,11 @@
 use super::*;
 use crate::state::SettingsPhase;
+use crate::ui_session::UiUpdatePhase;
 use lcm_protocol::PAGE_SIZE;
 use lcm_protocol::update as layout;
 use std::{format, string::ToString};
+
+const UI_FLAG_SETTINGS_ATTEMPTED: u8 = 1 << 2;
 
 const UI_QML: &str = include_str!("../../package/ui.qml");
 
@@ -134,7 +137,7 @@ fn enum_wire_codes_match_protocol() {
 }
 
 #[test]
-fn ui_wire_constants_match_rust_protocol() {
+fn qml_command_and_layout_constants_match_rust_protocol() {
     for (name, value) in [
         ("status", CMD_STATUS),
         ("hello", CMD_HELLO),
@@ -149,6 +152,7 @@ fn ui_wire_constants_match_rust_protocol() {
         ("settingsSet", CMD_SETTINGS_SET),
         ("settingsPoll", CMD_SETTINGS_POLL),
         ("settingsCancel", CMD_SETTINGS_CANCEL),
+        ("ui", CMD_UI_SESSION),
     ] {
         assert_qml_object_field("cmd", name, format_args!("0x{value:02x}"));
     }
@@ -162,6 +166,7 @@ fn ui_wire_constants_match_rust_protocol() {
     assert_qml_property("helloReplyLength", HELLO_LEN);
     assert_qml_property("settingsReplyLength", SETTINGS_ACK_LEN);
     assert_qml_property("settingsPollReplyLength", SETTINGS_POLL_LEN);
+    assert_qml_property("uiPollReplyLength", UI_POLL_REPLY_LEN);
     assert_qml_property("embeddedInfoReplyLength", EMBEDDED_INFO_LEN);
     assert_qml_property("statusHeaderLength", STATUS_HEADER_LEN);
     assert_qml_property("maxCapturedFrameLength", MAX_CAPTURED_FRAME);
@@ -201,7 +206,7 @@ fn ui_wire_constants_match_rust_protocol() {
 }
 
 #[test]
-fn ui_state_codes_match_rust_protocol() {
+fn qml_status_codes_match_rust_protocol() {
     for (name, value) in [
         ("notStarted", u8::from(UartStatus::NotStarted)),
         ("ready", u8::from(UartStatus::Ready)),
@@ -287,6 +292,10 @@ fn ui_reply_codes_match_rust_protocol() {
     ] {
         assert_qml_object_field("settingsStatusCode", name, u8::from(value));
     }
+}
+
+#[test]
+fn qml_legacy_reply_codes_match_rust_protocol() {
     for (name, value) in [
         ("armed", UPDATE_ARM_STARTED),
         ("alreadyActive", UPDATE_ARM_ALREADY_ACTIVE),
@@ -321,6 +330,245 @@ fn ui_reply_codes_match_rust_protocol() {
         HELLO_ACTION_AUTO_SETTINGS,
     );
     assert_qml_object_field("embeddedAction", "arm", EMBEDDED_ACTION_ARM);
+}
+
+fn ui_token(reply: &[u8]) -> u16 {
+    u16::from_le_bytes([reply[3], reply[4]])
+}
+
+fn ui_poll(state: &mut BridgeState, token: u16) -> ([u8; MAX_REPLY_LEN], usize) {
+    let token_bytes = token.to_le_bytes();
+    let packet = [CMD_UI_SESSION, UI_POLL, token_bytes[0], token_bytes[1]];
+    let mut reply = [0; MAX_REPLY_LEN];
+    let len = handle_command(state, &packet, &mut reply).unwrap();
+    (reply, len)
+}
+
+#[test]
+fn ui_session_rotates_token_and_cancels_an_in_flight_settings_request() {
+    let mut state = BridgeState::new();
+    let mut reply = [0; MAX_REPLY_LEN];
+    let len = handle_command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply).unwrap();
+    assert_eq!(len, UI_PREFIX_LEN);
+    let first_token = ui_token(&reply);
+    let token_bytes = first_token.to_le_bytes();
+
+    let read = [
+        CMD_UI_SESSION,
+        UI_INTENT,
+        token_bytes[0],
+        token_bytes[1],
+        1,
+        UI_SETTINGS,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(
+        handle_command(&mut state, &read, &mut reply),
+        Some(UI_INTENT_ACK_LEN)
+    );
+    assert_eq!(reply[2], UI_STATUS_OK);
+
+    let begin = [
+        CMD_UI_SESSION,
+        UI_INTENT,
+        read[2],
+        read[3],
+        2,
+        UI_BEGIN_IMAGE,
+        7,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(
+        handle_command(&mut state, &begin, &mut reply),
+        Some(UI_INTENT_ACK_LEN)
+    );
+    assert_eq!(reply[2], UI_STATUS_BUSY);
+
+    let len = handle_command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply).unwrap();
+    assert_eq!(len, UI_PREFIX_LEN);
+    let second_token = ui_token(&reply);
+    assert_ne!(first_token, second_token);
+    assert_eq!(state.update_snapshot().state, OtaState::Idle);
+
+    let (stale_reply, stale_len) = ui_poll(&mut state, first_token);
+    assert_eq!(stale_len, UI_PREFIX_LEN);
+    assert_eq!(stale_reply[2], UI_STATUS_STALE);
+    let (current, current_len) = ui_poll(&mut state, second_token);
+    assert_eq!(current_len, UI_POLL_REPLY_LEN);
+    assert_eq!(current[2], UI_STATUS_OK);
+    assert_eq!(current[5], UiUpdatePhase::Idle.id());
+}
+
+#[test]
+fn ui_file_upload_is_ordered_idempotent_and_reopened_partial_upload_is_reset() {
+    let mut state = BridgeState::new();
+    let mut reply = [0; MAX_REPLY_LEN];
+    handle_command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply).unwrap();
+    let token = ui_token(&reply);
+    let begin = [
+        CMD_UI_SESSION,
+        UI_INTENT,
+        reply[3],
+        reply[4],
+        1,
+        UI_BEGIN_IMAGE,
+        7,
+        0,
+        0,
+        0,
+        0x37,
+        0x9d,
+    ];
+    assert_eq!(
+        handle_command(&mut state, &begin, &mut reply),
+        Some(UI_INTENT_ACK_LEN)
+    );
+    assert_eq!(reply[2], UI_STATUS_OK);
+
+    let mut page = std::vec![CMD_UI_SESSION, UI_PAGE, begin[2], begin[3], 0];
+    page.extend_from_slice(&[0x5a; PAGE_SIZE]);
+    assert_eq!(
+        handle_command(&mut state, &page, &mut reply),
+        Some(UI_PREFIX_LEN + 1)
+    );
+    assert_eq!(reply[2], UI_STATUS_OK);
+    let (poll, poll_len) = ui_poll(&mut state, token);
+    assert_eq!(poll_len, UI_POLL_REPLY_LEN);
+    assert_eq!(poll[5], UiUpdatePhase::Uploading.id());
+    assert_eq!(poll[8], 1);
+
+    assert_eq!(
+        handle_command(&mut state, &page, &mut reply),
+        Some(UI_PREFIX_LEN + 1)
+    );
+    assert_eq!(reply[2], UI_STATUS_DUPLICATE);
+
+    let old_token = token;
+    handle_command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply).unwrap();
+    assert_ne!(ui_token(&reply), old_token);
+    assert_eq!(state.update_snapshot().state, OtaState::Idle);
+    let (current, current_len) = ui_poll(&mut state, ui_token(&reply));
+    assert_eq!(current_len, UI_POLL_REPLY_LEN);
+    assert_eq!(current[5], UiUpdatePhase::Idle.id());
+}
+
+#[test]
+fn ui_settings_are_serialized_in_bridge_and_session_open_cancels_them() {
+    let mut state = BridgeState::new();
+    let mut reply = [0; MAX_REPLY_LEN];
+    handle_command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply).unwrap();
+    let token = ui_token(&reply);
+    let read = [
+        CMD_UI_SESSION,
+        UI_INTENT,
+        reply[3],
+        reply[4],
+        1,
+        UI_SETTINGS,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(
+        handle_command(&mut state, &read, &mut reply),
+        Some(UI_INTENT_ACK_LEN)
+    );
+    assert_eq!(reply[2], UI_STATUS_OK);
+
+    let (current, current_len) = ui_poll(&mut state, token);
+    assert_eq!(current_len, UI_POLL_REPLY_LEN);
+    assert_eq!(current[21], SettingsPhase::Queued.id());
+    assert_eq!(current[36], 0);
+    assert_ne!(current[34] & UI_FLAG_SETTINGS_ATTEMPTED, 0);
+
+    handle_command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply).unwrap();
+    let reopened = ui_token(&reply);
+    let (current, current_len) = ui_poll(&mut state, reopened);
+    assert_eq!(current_len, UI_POLL_REPLY_LEN);
+    assert_eq!(current[21], SettingsPhase::Idle.id());
+    assert_eq!(current[36], 0xff);
+    assert_eq!(current[34] & UI_FLAG_SETTINGS_ATTEMPTED, 0);
+}
+
+#[test]
+fn qml_delegates_update_and_settings_transitions_to_the_session_command() {
+    assert!(UI_QML.contains("sendUiIntent(uiIntent.beginImage"));
+    assert!(UI_QML.contains("settingsIntent(uiSettingsKind.commit"));
+    assert!(UI_QML.contains("settingsIntent(uiSettingsKind.preview"));
+    assert!(!UI_QML.contains("send([cmd.updateBegin"));
+    assert!(!UI_QML.contains("send([cmd.updateStatus"));
+    assert!(!UI_QML.contains("send([cmd.settingsGet"));
+    assert!(!UI_QML.contains("send([cmd.settingsPoll"));
+    assert!(!UI_QML.contains("function requestRestart"));
+    assert!(!UI_QML.contains("property double deadline"));
+}
+
+#[test]
+fn ui_open_adopts_external_loading_and_can_reset_only_after_session_open() {
+    let mut state = BridgeState::new();
+    state.update_begin();
+    let mut reply = [0; MAX_REPLY_LEN];
+    handle_command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply).unwrap();
+    let token = ui_token(&reply);
+    let (snapshot, len) = ui_poll(&mut state, token);
+    assert_eq!(len, UI_POLL_REPLY_LEN);
+    assert_eq!(snapshot[5], UiUpdatePhase::ExternalLoading.id());
+    assert_eq!(snapshot[6], OtaState::Loading.id());
+
+    let token_bytes = token.to_le_bytes();
+    let reset = [
+        CMD_UI_SESSION,
+        UI_INTENT,
+        token_bytes[0],
+        token_bytes[1],
+        1,
+        UI_RESET_UPDATE,
+    ];
+    assert_eq!(
+        handle_command(&mut state, &reset, &mut reply),
+        Some(UI_INTENT_ACK_LEN)
+    );
+    assert_eq!(reply[2], UI_STATUS_OK);
+    assert_eq!(state.update_snapshot().state, OtaState::Idle);
+}
+
+#[test]
+fn ui_commands_preflight_reply_space_before_mutating_session_state() {
+    let mut state = BridgeState::new();
+    let mut short = [0xa5; UI_PREFIX_LEN - 1];
+    assert_eq!(
+        handle_command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut short),
+        None
+    );
+
+    let mut reply = [0; MAX_REPLY_LEN];
+    handle_command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply).unwrap();
+    assert_eq!(ui_token(&reply), 1);
+    let token = ui_token(&reply);
+    let token_bytes = token.to_le_bytes();
+    let begin = [
+        CMD_UI_SESSION,
+        UI_INTENT,
+        token_bytes[0],
+        token_bytes[1],
+        1,
+        UI_BEGIN_IMAGE,
+        7,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut short = [0xa5; UI_INTENT_ACK_LEN - 1];
+    assert_eq!(handle_command(&mut state, &begin, &mut short), None);
+    assert_eq!(state.update_snapshot().state, OtaState::Idle);
 }
 
 #[test]

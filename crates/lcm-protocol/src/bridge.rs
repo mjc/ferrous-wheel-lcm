@@ -28,3 +28,5 @@ pub const CMD_SETTINGS_SET: u8 = 0x41;
 pub const CMD_SETTINGS_POLL: u8 = 0x42;
 /// Cancel an in-flight remote settings request.
 pub const CMD_SETTINGS_CANCEL: u8 = 0x43;
+/// Session-scoped update/settings intents and compact UI state snapshot.
+pub const CMD_UI_SESSION: u8 = 0x44;

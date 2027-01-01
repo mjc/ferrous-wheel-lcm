@@ -9,6 +9,7 @@
 //! - `0x02`: Compact startup status, embedded version, liveness age, and optional auto-read
 //! - `0x30` through `0x36` upload, verify, monitor, start, clear and arm firmware updates
 //! - `0x40` through `0x43` read, edit, poll and cancel remote LCM settings.
+//! - `0x44`: session-scoped UI state and intents for the current QML package.
 
 #![no_std]
 #![deny(warnings, clippy::pedantic)]
@@ -43,6 +44,7 @@ mod protocol;
 /// Single-image RAM staging and firmware update UART page serving.
 pub mod staging;
 mod state;
+mod ui_session;
 
 use core::time::Duration;
 
@@ -55,9 +57,10 @@ use vescpkg_rs::{
 
 pub use protocol::{
     CMD_HELLO, CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET,
-    CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED, CMD_UPDATE_ENTER_OTA,
-    CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, FrameKind, LIVE_FRAME_MAX_AGE_MS,
-    MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState, UartStatus, handle_command,
+    CMD_STATUS, CMD_UI_SESSION, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED,
+    CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, FrameKind,
+    LIVE_FRAME_MAX_AGE_MS, MAX_CAPTURED_FRAME, MAX_REPLY_LEN, MAX_TX_CHUNK, OtaState, UartStatus,
+    handle_command,
 };
 pub use state::BridgeState;
 use state::TxAction;
@@ -298,6 +301,8 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
             };
             shared.with_lock(io, |state| {
                 state.advance_rx_age_ms(elapsed_ms);
+                state.tick_settings();
+                state.tick_ui(elapsed_ms);
                 if let Some(status) = new_status {
                     state.set_uart_status(status);
                 }
@@ -324,6 +329,7 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
 
         let ota_active = shared.with_lock(io, |state| {
             state.tick_settings();
+            state.tick_ui(elapsed_ms);
             state.is_ota_active()
         });
 
