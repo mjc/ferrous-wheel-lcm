@@ -27,3 +27,14 @@ For a new selectable animation, start with [`Effect` and `Animator`](../crates/l
 For a light bar change, start with [scene priority tests](../crates/lcm-fw/src/app/tests/scenes.rs) and [lighting tests](../crates/lcm-fw/src/app/tests/lighting.rs). Check what happens when a fault interrupts the effect and when telemetry stops. Tracker tests live alongside [telemetry](../crates/lcm-fw/src/app/telemetry/tests.rs), [charging](../crates/lcm-fw/src/app/charge/tests.rs) and [orientation](../crates/lcm-fw/src/app/imu/tests.rs).
 
 The [firmware README](../crates/lcm-fw/README.md#run-the-checks) lists the simulator, build and test commands. The [emulator tests](../crates/lcm-fw/tests/firmware_emulator) run the compiled ARM firmware and measure stack use for each effect.
+
+## Cortex-M0 zero-cost Rust rules
+
+Keep firmware and bridge state types small and predictable on Thumb-1 (`lcm-app`, `lcm-bootloader`) and Thumb-2 (`lcm-bridge`):
+
+1. **Tag enum plus fixed-offset fields.** Use a 1-byte payload-free tag enum alongside fixed-offset fields instead of packing `u16` timers or buffers inside enum variants, avoiding Thumb-1 24-bit byte-shifts and double-nested matches.
+2. **Niche-pack 1-byte optionals.** Prefer `Option<NonZeroU*>` or `Option<UnitOrReprU8Enum>`. Avoid `Option<Option<NonZeroU8>>`, which loses the niche; `checked_sub(1)` can beat matching `Option<NonZeroU8>` before subtracting.
+3. **Mutate enums in place.** Match `&mut self.phase` in place and never copy multi-byte `align(2)` enums by value, which triggers `__aeabi_uread4` calls and duplicate matches.
+4. **Be deliberate with inlining.** Keep single-call hot HAL helpers small or non-`#[inline(always)]` so they neither bloat callers nor force unexpected outlining.
+5. **Gate test-only enums.** Mark test-only projection enums `#[cfg(test)]`.
+6. **Verify every change.** Run `cargo vesc lcm size`, compare `rust-nm -S` output against the baseline, and run `cargo vescpkg build -p lcm-bridge` to confirm zero `rust_begin_unwind` or `__aeabi_u*` symbols (including `__aeabi_uread4` and `__aeabi_uwrite4`).
