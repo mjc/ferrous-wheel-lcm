@@ -183,13 +183,24 @@ impl SlotEditor {
         stationary_pads: Option<FootpadState>,
         dt_ms: u16,
     ) -> (bool, SlotCue) {
+        let (edited, cue) = self.edit(prefs, stationary_pads, dt_ms);
+        (edited.is_some(), cue)
+    }
+
+    /// Only a change to the preferences carries the slot that was edited.
+    pub(crate) fn edit(
+        &mut self,
+        prefs: &mut Preferences,
+        stationary_pads: Option<FootpadState>,
+        dt_ms: u16,
+    ) -> (Option<SettingSlot>, SlotCue) {
         let Some(slot) = self.slot else {
-            return (false, SlotCue::NONE);
+            return (None, SlotCue::NONE);
         };
         let pads = match stationary_pads {
             None | Some(FootpadState::Both) => {
                 self.close();
-                return (false, SlotCue::EXIT);
+                return (None, SlotCue::EXIT);
             }
             Some(pads) => pads,
         };
@@ -206,43 +217,39 @@ impl SlotEditor {
             };
             if self.elapsed_ms >= SLOT_TIMEOUT_MS {
                 self.close();
-                return (false, SlotCue::EXIT);
+                return (None, SlotCue::EXIT);
             }
-            return (false, SlotCue::NONE);
+            return (None, SlotCue::NONE);
         }
 
-        let trigger = if pads != prev {
-            self.elapsed_ms = 0;
-            true
-        } else if slot == SettingSlot::BarLook {
-            self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms);
-            if self.elapsed_ms >= BAR_LOOK_REPEAT_MS {
+        if pads == prev {
+            if slot != SettingSlot::BarLook {
                 self.elapsed_ms = 0;
-                true
-            } else {
-                false
+                return (None, SlotCue::NONE);
             }
-        } else {
-            self.elapsed_ms = 0;
-            false
-        };
-        if !trigger {
-            return (false, SlotCue::NONE);
+            self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms);
+            if self.elapsed_ms < BAR_LOOK_REPEAT_MS {
+                return (None, SlotCue::NONE);
+            }
         }
-
+        self.elapsed_ms = 0;
         self.marker_ms = 0;
         apply_edit(prefs, slot, pads == FootpadState::Right)
     }
 }
 
-fn apply_edit(prefs: &mut Preferences, slot: SettingSlot, right: bool) -> (bool, SlotCue) {
+fn apply_edit(
+    prefs: &mut Preferences,
+    slot: SettingSlot,
+    right: bool,
+) -> (Option<SettingSlot>, SlotCue) {
     match slot {
         SettingSlot::Brightness => match prefs.headlight_preset.step_clamped(right) {
             Some(preset) => {
                 prefs.apply_headlight_preset(preset);
-                (true, SlotCue::pips(4 - preset.id()))
+                (Some(slot), SlotCue::pips(4 - preset.id()))
             }
-            None => (false, SlotCue::LIMIT),
+            None => (None, SlotCue::LIMIT),
         },
         SettingSlot::BarLook => {
             let next = prefs.animation(AnimSlot::Idle).step(right);
@@ -252,18 +259,18 @@ fn apply_edit(prefs: &mut Preferences, slot: SettingSlot, right: bool) -> (bool,
             } else {
                 SlotCue::TICK
             };
-            (true, cue)
+            (Some(slot), cue)
         }
         SettingSlot::DutyAlarm => match prefs.duty_alert_pct.step_clamped(right) {
             Some((threshold, pips)) => {
                 prefs.apply_duty_alarm(threshold);
-                (true, SlotCue::pips(pips))
+                (Some(slot), SlotCue::pips(pips))
             }
-            None => (false, SlotCue::LIMIT),
+            None => (None, SlotCue::LIMIT),
         },
         SettingSlot::IdleTimeout => {
             if prefs.idle_timeout_enabled() == right {
-                (false, SlotCue::LIMIT)
+                (None, SlotCue::LIMIT)
             } else {
                 prefs.apply_idle_timeout(right);
                 let cue = if right {
@@ -271,7 +278,7 @@ fn apply_edit(prefs: &mut Preferences, slot: SettingSlot, right: bool) -> (bool,
                 } else {
                     SlotCue::TICK
                 };
-                (true, cue)
+                (Some(slot), cue)
             }
         }
     }

@@ -890,10 +890,10 @@ impl App {
             // A press begun inside the menu belongs to it through release.
             // Keep checking motion and both pads even while the button is down.
             let elapsed = if sample.pressed { 0 } else { dt_ms };
-            let (dirty, cue) = self.menu.update(&mut self.store.prefs, pads, elapsed);
-            if dirty {
+            let (edited, cue) = self.menu.edit(&mut self.store.prefs, pads, elapsed);
+            if let Some(slot) = edited {
                 self.store.mark_dirty();
-                if self.menu.active_slot() == Some(SettingSlot::Brightness) {
+                if slot == SettingSlot::Brightness {
                     self.lighting
                         .set_local_headlight(self.store.prefs.headlight_brightness);
                 }
