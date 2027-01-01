@@ -78,10 +78,6 @@ fn valid_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
         )
 }
 
-fn any_snapshot_strategy() -> impl Strategy<Value = SettingsSnapshot> {
-    valid_snapshot_strategy()
-}
-
 fn response_strategy() -> impl Strategy<Value = SettingsResponse> {
     (any::<u8>(), status_strategy(), valid_snapshot_strategy()).prop_map(
         |(seq, status, snapshot)| SettingsResponse {
@@ -232,33 +228,66 @@ proptest! {
     }
 
     #[test]
-    fn response_rejects_invalid_snapshots(
+    fn response_rejects_invalid_snapshot_fields(
         seq in any::<u8>(),
         status in status_strategy(),
-        snap in any_snapshot_strategy(),
+        invalid_field in 0..6u8,
+        invalid_value in any::<u8>(),
     ) {
         let mut payload = [0u8; RESPONSE_PAYLOAD_LEN];
         payload[..5].copy_from_slice(&FRAME_PREFIX);
         payload[5] = KIND_RESPONSE;
         payload[6] = seq;
         payload[7] = status.id();
-        payload[8] = snap.guard_flags();
-        payload[9] = snap.pref_flags();
-        payload[10] = snap.headlight_preset();
-        payload[11] = snap.headlight_brightness();
-        payload[12] = snap.idle_effect();
-        payload[13] = snap.ride_effect();
-        payload[14] = snap.duty_alert_pct();
-        payload[15] = snap.personal_color_hue();
+        payload[8] = 0;
+        payload[9] = 0;
+        payload[10] = 0;
+        payload[11] = 0;
+        payload[12] = 0;
+        payload[13] = 0;
+        payload[14] = DUTY_ALARM_MIN;
+        payload[15] = invalid_value;
 
-        let resp = SettingsResponse {
-            seq,
-            status,
-            snapshot: snap,
+        // Each generated case violates exactly one snapshot domain while the
+        // rest of the response remains valid.
+        let field_index = match invalid_field {
+            0 => {
+                payload[9] = PREF_FLAGS_MASK | (1 << (5 + invalid_value % 3));
+                9
+            }
+            1 => {
+                payload[10] = HEADLIGHT_PRESET_COUNT
+                    + (invalid_value % (u8::MAX - HEADLIGHT_PRESET_COUNT + 1));
+                10
+            }
+            2 => {
+                payload[11] = 101 + (invalid_value % 155);
+                11
+            }
+            3 => {
+                // 25 and 26 are accepted legacy wire IDs and normalize to 23/24.
+                payload[12] = EFFECT_COUNT + 2 + (invalid_value % (u8::MAX - EFFECT_COUNT - 1));
+                12
+            }
+            4 => {
+                payload[13] = EFFECT_COUNT + 2 + (invalid_value % (u8::MAX - EFFECT_COUNT - 1));
+                13
+            }
+            _ => {
+                payload[14] = if invalid_value & 1 == 0 {
+                    invalid_value % DUTY_ALARM_MIN
+                } else {
+                    DUTY_ALARM_MAX + 1 + (invalid_value % (u8::MAX - DUTY_ALARM_MAX))
+                };
+                14
+            }
         };
-        let mut out = [0u8; RESPONSE_FRAME_LEN];
-        prop_assert!(encode_response_into(resp, &mut out));
-        prop_assert_eq!(decode_response_payload(&payload), Some(resp));
+        prop_assert_eq!(
+            decode_response_payload(&payload),
+            None,
+            "invalid snapshot field at payload byte {}",
+            field_index
+        );
     }
 
     #[test]
