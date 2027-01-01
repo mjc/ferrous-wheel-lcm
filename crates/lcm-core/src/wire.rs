@@ -677,22 +677,27 @@ impl<B> Link<B> {
         out: &mut Option<Telemetry>,
         battery: &mut EncodedPercent,
     ) -> ReceiveStatus {
-        match body.first() {
-            #[cfg(not(target_os = "none"))]
-            Some(&COMM_GET_VALUES) => {
-                if self.pending != Some(PendingSource::Vesc) {
-                    return ReceiveStatus::Error;
+        // Each decoder validates its command prefix before writing the sample.
+        match self.pending {
+            None => ReceiveStatus::Error,
+            Some(PendingSource::Refloat) => {
+                let status = decode_refloat_into(body, out);
+                match status {
+                    ReceiveStatus::Sample => self.accept_source(PendingSource::Refloat, false),
+                    ReceiveStatus::Disabled => self.accept_source(PendingSource::Refloat, true),
+                    ReceiveStatus::Error => {}
                 }
-                let Some(sample) = decode_values(body) else {
-                    return ReceiveStatus::Error;
-                };
-                *out = Some(sample);
-                self.accept_source(PendingSource::Vesc, false);
-                ReceiveStatus::Sample
+                status
             }
-            Some(&COMM_GET_VALUES_SETUP_SELECTIVE) => {
-                if self.pending != Some(PendingSource::Vesc) {
-                    return ReceiveStatus::Error;
+            Some(PendingSource::Vesc) => {
+                #[cfg(not(target_os = "none"))]
+                if body.first() == Some(&COMM_GET_VALUES) {
+                    let Some(sample) = decode_values(body) else {
+                        return ReceiveStatus::Error;
+                    };
+                    *out = Some(sample);
+                    self.accept_source(PendingSource::Vesc, false);
+                    return ReceiveStatus::Sample;
                 }
                 let Some(raw_pct) = decode_values_selective_into(body, Some(out)) else {
                     return ReceiveStatus::Error;
@@ -700,22 +705,6 @@ impl<B> Link<B> {
                 *battery = raw_pct;
                 self.accept_source(PendingSource::Vesc, false);
                 ReceiveStatus::Sample
-            }
-            _ => {
-                if self.pending != Some(PendingSource::Refloat) {
-                    return ReceiveStatus::Error;
-                }
-                let status = decode_refloat_into(body, out);
-                match status {
-                    ReceiveStatus::Sample => {
-                        self.accept_source(PendingSource::Refloat, false);
-                    }
-                    ReceiveStatus::Disabled => {
-                        self.accept_source(PendingSource::Refloat, true);
-                    }
-                    ReceiveStatus::Error => {}
-                }
-                status
             }
         }
     }
