@@ -12,7 +12,8 @@ pub fn scale_u8(val: u8, scale: u8) -> u8 {
     vesc_leds::pattern::ferrous::lcm_scale(val, scale)
 }
 
-/// Triangle wave spanning `0..=255` over one 256-tick period.
+/// Triangle wave over one 256-tick period, peaking at 254 for phases 127 and 128.
+/// It never reaches 255.
 #[inline(never)]
 #[must_use]
 pub const fn tri_wave(phase: u8) -> u8 {
@@ -66,6 +67,7 @@ pub fn rem_by_10(value: u8) -> u8 {
 }
 
 /// Compute `ceil(value / 10)` without linking software division on Thumb-1.
+/// Values `251..=255` return 25 because the `+9` adjustment saturates at 255.
 #[must_use]
 pub fn ceil_div_by_10(value: u8) -> u8 {
     div_by_10(value.saturating_add(9))
@@ -73,13 +75,12 @@ pub fn ceil_div_by_10(value: u8) -> u8 {
 
 #[inline(always)]
 pub(super) fn div_by_43(value: u8) -> u8 {
-    (((u32::from(value) * 191) >> 13).to_le_bytes())[0]
+    vesc_math::div_const_u8::<43>(value)
 }
 
 #[inline(never)]
 pub(super) fn rem_by_6(value: u8) -> u8 {
-    let q = ((u32::from(value) * 171) >> 10).to_le_bytes()[0];
-    value - q * 6
+    vesc_math::rem_const_u8::<6>(value)
 }
 
 /// Fill the first `count` pixels with `color` and clear the rest of the bar.
