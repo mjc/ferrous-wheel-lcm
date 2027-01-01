@@ -719,10 +719,9 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
     let older_flash = build_flash_image(&bins.shim, &older_bl, &updater_slot);
     let upgraded = run_unicorn(&older_flash, updater_cfg(None));
     assert_eq!(upgraded.stop_reason, Some(StopReason::SysResetReq));
-    assert!(
-        upgraded.erase_count >= 2,
-        "older Slot A must actually be reprogrammed (got {} erases)",
-        upgraded.erase_count
+    assert_eq!(
+        upgraded.erase_count, 4,
+        "only the differing header and the two cleanup pages should be erased"
     );
     assert_eq!(
         read_slot_a_version(
@@ -737,6 +736,29 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
         bins.bootloader.as_slice()
     );
     assert_eq!(&upgraded.flash[..bins.shim.len()], bins.shim.as_slice());
+
+    // Change the final body page as well. Pairing must reach that page while
+    // still skipping every matching body page between it and the header.
+    let mut older_with_changed_tail = older_bl.clone();
+    older_with_changed_tail[BL_SIZE - 1] ^= 1;
+    seal_bl_image(
+        &mut older_with_changed_tail,
+        BL_SLOT_A_MAGIC,
+        BL_BASE,
+        BL_SIZE,
+    )
+    .expect("seal older image with a changed final body page");
+    let older_tail_flash = build_flash_image(&bins.shim, &older_with_changed_tail, &updater_slot);
+    let upgraded_tail = run_unicorn(&older_tail_flash, updater_cfg(None));
+    assert_eq!(upgraded_tail.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(
+        upgraded_tail.erase_count, 5,
+        "header invalidation, changed tail, header commit and two cleanup pages"
+    );
+    assert_eq!(
+        &upgraded_tail.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
+        bins.bootloader.as_slice()
+    );
 
     println!(
         "[unicorn_shim_zero_brick] verified {cut_count} power cuts across {total_replaces} flash replaces + warm-reset IWDG + locked-GPIO BL handoff — ZERO brick window!"
