@@ -857,6 +857,42 @@ fn unicorn_protected_bootloader_update_safety() {
 }
 
 #[test]
+fn slot_b_manifest_erase_failure_retires_updater_only_when_slot_a_is_current() {
+    let bins = build_firmware();
+    let updater = package_app(ImageVersion::try_new(99).unwrap(), &bins.updater).unwrap();
+    let mut older = bins.bootloader.clone();
+    older[10] = 0;
+    seal_bl_image(&mut older, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).unwrap();
+
+    let manifest = u8::try_from(FLASH_SIZE / PAGE_SIZE - 1).unwrap();
+    let config = || EmuConfig {
+        allow_flash_writes: true,
+        allow_slot_b_standalone: true,
+        always_fail_flash_page: Some(manifest),
+        ..EmuConfig::cold_boot()
+    };
+    let protected = build_flash_image(&bins.shim, &older, &updater);
+    let parked = run_unicorn(&protected, config());
+    assert_eq!(parked.stop_reason, Some(StopReason::PowerOff));
+    assert_eq!(parked.erase_count, 1);
+    assert_eq!(parked.flash, protected);
+
+    let current = build_flash_image(&bins.shim, &bins.bootloader, &updater);
+    let reset = run_unicorn(&current, config());
+    assert_eq!(reset.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(reset.erase_count, 2);
+    assert_eq!(&reset.flash[..BOOTLOADER_SIZE], &current[..BOOTLOADER_SIZE]);
+    assert_eq!(
+        &reset.flash[BOOTLOADER_SIZE..BOOTLOADER_SIZE + PAGE_SIZE],
+        &[0xff; PAGE_SIZE]
+    );
+    assert_eq!(
+        &reset.flash[BOOTLOADER_SIZE + PAGE_SIZE..],
+        &current[BOOTLOADER_SIZE + PAGE_SIZE..]
+    );
+}
+
+#[test]
 fn unicorn_legacy_shim_migrator_end_to_end() {
     const LEGACY_BL_SIZE: usize = 2_560;
     const LEGACY_APP_SLOT_SIZE: usize = 13_824;
