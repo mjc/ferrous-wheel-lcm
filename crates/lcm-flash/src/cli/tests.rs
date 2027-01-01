@@ -184,9 +184,11 @@ fn build_custom_app_and_update_bundle_are_offline_validated_and_never_overwrite(
     let packaged = fs::read(&export_path)?;
     assert_eq!(packaged.len(), lcm_protocol::update::APP_SLOT_SIZE);
     assert_eq!(&packaged[..app.len()], app.as_slice());
-    assert!(packaged[app.len()..lcm_protocol::update::APP_BODY_SIZE]
-        .iter()
-        .all(|&byte| byte == 0xff));
+    assert!(
+        packaged[app.len()..lcm_protocol::update::APP_BODY_SIZE]
+            .iter()
+            .all(|&byte| byte == 0xff)
+    );
     let manifest = &packaged[lcm_protocol::update::APP_BODY_SIZE..];
     assert_eq!(&manifest[..8], b"PVAPP004");
     assert_eq!(
@@ -213,9 +215,11 @@ fn build_custom_app_and_update_bundle_are_offline_validated_and_never_overwrite(
         u16::from_be_bytes(manifest[crc_offset..crc_offset + 2].try_into().unwrap()),
         expected_crc
     );
-    assert!(manifest[lcm_protocol::update::MANIFEST_FIELDS_LEN..crc_offset]
-        .iter()
-        .all(|&byte| byte == 0xff));
+    assert!(
+        manifest[lcm_protocol::update::MANIFEST_FIELDS_LEN..crc_offset]
+            .iter()
+            .all(|&byte| byte == 0xff)
+    );
     assert!(dispatch(build_args()?.command).is_err());
 
     let bundle_path = dir.path().join("first-install.bin");

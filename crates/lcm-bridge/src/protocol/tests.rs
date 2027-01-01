@@ -886,14 +886,7 @@ fn ui_session_packet_shapes_are_decoded_and_replied_to_by_handle_command() {
         UI_PREFIX_LEN
     );
     let fresh_token = SessionToken::from_raw(u16::from_le_bytes([reply[3], reply[4]]));
-    let arm_status = intent(
-        &mut fresh,
-        fresh_token,
-        8,
-        UI_ARM_EMBEDDED,
-        &[],
-        &mut reply,
-    );
+    let arm_status = intent(&mut fresh, fresh_token, 8, UI_ARM_EMBEDDED, &[], &mut reply);
     assert_eq!(
         arm_status,
         if crate::embedded::EMBEDDED_APP.is_some() {
