@@ -174,6 +174,55 @@ mod target {
         }
     }
 
+    fn slot_a_matches_image() -> bool {
+        (0..BL_PAGES_U8).all(|page_idx| {
+            let Some(page) = MainFlashPage::from_index(SHIM_PAGES_U8 + page_idx) else {
+                system::halt();
+            };
+            page_matches(page, page_idx)
+        })
+    }
+
+    fn install_slot_a(
+        ramcode: &RamcodeReady,
+        header_page: MainFlashPage,
+        buf_slot: &mut core::mem::MaybeUninit<FlashPage>,
+    ) -> bool {
+        'attempt: for _ in 0..MAX_RETRIES {
+            // Invalidate the Slot A header first so a power cut falls back to Slot B.
+            let buf = fill_erased(buf_slot);
+            if !write_page(ramcode, header_page, buf) {
+                continue;
+            }
+
+            // Write body pages before committing the header, skipping matching pages.
+            for page_idx in 1..BL_PAGES_U8 {
+                let Some(page) = MainFlashPage::from_index(SHIM_PAGES_U8 + page_idx) else {
+                    system::halt();
+                };
+                if page_matches(page, page_idx) {
+                    continue;
+                }
+
+                fill_page(&mut buf.bytes, page_idx);
+                if !write_page(ramcode, page, buf) {
+                    continue 'attempt;
+                }
+            }
+
+            // Commit the header last, then validate the full image before cleanup.
+            fill_page(&mut buf.bytes, 0);
+            if !write_page(ramcode, header_page, buf) {
+                continue;
+            }
+            if verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_some() {
+                return true;
+            }
+        }
+
+        false
+    }
+
     fn updater_main() -> ! {
         system::disable_interrupts();
         init_clocks_and_latch();
@@ -199,24 +248,13 @@ mod target {
             system::halt();
         };
 
-        let mut all_match = true;
-        let mut check_idx = 0u8;
-        while check_idx < BL_PAGES_U8 {
-            let Some(page) = MainFlashPage::from_index(SHIM_PAGES_U8 + check_idx) else {
-                system::halt();
-            };
-            if !page_matches(page, check_idx) {
-                all_match = false;
-                break;
-            }
-            check_idx += 1;
-        }
+        let slot_a_matches = slot_a_matches_image();
 
         // Older bootloaders can launch this updater despite protected Slot A.
         // If a rewrite is needed, retire only our own app manifest when Slot A
         // is valid; the shim then boots Slot A and enters app recovery. Keep
         // Slot B intact when Slot A is invalid, since it may be the only image.
-        if !all_match && flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK {
+        if !slot_a_matches && flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK {
             if verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_none() {
                 system::halt();
             }
@@ -225,51 +263,9 @@ mod target {
             system::sys_reset()
         }
 
-        if !all_match {
-            let mut verified = false;
-            let mut attempt = 0u8;
-            while attempt < MAX_RETRIES {
-                attempt += 1;
-                // Step 1: Invalidate Slot A header (page 2) FIRST so any power cut
-                // forces `lcm-shim` to fall back to Slot B (`FWB2`).
-                let buf = fill_erased(&mut buf_slot);
-                if !write_page(&ramcode, header_page, buf) {
-                    continue;
-                }
-                // Step 2: Program pages 3..16, skipping unchanged pages.
-                let mut ok = true;
-                let mut idx = 1u8;
-                while idx < BL_PAGES_U8 {
-                    let Some(page) = MainFlashPage::from_index(SHIM_PAGES_U8 + idx) else {
-                        system::halt();
-                    };
-                    if !page_matches(page, idx) {
-                        fill_page(&mut buf.bytes, idx);
-                        if !write_page(&ramcode, page, buf) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    idx += 1;
-                }
-                if !ok {
-                    continue;
-                }
-                // Step 3: Commit Slot A header (page 2) LAST.
-                fill_page(&mut buf.bytes, 0);
-                if !write_page(&ramcode, header_page, buf) {
-                    continue;
-                }
-                // Step 4: Verify full Slot A FNV-1a before touching Slot B or manifest.
-                if verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_some() {
-                    verified = true;
-                    break;
-                }
-            }
-            if !verified {
-                // Keep Slot B intact so the next reset retries cleanly.
-                system::halt();
-            }
+        if !slot_a_matches && !install_slot_a(&ramcode, header_page, &mut buf_slot) {
+            // Keep Slot B intact so the next reset retries cleanly.
+            system::halt();
         }
 
         // Cleanup: erase app manifest (page 127) first, then Slot B header (page 16).
