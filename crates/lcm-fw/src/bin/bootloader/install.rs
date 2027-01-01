@@ -1,4 +1,6 @@
 //! Select a boot entry or install an update, committing the manifest last.
+use core::iter::repeat_n;
+
 use super::{
     frame::{WorkBuf, init_work_ff},
     manifest,
@@ -16,8 +18,8 @@ use lcm_fw::board::boot::{
 };
 use lcm_protocol::update::{BOOTLOADER_WRPR_MASK, BodyPage, SLOT_B_BASE};
 
-const MAINTENANCE_POLLS: u32 = 600;
-const RECOVERY_POLLS: u32 = 20;
+const MAINTENANCE_POLLS: usize = 600;
+const RECOVERY_POLLS: usize = 20;
 
 mod ramcode {
     hk32f030m::flash_ramcode!();
@@ -100,7 +102,7 @@ pub(super) fn maintenance(hardware: &PolledHardware) -> Option<manifest::Verifie
     let work = init_work_ff(&mut storage);
 
     // A timeout can still boot the installed app until its manifest is erased.
-    let mut remaining = poll_budget;
+    let mut remaining = repeat_n((), poll_budget);
     let (header, transfer_version) = loop {
         let Some(reply) = exchange(
             uart,
@@ -124,7 +126,7 @@ pub(super) fn maintenance(hardware: &PolledHardware) -> Option<manifest::Verifie
     // Phase 2: invalidate flash manifest page BEFORE programming body page 0.
     // `work.rx1.data()` is still all `0xff`; the verified reply borrows the manifest.
     let invalidated = fallback.invalidate(&ramcode, work.rx1.data())?;
-    BodyPage::all().try_fold(MAINTENANCE_POLLS, |mut remaining, page| {
+    BodyPage::all().try_fold(repeat_n((), MAINTENANCE_POLLS), |mut remaining, page| {
         let reply = exchange(
             uart,
             tick,

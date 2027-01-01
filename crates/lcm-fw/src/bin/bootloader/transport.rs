@@ -1,4 +1,6 @@
 //! Bounded UART page requests and installation confirmations.
+use core::iter::{RepeatN, from_fn, repeat_n};
+
 use super::{
     frame::{RequestPage, RxFrame},
     nonzero_u32,
@@ -11,7 +13,7 @@ use hk32f030m::hal::{
 use lcm_fw::board::TX_TIMEOUT_MS;
 use lcm_protocol::update::{BodyPage, ImageVersion, REQUEST_LEN, RESPONSE_LEN};
 
-const CONFIRM_COUNT: u32 = 3;
+const CONFIRM_COUNT: usize = 3;
 const RX_TIMEOUT_MS: u32 = 150;
 const MAX_DRAIN_POLLS: core::num::NonZeroU32 = nonzero_u32(64);
 // 12 ticks without pre-clearing SysTick COUNTFLAG guarantees >= 10 ms between confirmations.
@@ -43,7 +45,7 @@ pub(super) fn exchange<'a>(
     tick: &MillisecondTick,
     frame: &'a mut RxFrame,
     request: Request,
-    remaining: &mut u32,
+    remaining: &mut RepeatN<()>,
 ) -> Option<VerifiedReply<'a>> {
     let (page, version) = match request {
         Request::Manifest(version) => (RequestPage::MANIFEST, version.map_or(0, ImageVersion::get)),
@@ -70,7 +72,8 @@ pub(super) fn send_confirmations(
     frame: &mut RxFrame,
     version: ImageVersion,
 ) {
-    let mut remaining = CONFIRM_COUNT;
+    // Each send takes one item from the three-frame budget.
+    let mut remaining = repeat_n((), CONFIRM_COUNT);
     while drive_wire(
         uart,
         tick,
@@ -80,12 +83,6 @@ pub(super) fn send_confirmations(
         &mut remaining,
     ) == WireProgress::NextFrame
     {}
-}
-
-#[derive(PartialEq, Eq)]
-enum ExpectedReply {
-    None,
-    Page,
 }
 
 #[derive(PartialEq, Eq)]
@@ -105,12 +102,11 @@ fn drive_wire(
     frame: &mut RxFrame,
     page: RequestPage,
     version: u32,
-    remaining: &mut u32,
+    remaining: &mut RepeatN<()>,
 ) -> WireProgress {
-    let Some(rem) = remaining.checked_sub(1) else {
+    if remaining.next().is_none() {
         return WireProgress::Stop;
-    };
-    *remaining = rem;
+    }
     let page = page.header();
     let request_bytes = frame.prepare_request(page, version);
 
@@ -130,32 +126,32 @@ fn drive_wire(
         }
     }
 
-    let reply = if page.is_confirmation() {
-        ExpectedReply::None
-    } else {
-        ExpectedReply::Page
-    };
-    let mut ticks_left = match reply {
-        ExpectedReply::None => CONFIRM_GAP_TICKS,
-        ExpectedReply::Page => RX_TIMEOUT_MS,
-    };
-    let mut used = 0usize;
-    loop {
-        // Accept a complete page before charging another tick to its deadline.
-        if used >= RESPONSE_LEN {
-            break;
+    if page.is_confirmation() {
+        for _ in 0..CONFIRM_GAP_TICKS {
+            while !tick.tick() {}
         }
-        ticks_left -= u32::from(tick.tick());
-        if ticks_left == 0 {
-            return WireProgress::NextFrame;
+        return WireProgress::NextFrame;
+    }
+
+    let mut ticks_left = RX_TIMEOUT_MS;
+    let mut polls = from_fn(|| {
+        if tick.tick() {
+            ticks_left = ticks_left.checked_sub(1)?;
         }
-        if reply == ExpectedReply::Page {
-            match uart.poll_rx() {
-                RxPoll::Empty => (),
-                RxPoll::Error => used = 0,
-                RxPoll::Byte(byte) => used = frame.push_response_byte(used, byte),
-            }
-        }
+        (ticks_left != 0).then(|| uart.poll_rx())
+    });
+    // An error discards the partial frame. A complete frame ends the poll stream.
+    let mut used = 0;
+    let full = polls.any(|event| {
+        used = match event {
+            RxPoll::Empty => used,
+            RxPoll::Error => 0,
+            RxPoll::Byte(byte) => frame.push_response_byte(used, byte),
+        };
+        used >= RESPONSE_LEN
+    });
+    if !full {
+        return WireProgress::NextFrame;
     }
     // The receive cursor reaches the full length only after accepting the start marker.
     if frame.has_valid_response(page) {
