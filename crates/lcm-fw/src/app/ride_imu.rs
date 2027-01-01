@@ -2,7 +2,7 @@
 //! the next mutation of the app, including a telemetry or settings change.
 
 use core::marker::PhantomData;
-use lcm_core::Motion;
+use lcm_core::{anim::Effect, prefs::AnimSlot};
 
 use super::{App, Exchange, HEADLIGHT_PERIOD_MS, PollKind, PollRequest};
 use crate::uart::{UartPort, UartSession};
@@ -28,10 +28,9 @@ impl App {
 impl Due {
     pub(crate) fn qualify(self, app: &App) -> Result<Ready<'_>, Self> {
         // The display can retain the last riding sample after a missed poll.
-        if app.telemetry.is_fresh()
+        if app.telemetry.is_riding()
             && app.store.prefs.enable_status_leds()
-            && let Some(sample) = app.telemetry.current_ref()
-            && let Motion::Riding { .. } = sample.motion
+            && app.store.prefs.animation(AnimSlot::Ride) != Effect::Off
         {
             Ok(Ready(PhantomData))
         } else {
@@ -43,10 +42,67 @@ impl Due {
 impl Ready<'_> {
     pub(crate) fn begin(
         self,
-        uart: &mut UartSession<PollKind, Exchange>,
         port: &mut impl UartPort,
         now_ms: u8,
-    ) {
-        uart.begin(port, Exchange::Poll(PollRequest::Imu), now_ms);
+        window: Window<'_>,
+    ) -> InFlight {
+        window
+            .uart
+            .begin(port, Exchange::Poll(PollRequest::Imu), now_ms);
+        InFlight(window.deadline)
+    }
+}
+
+/// Time reserved before the next normal exchange. No request can be started
+/// without both this window and a fresh ride grant.
+pub struct Window<'uart> {
+    uart: &'uart mut UartSession<PollKind, Exchange>,
+    deadline: u8,
+}
+
+impl<'uart> Window<'uart> {
+    pub(crate) fn reserve(
+        uart: &'uart mut UartSession<PollKind, Exchange>,
+        spare: u8,
+    ) -> Option<Self> {
+        const REPLY_MS: u8 = 8;
+        const MARGIN_MS: u8 = 2;
+        if uart.is_idle() && spare >= REPLY_MS + MARGIN_MS {
+            Some(Self {
+                uart,
+                deadline: spare - REPLY_MS,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+pub struct InFlight(u8);
+
+pub enum Probe {
+    Idle,
+    Awaiting(InFlight),
+    Disabled,
+}
+
+impl InFlight {
+    /// Consume exactly one supplemental reply without advancing the regular
+    /// orientation, battery, shutdown or button trackers.
+    pub(crate) fn finish(self, app: &mut App, spare: u8, payload: Option<&[u8]>) -> Probe {
+        // The primary countdown holds at zero while UART is busy.
+        if spare >= self.0
+            && let Some(sample) = payload.and_then(lcm_core::imu::decode_imu)
+        {
+            #[cfg(feature = "mercury")]
+            app.lighting.mercury.observe(sample);
+            #[cfg(not(feature = "mercury"))]
+            let _ = (app, sample);
+            Probe::Idle
+        } else {
+            #[cfg(feature = "mercury")]
+            app.lighting.mercury.clear();
+            Probe::Disabled
+        }
     }
 }

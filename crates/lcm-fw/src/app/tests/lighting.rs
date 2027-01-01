@@ -581,7 +581,17 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
     riding.erpm = 1000;
 
     let mut expected_flux = [[0; 3]; BAR_PIXELS];
+    #[cfg(not(feature = "mercury"))]
     Animator::new().render_effect(Effect::Weld, 0, 255, &mut expected_flux);
+    #[cfg(feature = "mercury")]
+    {
+        let payload = vesc_protocol::telemetry::encode_imu_roll_pitch(0, 0);
+        lighting
+            .mercury
+            .observe(lcm_core::imu::decode_imu(&payload).unwrap());
+        expected_flux.fill([0, 0, 31]);
+        expected_flux[4..6].fill([255; 3]);
+    }
 
     lighting.observe_battery(Percent::try_new(80).unwrap());
     lighting.observe_sample(&riding, None);

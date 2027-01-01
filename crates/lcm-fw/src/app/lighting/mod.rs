@@ -3,6 +3,8 @@
 
 mod bar;
 mod headlights;
+#[cfg(feature = "mercury")]
+mod mercury;
 mod overlays;
 
 use lcm_core::{
@@ -100,6 +102,8 @@ impl Span {
 /// brightness arbitration, board-agnostic VESC SoC, timers, and pixel buffer.
 #[repr(C)]
 pub(super) struct Lighting {
+    #[cfg(feature = "mercury")]
+    pub(super) mercury: mercury::Mercury,
     boot_ms_elapsed: u16,
     toggle_flash_ms: u16,
     low_batt_timer_ms: u16,
@@ -125,6 +129,8 @@ impl Lighting {
             animator: Animator::new(),
             brightness: BrightnessTracker::new(),
             battery: BatterySoc::UNKNOWN,
+            #[cfg(feature = "mercury")]
+            mercury: mercury::Mercury::default(),
             boot_ms_elapsed: 0,
             toggle_flash_ms: 0,
             low_batt_timer_ms: 0,
@@ -234,6 +240,8 @@ impl Lighting {
     ) {
         self.toggle_flash_ms = self.toggle_flash_ms.saturating_sub(input.dt_ms);
 
+        #[cfg(feature = "mercury")]
+        self.mercury.begin_frame();
         let (span, style) = if let Some(t) = input.telemetry {
             // Ingest observes direction before publishing the display sample.
             debug_assert!(self.display.direction().is_some());
@@ -285,6 +293,8 @@ impl Lighting {
                 },
             )
         };
+        #[cfg(feature = "mercury")]
+        self.mercury.end_frame();
         let span = if let Some(kind) = style.overlay {
             self.render_overlay(kind, input, style.intensity, advance_after)
         } else {

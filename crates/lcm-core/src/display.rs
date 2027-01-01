@@ -420,6 +420,16 @@ impl Display {
     ) {
         let show_healthy =
             is_parked(t.motion) || (slow_ride_battery && is_slow_riding(t.motion, t.erpm));
+        Self::paint_charge(percent, show_healthy, bar_intensity, pixels);
+    }
+
+    /// Draw a charge gauge with explicit healthy-pack visibility for ride reminders.
+    pub fn paint_charge(
+        percent: Percent,
+        show_healthy: bool,
+        bar_intensity: u8,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
         match classify_battery_bar(percent, show_healthy) {
             BarPattern::Off => crate::anim::fill_bar(pixels, 0, [0; 3]),
             BarPattern::Gauge {

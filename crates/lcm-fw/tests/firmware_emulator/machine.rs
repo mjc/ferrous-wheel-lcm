@@ -100,6 +100,7 @@ impl EmuConfig {
 #[derive(Clone, Copy)]
 pub struct RideProbe {
     pub(super) imu_ms: Option<u32>,
+    pub(super) level_after_ms: Option<u32>,
     pub(super) drop_fourth: bool,
     pub(super) parked_polls: Option<(usize, usize)>,
     pub(super) missing_primary_poll: Option<usize>,
@@ -1736,7 +1737,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         if probe.imu_ms.is_some() && !(probe.drop_fourth && st.trace.imu.len() == 4) {
                             let mut payload = [0u8; 11];
                             payload[..3].copy_from_slice(&[65, 0, 3]);
-                            let roll = if st.sim_ms % 800 < 400 { 0.2_f32 } else { -0.2 };
+                            let roll = if probe.level_after_ms.is_some_and(|ms| st.sim_ms >= ms) {
+                                0.0
+                            } else if st.sim_ms % 800 < 400 { 0.2_f32 } else { -0.2 };
                             payload[3..7].copy_from_slice(&roll.to_be_bytes());
                             st.imu_in_flight = true;
                             st.queue_rx_bytes(&vesc_packet(&payload));

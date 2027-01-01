@@ -138,7 +138,12 @@ fn ride_imu_50() {
     let root = target_root();
     let cache =
         target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref()).join("lcm-shim-emu-cache");
-    let path = compile_one(&root, &cache, "lcm-app", &["--features", "imu-probe"], None);
+    let feature = if cfg!(feature = "mercury") {
+        "mercury"
+    } else {
+        "imu-probe"
+    };
+    let path = compile_one(&root, &cache, "lcm-app", &["--features", feature], None);
     let app = fs::read(path).unwrap();
     println!("baseline={} probe={}", bins.app.len(), app.len());
     let max_gap = |xs: &[u32]| xs.windows(2).map(|w| w[1] - w[0]).max().unwrap_or_default();
@@ -166,6 +171,7 @@ fn ride_imu_50() {
         let mut cfg = EmuConfig {
             ride: Some(RideProbe {
                 imu_ms: delay,
+                level_after_ms: None,
                 drop_fourth: case == "lost",
                 parked_polls: (case == "parked").then_some((7, 14)),
                 missing_primary_poll: (case == "stale").then_some(7),
@@ -230,6 +236,17 @@ fn ride_imu_50() {
             "fast" => {
                 // The 8 ms case crosses a sampling deadline while a reply is
                 // outstanding. Keep that pending request, even across clock wraps.
+                #[cfg(feature = "mercury")]
+                for (&ms, frame) in t.leds.iter().zip(res.grb.as_chunks::<30>().0) {
+                    // The controller alternates ±0.2 rad every 400 ms. Check
+                    // the settled pool on the actual wire, after each reversal.
+                    if ms % 400 >= 300 && ms > t.primary[0] + 300 {
+                        let red = |i: usize| frame[i * 3 + 1];
+                        assert!(red(0) == 0 && red(9) == 0, "{ms} ms: {frame:?}");
+                        let (low, high) = if ms % 800 < 400 { (7, 2) } else { (2, 7) };
+                        assert!(red(low) > 0 && red(high) == 0, "{ms} ms: {frame:?}");
+                    }
+                }
                 assert_eq!(t.received.len(), 153);
                 assert_eq!(t.imu.len(), t.received.len());
                 assert!(max_gap(&t.received) <= 32);
@@ -259,4 +276,57 @@ fn ride_imu_50() {
             }
         }
     }
+    #[cfg(feature = "mercury")]
+    check_mercury_reminder(bins, &app);
+}
+
+#[cfg(feature = "mercury")]
+fn check_mercury_reminder(bins: &FirmwareBinaries, app: &[u8]) {
+    // Carve past the two-minute mark, then level out without slowing down.
+    let image = package_app(ImageVersion::try_new(1).unwrap(), app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
+    let res = run_unicorn(
+        &flash,
+        EmuConfig {
+            ride: Some(RideProbe {
+                imu_ms: Some(3),
+                level_after_ms: Some(121_000),
+                drop_fourth: false,
+                parked_polls: None,
+                missing_primary_poll: None,
+            }),
+            decivolts: 800,
+            app_reply_delay_ms: 3,
+            stop_after_refloat_polls: Some(1480),
+            max_insns: 8_000_000_000,
+            ..EmuConfig::cold_boot()
+        },
+    );
+    assert_app_running_cleanly(&res);
+    let frames = res
+        .trace
+        .leds
+        .iter()
+        .copied()
+        .zip(res.grb.as_chunks::<30>().0);
+    let mut gauge = Vec::new();
+    for (ms, frame) in frames {
+        // The simulated pack reports 80%, eight white LEDs with two dark.
+        if frame[..24].iter().all(|&x| x != 0) && frame[24..] == [0; 6] {
+            gauge.push(ms);
+        }
+        if ms > 126_100 {
+            assert!(frame[13] > 0 && frame[16] > 0 && frame[1] == 0);
+        }
+    }
+    let start = *gauge.first().expect("no battery reminder");
+    let end = *gauge.last().unwrap();
+    println!(
+        "Mercury battery reminder {start}..{end} ms, stack {} B",
+        res.app_stack_bytes
+    );
+    assert!((122_980..=123_060).contains(&start));
+    assert!((2_980..=3_010).contains(&(end - start)));
+    assert!(gauge.windows(2).all(|w| w[1] - w[0] <= 12));
+    assert!(res.trace.leds.last().unwrap() > &126_100);
 }

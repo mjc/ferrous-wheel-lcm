@@ -8,7 +8,7 @@ mod imu;
 mod lighting;
 mod remote;
 #[cfg(all(feature = "imu-probe", target_os = "none"))]
-mod ride_imu;
+pub(crate) mod ride_imu;
 mod telemetry;
 #[cfg(test)]
 mod tests;
@@ -458,7 +458,10 @@ impl App {
                 None
             }
             PollKind::Imu => {
-                self.imu.observe(payload);
+                let sample = payload.and_then(lcm_core::imu::decode_imu);
+                self.imu.observe(sample.map(|reading| reading.flags));
+                #[cfg(feature = "mercury")]
+                self.lighting.mercury.regular_sample(sample);
                 self.shutdown.observe_button_without_poll(pressed);
                 None
             }
@@ -472,6 +475,10 @@ impl App {
                             .voltage_watch
                             .observe(sample.decivolts.get(), self.idle.mode() >= IdleMode::Dozing);
                     });
+                #[cfg(feature = "mercury")]
+                if !self.telemetry.is_riding() {
+                    self.lighting.mercury.clear();
+                }
                 if self.shutdown.update(pressed, ev) {
                     return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
                 }
@@ -552,6 +559,11 @@ impl App {
 
         let do_headlights = self.headlight_div.tick();
         if do_headlights {
+            #[cfg(feature = "mercury")]
+            self.lighting.mercury.tick(
+                self.telemetry.is_riding(),
+                self.lighting.battery_soc().percent().is_some(),
+            );
             self.store.tick_debounce_20ms(1);
             let charger_present = self.store.prefs.active_low_charge_sense() && !self.adc.pd2_high;
             self.charge.update_20ms(

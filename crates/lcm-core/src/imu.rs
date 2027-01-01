@@ -61,6 +61,45 @@ impl ImuFlags {
 /// from the top 16 bits (`bfloat16`) of big-endian IEEE-754 `f32` radians.
 #[must_use]
 pub fn decode_imu_flags(payload: &[u8]) -> Option<ImuFlags> {
+    decode_imu(payload).map(|sample| sample.flags)
+}
+
+/// A validated roll/pitch reply. Keep the original roll bits for ride effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImuSample {
+    /// Orientation flags used by the slow safety and lighting trackers.
+    pub flags: ImuFlags,
+    roll: u16,
+}
+
+impl ImuSample {
+    /// Signed quarter-degrees, saturated at ±18° for the ride bar.
+    /// The top seven fraction bits still resolve a quarter degree at full scale.
+    #[must_use]
+    pub fn ride_roll(self) -> i8 {
+        let magnitude = self.roll & BF16_ABS_MASK;
+        let units = if magnitude < 0x3b00 {
+            // Less than 1/512 radian rounds to zero.
+            0
+        } else if magnitude >= 0x3ea0 {
+            72
+        } else {
+            // significand * 2^(exponent - 134) radians, 917/4 quarter-degrees per radian.
+            let mantissa = u32::from(magnitude & 127) | 128;
+            let shift = 136 - (magnitude >> 7);
+            ((mantissa * 917 + (1 << (shift - 1))) >> shift).to_le_bytes()[0].cast_signed()
+        };
+        if self.roll.cast_signed() < 0 {
+            -units
+        } else {
+            units
+        }
+    }
+}
+
+/// Decode the shared IMU reply once, rejecting malformed or out-of-range samples.
+#[must_use]
+pub fn decode_imu(payload: &[u8]) -> Option<ImuSample> {
     if (payload.len() != 11 && payload.len() != 12)
         || payload[0] != COMM_GET_IMU_DATA
         || payload[1] != 0
@@ -88,7 +127,10 @@ pub fn decode_imu_flags(payload: &[u8]) -> Option<ImuFlags> {
     if roll_bf16 >= BF16_NEGATIVE_0_5_DEG {
         bits |= ImuFlags::ROLL_NEGATIVE;
     }
-    Some(ImuFlags(bits))
+    Some(ImuSample {
+        flags: ImuFlags(bits),
+        roll: roll_bf16,
+    })
 }
 
 #[cfg(test)]
@@ -103,6 +145,26 @@ mod tests {
         b[7..11].copy_from_slice(&p.to_be_bytes());
         b
     }
+    #[test]
+    fn ride_roll_is_symmetric_monotone_and_bounded() {
+        let roll = |angle: f32| {
+            decode_imu(&sample(angle.to_radians().to_bits(), 0))
+                .unwrap()
+                .ride_roll()
+        };
+        let mut prev = 0;
+        for quarter in 0_i16..=720 {
+            let deg = f32::from(quarter) / 4.0;
+            let value = roll(deg);
+            assert_eq!(roll(-deg), -value);
+            assert!(value >= prev && value <= 72);
+            assert!((i16::from(value) - quarter.min(72)).abs() <= 1);
+            prev = value;
+        }
+        assert_eq!(roll(2.0), 8);
+        assert_eq!(roll(18.0), 72);
+    }
+
     #[test]
     fn golden_radian_vectors() {
         for (bits, expected) in [

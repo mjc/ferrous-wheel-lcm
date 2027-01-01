@@ -162,7 +162,21 @@ impl Lighting {
                     } else {
                         AnimSlot::Ride
                     };
-                    input.prefs.animation(slot)
+                    let selected = input.prefs.animation(slot);
+                    #[cfg(feature = "mercury")]
+                    if slot == AnimSlot::Ride
+                        && selected != Effect::Off
+                        && let Motion::Riding { .. } = t.motion
+                        && !overlay_active
+                    {
+                        self.mercury.paint(
+                            status_intensity,
+                            self.battery.percent(),
+                            &mut self.pixels,
+                        );
+                        return None;
+                    }
+                    selected
                 };
                 // Effects that read `personal_color_hue` (bits 1,3,6,7,8,9,10,12,13,14,19,20).
                 const HUE_EFFECTS_MASK: u32 = (1 << 1)

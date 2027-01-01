@@ -1,6 +1,6 @@
 //! Freshness-tracked IMU orientation.
 
-use lcm_core::imu::{ImuFlags, decode_imu_flags};
+use lcm_core::imu::ImuFlags;
 
 pub(super) const IMU_STALE_MISSES: u8 = 4;
 
@@ -51,8 +51,8 @@ impl ImuTracker {
     }
 
     #[inline(always)]
-    pub(super) fn observe(&mut self, payload: Option<&[u8]>) {
-        if let Some(decoded) = payload.and_then(decode_imu_flags) {
+    pub(super) fn observe(&mut self, flags: Option<ImuFlags>) {
+        if let Some(decoded) = flags {
             self.fresh_left = IMU_STALE_MISSES;
             let mut next = decoded.bits() & (ImuFlags::LIFTED | ImuFlags::ROLL_NEGATIVE);
             if decoded.is_side_roll() {

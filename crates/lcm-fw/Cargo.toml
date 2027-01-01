@@ -33,6 +33,8 @@ bl-updater = []
 shim-migrator = []
 # Linked ARM emulator timing experiment only.
 imu-probe = []
+# Ride-only prototype. Keeps the stored idle effect and the settings wire format.
+mercury = ["imu-probe"]
 emulator = ["dep:unicorn-engine"]
 
 [[bin]]

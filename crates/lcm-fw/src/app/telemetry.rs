@@ -206,6 +206,14 @@ impl TelemetryTracker {
         self.observed
     }
 
+    #[cfg(any(feature = "mercury", all(feature = "imu-probe", target_os = "none")))]
+    pub(super) fn is_riding(&self) -> bool {
+        self.is_fresh()
+            && self
+                .current_ref()
+                .is_some_and(|t| matches!(t.motion, lcm_core::Motion::Riding { .. }))
+    }
+
     pub(super) const fn current_ref(&self) -> Option<&DisplaySample> {
         self.current.as_ref()
     }

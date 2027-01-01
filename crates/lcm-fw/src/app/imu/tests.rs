@@ -33,7 +33,7 @@ proptest! {
 
         for op in ops {
             let slice = op.as_deref();
-            imu.observe(slice);
+            imu.observe(slice.and_then(lcm_core::imu::decode_imu).map(|sample| sample.flags));
             if let Some(decoded) = slice.and_then(decode_imu_flags) {
                 model_fresh = IMU_STALE_MISSES;
                 let mut next = decoded.bits() & (ImuFlags::LIFTED | ImuFlags::ROLL_NEGATIVE);

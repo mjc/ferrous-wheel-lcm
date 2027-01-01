@@ -26,17 +26,7 @@ const POLL_PERIOD_MS: u8 = {
 const ADC_PERIOD_MS: u8 = 100;
 
 #[cfg(feature = "imu-probe")]
-mod probe {
-    // While UART is busy the regular poll countdown stops at zero. Comparing
-    // its remaining ticks with a deadline also works across now_ms wraparound.
-    // The two ticks of margin leave 0 and 1 free for non-active states.
-    pub const IDLE: u8 = 0;
-    pub const DISABLED: u8 = 1;
-    pub const MARGIN: u8 = 2;
-    pub const REPLY_MS: u8 = 8;
-    pub const MIN_SPARE: u8 = REPLY_MS + MARGIN;
-    const _: () = assert!(DISABLED < MARGIN);
-}
+use crate::app::ride_imu::{Probe, Window};
 
 struct BoardPlatform {
     tick: MillisecondTick,
@@ -129,7 +119,7 @@ pub fn run_app() -> ! {
     let mut uart = UartSession::<PollKind, Exchange>::new();
     #[cfg(feature = "imu-probe")]
     // A new sample can become due before the previous reply arrives.
-    let (mut pending, mut deadline) = (None, probe::IDLE);
+    let (mut pending, mut probe) = (None, Probe::Idle);
     let mut now_ms: u8 = 0;
     let mut poll_div = Divider::<POLL_PERIOD_MS>::fire_first();
     let mut adc_div = Divider::<ADC_PERIOD_MS>::fire_first();
@@ -146,16 +136,8 @@ pub fn run_app() -> ! {
             #[cfg(feature = "imu-probe")]
             let payload = bytes.and_then(vesc_protocol::parse_short_frame);
             #[cfg(feature = "imu-probe")]
-            if deadline >= probe::MARGIN {
-                // Fail closed for this run. Never age the normal battery, button,
-                // idle or orientation trackers on an extra exchange.
-                deadline = if poll_div.spare_ticks() >= deadline
-                    && payload.and_then(lcm_core::imu::decode_imu_flags).is_some()
-                {
-                    probe::IDLE
-                } else {
-                    probe::DISABLED
-                };
+            if let Probe::Awaiting(flight) = probe {
+                probe = flight.finish(&mut app, poll_div.spare_ticks(), payload);
                 AppAction::Continue
             } else {
                 app.observe_reply(kind, bytes, &mut platform, || payload)
@@ -197,23 +179,15 @@ pub fn run_app() -> ! {
             // Let any due pixel transfer finish first. Reserve a 2 ms margin
             // beyond the 8 ms target. The first slow reply can still overrun.
             #[cfg(feature = "imu-probe")]
-            match pending {
-                Some(due)
-                    if action == AppAction::Continue
-                        && deadline == probe::IDLE
-                        && uart.is_idle()
-                        && poll_div.spare_ticks() >= probe::MIN_SPARE =>
-                {
-                    match due.qualify(&app) {
-                        Ok(sample) => {
-                            pending = None;
-                            deadline = poll_div.spare_ticks() - probe::REPLY_MS;
-                            sample.begin(&mut uart, &mut port, now_ms);
-                        }
-                        Err(due) => pending = Some(due),
-                    }
+            if matches!(probe, Probe::Idle)
+                && action == AppAction::Continue
+                && let Some(window) = Window::reserve(&mut uart, poll_div.spare_ticks())
+                && let Some(due) = pending.take()
+            {
+                match due.qualify(&app) {
+                    Ok(sample) => probe = Probe::Awaiting(sample.begin(&mut port, now_ms, window)),
+                    Err(due) => pending = Some(due),
                 }
-                _ => {}
             }
         }
 
