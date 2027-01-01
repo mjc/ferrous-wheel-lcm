@@ -229,10 +229,7 @@ mod target {
         Err(last_err)
     }
 
-    fn updater_main(reset: ResetEntry) -> ! {
-        let board = boot::start(reset);
-        boot::arm_watchdog();
-
+    fn update_slot_a() -> Result<(), InstallError> {
         // Never run if the embedded Slot A image itself fails validation.
         if NEW_BL.len() > BL_SIZE
             || verify_bl_slot(
@@ -243,35 +240,27 @@ mod target {
             )
             .is_none()
         {
-            boot::park(board);
+            return Err(InstallError::InvalidImage);
         }
 
         #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
         let mut buf_slot = core::mem::MaybeUninit::<FlashPage>::uninit();
-        let header_page = SlotA::header();
 
-        let slot_a_matches = slot_a_matches_image();
-
-        // Older bootloaders can launch this updater despite protected Slot A.
-        // If a rewrite is needed, retire only our own app manifest when Slot A
-        // is valid; the shim then boots Slot A and enters app recovery. Keep
-        // Slot B intact when Slot A is invalid, since it may be the only image.
-        if !slot_a_matches && flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK {
-            if verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_none() {
-                boot::park(board);
+        if !slot_a_matches_image() {
+            // A protected Slot A must already be bootable before retiring the
+            // app manifest. The shim can then boot Slot A into app recovery.
+            if flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK {
+                verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)
+                    .ok_or(InstallError::InvalidImage)?;
+                return write_page(
+                    &ramcode,
+                    PageIndex::MANIFEST.flash_page(),
+                    fill_erased(&mut buf_slot),
+                );
             }
-            let buf = fill_erased(&mut buf_slot);
-            if write_page(&ramcode, PageIndex::MANIFEST.flash_page(), buf).is_err() {
-                boot::park(board);
-            }
-            system::sys_reset()
-        }
-
-        if !slot_a_matches && install_slot_a(&ramcode, header_page, &mut buf_slot).is_err() {
-            // Preserve Slot B and let a fresh wake authorize another attempt.
-            boot::park(board);
+            install_slot_a(&ramcode, SlotA::header(), &mut buf_slot)?;
         }
 
         // Cleanup: erase app manifest (page 127) first, then Slot B header (page 16).
@@ -279,6 +268,15 @@ mod target {
         let buf = fill_erased(&mut buf_slot);
         let _ = write_page(&ramcode, PageIndex::MANIFEST.flash_page(), buf);
         let _ = write_page(&ramcode, PageIndex::FIRST.flash_page(), buf);
-        system::sys_reset()
+        Ok(())
+    }
+
+    fn updater_main(reset: ResetEntry) -> ! {
+        let board = boot::start(reset);
+        boot::arm_watchdog();
+        match update_slot_a() {
+            Ok(()) => system::sys_reset(),
+            Err(_) => boot::park(board),
+        }
     }
 }
