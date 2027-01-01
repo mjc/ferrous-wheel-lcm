@@ -142,6 +142,8 @@ pub struct StagedImage {
     pages: PageBitmap,
     generation: SessionGen,
     expected_version: Option<update::ImageVersion>,
+    expected_crc16: Option<u16>,
+    begin_version: Option<u32>,
     last_req_version: u32,
     confirmed: Option<update::ImageVersion>,
     phase: Phase,
@@ -167,6 +169,8 @@ impl StagedImage {
             pages: PageBitmap::EMPTY,
             generation: SessionGen::ZERO,
             expected_version: None,
+            expected_crc16: None,
+            begin_version: None,
             last_req_version: 0,
             confirmed: None,
             phase: Phase::Idle,
@@ -184,6 +188,8 @@ impl StagedImage {
             pages: PageBitmap::EMPTY,
             generation: SessionGen::ZERO,
             expected_version: None,
+            expected_crc16: None,
+            begin_version: None,
             last_req_version: 0,
             confirmed: None,
             phase: Phase::Idle,
@@ -206,9 +212,28 @@ impl StagedImage {
         self.generation = self.generation.next();
         self.fallback = None;
         self.expected_version = None;
+        self.expected_crc16 = None;
+        self.begin_version = None;
         self.reset_status_fields();
         self.phase = Phase::Loading;
         self.generation
+    }
+
+    /// Begin or resume an upload whose identity is bound to the expected version and CRC.
+    pub fn begin_bound(&mut self, version: u32, crc16: u16) -> bool {
+        let active = matches!(self.phase, Phase::Loading | Phase::Armed | Phase::Sending);
+        if active {
+            return self.begin_version == Some(version) && self.expected_crc16 == Some(crc16);
+        }
+        self.generation = self.generation.next();
+        self.fallback = None;
+        self.expected_version = None;
+        self.begin_version = None;
+        self.expected_crc16 = Some(crc16);
+        self.begin_version = Some(version);
+        self.reset_status_fields();
+        self.phase = Phase::Loading;
+        true
     }
 
     /// Return the current UART session generation.
@@ -278,8 +303,16 @@ impl StagedImage {
     /// [`ArmError::CrcMismatch`] when the image checksum differs, or
     /// [`ArmError::InvalidImage`] when the Rev 3 manifest or vectors fail verification.
     pub fn arm(&mut self, expected_crc16: u16) -> Result<(), ArmError> {
+        if matches!(self.phase, Phase::Armed | Phase::Sending)
+            && self.expected_crc16 == Some(expected_crc16)
+        {
+            return Ok(());
+        }
         if self.phase != Phase::Loading {
             return Err(ArmError::NotLoading);
+        }
+        if self.expected_crc16.is_some_and(|crc| crc != expected_crc16) {
+            return Err(ArmError::CrcMismatch);
         }
         if !self.pages.is_complete() {
             return Err(ArmError::IncompletePages);
@@ -290,8 +323,15 @@ impl StagedImage {
         let Some(version) = update::verify_app(&self.image) else {
             return Err(ArmError::InvalidImage);
         };
+        if self
+            .begin_version
+            .is_some_and(|expected| expected != version.get())
+        {
+            return Err(ArmError::InvalidImage);
+        }
         self.fallback = None;
         self.expected_version = Some(version);
+        self.begin_version = Some(version.get());
         self.reset_status_fields();
         self.phase = Phase::Armed;
         Ok(())
@@ -317,6 +357,8 @@ impl StagedImage {
         self.generation = self.generation.next();
         self.fallback = Some(image);
         self.expected_version = Some(version);
+        self.expected_crc16 = Some(expected_crc16);
+        self.begin_version = Some(version.get());
         self.reset_status_fields();
         self.phase = Phase::Armed;
         Ok(())
@@ -327,6 +369,8 @@ impl StagedImage {
         self.generation = self.generation.next();
         self.fallback = None;
         self.expected_version = None;
+        self.expected_crc16 = None;
+        self.begin_version = None;
         self.reset_status_fields();
         self.phase = Phase::Idle;
     }

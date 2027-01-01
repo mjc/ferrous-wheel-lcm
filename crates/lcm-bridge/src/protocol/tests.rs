@@ -90,5 +90,41 @@ fn enum_wire_codes_match_protocol() {
     );
 }
 
+#[test]
+fn update_begin_and_arm_replays_ack_only_for_the_same_image() {
+    let version = lcm_protocol::update::ImageVersion::try_new(9).unwrap();
+    let image = crate::support::valid_image(version.get(), 0x5a);
+    let crc = lcm_protocol::crc(&image);
+    let [v0, v1, v2, v3] = version.get().to_le_bytes();
+    let [c0, c1] = crc.to_be_bytes();
+    let begin = [CMD_UPDATE_BEGIN, v0, v1, v2, v3, c0, c1];
+    let mut state = BridgeState::new();
+    let mut reply = [0_u8; MAX_REPLY_LEN];
+
+    let len = handle_command(&mut state, &begin, &mut reply).unwrap();
+    assert_eq!(&reply[..len], &[CMD_UPDATE_BEGIN, 0]);
+    let len = handle_command(&mut state, &begin, &mut reply).unwrap();
+    assert_eq!(&reply[..len], &[CMD_UPDATE_BEGIN, 0]);
+
+    for raw in 0..lcm_protocol::update::APP_PAGES_U8 {
+        let start = usize::from(raw) * PAGE_SIZE;
+        let mut command = [0; 2 + PAGE_SIZE];
+        command[0] = CMD_UPDATE_PAGE;
+        command[1] = raw;
+        command[2..].copy_from_slice(&image[start..start + PAGE_SIZE]);
+        let len = handle_command(&mut state, &command, &mut reply).unwrap();
+        assert_eq!(&reply[..len], &[CMD_UPDATE_PAGE, raw]);
+    }
+    let arm = [CMD_UPDATE_ARM, c0, c1];
+    let len = handle_command(&mut state, &arm, &mut reply).unwrap();
+    assert_eq!(&reply[..len], &[CMD_UPDATE_ARM, 0]);
+    let len = handle_command(&mut state, &arm, &mut reply).unwrap();
+    assert_eq!(&reply[..len], &[CMD_UPDATE_ARM, 0]);
+
+    let stale = [CMD_UPDATE_BEGIN, v0, v1, v2, v3, c0 ^ 1, c1];
+    let len = handle_command(&mut state, &stale, &mut reply).unwrap();
+    assert_eq!(&reply[..len], &[CMD_UPDATE_BEGIN, 1]);
+}
+
 #[cfg(not(target_arch = "arm"))]
 mod properties;

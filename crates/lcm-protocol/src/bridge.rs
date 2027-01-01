@@ -4,7 +4,7 @@
 pub const CMD_STATUS: u8 = 0x01;
 /// Compact startup/liveness status, embedded firmware version, and optional settings read.
 pub const CMD_HELLO: u8 = 0x02;
-/// Begin loading a Rev 3 single-slot image.
+/// Begin or resume loading a Rev 3 single-slot image (opcode + version + CRC-16).
 pub const CMD_UPDATE_BEGIN: u8 = 0x30;
 /// Upload one application page.
 pub const CMD_UPDATE_PAGE: u8 = 0x31;

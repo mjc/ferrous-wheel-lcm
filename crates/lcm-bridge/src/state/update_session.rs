@@ -37,8 +37,13 @@ impl UpdateSession {
         self.staging.state()
     }
 
+    #[cfg(test)]
     pub(super) fn begin(&mut self) {
         self.staging.begin();
+    }
+
+    pub(super) fn begin_bound(&mut self, version: u32, crc16: u16) -> bool {
+        self.staging.begin_bound(version, crc16)
     }
 
     pub(super) fn write_page(&mut self, page: PageIndex, bytes: &[u8; PAGE_SIZE]) -> PageStatus {

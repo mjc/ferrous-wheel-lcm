@@ -20,6 +20,8 @@ use vescpkg_client::{
 
 const PAGE_MAX_ATTEMPTS: u8 = 3;
 const PAGE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+const EXCHANGE_MAX_ATTEMPTS: u8 = 3;
+const EXCHANGE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 const _: () = assert!(APP_SLOT_SIZE.is_multiple_of(PAGE_SIZE));
 const _: () = assert!(APP_SLOT_SIZE / PAGE_SIZE == 112);
 const _: () = assert!(update::APP_PAGES_U8 == 112);
@@ -101,6 +103,16 @@ pub fn update_arm_command(image: &[u8; APP_SLOT_SIZE]) -> [u8; 3] {
     [CMD_UPDATE_ARM, hi, lo]
 }
 
+/// Construct a retry-safe begin command bound to the image version and CRC.
+#[must_use]
+pub fn update_begin_command(version: ImageVersion, image: &[u8; APP_SLOT_SIZE]) -> [u8; 7] {
+    let mut command = [0; 7];
+    command[0] = CMD_UPDATE_BEGIN;
+    command[1..5].copy_from_slice(&version.get().to_le_bytes());
+    command[5..7].copy_from_slice(&lcm_protocol::crc(image).to_be_bytes());
+    command
+}
+
 /// Construct a Rev 3 bridge page command for one validated application page.
 #[must_use]
 pub fn update_page_command(
@@ -146,9 +158,10 @@ pub fn update(
     eprintln!("Connecting to VESC device {target:?}...");
     let mut session = open_vesc_session(target)
         .map_err(|err| anyhow::anyhow!("connect VESC device {target:?}: {err}"))?;
-    if let Err(mismatch) = exchange_ack(&mut session, &[CMD_UPDATE_BEGIN], [CMD_UPDATE_BEGIN, 0])
-        .context("CMD_UPDATE_BEGIN")?
-    {
+    let begin = update_begin_command(version, image);
+    if let Err(mismatch) = retry_exchange("CMD_UPDATE_BEGIN", || {
+        exchange_ack(&mut session, &begin, [CMD_UPDATE_BEGIN, 0])
+    })? {
         bail!(
             "bridge rejected CMD_UPDATE_BEGIN: {:02x?}",
             mismatch.as_slice()
@@ -165,9 +178,9 @@ pub fn update(
         })?;
     }
     let arm = update_arm_command(image);
-    if let Err(mismatch) =
-        exchange_ack(&mut session, &arm, [CMD_UPDATE_ARM, 0]).context("CMD_UPDATE_ARM")?
-    {
+    if let Err(mismatch) = retry_exchange("CMD_UPDATE_ARM", || {
+        exchange_ack(&mut session, &arm, [CMD_UPDATE_ARM, 0])
+    })? {
         bail!(
             "bridge rejected CMD_UPDATE_ARM: {:02x?}",
             mismatch.as_slice()
@@ -177,7 +190,7 @@ pub fn update(
     let mut last_enter_ota: Option<Instant> = None;
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
-        let status = exchange_status(&mut session).context("CMD_UPDATE_STATUS")?;
+        let status = retry_exchange("CMD_UPDATE_STATUS", || exchange_status(&mut session))?;
         let enter_ready =
             last_enter_ota.is_none_or(|sent| sent.elapsed() >= Duration::from_millis(1_500));
         if trigger_reboot
@@ -316,6 +329,27 @@ fn send_page_with_retry(
     }
 }
 
+fn retry_exchange<T>(command: &'static str, mut send: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 1;
+    loop {
+        match send() {
+            Ok(reply) => return Ok(reply),
+            Err(err) if attempt >= EXCHANGE_MAX_ATTEMPTS => {
+                return Err(err).with_context(|| command.to_owned());
+            }
+            Err(err) => {
+                eprintln!(
+                    "Retrying {command} (attempt {}/{}): {err}",
+                    attempt + 1,
+                    EXCHANGE_MAX_ATTEMPTS
+                );
+                thread::sleep(EXCHANGE_RETRY_BACKOFF);
+                attempt += 1;
+            }
+        }
+    }
+}
+
 fn classify_ack_reply(
     expected_opcode: u8,
     expected: [u8; 2],
@@ -369,6 +403,64 @@ mod update_tests {
         let command = update_arm_command(&image);
         assert_eq!(command[0], CMD_UPDATE_ARM);
         assert_eq!(&command[1..3], &lcm_protocol::crc(&image).to_be_bytes());
+    }
+
+    #[test]
+    fn begin_command_binds_version_and_crc() {
+        let image = [0x5a; APP_SLOT_SIZE];
+        let version = ImageVersion::try_new(0x1234).unwrap();
+        let command = update_begin_command(version, &image);
+        assert_eq!(command[0], CMD_UPDATE_BEGIN);
+        assert_eq!(&command[1..5], &version.get().to_le_bytes());
+        assert_eq!(&command[5..7], &lcm_protocol::crc(&image).to_be_bytes());
+    }
+
+    #[test]
+    fn lost_status_reply_is_retried() {
+        let mut attempts = 0;
+        let result = retry_exchange("CMD_UPDATE_STATUS", || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(anyhow::anyhow!("reply lost after status was read"))
+            } else {
+                Ok(BridgeOtaState::Armed)
+            }
+        })
+        .unwrap();
+        assert_eq!(result, BridgeOtaState::Armed);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn lost_begin_reply_is_retried() {
+        let mut attempts = 0;
+        let result = retry_exchange("CMD_UPDATE_BEGIN", || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(anyhow::anyhow!("reply lost after begin was applied"))
+            } else {
+                Ok::<_, anyhow::Error>(Ok::<(), AckMismatch>(()))
+            }
+        })
+        .unwrap();
+        assert_eq!(result, Ok(()));
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn lost_arm_reply_is_retried() {
+        let mut attempts = 0;
+        let result = retry_exchange("CMD_UPDATE_ARM", || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(anyhow::anyhow!("reply lost after arm was applied"))
+            } else {
+                Ok::<_, anyhow::Error>(Ok::<(), AckMismatch>(()))
+            }
+        })
+        .unwrap();
+        assert_eq!(result, Ok(()));
+        assert_eq!(attempts, 2);
     }
 
     #[test]

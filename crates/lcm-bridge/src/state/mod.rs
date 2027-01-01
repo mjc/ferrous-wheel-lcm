@@ -274,8 +274,13 @@ impl BridgeState {
         self.update.queue_enter_ota()
     }
 
+    #[cfg(test)]
     pub(crate) fn update_begin(&mut self) {
         self.update.begin();
+    }
+
+    pub(crate) fn update_begin_bound(&mut self, version: u32, crc16: u16) -> bool {
+        self.update.begin_bound(version, crc16)
     }
 
     pub(crate) fn update_write_page(

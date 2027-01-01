@@ -625,17 +625,23 @@ proptest! {
                     prop_assert_eq!(usize::from(reply[14]), snap.last_frame.len());
                 }
                 BridgeOp::CmdUpdateBegin => {
-                    let was_active = state.update_snapshot().state.is_active();
                     let was_settings = state.is_settings_in_flight();
-                    let len = handle_command(&mut state, &[CMD_UPDATE_BEGIN], &mut reply).unwrap();
+                    let packet = [CMD_UPDATE_BEGIN, 0, 0, 0, 0, 0, 0];
+                    let len = handle_command(&mut state, &packet, &mut reply).unwrap();
                     prop_assert_eq!(len, 2);
-                    prop_assert_eq!(reply[1], u8::from(was_active || was_settings));
+                    prop_assert!(reply[1] <= 1);
+                    if was_settings {
+                        prop_assert_eq!(reply[1], 1);
+                    }
                 }
                 BridgeOp::CmdUpdateArmValid { version, fill } => {
-                    let len = handle_command(&mut state, &[CMD_UPDATE_BEGIN], &mut reply).unwrap();
+                    let img = valid_image(version, fill);
+                    let [crc_hi, crc_lo] = lcm_protocol::crc(&img).to_be_bytes();
+                    let [v0, v1, v2, v3] = version.to_le_bytes();
+                    let begin = [CMD_UPDATE_BEGIN, v0, v1, v2, v3, crc_hi, crc_lo];
+                    let len = handle_command(&mut state, &begin, &mut reply).unwrap();
                     prop_assert_eq!(len, 2);
                     if reply[1] == 0 {
-                        let img = valid_image(version, fill);
                         for raw in 0..update::APP_PAGES_U8 {
                             let mut pkt = std::vec![CMD_UPDATE_PAGE, raw];
                             let start = usize::from(raw) * lcm_protocol::PAGE_SIZE;
