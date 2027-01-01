@@ -13,6 +13,8 @@ To make the bar react to telemetry, follow the existing high-duty warning.
 
 For a new selectable animation, start with [`Effect` and `Animator`](../crates/lcm-core/src/anim/mod.rs). Keep existing effect IDs stable so saved settings still select the same pattern. Check [`EFFECT_COUNT`](../crates/lcm-protocol/src/settings.rs) and the [bridge’s effect list](../crates/lcm-bridge/package/ui.qml) when adding an ID.
 
+For controller-rendered effects, see [Drive the ten-pixel bar from Refloat](refloat-pixels.md).
+
 ## Find other controls
 
 | What you want to change | Where to look |
