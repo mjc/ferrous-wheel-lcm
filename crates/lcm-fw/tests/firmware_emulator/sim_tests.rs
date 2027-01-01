@@ -114,7 +114,7 @@ fn interrupted(
 // ============================================================================
 
 #[test]
-fn cold_boot_boots_app_and_verifies_safety() {
+fn linked_app_can_be_packaged_within_flash_layout() {
     let bins = build_firmware();
     let app = &bins.app;
     assert!(
@@ -127,7 +127,7 @@ fn cold_boot_boots_app_and_verifies_safety() {
 }
 
 #[test]
-fn bootloader_watchdog_crash_enters_recovery_and_allows_downgrade() {
+fn protocol_installer_allows_downgrade_from_verified_app() {
     let old_v5 = image(5, 5);
     let downgrade_v2 = image(2, 2);
     let mut flash = SimFlash::new(old_v5, None);
@@ -142,7 +142,7 @@ fn bootloader_watchdog_crash_enters_recovery_and_allows_downgrade() {
 }
 
 #[test]
-fn bootloader_physical_hold_and_soft_reset_ota_upgrade() {
+fn protocol_installer_accepts_sequential_upgrades() {
     let bins = build_firmware();
     let app = &bins.app;
     let v1 = package_app(ImageVersion::try_new(1).unwrap(), app).unwrap();
@@ -161,7 +161,7 @@ fn bootloader_physical_hold_and_soft_reset_ota_upgrade() {
 }
 
 #[test]
-fn bootloader_interrupted_update_every_erase_program_and_manifest_boundary() {
+fn protocol_installer_invalidates_torn_updates_and_recovers() {
     let old = image(1, 1);
     let new = image(2, 2);
     let mut cuts = vec![
@@ -244,7 +244,7 @@ fn bootloader_interrupted_update_every_erase_program_and_manifest_boundary() {
 }
 
 #[test]
-fn bootloader_replaces_linked_app() {
+fn protocol_installer_replaces_linked_app_package() {
     let bins = build_firmware();
     let app = &bins.app;
     assert!(bins.bootloader.len() <= BL_SIZE);
