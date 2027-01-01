@@ -558,7 +558,7 @@ fn handle_update_command(
     match command {
         UpdateCommand::Begin => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            if state.update_snapshot().state.is_active() || state.is_settings_in_flight() {
+            if state.is_ota_active() || state.is_settings_in_flight() {
                 return Some(encode_ack(ack, CMD_UPDATE_BEGIN, 1));
             }
             state.update_begin();
@@ -603,7 +603,7 @@ fn handle_update_command(
         }
         UpdateCommand::ArmEmbedded => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
-            if state.update_snapshot().state.is_active() || state.is_settings_in_flight() {
+            if state.is_ota_active() || state.is_settings_in_flight() {
                 return Some(encode_ack(ack, CMD_UPDATE_EMBEDDED, 1));
             }
             let Some(app) = crate::embedded::EMBEDDED_APP else {

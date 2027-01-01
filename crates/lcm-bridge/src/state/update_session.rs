@@ -34,7 +34,7 @@ impl UpdateSession {
     }
 
     pub(super) const fn state(&self) -> crate::protocol::OtaState {
-        self.staging.status().0
+        self.staging.state()
     }
 
     pub(super) fn begin(&mut self) {

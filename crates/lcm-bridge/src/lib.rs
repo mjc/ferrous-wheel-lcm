@@ -200,7 +200,7 @@ impl LcmBridgeWorker {
         action: TxAction,
         tx_buf: &mut [u8; MAX_TX_CHUNK],
     ) {
-        match action {
+        let reply_len = match action {
             TxAction::SendPage { generation, page } => {
                 let written = Self::write_all_bounded(uart, tx_buf);
                 if written > 0 {
@@ -208,36 +208,30 @@ impl LcmBridgeWorker {
                         state.record_update_sent(generation, page, written);
                     });
                 }
+                return;
             }
             TxAction::EnterOta => {
                 let written = Self::write_all_bounded(uart, update::ENTER_OTA_FRAME.as_slice());
                 Self::record_tx_bytes(shared, io, written);
+                return;
             }
             TxAction::SettingsRequest { seq } => {
                 let written = Self::write_all_bounded(uart, &tx_buf[..settings::REQUEST_FRAME_LEN]);
                 if written > 0 {
                     shared.with_lock(io, |state| state.record_settings_sent(seq, written));
                 }
+                return;
             }
-            TxAction::ReplySelectiveValues => {
-                let Some(len) = encode_selective_values_reply(fw.telemetry(), tx_buf) else {
-                    return;
-                };
-                let bytes = tx_buf.get(..len).unwrap_or(&[]);
-                let written = Self::write_all_bounded(uart, bytes);
-                Self::record_tx_bytes(shared, io, written);
-            }
+            TxAction::ReplySelectiveValues => encode_selective_values_reply(fw.telemetry(), tx_buf),
             TxAction::ReplyRefloatPoll => {
-                let Some(len) =
-                    encode_refloat_poll_reply(fw.telemetry(), sample_footpads(fw.gpio()), tx_buf)
-                else {
-                    return;
-                };
-                let bytes = tx_buf.get(..len).unwrap_or(&[]);
-                let written = Self::write_all_bounded(uart, bytes);
-                Self::record_tx_bytes(shared, io, written);
+                encode_refloat_poll_reply(fw.telemetry(), sample_footpads(fw.gpio()), tx_buf)
             }
-            TxAction::None => {}
+            TxAction::None => return,
+        };
+        if let Some(len) = reply_len {
+            let bytes = tx_buf.get(..len).unwrap_or(&[]);
+            let written = Self::write_all_bounded(uart, bytes);
+            Self::record_tx_bytes(shared, io, written);
         }
     }
 }

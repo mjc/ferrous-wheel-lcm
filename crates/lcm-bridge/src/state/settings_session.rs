@@ -142,17 +142,14 @@ impl SettingsSession {
         reason = "the fixed output array is larger than REQUEST_FRAME_LEN"
     )]
     pub(super) fn take_tx_into(&self, out: &mut [u8; MAX_TX_CHUNK]) -> Option<u8> {
-        if self.phase() != SettingsPhase::Queued {
-            return None;
-        }
-        let Flight::Queued { action, .. } = self.flight else {
+        let Flight::Queued { action, .. } = &self.flight else {
             return None;
         };
         let frame = &mut out[..settings::REQUEST_FRAME_LEN];
         let _ = settings::encode_request_into(
             SettingsRequest {
                 seq: self.last_seq,
-                action,
+                action: *action,
             },
             frame.try_into().expect("fixed request frame slice"),
         );
@@ -160,25 +157,23 @@ impl SettingsSession {
     }
 
     pub(super) fn record_tx_sent(&mut self, seq: u8, written: u16) {
-        if self.phase() == SettingsPhase::Queued
-            && self.last_seq == seq
-            && usize::from(written) == settings::REQUEST_FRAME_LEN
-        {
-            let (action, retries_left) = match self.flight {
-                Flight::Queued {
-                    action,
-                    retries_left,
-                    ..
-                } => (action, retries_left),
-                _ => (SettingsAction::Get, 0),
-            };
-            self.flight = Flight::WaitingReply {
-                action,
-                polls_after_tx: 0,
-                ticks_waited: 0,
-                retries_left,
-            };
+        if self.last_seq != seq || usize::from(written) != settings::REQUEST_FRAME_LEN {
+            return;
         }
+        let Flight::Queued {
+            action,
+            retries_left,
+            ..
+        } = &self.flight
+        else {
+            return;
+        };
+        self.flight = Flight::WaitingReply {
+            action: *action,
+            polls_after_tx: 0,
+            ticks_waited: 0,
+            retries_left: *retries_left,
+        };
     }
 
     pub(super) fn note_app_poll(&mut self) {
@@ -187,17 +182,19 @@ impl SettingsSession {
             polls_after_tx,
             retries_left,
             ..
-        } = self.flight
+        } = &mut self.flight
         else {
             return;
         };
         let polls = polls_after_tx.saturating_add(1);
         if self.cached.is_none() && polls >= UNSUPPORTED_POLL_THRESHOLD {
-            if retries_left > 0 {
+            if *retries_left > 0 {
+                let action = *action;
+                let retries = retries_left.saturating_sub(1);
                 self.flight = Flight::Queued {
                     action,
                     ticks_waited: 0,
-                    retries_left: retries_left.saturating_sub(1),
+                    retries_left: retries,
                 };
             } else {
                 self.flight = Flight::Unsupported;
@@ -205,55 +202,22 @@ impl SettingsSession {
         } else if self.cached.is_some() && polls >= TIMEOUT_POLL_THRESHOLD {
             self.flight = Flight::Timeout;
         } else {
-            self.flight = Flight::WaitingReply {
-                action,
-                polls_after_tx: polls,
-                ticks_waited: match self.flight {
-                    Flight::WaitingReply { ticks_waited, .. } => ticks_waited,
-                    _ => 0,
-                },
-                retries_left,
-            };
+            *polls_after_tx = polls;
         }
     }
 
     pub(super) fn tick(&mut self) {
-        match self.flight {
-            Flight::Queued {
-                action,
-                ticks_waited,
-                retries_left,
-            } => {
-                let ticks = ticks_waited.saturating_add(1);
-                self.flight = if ticks >= TIMEOUT_STEP_TICKS {
-                    Flight::Timeout
-                } else {
-                    Flight::Queued {
-                        action,
-                        ticks_waited: ticks,
-                        retries_left,
-                    }
-                };
+        let ticks_waited = match &mut self.flight {
+            Flight::Queued { ticks_waited, .. } | Flight::WaitingReply { ticks_waited, .. } => {
+                ticks_waited
             }
-            Flight::WaitingReply {
-                action,
-                polls_after_tx,
-                ticks_waited,
-                retries_left,
-            } => {
-                let ticks = ticks_waited.saturating_add(1);
-                self.flight = if ticks >= TIMEOUT_STEP_TICKS {
-                    Flight::Timeout
-                } else {
-                    Flight::WaitingReply {
-                        action,
-                        polls_after_tx,
-                        ticks_waited: ticks,
-                        retries_left,
-                    }
-                };
-            }
-            Flight::Idle | Flight::Done | Flight::Timeout | Flight::Unsupported => {}
+            Flight::Idle | Flight::Done | Flight::Timeout | Flight::Unsupported => return,
+        };
+        let ticks = ticks_waited.saturating_add(1);
+        if ticks >= TIMEOUT_STEP_TICKS {
+            self.flight = Flight::Timeout;
+        } else {
+            *ticks_waited = ticks;
         }
     }
 

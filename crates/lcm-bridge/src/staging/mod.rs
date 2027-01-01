@@ -69,31 +69,32 @@ impl PageBitmap {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Source {
-    Staged,
-    Fallback(&'static [u8; update::APP_SLOT_SIZE]),
+#[repr(u8)]
+enum Phase {
+    Idle = OtaState::Idle.id(),
+    Loading = OtaState::Loading.id(),
+    Armed = OtaState::Armed.id(),
+    Sending = OtaState::Sending.id(),
+    Done = OtaState::Done.id(),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Phase {
-    Idle,
-    Loading {
-        received: PageBitmap,
-    },
-    Armed {
-        source: Source,
-        version: update::ImageVersion,
-        served: PageBitmap,
-        enter_ota_queued: bool,
-        last_req_page: Option<update::PageIndex>,
-        last_req_version: u32,
-    },
-    Done {
-        source: Source,
-        confirmed: u32,
-        last_req_page: Option<update::PageIndex>,
-        last_req_version: u32,
-    },
+impl Phase {
+    const fn to_ota_state(self) -> OtaState {
+        match self {
+            Self::Idle => OtaState::Idle,
+            Self::Loading => OtaState::Loading,
+            Self::Armed => OtaState::Armed,
+            Self::Sending => OtaState::Sending,
+            Self::Done => OtaState::Done,
+        }
+    }
+
+    const fn is_armed(self) -> bool {
+        match self {
+            Self::Armed | Self::Sending => true,
+            Self::Idle | Self::Loading | Self::Done => false,
+        }
+    }
 }
 
 /// Failure returned when verifying a staged image.
@@ -137,8 +138,15 @@ pub enum FrameStatus {
 
 /// Single-image staging state and firmware update page source.
 pub struct StagedImage {
-    phase: Phase,
+    fallback: Option<&'static [u8; update::APP_SLOT_SIZE]>,
+    pages: PageBitmap,
     generation: SessionGen,
+    expected_version: Option<update::ImageVersion>,
+    last_req_version: u32,
+    confirmed: Option<update::ImageVersion>,
+    phase: Phase,
+    enter_ota_queued: bool,
+    last_req_page: u8,
     image: [u8; update::APP_SLOT_SIZE],
 }
 
@@ -155,8 +163,15 @@ impl StagedImage {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            phase: Phase::Idle,
+            fallback: None,
+            pages: PageBitmap::EMPTY,
             generation: SessionGen::ZERO,
+            expected_version: None,
+            last_req_version: 0,
+            confirmed: None,
+            phase: Phase::Idle,
+            enter_ota_queued: false,
+            last_req_page: u8::MAX,
             image: [0; update::APP_SLOT_SIZE],
         }
     }
@@ -165,18 +180,34 @@ impl StagedImage {
     #[must_use]
     pub fn init_in_place() -> impl vescpkg_rs::pin_init::Init<Self, core::convert::Infallible> {
         vescpkg_rs::init_in_place!(Self {
-            phase: Phase::Idle,
+            fallback: None,
+            pages: PageBitmap::EMPTY,
             generation: SessionGen::ZERO,
+            expected_version: None,
+            last_req_version: 0,
+            confirmed: None,
+            phase: Phase::Idle,
+            enter_ota_queued: false,
+            last_req_page: u8::MAX,
             image: vescpkg_rs::init_zeroed_bytes(),
         })
+    }
+
+    fn reset_status_fields(&mut self) {
+        self.pages = PageBitmap::EMPTY;
+        self.enter_ota_queued = false;
+        self.last_req_page = u8::MAX;
+        self.last_req_version = 0;
+        self.confirmed = None;
     }
 
     /// Begin a fresh upload and invalidate completions from any prior session.
     pub fn begin(&mut self) -> SessionGen {
         self.generation = self.generation.next();
-        self.phase = Phase::Loading {
-            received: PageBitmap::EMPTY,
-        };
+        self.fallback = None;
+        self.expected_version = None;
+        self.reset_status_fields();
+        self.phase = Phase::Loading;
         self.generation
     }
 
@@ -186,22 +217,29 @@ impl StagedImage {
         self.generation
     }
 
+    /// Return the current wire-visible OTA state.
+    #[must_use]
+    pub(crate) const fn state(&self) -> OtaState {
+        self.phase.to_ota_state()
+    }
+
     /// Return the current session token only while an image can be served.
     #[must_use]
     pub const fn armed_generation(&self) -> Option<SessionGen> {
-        match &self.phase {
-            Phase::Armed { .. } => Some(self.generation),
-            Phase::Idle | Phase::Loading { .. } | Phase::Done { .. } => None,
+        if self.phase.is_armed() {
+            Some(self.generation)
+        } else {
+            None
         }
     }
 
     /// Return the number of unique pages served in the current armed session.
     #[must_use]
     pub const fn served_count(&self) -> u8 {
-        match &self.phase {
-            Phase::Armed { served, .. } => served.count(),
-            Phase::Done { .. } => update::APP_PAGES_U8,
-            Phase::Idle | Phase::Loading { .. } => 0,
+        match self.phase {
+            Phase::Armed | Phase::Sending => self.pages.count(),
+            Phase::Done => update::APP_PAGES_U8,
+            Phase::Idle | Phase::Loading => 0,
         }
     }
 
@@ -215,9 +253,9 @@ impl StagedImage {
         page: update::PageIndex,
         bytes: &[u8; PAGE_SIZE],
     ) -> Result<(), WritePageError> {
-        let Phase::Loading { received } = &mut self.phase else {
+        if self.phase != Phase::Loading {
             return Err(WritePageError::NotLoading);
-        };
+        }
         let Some(dst) = self
             .image
             .as_chunks_mut::<PAGE_SIZE>()
@@ -227,7 +265,7 @@ impl StagedImage {
             return Err(WritePageError::NotLoading);
         };
         *dst = *bytes;
-        received.mark(page);
+        self.pages.mark(page);
         Ok(())
     }
 
@@ -240,10 +278,10 @@ impl StagedImage {
     /// [`ArmError::CrcMismatch`] when the image checksum differs, or
     /// [`ArmError::InvalidImage`] when the Rev 3 manifest or vectors fail verification.
     pub fn arm(&mut self, expected_crc16: u16) -> Result<(), ArmError> {
-        let Phase::Loading { received } = &self.phase else {
+        if self.phase != Phase::Loading {
             return Err(ArmError::NotLoading);
-        };
-        if !received.is_complete() {
+        }
+        if !self.pages.is_complete() {
             return Err(ArmError::IncompletePages);
         }
         if lcm_protocol::crc(&self.image) != expected_crc16 {
@@ -252,14 +290,10 @@ impl StagedImage {
         let Some(version) = update::verify_app(&self.image) else {
             return Err(ArmError::InvalidImage);
         };
-        self.phase = Phase::Armed {
-            source: Source::Staged,
-            version,
-            served: PageBitmap::EMPTY,
-            enter_ota_queued: false,
-            last_req_page: None,
-            last_req_version: 0,
-        };
+        self.fallback = None;
+        self.expected_version = Some(version);
+        self.reset_status_fields();
+        self.phase = Phase::Armed;
         Ok(())
     }
 
@@ -281,20 +315,19 @@ impl StagedImage {
             return Err(ArmError::InvalidImage);
         };
         self.generation = self.generation.next();
-        self.phase = Phase::Armed {
-            source: Source::Fallback(image),
-            version,
-            served: PageBitmap::EMPTY,
-            enter_ota_queued: false,
-            last_req_page: None,
-            last_req_version: 0,
-        };
+        self.fallback = Some(image);
+        self.expected_version = Some(version);
+        self.reset_status_fields();
+        self.phase = Phase::Armed;
         Ok(())
     }
 
     /// Cancel upload or serving and make earlier UART completions stale.
     pub fn reset(&mut self) {
         self.generation = self.generation.next();
+        self.fallback = None;
+        self.expected_version = None;
+        self.reset_status_fields();
         self.phase = Phase::Idle;
     }
 
@@ -304,44 +337,17 @@ impl StagedImage {
         event: update::Message,
         response: &mut [u8; update::RESPONSE_LEN],
     ) -> FrameStatus {
-        if let update::Message::Request {
-            page,
-            current_version,
-        } = &event
-        {
-            let Phase::Armed {
-                last_req_page,
-                last_req_version,
-                ..
-            } = &mut self.phase
-            else {
-                return FrameStatus::Ignored;
-            };
-            *last_req_page = Some(*page);
-            *last_req_version = *current_version;
-        }
-        let Phase::Armed {
-            source,
-            version: expected_version,
-            served,
-            last_req_page,
-            last_req_version,
-            ..
-        } = &self.phase
-        else {
+        if !self.phase.is_armed() {
             return FrameStatus::Ignored;
-        };
+        }
         match event {
             update::Message::Confirm { version } => {
-                if version != *expected_version || !served.is_complete() {
+                if self.expected_version != Some(version) || !self.pages.is_complete() {
                     return FrameStatus::Ignored;
                 }
-                self.phase = Phase::Done {
-                    source: *source,
-                    confirmed: version.get(),
-                    last_req_page: *last_req_page,
-                    last_req_version: *last_req_version,
-                };
+                self.confirmed = Some(version);
+                self.enter_ota_queued = false;
+                self.phase = Phase::Done;
                 self.generation = self.generation.next();
                 FrameStatus::Confirmed {
                     generation: self.generation,
@@ -351,11 +357,11 @@ impl StagedImage {
                 page,
                 current_version,
             } => {
+                self.last_req_page = page.as_u8();
+                self.last_req_version = current_version;
+                self.phase = Phase::Sending;
                 let page_index = usize::from(page.as_u8());
-                let source_image = match *source {
-                    Source::Staged => &self.image,
-                    Source::Fallback(image) => image,
-                };
+                let source_image = self.fallback.unwrap_or(&self.image);
                 let Some(source_page) = source_image.as_chunks::<PAGE_SIZE>().0.get(page_index)
                 else {
                     return FrameStatus::Ignored;
@@ -387,81 +393,40 @@ impl StagedImage {
         generation: SessionGen,
         page: update::PageIndex,
     ) -> bool {
-        if self.generation != generation {
+        if self.generation != generation || !self.phase.is_armed() {
             return false;
         }
-        let Phase::Armed { served, .. } = &mut self.phase else {
-            return false;
-        };
-        served.mark(page);
+        self.pages.mark(page);
         true
     }
 
     pub(crate) fn queue_enter_ota(&mut self) -> bool {
-        let Phase::Armed {
-            enter_ota_queued, ..
-        } = &mut self.phase
-        else {
+        if !self.phase.is_armed() {
             return false;
-        };
-        *enter_ota_queued = true;
+        }
+        self.enter_ota_queued = true;
         true
     }
 
     pub(crate) fn take_enter_ota(&mut self) -> bool {
-        let Phase::Armed {
-            enter_ota_queued, ..
-        } = &mut self.phase
-        else {
+        if !self.phase.is_armed() {
             return false;
-        };
-        core::mem::replace(enter_ota_queued, false)
+        }
+        core::mem::replace(&mut self.enter_ota_queued, false)
     }
 
     pub(crate) fn cancel_enter_ota(&mut self) {
-        if let Phase::Armed {
-            enter_ota_queued, ..
-        } = &mut self.phase
-        {
-            *enter_ota_queued = false;
-        }
+        self.enter_ota_queued = false;
     }
 
     pub(crate) const fn status(&self) -> (OtaState, u8, u8, u32, u32) {
-        match &self.phase {
-            Phase::Idle => (OtaState::Idle, 0, u8::MAX, 0, 0),
-            Phase::Loading { .. } => (OtaState::Loading, 0, u8::MAX, 0, 0),
-            Phase::Armed {
-                served,
-                last_req_page,
-                last_req_version,
-                ..
-            } => {
-                let (state, req_page, req_version) = match last_req_page {
-                    Some(page) => (OtaState::Sending, page.as_u8(), *last_req_version),
-                    None => (OtaState::Armed, u8::MAX, 0),
-                };
-                (state, served.count(), req_page, req_version, 0)
-            }
-            Phase::Done {
-                source: _,
-                last_req_page,
-                last_req_version,
-                confirmed,
-            } => {
-                let (req_page, req_version) = match last_req_page {
-                    Some(page) => (page.as_u8(), *last_req_version),
-                    None => (u8::MAX, 0),
-                };
-                (
-                    OtaState::Done,
-                    update::APP_PAGES_U8,
-                    req_page,
-                    req_version,
-                    *confirmed,
-                )
-            }
-        }
+        (
+            self.phase.to_ota_state(),
+            self.served_count(),
+            self.last_req_page,
+            self.last_req_version,
+            update::ImageVersion::option_to_raw(self.confirmed),
+        )
     }
 }
 
