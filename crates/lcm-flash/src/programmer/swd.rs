@@ -27,8 +27,11 @@ const FLASH_NAME: &str = "FLASH";
 const FLASH_ALGO_NAME: &str = "hk32f030mxx_16";
 const FLASH_BASE: u64 = widen_u32(HK32_FLASH_BASE);
 const FLASH_END: u64 = FLASH_BASE + widen_u32(hk32f030m::memory::FLASH_SIZE_U32);
-const FLASH_PAGE_SIZE: u32 = 0x80;
-const FLASH_SECTOR_SIZE: u64 = 0x80;
+const FLASH_PAGE_SIZE: u32 = hk32f030m::memory::PAGE_SIZE_U32;
+const FLASH_SECTOR_SIZE: u64 = {
+    let [b0, b1, b2, b3] = hk32f030m::memory::PAGE_SIZE_U32.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+};
 const FLASH_ERASED_BYTE: u8 = 0xaa;
 const SRAM_NAME: &str = "SRAM";
 const SRAM_BASE: u64 = widen_u32(HK32_SRAM_BASE);
@@ -38,6 +41,32 @@ const OPT_BYTES_START: u64 = widen_u32(crate::chip::OPT_BYTES_BASE);
 
 const _: () = assert!(FLASH_LEN == 16_384 && hk32f030m::memory::FLASH_SIZE_U32 == 16_384);
 const _: () = assert!(FLASH_PAGE_SIZE == 128 && hk32f030m::memory::PAGE_SIZE == 128);
+const CORE_INDEX: usize = 0;
+const SCB_CPUID: u64 = 0xe000_ed00;
+const DBGMCU_IDCODE: u64 = 0x4001_5800;
+const APB2ENR_DBGMCUEN: u32 = 1 << 22;
+
+pub(super) struct ValidatedTarget(Target);
+
+impl std::ops::Deref for ValidatedTarget {
+    type Target = Target;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+fn expect_single<'a, T: 'a>(iter: impl Iterator<Item = &'a T>, label: &str) -> Result<&'a T> {
+    let mut iter = iter;
+    let only = iter
+        .next()
+        .with_context(|| format!("expected exactly one {label}, found none"))?;
+    ensure!(
+        iter.next().is_none(),
+        "expected exactly one {label}, found multiple"
+    );
+    Ok(only)
+}
 
 fn overlaps_forbidden_nvm(start: u64, end: u64) -> Option<&'static str> {
     match classify_range(start, end) {
@@ -89,7 +118,6 @@ pub fn plan(image: &[u8]) -> Result<()> {
 /// Active SWD session bound to a single ST-Link probe and HK32F030MF4P6 target.
 pub struct StLink {
     session: Session,
-    core_index: usize,
 }
 
 impl StLink {
@@ -134,8 +162,6 @@ impl StLink {
         }
 
         let target = load_and_validate_target()?;
-        // load_and_validate_target proves the sole core has CORE_NAME.
-        let core_index = 0;
 
         match probe.get_target_voltage() {
             Ok(Some(v)) if v < 1.4 => {
@@ -149,7 +175,7 @@ impl StLink {
         }
 
         let mut session = probe
-            .attach_with_registry(target, Permissions::new(), &Registry::new())
+            .attach_with_registry(target.0, Permissions::new(), &Registry::new())
             .with_context(|| {
                 format!(
                     "attach to {TARGET_NAME} over SWD; hold bench power through reset and check SWD wiring (PD5 SWDIO, PB5 SWCLK, GND, VDD)"
@@ -157,12 +183,13 @@ impl StLink {
             })?;
 
         {
-            let mut core = session.core(core_index)?;
-            let cpuid = core.read_word_32(0xe000_ed00)?;
+            let mut core = session.core(CORE_INDEX)?;
+            let cpuid = core.read_word_32(SCB_CPUID)?;
             check_identity(cpuid, None)?;
-            let apb2 = core.read_word_32(0x4002_1018)?;
-            if apb2 & (1 << 22) != 0 {
-                let id = core.read_word_32(0x4001_5800)?;
+            let apb2enr = u64::from(hk32f030m::regs::RCC_BASE + hk32f030m::regs::rcc::APB2ENR);
+            let apb2 = core.read_word_32(apb2enr)?;
+            if apb2 & APB2ENR_DBGMCUEN != 0 {
+                let id = core.read_word_32(DBGMCU_IDCODE)?;
                 check_identity(cpuid, Some(id))?;
                 eprintln!("Cortex-M0, DBGMCU_IDCODE {id:#010x}");
             } else {
@@ -171,10 +198,7 @@ impl StLink {
                 );
             }
         }
-        Ok(Self {
-            session,
-            core_index,
-        })
+        Ok(Self { session })
     }
 }
 
@@ -194,7 +218,7 @@ pub(super) fn check_identity(cpuid: u32, id: Option<u32>) -> Result<()> {
 
 impl super::FlashDevice for StLink {
     fn halt(&mut self) -> Result<()> {
-        self.session.core(self.core_index)?.halt(HALT_TIMEOUT)?;
+        self.session.core(CORE_INDEX)?.halt(HALT_TIMEOUT)?;
         Ok(())
     }
 
@@ -202,7 +226,7 @@ impl super::FlashDevice for StLink {
         let mut buf = vec![0u8; FLASH_LEN];
         let mut core = self
             .session
-            .core(self.core_index)
+            .core(CORE_INDEX)
             .with_context(|| format!("access {TARGET_NAME} core {CORE_NAME}"))?;
         core.read(FLASH_BASE, &mut buf)
             .with_context(|| format!("read {FLASH_LEN} bytes from {FLASH_BASE:#010x}"))?;
@@ -212,7 +236,7 @@ impl super::FlashDevice for StLink {
     fn protection(&mut self) -> Result<u32> {
         let mut core = self
             .session
-            .core(self.core_index)
+            .core(CORE_INDEX)
             .with_context(|| format!("access {TARGET_NAME} core {CORE_NAME}"))?;
         core.read_word_32(FLASH_WRPR_ADDR)
             .with_context(|| format!("read FLASH_WRPR at {FLASH_WRPR_ADDR:#010x}"))
@@ -221,7 +245,7 @@ impl super::FlashDevice for StLink {
     fn option_bytes(&mut self) -> Result<OptionBytes> {
         let mut core = self
             .session
-            .core(self.core_index)
+            .core(CORE_INDEX)
             .with_context(|| format!("access {TARGET_NAME} core {CORE_NAME}"))?;
         let obr = core
             .read_word_32(u64::from(FLASH_OBR_ADDR))
@@ -239,7 +263,7 @@ impl super::FlashDevice for StLink {
         let image: &[u8; FLASH_LEN] = image
             .try_into()
             .context("firmware image must be exactly 16 KiB")?;
-        let (_target, _core_index, loader) = prepare_plan(image)?;
+        let (_target, loader) = prepare_plan(image)?;
         validate_target(self.session.target())
             .context("verify attached session target geometry before programming")?;
 
@@ -257,7 +281,7 @@ impl super::FlashDevice for StLink {
             .commit(&mut self.session, options)
             .with_context(|| format!("program {TARGET_NAME} ordinary flash"));
 
-        ensure_halted(&mut self.session, self.core_index);
+        ensure_halted(&mut self.session, CORE_INDEX);
 
         result
     }
@@ -266,15 +290,15 @@ impl super::FlashDevice for StLink {
         // Drop can release the halt. Leave PC at the verified reset vector
         // instead of the SRAM programming algorithm's breakpoint.
         self.session
-            .core(self.core_index)?
+            .core(CORE_INDEX)?
             .reset_and_halt(HALT_TIMEOUT)?;
         eprintln!("Reset after verification. The target may run on detach.");
         Ok(())
     }
 }
 
-fn ensure_halted(session: &mut Session, core_index: usize) {
-    let result = session.core(core_index).and_then(|mut core| {
+fn ensure_halted(session: &mut Session, index: usize) {
+    let result = session.core(index).and_then(|mut core| {
         if core.core_halted()? {
             Ok(())
         } else {
@@ -378,9 +402,8 @@ pub(super) fn select_unique_stlink(
     Ok(index)
 }
 
-pub(super) fn prepare_plan(image: &[u8; FLASH_LEN]) -> Result<(Target, usize, FlashLoader)> {
+pub(super) fn prepare_plan(image: &[u8; FLASH_LEN]) -> Result<(ValidatedTarget, FlashLoader)> {
     let target = load_and_validate_target()?;
-    let core_index = 0;
 
     let mut loader = target.flash_loader();
     loader
@@ -388,10 +411,10 @@ pub(super) fn prepare_plan(image: &[u8; FLASH_LEN]) -> Result<(Target, usize, Fl
         .with_context(|| format!("stage {FLASH_LEN} bytes at {FLASH_BASE:#010x}"))?;
     validate_staged_loader(&loader, image)?;
 
-    Ok((target, core_index, loader))
+    Ok((target, loader))
 }
 
-pub(super) fn load_and_validate_target() -> Result<Target> {
+pub(super) fn load_and_validate_target() -> Result<ValidatedTarget> {
     let registry = Registry::from_builtin_families();
     let mut target = registry
         .get_target_by_name(TARGET_NAME)
@@ -409,7 +432,7 @@ pub(super) fn load_and_validate_target() -> Result<Target> {
         _ => true,
     });
     validate_target(&target)?;
-    Ok(target)
+    Ok(ValidatedTarget(target))
 }
 
 pub(super) fn validate_target(target: &Target) -> Result<()> {
@@ -478,12 +501,10 @@ fn validate_flash_region(target: &Target) -> Result<&NvmRegion> {
         .filter(|region| region.range.intersects_range(&flash_range))
         .collect();
 
-    let [flash] = overlapping.as_slice() else {
-        bail!(
-            "expected exactly one NVM region covering {FLASH_BASE:#010x}..{FLASH_END:#010x}, found {}",
-            overlapping.len()
-        );
-    };
+    let flash = expect_single(
+        overlapping.iter().copied(),
+        "NVM region covering ordinary flash",
+    )?;
 
     if flash.name.as_deref() != Some(FLASH_NAME)
         || flash.range != flash_range
@@ -504,12 +525,7 @@ fn validate_ram_region(target: &Target) -> Result<&RamRegion> {
         .filter_map(MemoryRegion::as_ram_region)
         .collect();
 
-    let [ram] = ram_regions.as_slice() else {
-        bail!(
-            "expected exactly one RAM region on {TARGET_NAME}, found {}",
-            ram_regions.len()
-        );
-    };
+    let ram = expect_single(ram_regions.iter().copied(), "RAM region")?;
 
     if ram.name.as_deref() != Some(SRAM_NAME)
         || ram.range != (SRAM_BASE..SRAM_END)
@@ -534,12 +550,10 @@ pub(super) fn validate_flash_algorithm(target: &Target) -> Result<&RawFlashAlgor
         })
         .collect();
 
-    let [algo] = overlapping.as_slice() else {
-        bail!(
-            "expected exactly one flash algorithm covering {FLASH_BASE:#010x}..{FLASH_END:#010x}, found {}",
-            overlapping.len()
-        );
-    };
+    let algo = expect_single(
+        overlapping.iter().copied(),
+        "flash algorithm covering ordinary flash",
+    )?;
 
     let props = &algo.flash_properties;
     if algo.name != FLASH_ALGO_NAME

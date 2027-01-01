@@ -3,7 +3,7 @@
 use super::{ReadProbeArgs, WriteArgs, read_full_flash};
 use crate::chip::{FLASH_SIZE, OptionBytes, WriteProtection, protection::split_complement_byte};
 use crate::programmer::{self, FlashDevice, swd};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -169,21 +169,7 @@ pub(crate) fn run(args: ProbeArgs) -> Result<()> {
                 "backup SHA-256 mismatch"
             );
             swd::plan(&bytes)?;
-            write_main(
-                &write.probe,
-                if write.recover {
-                    WriteMode::Recover
-                } else {
-                    WriteMode::ReplaceFromBackup(
-                        write
-                            .current
-                            .as_deref()
-                            .context("pass --current <backup.bin> before erasing")?,
-                    )
-                },
-                write.confirmed,
-                &bytes,
-            )?;
+            write_main(&write.probe, write.write_mode()?, write.confirmed, &bytes)?;
         }
     }
     Ok(())

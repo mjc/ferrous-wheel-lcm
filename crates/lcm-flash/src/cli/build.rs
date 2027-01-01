@@ -83,50 +83,58 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     let mut rows = Vec::new();
     let mut packages = Vec::new();
     let shim = compile_and_audit(
-        &root,
-        &target_dir,
-        &release,
-        "lcm-shim",
-        SHIM_BASE..BL_BASE,
-        &[],
-        None,
-        None,
+        BuildSpec {
+            root: &root,
+            target_dir: &target_dir,
+            release: &release,
+            bin: "lcm-shim",
+            region: SHIM_BASE..BL_BASE,
+            extra_args: &[],
+            env_kv: None,
+        },
+        OutputMode::Bytes,
     )?;
     rows.push(shim.row);
     let mut loader = compile_and_audit(
-        &root,
-        &target_dir,
-        &release,
-        "lcm-bootloader",
-        BL_BASE..APP_BASE,
-        &[],
-        None,
-        None,
+        BuildSpec {
+            root: &root,
+            target_dir: &target_dir,
+            release: &release,
+            bin: "lcm-bootloader",
+            region: BL_BASE..APP_BASE,
+            extra_args: &[],
+            env_kv: None,
+        },
+        OutputMode::Bytes,
     )?;
     rows.push(loader.row);
     update::seal_bootloader(&mut loader.bytes)?;
     replace_file(&loader.path, &loader.bytes)?;
     let mut updater = compile_and_audit(
-        &root,
-        &target_dir,
-        &release,
-        "lcm-bl-updater",
-        SLOT_B_BASE..SLOT_B_BASE + APP_BODY_SIZE_U32,
-        &["--features", "bl-updater"],
-        Some(("LCM_BL_IMAGE_PATH", &loader.path)),
-        None,
+        BuildSpec {
+            root: &root,
+            target_dir: &target_dir,
+            release: &release,
+            bin: "lcm-bl-updater",
+            region: SLOT_B_BASE..SLOT_B_BASE + APP_BODY_SIZE_U32,
+            extra_args: &["--features", "bl-updater"],
+            env_kv: Some(("LCM_BL_IMAGE_PATH", &loader.path)),
+        },
+        OutputMode::Bytes,
     )?;
     rows.push(updater.row);
     update::seal_bl_updater(&mut updater.bytes)?;
     let app = compile_and_audit(
-        &root,
-        &target_dir,
-        &release,
-        "lcm-app",
-        APP_BASE..APP_BASE + APP_BODY_SIZE_U32,
-        &[],
-        None,
-        None,
+        BuildSpec {
+            root: &root,
+            target_dir: &target_dir,
+            release: &release,
+            bin: "lcm-app",
+            region: APP_BASE..APP_BASE + APP_BODY_SIZE_U32,
+            extra_args: &[],
+            env_kv: None,
+        },
+        OutputMode::Bytes,
     )?;
     rows.push(app.row);
     // create_bundle audits shim, bootloader, and app and verifies the packaged slot.
@@ -170,14 +178,16 @@ pub(crate) fn run_size() -> Result<()> {
         ),
     ] {
         let compiled = compile_and_audit(
-            &root,
-            &target_dir,
-            &release,
-            bin,
-            region,
-            &[],
-            None,
-            Some(budget),
+            BuildSpec {
+                root: &root,
+                target_dir: &target_dir,
+                release: &release,
+                bin,
+                region,
+                extra_args: &[],
+                env_kv: None,
+            },
+            OutputMode::SizeBudget(budget),
         )?;
         rows.push(compiled.row);
         run(Command::new("arm-none-eabi-size")
@@ -201,33 +211,44 @@ struct CompiledBinary {
     row: BudgetRow,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper shared by run_build and run_size"
-)]
-fn compile_and_audit(
-    root: &Path,
-    target_dir: &Path,
-    release: &Path,
-    bin: &str,
+struct BuildSpec<'a> {
+    root: &'a Path,
+    target_dir: &'a Path,
+    release: &'a Path,
+    bin: &'a str,
     region: std::ops::Range<u32>,
-    extra_args: &[&str],
-    env_kv: Option<(&str, &Path)>,
-    budget: Option<usize>,
-) -> Result<CompiledBinary> {
+    extra_args: &'a [&'a str],
+    env_kv: Option<(&'a str, &'a Path)>,
+}
+
+#[derive(Clone, Copy)]
+enum OutputMode {
+    Bytes,
+    SizeBudget(usize),
+}
+
+fn compile_and_audit(spec: BuildSpec<'_>, output_mode: OutputMode) -> Result<CompiledBinary> {
+    let BuildSpec {
+        root,
+        target_dir,
+        release,
+        bin,
+        region,
+        extra_args,
+        env_kv,
+    } = spec;
     build_binary(root, target_dir, bin, extra_args, env_kv)?;
     let elf = release.join(bin);
     let ramcode = elf::audit(&elf, region)?;
-    let path = release.join(if budget.is_some() {
-        format!(".{bin}.size.bin")
-    } else {
-        format!("{bin}.bin")
+    let path = release.join(match output_mode {
+        OutputMode::Bytes => format!("{bin}.bin"),
+        OutputMode::SizeBudget(_) => format!(".{bin}.size.bin"),
     });
     run(Command::new("arm-none-eabi-objcopy")
         .args(["-O", "binary"])
         .arg(&elf)
         .arg(&path))?;
-    let (bytes, flash, label) = if let Some(max) = budget {
+    let (bytes, flash, label) = if let OutputMode::SizeBudget(max) = output_mode {
         let len = fs::metadata(&path)
             .with_context(|| format!("stat {}", path.display()))?
             .len();

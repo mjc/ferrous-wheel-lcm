@@ -4,6 +4,17 @@ use anyhow::{Context, Result, ensure};
 use hk32f030m::{SRAM_BASE, SRAM_END};
 use std::{fs, path::Path, process::Command};
 
+const ELF32_HEADER_SIZE: usize = 52;
+const ELF32_E_PHOFF: usize = 28;
+const ELF32_E_PHENTSIZE: usize = 42;
+const ELF32_E_PHNUM: usize = 44;
+const ELF32_PHDR_MIN_SIZE: usize = 32;
+const ELF32_PHDR_P_TYPE: usize = 0;
+const ELF32_PHDR_P_VADDR: usize = 8;
+const ELF32_PHDR_P_PADDR: usize = 12;
+const ELF32_PHDR_P_FILESZ: usize = 16;
+const ELF32_PHDR_P_MEMSZ: usize = 20;
+
 pub(super) fn audit(elf: &Path, flash: core::ops::Range<u32>) -> Result<usize> {
     let bytes = fs::read(elf).with_context(|| format!("read {}", elf.display()))?;
     verify_load_bounds(&bytes, elf, flash.start, flash.end)?;
@@ -29,7 +40,7 @@ pub(super) fn audit(elf: &Path, flash: core::ops::Range<u32>) -> Result<usize> {
 
 pub(super) fn verify_load_bounds(elf: &[u8], path: &Path, start: u32, end: u32) -> Result<()> {
     ensure!(
-        elf.len() >= 52 && &elf[..4] == b"\x7fELF" && elf[4] == 1 && elf[5] == 1,
+        elf.len() >= ELF32_HEADER_SIZE && &elf[..4] == b"\x7fELF" && elf[4] == 1 && elf[5] == 1,
         "{}: expected 32-bit little-endian ELF",
         path.display()
     );
@@ -43,11 +54,11 @@ pub(super) fn verify_load_bounds(elf: &[u8], path: &Path, start: u32, end: u32) 
             elf.get(n..n + 4).context("truncated ELF")?.try_into()?,
         ))
     };
-    let phoff = usize::try_from(u32at(28)?)?;
-    let entsize = usize::from(u16at(42)?);
-    let count = usize::from(u16at(44)?);
+    let phoff = usize::try_from(u32at(ELF32_E_PHOFF)?)?;
+    let entsize = usize::from(u16at(ELF32_E_PHENTSIZE)?);
+    let count = usize::from(u16at(ELF32_E_PHNUM)?);
     ensure!(
-        entsize >= 32 && count > 0,
+        entsize >= ELF32_PHDR_MIN_SIZE && count > 0,
         "{}: invalid ELF program header table",
         path.display()
     );
@@ -56,13 +67,13 @@ pub(super) fn verify_load_bounds(elf: &[u8], path: &Path, start: u32, end: u32) 
         let p = phoff
             .checked_add(i.checked_mul(entsize).context("ELF offset overflow")?)
             .context("ELF offset overflow")?;
-        if u32at(p)? != 1 {
+        if u32at(p + ELF32_PHDR_P_TYPE)? != 1 {
             continue;
         }
-        let vaddr = u32at(p + 8)?;
-        let paddr = u32at(p + 12)?;
-        let filesz = u32at(p + 16)?;
-        let memsz = u32at(p + 20)?;
+        let vaddr = u32at(p + ELF32_PHDR_P_VADDR)?;
+        let paddr = u32at(p + ELF32_PHDR_P_PADDR)?;
+        let filesz = u32at(p + ELF32_PHDR_P_FILESZ)?;
+        let memsz = u32at(p + ELF32_PHDR_P_MEMSZ)?;
         if filesz == 0 && memsz == 0 {
             continue;
         }

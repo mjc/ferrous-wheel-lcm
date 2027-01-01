@@ -51,6 +51,57 @@ impl From<u32> for WriteProtection {
     }
 }
 
+/// One option byte and the byte stored beside its hardware complement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComplementByte {
+    /// Raw option byte value (`[7:0]`).
+    pub value: u8,
+    /// Stored bitwise complement (`[15:8]`).
+    pub inv: u8,
+}
+
+impl ComplementByte {
+    /// Returns `true` when `inv` equals `!value`.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.value == !self.inv
+    }
+}
+
+/// Read protection level reported by the option-byte register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RdpLevel {
+    /// No read protection (`RDP0`).
+    Unlocked,
+    /// Flash read protection active (`RDP1`).
+    ReadProtected,
+    /// Permanent read protection lock (`RDP2`).
+    PermanentlyLocked,
+}
+
+impl RdpLevel {
+    /// Human-readable description for probe status reports.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Unlocked => "RDP0 (unlocked)",
+            Self::ReadProtected => "RDP1 (read-protected)",
+            Self::PermanentlyLocked => "RDP2 (PERMANENTLY LOCKED)",
+        }
+    }
+}
+
+/// Decoded `FLASH_OBR` status bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObrFlags {
+    /// Option-byte load error flag (`OPTERR`).
+    pub opterr: bool,
+    /// Read protection level 1 flag (`RDPRT1`).
+    pub rdprt1: bool,
+    /// Read protection level 2 flag (`RDPRT2`).
+    pub rdprt2: bool,
+}
+
 impl fmt::Display for WriteProtection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "FLASH_WRPR = {:#010x} ({})", self.0, self.status_text())
@@ -66,8 +117,16 @@ const fn option_byte(word: u32, shift: u32) -> u8 {
 #[inline]
 #[must_use]
 pub const fn split_complement_byte(word: u32, shift: u32) -> (u8, bool) {
-    let [val, inv, ..] = (word >> shift).to_le_bytes();
-    (val, val == !inv)
+    let byte = complement_byte(word, shift);
+    (byte.value, byte.is_valid())
+}
+
+/// Extract a complemented option byte (`[15:8]` = bitwise NOT of `[7:0]`).
+#[inline]
+#[must_use]
+pub const fn complement_byte(word: u32, shift: u32) -> ComplementByte {
+    let [value, inv, ..] = (word >> shift).to_le_bytes();
+    ComplementByte { value, inv }
 }
 
 const fn complement_note(valid: bool) -> &'static str {
@@ -131,19 +190,41 @@ impl OptionBytes {
     /// Whether `FLASH_OBR.OPTERR` is set.
     #[must_use]
     pub const fn opterr(self) -> bool {
-        (self.obr & OBR_OPTERR) != 0
+        self.obr_flags().opterr
     }
 
     /// Whether `FLASH_OBR.RDPRT1` is set.
     #[must_use]
     pub const fn rdprt1(self) -> bool {
-        (self.obr & OBR_RDPRT1) != 0
+        self.obr_flags().rdprt1
     }
 
     /// Whether `FLASH_OBR.RDPRT2` is set.
     #[must_use]
     pub const fn rdprt2(self) -> bool {
-        (self.obr & OBR_RDPRT2) != 0
+        self.obr_flags().rdprt2
+    }
+
+    /// Decoded `FLASH_OBR` status flags.
+    #[must_use]
+    pub const fn obr_flags(self) -> ObrFlags {
+        ObrFlags {
+            opterr: (self.obr & OBR_OPTERR) != 0,
+            rdprt1: (self.obr & OBR_RDPRT1) != 0,
+            rdprt2: (self.obr & OBR_RDPRT2) != 0,
+        }
+    }
+
+    /// Decoded read-protection level from `FLASH_OBR`.
+    #[must_use]
+    pub const fn rdp_level(self) -> RdpLevel {
+        if self.rdprt2() {
+            RdpLevel::PermanentlyLocked
+        } else if self.rdprt1() {
+            RdpLevel::ReadProtected
+        } else {
+            RdpLevel::Unlocked
+        }
     }
 
     /// Raw RDP halfword from `OB0` (`0x1FFF_F800`).
@@ -188,18 +269,10 @@ impl OptionBytes {
     /// Plain-English RDP level decoded from `FLASH_OBR`.
     #[must_use]
     pub const fn rdp_level_text(self) -> &'static str {
-        if self.rdprt2() {
-            "RDP2 (PERMANENTLY LOCKED)"
-        } else if self.rdprt1() {
-            "RDP1 (read-protected)"
-        } else {
-            "RDP0 (unlocked)"
-        }
+        self.rdp_level().text()
     }
 
-    fn format_ob0_and_ob1(self, out: &mut String) {
-        use fmt::Write as _;
-
+    fn format_ob0_and_ob1(self, out: &mut impl fmt::Write) -> fmt::Result {
         // OB0: [15:0] nRDP:RDP, [31:16] nUSER:USER
         let ob0 = self.ob0();
         let rdp_hw = self.rdp_halfword();
@@ -209,7 +282,8 @@ impl OptionBytes {
             0xffff => "erased/invalid (triggers RDP1)",
             _ => "read-protected or non-default",
         };
-        let (user, user_ok) = split_complement_byte(ob0, 16);
+        let user_byte = complement_byte(ob0, 16);
+        let (user, user_ok) = (user_byte.value, user_byte.is_valid());
         let iwdg_mode = if self.iwdg_sw() {
             "IWDG_SW (software)"
         } else {
@@ -225,53 +299,53 @@ impl OptionBytes {
         } else {
             "reset on Standby"
         };
-        let _ = writeln!(
+        writeln!(
             out,
             "OB0 ({OPT_BYTES_BASE:#010x}) = {ob0:#010x} (RDP = {rdp_hw:#06x}: {rdp_status}; USER = {user:#04x} [{}]: {iwdg_mode}, {stop_mode}, {stdby_mode})",
             complement_note(user_ok)
-        );
+        )?;
 
         // OB1: [15:0] nDATA0:DATA0, [31:16] nDATA1:DATA1
         let ob1 = self.ob1();
-        let (data0, data0_ok) = split_complement_byte(ob1, 0);
-        let (data1, data1_ok) = split_complement_byte(ob1, 16);
-        let _ = writeln!(
+        let data0_byte = complement_byte(ob1, 0);
+        let data1_byte = complement_byte(ob1, 16);
+        let (data0, data0_ok) = (data0_byte.value, data0_byte.is_valid());
+        let (data1, data1_ok) = (data1_byte.value, data1_byte.is_valid());
+        writeln!(
             out,
             "OB1 ({:#010x}) = {ob1:#010x} (DATA0 = {data0:#04x} [{}], DATA1 = {data1:#04x} [{}])",
             OPT_BYTES_BASE + 0x04,
             complement_note(data0_ok),
             complement_note(data1_ok)
-        );
+        )?;
+        Ok(())
     }
 
-    /// Format raw register hex and plain-English status for `FLASH_OBR` and `OB0..OB5`.
-    #[must_use]
-    pub fn format_summary(&self) -> String {
-        use fmt::Write as _;
-
+    fn write_summary(&self, out: &mut impl fmt::Write) -> fmt::Result {
         let rdp_level = self.rdp_level_text();
         let opterr_note = if self.opterr() {
             " [OPTERR: option-byte load error]"
         } else {
             ""
         };
-        let mut out = String::new();
-        let _ = writeln!(
+        writeln!(
             out,
             "FLASH_OBR = {:#010x} (OPTERR={}, RDPRT1={}, RDPRT2={}) — {rdp_level}{opterr_note}",
             self.obr,
             self.opterr(),
             self.rdprt1(),
             self.rdprt2(),
-        );
+        )?;
 
-        self.format_ob0_and_ob1(&mut out);
+        self.format_ob0_and_ob1(out)?;
 
         // OB2: [15:0] nWRP0:WRP0, [31:16] nWRP1:WRP1
         let ob2 = self.ob2();
-        let (wrp0, wrp0_ok) = split_complement_byte(ob2, 0);
-        let (wrp1, wrp1_ok) = split_complement_byte(ob2, 16);
-        let _ = writeln!(
+        let wrp0_byte = complement_byte(ob2, 0);
+        let wrp1_byte = complement_byte(ob2, 16);
+        let (wrp0, wrp0_ok) = (wrp0_byte.value, wrp0_byte.is_valid());
+        let (wrp1, wrp1_ok) = (wrp1_byte.value, wrp1_byte.is_valid());
+        writeln!(
             out,
             "OB2 ({:#010x}) = {ob2:#010x} (WRP0 = {wrp0:#04x} {} [{}], WRP1 = {wrp1:#04x} {} [{}])",
             OPT_BYTES_BASE + 0x08,
@@ -279,19 +353,21 @@ impl OptionBytes {
             complement_note(wrp0_ok),
             wrp_byte_status(wrp1),
             complement_note(wrp1_ok),
-        );
+        )?;
 
         // OB3: [15:0] nWRP2:WRP2, [31:16] nWRP3:WRP3
         let ob3 = self.ob3();
-        let (wrp2, wrp2_ok) = split_complement_byte(ob3, 0);
-        let (wrp3, wrp3_ok) = split_complement_byte(ob3, 16);
+        let wrp2_byte = complement_byte(ob3, 0);
+        let wrp3_byte = complement_byte(ob3, 16);
+        let (wrp2, wrp2_ok) = (wrp2_byte.value, wrp2_byte.is_valid());
+        let (wrp3, wrp3_ok) = (wrp3_byte.value, wrp3_byte.is_valid());
         let wrp_bits = u32::from_le_bytes(self.wrp_bytes());
         let wrp_summary = match wrp_bits {
             u32::MAX => "all sectors unprotected",
             LOADER_PROTECTED => "first 2.5 KiB protected (bootloader only)",
             _ => "custom write protection active (0 = protected)",
         };
-        let _ = writeln!(
+        writeln!(
             out,
             "OB3 ({:#010x}) = {ob3:#010x} (WRP2 = {wrp2:#04x} {} [{}], WRP3 = {wrp3:#04x} {} [{}]; {wrp_summary})",
             OPT_BYTES_BASE + 0x0c,
@@ -299,7 +375,7 @@ impl OptionBytes {
             complement_note(wrp2_ok),
             wrp_byte_status(wrp3),
             complement_note(wrp3_ok),
-        );
+        )?;
 
         // OB4: HK32-specific IWDG initial reload value & key
         let ob4 = self.ob4();
@@ -310,11 +386,11 @@ impl OptionBytes {
         } else {
             "disabled (default IWDG reload)"
         };
-        let _ = writeln!(
+        writeln!(
             out,
             "OB4 ({:#010x}) = {ob4:#010x} (HK32 IWDG_INI_KEY = {iwdg_ini_key:#06x}: {iwdg_key_status}; IWDG_RL_IV = {iwdg_rl_iv:#05x})",
             OPT_BYTES_BASE + 0x10,
-        );
+        )?;
 
         // OB5: HK32-specific LSI low-power & DBG clock control
         let ob5 = self.ob5();
@@ -330,12 +406,18 @@ impl OptionBytes {
         } else {
             "CPU debug clock enabled"
         };
-        let _ = write!(
+        write!(
             out,
             "OB5 ({:#010x}) = {ob5:#010x} (HK32 LSI_LP_CTL = {lsi_lp_ctl:#06x}: {lsi_status}; DBG_CLK_CTL = {dbg_clk_ctl:#06x}: {dbg_status})",
             OPT_BYTES_BASE + 0x14,
-        );
-        out
+        )?;
+        Ok(())
+    }
+
+    /// Format raw register hex and plain-English status for `FLASH_OBR` and `OB0..OB5`.
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        self.to_string()
     }
 
     /// Verify the chip is at unlocked RDP0 with no option-byte load errors.
@@ -366,5 +448,11 @@ impl OptionBytes {
             self.words[0]
         );
         Ok(())
+    }
+}
+
+impl fmt::Display for OptionBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_summary(f)
     }
 }

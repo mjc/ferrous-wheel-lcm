@@ -31,16 +31,8 @@ impl Reg {
     /// Intra-procedure-call scratch register (`r12`).
     #[cfg(test)]
     pub(crate) const R12: Self = Self(12);
-    /// Stack pointer (`r13`).
-    pub(crate) const SP_REG: Self = Self(13);
     /// Link register (`r14`).
     pub(crate) const LR: Self = Self(14);
-    /// Program counter (`r15`).
-    pub(crate) const PC_REG: Self = Self(15);
-    /// Stack pointer (`r13`).
-    const SP: u8 = 13;
-    /// Program counter (`r15`).
-    const PC: u8 = 15;
 
     #[inline]
     fn from_yax(reg: YaxReg) -> Self {
@@ -60,15 +52,8 @@ impl Reg {
 
     /// Zero-based register index suitable for indexing a 16-element array.
     #[inline]
-    pub(crate) const fn index(self) -> usize {
-        #[cfg(target_pointer_width = "32")]
-        {
-            usize::from_le_bytes([self.0, 0, 0, 0])
-        }
-        #[cfg(target_pointer_width = "64")]
-        {
-            usize::from_le_bytes([self.0, 0, 0, 0, 0, 0, 0, 0])
-        }
+    pub(crate) fn index(self) -> usize {
+        usize::from(self.0)
     }
 }
 
@@ -191,6 +176,20 @@ pub enum AluOp {
     Mvn,
 }
 
+/// Arithmetic direction for add/subtract instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArithOp {
+    Add,
+    Sub,
+}
+
+/// Whether an indirect branch links or tail-jumps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallKind {
+    Tail,
+    Link,
+}
+
 /// Typed ARMv6-M (Thumb-1 and 32-bit `BL`) instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Insn {
@@ -201,14 +200,14 @@ pub enum Insn {
         rd: Reg,
         rn: Reg,
         imm: u32,
-        sub: bool,
+        op: ArithOp,
     },
     /// `ADDS`/`SUBS Rd, Rn, Rm` (T1).
     AddSubReg {
         rd: Reg,
         rn: Reg,
         rm: Reg,
-        sub: bool,
+        op: ArithOp,
     },
     /// `LSLS`/`LSRS`/`ASRS Rd, Rm, #imm` (T1; `yaxpeax-arm` normalizes `#0` to `32` for `LSR`/`ASR`).
     ShiftImm {
@@ -258,7 +257,7 @@ pub enum Insn {
     /// `STR Rt, [SP, #imm8*4]` (T2): store to stack slot at byte `offset`.
     StrSp { rt: Reg, offset: u32 },
     /// `ADD`/`SUB SP, SP, #imm7*4` (T1/T2): adjust stack pointer.
-    AddSubSpImm { imm: u32, sub: bool },
+    AddSubSpImm { imm: u32, op: ArithOp },
     /// `ADR Rd, label` (T1): compute a PC-relative address.
     Adr { rd: Reg, addr: u32 },
     /// `ADD Rd, SP, #imm8*4` (T1): produces an unknown stack address.
@@ -280,7 +279,7 @@ pub enum Insn {
     /// 32-bit `BL label` (T1): direct function call.
     BranchLink { target: Option<u32> },
     /// `BX Rm` (return / tail jump) or `BLX Rm` (indirect function call).
-    BranchExchange { rm: Reg, link: bool },
+    BranchExchange { rm: Reg, kind: CallKind },
     /// Known pure instruction that writes no general-purpose registers (`CMP`, `NOP`, barriers, wait hints).
     NoRegWrite,
     /// Unmodeled instruction (conservatively assumed to clobber registers in callee proofs).
@@ -307,6 +306,9 @@ const fn is_thumb32_prefix(hw: u16) -> bool {
     let prefix = hw >> 11;
     prefix >= 0b11101 && prefix <= 0b11111
 }
+
+const PUSH_LR_BIT: u16 = 1 << 14;
+const POP_PC_BIT: u16 = 1 << 15;
 
 /// Decode one ARMv6-M Thumb instruction at `pc` from the leading slice of the
 /// code section, returning `(insn, byte_len)`.
@@ -365,11 +367,11 @@ fn map_instruction(pc: u32, inst: &Instruction) -> Insn {
         ) => map_load_store_reg(opcode, rt, rn, rm),
         (Opcode::PUSH, [RegList(mask), Nothing, Nothing, Nothing]) if !inst.wide() => Insn::Push {
             regs: LowRegList::from_u16(mask),
-            push_lr: (mask & 0x4000) != 0,
+            push_lr: (mask & PUSH_LR_BIT) != 0,
         },
         (Opcode::POP, [RegList(mask), Nothing, Nothing, Nothing]) if !inst.wide() => Insn::Pop {
             regs: LowRegList::from_u16(mask),
-            pop_pc: (mask & 0x8000) != 0,
+            pop_pc: (mask & POP_PC_BIT) != 0,
         },
         (Opcode::LDM(true, false, _, _), [RegWBack(rn, _), RegList(mask), Nothing, Nothing])
             if !inst.wide() =>
@@ -405,11 +407,11 @@ fn map_instruction(pc: u32, inst: &Instruction) -> Insn {
         },
         (Opcode::BX, [OpReg(rm), Nothing, Nothing, Nothing]) => Insn::BranchExchange {
             rm: Reg::from_yax(rm),
-            link: false,
+            kind: CallKind::Tail,
         },
         (Opcode::BLX, [OpReg(rm), Nothing, Nothing, Nothing]) => Insn::BranchExchange {
             rm: Reg::from_yax(rm),
-            link: true,
+            kind: CallKind::Link,
         },
         (
             Opcode::CMP
@@ -439,25 +441,32 @@ fn map_data_processing(opcode: Opcode, ops: [Operand; 4]) -> Option<Insn> {
             rm: Reg::from_yax(rm),
         }),
         (op @ (Opcode::ADD | Opcode::SUB), [OpReg(rd), OpReg(rn), Imm32(imm), Nothing])
-            if rn.number() == Reg::SP =>
+            if rn.number() == 13 =>
         {
-            if rd.number() == Reg::SP {
+            if rd.number() == 13 {
                 Some(Insn::AddSubSpImm {
                     imm,
-                    sub: op == Opcode::SUB,
+                    op: if op == Opcode::SUB {
+                        ArithOp::Sub
+                    } else {
+                        ArithOp::Add
+                    },
                 })
             } else {
-                let _ = imm;
                 Some(Insn::AddSpImm {
                     rd: Reg::from_yax(rd),
                 })
             }
         }
         (op @ (Opcode::ADD | Opcode::SUB), [OpReg(rd), Imm32(imm), Nothing, Nothing]) => {
-            if rd.number() == Reg::SP {
+            if rd.number() == 13 {
                 Some(Insn::AddSubSpImm {
                     imm,
-                    sub: op == Opcode::SUB,
+                    op: if op == Opcode::SUB {
+                        ArithOp::Sub
+                    } else {
+                        ArithOp::Add
+                    },
                 })
             } else {
                 let rd = Reg::from_yax(rd);
@@ -465,7 +474,11 @@ fn map_data_processing(opcode: Opcode, ops: [Operand; 4]) -> Option<Insn> {
                     rd,
                     rn: rd,
                     imm,
-                    sub: op == Opcode::SUB,
+                    op: if op == Opcode::SUB {
+                        ArithOp::Sub
+                    } else {
+                        ArithOp::Add
+                    },
                 })
             }
         }
@@ -474,7 +487,11 @@ fn map_data_processing(opcode: Opcode, ops: [Operand; 4]) -> Option<Insn> {
                 rd: Reg::from_yax(rd),
                 rn: Reg::from_yax(rn),
                 imm,
-                sub: op == Opcode::SUB,
+                op: if op == Opcode::SUB {
+                    ArithOp::Sub
+                } else {
+                    ArithOp::Add
+                },
             })
         }
         (op @ (Opcode::ADD | Opcode::SUB), [OpReg(rd), OpReg(rn), OpReg(rm), Nothing]) => {
@@ -482,7 +499,11 @@ fn map_data_processing(opcode: Opcode, ops: [Operand; 4]) -> Option<Insn> {
                 rd: Reg::from_yax(rd),
                 rn: Reg::from_yax(rn),
                 rm: Reg::from_yax(rm),
-                sub: op == Opcode::SUB,
+                op: if op == Opcode::SUB {
+                    ArithOp::Sub
+                } else {
+                    ArithOp::Add
+                },
             })
         }
         (Opcode::ADD, [OpReg(rd), OpReg(rm), Nothing, Nothing]) => Some(Insn::AddHigh {
@@ -563,12 +584,12 @@ const fn map_extend_op(opcode: Opcode) -> Option<ExtendOp> {
 fn map_load_store_imm(pc: u32, opcode: Opcode, rt: YaxReg, rn: YaxReg, offset: u32) -> Insn {
     let rt = Reg::from_yax(rt);
     match opcode {
-        Opcode::LDR if rn.number() == Reg::PC => Insn::LdrLiteral {
+        Opcode::LDR if rn.number() == 15 => Insn::LdrLiteral {
             rt,
             pool_addr: pc_relative_addr(pc, offset),
         },
-        Opcode::LDR if rn.number() == Reg::SP => Insn::LdrSp { rt },
-        Opcode::STR if rn.number() == Reg::SP => Insn::StrSp { rt, offset },
+        Opcode::LDR if rn.number() == 13 => Insn::LdrSp { rt },
+        Opcode::STR if rn.number() == 13 => Insn::StrSp { rt, offset },
         Opcode::LDR => Insn::LdrImm {
             rt,
             rn: Reg::from_yax(rn),
@@ -653,457 +674,5 @@ fn map_load_store_reg(opcode: Opcode, rt: YaxReg, rn: YaxReg, rm: YaxReg) -> Ins
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn decode_hw(pc: u32, hw: u16) -> (Insn, usize) {
-        decode(pc, &hw.to_le_bytes())
-    }
-
-    fn decode_pair(pc: u32, hw1: u16, hw2: u16) -> (Insn, usize) {
-        let [a, b] = hw1.to_le_bytes();
-        let [c, d] = hw2.to_le_bytes();
-        decode(pc, &[a, b, c, d])
-    }
-
-    fn encode_bl(pc: u32, target: u32) -> (u16, u16) {
-        let off = i64::from(target) - (i64::from(pc) + 4);
-        assert_eq!(off % 2, 0);
-        let raw = i32::try_from(off).unwrap().cast_unsigned();
-        let s = (raw >> 24) & 1;
-        let i1 = (raw >> 23) & 1;
-        let i2 = (raw >> 22) & 1;
-        let j1 = (!(i1 ^ s)) & 1;
-        let j2 = (!(i2 ^ s)) & 1;
-        let imm10 = (raw >> 12) & 0x03ff;
-        let imm11 = (raw >> 1) & 0x07ff;
-        let hw1 = 0xf000u16 | ((s as u16) << 10) | (imm10 as u16);
-        let hw2 = 0xd000u16 | ((j1 as u16) << 13) | ((j2 as u16) << 11) | (imm11 as u16);
-        (hw1, hw2)
-    }
-
-    #[test]
-    fn decodes_core_alu_and_immediate_forms() {
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x2048),
-            (
-                Insn::MovImm {
-                    rd: Reg::R0,
-                    imm: 0x48,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x0600),
-            (
-                Insn::ShiftImm {
-                    op: ShiftOp::Lsl,
-                    rd: Reg::R0,
-                    rm: Reg::R0,
-                    imm: 24,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x0800), // LSRS r0, r0, #0 -> shift by 32
-            (
-                Insn::ShiftImm {
-                    op: ShiftOp::Lsr,
-                    rd: Reg::R0,
-                    rm: Reg::R0,
-                    imm: 32,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x1000), // ASRS r0, r0, #0 -> shift by 32
-            (
-                Insn::ShiftImm {
-                    op: ShiftOp::Asr,
-                    rd: Reg::R0,
-                    rm: Reg::R0,
-                    imm: 32,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x3010),
-            (
-                Insn::AddSubImm {
-                    rd: Reg::R0,
-                    rn: Reg::R0,
-                    imm: 0x10,
-                    sub: false,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x1e41),
-            (
-                Insn::AddSubImm {
-                    rd: Reg::R1,
-                    rn: Reg::R0,
-                    imm: 1,
-                    sub: true,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x1881),
-            (
-                Insn::AddSubReg {
-                    rd: Reg::R1,
-                    rn: Reg::R0,
-                    rm: Reg::R2,
-                    sub: false,
-                },
-                2
-            )
-        );
-    }
-
-    #[test]
-    fn decodes_register_alu_forms() {
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x4391),
-            (
-                Insn::AluReg {
-                    op: AluOp::Bic,
-                    rd: Reg::R1,
-                    rm: Reg::R2,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x4351), // MULS r1, r2, r1
-            (
-                Insn::AluReg {
-                    op: AluOp::Mul,
-                    rd: Reg::R1,
-                    rm: Reg::R2,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x4251), // RSBS r1, r2, #0
-            (
-                Insn::AluReg {
-                    op: AluOp::Rsb,
-                    rd: Reg::R1,
-                    rm: Reg::R2,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x2800),
-            (Insn::NoRegWrite, 2) // CMP r0, #0
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xbf00),
-            (Insn::NoRegWrite, 2) // NOP
-        );
-    }
-
-    #[test]
-    fn decodes_high_regs_and_branches() {
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x4462), // ADD r2, r12
-            (
-                Insn::AddHigh {
-                    rd: Reg::R2,
-                    rm: Reg::R12,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x4668), // MOV r0, sp
-            (
-                Insn::MovHigh {
-                    rd: Reg::R0,
-                    rm: Reg(13),
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x4770), // BX lr
-            (
-                Insn::BranchExchange {
-                    rm: Reg::LR,
-                    link: false,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x4798), // BLX r3
-            (
-                Insn::BranchExchange {
-                    rm: Reg(3),
-                    link: true,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xe7fe), // B .
-            (
-                Insn::Branch {
-                    target: Some(0x0800_0010),
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xd002), // BEQ +8
-            (
-                Insn::BranchCond {
-                    target: Some(0x0800_0018),
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xd0fe), // BEQ .
-            (
-                Insn::BranchCond {
-                    target: Some(0x0800_0010),
-                },
-                2
-            )
-        );
-        assert_eq!(decode_hw(0x0800_0010, 0xdf01), (Insn::Other, 2)); // SVC #1
-    }
-
-    #[test]
-    fn decodes_memory_literal_and_adr() {
-        assert_eq!(
-            decode_hw(0x0800_0012, 0x4801), // Align(0x0800_0016, 4) + 4 = 0x0800_0018
-            (
-                Insn::LdrLiteral {
-                    rt: Reg::R0,
-                    pool_addr: 0x0800_0018,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0012, 0xa202), // ADR r2, [pc, #8]
-            (
-                Insn::Adr {
-                    rd: Reg::R2,
-                    addr: 0x0800_001c,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xaa02), // ADD r2, sp, #8
-            (Insn::AddSpImm { rd: Reg::R2 }, 2)
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x6181), // STR r1, [r0, #0x18]
-            (
-                Insn::StrImm {
-                    rt: Reg::R1,
-                    rn: Reg::R0,
-                    offset: 0x18,
-                    width: Width::Word,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x7081), // STRB r1, [r0, #2]
-            (
-                Insn::StrImm {
-                    rt: Reg::R1,
-                    rn: Reg::R0,
-                    offset: 2,
-                    width: Width::Byte,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x8041), // STRH r1, [r0, #2]
-            (
-                Insn::StrImm {
-                    rt: Reg::R1,
-                    rn: Reg::R0,
-                    offset: 2,
-                    width: Width::Half,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x5081), // STR r1, [r0, r2]
-            (
-                Insn::StrReg {
-                    rt: Reg::R1,
-                    rn: Reg::R0,
-                    rm: Reg::R2,
-                    width: Width::Word,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x5881), // LDR r1, [r0, r2]
-            (
-                Insn::LdrReg {
-                    rt: Reg::R1,
-                    rn: Reg::R0,
-                    rm: Reg::R2,
-                    width: Width::Word,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x9801), // LDR r0, [sp, #4]
-            (Insn::LdrSp { rt: Reg::R0 }, 2)
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0x9001), // STR r0, [sp, #4]
-            (
-                Insn::StrSp {
-                    rt: Reg::R0,
-                    offset: 4,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xb085), // SUB sp, #20
-            (Insn::AddSubSpImm { imm: 20, sub: true }, 2)
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xb005), // ADD sp, #20
-            (
-                Insn::AddSubSpImm {
-                    imm: 20,
-                    sub: false,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xb5d0), // PUSH {r4, r6, r7, lr}
-            (
-                Insn::Push {
-                    regs: LowRegList::from_u16(0xd0),
-                    push_lr: true,
-                },
-                2
-            )
-        );
-    }
-
-    #[test]
-    fn decodes_extend_pop_and_multi() {
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xb209), // SXTH r1, r1
-            (
-                Insn::Extend {
-                    op: ExtendOp::Sxth,
-                    rd: Reg::R1,
-                    rm: Reg::R1,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xb289), // UXTH r1, r1
-            (
-                Insn::Extend {
-                    op: ExtendOp::Uxth,
-                    rd: Reg::R1,
-                    rm: Reg::R1,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xb2c9), // UXTB r1, r1
-            (
-                Insn::Extend {
-                    op: ExtendOp::Uxtb,
-                    rd: Reg::R1,
-                    rm: Reg::R1,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xba09), // REV r1, r1
-            (Insn::Other, 2)
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xbd10), // POP {r4, pc}
-            (
-                Insn::Pop {
-                    regs: LowRegList::from_u16(0x10),
-                    pop_pc: true,
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xc006), // STMIA r0!, {r1, r2}
-            (
-                Insn::Stmia {
-                    rn: Reg::R0,
-                    regs: LowRegList::from_u16(0x06),
-                },
-                2
-            )
-        );
-        assert_eq!(
-            decode_hw(0x0800_0010, 0xc806), // LDMIA r0!, {r1, r2}
-            (
-                Insn::Ldmia {
-                    rn: Reg::R0,
-                    regs: LowRegList::from_u16(0x06),
-                },
-                2
-            )
-        );
-    }
-
-    #[test]
-    fn round_trips_forward_and_backward_bl() {
-        let pc = 0x0800_0200;
-        for target in [0x0800_0400, 0x0800_0080, 0x0800_3ffe, 0x0800_0204] {
-            let (hw1, hw2) = encode_bl(pc, target);
-            assert!(is_thumb32_prefix(hw1));
-            assert_eq!(
-                decode_pair(pc, hw1, hw2),
-                (
-                    Insn::BranchLink {
-                        target: Some(target),
-                    },
-                    4
-                )
-            );
-        }
-        // Truncated prefix at end of image yields length 2.
-        assert_eq!(decode_hw(pc, 0xf000), (Insn::Other, 2));
-        // Non-BL 32-bit Thumb-2 barrier (DSB SY: 0xf3bf 0x8f4f) yields length 4.
-        assert_eq!(decode_pair(pc, 0xf3bf, 0x8f4f), (Insn::NoRegWrite, 4));
-    }
-
-    #[cfg(not(target_arch = "arm"))]
-    mod properties;
-}
+#[path = "thumb_tests.rs"]
+mod tests;

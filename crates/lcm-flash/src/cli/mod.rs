@@ -82,6 +82,12 @@ pub struct FlashArgs {
     pub image: PathBuf,
 }
 
+impl FlashArgs {
+    fn write_mode(&self) -> Result<probe::WriteMode<'_>> {
+        write_mode(self.recover, self.current.as_deref())
+    }
+}
+
 /// Shared probe selector arguments for read-only SWD commands.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ReadProbeArgs {
@@ -105,6 +111,22 @@ pub struct WriteArgs {
     /// Confirm an isolated bench LCM and allow replacement of main flash.
     #[arg(long = "write", required = true)]
     pub confirmed: bool,
+}
+
+impl WriteArgs {
+    fn write_mode(&self) -> Result<probe::WriteMode<'_>> {
+        write_mode(self.recover, self.current.as_deref())
+    }
+}
+
+fn write_mode<'a>(recover: bool, current: Option<&'a Path>) -> Result<probe::WriteMode<'a>> {
+    if recover {
+        Ok(probe::WriteMode::Recover)
+    } else {
+        Ok(probe::WriteMode::ReplaceFromBackup(
+            current.context("pass --current <backup.bin> before erasing")?,
+        ))
+    }
 }
 
 /// Parse CLI arguments and execute the selected subcommand, returning the exit code.
@@ -195,15 +217,7 @@ fn run_flash(args: &FlashArgs) -> Result<()> {
     };
     probe::write_main(
         probe_selector,
-        if args.recover {
-            probe::WriteMode::Recover
-        } else {
-            probe::WriteMode::ReplaceFromBackup(
-                args.current
-                    .as_deref()
-                    .context("pass --current <backup.bin> before erasing")?,
-            )
-        },
+        args.write_mode()?,
         args.confirmed,
         &loaded.bytes,
     )
