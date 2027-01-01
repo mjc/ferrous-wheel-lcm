@@ -21,6 +21,9 @@ pub const FNV1A_PRIME: u32 = 0x0100_0193;
 pub const BL_VERSION_CURRENT: u8 = 1;
 /// Minimum valid image length: 16-byte header plus one 16-bit Thumb instruction.
 pub const BL_MIN_LEN: usize = BL_HEADER_LEN + 2;
+const BL_HEADER_LEN_U32: u32 = u32::from_le_bytes([16, 0, 0, 0]);
+const _: () = assert!(BL_HEADER_LEN == 16);
+const BL_MIN_LEN_U32: u32 = BL_HEADER_LEN_U32 + 2;
 
 /// Decoded 16-byte Stage-1 bootloader header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,12 +95,11 @@ impl BlHeader {
             0,
             0,
         ]);
-        let min_len = u32::from_le_bytes([18, 0, 0, 0]);
-        if !magic_ok || len < min_len || len > max_len {
+        if !magic_ok || len < BL_MIN_LEN_U32 || len > max_len {
             return false;
         }
         let target = self.entry_pc & !1;
-        let code_start = base.wrapping_add(16);
+        let code_start = base.wrapping_add(BL_HEADER_LEN_U32);
         let code_end = base.wrapping_add(len).wrapping_sub(2);
         (self.entry_pc & 1) == 1 && target >= code_start && target <= code_end
     }

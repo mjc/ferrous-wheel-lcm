@@ -52,26 +52,25 @@ pub(super) fn parse_manifest(page: &[u8; PAGE_SIZE]) -> Option<ParsedManifest> {
 pub(super) fn verify_components(
     body: &[u8; APP_BODY_SIZE],
     fields: &[u8; FIELDS_LEN],
-    crc: u16,
-    size: u16,
-    entry_pc: u32,
+    parsed: ParsedManifest,
 ) -> bool {
     let body_ok = if is_slot_b_header(body) {
-        verify_bl_slot(body, BL_SLOT_B_MAGIC, SLOT_B_BASE, usize::from(size)) == Some(entry_pc)
+        verify_bl_slot(body, BL_SLOT_B_MAGIC, SLOT_B_BASE, usize::from(parsed.size))
+            == Some(parsed.entry_pc)
     } else {
         let marker = &body[..APP_MARKER_LEN];
         if marker != APP_MARKER {
             return false;
         }
-        let entry_offset = (entry_pc & !1).wrapping_sub(APP_BASE);
-        (entry_pc & 1) == 1
+        let entry_offset = (parsed.entry_pc & !1).wrapping_sub(APP_BASE);
+        (parsed.entry_pc & 1) == 1
             && entry_offset >= APP_CODE_OFFSET_U32
-            && entry_offset <= u32::from(size).wrapping_sub(2)
+            && entry_offset <= u32::from(parsed.size).wrapping_sub(2)
     };
     if !body_ok {
         return false;
     }
-    crc_from(crc_from(0, fields), body) == crc
+    crc_from(crc_from(0, fields), body) == parsed.crc
 }
 
 #[inline(never)]
@@ -101,6 +100,5 @@ pub fn verify_app(slot: &[u8; APP_SLOT_SIZE]) -> Option<ImageVersion> {
     let parsed = parse_manifest(manifest)?;
     let (field_chunks, _) = manifest.as_chunks::<FIELDS_LEN>();
     let fields = &field_chunks[0];
-    verify_components(body, fields, parsed.crc, parsed.size, parsed.entry_pc)
-        .then_some(parsed.version)
+    verify_components(body, fields, parsed).then_some(parsed.version)
 }

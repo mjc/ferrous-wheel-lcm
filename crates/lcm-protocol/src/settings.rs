@@ -157,6 +157,57 @@ pub enum SettingsAction {
     PreviewPersonalColor(u8),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarEffectOp {
+    Commit(u8),
+    Preview(Option<u8>),
+}
+
+impl BarEffectOp {
+    const fn from_raw(value: u8) -> Option<Self> {
+        if value < EFFECT_COUNT {
+            Some(Self::Commit(value))
+        } else if value == BAR_EFFECT_CLEAR_PREVIEW {
+            Some(Self::Preview(None))
+        } else {
+            let effect = value & !BAR_EFFECT_PREVIEW_FLAG;
+            if value & BAR_EFFECT_PREVIEW_FLAG != 0 && effect < EFFECT_COUNT {
+                Some(Self::Preview(Some(effect)))
+            } else {
+                None
+            }
+        }
+    }
+
+    const fn to_raw(self) -> u8 {
+        match self {
+            Self::Commit(effect) => effect,
+            Self::Preview(Some(effect)) => effect | BAR_EFFECT_PREVIEW_FLAG,
+            Self::Preview(None) => BAR_EFFECT_CLEAR_PREVIEW,
+        }
+    }
+}
+
+const fn bool_from_raw(value: u8) -> Option<bool> {
+    match value {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+const fn bool_action(op: SettingsOp, value: u8) -> Option<SettingsAction> {
+    let Some(enabled) = bool_from_raw(value) else {
+        return None;
+    };
+    match op {
+        SettingsOp::SetIdleTimeout => Some(SettingsAction::SetIdleTimeout(enabled)),
+        SettingsOp::SetLights => Some(SettingsAction::SetLights(enabled)),
+        SettingsOp::SetSound => Some(SettingsAction::SetSound(enabled)),
+        _ => None,
+    }
+}
+
 impl SettingsAction {
     /// Construct and validate an action from raw `(op, value)` wire bytes.
     #[must_use]
@@ -176,21 +227,11 @@ impl SettingsAction {
                     None
                 }
             }
-            Some(SettingsOp::SetBarEffect) => {
-                if value < EFFECT_COUNT {
-                    Some(Self::SetBarEffect(value))
-                } else if value == BAR_EFFECT_CLEAR_PREVIEW {
-                    Some(Self::PreviewBarEffect(None))
-                } else if value & BAR_EFFECT_PREVIEW_FLAG != 0
-                    && (value & !BAR_EFFECT_PREVIEW_FLAG) < EFFECT_COUNT
-                {
-                    Some(Self::PreviewBarEffect(Some(
-                        value & !BAR_EFFECT_PREVIEW_FLAG,
-                    )))
-                } else {
-                    None
-                }
-            }
+            Some(SettingsOp::SetBarEffect) => match BarEffectOp::from_raw(value) {
+                Some(BarEffectOp::Commit(effect)) => Some(Self::SetBarEffect(effect)),
+                Some(BarEffectOp::Preview(effect)) => Some(Self::PreviewBarEffect(effect)),
+                None => None,
+            },
             Some(SettingsOp::SetDutyAlarm) => {
                 if is_duty_alarm_stop(value) {
                     Some(Self::SetDutyAlarm(value))
@@ -198,21 +239,9 @@ impl SettingsAction {
                     None
                 }
             }
-            Some(SettingsOp::SetIdleTimeout) => match value {
-                0 => Some(Self::SetIdleTimeout(false)),
-                1 => Some(Self::SetIdleTimeout(true)),
-                _ => None,
-            },
-            Some(SettingsOp::SetLights) => match value {
-                0 => Some(Self::SetLights(false)),
-                1 => Some(Self::SetLights(true)),
-                _ => None,
-            },
-            Some(SettingsOp::SetSound) => match value {
-                0 => Some(Self::SetSound(false)),
-                1 => Some(Self::SetSound(true)),
-                _ => None,
-            },
+            Some(op @ SettingsOp::SetIdleTimeout)
+            | Some(op @ SettingsOp::SetLights)
+            | Some(op @ SettingsOp::SetSound) => bool_action(op, value),
             Some(SettingsOp::SetPersonalColor) => Some(Self::SetPersonalColor(value)),
             Some(SettingsOp::PreviewPersonalColor) => Some(Self::PreviewPersonalColor(value)),
             None => None,
@@ -225,11 +254,11 @@ impl SettingsAction {
         match self {
             Self::Get => (SettingsOp::Get, 0),
             Self::SetBrightness(v) => (SettingsOp::SetBrightness, v),
-            Self::SetBarEffect(v) => (SettingsOp::SetBarEffect, v),
-            Self::PreviewBarEffect(Some(v)) => {
-                (SettingsOp::SetBarEffect, v | BAR_EFFECT_PREVIEW_FLAG)
-            }
-            Self::PreviewBarEffect(None) => (SettingsOp::SetBarEffect, BAR_EFFECT_CLEAR_PREVIEW),
+            Self::SetBarEffect(v) => (SettingsOp::SetBarEffect, BarEffectOp::Commit(v).to_raw()),
+            Self::PreviewBarEffect(effect) => (
+                SettingsOp::SetBarEffect,
+                BarEffectOp::Preview(effect).to_raw(),
+            ),
             Self::SetDutyAlarm(v) => (SettingsOp::SetDutyAlarm, v),
             Self::SetIdleTimeout(on) => (SettingsOp::SetIdleTimeout, if on { 1 } else { 0 }),
             Self::SetLights(on) => (SettingsOp::SetLights, if on { 1 } else { 0 }),
