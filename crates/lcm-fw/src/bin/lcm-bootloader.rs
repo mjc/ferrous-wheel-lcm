@@ -75,6 +75,11 @@ mod target {
     const IWDG_RELOAD_3S: IwdgReload = IwdgReload::new(1335);
     const AF1: AlternateFunction = AlternateFunction::Af1;
     const AF3: AlternateFunction = AlternateFunction::Af3;
+    // Yes, this is code golf: Slot A is only 1,792 bytes, so the spots marked
+    // "code golf" below trade readability for flash. It is intentional.
+    //
+    // Code golf: the fixed header bytes are prebuilt as words so that one store
+    // (TX) or one compare (RX) replaces a byte-by-byte loop.
     // Aligned 32-bit header words for `RxFrame` (`_pad: [u8; 3]` puts `buf[1..5]` at offset 4
     // and `buf[5..9]` at offset 8). `139 - 11 == 128`, so RX word 1 is `HDR_W1_TX + 128`.
     const HDR_W1_TX: u32 =
@@ -119,6 +124,9 @@ mod target {
         .otype::<6>(OutputType::OpenDrain)
         .mode::<6>(PinMode::AlternateFunction);
 
+    // Code golf: register setup is a byte-packed table run by one small
+    // interpreter (`apply_ops`) instead of separate read-modify-write code for
+    // each register. The `const fn` builders check every entry at compile time.
     /// Packed 3-byte GPIO read-modify-write operation `[meta, clear_byte, set_byte]`:
     /// - `meta[7:6]`: port index (`0=A, 1=B, 2=C, 3=D`) -> `GPIOA_BASE | ((meta & 0xc0) << 4)`
     /// - `meta[5:2]`: register offset (`0x00..=0x3c`, aligned to 4) -> `meta & 0x3c`
@@ -517,6 +525,8 @@ mod target {
         MANIFEST_MAGIC[7],
     ]);
 
+    // Code golf: the padding exists only so header words and page data can be
+    // accessed as aligned words through the raw helpers below.
     /// `buf[1..5]` is at offset 4, `buf[5..9]` is at offset 8, `buf[9..13]` (`rawver`)
     /// is at offset 12, and `buf[13..141]` (`data`) is at offset 16, so all header words
     /// and page data are 4-byte aligned on Cortex-M0 (eliminating `__aeabi_uread4`).
@@ -618,6 +628,7 @@ mod target {
         }
     }
 
+    // Code golf: a volatile word loop keeps `__aeabi_memset` out of the image.
     #[inline(always)]
     fn init_work_ff(slot: &mut core::mem::MaybeUninit<WorkBuf>) -> &mut WorkBuf {
         let ptr = slot.as_mut_ptr().cast::<u32>();
@@ -645,6 +656,8 @@ mod target {
         }
     }
 
+    // Code golf: this skips the empty-slice check, so `bytes` must not be empty
+    // even though the signature does not enforce it.
     /// Non-empty CRC-16/XMODEM helper returning a masked `u16` (saves the empty-slice
     /// check and caller `uxth` compared to `vesc_protocol::crc16_update`).
     #[inline(never)]
@@ -782,6 +795,9 @@ mod target {
             }
         }
 
+        // Code golf: `page` is the top byte of `w2`, so the sign bit is set only for
+        // `DONE_PAGE_INDEX` (0xff); real page indexes are below 128. The receive loop
+        // below also serves as the post-confirm delay: when done it only counts down.
         let is_done = w2.cast_signed() < 0;
         let mut rx_timeout = if is_done {
             CONFIRM_GAP_TICKS
