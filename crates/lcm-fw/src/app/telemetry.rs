@@ -55,34 +55,93 @@ const FI_LOCKED: u8 = GUARD_LOCKED;
 const FI_PADS_ACTIVE: u8 = GUARD_PADS_ACTIVE;
 const FI_FAULT: u8 = GUARD_FAULT_ACTIVE;
 
-impl FreshInput {
+/// Generic VESC data can qualify for local controls without proving the
+/// stationary Refloat state required for automatic parked actions.
+#[derive(Clone, Copy, Debug)]
+enum ControlEligibility {
+    Ineligible,
+    GenericVesc,
+    StationaryRefloat,
+}
+
+struct ControlInputs {
+    pads: FootpadState,
+    eligibility: ControlEligibility,
+    locked: bool,
+    fault: bool,
+}
+
+struct QualifiedSample {
+    input: FreshInput,
+    shutdown: ShutdownEvidence,
+}
+
+impl QualifiedSample {
+    #[inline]
+    fn from_sample(sample: &mut Telemetry, local_pads: FootpadState) -> Self {
+        let (control, shutdown) = match sample.source {
+            Source::Vesc => {
+                sample.pads = local_pads;
+                let control = if sample.erpm == 0
+                    && sample.input_current.as_centiamps().unsigned_abs()
+                        <= lcm_core::PARKED_MAX_INPUT_CENTIAMPS
+                {
+                    ControlEligibility::GenericVesc
+                } else {
+                    ControlEligibility::Ineligible
+                };
+                let shutdown = if sample.is_stationary_vesc_for_shutdown() && local_pads.is_clear() {
+                    ShutdownEvidence::Missing
+                } else {
+                    ShutdownEvidence::Unsafe
+                };
+                (control, shutdown)
+            }
+            Source::Refloat { .. } if sample.is_stationary_for_menu() => {
+                let shutdown = if sample.pads.is_clear() {
+                    ShutdownEvidence::Parked
+                } else {
+                    ShutdownEvidence::Unsafe
+                };
+                (ControlEligibility::StationaryRefloat, shutdown)
+            }
+            Source::Refloat { .. } => (ControlEligibility::Ineligible, ShutdownEvidence::Unsafe),
+        };
+        Self {
+            input: FreshInput::from(ControlInputs {
+                pads: sample.pads,
+                eligibility: control,
+                locked: is_disabled_refloat(sample),
+                fault: sample.fault.is_some(),
+            }),
+            shutdown,
+        }
+    }
+}
+
+impl From<ControlInputs> for FreshInput {
     #[inline(always)]
-    const fn new(
-        pads: FootpadState,
-        stationary: bool,
-        control_ok: bool,
-        locked: bool,
-        fault: bool,
-    ) -> Self {
-        let mut bits = pads.id() & 0x03;
-        if stationary {
-            bits |= FI_STATIONARY;
-        }
-        if control_ok {
-            bits |= FI_CONTROL;
-        }
-        if !pads.is_clear() {
+    fn from(input: ControlInputs) -> Self {
+        let mut bits = input.pads.id() & 0x03;
+        bits |= match input.eligibility {
+            ControlEligibility::Ineligible => 0,
+            ControlEligibility::GenericVesc => FI_CONTROL,
+            ControlEligibility::StationaryRefloat => FI_CONTROL | FI_STATIONARY,
+        };
+        if !input.pads.is_clear() {
             bits |= FI_PADS_ACTIVE;
         }
-        if locked {
+        if input.locked {
             bits |= FI_LOCKED;
         }
-        if fault {
+        if input.fault {
             bits |= FI_FAULT;
         }
         Self(bits)
     }
+}
 
+impl FreshInput {
     #[inline(always)]
     pub(super) const fn pads(self) -> FootpadState {
         match FootpadState::from_wire_id(self.0 & 0x03) {
@@ -279,41 +338,13 @@ impl TelemetryTracker {
                     self.missing_shutdown_blocked = true;
                     return ShutdownEvidence::Unsafe;
                 };
-                let (stationary, control_ok, evidence) = match telemetry.source {
-                    Source::Vesc => {
-                        telemetry.pads = adc_pads;
-                        let still = telemetry.erpm == 0
-                            && telemetry.input_current.as_centiamps().unsigned_abs()
-                                <= lcm_core::PARKED_MAX_INPUT_CENTIAMPS;
-                        let evidence =
-                            if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
-                                ShutdownEvidence::Missing
-                            } else {
-                                ShutdownEvidence::Unsafe
-                            };
-                        (false, still, evidence)
-                    }
-                    Source::Refloat { .. } => {
-                        let stationary = telemetry.is_stationary_for_menu();
-                        let evidence = if stationary && telemetry.pads.is_clear() {
-                            ShutdownEvidence::Parked
-                        } else {
-                            ShutdownEvidence::Unsafe
-                        };
-                        (stationary, stationary, evidence)
-                    }
-                };
-                self.freshness = Freshness::Fresh(FreshInput::new(
-                    telemetry.pads,
-                    stationary,
-                    control_ok,
-                    is_disabled_refloat(telemetry),
-                    telemetry.fault.is_some(),
-                ));
+                let QualifiedSample { input, shutdown } =
+                    QualifiedSample::from_sample(telemetry, adc_pads);
+                self.freshness = Freshness::Fresh(input);
                 on_sample(telemetry, battery);
                 self.current = Some(telemetry.display_sample());
-                self.missing_shutdown_blocked = evidence == ShutdownEvidence::Unsafe;
-                evidence
+                self.missing_shutdown_blocked = shutdown == ShutdownEvidence::Unsafe;
+                shutdown
             }
             ReceiveStatus::Disabled => {
                 self.clear_sample();
