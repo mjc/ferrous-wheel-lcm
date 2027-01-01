@@ -198,7 +198,10 @@ fn ui_wire_constants_match_rust_protocol() {
     assert_qml_property("minimumAppBodySizeBytes", layout::MIN_APP_LEN);
     assert_qml_property("minimumBootloaderImageSizeBytes", layout::BL_MIN_LEN);
     assert_qml_property("bootloaderHeaderSizeBytes", layout::BL_HEADER_LEN);
+}
 
+#[test]
+fn ui_state_codes_match_rust_protocol() {
     for (name, value) in [
         ("notStarted", u8::from(UartStatus::NotStarted)),
         ("ready", u8::from(UartStatus::Ready)),
@@ -246,6 +249,10 @@ fn ui_wire_constants_match_rust_protocol() {
     ] {
         assert_qml_object_field("settingsPollPhaseCode", name, value);
     }
+}
+
+#[test]
+fn ui_reply_codes_match_rust_protocol() {
     for (name, value) in [
         ("ok", lcm_protocol::settings::SettingsStatus::Ok),
         (

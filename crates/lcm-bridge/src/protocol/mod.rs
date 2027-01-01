@@ -33,12 +33,12 @@ const UPDATE_STATUS_LEN: usize = UPDATE_STATUS_REPLY_LEN;
 const EMBEDDED_INFO_LEN: usize = 6;
 const EMBEDDED_ACTION_ARM: u8 = 0x01;
 
-pub(crate) const PRESENCE_ABSENT: u8 = 0;
-pub(crate) const PRESENCE_PRESENT: u8 = 1;
-pub(crate) const UPDATE_BEGIN_STARTED: u8 = 0;
-pub(crate) const UPDATE_BEGIN_REJECTED: u8 = 1;
-pub(crate) const UPDATE_ARM_STARTED: u8 = 0;
-pub(crate) const UPDATE_ARM_ALREADY_ACTIVE: u8 = 1;
+pub const PRESENCE_ABSENT: u8 = 0;
+pub const PRESENCE_PRESENT: u8 = 1;
+pub const UPDATE_BEGIN_STARTED: u8 = 0;
+pub const UPDATE_BEGIN_REJECTED: u8 = 1;
+pub const UPDATE_ARM_STARTED: u8 = 0;
+pub const UPDATE_ARM_ALREADY_ACTIVE: u8 = 1;
 
 const _: () = assert!(MAX_TX_CHUNK >= lcm_protocol::update::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
 
