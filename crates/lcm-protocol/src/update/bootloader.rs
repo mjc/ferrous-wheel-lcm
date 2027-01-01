@@ -13,6 +13,10 @@ use super::layout::{BL_HEADER_LEN, BL_SIZE, BL_SLOT_B_MAGIC};
 pub const BL_FNV_OFFSET: usize = 12;
 /// Byte length of the FNV-1a 32-bit checksum field (immediately at the end of the header).
 pub const BL_FNV_LEN: usize = 4;
+/// Byte offset of the Thumb entry address in the bootloader header.
+pub const BL_ENTRY_PC_OFFSET: usize = 4;
+/// Byte offset of the little-endian bootloader image length in the header.
+pub const BL_BODY_LEN_OFFSET: usize = 8;
 /// 32-bit FNV-1a offset basis.
 pub const FNV1A_OFFSET_BASIS: u32 = 0x811c_9dc5;
 /// 32-bit FNV-1a prime multiplier.
@@ -47,11 +51,12 @@ impl BlHeader {
     #[must_use]
     pub fn parse(bytes: &[u8; BL_HEADER_LEN]) -> Self {
         let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
-        let entry_pc = u32::from(bytes[4])
-            | (u32::from(bytes[5]) << 8)
-            | (u32::from(bytes[6]) << 16)
-            | (u32::from(bytes[7]) << 24);
-        let body_len = u16::from(bytes[8]) | (u16::from(bytes[9]) << 8);
+        let entry_pc = u32::from(bytes[BL_ENTRY_PC_OFFSET])
+            | (u32::from(bytes[BL_ENTRY_PC_OFFSET + 1]) << 8)
+            | (u32::from(bytes[BL_ENTRY_PC_OFFSET + 2]) << 16)
+            | (u32::from(bytes[BL_ENTRY_PC_OFFSET + 3]) << 24);
+        let body_len =
+            u16::from(bytes[BL_BODY_LEN_OFFSET]) | (u16::from(bytes[BL_BODY_LEN_OFFSET + 1]) << 8);
         let bl_version = bytes[10];
         let app_start_page = bytes[11];
         let fnv32 = u32::from(bytes[12])

@@ -31,6 +31,8 @@ pub const RESPONSE_FRAME_LEN: usize = RESPONSE_PAYLOAD_LEN + vesc_protocol::SHOR
 
 /// Number of headlight brightness presets (`0=Full`, `1=Bright`, `2=Medium`, `3=Dim`).
 pub const HEADLIGHT_PRESET_COUNT: u8 = 4;
+/// Maximum manual headlight brightness as a percentage.
+pub const BRIGHTNESS_MAX_PCT: u8 = 100;
 /// Number of status-bar animation effects (`0..=24`).
 pub const EFFECT_COUNT: u8 = 25;
 /// Legacy pre-removal effect count (`0..=26`, accepted on response decode).

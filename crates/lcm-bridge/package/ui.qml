@@ -26,7 +26,6 @@ Rectangle {
     readonly property int settingsReplyTimeoutMs: 3500
     readonly property int updateResetTimeoutMs: 5000
     readonly property int updateRecoveryTimeoutMs: 45000
-    readonly property int embeddedArmTimeoutMs: 15000
     readonly property int requestTimeoutMs: 3000
     readonly property int installHintDelayMs: 3000
     readonly property int fastPollIntervalMs: 50
@@ -34,6 +33,62 @@ Rectangle {
     readonly property int pendingPollMaxMs: 250
     readonly property int pendingPollMinMs: 10
     readonly property int pollTimerMaxMs: 1000
+    readonly property int updatePreflightTimeoutMs: 15000
+    readonly property int uploadProgressPageInterval: 9
+    readonly property int updateTransferTimeoutMs: 120000
+    readonly property int updateRestartBackoffMs: 1500
+    readonly property int busyPollIntervalMs: 200
+    readonly property int waitingPollIntervalMs: 150
+    readonly property int idlePollIntervalMs: 750
+    readonly property int updatePollIntervalMs: 1000
+    readonly property int liveFrameMaxAgeMs: 1500
+    readonly property int appPageCount: 112
+    readonly property int appPageSizeBytes: 128
+    readonly property int updateStatusReplyLength: 12
+    readonly property int appSlotSizeBytes: 14336
+    readonly property int appManifestOffsetBytes: 14208
+    readonly property int appBaseAddress: 0x08000800
+    readonly property int appCodeOffsetBytes: 8
+    readonly property int minimumAppBodySizeBytes: 10
+    readonly property int minimumBootloaderImageSizeBytes: 18
+    readonly property int bootloaderHeaderSizeBytes: 16
+    readonly property int settingsReplyLength: 3
+    readonly property int settingsPollReplyLength: 14
+    readonly property int embeddedInfoReplyLength: 6
+    readonly property int statusHeaderLength: 15
+    readonly property int maxCapturedFrameLength: 64
+    readonly property int maxBrightnessPercent: 100
+    readonly property int headlightPresetCount: 4
+    readonly property int effectCount: 25
+    readonly property int minimumDutyPercent: 70
+    readonly property int maximumDutyPercent: 95
+    readonly property var manifestOffset: ({
+        appBase: 8, version: 12, bodySize: 16, entryPc: 20, fieldsLength: 24, crc: 126
+    })
+    readonly property var bootloaderOffset: ({ entryPc: 4, bodyLength: 8, checksum: 12 })
+    readonly property var uartStatusCode: ({
+        notStarted: 0, ready: 1, unavailable: 2, busy: 3, rejected: 4
+    })
+    readonly property var frameKindCode: ({ none: 0, app: 1, loader: 2 })
+    readonly property var updateStateCode: ({
+        idle: 0, loading: 1, armed: 2, sending: 3, done: 4, error: 5
+    })
+    readonly property var settingsReplyCode: ({
+        queued: 0, busyUpdate: 1, busyRequest: 2, uartUnavailable: 3,
+        notRead: 4, invalidValue: 5, notRequested: 255
+    })
+    readonly property var settingsPollPhaseCode: ({
+        idle: 0, queued: 1, waitingReply: 2, done: 3, timeout: 4, unsupported: 5
+    })
+    readonly property var settingsStatusCode: ({
+        ok: 0, notStationary: 1, staleTelemetry: 2, locked: 3, padsActive: 4,
+        menuActive: 5, faultActive: 6, invalidValue: 7, saveFailed: 8
+    })
+    readonly property var embeddedReplyCode: ({ armed: 0, alreadyActive: 1 })
+    readonly property var embeddedInfoCode: ({ unavailable: 0, available: 1 })
+    readonly property var updateBeginReplyCode: ({ started: 0, rejected: 1 })
+    readonly property var helloAction: ({ autoReadSettings: 1 })
+    readonly property var embeddedAction: ({ arm: 1 })
 
     // Brightness presets use descending wire IDs. Show levels from low to high.
     readonly property var brightnessLevels: [15, 40, 70, 100]
@@ -426,37 +481,39 @@ Rectangle {
         if (Qt.platform.os === "windows") path = path.replace(/^\/([A-Za-z]:)/, "$1")
         if (!/\.(lcm|bin)$/i.test(path)) return
         var bytes = new Uint8Array(Utility.readAllFromFile(path))
-        if (bytes.length !== 14336) return
-        var manifest = 14208
-        var appVersion = u32(bytes, manifest + 12)
-        var bodySize = u32(bytes, manifest + 16)
-        var entryPc = u32(bytes, manifest + 20)
-        var appCrc = crc(bytes, manifest, manifest + 24, 0)
+        if (bytes.length !== appSlotSizeBytes) return
+        var manifest = appManifestOffsetBytes
+        var appVersion = u32(bytes, manifest + manifestOffset.version)
+        var bodySize = u32(bytes, manifest + manifestOffset.bodySize)
+        var entryPc = u32(bytes, manifest + manifestOffset.entryPc)
+        var appCrc = crc(bytes, manifest, manifest + manifestOffset.fieldsLength, 0)
         appCrc = crc(bytes, 0, manifest, appCrc)
-        var entryOff = (entryPc & ~1) - 0x08000800
+        var entryOff = (entryPc & ~1) - appBaseAddress
         var isSlotB = tag(bytes, 0, "FWB2")
         var bodyOk = false
         if (isSlotB) {
-            var blLen = bytes[8] | (bytes[9] << 8)
-            if (bodySize >= 18 && bodySize <= 14208 && blLen >= 18 && blLen <= bodySize
-                    && (entryPc & 1) === 1 && entryOff >= 16 && entryOff <= blLen - 2
-                    && entryPc === u32(bytes, 4)) {
+            var blLen = bytes[bootloaderOffset.bodyLength] | (bytes[bootloaderOffset.bodyLength + 1] << 8)
+            if (bodySize >= minimumBootloaderImageSizeBytes && bodySize <= appManifestOffsetBytes
+                    && blLen >= minimumBootloaderImageSizeBytes && blLen <= bodySize
+                    && (entryPc & 1) === 1 && entryOff >= bootloaderHeaderSizeBytes && entryOff <= blLen - 2
+                    && entryPc === u32(bytes, bootloaderOffset.entryPc)) {
                 var h = 0x811c9dc5
                 for (var i = 0; i < blLen; i++) {
-                    if (i === 12) i = 16
+                    if (i === bootloaderOffset.checksum) i += 4
                     if (i >= blLen) break
                     h = Math.imul((h ^ bytes[i]) >>> 0, 0x01000193) >>> 0
                 }
-                bodyOk = u32(bytes, 12) === h
+                bodyOk = u32(bytes, bootloaderOffset.checksum) === h
             }
         } else {
-            bodyOk = tag(bytes, 0, "PVAPP004") && bodySize >= 10 && bodySize <= 14208
-                && (entryPc & 1) === 1 && entryOff >= 8 && entryOff <= bodySize - 2
+            bodyOk = tag(bytes, 0, "PVAPP004") && bodySize >= minimumAppBodySizeBytes && bodySize <= appManifestOffsetBytes
+                && (entryPc & 1) === 1 && entryOff >= appCodeOffsetBytes && entryOff <= bodySize - 2
         }
         if (!bodyOk || !tag(bytes, manifest, "PVAPP004")
-                || u32(bytes, manifest + 8) !== 0x08000800
+                || u32(bytes, manifest + manifestOffset.appBase) !== appBaseAddress
                 || !appVersion
-                || bytes[14334] * 256 + bytes[14335] !== appCrc) {
+                || bytes[manifest + manifestOffset.crc] * 256
+                    + bytes[manifest + manifestOffset.crc + 1] !== appCrc) {
             fileError = "Invalid firmware image. Export a new .lcm file."
             return
         }
@@ -487,10 +544,10 @@ Rectangle {
         var sending = bridgeTxState === 3
         clearBridgeState()
         phase = sending ? "waiting" : "ready"
-        deadline = Date.now() + 120000
+        deadline = Date.now() + updateTransferTimeoutMs
         failed = false
         message = sending
-                ? "Installing firmware (" + pagesSent + " / 112). Keep power on."
+                ? "Installing firmware (" + pagesSent + " / " + appPageCount + "). Keep power on."
                 : "Firmware ready. Restart the LCM to install it."
         nextPoll = 0
     }
@@ -554,21 +611,21 @@ Rectangle {
         page = 0
         failed = false
         message = "Checking the bridge…"
-        deadline = Date.now() + 15000
+        deadline = Date.now() + updatePreflightTimeoutMs
         nextPoll = 0
         send([cmd.updateStatus])
     }
 
     function sendPage() {
-        if (page >= 112) {
+        if (page >= appPageCount) {
             var c16 = crc(image, 0, image.length, 0)
             send([cmd.updateArm, (c16 >> 8) & 255, c16 & 255])
             return
         }
-        var packet = new Uint8Array(130)
+        var packet = new Uint8Array(appPageSizeBytes + 2)
         packet[0] = cmd.updatePage
         packet[1] = page
-        packet.set(image.subarray(page * 128, (page + 1) * 128), 2)
+        packet.set(image.subarray(page * appPageSizeBytes, (page + 1) * appPageSizeBytes), 2)
         send(packet)
     }
 
@@ -669,7 +726,7 @@ Rectangle {
 
     function tick(now) {
         if (!connected || demoMode) return
-        if (live && now - lastApp >= 1500) {
+        if (live && now - lastApp >= liveFrameMaxAgeMs) {
             live = false
             linkState = "Waiting for LCM"
         }
@@ -705,9 +762,9 @@ Rectangle {
             return
         }
         if (now < nextPoll) return
-        nextPoll = now + (busy ? 200 : !live && !showInstallHint ? 150 : 750)
+        nextPoll = now + (busy ? busyPollIntervalMs : !live && !showInstallHint ? waitingPollIntervalMs : idlePollIntervalMs)
         if (phase === "waiting" || phase === "ready") {
-            nextPoll = now + (phase === "waiting" ? 150 : 1000)
+            nextPoll = now + (phase === "waiting" ? waitingPollIntervalMs : updatePollIntervalMs)
             send([cmd.updateStatus])
         } else if (settingsPhase === "polling") {
             nextPoll = now + fastPollIntervalMs
@@ -719,13 +776,15 @@ Rectangle {
             var wantSettings = !settingsAttempted && !confirming && !settingsBusy
                 && !firmwareMenu.visible && !picker.visible && (!image || writeConfirmed)
                 && bridgeTxState < 2
-            send(wantSettings ? [cmd.hello, 1] : [cmd.hello])
+            send(wantSettings ? [cmd.hello, helloAction.autoReadSettings] : [cmd.hello])
         }
     }
     function helloReply(b, now) {
-        if (b.length !== 18 || b[1] !== 1 || b[8] > 2 || b[9] > 1 || b[14] > 5 || b[17] > 5) {
+        if (b.length !== 18 || b[1] !== uartStatusCode.ready || b[8] > frameKindCode.loader
+                || b[9] > embeddedInfoCode.available || b[14] > settingsReplyCode.invalidValue
+                || b[17] > settingsStatusCode.saveFailed) {
             resetLink()
-            linkState = b[1] === 3 ? "UART busy" : "UART unavailable"
+            linkState = b[1] === uartStatusCode.busy ? "UART busy" : "UART unavailable"
             if (busy) finish("Check the bridge and UART connection.", true)
             return
         }
@@ -735,7 +794,7 @@ Rectangle {
         bridgeReady = true
         if (!embeddedChecked) {
             embeddedChecked = true
-            embeddedVersion = b[9] === 1 ? u32(b, 10) : 0
+            embeddedVersion = b[9] === embeddedInfoCode.available ? u32(b, 10) : 0
             if (embeddedVersion > 0 && !image && !fileError && !busy) {
                 selectBundle()
             }
@@ -743,10 +802,10 @@ Rectangle {
         var rxFrames = u32(b, 2)
         var rxAgeMs = b[6] | (b[7] << 8)
         var kind = b[8]
-        var app = kind === 1
-        var loader = kind === 2
+        var app = kind === frameKindCode.app
+        var loader = kind === frameKindCode.loader
         var counterAdvanced = frames >= 0 && rxFrames > frames
-        var recent = rxFrames > 0 && rxAgeMs < 1500
+        var recent = rxFrames > 0 && rxAgeMs < liveFrameMaxAgeMs
         var fresh = counterAdvanced || recent
         frames = rxFrames
         if (fresh && (app || loader)) lcmSeen = true
@@ -757,11 +816,11 @@ Rectangle {
             lastApp = Math.max(1, now - age)
             ++seenFrames
         }
-        live = app && lastApp > 0 && now - lastApp < 1500
+        live = app && lastApp > 0 && now - lastApp < liveFrameMaxAgeMs
         linkState = live ? "LCM connected" : loader && fresh ? "Recovery mode" : "Waiting for LCM"
         var settingsAck = b[15]
         var settingsSeqReply = b[16]
-        if (settingsAck === 0 && !settingsBusy && !busy && !confirming) {
+        if (settingsAck === settingsReplyCode.queued && !settingsBusy && !busy && !confirming) {
             settingsAttempted = true
             settingsInFlightKind = ""
             settingsOp = 0
@@ -779,9 +838,10 @@ Rectangle {
         if (!wasBridgeReady || (!wasLive && live && !settingsAttempted)) nextPoll = 0
     }
     function statusReply(b, now) {
-        if (b.length < 15 || b.length !== 15 + b[14] || b[14] > 64 || b[1] !== 1) {
+        if (b.length < statusHeaderLength || b.length !== statusHeaderLength + b[14]
+                || b[14] > maxCapturedFrameLength || b[1] !== uartStatusCode.ready) {
             resetLink()
-            linkState = b[1] === 3 ? "UART busy" : "UART unavailable"
+            linkState = b[1] === uartStatusCode.busy ? "UART busy" : "UART unavailable"
             if (busy) finish("Check the bridge and UART connection.", true)
             return
         }
@@ -811,7 +871,7 @@ Rectangle {
             lastApp = now
             ++seenFrames
         }
-        live = app && lastApp > 0 && now - lastApp < 1500
+        live = app && lastApp > 0 && now - lastApp < liveFrameMaxAgeMs
         linkState = live ? "LCM connected" : loader && fresh ? "Recovery mode" : "Waiting for LCM"
         // Advance startup handshake steps on the next timer tick instead of sleeping 750 ms.
         if (!wasBridgeReady || (!wasLive && live && !settingsAttempted)) nextPoll = 0
@@ -830,37 +890,37 @@ Rectangle {
         }
         pending = 0
         if (b[0] === cmd.updateStatus) {
-            if (b.length !== 12 || b[1] > 5 || b[2] > 112) { finish("Unexpected status.", true); return }
+            if (b.length !== updateStatusReplyLength || b[1] > updateStateCode.error || b[2] > appPageCount) { finish("Unexpected status.", true); return }
             updateState = b[1]
             pagesSent = b[2]
             confirmedVersion = u32(b, 8)
             if (phase === "preflight") {
-                if (updateState === 2 || updateState === 3) {
+                if (updateState === updateStateCode.armed || updateState === updateStateCode.sending) {
                     bridgeTxState = updateState
                     confirmClear = false
-                    finish(updateState === 3
-                           ? "An update is in progress (" + pagesSent + " / 112). Watch it finish or discard it."
+                    finish(updateState === updateStateCode.sending
+                           ? "An update is in progress (" + pagesSent + " / " + appPageCount + "). Watch it finish or discard it."
                            : "An update is already queued. Watch it finish or discard it.", true)
                     return
                 }
                 if (useEmbedded) {
                     phase = "armEmbedded"
                     message = "Arming bundled firmware…"
-                    deadline = now + embeddedArmTimeoutMs
-                    send([cmd.updateEmbedded, 1])
+                    deadline = now + updatePreflightTimeoutMs
+                    send([cmd.updateEmbedded, embeddedAction.arm])
                     return
                 }
                 phase = "updateBegin"
                 page = 0
                 message = "Preparing upload…"
-                deadline = now + 120000
+                deadline = now + updateTransferTimeoutMs
                 send([cmd.updateBegin])
                 return
             }
             var monitoring = phase === "waiting" || phase === "ready"
-            if (monitoring && updateState === 4) {
+            if (monitoring && updateState === updateStateCode.done) {
                 var expectedVersion = watchingExisting ? confirmedVersion : version
-                if (confirmedVersion > 0 && confirmedVersion === expectedVersion && pagesSent === 112) {
+                if (confirmedVersion > 0 && confirmedVersion === expectedVersion && pagesSent === appPageCount) {
                     if (!watchingExisting) writeConfirmed = true
                     lastCommit = formatVersion(confirmedVersion)
                     watchingExisting = false
@@ -869,25 +929,25 @@ Rectangle {
                     watchingExisting = false
                     finish("The LCM reported an incomplete installation or a different version.", true)
                 }
-            } else if (monitoring && updateState === 3) {
+            } else if (monitoring && updateState === updateStateCode.sending) {
                 phase = "waiting"
                 restartsLeft = 0
                 confirmClear = false
-                message = "Installing firmware (" + pagesSent + " / 112). Keep power on."
-            } else if (monitoring && updateState === 5) {
+                message = "Installing firmware (" + pagesSent + " / " + appPageCount + "). Keep power on."
+            } else if (monitoring && updateState === updateStateCode.error) {
                 watchingExisting = false
                 finish("Update failed. Check the board before retrying.", true)
-            } else if (monitoring && (updateState === 0 || updateState === 1)) {
+            } else if (monitoring && (updateState === updateStateCode.idle || updateState === updateStateCode.loading)) {
                 watchingExisting = false
                 finish("Bridge reset before update completed. Retry.", true)
-            } else if (phase === "waiting" && updateState === 2) {
+            } else if (phase === "waiting" && updateState === updateStateCode.armed) {
                 if (now < retryAfter) return
                 if (pagesSent === 0 && restartsLeft > 0) {
                     --restartsLeft
                     requestRestart()
                 } else {
                     phase = "ready"
-                    deadline = now + 120000
+                    deadline = now + updateTransferTimeoutMs
                     message = "LCM hasn’t restarted. Park the board, release both footpads and retry, or hold the power button for four seconds at startup."
                 }
             }
@@ -900,22 +960,23 @@ Rectangle {
                 finishSettings("Unexpected settings reply.", true)
                 return
             }
-            if (b[1] !== 0) {
-                if ((settingsInFlightKind === "preview" || settingsInFlightKind === "clear") && b[1] === 5) {
+            if (b[1] !== settingsReplyCode.queued) {
+                if ((settingsInFlightKind === "preview" || settingsInFlightKind === "clear")
+                        && b[1] === settingsReplyCode.invalidValue) {
                     settingsPreviewUnsupported = true
                     settingsPreviewActive = false
                     finishPreview(true)
                     return
                 }
                 var err = "Settings unavailable."
-                if (b[1] === 1) err = "Wait for the firmware update to finish."
-                else if (b[1] === 2) err = "Another settings request is in flight."
-                else if (b[1] === 3) err = "UART is unavailable."
-                else if (b[1] === 4) {
+                if (b[1] === settingsReplyCode.busyUpdate) err = "Wait for the firmware update to finish."
+                else if (b[1] === settingsReplyCode.busyRequest) err = "Another settings request is in flight."
+                else if (b[1] === settingsReplyCode.uartUnavailable) err = "UART is unavailable."
+                else if (b[1] === settingsReplyCode.notRead) {
                     settingsLoaded = false
                     err = "Read the board before changing settings."
                 }
-                else if (b[1] === 5) err = "Invalid setting value."
+                else if (b[1] === settingsReplyCode.invalidValue) err = "Invalid setting value."
                 resetPreviewState()
                 finishSettings(err, true)
                 return
@@ -936,30 +997,33 @@ Rectangle {
                 resetPreviewState()
                 finishSettings(msg, true)
             }
-            if (b.length !== 14 || b[1] > 5 || b[5] > 8 || b[8] > 3 || b[9] > 100 || b[10] > 24 || b[11] > 24 || b[12] < 70 || b[12] > 95) {
+            if (b.length !== settingsPollReplyLength || b[1] > settingsPollPhaseCode.unsupported
+                    || b[5] > settingsStatusCode.saveFailed || b[8] >= headlightPresetCount
+                    || b[9] > maxBrightnessPercent || b[10] >= effectCount || b[11] >= effectCount
+                    || b[12] < minimumDutyPercent || b[12] > maximumDutyPercent) {
                 failPoll("Unexpected settings status.", true)
                 return
             }
             if (settingsPhase !== "polling") return
             if (b[2] !== settingsSeq || b[3] !== settingsOp) return
             var sPhase = b[1]
-            if (sPhase === 1 || sPhase === 2) {
+            if (sPhase === settingsPollPhaseCode.queued || sPhase === settingsPollPhaseCode.waitingReply) {
                 nextPoll = now + fastPollIntervalMs
                 return
             }
-            if (sPhase === 5) {
+            if (sPhase === settingsPollPhaseCode.unsupported) {
                 settingsUnsupported = true
                 settingsTimedOut = false
                 failPoll("This LCM app can’t change settings remotely. Update to LCM v0.0.2 or later.", true)
                 return
             }
-            if (sPhase === 4) {
+            if (sPhase === settingsPollPhaseCode.timeout) {
                 settingsTimedOut = true
                 failPoll("No settings reply from the LCM. Check the connection and retry.", true)
                 return
             }
-            if (sPhase === 3) {
-                if (b[4] !== 1) {
+            if (sPhase === settingsPollPhaseCode.done) {
+                if (b[4] !== embeddedInfoCode.available) {
                     failPoll("No settings returned. Read the board again.", true)
                     return
                 }
@@ -987,7 +1051,7 @@ Rectangle {
                 if (settingsStatus !== 0) {
                     resetPreviewState()
                     finishSettings(settingsStatusError(settingsStatus), true)
-                } else if (b[3] === 0) {
+                } else if (b[3] === settingsStatusCode.ok) {
                     finishSettings(settingsGuardReason(), false)
                 } else if (settingsPrefsSaved) {
                     finishSettings("Saved", false)
@@ -1003,18 +1067,18 @@ Rectangle {
             if (phase !== "armEmbedded") {
                 if (b.length !== 6) return
                 embeddedChecked = true
-                embeddedVersion = b[1] === 1 ? u32(b, 2) : 0
+                embeddedVersion = b[1] === embeddedInfoCode.available ? u32(b, 2) : 0
                 if (embeddedVersion > 0 && !image && !fileError && !busy) {
                     selectBundle()
                 }
                 nextPoll = 0
                 return
             }
-            if (b.length === 2 && b[1] === 0) {
+            if (b.length === 2 && b[1] === embeddedReplyCode.armed) {
                 startTransfer(now)
                 return
             }
-            if (b.length === 2 && b[1] === 1) {
+            if (b.length === 2 && b[1] === embeddedReplyCode.alreadyActive) {
                 bridgeTxState = 2
                 confirmClear = false
                 finish("Another update is already active on the bridge. Watch it finish or discard it.", true)
@@ -1025,7 +1089,7 @@ Rectangle {
         }
         var expected = b[0] === cmd.updatePage ? page : 0
         if (b.length !== 2 || b[1] !== expected) {
-            if (b[0] === cmd.updateBegin && b[1] === 1) {
+            if (b[0] === cmd.updateBegin && b[1] === updateBeginReplyCode.rejected) {
                 bridgeTxState = 2
                 confirmClear = false
                 finish("Another update is already active on the bridge. Watch it finish or discard it.", true)
@@ -1042,7 +1106,7 @@ Rectangle {
         }
         if (b[0] === cmd.updatePage) {
             ++page
-            if (page % 9 === 0) message = "Uploading page " + page + " / 112"
+            if (page % uploadProgressPageInterval === 0) message = "Uploading page " + page + " / " + appPageCount
             sendPage()
             return
         }
@@ -1052,7 +1116,7 @@ Rectangle {
         }
         if (b[0] === cmd.enterRecovery) {
             phase = "waiting"
-            retryAfter = now + 1500
+                retryAfter = now + updateRestartBackoffMs
             message = "Waiting for the LCM to restart…"
             nextPoll = now + resumePollIntervalMs
             return
@@ -1105,7 +1169,7 @@ Rectangle {
         if (root.busy) wait = Math.min(wait, Math.max(0, root.deadline - now))
         if (root.settingsBusy) wait = Math.min(wait, Math.max(0, root.settingsDeadline - now))
         if (!root.pending && root.live && root.lastApp > 0)
-            wait = Math.min(wait, Math.max(0, root.lastApp + 1500 - now))
+            wait = Math.min(wait, Math.max(0, root.lastApp + root.liveFrameMaxAgeMs - now))
         if (!root.pending && !root.lcmSeen && root.bridgeReady && root.listeningSince > 0
                 && !root.showInstallHint && root.listeningSince + root.installHintDelayMs > now)
             wait = Math.min(wait, root.listeningSince + root.installHintDelayMs - now)
@@ -2151,7 +2215,7 @@ Rectangle {
     readonly property color peach: "#ffad7e"
     readonly property color good: dark ? "#75e5c1" : "#087353"
     readonly property color warning: dark ? "#ffb08c" : "#a33411"
-    readonly property bool transferring: phase === "upload" || (phase === "waiting" && updateState === 3)
+    readonly property bool transferring: phase === "upload" || (phase === "waiting" && updateState === updateStateCode.sending)
     readonly property int progressPages: phase === "upload" ? page : pagesSent
     readonly property int margin: width < 360 ? 16 : 20
 
@@ -2730,9 +2794,9 @@ Rectangle {
                     root.height - controls.implicitHeight - root.gap))
                 visible: root.height - controls.implicitHeight >= 72
                 active: root.transferring
-                progress: root.progressPages / 112
+                progress: root.progressPages / root.appPageCount
                 completed: root.writeConfirmed
-                           || (!root.failed && root.updateState === 4 && root.pagesSent === 112)
+                           || (!root.failed && root.updateState === root.updateStateCode.done && root.pagesSent === root.appPageCount)
                 holding: root.busy && root.phase !== "ready"
                 aborted: root.failed || !root.connected || root.phase === "ready"
                 Copy {
@@ -2831,7 +2895,7 @@ Rectangle {
                     id: progress
                     visible: !root.demoMode && root.transferring
                     spacing: 10
-                    readonly property real fraction: Math.min(1, root.progressPages / 112)
+                    readonly property real fraction: Math.min(1, root.progressPages / root.appPageCount)
                     Rectangle {
                         Layout.fillWidth: true
                         height: 6; radius: 3
@@ -2844,7 +2908,7 @@ Rectangle {
                     }
                     Copy {
                         font.weight: Font.DemiBold
-                        text: root.progressPages + " / 112"
+                        text: root.progressPages + " / " + root.appPageCount
                     }
                 }
                 RowLayout {

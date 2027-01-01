@@ -6,10 +6,10 @@ use crate::firmware::audit::{self, Policy};
 use anyhow::{Context, Result, ensure};
 use hk32f030m::{INITIAL_MSP, SHIM_VECTORS_LEN};
 use lcm_protocol::update::{
-    APP_BASE, APP_BODY_SIZE, APP_CODE_OFFSET, APP_MARKER, APP_SLOT_SIZE, BL_BASE, BL_MIN_LEN,
-    BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC, BOOTLOADER_SIZE, ImageVersion, SHIM_BASE,
-    SHIM_MARKER, SHIM_SIZE, SLOT_B_BASE, is_slot_b_header, seal_bl_image, verify_app,
-    verify_bl_slot,
+    APP_BASE, APP_BODY_SIZE, APP_CODE_OFFSET, APP_MARKER, APP_SLOT_SIZE, BL_BASE,
+    BL_BODY_LEN_OFFSET, BL_MIN_LEN, BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC, BOOTLOADER_SIZE,
+    ImageVersion, MIN_APP_LEN, SHIM_BASE, SHIM_MARKER, SHIM_SIZE, SHIM_SIZE_U32, SLOT_B_BASE,
+    is_slot_b_header, seal_bl_image, verify_app, verify_bl_slot,
 };
 
 /// Byte length of the loader/app identity marker.
@@ -18,9 +18,9 @@ pub const MARKER_LEN: usize = APP_MARKER.len();
 pub const CODE_OFFSET: usize = APP_CODE_OFFSET;
 const SHIM_CODE_OFFSET: usize = SHIM_VECTORS_LEN + MARKER_LEN;
 const MIN_SHIM_LEN: usize = SHIM_CODE_OFFSET + 2;
-const MIN_APP_LEN: usize = CODE_OFFSET + 2;
-const BL_OFFSET: usize = 0x100;
-const _: () = assert!(BL_BASE == FLASH_BASE + 0x100);
+const BL_OFFSET: usize = SHIM_SIZE;
+const SHIM_VECTOR_TARGET_MIN_OFFSET: u32 = 24;
+const _: () = assert!(BL_BASE == FLASH_BASE + SHIM_SIZE_U32);
 
 fn validate_role_vectors(
     raw: &[u8],
@@ -43,7 +43,7 @@ fn validate_role_vectors(
         msp == INITIAL_MSP,
         "invalid {label} initial MSP {msp:#010x}, expected {INITIAL_MSP:#010x}"
     );
-    let code_start = base + 24;
+    let code_start = base + SHIM_VECTOR_TARGET_MIN_OFFSET;
     let code_end = base + u32::try_from(raw.len() - 2).context("validated shim length overflow")?;
     for (idx, chunk) in raw[4..SHIM_VECTORS_LEN]
         .as_chunks::<4>()
@@ -181,7 +181,7 @@ pub fn validate_bundle(bytes: &[u8]) -> Result<ImageVersion> {
     let bl_off = BL_OFFSET;
     let bl_region = &bytes[bl_off..BOOTLOADER_SIZE];
     let declared_len = bl_region
-        .get(8..10)
+        .get(BL_BODY_LEN_OFFSET..BL_BODY_LEN_OFFSET + 2)
         .and_then(|s| <[u8; 2]>::try_from(s).ok())
         .map(|b| usize::from(u16::from_le_bytes(b)))
         .filter(|&len| (BL_MIN_LEN..=BL_SIZE).contains(&len))

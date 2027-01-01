@@ -74,6 +74,18 @@ pub const DONE_PAGE_INDEX: u8 = 0xff;
 pub const MIN_APP_LEN: usize = APP_MARKER_LEN + 2;
 /// Byte length of the vector-less application marker (`b"PVAPP004"`).
 pub const APP_MARKER_LEN: usize = 8;
+/// Offset of the application base address in manifest fields.
+pub const MANIFEST_APP_BASE_OFFSET: usize = 8;
+/// Offset of the release image version in manifest fields.
+pub const MANIFEST_VERSION_OFFSET: usize = 12;
+/// Offset of the application body size in manifest fields.
+pub const MANIFEST_BODY_SIZE_OFFSET: usize = 16;
+/// Offset of the application entry point in manifest fields.
+pub const MANIFEST_ENTRY_PC_OFFSET: usize = 20;
+/// Number of bytes in the fixed manifest fields block.
+pub const MANIFEST_FIELDS_LEN: usize = 24;
+/// Offset of the manifest CRC-16 at the end of its flash page.
+pub const MANIFEST_CRC_OFFSET: usize = PAGE_SIZE - 2;
 /// Byte offset where executable Thumb code begins inside a `PVAPP004` app body.
 pub const APP_CODE_OFFSET: usize = APP_MARKER_LEN;
 /// Immutable Stage-0 micro-shim identity marker placed immediately after its vector table.
@@ -101,8 +113,8 @@ pub const ENTER_OTA_FRAME: [u8; 10] = {
     f
 };
 
-pub(super) const FIELDS_LEN: usize = 24;
-pub(super) const CRC_OFFSET: usize = PAGE_SIZE - 2;
+pub(super) const FIELDS_LEN: usize = MANIFEST_FIELDS_LEN;
+pub(super) const CRC_OFFSET: usize = MANIFEST_CRC_OFFSET;
 pub(super) const DATA_OFFSET: usize = 13;
 pub(super) const APP_CODE_OFFSET_U32: u32 = 8;
 pub(super) const MIN_APP_LEN_U32: u32 = APP_CODE_OFFSET_U32 + 2;

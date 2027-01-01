@@ -254,13 +254,27 @@ mod effect_tests {
     use super::Effect;
 
     #[test]
-    fn hue_preview_mask_matches_effect_definitions() {
+    fn hue_preview_mask_matches_rendered_hue_response() {
         for id in 0..Effect::COUNT {
             let effect = Effect::from_wire_id(id).expect("all effect IDs are defined");
+            let mut first_animator = super::Animator::new();
+            let mut second_animator = super::Animator::new();
+            let mut first_pixels = [[0; 3]; super::BAR_PIXELS];
+            let mut second_pixels = [[0; 3]; super::BAR_PIXELS];
+            let hue_changes_output = (0..64).any(|_| {
+                first_animator.render_effect(effect, 17, 200, &mut first_pixels);
+                second_animator.render_effect(effect, 173, 200, &mut second_pixels);
+                first_pixels != second_pixels
+            });
+            assert_eq!(
+                hue_changes_output,
+                effect.accepts_hue_preview(),
+                "hue preview classification differs from rendered output for {effect:?}"
+            );
             assert_eq!(
                 Effect::HUE_PREVIEW_MASK & (1u32 << id) != 0,
-                effect.accepts_hue_preview(),
-                "hue preview mask differs for {effect:?}"
+                hue_changes_output,
+                "hue preview mask differs from rendered output for {effect:?}"
             );
         }
     }

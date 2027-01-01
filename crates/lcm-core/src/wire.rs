@@ -24,6 +24,8 @@ pub const UNIVERSAL_LCM_POLL_FRAME: [u8; 20] = encode_lcm_poll_frame::<20>(b"FWL
 /// Advertise support for the version-one ten-pixel RGB relay during discovery.
 pub const RGB_LCM_POLL_FRAME: [u8; 25] = encode_lcm_poll_frame::<25>(b"FWLCM_0_1_0+RGB1\0");
 const REFLOAT_LCM_POLL_FRAME: [u8; 8] = encode_lcm_poll_frame::<8>(b"");
+const REFLOAT_TELEMETRY_COMMAND: u8 = 101;
+const REFLOAT_TELEMETRY_PAYLOAD_LEN: u8 = 24;
 
 /// ALCM compact `COMM_GET_VALUES_SETUP_SELECTIVE` bitmask (20-byte reply):
 /// `curr_in` (3), `duty_now` (4), `rpm` (5), `v_in` (7), `battery_level` (8),
@@ -382,7 +384,13 @@ pub fn decode_rgb_relay(body: &[u8]) -> Option<(u8, &[u8; 30])> {
 }
 
 fn decode_refloat_into(body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
-    let [COMM_CUSTOM_APP_DATA, 101, 24, rest @ ..] = body else {
+    let [
+        COMM_CUSTOM_APP_DATA,
+        REFLOAT_TELEMETRY_COMMAND,
+        REFLOAT_TELEMETRY_PAYLOAD_LEN,
+        rest @ ..,
+    ] = body
+    else {
         return ReceiveStatus::Error;
     };
     if rest.is_empty() {
