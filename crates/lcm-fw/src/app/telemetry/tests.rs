@@ -12,7 +12,10 @@ use refloat_protocol::{
 };
 use vesc_protocol::comm::COMM_GET_VALUES;
 
-use super::{AdcState, TELEMETRY_STALE_MISSES, TelemetryTracker, is_disabled_refloat};
+use super::{
+    AdcState, ControlAccess, TELEMETRY_STALE_MISSES, TelemetryTracker,
+    is_disabled_refloat,
+};
 use crate::power::ShutdownEvidence;
 
 #[derive(Clone, Copy)]
@@ -216,12 +219,17 @@ proptest! {
     #[test]
     fn fresh_input_bit_packing_round_trips(
         pads in arb_footpad(),
-        stationary in any::<bool>(),
-        control_ok in any::<bool>(),
+        access in prop_oneof![
+            Just(ControlAccess::Denied),
+            Just(ControlAccess::ControlsOnly),
+            Just(ControlAccess::ControlsAndMenu),
+        ],
         locked in any::<bool>(),
         fault in any::<bool>(),
     ) {
-        let fi = super::FreshInput::new(pads, stationary, control_ok, locked, fault);
+        let fi = super::FreshInput::new(pads, access, locked, fault);
+        let stationary = access == ControlAccess::ControlsAndMenu;
+        let control_ok = access != ControlAccess::Denied;
         prop_assert_eq!(fi.pads(), pads);
         prop_assert_eq!(fi.allows_parked_actions(), stationary && pads.is_clear());
         prop_assert_eq!(fi.control_pads(), control_ok.then_some(pads));
@@ -496,6 +504,46 @@ proptest! {
         }
     }
 
+}
+
+#[test]
+fn missed_poll_holds_the_display_without_replaying_the_observer() {
+    let mut tracker = TelemetryTracker::new();
+    enter_vesc_fallback(&mut tracker);
+    let _ = tracker.request(false);
+    let reply = vesc_values_payload(0, 0, 0);
+    let accepted = tracker.ingest(Some(&reply), FootpadState::None, |sample, _| {
+        sample.decivolts.get()
+    });
+    assert_eq!(accepted.observation, Some(600));
+    let display = tracker.current();
+
+    let _ = tracker.request(false);
+    let missed = tracker.ingest(None, FootpadState::None, |_, _| panic!("stale sample"));
+    assert!(missed.observation.is_none());
+    assert_eq!(tracker.current(), display);
+    assert!(!tracker.allows_enter_ota());
+}
+
+#[test]
+fn vesc_controls_require_zero_erpm_even_within_the_shutdown_window() {
+    for (erpm, centiamps, controls, evidence) in [
+        (0, -100, true, ShutdownEvidence::Missing),
+        (0, 100, true, ShutdownEvidence::Missing),
+        (1, 0, false, ShutdownEvidence::Missing),
+        (-100, 0, false, ShutdownEvidence::Missing),
+        (0, -101, false, ShutdownEvidence::Unsafe),
+        (0, 101, false, ShutdownEvidence::Unsafe),
+        (101, 0, false, ShutdownEvidence::Unsafe),
+    ] {
+        let mut tracker = TelemetryTracker::new();
+        enter_vesc_fallback(&mut tracker);
+        let _ = tracker.request(false);
+        let reply = vesc_values_payload(0, erpm, centiamps);
+        assert_eq!(tracker.observe_poll(Some(&reply)), evidence);
+        assert_eq!(tracker.allows_enter_ota(), controls);
+        assert!(!tracker.fresh_input().allows_parked_actions());
+    }
 }
 
 #[test]

@@ -204,11 +204,23 @@ impl Lighting {
     /// and any VESC `battery_level` carried by fallback telemetry.
     #[inline(never)]
     pub(super) fn observe_sample(&mut self, t: &Telemetry, vesc_battery_pct: Option<Percent>) {
+        #[cfg(feature = "mercury")]
+        if !matches!(t.motion, lcm_core::Motion::Riding { .. }) {
+            self.mercury.clear();
+        }
         self.brightness.observe_remote(t.brightness());
         let _ = self.display.headlight_dir(t);
         if let Some(pct) = vesc_battery_pct {
             self.observe_battery(pct);
         }
+    }
+
+    #[cfg(any(feature = "mercury", feature = "pixel-stream"))]
+    pub(super) fn telemetry_lost(&mut self) {
+        #[cfg(feature = "mercury")]
+        self.mercury.clear();
+        #[cfg(feature = "pixel-stream")]
+        self.stream.clear();
     }
 
     /// Advance headlight 4-factor fader (call at 20 ms cadence or per step).

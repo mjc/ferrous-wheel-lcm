@@ -489,30 +489,26 @@ impl App {
                 None
             }
             PollKind::Telemetry | PollKind::SettingsReply => {
-                let mut charger_rise = false;
-                let ev = self
+                let poll = self
                     .telemetry
                     .ingest(payload, self.adc.footpads, |sample, battery| {
                         self.lighting.observe_sample(sample, battery);
-                        charger_rise = self
-                            .voltage_watch
-                            .observe(sample.decivolts.get(), self.idle.mode() >= IdleMode::Dozing);
+                        #[cfg(feature = "pixel-stream")]
+                        self.lighting.stream.observe(payload);
+                        self.voltage_watch
+                            .observe(sample.decivolts.get(), self.idle.mode() >= IdleMode::Dozing)
                     });
-                #[cfg(feature = "mercury")]
-                if !self.telemetry.is_riding() {
-                    self.lighting.mercury.clear();
+                #[cfg(any(feature = "mercury", feature = "pixel-stream"))]
+                if poll.observation.is_none() {
+                    self.lighting.telemetry_lost();
                 }
-                #[cfg(feature = "pixel-stream")]
-                self.lighting
-                    .stream
-                    .observe(payload.filter(|_| self.telemetry.is_fresh()));
-                if self.shutdown.update(pressed, ev) {
+                if self.shutdown.update(pressed, poll.evidence) {
                     return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
                 }
-                if charger_rise {
+                if poll.observation == Some(true) {
                     self.idle.reset_dozing();
                 }
-                Some(ev)
+                Some(poll.evidence)
             }
         };
         if evidence.is_none() {
