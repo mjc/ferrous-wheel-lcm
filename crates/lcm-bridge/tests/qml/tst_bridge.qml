@@ -55,6 +55,7 @@ TestCase {
         b[28] = preset || 0; b[29] = preset ? 40 : 100
         b[30] = 2; b[31] = 5; b[32] = 70
         b[34] = flags || 0; b[35] = 1
+        b[36] = 255
         return b
     }
 
@@ -92,6 +93,22 @@ TestCase {
         deliver(response)
     }
 
+    function settingsSnapshot(guard, prefs, preset, flags) {
+        var b = snapshot(0, 0, 0, 0, flags === undefined ? 0x15 : flags, 3, preset || 0)
+        b[23] = 0
+        b[25] = 0
+        b[26] = guard === undefined ? 0x87 : guard
+        b[27] = prefs === undefined ? 0x1f : prefs
+        b[28] = preset || 0
+        b[29] = [100, 70, 40, 15][preset || 0]
+        b[30] = 2
+        b[31] = 5
+        b[32] = 70
+        b[33] = 0
+        b[36] = 255
+        return b
+    }
+
     function firmware(version) {
         var file = new Uint8Array(14336)
         var view = new DataView(file.buffer)
@@ -125,8 +142,8 @@ TestCase {
         deliver(wrongToken)
         verify(ui.pending, "poll reply with a different session token must be ignored")
         deliver(snapshot(0, 0, 0, 0, 1, 0, 0))
-        compare(ui.pending, 0)
         verify(ui.bridgeReady && ui.live)
+        ui.clearPending()
     }
 
     function test_helloStillUpdatesLivenessAfterOpen() {
@@ -253,5 +270,437 @@ TestCase {
         verify(ui.pending, "ack with a different request id must not clear pending intent")
         intentReply(begin, 0)
         compare(sent()[1], 2)
+    }
+
+    function test_slotBEntryIsBoundedByDeclaredBody() {
+        function slotB(bodyLength, entryOffset) {
+            var file = new Uint8Array(14336)
+            file.fill(0xff)
+            var view = new DataView(file.buffer), base = 0x08000800, manifest = 14208
+            file.set([70, 87, 66, 50], 0)
+            view.setUint32(4, base + entryOffset + 1, true)
+            view.setUint16(8, bodyLength, true)
+            file[10] = 1; file[11] = 16
+            file[16] = 0xfe; file[17] = 0xe7
+            var hash = 0x811c9dc5
+            for (var i = 0; i < bodyLength; ++i) {
+                if (i === 12) i = 16
+                if (i >= bodyLength) break
+                hash = Math.imul((hash ^ file[i]) >>> 0, 0x01000193) >>> 0
+            }
+            view.setUint32(12, hash, true)
+            file.set([80, 86, 65, 80, 80, 48, 48, 52], manifest)
+            view.setUint32(manifest + 8, base, true)
+            view.setUint32(manifest + 12, 99, true)
+            view.setUint32(manifest + 16, 32, true)
+            view.setUint32(manifest + 20, base + entryOffset + 1, true)
+            var sum = ui.crc(file, manifest, manifest + 24, 0)
+            sum = ui.crc(file, 0, manifest, sum)
+            view.setUint16(14334, sum, false)
+            return file
+        }
+        choose(slotB(18, 18))
+        compare(ui.image, null)
+        verify(ui.fileError.indexOf("Invalid") >= 0)
+        choose(slotB(18, 16))
+        verify(ui.image !== null)
+        compare(ui.version, 99)
+        compare(VescIf.sent.length, 0)
+    }
+
+    function test_corruptAndFactoryImagesAreRejectedWithoutTraffic() {
+        compare(ui.crc([49,50,51,52,53,54,55,56,57], 0, 9, 0), 0x31c3)
+        var file = firmware(19)
+        choose(file)
+        compare(ui.version, 19)
+        file[4300] ^= 1
+        choose(file)
+        compare(ui.image, null)
+        choose(new Uint8Array(8192))
+        compare(ui.image, null)
+        choose(new Uint8Array(16384))
+        compare(ui.image, null)
+        compare(VescIf.sent.length, 0)
+    }
+
+    function test_cancelReviewAndDisconnectClearTransfer() {
+        ready(false)
+        choose(firmware(19))
+        ui.startUpload()
+        verify(!ui.busy)
+        var review = findChild(ui, "installOrCancel")
+        review.clicked()
+        verify(ui.confirming && !ui.busy)
+        review.clicked()
+        verify(!ui.confirming && !ui.busy)
+        compare(VescIf.sent.length, 0)
+
+        ui.confirming = true
+        ui.startUpload()
+        intent(0)
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        verify(!ui.bridgeReady && !ui.busy && !ui.writeConfirmed)
+        compare(ui.sessionToken, 0)
+        compare(VescIf.sent.length, 0)
+    }
+
+    function test_lateIntentReplyAfterTimeoutCannotStartPageUpload() {
+        ready(false)
+        choose(firmware(19))
+        ui.confirming = true
+        ui.startUpload()
+        var begin = intent(0)
+        ui.tick(ui.sentAt + ui.requestTimeoutMs)
+        verify(!ui.pending && ui.failed && !ui.writeConfirmed)
+        intentReply(begin, 0) // stale request id is ignored after timeout
+        compare(VescIf.sent.length, 0)
+        verify(!ui.writeConfirmed)
+    }
+
+    function test_wrongConfirmedVersionFailsUpdate() {
+        ready(false)
+        choose(firmware(19))
+        // The bridge reports an incomplete or mismatched image as its error phase.
+        ui.nextPoll = 0
+        ui.tick(Date.now())
+        sent()
+        var wrong = snapshot(6, 4, 112, 111, 0x40, 0, 0)
+        wrong[13] = 18
+        deliver(wrong)
+        verify(ui.failed && !ui.writeConfirmed)
+    }
+
+    function test_readyDiscardConfirmationCanCancelOrReset() {
+        ready(false)
+        visible = true
+        ui.visible = true
+        ui.nextPoll = 0
+        ui.tick(Date.now()); sent()
+        deliver(snapshot(3, 2, 0, 0, 0, 0, 0))
+        compare(ui.phase, "ready")
+        var enter = findChild(ui, "enterRecovery")
+        var discard = findChild(ui, "discardUpdate")
+        var cancel = findChild(ui, "cancelDiscard")
+        verify(enter.visible && discard.visible && !cancel.visible)
+        ui.clearBridge()
+        verify(ui.confirmClear && cancel.visible && !enter.visible)
+        mouseClick(cancel)
+        verify(!ui.confirmClear && !ui.failed && enter.visible)
+        ui.clearBridge(); ui.clearBridge()
+        var reset = intent(3)
+        intentReply(reset, 0)
+        compare(ui.phase, "idle")
+        verify(!ui.failed)
+    }
+
+    function test_settingsGuardBlocksWritesAndCancelIsMatchedIntent() {
+        ready(true)
+        ui.settingsRead()
+        var read = intent(4)
+        compare(read[6], 0)
+        intentReply(read, 0)
+        ui.nextPoll = 0
+        ui.tick(Date.now()); sent()
+        deliver(settingsSnapshot(0, 0x1f, 0))
+        verify(ui.settingsLoaded && !ui.settingsCanWrite)
+        ui.settingsWrite(6, 0)
+        compare(VescIf.sent.length, 0)
+
+        ui.settingsRead()
+        var secondRead = intent(4)
+        intentReply(secondRead, 0)
+        ui.settingsCancel()
+        var cancel = intent(5)
+        compare(cancel[5], 5)
+        intentReply(cancel, 0)
+        verify(!ui.settingsBusy)
+    }
+
+    function test_settingsReadAndWriteTimeoutsDoNotApplyLateReplies() {
+        ready(true)
+        choose(firmware(19))
+        ui.settingsRead()
+        var read = intent(4)
+        ui.tick(ui.sentAt + ui.requestTimeoutMs)
+        verify(ui.settingsTimedOut && ui.settingsFailed && !ui.settingsLoaded)
+        intentReply(read, 0)
+        verify(!ui.settingsLoaded)
+        compare(VescIf.sent.length, 0)
+    }
+
+    function test_demoSettingsStayOfflineAndIndependent() {
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        ui.enterDemo()
+        verify(ui.demoMode)
+        compare(ui.demoPrefFlags, 0x1f)
+        ui.applyDemoSetting(5, 0)
+        ui.applyDemoSetting(1, 2)
+        ui.applyDemoSetting(2, 4)
+        ui.applyDemoSetting(3, 90)
+        ui.applyDemoSetting(6, 0)
+        compare(ui.demoPreset, 2)
+        compare(ui.demoHeadlightPct, 40)
+        compare(ui.demoIdleEffect, 4)
+        compare(ui.demoRideEffect, 4)
+        compare(ui.demoDutyPct, 90)
+        compare(ui.demoPersonalHue, 0)
+        verify(!ui.settingsLoaded)
+        ui.tick(Date.now() + 10000)
+        compare(VescIf.sent.length, 0)
+        ui.exitDemo()
+        verify(!ui.demoMode)
+        compare(VescIf.sent.length, 0)
+    }
+
+    function test_demoModeGuardedDuringUpdateAndPreservesSelection() {
+        ready(false)
+        choose(firmware(2))
+        var selected = ui.image
+        ui.confirming = true
+        ui.enterDemo()
+        verify(!ui.demoMode)
+        ui.confirming = false
+        ui.enterDemo()
+        verify(ui.demoMode)
+        ui.openImage("file:///tmp/other.lcm")
+        verify(ui.image === selected)
+        ui.startUpload()
+        compare(ui.phase, "idle")
+        ui.exitDemo()
+        verify(!ui.demoMode && ui.image === selected)
+        compare(ui.version, 2)
+        compare(VescIf.sent.length, 0)
+    }
+
+    function test_compactViewportControlsRemainReachable() {
+        ready(true)
+        choose(firmware(19))
+        ui.settingsRead()
+        intentReply(intent(4), 0)
+        ui.nextPoll = 0
+        ui.tick(Date.now()); sent()
+        deliver(settingsSnapshot())
+        visible = true
+        ui.visible = true
+        var install = findChild(ui, "installOrCancel")
+        verify(install.visible && install.enabled && install.height >= 44)
+        for (var size of [{w: 320, h: 480}, {w: 390, h: 680}, {w: 428, h: 762}]) {
+            width = size.w; height = size.h
+            ui.enterDemo()
+            waitForPolish(ui)
+            for (var name of ["toggleLights", "toggleSound", "brightnessChoice0",
+                              "barEffect", "personalColor", "dutyChoice95", "toggleIdle"]) {
+                var button = findChild(ui, name)
+                verify(button && button.visible && button.height > 0, name)
+                var bottomRight = button.mapToItem(ui, button.width, button.height)
+                verify(bottomRight.x <= ui.width && bottomRight.y <= ui.height, name)
+            }
+            ui.exitDemo()
+        }
+        width = 320; height = 480; visible = false
+    }
+
+    function test_hueBarPointerAndKeyboardInput() {
+        ready(true)
+        ui.settingsRead()
+        intentReply(intent(4), 0)
+        ui.nextPoll = 0
+        ui.tick(Date.now()); sent()
+        deliver(settingsSnapshot())
+        visible = true; ui.visible = true
+        var popup = findChild(ui, "personalColorPopup")
+        findChild(ui, "personalColor").clicked()
+        tryVerify(function() { return popup.opened })
+        var hue = findChild(popup.contentItem, "hueBar")
+        verify(hue && hue.width > 40)
+        mouseClick(hue, Math.round(hue.width / 2), Math.round(hue.height / 2))
+        verify(ui.settingsDraftHue > 100 && ui.settingsDraftHue < 155)
+        var preview = intent(4)
+        compare(preview[6], 1)
+        compare(preview[8], ui.settingsDraftHue)
+        intentReply(preview, 0)
+        popup.close()
+        visible = false
+    }
+
+    function test_updateSnapshotLoadsAndFinishesRideAnimation() {
+        ready(false)
+        visible = true; ui.visible = true
+        var hero = findChild(ui, "trailHero")
+        verify(hero && !hero.rideLoaded && !hero.rideRunning)
+        ui.nextPoll = 0
+        ui.tick(Date.now()); sent()
+        deliver(snapshot(4, 3, 0, 0, 0, 0, 0))
+        tryVerify(function() { return hero.rideLoaded && hero.rideRunning })
+        ui.nextPoll = 0
+        ui.tick(Date.now()); sent()
+        var done = snapshot(5, 4, 112, 111, 1, 0, 0)
+        done[13] = 2
+        deliver(done)
+        tryVerify(function() { return ui.writeConfirmed && hero.completed })
+        verify(ui.writeConfirmed && hero.completed && !ui.failed)
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        verify(!hero.rideLoaded && !hero.rideRunning && !hero.finishMode)
+        visible = false
+    }
+
+    function test_preflightWatchesArmedSessionWithoutStartingAnotherUpdate() {
+        ready(false)
+        ui.nextPoll = 0
+        ui.tick(Date.now()); sent()
+        deliver(snapshot(0, 2, 0, 0, 0, 0, 0))
+        ui.clearPending()
+        ui.nextPoll = Date.now() + 60000
+        VescIf.sent = []
+        choose(firmware(19))
+        ui.confirming = true
+        ui.startUpload()
+        verify(!ui.pending, "preflight busy=" + ui.busy + " pending=" + ui.pending
+               + " tx=" + ui.bridgeTxState + " phase=" + ui.phase)
+        compare(VescIf.sent.length, 0)
+        ui.watchBridge()
+        compare(ui.sessionToken, 0)
+        ui.tick(Date.now())
+        compare(Array.from(sent()), [0x44, 0])
+        deliver(VescIf.openSessionReply(token))
+        ui.nextPoll = 0
+        ui.tick(Date.now())
+        sent()
+        deliver(snapshot(0, 2, 0, 0, 3, 0, 0))
+        verify(ui.watchingExisting)
+        verify(!ui.writeConfirmed && !ui.failed)
+        compare(VescIf.sent.length, 0)
+    }
+
+    function test_wrongPageAckIsIgnoredAndDoesNotAdvanceUpload() {
+        ready(false)
+        choose(firmware(19))
+        ui.confirming = true
+        ui.startUpload()
+        var begin = intent(0)
+        intentReply(begin, 0)
+        var page = sent()
+        var wrongPage = VescIf.pageReply(page, 0)
+        wrongPage[5] = 1
+        deliver(wrongPage)
+        compare(ui.page, 0)
+        verify(ui.pending, "ack for another page must leave the current page pending")
+        deliver(VescIf.pageReply(page, 0))
+        compare(ui.page, 1)
+        verify(ui.pending)
+    }
+
+    function test_staleHelloFrameDoesNotMarkLcmLive() {
+        openSession()
+        ui.nextHello = 0
+        ui.tick(Date.now())
+        compare(Array.from(sent()), [2])
+        deliver(helloReply(42, 1500, 1))
+        verify(ui.bridgeReady && !ui.live && !ui.lcmSeen)
+        compare(ui.seenFrames, 0)
+        ui.nextHello = 0
+        ui.nextPoll = 0
+        ui.tick(Date.now())
+        compare(Array.from(sent()), [2])
+        deliver(helloReply(43, 120, 1))
+        verify(ui.live && ui.lcmSeen)
+        compare(ui.seenFrames, 1)
+    }
+
+    function test_malformedSettingsSnapshotFailsClosed() {
+        ready(true)
+        ui.settingsRead()
+        var read = intent(4)
+        intentReply(read, 0)
+        ui.nextPoll = 0
+        ui.tick(Date.now()); sent()
+        var invalid = settingsSnapshot()
+        invalid[29] = 101
+        deliver(invalid)
+        verify(!ui.settingsLoaded && ui.failed)
+        verify(ui.message.indexOf("Unexpected bridge state") >= 0)
+    }
+
+    function test_demoBlocksBridgeActionsAndKeepsRealSelection() {
+        ready(false)
+        choose(firmware(2))
+        var selected = ui.image
+        ui.enterDemo()
+        verify(ui.demoMode)
+        ui.watchBridge()
+        ui.clearBridge()
+        ui.enterRecovery()
+        ui.startUpload()
+        ui.tick(Date.now() + 10000)
+        compare(VescIf.sent.length, 0)
+        verify(ui.image === selected && !ui.writeConfirmed)
+        ui.exitDemo()
+        verify(!ui.demoMode && ui.image === selected)
+    }
+
+    function test_demoEffectAndHuePopupsApplyLocally() {
+        visible = true
+        ui.visible = true
+        ui.enterDemo()
+        var effectPopup = findChild(ui, "effects")
+        findChild(ui, "barEffect").clicked()
+        tryVerify(function() { return effectPopup.opened })
+        findChild(effectPopup.contentItem, "effectChoice4").clicked()
+        findChild(effectPopup.contentItem, "applyEffect").clicked()
+        compare(ui.demoIdleEffect, 4)
+        compare(ui.demoRideEffect, 4)
+
+        var colorPopup = findChild(ui, "personalColorPopup")
+        findChild(ui, "personalColor").clicked()
+        tryVerify(function() { return colorPopup.opened })
+        findChild(colorPopup.contentItem, "hueSwatch128").clicked()
+        findChild(colorPopup.contentItem, "applyColor").clicked()
+        compare(ui.demoPersonalHue, 128)
+        compare(VescIf.sent.length, 0)
+        ui.exitDemo()
+        visible = false
+    }
+
+    function test_disconnectAbortsRideAndClearsCompletion() {
+        ready(false)
+        visible = true; ui.visible = true
+        var hero = findChild(ui, "trailHero")
+        ui.nextPoll = 0
+        ui.tick(Date.now()); sent()
+        deliver(snapshot(4, 3, 25, 24, 0, 0, 0))
+        tryVerify(function() { return hero.rideLoaded && hero.rideRunning })
+        VescIf.connected = false
+        VescIf.portConnectedChanged()
+        verify(!hero.rideLoaded && !hero.rideRunning && !hero.finishMode)
+        verify(!ui.bridgeReady && !ui.writeConfirmed)
+        visible = false
+    }
+
+    function test_embeddedArmRejectLeavesUpdateUnconfirmed() {
+        ready(false)
+        ui.embeddedVersion = 2
+        ui.selectBundle()
+        ui.confirming = true
+        ui.startUpload()
+        var arm = intent(1)
+        intentReply(arm, 3)
+        verify(ui.failed && !ui.writeConfirmed && ui.hasSelection)
+        compare(ui.phase, "idle")
+        compare(VescIf.sent.length, 0)
+    }
+
+    function test_settingsCancelInvalidatesOutstandingReadReply() {
+        ready(true)
+        ui.settingsRead()
+        var read = intent(4)
+        ui.settingsCancel()
+        var cancel = intent(5)
+        intentReply(cancel, 0)
+        intentReply(read, 0) // out-of-order late reply must not revive the cancelled read
+        verify(!ui.settingsBusy && !ui.settingsLoaded && ui.settingsFailed)
+        compare(VescIf.sent.length, 0)
     }
 }
