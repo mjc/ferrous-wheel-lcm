@@ -804,11 +804,10 @@ fn unicorn_protected_bootloader_update_safety() {
         assert_eq!(refused.flash, flash, "WRPR={wrpr:#x}");
     }
 
-    // The updater guard protects devices whose installed bootloader predates it.
-    // Page 4 differs from the embedded image, while the old Slot A remains valid.
+    // Keep the older Slot A executable while making it differ from the
+    // replacement. Even partial protection must prevent a header rewrite.
     let mut old_bl = bins.bootloader.clone();
-    old_bl[10] = 0;
-    old_bl[2 * PAGE_SIZE + 32] ^= 0x01;
+    old_bl[lcm_protocol::update::BL_VERSION_OFFSET] = 0;
     seal_bl_image(&mut old_bl, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).unwrap();
     let mut old_slot = [0xff; BL_SIZE];
     old_slot[..old_bl.len()].copy_from_slice(&old_bl);
