@@ -35,32 +35,33 @@ impl<'a> VerifiedReply<'a> {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum TransportError {
+    TransmitTimeout,
+    Exhausted,
+}
+
 /// Retry invalid frames within the caller's shared poll budget.
 #[inline(always)]
-pub(super) fn exchange<'a>(
+pub(super) fn exchange<T>(
     uart: &Uart1Ready,
     tick: &MillisecondTick,
-    frame: &'a mut RxFrame,
+    frame: &mut RxFrame,
     request: Request,
     remaining: &mut RepeatN<()>,
-) -> Option<VerifiedReply<'a>> {
+    mut accept: impl FnMut(VerifiedReply<'_>) -> Option<T>,
+) -> Result<T, TransportError> {
     let (page, version) = match request {
         Request::Manifest(version) => (RequestPage::MANIFEST, version.map_or(0, ImageVersion::get)),
         Request::Body(page, echoed_version) => (RequestPage::body(page), echoed_version),
     };
-    for () in remaining {
-        match drive_wire(uart, tick, frame, page, version) {
-            WireProgress::TransmitTimeout => return None,
-            WireProgress::NextFrame => continue,
-            WireProgress::PageReady
-                if matches!(request, Request::Body(..)) && frame.echoed_version() != version =>
-            {
-                continue;
-            }
-            WireProgress::PageReady => return Some(VerifiedReply(frame)),
-        }
-    }
-    None
+    remaining
+        .find_map(|()| match drive_wire(uart, tick, frame, page, version) {
+            WireProgress::TransmitTimeout => Some(Err(TransportError::TransmitTimeout)),
+            WireProgress::NextFrame => None,
+            WireProgress::PageReady => accept(VerifiedReply(frame)).map(Ok),
+        })
+        .unwrap_or(Err(TransportError::Exhausted))
 }
 
 /// Send up to three completion frames, with a gap after each successful send.

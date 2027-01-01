@@ -133,6 +133,7 @@ fn verify_manifest(manifest: &FlashPage, check: Check) -> Option<ParsedManifest>
     })
 }
 
+#[inline(always)]
 pub(super) fn verify(manifest: &FlashPage) -> Option<BootableApp> {
     let parsed = verify_manifest(manifest, Check::Full)?;
     Some(BootableApp {
