@@ -1,105 +1,75 @@
 # Ferrous Wheel
 
-Ferrous Wheel is experimental firmware. It runs the lights and power button on the HK32F030MF4P6 light control module (LCM). A single universal bootloader and `.lcm` app image support PintV, XRV, GTV, ADV, ADV2, Atom, and other VESC packs.
+Ferrous Wheel is open-source firmware for the Floatwheel light control module (LCM). That's the part of your V-kit that handles the lights, beeper and power button.
 
-| Component | Where it runs | What it does |
-| --- | --- | --- |
-| Bootloader | LCM | Checks the app at startup and accepts a replacement over UART. |
-| App | LCM | Drives the lights, reads the button, and manages idle shutdown. |
-| Update Bridge | ESC | Buffers an app in RAM and serves pages to the bootloader. |
+I like a lot of what [Surfdado](https://pev.dev/t/floatwheel-lcm-adv-gtv-xrv-pintv/1024) and [MrTheConductor](https://github.com/MrTheConductor/alcm/wiki) have done with their firmware. I wanted a bunch of those features on my own board too. I also wanted to be able to try a new idea without getting the Torx bits out every time.
 
-> [!CAUTION]
-> The Update Bridge replaces Refloat on the motor controller. Reinstall Refloat before riding. The first installation needs an ST-Link and a verified backup of the original LCM firmware. A failed write can leave the board unable to turn on.
+After the first install with an ST-Link, you can update the LCM over Bluetooth through VESC Tool.
 
-## Controls
+**Alpha firmware. Tested ONLY on PintV.**
 
-Park the board and step off both footpad zones.
+[Download v0.0.2-alpha for PintV (ZIP)](https://github.com/mjc/ferrous-wheel-lcm/releases/download/v0.0.2-alpha/Ferrous-Wheel-PintV-v0.0.2-alpha.zip) · [Installation and updates](#installation-and-updates) · [Release notes](https://github.com/mjc/ferrous-wheel-lcm/releases/tag/v0.0.2-alpha)
 
-| Power button | Action |
-| --- | --- |
-| **1 click** | Turn the headlights, taillights, and normal status display on or off. |
-| **2 clicks** | Mute or unmute button sounds and battery pips. Settings feedback and alarms stay audible. |
-| **3 clicks** | Open settings at headlight brightness. |
-| **Hold while parked** | Power off. Hold through the accelerating ticks until the final chirp. Release early to cancel. |
-| **Hold for 4 seconds at startup** | Enter bootloader recovery. Release when the small status LED lights. |
+## What I'm working on next
 
-Make two or three clicks in quick succession. The LCM waits 380 ms after a single or double click to see if another follows. The third click opens settings immediately.
+I'm working on light bar effects that react to ride telemetry. The bar already shows high-duty and battery warnings. I want to see what else those ten LEDs can tell us about what the board is doing.
 
-### Change a setting
+The whole LCM has 16 KB of flash. I wrote Ferrous Wheel from scratch in Rust, and even with the recovery bootloader, wireless updates and everything below, there's still room for more.
 
-**Click once to advance.** You can click again immediately or take your time. One cyan LED lights for a second to identify the setting, then the bar shows its current value. The number of beeps matches the LED position, so you can also navigate without a top bar.
+If you've ever thought “I wish the bar would show me \_\_\_ when \_\_\_,” [I'd like to hear it](https://github.com/mjc/ferrous-wheel-lcm/issues). Ideas for the lights, beeper or controls are welcome too. Tell me what you'd like your board to do. I'll worry about how to fit it.
 
-Tap the left or right footpad zone to change the value. You can make a change while the cyan LED is still on. The preview updates immediately.
+## What's in v0.0.2-alpha
 
-> [!CAUTION]
-> If you use single-zone start in Refloat, rest the board on its tail before pressing a footpad. The motor controller still sees those presses while you're changing settings.
+### Light bar
 
-| LED and beep count | Setting | Left zone | Right zone |
-| --- | --- | --- | --- |
-| **1** | Headlight brightness | Dimmer | Brighter |
-| **2** | Status bar effect | Previous effect | Next effect |
-| **3** | Duty alarm threshold | Lower | Higher |
-| **4** | Idle shutoff | Off | On |
+There are 17 options in the menu, including the battery gauge, solid colors, animations and off. You can preview an effect on the board in VESC Tool before you save it. Your personal color also applies to the footpad indicators and several of the animations.
 
-Brightness steps through 15%, 40%, 70%, and 100%. The duty alarm starts at 70% by default and can also start at 80%, 90%, or 95%. Hold one zone to scroll through the 21 bar effects.
+I've probably spent an unreasonable amount of time figuring out what you can do with ten LEDs. Four effects I added are **Temper**, **Interference**, **Eddy Current** and **Weld**. Try Weld if you want to see how close ten LEDs can get to a shower of sparks.
 
-Click once after idle shutoff to exit. You can also press both zones together or leave the controls alone for eight seconds. The menu closes if the board starts moving or loses stationary telemetry. Changes take effect immediately and save automatically.
-
-If the controller stops replying after a working connection, the bar warns you after five missed polls without sounding the buzzer. Motor faults still sound immediately.
-
-With sound enabled, the buzzer reports battery level in 1–4 pips at startup and when you turn off the lights. This also works on boards without a top bar, such as a stock XRV.
-
-## Build the firmware
-
-In this checkout's devenv, `cargo build -p lcm-fw` builds the universal bootloader and app as Cortex-M0 release ELFs.
-
-To create installable files, run
-
-```sh
-cargo vesc lcm build
-cargo vescpkg build -p lcm-bridge
-```
-
-The package includes the app you just built by default. Pass `--no-default-features` to build the bridge alone. The package build prints the path to `LCM-Update-Bridge-0.0.2.vescpkg`. `cargo vesc lcm build` builds and audits the universal bootloader and app under `$CARGO_TARGET_DIR/thumbv6m-none-eabi/release`.
-
-| File | Use |
-| --- | --- |
-| `lcm-app-v0.0.2.lcm` | Universal app update for the Update Bridge in VESC Tool |
-| `lcm-app.bin` | Raw app for `cargo vesc lcm update` |
-| `lcm-factory-v0.0.2.bin` | Full 16 KiB universal image for first installation over SWD |
-| `lcm-bootloader.bin` | Universal bootloader input for a factory image |
-
-## Settings in VESC Tool
-
-<p align="center">
-  <img src="docs/images/vesc-tool-main.png" alt="Ferrous Wheel screen in iOS VESC Tool showing LCM connected, Install v0.0.2, and the Settings card" width="280">
-  &nbsp;&nbsp;
-  <img src="docs/images/vesc-tool-bar-effects.png" alt="Bar effect picker overlay in iOS VESC Tool with Rainbow Bar selected" width="280">
+<p>
+  <img src="docs/images/vesc-tool-main.png" width="300" alt="Ferrous Wheel settings and update controls in VESC Tool">
+  <img src="docs/images/vesc-tool-bar-effects.png" width="300" alt="Light bar effect picker with Rainbow Bar selected">
 </p>
 
-Open **Ferrous Wheel** in VESC Tool. The Update Bridge reads settings automatically when the LCM connects. Remote settings require LCM v0.0.2 or later.
+### Duty alarm
 
-Park the board, release both footpad zones and exit the power-button menu. You can switch **Lights**, **Sound** and **Idle shutoff** on or off, or tap a percentage for **Brightness** or **Duty alarm**. Each tap saves the change. For **Bar effect**, choose an effect and tap **Apply effect**. For **Color**, pick a hue and tap **Apply color**.
+You can choose when the alarm starts. The default is 70% duty. The beeps come closer together as duty climbs and turn into a steady tone at 98%. Muting everyday sounds leaves the high-duty alarm on.
 
-Wait for **Saved**. Tap the refresh icon beside **Settings** to read the board again after a cancelled save or a lost connection. Reinstall Refloat before riding.
+### Battery beeps
 
-### Preview settings offline
+If you're running an animation instead of the battery gauge, you can still get a quick battery check. With sound enabled and a current battery reading from the VESC, switching the lights off gives you one beep for up to 25%, two for 26–50%, three for 51–75% or four for anything higher.
 
-Tap **Demo** to try the settings controls without connecting to a board. Changes stay local, send no commands, and aren't saved. Tap **Exit demo** to return to the live screen.
+## Changing settings on the board
 
-## Install an update with VESC Tool
+With the board parked, click the power button once to toggle the lights, twice to toggle sound or three times to open settings.
 
-1. With the board parked, install the Update Bridge package on the ESC. Open **Ferrous Wheel** in VESC Tool.
-2. Tap **Install v0.0.2** for the bundled app or **•••** to choose a different `.lcm` file. If the package has no bundled app, tap **Choose firmware**. Check the file and version, then confirm the installation.
-3. Keep the board parked and powered with both footpads clear. The bridge requests an LCM restart once the image is ready. If automatic recovery fails, tap **Restart LCM** or hold the power button for four seconds at startup and release it when the status LED lights.
-4. Wait for the LCM to confirm the version. Restore Refloat before riding.
+The menu starts at headlight brightness. Click once to move to the next setting. Use the left or right side of the front footpad to change the value.
 
-## Recovery
+| Setting | Choices |
+| --- | --- |
+| Headlight brightness | 15%, 40%, 70%, 100% |
+| Light bar | Hold either side to scroll through the effects |
+| Duty alarm | 70%, 80%, 90%, 95% |
+| Idle shutoff | Off or on |
 
-The LCM has one app slot. The bootloader stays in place during app updates. It invalidates the manifest before replacing the body and commits the new manifest last. If power fails after invalidation, the bootloader waits for a valid replacement on the next start. If the recovery window expires without a valid app, the LCM powers off. Start it again to retry. There is no rollback copy.
+Leave the footpad clear for eight seconds to close the menu. The LCM saves your settings between rides.
 
-If the ESC lost power, load the app into the Update Bridge again. If the LCM is already in recovery, it can request pages directly. A successful upload to the ESC only means the image is buffered.
+## Installation and updates
 
-Boards running the old A/B firmware need a full installation before they can use these updates. There is no in-place migration command.
+Unzip the PintV download and choose the file for your board.
 
-See [firmware and pinout](crates/lcm-fw/README.md) for the boot sequence and [the command guide](crates/lcm-flash/README.md) for packaging and transport options.
+| What you're doing | File to use |
+| --- | --- |
+| Installing Ferrous Wheel for the first time | Flash `lcm-factory-v0.0.2.bin` to the LCM with an ST-Link. It includes the loader and the app. |
+| Updating Ferrous Wheel or previewing colors and effects | Install `LCM-Update-Bridge-0.0.2.vescpkg` on the controller using VESC Tool. |
+| Using a compatible updater that asks for a separate app file | Choose `lcm-app-v0.0.2.lcm`. |
+
+The bridge includes the same app as the factory image, so you can skip the update after a fresh install. For future updates, connect over Bluetooth or USB, park the board and keep both footpad sensors clear. Open the Ferrous Wheel tab in VESC Tool, check the version and confirm the install. Keep the board powered on until the tab confirms installation.
+
+**The Update Bridge temporarily replaces Refloat on the controller. Reinstall Refloat and check your settings before riding.**
+
+## Contributing
+
+[Open an issue](https://github.com/mjc/ferrous-wheel-lcm/issues) with an idea or a bug report. If you've got a bug, please include your board, firmware version and what was happening when you noticed it.
+
+If you'd like to experiment with the firmware, there's a simulator in the project. You can try out an idea without having an LCM on your desk.
