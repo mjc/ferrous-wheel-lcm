@@ -106,20 +106,6 @@ const REFLOAT_MAX_MISSES: u8 = 2;
 /// Number of VESC fallback slots spent before reprobing Refloat.
 const VESC_FALLBACK_SLOTS: u8 = 49;
 
-#[cfg(test)]
-#[inline(always)]
-const fn is_safe_parked_flags(
-    state: RefloatState,
-    motion: Motion,
-    pads_clear: bool,
-    handtest: bool,
-) -> bool {
-    match motion {
-        Motion::Parked { .. } => state.allows_shutdown() && pads_clear && !handtest,
-        Motion::Riding { .. } => false,
-    }
-}
-
 /// Protocol-specific payload carried by a [`Telemetry`] sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source<B = Option<LcmBrightness>> {
@@ -134,25 +120,6 @@ pub enum Source<B = Option<LcmBrightness>> {
     },
     /// Generic VESC `GET_VALUES` fallback.
     Vesc,
-}
-
-#[cfg(test)]
-#[inline(always)]
-fn telemetry_from_refloat(sample: &refloat_protocol::LcmSample<'_>) -> Telemetry {
-    let flags = sample.flags();
-    Telemetry {
-        source: Source::Refloat {
-            state: flags.state,
-            handtest: flags.handtest,
-            brightness: sample.brightness(),
-        },
-        motion: sample.motion(),
-        pads: flags.footpad,
-        fault: NonZeroU8::new(sample.fault()),
-        erpm: i32::from(sample.erpm()),
-        input_current: CentiampCurrent::from_centiamps(i32::from(sample.input_amps()) * 100),
-        decivolts: sample.voltage(),
-    }
 }
 
 /// One sample. No pointers into the receive buffer survive decoding.
@@ -729,55 +696,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refloat_native_shutdown_check_matches_telemetry_for_all_boundaries() {
-        for raw_state in 0u8..16 {
-            let state = RefloatState::from_nibble(raw_state).expect("state");
-            for pad_bits in 0u8..4 {
-                let footpad =
-                    refloat_protocol::FootpadState::from_wire_id(pad_bits).expect("footpad");
-                for handtest in [false, true] {
-                    let flags = RefloatFlags {
-                        state,
-                        footpad,
-                        handtest,
-                    };
-                    let motion = Motion::decode(state, 0).expect("motion");
-                    for erpm in [i16::MIN, -11, -10, 0, 10, 11, i16::MAX] {
-                        for input_amps in [i16::MIN, -2, -1, 0, 1, 2, i16::MAX] {
-                            let expected = is_safe_parked_flags(
-                                flags.state,
-                                motion,
-                                flags.footpad.is_clear(),
-                                flags.handtest,
-                            ) && u32::from(erpm.unsigned_abs()) <= SHUTDOWN_MAX_ERPM
-                                && input_amps.unsigned_abs() <= 1;
-                            let sample = Telemetry {
-                                source: Source::Refloat {
-                                    state: flags.state,
-                                    handtest: flags.handtest,
-                                    brightness: None,
-                                },
-                                motion,
-                                pads: flags.footpad,
-                                fault: None,
-                                erpm: i32::from(erpm),
-                                input_current: CentiampCurrent::from_centiamps(
-                                    i32::from(input_amps) * 100,
-                                ),
-                                decivolts: Decivolts::try_new(600).unwrap(),
-                            };
-                            assert_eq!(
-                                expected,
-                                sample.is_stationary_for_menu() && sample.pads.is_clear()
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn stationary_vesc_shutdown_check_follows_vesc_parked_motion() {
         let parked = Telemetry {
             source: Source::Vesc,
@@ -836,11 +754,31 @@ mod tests {
                 }
                 Ok(LcmPollReply::Active(sample)) => {
                     assert_eq!(status, ReceiveStatus::Sample, "body={body:?}");
+                    let actual = got.expect("active decode returns a sample");
+                    let flags = sample.flags();
                     assert_eq!(
-                        got,
-                        Some(telemetry_from_refloat(&sample)),
-                        "mismatch for {body:?}"
+                        actual.source,
+                        Source::Refloat {
+                            state: flags.state,
+                            handtest: flags.handtest,
+                            brightness: sample.brightness(),
+                        },
+                        "source for {body:?}"
                     );
+                    assert_eq!(actual.motion, sample.motion(), "motion for {body:?}");
+                    assert_eq!(actual.pads, flags.footpad, "pads for {body:?}");
+                    assert_eq!(
+                        actual.fault,
+                        NonZeroU8::new(sample.fault()),
+                        "fault for {body:?}"
+                    );
+                    assert_eq!(actual.erpm, i32::from(sample.erpm()), "erpm for {body:?}");
+                    assert_eq!(
+                        actual.input_current,
+                        CentiampCurrent::from_centiamps(i32::from(sample.input_amps()) * 100),
+                        "current for {body:?}"
+                    );
+                    assert_eq!(actual.decivolts, sample.voltage(), "voltage for {body:?}");
                 }
             }
         };

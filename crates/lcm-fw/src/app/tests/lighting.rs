@@ -113,7 +113,7 @@ fn framed_imu_suppresses_lifted_light_tracks_side_roll_and_expires_on_miss() {
     p.reply = Some(frame(&payload));
     let _ = app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]);
     assert!(app.imu.lifted());
-    assert_eq!(app.lighting.fader_target(), Headlight::OFF);
+    assert_eq!(p.lights, Headlight::OFF);
     // Next IMU slot is tick 32 (after battery slot at tick 24); 2 samples satisfy dwell.
     for _ in 0..15 {
         p.reply = Some(parked_frame());
@@ -552,7 +552,25 @@ proptest! {
             if !has_tel {
                 prop_assert_eq!(p.lights, Headlight::OFF);
             } else if !preview && (!hl_on || (safe && lifted) || (flywheel && pads.is_clear())) {
-                prop_assert_eq!(lighting.fader_target(), Headlight::OFF);
+                for _ in 0..200 {
+                    lighting.update_headlights(
+                        &mut p,
+                        &super::super::lighting::LightingInput {
+                            telemetry: Some(&t.display_sample()),
+                            prefs: &prefs,
+                            mode,
+                            active_slot: None,
+                            charge_state: super::super::charge::ChargeState::None,
+                            flags,
+                            phase: 0,
+                            dt_ms: 20,
+                        },
+                    );
+                    if p.lights == Headlight::OFF {
+                        break;
+                    }
+                }
+                prop_assert_eq!(p.lights, Headlight::OFF);
             }
         }
     }

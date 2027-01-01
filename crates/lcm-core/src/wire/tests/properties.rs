@@ -255,7 +255,22 @@ proptest! {
             }
             Ok(LcmPollReply::Active(sample)) => {
                 prop_assert_eq!(status, ReceiveStatus::Sample);
-                prop_assert_eq!(got, Some(telemetry_from_refloat(&sample)));
+                let actual = got.expect("active decode returns a sample");
+                let flags = sample.flags();
+                prop_assert_eq!(actual.source, Source::Refloat {
+                    state: flags.state,
+                    handtest: flags.handtest,
+                    brightness: sample.brightness(),
+                });
+                prop_assert_eq!(actual.motion, sample.motion());
+                prop_assert_eq!(actual.pads, flags.footpad);
+                prop_assert_eq!(actual.fault, NonZeroU8::new(sample.fault()));
+                prop_assert_eq!(actual.erpm, i32::from(sample.erpm()));
+                prop_assert_eq!(
+                    actual.input_current,
+                    CentiampCurrent::from_centiamps(i32::from(sample.input_amps()) * 100)
+                );
+                prop_assert_eq!(actual.decivolts, sample.voltage());
             }
         }
     }

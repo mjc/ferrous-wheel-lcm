@@ -12,9 +12,7 @@ use refloat_protocol::{
 };
 use vesc_protocol::comm::COMM_GET_VALUES;
 
-use super::{
-    AdcState, TELEMETRY_STALE_MISSES, TelemetryAccess, TelemetryTracker, is_disabled_refloat,
-};
+use super::{AdcState, TELEMETRY_STALE_MISSES, TelemetryTracker, is_disabled_refloat};
 use crate::power::ShutdownEvidence;
 
 #[derive(Clone, Copy)]
@@ -216,16 +214,6 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
-    fn telemetry_access_predicates_match_contract(pads in prop::option::of(arb_footpad())) {
-        let access = match pads {
-            Some(p) => TelemetryAccess::Stationary(p),
-            None => TelemetryAccess::Unsafe,
-        };
-        prop_assert_eq!(access.stationary_pads(), pads);
-        prop_assert_eq!(access.allows_parked_actions(), pads == Some(FootpadState::None));
-    }
-
-    #[test]
     fn fresh_input_bit_packing_round_trips(
         pads in arb_footpad(),
         stationary in any::<bool>(),
@@ -235,14 +223,6 @@ proptest! {
     ) {
         let fi = super::FreshInput::new(pads, stationary, control_ok, locked, fault);
         prop_assert_eq!(fi.pads(), pads);
-        prop_assert_eq!(
-            fi.access(),
-            if stationary {
-                TelemetryAccess::Stationary(pads)
-            } else {
-                TelemetryAccess::Unsafe
-            }
-        );
         prop_assert_eq!(fi.allows_parked_actions(), stationary && pads.is_clear());
         prop_assert_eq!(fi.control_pads(), control_ok.then_some(pads));
         prop_assert_eq!(fi.locked(), locked);
@@ -537,7 +517,8 @@ fn initial_state_is_unavailable_and_blocks_ota() {
     assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
 
     let input = tracker.fresh_input();
-    assert_eq!(input.access(), TelemetryAccess::Unsafe);
+    assert_eq!(input.control_pads(), None);
+    assert!(!input.allows_parked_actions());
     assert!(!input.locked());
     assert!(!input.fault());
 }
@@ -554,7 +535,8 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
         ShutdownEvidence::Unsafe
     );
     let input = tracker.fresh_input();
-    assert_eq!(input.access(), TelemetryAccess::Unsafe);
+    assert_eq!(input.control_pads(), None);
+    assert!(!input.allows_parked_actions());
     assert!(!input.locked());
     assert!(!tracker.allows_enter_ota());
 
@@ -575,13 +557,10 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
     let input = tracker.fresh_input();
     assert!(input.locked());
     assert_eq!(
-        input.access(),
-        if expected_parked {
-            TelemetryAccess::Stationary(FootpadState::None)
-        } else {
-            TelemetryAccess::Unsafe
-        }
+        input.control_pads(),
+        expected_parked.then_some(FootpadState::None)
     );
+    assert_eq!(input.allows_parked_actions(), expected_parked);
     assert_eq!(tracker.allows_enter_ota(), expected_parked);
 }
 
@@ -615,7 +594,8 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     assert_eq!(sample.source, Source::Vesc);
     assert_eq!(sample.fault, NonZeroU8::new(3));
     let input = tracker.fresh_input();
-    assert_eq!(input.access(), TelemetryAccess::Unsafe);
+    assert_eq!(input.control_pads(), None);
+    assert!(!input.allows_parked_actions());
     assert!(!input.locked());
     assert!(input.fault());
     // Stationary VESC fallback with clear ADC pads allows manual shutdown (Missing) and OTA.

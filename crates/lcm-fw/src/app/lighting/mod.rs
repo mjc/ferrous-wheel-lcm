@@ -119,8 +119,6 @@ pub(super) struct Lighting {
     pub(super) mercury: mercury::Mercury,
     animator: Animator,
     fader: HeadlightFader<HEADLIGHT_RAMP_STEP>,
-    #[cfg(test)]
-    fader_target: Headlight,
     pixels: [[u8; 3]; BAR_PIXELS],
     #[cfg(feature = "pixel-stream")]
     pub(super) stream: stream::PixelStream,
@@ -143,8 +141,6 @@ impl Lighting {
             toggle_flash_enabled: false,
             preview_effect: None,
             preview_hue: None,
-            #[cfg(test)]
-            fader_target: Headlight::OFF,
             pixels: Default::default(),
             #[cfg(feature = "pixel-stream")]
             stream: stream::PixelStream::default(),
@@ -327,11 +323,6 @@ impl Lighting {
     #[cfg(test)]
     pub(super) const fn effective_status(&self, saved: Percent) -> Percent {
         self.brightness.effective_status(saved)
-    }
-
-    #[cfg(test)]
-    pub(super) const fn fader_target(&self) -> Headlight {
-        self.fader_target
     }
 }
 
