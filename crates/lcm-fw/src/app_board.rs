@@ -176,15 +176,20 @@ pub fn run_app() -> ! {
 
             action = app.tick_1ms(&mut platform, uart.idle_window());
 
-            // Poll at +22 and +44 ms. The divider holds 75 after firing.
-            // Leave 32 ms for transmission and the 30 ms reply timeout.
+            // Pixel reads and fast IMU probes are mutually exclusive. Poll
+            // at +22 and +44 ms, leaving 32 ms before the next primary slot.
             #[cfg(feature = "pixel-stream")]
-            if matches!(poll_div.spare_ticks(), 53 | 31)
-                && action == AppAction::Continue
-                && uart.is_idle()
-                && app.streaming()
             {
-                uart.begin(&mut port, Exchange::Pixels, now_ms);
+                const FIRST: u8 = POLL_PERIOD_MS - 1 - 22;
+                const LAST: u8 = POLL_PERIOD_MS - 1 - 44;
+                const _: () = assert!(LAST > crate::uart::RX_TIMEOUT_MS);
+                if matches!(poll_div.spare_ticks(), FIRST | LAST)
+                    && action == AppAction::Continue
+                    && uart.is_idle()
+                    && app.streaming()
+                {
+                    uart.begin(&mut port, Exchange::Pixels, now_ms);
+                }
             }
 
             // Let any due pixel transfer finish first. Reserve a 2 ms margin

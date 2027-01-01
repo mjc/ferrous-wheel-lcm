@@ -372,14 +372,15 @@ fn pixel_stream_30() {
         animations: [Effect::Solid; 5],
         ..Preferences::defaults()
     };
-    for delay in [6, 10, 15] {
+    // Lose the last additional read before a primary poll in one run.
+    for (delay, drop_third) in [(6, false), (10, false), (15, false), (6, true)] {
         let mut cfg = EmuConfig {
             ride: Some(RideProbe {
                 imu_ms: Some(4),
                 level_after_ms: None,
                 drop_fourth: false,
                 parked_polls: None,
-                missing_primary_poll: None,
+                missing_primary_poll: drop_third.then_some(3),
             }),
             app_reply_delay_ms: delay,
             stop_after_refloat_polls: Some(110),
@@ -417,29 +418,144 @@ fn pixel_stream_30() {
         let max_gap = shown.windows(2).map(|p| p[1].0 - p[0].0).max().unwrap();
         let fps = shown.len() as f64 * 1000.0 / f64::from(end);
         println!(
-            "stream bytes={} delay={delay} ms stack={} frames={} elapsed={end} fps={fps:.2} max_gap={max_gap} ms imu={:?}",
+            "stream bytes={} RGB={delay}ms loss={drop_third} stack={} frames={} elapsed={end} fps={fps:.2} max_gap={max_gap}ms IMU polls={}",
             app.len(),
             res.app_stack_bytes,
             shown.len(),
-            res.trace.imu
+            res.trace.imu.len()
         );
-        assert!(fps > 28.0);
+        assert!(fps > 29.0);
         assert!(max_gap <= 76);
         assert_eq!(res.ws2812_during_uart, 0);
         assert!(res.periods_ms.iter().all(|&dt| dt <= 1));
-        for ms in res.trace.primary.iter().chain(&res.trace.imu) {
-            assert!(
-                matches!((ms - start) % 76, 0 | 22 | 44),
-                "poll drift at {}",
-                ms - start
-            );
+        if drop_third {
+            assert_eq!(res.trace.refloat[3] - start, 76);
+            assert_eq!(shown[0].1, 0);
+            assert_eq!(shown[1].1, 2);
         }
+        // Refloat and cmd 51 timestamps exclude IMU exchanges. Every 16th
+        // primary tick must still be a regular IMU poll.
+        let primary: Vec<_> = res
+            .trace
+            .primary
+            .iter()
+            .map(|ms| ms - start)
+            .filter(|ms| ms % 76 == 0)
+            .collect();
+        assert!(
+            primary
+                .into_iter()
+                .eq((0..=end / 76).filter(|i| i % 16 != 15).map(|i| i * 76))
+        );
+        // A live stream needs only the two scheduled orientation samples.
         assert!(
             res.trace
                 .imu
                 .iter()
                 .map(|ms| ms - start)
-                .eq([15 * 76, 31 * 76])
+                .eq([15 * 76, 31 * 76]),
+            "unexpected IMU polls: {:?}",
+            res.trace.imu
+        );
+        for ms in &res.trace.refloat {
+            assert!(matches!((ms - start) % 76, 0 | 22 | 44));
+        }
+    }
+    #[cfg(feature = "mercury")]
+    check_stream_handoff(&flash, &prefs);
+}
+
+#[cfg(all(feature = "pixel-stream", feature = "mercury"))]
+fn check_stream_handoff(flash: &[u8; FLASH_SIZE], prefs: &Preferences) {
+    // Local Mercury first, then a stream that stops, freezes on restart,
+    // and resumes. All transitions happen on a single continuous ride.
+    let mut cfg = EmuConfig {
+        ride: Some(RideProbe {
+            imu_ms: Some(4),
+            level_after_ms: None,
+            drop_fourth: false,
+            parked_polls: None,
+            missing_primary_poll: None,
+        }),
+        app_reply_delay_ms: 6,
+        stop_after_refloat_polls: Some(54),
+        max_insns: 200_000_000,
+        stream: Some(|ms| {
+            let frame = refloat_reply(800, true);
+            let seq = match ms {
+                380..760 | 1596.. => (ms * 30 / 1000).to_le_bytes()[0],
+                1216..1596 => 99,
+                _ => return Some(frame),
+            };
+            let mut body = frame[2..frame.len() - 3].to_vec();
+            body.extend([b'R', b'G', b'B', 1, seq]);
+            body.extend([123; 30]);
+            Some(vesc_packet(&body))
+        }),
+        ..EmuConfig::cold_boot()
+    };
+    cfg.eeprom[..PREFS_BYTES].copy_from_slice(&prefs.encode());
+    let res = run_unicorn(flash, cfg);
+    assert_app_running_cleanly(&res);
+    let t = &res.trace;
+    let start = t.refloat[0];
+    let samples: Vec<_> = t.imu.iter().map(|ms| ms - start).collect();
+    let end = t.refloat.last().unwrap() - start;
+    assert!(end > 1800);
+    for (from, to) in [(380, 760), (1216, 1336), (1596, end)] {
+        assert!(
+            samples
+                .iter()
+                .all(|&ms| !(from..to).contains(&ms) || ms % 1216 == 1140),
+            "IMU during RGB {from}..{to}: {samples:?}"
         );
     }
+    for (from, to) in [(0, 380), (760, 1140), (1342, 1596)] {
+        let local: Vec<_> = samples
+            .iter()
+            .copied()
+            .filter(|ms| (from..to).contains(ms))
+            .collect();
+        assert!(
+            local.len() >= 10 && local[0] - from <= 32 && to - local.last().unwrap() <= 32,
+            "lost local IMU: {samples:?}"
+        );
+        assert!(
+            // One 20 ms period, the 10 ms reservation before a primary
+            // poll, and up to 7 ms to finish its simulated 6 ms reply.
+            local.windows(2).all(|p| p[1] - p[0] <= 37),
+            "local {from}..{to}: {local:?}"
+        );
+    }
+    let frames = t.leds.iter().zip(res.grb.as_chunks::<30>().0);
+    // Check actual output after each handoff, allowing time to render.
+    for (window, remote) in [
+        (80..380, false),
+        (400..760, true),
+        (840..1140, false),
+        (1236..1336, true),
+        (1422..1596, false),
+        (1616..end, true),
+    ] {
+        let mut seen = false;
+        for (&ms, pixels) in frames
+            .clone()
+            .filter(|&(&ms, _)| window.contains(&(ms - start)))
+        {
+            seen = true;
+            if remote {
+                assert_eq!(pixels, &[123; 30], "at {} ms", ms - start);
+            } else {
+                // At least one silver pixel from the live Mercury pool.
+                assert!(
+                    pixels.as_chunks::<3>().0.contains(&[255; 3]),
+                    "at {} ms",
+                    ms - start
+                );
+            }
+        }
+        assert!(seen, "no LED frames in {window:?}");
+    }
+    assert_eq!(res.ws2812_during_uart, 0);
+    assert!(res.periods_ms.iter().all(|&dt| dt <= 1));
 }

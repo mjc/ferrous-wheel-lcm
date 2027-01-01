@@ -647,7 +647,12 @@ mod pixel_stream {
     use super::*;
 
     fn packet(seq: u8, pixels: [u8; 30]) -> Vec<u8> {
+        packet_at_speed(seq, pixels, 0)
+    }
+
+    fn packet_at_speed(seq: u8, pixels: [u8; 30], erpm: i16) -> Vec<u8> {
         let mut body = Vec::from(&riding_frame(35)[2..14]);
+        body[6..8].copy_from_slice(&erpm.to_be_bytes());
         body.extend([100, 100, 100, b'R', b'G', b'B', 1, seq]);
         body.extend(pixels);
         seal(&body)
@@ -666,6 +671,32 @@ mod pixel_stream {
                 app.tick_1ms(p, Some(crate::uart::UartIdle::simulated())),
                 AppAction::Continue
             );
+        }
+    }
+
+    #[test]
+    fn reversing_with_a_live_stream_swaps_lights_and_preserves_pixel_order() {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+        app.store.prefs.headlight_brightness = Percent::try_new(4).unwrap();
+        let rgb = core::array::from_fn(|i| (i + 1) as u8);
+        for (seq, (erpm, after_40ms, after_80ms)) in (0u8..).zip([
+            (101_i16, 4, 4),
+            (-100, 4, 4),
+            (-101, 0, -4),
+            (0, -4, -4),
+            (100, -4, -4),
+            (101, 0, 4),
+        ]) {
+            let request = app.next_poll_request();
+            let frame = packet_at_speed(seq, rgb, erpm);
+            app.observe_frame(request.kind(), Some(&frame), &mut p);
+            for expected in [after_40ms, after_80ms] {
+                render(&mut app, &mut p, 40);
+                assert_eq!(p.lights.signed_percent(), expected, "at {erpm} ERPM");
+                assert_eq!(p.pixels.as_flattened(), rgb);
+            }
         }
     }
 
@@ -690,5 +721,138 @@ mod pixel_stream {
         app.observe_frame(kind, Some(&riding_frame(35)[..17]), &mut p);
         render(&mut app, &mut p, 4);
         assert_ne!(p.pixels, [[191; 3]; 10]);
+    }
+
+    #[test]
+    fn stream_keeps_local_brightness_off_and_priority_scenes() {
+        for (index, expected) in [(None, Some([126; 3])), (Some(4), None), (Some(5), None)] {
+            let mut p = Mock::default();
+            let mut app = App::new(&mut p);
+            app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+            app.store.prefs.status_brightness = Percent::try_new(50).unwrap();
+            app.store
+                .prefs
+                .apply_duty_alarm(lcm_core::prefs::DutyAlertThreshold::try_new(90).unwrap());
+            let frame = packet(11, [255; 30]);
+            let mut body = frame[2..frame.len() - 3].to_vec();
+            if let Some(i) = index {
+                body[i] = if i == 4 { 1 } else { 95 };
+            }
+            let kind = app.next_poll_request().kind();
+            app.observe_frame(kind, Some(&seal(&body)), &mut p);
+            render(&mut app, &mut p, 8);
+            if let Some(pixel) = expected {
+                assert_eq!(p.pixels, [pixel; 10]);
+            } else {
+                assert_ne!(p.pixels, [[126; 3]; 10]);
+            }
+        }
+        for off in [false, true] {
+            let mut p = Mock::default();
+            let mut app = App::new(&mut p);
+            app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+            if off {
+                app.store.prefs.apply_bar_effect(Effect::Off);
+            } else {
+                app.store.prefs.status_brightness = Percent::try_new(0).unwrap();
+            }
+            let kind = app.next_poll_request().kind();
+            app.observe_frame(kind, Some(&packet(1, [255; 30])), &mut p);
+            render(&mut app, &mut p, 20);
+            assert_eq!(p.pixels, [[0; 3]; 10]);
+        }
+    }
+
+    #[test]
+    fn parked_stream_respects_startup_and_returns_to_the_local_idle_effect() {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+        let mut body = Vec::from(&parked_frame()[2..14]);
+        body.extend([100, 100, 100, b'R', b'G', b'B', 1, 0]);
+        body.extend([72; 30]);
+        for seq in 0..60 {
+            let request = app.next_poll_request();
+            if request.kind() == PollKind::Telemetry {
+                body[19] = seq;
+                app.observe_frame(request.kind(), Some(&seal(&body)), &mut p);
+            } else {
+                app.observe_frame(request.kind(), None, &mut p);
+            }
+            render(&mut app, &mut p, 76);
+            if seq == 0 {
+                assert_eq!(p.pixels, [[0; 3]; 10]);
+            }
+        }
+        assert_eq!(p.pixels, [[72; 3]; 10]);
+        let request = app.next_poll_request();
+        app.observe_frame(request.kind(), Some(&parked_frame()[..17]), &mut p);
+        render(&mut app, &mut p, 8);
+        assert_eq!(p.pixels, expected_solid_red(255));
+    }
+
+    #[test]
+    fn dozing_shows_fresh_pixels_then_falls_back_without_waking() {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+        app.store.prefs.apply_idle_timeout(true);
+        app.store.prefs.set_animation(AnimSlot::Doze, Effect::Solid);
+        // Let the boot button debounce before advancing the parked timer.
+        render(&mut app, &mut p, 10);
+        for _ in 0..crate::power::IDLE_DOZING_AT {
+            app.idle.update(false, ShutdownEvidence::Parked);
+        }
+        let mut body = Vec::from(&parked_frame()[2..14]);
+        body.extend([100, 100, 100, b'R', b'G', b'B', 1, 42]);
+        body.extend([0, 206, 243].repeat(BAR_PIXELS));
+        let request = app.next_poll_request();
+        app.observe_frame(request.kind(), Some(&seal(&body)), &mut p);
+        render(&mut app, &mut p, 8);
+        assert_eq!(app.idle.mode(), IdleMode::Dozing);
+        assert_eq!(p.pixels, [[0, 206, 243]; BAR_PIXELS]);
+
+        render(&mut app, &mut p, 120);
+        assert_eq!(p.pixels, expected_solid_red(255));
+        assert_eq!(app.idle.mode(), IdleMode::Dozing);
+    }
+
+    #[test]
+    fn auxiliary_pixels_do_not_advance_or_replace_telemetry() {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+        let request = app.next_poll_request();
+        assert_eq!(&request.frame()[5..22], b"FWLCM_0_1_0+RGB1\0");
+        app.observe_frame(request.kind(), Some(&packet(1, [255; 30])), &mut p);
+        let before = app.telemetry.current();
+        app.lighting.observe_battery(Percent::MAX);
+        let frame = packet(2, [42; 30]);
+        let mut body = frame[2..frame.len() - 3].to_vec();
+        body[5] = 46;
+        for _ in 0..70 {
+            app.observe_frame(PollKind::Pixels, Some(&seal(&body)), &mut p);
+        }
+        render(&mut app, &mut p, 8);
+        assert_eq!(p.pixels, [[42; 3]; 10]);
+        assert_eq!(app.telemetry.current(), before);
+        assert_eq!(app.lighting.battery_soc().percent(), Some(Percent::MAX));
+        assert_eq!(app.tick, 1);
+        for i in [2, 3, 12, 15, 18] {
+            let mut bad = body.clone();
+            bad[i] = 255;
+            assert!(lcm_core::decode_rgb_relay(&bad).is_none());
+        }
+        for n in 0..body.len() {
+            assert!(lcm_core::decode_rgb_relay(&body[..n]).is_none());
+        }
+        body.push(0);
+        assert!(lcm_core::decode_rgb_relay(&body).is_none());
+        let mut bad_crc = packet(3, [200; 30]);
+        bad_crc[30] ^= 1;
+        app.observe_frame(PollKind::Pixels, Some(&bad_crc), &mut p);
+        render(&mut app, &mut p, 8);
+        assert_ne!(p.pixels, [[42; 3]; 10]);
+        assert_ne!(p.pixels, [[200; 3]; 10]);
     }
 }

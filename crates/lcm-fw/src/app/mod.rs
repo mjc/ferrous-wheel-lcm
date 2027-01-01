@@ -155,9 +155,9 @@ impl PollRequest {
 #[derive(Clone, Copy)]
 pub(crate) enum Exchange {
     Poll(PollRequest),
+    SettingsReply,
     #[cfg(all(feature = "pixel-stream", target_os = "none"))]
     Pixels,
-    SettingsReply,
 }
 
 impl crate::uart::UartRequest for Exchange {
@@ -166,18 +166,19 @@ impl crate::uart::UartRequest for Exchange {
     fn frame(self) -> Option<&'static [u8]> {
         match self {
             Self::Poll(request) => Some(request.frame()),
+            Self::SettingsReply => None,
             #[cfg(all(feature = "pixel-stream", target_os = "none"))]
             Self::Pixels => Some(UniversalRequest::Refloat.frame()),
-            Self::SettingsReply => None,
         }
     }
 
+    #[cfg_attr(all(feature = "pixel-stream", target_os = "none"), inline(never))]
     fn kind(self) -> PollKind {
         match self {
             Self::Poll(request) => request.kind(),
+            Self::SettingsReply => PollKind::SettingsReply,
             #[cfg(all(feature = "pixel-stream", target_os = "none"))]
             Self::Pixels => PollKind::Pixels,
-            Self::SettingsReply => PollKind::SettingsReply,
         }
     }
 }
@@ -401,48 +402,55 @@ impl App {
         parse: impl FnOnce() -> Option<&'a [u8]>,
     ) -> AppAction {
         #[cfg(feature = "pixel-stream")]
-        if kind == PollKind::Pixels {
-            let body = parse();
-            if body.is_some_and(is_external_shutdown_payload) {
-                self.bms.trigger_external_shutdown();
-            }
-            self.lighting.stream.observe(body);
-            return AppAction::Continue;
-        }
-        if self.lighting.age_battery_poll() {
+        let is_pixels = kind == PollKind::Pixels;
+        #[cfg(not(feature = "pixel-stream"))]
+        let is_pixels = false;
+        if !is_pixels && self.lighting.age_battery_poll() {
             self.charge.expire_full_soc();
         }
-        let payload = if frame.is_some_and(|bytes| same_frame(bytes, &ENTER_OTA_FRAME)) {
-            if self.telemetry.allows_enter_ota() {
-                self.store.flush(platform);
-                return AppAction::EnterOta;
-            }
-            None
-        } else {
-            parse()
-        };
+        let payload =
+            if !is_pixels && frame.is_some_and(|bytes| same_frame(bytes, &ENTER_OTA_FRAME)) {
+                if self.telemetry.allows_enter_ota() {
+                    self.store.flush(platform);
+                    return AppAction::EnterOta;
+                }
+                None
+            } else {
+                parse()
+            };
         if let Some(body) = payload {
             if is_external_shutdown_payload(body) {
+                #[cfg(feature = "pixel-stream")]
+                if is_pixels {
+                    self.lighting.stream.clear();
+                }
                 self.bms.trigger_external_shutdown();
                 return AppAction::Continue;
             }
-            match settings::classify_request_payload(body) {
-                DecodedSettingsRequest::NotSettings => {}
-                DecodedSettingsRequest::Valid(req) => {
-                    let action = self.observe_settings_slot(kind, platform);
-                    if action == AppAction::Continue {
-                        self.handle_settings_request(req, platform);
+            if !is_pixels {
+                match settings::classify_request_payload(body) {
+                    DecodedSettingsRequest::NotSettings => {}
+                    DecodedSettingsRequest::Valid(req) => {
+                        let action = self.observe_settings_slot(kind, platform);
+                        if action == AppAction::Continue {
+                            self.handle_settings_request(req, platform);
+                        }
+                        return action;
                     }
-                    return action;
-                }
-                DecodedSettingsRequest::InvalidValue { seq } => {
-                    let action = self.observe_settings_slot(kind, platform);
-                    if action == AppAction::Continue {
-                        self.queue_invalid_settings_reply(seq);
+                    DecodedSettingsRequest::InvalidValue { seq } => {
+                        let action = self.observe_settings_slot(kind, platform);
+                        if action == AppAction::Continue {
+                            self.queue_invalid_settings_reply(seq);
+                        }
+                        return action;
                     }
-                    return action;
                 }
             }
+        }
+        #[cfg(feature = "pixel-stream")]
+        if is_pixels {
+            self.lighting.stream.observe(payload);
+            return AppAction::Continue;
         }
         self.apply_poll_result(kind, payload, platform)
     }
