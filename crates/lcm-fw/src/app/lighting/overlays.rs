@@ -29,18 +29,16 @@ impl Lighting {
             Some(OverlayKind::ExtShutdown)
         } else if input.mode == IdleMode::ShuttingDown && input.phase & 16 == 0 {
             Some(OverlayKind::ShutdownFlash)
-        } else if input.active_slot.is_some() {
-            Some(OverlayKind::Menu)
+        } else if let Some(slot) = input.active_slot {
+            Some(OverlayKind::Menu(slot))
         } else if self.toggle_flash_ms != 0 {
             Some(OverlayKind::ToggleFlash)
         } else if handtest {
             Some(OverlayKind::Handtest)
         } else if input.flag(LIGHT_COMM_FAULT) {
             Some(OverlayKind::CommFault)
-        } else if t.fault.is_some() {
-            Some(OverlayKind::Fault)
         } else {
-            None
+            t.fault.map(OverlayKind::Fault)
         }
     }
 
@@ -55,8 +53,7 @@ impl Lighting {
         match kind {
             OverlayKind::ExtShutdown => Span::bar(10 - rem_by_10(input.phase >> 3), [255, 0, 0]),
             OverlayKind::ShutdownFlash => Span::solid([255, 0, 0]),
-            OverlayKind::Menu => {
-                let slot = input.active_slot?;
+            OverlayKind::Menu(slot) => {
                 if input.flag(LIGHT_MENU_MARKER) {
                     let end = slot.number();
                     fill_range(
@@ -136,8 +133,7 @@ impl Lighting {
                 let level = 16 + scale_u8(64, tri_wave(input.phase));
                 Span::solid([level, 0, level])
             }
-            OverlayKind::Fault => {
-                let code = t?.fault?;
+            OverlayKind::Fault(code) => {
                 let blink = (input.phase >> 5) & 1 == 0;
                 Span::bar(code.get().min(10), [if blink { 255 } else { 63 }, 0, 0])
             }

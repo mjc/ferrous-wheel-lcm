@@ -30,21 +30,21 @@ const LOW_BATT_FLASH_WIDTH_MS: u16 = 50;
 /// Battery percentage below which the status bar flashes red while idle.
 const LOW_BATT_FLASH_THRESHOLD_PERCENT: u8 = 10;
 
-/// Single-byte overlay priority returned by [`Lighting::classify_overlay`] so
-/// the 7 overlay checks run once per frame.
+/// Carry the selected slot or fault code through to painting so an overlay
+/// never has to look up its payload a second time.
 #[repr(u8)]
 #[derive(Clone, Copy)]
 enum OverlayKind {
     ExtShutdown = 1,
     ShutdownFlash = 2,
-    Menu = 3,
+    Menu(SettingSlot) = 3,
     ToggleFlash = 4,
     Handtest = 5,
     CommFault = 6,
-    Fault = 7,
+    Fault(core::num::NonZeroU8) = 7,
 }
 
-const _: () = assert!(core::mem::size_of::<Option<OverlayKind>>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<OverlayKind>>() == 2);
 
 /// Per-frame decisions passed together in one Thumb argument register.
 #[derive(Clone, Copy)]
@@ -295,13 +295,8 @@ impl Lighting {
             } else {
                 None
             };
-            let base = if kind.is_none() {
-                Span::bar(0, [0; 3])
-            } else {
-                None
-            };
             (
-                base,
+                Span::bar(0, [0; 3]),
                 BarStyle {
                     overlay: kind,
                     intensity: 0,
