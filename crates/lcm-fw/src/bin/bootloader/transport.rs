@@ -15,6 +15,7 @@ use lcm_protocol::update::{BodyPage, ImageVersion, RESPONSE_LEN};
 
 const CONFIRM_COUNT: u32 = 3;
 const RX_TIMEOUT_MS: u32 = 150;
+const TX_BUDGET: core::num::NonZeroU32 = nonzero_u32(TX_TIMEOUT_MS + 2);
 const MAX_DRAIN_POLLS: core::num::NonZeroU32 = nonzero_u32(64);
 // 12 ticks without pre-clearing SysTick COUNTFLAG guarantees >= 10 ms between confirmations.
 const CONFIRM_GAP_TICKS: u32 = 12;
@@ -102,17 +103,10 @@ fn drive_wire(
     // Bound the RX drain so a permanently faulted RX line cannot hang bootloader.
     uart.drain_rx(MAX_DRAIN_POLLS);
 
-    let mut timeout = TX_TIMEOUT_MS + 2;
-    let sent = request_bytes.iter().copied().all(|byte| {
-        while !uart.try_write_byte(byte) {
-            timeout -= u32::from(tick.tick());
-            if timeout == 0 {
-                return false;
-            }
-        }
-        true
-    });
-    if !sent {
+    if uart
+        .write_all_before(tick, request_bytes, TX_BUDGET)
+        .is_err()
+    {
         return WireProgress::TransmitTimeout;
     }
 

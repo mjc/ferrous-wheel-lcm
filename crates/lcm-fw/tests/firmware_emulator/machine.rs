@@ -44,6 +44,8 @@ pub struct EmuConfig {
     pub(super) sender_image: Option<[u8; APP_SLOT_SIZE]>,
     /// Corrupt one byte of the first bootloader response to exercise linked RX validation.
     pub(super) corrupt_first_response: Option<(usize, u8)>,
+    /// Hold TXE low for this many milliseconds after the first bootloader TX byte.
+    pub(super) boot_tx_stall_ms: Option<u32>,
     /// Fill SRAM before reset code runs, to expose incomplete work-buffer initialization.
     pub(super) sram_fill: u8,
     pub(super) allow_flash_writes: bool,
@@ -81,6 +83,7 @@ impl EmuConfig {
             eeprom: [0xff; EEPROM_BYTES],
             sender_image: None,
             corrupt_first_response: None,
+            boot_tx_stall_ms: None,
             sram_fill: 0,
             allow_flash_writes: false,
             allow_slot_b_standalone: false,
@@ -233,6 +236,8 @@ struct EmuState<'a> {
     eeprom_edits: Vec<(usize, u8)>,
     // UART & protocol state
     tx: Vec<u8>,
+    boot_tx_stall_ms: Option<u32>,
+    tx_ready_ms: u32,
     rdr: Option<u8>,
     rx: VecDeque<u8>,
     sender: Option<Sender<'a>>,
@@ -555,6 +560,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         eeprom_writes: 0,
         eeprom_edits: Vec::new(),
         tx: Vec::new(),
+        boot_tx_stall_ms: cfg.boot_tx_stall_ms,
+        tx_ready_ms: 0,
         rdr: None,
         rx: VecDeque::new(),
         sender,
@@ -726,8 +733,12 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 // PC3 is active-low (0 = pressed, bit 3 = released).
                 put_u32(uc, addr, if pressed { 0 } else { 1 << 3 });
             } else if addr == UART + u64::from(usart1::ISR) {
-                let sr = usart1::ISR_TXE
-                    | usart1::ISR_TC
+                let tx_status = if st.sim_ms >= st.tx_ready_ms {
+                    usart1::ISR_TXE | usart1::ISR_TC
+                } else {
+                    0
+                };
+                let sr = tx_status
                     | if st.rdr.is_some()
                         && st.last_poll_ms.is_none_or(|sent| {
                             st.sim_ms - sent
@@ -1705,6 +1716,12 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 let st = uc.get_data_mut();
                 if st.power_off_seen {
                     return fail_hook(uc, "UART transmission after dropping PA2".to_owned());
+                }
+                if st.sim_ms < st.tx_ready_ms {
+                    return fail_hook(uc, "UART write while TXE is clear".to_owned());
+                }
+                if !in_app && let Some(stall) = st.boot_tx_stall_ms.take() {
+                    st.tx_ready_ms = st.sim_ms + stall;
                 }
                 st.tx.push(val32 as u8);
                 if st.tx.len() < 2 || st.tx.len() != usize::from(st.tx[1]) + SHORT_FRAME_OVERHEAD {

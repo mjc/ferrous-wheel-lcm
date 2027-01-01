@@ -1234,6 +1234,31 @@ fn bootloader_work_buffer_invalidation_is_ff_with_dirty_sram() {
 }
 
 #[test]
+fn bootloader_uart_retries_pending_byte_until_the_transmit_budget_expires() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(9).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let config = |stall| EmuConfig {
+        reset_csr: rcc::CSR_SFTRSTF,
+        hold_ms: 0,
+        allow_flash_writes: true,
+        sender_image: Some(image),
+        boot_tx_stall_ms: Some(stall),
+        ..EmuConfig::cold_boot()
+    };
+
+    let recovered = run_unicorn(&flash, config(3));
+    assert_app_running_cleanly(&recovered);
+    assert_eq!(recovered.recovery_pages.first(), Some(&MANIFEST_PAGE_INDEX));
+    assert_eq!(recovered.confirms, vec![9; 3]);
+
+    let timed_out = run_unicorn(&flash, config(25));
+    assert_eq!(timed_out.stop_reason, Some(StopReason::PowerOff));
+    assert_eq!(timed_out.recovery_requests, 0);
+    assert_eq!(timed_out.erase_count, 0);
+}
+
+#[test]
 fn bootloader_requests_every_real_page_then_confirms_and_waits() {
     let bins = build_firmware();
     let image = package_app(ImageVersion::try_new(9).unwrap(), &bins.app).expect("package app");
