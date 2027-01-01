@@ -14,7 +14,7 @@ After the first install with an ST-Link, you can update the LCM over Bluetooth t
 
 I'm working on light bar effects that react to ride telemetry. The bar already shows high-duty and battery warnings. I want to see what else those ten LEDs can tell us about what the board is doing.
 
-The whole LCM has 16 KB of flash. I wrote Ferrous Wheel from scratch in Rust, and even with the recovery bootloader, wireless updates and everything below, there's still room for more.
+I wrote Ferrous Wheel from scratch in Rust. The LCM has just 16 KB of flash, so I spend a lot of time shaving a few bytes off the firmware here and there. It adds up. Even with wireless updates and a recovery bootloader, there's still room for more.
 
 If you've ever thought “I wish the bar would show me \_\_\_ when \_\_\_,” [I'd like to hear it](https://github.com/mjc/ferrous-wheel-lcm/issues). Ideas for the lights, beeper or controls are welcome too. Tell me what you'd like your board to do. I'll worry about how to fit it.
 
@@ -77,5 +77,7 @@ The bridge includes the same app as the factory image, so you can skip the updat
 ## Contributing
 
 [Open an issue](https://github.com/mjc/ferrous-wheel-lcm/issues) with an idea or a bug report. If you've got a bug, please include your board, firmware version and what was happening when you noticed it.
+
+I also put a lot of work into making the firmware easy to follow. Take the ticks you hear when you hold the power button to shut down. You can see [how the ticks get closer together](crates/lcm-fw/src/app/mod.rs#L64-L87) in a few lines of Rust. The compiler packs that whole timing pattern into four bytes.
 
 If you'd like to experiment with the firmware, there's a simulator in the project. You can try out an idea without having an LCM on your desk.
