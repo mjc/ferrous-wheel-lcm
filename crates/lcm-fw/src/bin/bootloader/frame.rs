@@ -1,6 +1,8 @@
 //! Aligned UART frame storage shared by the installer and transport.
 use hk32f030m::{PAGE_SIZE, hal::flash::FlashPage};
-use lcm_protocol::update::{FRAME_PREFIX, REQUEST_LEN, RESPONSE_LEN};
+use lcm_protocol::update::{
+    BodyPage, DONE_PAGE_INDEX, FRAME_PREFIX, MANIFEST_PAGE_INDEX, REQUEST_LEN, RESPONSE_LEN,
+};
 use vesc_protocol::{SHORT_FRAME_OVERHEAD, crc16_update};
 
 const WIRE_OFFSET: usize = 3;
@@ -20,21 +22,37 @@ const fn first_header_word(frame_len: usize) -> u32 {
     ])
 }
 
-/// The aligned wire word containing the requested page.
+/// The page selector before it is encoded into a UART header.
+#[repr(transparent)]
 #[derive(Clone, Copy)]
-pub(super) struct PageHeader(u32);
+pub(super) struct RequestPage(u8);
 
-impl PageHeader {
+impl RequestPage {
+    pub(super) const MANIFEST: Self = Self(MANIFEST_PAGE_INDEX);
+    pub(super) const CONFIRMATION: Self = Self(DONE_PAGE_INDEX);
+
     #[inline(always)]
-    pub(super) const fn new(page: u8) -> Self {
-        Self(u32::from_le_bytes([
+    pub(super) const fn body(page: BodyPage) -> Self {
+        Self(page.as_u8())
+    }
+
+    #[inline(always)]
+    pub(super) const fn header(self) -> PageHeader {
+        PageHeader(u32::from_le_bytes([
             FRAME_PREFIX[3],
             FRAME_PREFIX[4],
             0,
-            page,
+            self.0,
         ]))
     }
+}
 
+/// The aligned wire word containing the requested page.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PageHeader(u32);
+
+impl PageHeader {
     #[inline(always)]
     pub(super) const fn is_confirmation(self) -> bool {
         // The page occupies the high byte, and only confirmations set its top bit.
@@ -44,6 +62,8 @@ impl PageHeader {
 }
 
 const _: () = {
+    assert!(!RequestPage::MANIFEST.header().is_confirmation());
+    assert!(RequestPage::CONFIRMATION.header().is_confirmation());
     assert!(REQUEST_CHECKSUM_OFFSET + 2 == REQUEST_END_OFFSET);
     assert!(REQUEST_END_OFFSET + 1 == REQUEST_LEN);
     assert!(RESPONSE_CRC_END + 1 == RESPONSE_LEN);
@@ -55,7 +75,7 @@ const _: () = {
 pub(super) struct RxFrame {
     start: [u8; 4],
     prefix: u32,
-    page_header: u32,
+    page_header: PageHeader,
     version: u32,
     data: FlashPage,
     trailer: [u8; 4],
@@ -91,7 +111,7 @@ impl RxFrame {
     pub(super) fn prepare_request(&mut self, page: PageHeader, version: u32) -> &[u8] {
         self.start[WIRE_OFFSET] = 2;
         self.prefix = const { first_header_word(REQUEST_LEN) };
-        self.page_header = page.0;
+        self.page_header = page;
         self.version = version;
 
         let wire = self.wire_mut();
@@ -118,7 +138,7 @@ impl RxFrame {
     pub(super) fn has_valid_response(&self, page: PageHeader) -> bool {
         let wire = self.wire();
         self.prefix == const { first_header_word(RESPONSE_LEN) }
-            && self.page_header == page.0
+            && self.page_header == page
             && wire[RESPONSE_LEN - 1] == 3
             && crc16_update(0, &wire[2..RESPONSE_CRC_END]) == 0
     }

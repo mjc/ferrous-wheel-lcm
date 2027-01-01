@@ -1,6 +1,6 @@
 //! Bounded UART page requests and installation confirmations.
 use super::{
-    frame::{PageHeader, RxFrame},
+    frame::{RequestPage, RxFrame},
     nonzero_u32,
 };
 use hk32f030m::hal::{
@@ -9,18 +9,12 @@ use hk32f030m::hal::{
     usart::{RxPoll, Uart1Ready},
 };
 use lcm_fw::board::TX_TIMEOUT_MS;
-use lcm_protocol::update::{
-    BodyPage, DONE_PAGE_INDEX, ImageVersion, MANIFEST_PAGE_INDEX, REQUEST_LEN, RESPONSE_LEN,
-};
+use lcm_protocol::update::{BodyPage, ImageVersion, REQUEST_LEN, RESPONSE_LEN};
 
 const RX_TIMEOUT_MS: u32 = 150;
 const MAX_DRAIN_POLLS: core::num::NonZeroU32 = nonzero_u32(64);
 // 12 ticks without pre-clearing SysTick COUNTFLAG guarantees >= 10 ms between confirmations.
 const CONFIRM_GAP_TICKS: u32 = 12;
-const _: () = {
-    // Only confirmation requests have the top bit set in the page byte.
-    assert!(MANIFEST_PAGE_INDEX < 128 && DONE_PAGE_INDEX == 0xff);
-};
 
 #[derive(Clone, Copy)]
 pub(super) enum Request {
@@ -53,9 +47,9 @@ pub(super) fn exchange<'a>(
     remaining: &mut u32,
 ) -> Option<VerifiedReply<'a>> {
     let (page, version) = match request {
-        Request::Manifest(version) => (MANIFEST_PAGE_INDEX, version.map_or(0, ImageVersion::get)),
-        Request::Body(page, echoed_version) => (page.as_u8(), echoed_version),
-        Request::Confirm(version) => (DONE_PAGE_INDEX, version.get()),
+        Request::Manifest(version) => (RequestPage::MANIFEST, version.map_or(0, ImageVersion::get)),
+        Request::Body(page, echoed_version) => (RequestPage::body(page), echoed_version),
+        Request::Confirm(version) => (RequestPage::CONFIRMATION, version.get()),
     };
     loop {
         match exchange_wire(uart, tick, frame, page, version, remaining) {
@@ -84,7 +78,7 @@ fn exchange_wire(
     uart: &Uart1Ready,
     tick: &MillisecondTick,
     frame: &mut RxFrame,
-    page: u8,
+    page: RequestPage,
     version: u32,
     remaining: &mut u32,
 ) -> Outcome {
@@ -92,7 +86,7 @@ fn exchange_wire(
         return Outcome::Exhausted;
     };
     *remaining = rem;
-    let page = PageHeader::new(page);
+    let page = page.header();
     let request_bytes = frame.prepare_request(page, version);
 
     // Bound the RX drain so a permanently faulted RX line cannot hang bootloader.
