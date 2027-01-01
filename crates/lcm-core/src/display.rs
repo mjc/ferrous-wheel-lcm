@@ -131,49 +131,31 @@ fn scale_q16_nonzero(intensity: u8, scale_q16: NonZeroU16) -> u8 {
 /// Exact `value / 3` for `u8` without triggering `__aeabi_uidiv` on Cortex-M0.
 #[inline(always)]
 fn div_by_3(value: u8) -> u8 {
-    ((u32::from(value) * 171) >> 9).to_le_bytes()[0]
+    vesc_math::div_const_u8::<3>(value)
 }
 
-/// Semantic status-bar colors encoded as RGB channel masks (`bit 0 = R`,
-/// `bit 1 = G`, `bit 2 = B`, `bit 3 = G/3` for Amber) to avoid a Thumb-1
-/// jump table in [`paint_gauge`].
-#[repr(u8)]
+/// Status-bar colors shared by the gauge and footpad indicators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BarColor {
-    Red = 0b0001,
-    Green = 0b0010,
-    Blue = 0b0100,
-    Teal = 0b0110,
-    Amber = 0b1001,
-    White = 0b0111,
+    Red,
+    Green,
+    Blue,
+    Teal,
+    Amber,
+    White,
 }
 
 impl BarColor {
     #[inline(always)]
-    const fn mask(self) -> u8 {
-        match self {
-            Self::Red => 0b0001,
-            Self::Green => 0b0010,
-            Self::Blue => 0b0100,
-            Self::Teal => 0b0110,
-            Self::Amber => 0b1001,
-            Self::White => 0b0111,
-        }
-    }
-
-    #[inline(always)]
     fn to_rgb(self, intensity: u8) -> [u8; 3] {
-        let m = self.mask();
-        let r = if m & 1 != 0 { intensity } else { 0 };
-        let g = if m & 2 != 0 {
-            intensity
-        } else if m & 8 != 0 {
-            div_by_3(intensity)
-        } else {
-            0
-        };
-        let b = if m & 4 != 0 { intensity } else { 0 };
-        [r, g, b]
+        match self {
+            Self::Red => [intensity, 0, 0],
+            Self::Green => [0, intensity, 0],
+            Self::Blue => [0, 0, intensity],
+            Self::Teal => [0, intensity, intensity],
+            Self::Amber => [intensity, div_by_3(intensity), 0],
+            Self::White => [intensity; 3],
+        }
     }
 }
 
