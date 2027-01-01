@@ -953,6 +953,38 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
 }
 
 #[test]
+fn slot_b_rejects_an_invalid_embedded_bootloader_before_touching_flash() {
+    use lcm_protocol::update::{BL_HEADER_LEN, StagedUpdater};
+
+    let bins = build_firmware();
+    let mut updater = bins.updater.clone();
+    let embedded = updater
+        .windows(bins.bootloader.len())
+        .position(|bytes| bytes == bins.bootloader)
+        .expect("updater contains the sealed bootloader");
+    updater[embedded + BL_HEADER_LEN] ^= 1;
+    // Keep the outer image valid so the shim launches B and exercises its
+    // independent validation of the embedded replacement.
+    StagedUpdater::seal(&mut updater).unwrap();
+    let updater = package_app(ImageVersion::try_new(99).unwrap(), &updater).unwrap();
+    let flash = build_flash_image(&bins.shim, &[0xff; BL_SIZE], &updater);
+    let result = run_unicorn(
+        &flash,
+        EmuConfig {
+            wrpr: u32::MAX,
+            allow_flash_writes: true,
+            allow_slot_b_standalone: true,
+            writable_flash_range: BL_BASE as u64..ROM + FLASH_SIZE as u64,
+            ..EmuConfig::cold_boot()
+        },
+    );
+    assert_eq!(result.stop_reason, Some(StopReason::PowerOff));
+    assert_eq!(result.erase_count, 0);
+    assert_eq!(result.halfword_writes, 0);
+    assert_eq!(result.flash, flash);
+}
+
+#[test]
 fn slot_b_exhausted_retry_parks_until_fresh_press() {
     let bins = build_firmware();
     let updater = package_app(ImageVersion::try_new(99).unwrap(), &bins.updater).unwrap();

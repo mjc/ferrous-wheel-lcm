@@ -4,6 +4,7 @@ mod button;
 use super::{Buzzer, StatusLed, status_bar, wait_for_wake};
 use crate::signal::ActiveOutput;
 use hk32f030m::{
+    MainFlashPage,
     hal::{
         gpio,
         iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
@@ -17,7 +18,38 @@ use hk32f030m::{
         Pin, PinMode, PortConfig, Pull,
     },
 };
+use lcm_protocol::update::{BootSlot, SlotBodyPage};
 use vesc_leds::Grb;
+
+/// An installation whose commit page has been invalidated.
+pub struct SlotInstall<const BASE: u32>(());
+
+impl<const BASE: u32> SlotInstall<BASE> {
+    /// Invalidate the commit page before starting body writes.
+    pub fn begin<Error>(
+        erase: impl FnOnce(MainFlashPage) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        erase(BootSlot::<BASE>::COMMIT_PAGE)?;
+        Ok(Self(()))
+    }
+
+    /// Program a body page belonging to this slot.
+    pub fn write_body<Error>(
+        &self,
+        page: SlotBodyPage<BASE>,
+        write: impl FnOnce(MainFlashPage) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        write(page.flash_page())
+    }
+
+    /// Write the commit page after the caller has written the body.
+    pub fn commit<Error>(
+        self,
+        write: impl FnOnce(MainFlashPage) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        write(BootSlot::<BASE>::COMMIT_PAGE)
+    }
+}
 
 const CLOCK_WAIT_LIMIT: u32 = 1 << 16;
 

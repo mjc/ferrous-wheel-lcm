@@ -4,12 +4,17 @@ use super::{
     manifest,
     transport::{Request, exchange},
 };
-use hk32f030m::hal::{
-    flash::{self, FlashPage, RamcodeReady},
-    startup::PolledHardware,
+use hk32f030m::{
+    MainFlashPage,
+    hal::{
+        flash::{self, FlashPage, FlashProgramError, RamcodeReady},
+        startup::PolledHardware,
+    },
 };
-use lcm_fw::board::boot::{recovery_led, recovery_requested, wait_for_recovery_release};
-use lcm_protocol::update::{BOOTLOADER_WRPR_MASK, BodyPage, PageIndex};
+use lcm_fw::board::boot::{
+    SlotInstall, recovery_led, recovery_requested, wait_for_recovery_release,
+};
+use lcm_protocol::update::{BOOTLOADER_WRPR_MASK, BodyPage, SLOT_B_BASE};
 
 const MAINTENANCE_POLLS: u32 = 600;
 const RECOVERY_POLLS: u32 = 20;
@@ -20,14 +25,17 @@ mod ramcode {
 }
 
 #[inline(never)]
-fn program_page(ramcode: &RamcodeReady, page: PageIndex, data: &FlashPage) -> Option<()> {
+fn program_page(
+    ramcode: &RamcodeReady,
+    page: MainFlashPage,
+    data: &FlashPage,
+) -> Result<(), FlashProgramError> {
     #[expect(unsafe_code, reason = "invoke .ramcode page writer with IRQs disabled")]
-    // SAFETY: `PageIndex` maps only to application pages; RAMcode is resident
-    // and interrupts remain masked throughout the bootloader.
+    // SAFETY: SlotInstall supplies only application pages; RAMcode is resident,
+    // data is in its SRAM work buffer, and interrupts remain masked.
     unsafe {
-        ramcode::program_and_verify_main_page(ramcode, page.flash_page(), data.as_halfwords())
+        ramcode::program_and_verify_main_page(ramcode, page, data.as_halfwords())
     }
-    .ok()
 }
 
 // Consuming this state drops the only bootable entry before touching flash.
@@ -38,27 +46,12 @@ impl BeforeErase {
         self.0.map(|app| app.entry)
     }
 
-    fn invalidate<'a>(
+    fn invalidate(
         self,
-        ramcode: &'a RamcodeReady,
+        ramcode: &RamcodeReady,
         erased: &FlashPage,
-    ) -> Option<InvalidatedFlash<'a>> {
-        program_page(ramcode, PageIndex::MANIFEST, erased)?;
-        Some(InvalidatedFlash(ramcode))
-    }
-}
-
-struct InvalidatedFlash<'a>(&'a RamcodeReady);
-
-impl InvalidatedFlash<'_> {
-    fn write_body(&self, page: BodyPage, data: &FlashPage) -> Option<()> {
-        program_page(self.0, page.as_page_index(), data)
-    }
-
-    fn commit(self, header: &FlashPage) -> Option<manifest::BootableApp> {
-        let verified = manifest::verify(header)?;
-        program_page(self.0, PageIndex::MANIFEST, header)?;
-        Some(verified)
+    ) -> Option<SlotInstall<SLOT_B_BASE>> {
+        SlotInstall::begin(|page| program_page(ramcode, page, erased)).ok()
     }
 }
 
@@ -140,12 +133,19 @@ pub(super) fn maintenance(hardware: &PolledHardware) -> Option<manifest::Verifie
             Request::Body(page, transfer_version),
             &mut remaining,
         )?;
-        invalidated.write_body(page, reply.data())?;
+        invalidated
+            .write_body(page.into(), |target| {
+                program_page(&ramcode, target, reply.data())
+            })
+            .ok()?;
         Some(remaining)
     })?;
 
     // Verify full body CRC-16 and entry address BEFORE committing manifest page.
-    let installed = invalidated.commit(header)?;
+    let installed = manifest::verify(header)?;
+    invalidated
+        .commit(|page| program_page(&ramcode, page, header))
+        .ok()?;
 
     // Phase 3: transmit 3x CONFIRM frames spaced by >= 10 ms.
     remaining = CONFIRM_COUNT;

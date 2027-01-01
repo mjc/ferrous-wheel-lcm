@@ -21,11 +21,11 @@ mod target {
         startup::ResetEntry,
         system,
     };
-    use hk32f030m::{MainFlashPage, MainFlashPageRange, PAGE_SIZE};
-    use lcm_fw::board::boot;
+    use hk32f030m::{MainFlashPage, PAGE_SIZE};
+    use lcm_fw::board::boot::{self, SlotInstall};
     use lcm_protocol::update::{
-        BL_BASE, BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC, BL_VERSION_CURRENT,
-        BOOTLOADER_PAGES_U8, BOOTLOADER_WRPR_MASK, PageIndex, SHIM_PAGES_U8, verify_bl_slot,
+        BL_BASE, BL_SIZE, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8, BOOTLOADER_WRPR_MASK, PageIndex,
+        ResidentBootloader, SlotBodyPage, StagedUpdater,
     };
 
     mod ramcode {
@@ -48,65 +48,44 @@ mod target {
         padded
     };
 
-    // Validate the Slot A contiguous page range and split at compile time.
-    const SLOT_A_PAGES: MainFlashPageRange = {
-        let Some(range) = MainFlashPageRange::from_indices(SHIM_PAGES_U8, BOOTLOADER_PAGES_U8)
-        else {
-            panic!("Slot A range outside main flash");
-        };
-        assert!(BL_SIZE.is_multiple_of(PAGE_SIZE));
-        assert!(range.len() == BL_SIZE / PAGE_SIZE);
-        assert!(range.len() > 1);
-        range
-    };
-    const SLOT_A_SPLIT: (MainFlashPage, MainFlashPageRange) = match SLOT_A_PAGES.split_first() {
-        Some(split) => split,
-        None => panic!("Slot A has no header page"),
-    };
-
-    /// A validated Slot A destination paired with its replacement bytes.
     #[derive(Clone, Copy)]
-    struct SlotAPage {
-        target: MainFlashPage,
-        contents: &'static [u8; PAGE_SIZE],
-    }
+    struct ImagePage(&'static [u8; PAGE_SIZE]);
 
-    impl SlotAPage {
+    impl ImagePage {
         fn header() -> Self {
-            Self {
-                target: SLOT_A_SPLIT.0,
-                contents: &NEW_BL_PADDED.as_chunks::<PAGE_SIZE>().0[0],
-            }
+            Self(&NEW_BL_PADDED.as_chunks::<PAGE_SIZE>().0[0])
         }
 
-        fn body() -> impl Iterator<Item = Self> {
-            let (_, body) = SLOT_A_SPLIT;
-            body.into_iter()
-                .zip(&NEW_BL_PADDED.as_chunks::<PAGE_SIZE>().0[1..])
-                .map(|(target, contents)| Self { target, contents })
+        fn body() -> impl Iterator<Item = (SlotBodyPage<BL_BASE>, Self)> {
+            ResidentBootloader::body_pages().zip(
+                NEW_BL_PADDED.as_chunks::<PAGE_SIZE>().0[1..]
+                    .iter()
+                    .map(Self),
+            )
         }
 
         #[inline(never)]
-        fn is_current(self) -> bool {
-            flash::page_bytes(self.target).iter().eq(self.contents)
+        fn is_current(self, page: SlotBodyPage<BL_BASE>) -> bool {
+            flash::page_bytes(page.flash_page()).iter().eq(self.0)
         }
 
         // Share the SRAM staging copy between the header and body writes.
         #[inline(never)]
         fn program(
-            self,
+            page: MainFlashPage,
+            image: Self,
             ramcode: &RamcodeReady,
             buf: &mut FlashPage,
         ) -> Result<(), FlashProgramError> {
-            for (dst, &byte) in buf.bytes.iter_mut().zip(self.contents) {
+            for (dst, &byte) in buf.bytes.iter_mut().zip(image.0) {
                 *dst = byte;
             }
-            write_page(ramcode, self.target, buf)
+            write_page(ramcode, page, buf)
         }
     }
 
     hk32f030m::boot_bl_image!(
-        magic = BL_SLOT_B_MAGIC,
+        magic = StagedUpdater::MAGIC,
         bl_version = BL_VERSION_CURRENT,
         app_start_page = BOOTLOADER_PAGES_U8,
         entry = updater_main,
@@ -169,18 +148,21 @@ mod target {
         buf_slot: &mut MaybeUninit<FlashPage>,
     ) -> Result<(), InstallError> {
         // Invalidate the Slot A header first so a power cut falls back to Slot B.
-        let header = SlotAPage::header();
         let buf = fill_erased(buf_slot);
-        write_page(ramcode, header.target, buf)?;
+        let install = SlotInstall::<BL_BASE>::begin(|page| write_page(ramcode, page, buf))?;
 
         // Both iterators have the same compile-time-validated page count.
-        SlotAPage::body()
-            .filter(|page| !page.is_current())
-            .try_for_each(|page| page.program(ramcode, buf))?;
+        ImagePage::body()
+            .filter(|&(page, image)| !image.is_current(page))
+            .try_for_each(|(page, image)| {
+                install.write_body(page, |target| {
+                    ImagePage::program(target, image, ramcode, buf)
+                })
+            })?;
 
         // Commit the header last, then validate the full image before cleanup.
-        header.program(ramcode, buf)?;
-        verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)
+        install.commit(|target| ImagePage::program(target, ImagePage::header(), ramcode, buf))?;
+        ResidentBootloader::verify(slot_a_flash())
             .map(|_| ())
             .ok_or(InstallError::InvalidImage)
     }
@@ -231,8 +213,7 @@ mod target {
         // A protected Slot A must already be bootable before retiring the
         // app manifest. The shim can then boot Slot A into app recovery.
         if flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK {
-            verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)
-                .ok_or(InstallError::InvalidImage)?;
+            ResidentBootloader::verify(slot_a_flash()).ok_or(InstallError::InvalidImage)?;
             return Ok(Cleanup::ManifestOnly);
         }
 
@@ -242,8 +223,7 @@ mod target {
 
     fn update_slot_a() -> Result<(), InstallError> {
         let (embedded, _) = NEW_BL_PADDED.split_at(NEW_BL.len());
-        verify_bl_slot(embedded, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE)
-            .ok_or(InstallError::InvalidImage)?;
+        ResidentBootloader::verify(embedded).ok_or(InstallError::InvalidImage)?;
 
         #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
