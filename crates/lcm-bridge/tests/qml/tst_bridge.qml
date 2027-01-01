@@ -213,6 +213,10 @@ TestCase {
         var begin = intent(0)
         compare(begin[6], 19)
         intentReply(begin, 0)
+        compare(ui.phase, "upload")
+        verify(ui.transferring, "the acknowledged begin must expose upload progress")
+        compare(ui.progressPages, 0)
+        compare(ui.message, "Uploading page 0 / 112")
         var page = sent()
         compare(page[0], 0x44)
         compare(page[1], 2)
@@ -235,6 +239,8 @@ TestCase {
         compare(ui.page, 0)
         deliver(VescIf.pageReply(retry, 0))
         compare(ui.page, 1)
+        compare(ui.progressPages, 1)
+        verify(ui.transferring)
 
         compare(ui.appPageCount, 112, "the complete firmware image has 112 pages")
         for (var i = 1; i < 112; ++i) {
@@ -1080,6 +1086,25 @@ TestCase {
         deliver(helloReply(43, 120, 1))
         verify(ui.live && ui.lcmSeen)
         compare(ui.seenFrames, 1)
+    }
+
+    function test_slowHelloReplyIsFollowedByActiveSnapshotPoll() {
+        openSession()
+        var helloSentAt = 10000
+        ui.nextHello = 0
+        ui.nextPoll = 0
+        ui.tick(helloSentAt)
+        compare(Array.from(sent()), [2])
+
+        // The 200 ms reply arrives after the 150 ms waiting interval.
+        ui.clearPending()
+        ui.helloReply(new Uint8Array(helloReply(7, 40, 1)), helloSentAt + 200)
+        ui.tick(helloSentAt + 200)
+        compare(Array.from(sent()), [0x44, 1, token & 255, token >> 8])
+        deliver(snapshot(1, 1, 0, 7, 0, 0, 0))
+        compare(ui.phase, "upload")
+        compare(ui.page, 7)
+        compare(ui.message, "Uploading page 7 / 112")
     }
 
     function test_firstInstallWarningTracksFreshTrafficAndReconnect() {

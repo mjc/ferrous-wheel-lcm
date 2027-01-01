@@ -113,6 +113,40 @@ fn loading_timeout_is_refreshed_by_an_accepted_page() {
 }
 
 #[test]
+fn ui_upload_expiry_is_reported_even_while_polls_renew_the_session() {
+    let mut state = BridgeState::new();
+    let token = state.ui_open().token;
+    state.ui_begin_image(token, 19, 0x9d37).unwrap();
+    assert_eq!(
+        state.ui_accept_page(token, 0, &[0x5a; lcm_protocol::PAGE_SIZE]),
+        Ok(PageDecision::Accepted)
+    );
+
+    for elapsed_seconds in 1..=90 {
+        state.tick_ui(1_000);
+        let snapshot = state
+            .ui_snapshot(token)
+            .expect("a poll renews the active UI session lease");
+        if elapsed_seconds < 90 {
+            assert_eq!(snapshot.update_phase, UiUpdatePhase::Uploading);
+        } else {
+            assert_eq!(snapshot.update_phase, UiUpdatePhase::Error);
+            assert_eq!(
+                (snapshot.flags.bits() & 0xe0) >> 5,
+                UiUpdateError::Interrupted.id()
+            );
+        }
+    }
+    assert_eq!(state.update_snapshot().state, OtaState::Idle);
+
+    state.ui_begin_image(token, 20, 0x2718).unwrap();
+    assert_eq!(
+        state.ui_snapshot(token).unwrap().update_phase,
+        UiUpdatePhase::Uploading
+    );
+}
+
+#[test]
 fn loading_timeout_stops_when_the_image_is_armed() {
     let mut state = BridgeState::new();
     let mut body = [0x5a_u8; 256];

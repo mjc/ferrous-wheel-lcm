@@ -20,6 +20,7 @@ pub(super) struct UpdateFlow {
     pub(super) target_version: u32,
     pub(super) expected_crc16: u16,
     pub(super) next_page: u8,
+    pub(super) complete_upload_accepted: bool,
     pub(super) restarts_left: u8,
     pub(super) retry_after_ms: u16,
     pub(super) recovery_remaining_ms: u32,
@@ -35,6 +36,7 @@ impl UpdateFlow {
             target_version: 0,
             expected_crc16: 0,
             next_page: 0,
+            complete_upload_accepted: false,
             restarts_left: 0,
             retry_after_ms: 0,
             recovery_remaining_ms: 0,
@@ -98,7 +100,13 @@ impl UpdateFlow {
                     self.adopt(ota_state);
                 }
             }
-            UiUpdatePhase::Uploading | UiUpdatePhase::Done | UiUpdatePhase::Error => {}
+            UiUpdatePhase::Uploading => {
+                if ota_state != OtaState::Loading {
+                    self.error = UiUpdateError::Interrupted;
+                    self.phase = UiUpdatePhase::Error;
+                }
+            }
+            UiUpdatePhase::Done | UiUpdatePhase::Error => {}
             UiUpdatePhase::ExternalLoading => match ota_state {
                 OtaState::Loading => {}
                 state => self.adopt(state),
@@ -188,7 +196,15 @@ impl UiSession {
         if page >= UPDATE_PAGE_COUNT {
             return Err(SessionError::PageOutOfRange);
         }
-        if self.update.phase == UiUpdatePhase::Waiting
+        if self.update.complete_upload_accepted
+            && matches!(
+                self.update.phase,
+                UiUpdatePhase::Waiting
+                    | UiUpdatePhase::Ready
+                    | UiUpdatePhase::Sending
+                    | UiUpdatePhase::Done
+                    | UiUpdatePhase::Error
+            )
             && self.update.next_page == UPDATE_PAGE_COUNT
             && page < self.update.next_page
         {
@@ -227,6 +243,7 @@ impl UiSession {
             return Err(SessionError::NotUploading);
         }
         if armed {
+            self.update.complete_upload_accepted = true;
             self.update.begin_waiting(
                 self.update.target_version,
                 self.update.expected_crc16,

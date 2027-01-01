@@ -783,7 +783,6 @@ Rectangle {
         if (!sessionToken) {
             send([cmd.ui, uiSub.open])
         } else if (!busy && !settingsBusy && now >= nextHello) {
-            nextHello = now + (live || showInstallHint ? idlePollIntervalMs : waitingPollIntervalMs)
             nextPoll = now
             send([cmd.hello])
         } else {
@@ -854,6 +853,7 @@ Rectangle {
         }
         live = app && lastApp > 0 && now - lastApp < liveFrameMaxAgeMs
         linkState = live ? "LCM connected" : loader && fresh ? "Recovery mode" : "Waiting for LCM"
+        nextHello = now + (live || showInstallHint ? idlePollIntervalMs : waitingPollIntervalMs)
     }
     function uartFailed(status) {
         // The session is still valid. Only the LCM side of the bridge is down.
@@ -1095,6 +1095,8 @@ Rectangle {
         }
         switch (packet[uiRequestOffset.intentKind]) {
         case uiIntent.beginImage:
+            uiPhase = uiPhaseCode.upload
+            showUpdatePhase(uiPhaseCode.idle)
             sendPage()
             break
         case uiIntent.resetUpdate:

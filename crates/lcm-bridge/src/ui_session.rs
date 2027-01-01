@@ -276,6 +276,92 @@ mod tests {
     }
 
     #[test]
+    fn final_page_retry_remains_duplicate_while_sending_and_done() {
+        let (mut session, token) = opened(OtaState::Idle);
+        let crc16 = 0x9d37;
+        assert_eq!(session.begin_image(token, 7, crc16, false, false), Ok(()));
+        for page in 0..UPDATE_PAGE_COUNT - 1 {
+            assert_eq!(session.accept_page(token, page), Ok(PageDecision::Accepted));
+        }
+        let final_page = UPDATE_PAGE_COUNT - 1;
+        assert_eq!(
+            session.accept_page(token, final_page),
+            Ok(PageDecision::Complete { crc16 })
+        );
+        assert_eq!(session.image_armed(token, true), Ok(()));
+
+        session.advance(1, OtaState::Sending, 1, 0);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Sending);
+        assert_eq!(
+            session.accept_page(token, final_page),
+            Ok(PageDecision::Duplicate)
+        );
+
+        session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT, 7);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Done);
+        assert_eq!(
+            session.accept_page(token, final_page),
+            Ok(PageDecision::Duplicate)
+        );
+    }
+
+    #[test]
+    fn final_page_retry_after_error_keeps_token_and_upload_identity_checks() {
+        let (mut session, token) = opened(OtaState::Idle);
+        assert_eq!(session.begin_image(token, 7, 0x9d37, false, false), Ok(()));
+        for page in 0..UPDATE_PAGE_COUNT - 1 {
+            assert_eq!(session.accept_page(token, page), Ok(PageDecision::Accepted));
+        }
+        let final_page = UPDATE_PAGE_COUNT - 1;
+        assert!(matches!(
+            session.accept_page(token, final_page),
+            Ok(PageDecision::Complete { .. })
+        ));
+        assert_eq!(session.image_armed(token, true), Ok(()));
+        session.advance(1, OtaState::Error, 0, 0);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Error);
+        assert_eq!(
+            session.accept_page(token, final_page),
+            Ok(PageDecision::Duplicate)
+        );
+
+        let reopened = session.open(OtaState::Error, false);
+        assert_eq!(
+            session.accept_page(token, final_page),
+            Err(SessionError::StaleToken)
+        );
+        assert_eq!(session.update_phase(), UiUpdatePhase::Idle);
+        assert_eq!(
+            session.begin_image(reopened.token, 8, 0x2718, false, false),
+            Ok(())
+        );
+        assert_eq!(
+            session.accept_page(reopened.token, final_page),
+            Err(SessionError::PageOutOfOrder)
+        );
+    }
+
+    #[test]
+    fn rejected_final_page_does_not_create_a_retry_receipt() {
+        let (mut session, token) = opened(OtaState::Idle);
+        assert_eq!(session.begin_image(token, 7, 0x9d37, false, false), Ok(()));
+        for page in 0..UPDATE_PAGE_COUNT - 1 {
+            assert_eq!(session.accept_page(token, page), Ok(PageDecision::Accepted));
+        }
+        let final_page = UPDATE_PAGE_COUNT - 1;
+        assert!(matches!(
+            session.accept_page(token, final_page),
+            Ok(PageDecision::Complete { .. })
+        ));
+        assert_eq!(session.image_armed(token, false), Ok(()));
+        assert_eq!(session.update_phase(), UiUpdatePhase::Error);
+        assert_eq!(
+            session.accept_page(token, final_page),
+            Err(SessionError::NotUploading)
+        );
+    }
+
+    #[test]
     fn lost_page_reply_can_be_retried_after_the_qml_request_timeout() {
         let (mut session, token) = opened(OtaState::Idle);
         assert_eq!(session.begin_image(token, 7, 0x9d37, false, false), Ok(()));
