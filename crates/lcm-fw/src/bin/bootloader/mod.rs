@@ -7,16 +7,13 @@ mod registers;
 mod transport;
 
 use hk32f030m::hal::{
-    clock::{self, BootPeripherals},
+    clock::{self, BootPeripherals, ResetFlags},
     gpio,
     iwdg::{IwdgPrescaler, IwdgReload, Watchdog},
-    mmio, system,
+    system,
     time::MillisecondTick,
 };
-use hk32f030m::regs::{
-    BaudDivider, GPIO_LCKR, GPIO_LCKR_ALL_PINS, GPIO_LCKR_LOCK_KEY, GPIOA_BASE, GPIOB_BASE,
-    GPIOC_BASE, GPIOD_BASE, RCC_BASE, SysTickReload, USART1_BASE, rcc, usart1,
-};
+use hk32f030m::regs::{GPIOA_BASE, GPIOC_BASE, GPIOD_BASE};
 use install::maintenance;
 use lcm_fw::{
     board::{StatusLed, status_bar, wait_for_wake},
@@ -59,19 +56,6 @@ fn led(on: bool) {
     status_bar().fill_grb_masked::<10>(if on { RECOVERY } else { Grb::OFF }, cs);
 }
 
-#[derive(Clone, Copy)]
-struct ResetFlags(u32);
-
-impl ResetFlags {
-    const SFT: u32 = rcc::CSR_SFTRSTF;
-    const IWDG: u32 = rcc::CSR_IWDGRSTF;
-
-    #[inline(always)]
-    const fn is_cold_boot(self) -> bool {
-        self.0 & (Self::IWDG | Self::SFT) == 0
-    }
-}
-
 #[inline(always)]
 fn power_off(tick: &MillisecondTick) -> ! {
     // Clear status bar + PA1 LED before dropping power latch;
@@ -83,47 +67,8 @@ fn power_off(tick: &MillisecondTick) -> ! {
     wait_for_wake(tick)
 }
 
-const SYST_CSR: u32 = 0xe000_e010;
-const SYST_RVR: u32 = 0xe000_e014;
-const SYST_CVR: u32 = 0xe000_e018;
-const SYST_RELOAD_1KHZ: u32 = SysTickReload::from_hz(32_000_000, nonzero_u32(1_000)).raw();
-const USART1_BRR_115200: u32 = BaudDivider::from_pclk(32_000_000, nonzero_u32(115_200)).raw();
-
 #[inline(always)]
-fn lock_ports() -> Option<PortsLocked> {
-    let locked_val = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
-    let mut port = GPIOA_BASE;
-    while port <= GPIOD_BASE {
-        let lckr = port + GPIO_LCKR;
-        #[expect(
-            unsafe_code,
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "GPIOx_LCKR lock sequence on ports A..D"
-        )]
-        // SAFETY: HK32F030M vendor `GPIO_PinLockConfig` sequence
-        // (LCKK=1, LCKK=0, LCKK=1, 2 reads; bits 7:0 only per UM §8.3.8).
-        // All four GPIO clocks were enabled by `RCC_OPS`.
-        let r2 = unsafe {
-            mmio::write(lckr, locked_val);
-            mmio::write(lckr, GPIO_LCKR_ALL_PINS);
-            mmio::write(lckr, locked_val);
-            let _ = mmio::read(lckr);
-            mmio::read(lckr)
-        };
-        // Only require confirmation on ports A and B; HK32F030M's vendor driver
-        // (`GPIO_PinLockConfig`) does not guarantee `GPIOx_LCKR` lock readback on C/D.
-        if port < GPIOC_BASE && (r2 & locked_val) != locked_val {
-            return None;
-        }
-        port += GPIOB_BASE - GPIOA_BASE;
-    }
-    Some(PortsLocked)
-}
-
-struct PortsLocked;
-
-#[inline(always)]
-fn boot_verified_app(entry: manifest::VerifiedEntry, _ports_locked: PortsLocked) -> ! {
+fn boot_verified_app(entry: manifest::VerifiedEntry, _ports_locked: gpio::PortsLocked) -> ! {
     // Arm software IWDG (~3.0 s: Div256 + 1335) before booting app, then jump.
     Watchdog::start(IwdgPrescaler::Div256, IWDG_RELOAD_3S);
     #[expect(
@@ -140,17 +85,9 @@ fn boot_verified_app(entry: manifest::VerifiedEntry, _ports_locked: PortsLocked)
 #[inline(always)]
 fn bootloader_main() -> ! {
     system::disable_interrupts();
-    #[expect(
-        unsafe_code,
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "reset-entry RCC_CSR read and clear"
-    )]
-    // SAFETY: reset entry owns `RCC_CSR` and reads/clears reset cause flags once.
-    let reset_flags = unsafe {
-        let csr = mmio::read(RCC_BASE + rcc::CSR);
-        mmio::write(RCC_BASE + rcc::CSR, csr | rcc::CSR_RMVF);
-        ResetFlags(csr)
-    };
+    #[expect(unsafe_code, reason = "reset-entry reset cause read and clear")]
+    // SAFETY: reset entry owns RCC and reads the reset cause once.
+    let reset_flags = unsafe { clock::ResetFlags::take() };
     #[expect(unsafe_code, reason = "reset-entry 32 MHz HSI and 2 WS flash init")]
     // SAFETY: interrupts are masked at reset entry before flash/clock dividers depend on HSI.
     unsafe {
@@ -164,29 +101,11 @@ fn bootloader_main() -> ! {
     // SAFETY: Reset entry owns RCC and has initialized HSI and flash timing.
     unsafe {
         STARTUP.configure_clocks();
-        let mut wait = CLOCK_WAIT_LIMIT;
-        while mmio::read(RCC_BASE + rcc::CFGR) & rcc::CFGR_SWS_MASK != rcc::CFGR_SWS_HSI {
-            if wait == 0 {
-                system::sys_reset();
-            }
-            wait -= 1;
-        }
+        clock::wait_for_hsi_clock(CLOCK_WAIT_LIMIT);
     }
-    #[expect(
-        unsafe_code,
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "initialize SysTick and USART1 before claiming handles"
-    )]
-    // SAFETY: `SysTick` and `USART1` are clocked after RCC setup. Initialize
-    // 1 ms tick and 115200 8N1 polling before claiming `BootPeripherals`.
-    let periph = unsafe {
-        mmio::write(SYST_RVR, SYST_RELOAD_1KHZ);
-        mmio::write(SYST_CVR, 0);
-        mmio::write(SYST_CSR, 5);
-        mmio::write(USART1_BASE + usart1::BRR, USART1_BRR_115200);
-        mmio::write(USART1_BASE + usart1::CR1, usart1::CR1_ENABLE_TX_RX);
-        BootPeripherals::from_bootloader()
-    };
+    #[expect(unsafe_code, reason = "initialize bootloader polling peripherals")]
+    // SAFETY: reset entry exclusively owns SysTick and USART1, with their clocks ready.
+    let periph = unsafe { BootPeripherals::initialize_32mhz() };
     gpio::reset_pins::<GPIOC_BASE, GPIOC_RESET_MASK>();
     #[expect(unsafe_code, reason = "apply verified pre-boot PORT_C table")]
     // SAFETY: GPIO clocks are enabled and reset entry owns GPIO. Headlights are preset low.
@@ -209,10 +128,15 @@ fn bootloader_main() -> ! {
         STARTUP.configure_second_gpio()
     };
 
-    if let Some(entry) = maintenance(&periph.uart1, &periph.tick, reset_flags)
-        && let Some(ports_locked) = lock_ports()
-    {
-        boot_verified_app(entry, ports_locked);
+    if let Some(entry) = maintenance(&periph.uart1, &periph.tick, reset_flags) {
+        #[expect(
+            unsafe_code,
+            reason = "lock GPIO before handing off to the application"
+        )]
+        // SAFETY: startup enabled all GPIO clocks and retains exclusive access.
+        if let Some(ports_locked) = unsafe { gpio::lock_boot_ports() } {
+            boot_verified_app(entry, ports_locked);
+        }
     }
     power_off(&periph.tick);
 }
