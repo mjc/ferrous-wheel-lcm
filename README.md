@@ -81,3 +81,5 @@ The bridge includes the same app as the factory image, so you can skip the updat
 I put a lot of work into keeping the firmware easy to follow. The [settings menu](crates/lcm-fw/src/menu/mod.rs#L39-L48) is a good place to start. Each line in the Rust `match` tells you where the next click takes you. After idle shutoff, `None` means the menu closes. If I add a fifth setting and forget to say what happens when you click past it, the compiler catches it.
 
 If you'd like to experiment with the firmware, there's a simulator in the project. You can try out an idea without having an LCM on your desk.
+
+For a map of the code and tests, see the [contributor guide](docs/contributor-guide.md).
