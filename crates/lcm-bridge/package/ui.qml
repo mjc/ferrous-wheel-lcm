@@ -13,6 +13,7 @@ Rectangle {
     readonly property var commands: VescIf.commands()
     property bool connected: VescIf.isPortConnected()
 
+    // Keep the UI names aligned with lcm_protocol::bridge command IDs.
     readonly property var cmd: ({
         status: 0x01, hello: 0x02,
         updateBegin: 0x30, updatePage: 0x31, updateArm: 0x32,

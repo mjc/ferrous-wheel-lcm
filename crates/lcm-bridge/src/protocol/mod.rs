@@ -7,36 +7,14 @@ use vescpkg_rs::UartError;
 use crate::state::{
     BridgeState, HelloSnapshot, SettingsPollSnapshot, StatusSnapshot, UpdateSnapshot,
 };
+pub use lcm_protocol::bridge::{
+    CMD_HELLO, CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET,
+    CMD_STATUS, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED, CMD_UPDATE_ENTER_OTA,
+    CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS,
+};
 
-/// Command ID: read bridge status and the latest valid VESC frame seen from the LCM.
-pub const CMD_STATUS: u8 = 0x01;
-/// Command ID: compact startup/liveness status, embedded firmware version, and
-/// optional auto-queued fresh settings read (`[0x02]` or `[0x02, 0x01]`).
-pub const CMD_HELLO: u8 = 0x02;
 /// Maximum age in milliseconds for a captured frame to count as live on initial connect.
 pub const LIVE_FRAME_MAX_AGE_MS: u16 = 1_500;
-/// Begin loading a Rev 3 single-slot image.
-pub const CMD_UPDATE_BEGIN: u8 = 0x30;
-/// Upload one 128-byte Rev 3 application page.
-pub const CMD_UPDATE_PAGE: u8 = 0x31;
-/// Verify CRC-16 and arm Rev 3 page serving.
-pub const CMD_UPDATE_ARM: u8 = 0x32;
-/// Query Rev 3 staging and recovery progress.
-pub const CMD_UPDATE_STATUS: u8 = 0x33;
-/// Queue the Rev 3 app command that enters bootloader recovery.
-pub const CMD_UPDATE_ENTER_OTA: u8 = 0x34;
-/// Reset Rev 3 staging state.
-pub const CMD_UPDATE_RESET: u8 = 0x35;
-/// Query (`[0x36]`) or arm (`[0x36, 0x01]`) the compile-time bundled `.lcm` image.
-pub const CMD_UPDATE_EMBEDDED: u8 = 0x36;
-/// Queue a remote settings read from the LCM app (`[0x40]`).
-pub const CMD_SETTINGS_GET: u8 = 0x40;
-/// Queue a remote settings write to the LCM app (`[0x41, op, value]`).
-pub const CMD_SETTINGS_SET: u8 = 0x41;
-/// Poll remote settings request state and last verified snapshot (`[0x42]`).
-pub const CMD_SETTINGS_POLL: u8 = 0x42;
-/// Cancel any in-flight remote settings request (`[0x43]`).
-pub const CMD_SETTINGS_CANCEL: u8 = 0x43;
 
 /// Maximum UART TX frame built by the worker (Rev 3 page response).
 pub const MAX_TX_CHUNK: usize = lcm_protocol::update::RESPONSE_LEN;

@@ -2,6 +2,10 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use hk32f030m::PAGE_SIZE;
+use lcm_protocol::bridge::{
+    CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET,
+    CMD_UPDATE_STATUS,
+};
 use lcm_protocol::update::ImageVersion;
 use lcm_protocol::update::{self, APP_SLOT_SIZE};
 use std::{
@@ -14,12 +18,6 @@ use vescpkg_client::{
     AppDataExchangeError, AppDataReply, DeviceTarget, VescSession, open_vesc_session,
 };
 
-const CMD_UPDATE_BEGIN: u8 = 0x30;
-const CMD_UPDATE_PAGE: u8 = 0x31;
-const CMD_UPDATE_ARM: u8 = 0x32;
-const CMD_UPDATE_STATUS: u8 = 0x33;
-const CMD_UPDATE_ENTER_OTA: u8 = 0x34;
-const CMD_UPDATE_RESET: u8 = 0x35;
 const PAGE_MAX_ATTEMPTS: u8 = 3;
 const PAGE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 const _: () = assert!(APP_SLOT_SIZE.is_multiple_of(PAGE_SIZE));
