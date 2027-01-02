@@ -22,10 +22,10 @@ mod target {
         system,
     };
     use hk32f030m::regs::{GPIOA_BASE, Pin};
-    use hk32f030m::{INITIAL_MSP, MainFlashPage, PAGE_SIZE, SHIM_VECTORS_LEN};
+    use hk32f030m::{MainFlashPage, PAGE_SIZE};
     use lcm_protocol::update::{
-        BL_BASE, BL_SIZE, BL_SLOT_A_MAGIC, BOOTLOADER_PAGES_U8, PageIndex, SHIM_MARKER,
-        SHIM_PAGES_U8, SHIM_SIZE, verify_bl_slot,
+        BL_BASE, BL_SIZE, BOOTLOADER_PAGES_U8, PageIndex, ResidentBootloader, SHIM_PAGES_U8,
+        validate_shim_image,
     };
     use ramcode::PageOperation;
 
@@ -47,23 +47,7 @@ mod target {
 
     #[inline(never)]
     fn verify_embedded_shim() -> bool {
-        if SHIM_BYTES.len() < SHIM_VECTORS_LEN + 8 + 2 || SHIM_BYTES.len() > SHIM_SIZE {
-            return false;
-        }
-        let msp = u32::from_le_bytes([SHIM_BYTES[0], SHIM_BYTES[1], SHIM_BYTES[2], SHIM_BYTES[3]]);
-        let reset =
-            u32::from_le_bytes([SHIM_BYTES[4], SHIM_BYTES[5], SHIM_BYTES[6], SHIM_BYTES[7]]);
-        let marker_ok =
-            &SHIM_BYTES[SHIM_VECTORS_LEN..SHIM_VECTORS_LEN + 8] == SHIM_MARKER.as_slice();
-        let code_start = 0x0800_0000u32 + (SHIM_VECTORS_LEN as u32) + 8;
-        let code_end = 0x0800_0000u32 + (SHIM_BYTES.len() as u32) - 2;
-        let reset_target = reset & !1;
-        msp == INITIAL_MSP
-            && marker_ok
-            && (reset & 1) == 1
-            && reset_target >= code_start
-            && reset_target <= code_end
-            && vesc_protocol::crc16(SHIM_BYTES) == SHIM_CRC16
+        validate_shim_image(SHIM_BYTES).is_ok() && vesc_protocol::crc16(SHIM_BYTES) == SHIM_CRC16
     }
 
     fn fill_expected_page(dst: &mut [u8; PAGE_SIZE], phys_page: u8) {
@@ -115,7 +99,7 @@ mod target {
         // Abort safely BEFORE touching any flash if inputs or WRPR fail checks.
         if !verify_embedded_shim()
             || BL_BYTES.len() > BL_SIZE
-            || verify_bl_slot(BL_BYTES, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_none()
+            || ResidentBootloader::verify(BL_BYTES).is_none()
             || (flash::wrpr() & LEGACY_SHIM_BL_WRPR_MASK) != LEGACY_SHIM_BL_WRPR_MASK
         {
             system::halt();
@@ -139,7 +123,7 @@ mod target {
                 .chain(shim)
                 .all(|index| ensure_page(index, &mut buf, Some(&ramcode)))
                 && (0..BOOTLOADER_PAGES_U8).all(|index| ensure_page(index, &mut buf, None))
-                && verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_some()
+                && ResidentBootloader::verify(slot_a_flash()).is_some()
         });
 
         if !migrated {

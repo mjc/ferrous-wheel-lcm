@@ -4,68 +4,23 @@
 use crate::chip::{FLASH_BASE, FLASH_SIZE};
 use crate::firmware::audit::{self, Policy};
 use anyhow::{Context, Result, ensure};
-use hk32f030m::{INITIAL_MSP, SHIM_VECTORS_LEN};
 use lcm_protocol::update::{
     APP_BASE, APP_BODY_SIZE, APP_CODE_OFFSET, APP_MARKER, APP_SLOT_SIZE, BL_BASE,
     BL_BODY_LEN_OFFSET, BL_MIN_LEN, BL_SIZE, BOOTLOADER_SIZE, ImageVersion, MIN_APP_LEN,
-    ResidentBootloader, SHIM_BASE, SHIM_MARKER, SHIM_SIZE, SHIM_SIZE_U32, SLOT_B_BASE,
-    StagedUpdater, is_slot_b_header, verify_app,
+    ResidentBootloader, SHIM_BASE, SHIM_SIZE, SHIM_SIZE_U32, SLOT_B_BASE, StagedUpdater,
+    is_slot_b_header, validate_shim_image, verify_app,
 };
 
 /// Byte length of the loader/app identity marker.
 pub const MARKER_LEN: usize = APP_MARKER.len();
 /// Byte offset where executable Thumb code begins in a vector-less `PVAPP004` app.
 pub const CODE_OFFSET: usize = APP_CODE_OFFSET;
-const SHIM_CODE_OFFSET: usize = SHIM_VECTORS_LEN + MARKER_LEN;
-const MIN_SHIM_LEN: usize = SHIM_CODE_OFFSET + 2;
 const BL_OFFSET: usize = SHIM_SIZE;
 const _: () = assert!(BL_BASE == FLASH_BASE + SHIM_SIZE_U32);
 
-fn validate_role_vectors(
-    raw: &[u8],
-    base: u32,
-    max_len: usize,
-    marker: &[u8; 8],
-    label: &str,
-) -> Result<()> {
-    ensure!(
-        (MIN_SHIM_LEN..=max_len).contains(&raw.len()),
-        "{label} must contain {MIN_SHIM_LEN}..={max_len} bytes (got {})",
-        raw.len()
-    );
-    ensure!(
-        raw.get(SHIM_VECTORS_LEN..SHIM_CODE_OFFSET) == Some(marker.as_slice()),
-        "{label} marker mismatch at offset {SHIM_VECTORS_LEN}"
-    );
-    let msp = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    ensure!(
-        msp == INITIAL_MSP,
-        "invalid {label} initial MSP {msp:#010x}, expected {INITIAL_MSP:#010x}"
-    );
-    let code_start = base
-        .checked_add(u32::try_from(SHIM_CODE_OFFSET).context("shim code offset overflow")?)
-        .context("shim code start overflow")?;
-    let code_end = base + u32::try_from(raw.len() - 2).context("validated shim length overflow")?;
-    for (idx, chunk) in raw[4..SHIM_VECTORS_LEN]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .enumerate()
-    {
-        let vec = u32::from_le_bytes(*chunk);
-        let target = vec & !1;
-        ensure!(
-            vec & 1 == 1 && (code_start..=code_end).contains(&target),
-            "invalid {label} vector entry {} ({vec:#010x}, expected Thumb in {code_start:#010x}..={code_end:#010x})",
-            idx + 1
-        );
-    }
-    Ok(())
-}
-
 /// Validate an immutable Stage-0 micro-shim binary (`lcm-shim`, 256 B max).
 pub fn validate_shim(raw: &[u8]) -> Result<()> {
-    validate_role_vectors(raw, SHIM_BASE, SHIM_SIZE, SHIM_MARKER, "shim")?;
+    validate_shim_image(raw)?;
     audit::verify_binary(Policy::Standalone, SHIM_BASE, raw)?;
     Ok(())
 }
@@ -216,6 +171,11 @@ pub(crate) fn test_app_image(len: usize) -> Vec<u8> {
 
 #[cfg(test)]
 pub(crate) fn test_shim_image(len: usize) -> Vec<u8> {
+    use hk32f030m::{INITIAL_MSP, SHIM_VECTORS_LEN};
+    use lcm_protocol::update::SHIM_MARKER;
+
+    const SHIM_CODE_OFFSET: usize = SHIM_VECTORS_LEN + SHIM_MARKER.len();
+
     let mut out = vec![0u8; len];
     out[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
     let entry = SHIM_BASE + u32::try_from(SHIM_CODE_OFFSET).unwrap() + 1;

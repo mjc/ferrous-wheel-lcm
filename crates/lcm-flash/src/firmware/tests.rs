@@ -178,7 +178,7 @@ fn validate_bundle_accepts_bootloader_ending_in_0xff_and_odd_shim_tail() -> Resu
     let mut shim = update::test_shim_image(80);
     shim[78] = 0x00;
     shim[79] = 0xff;
-    // Point one vector at offset 78 so an unrounded 79-byte trim fails `validate_role_vectors`.
+    // Point one vector at offset 78 so an unrounded 79-byte trim omits part of its halfword.
     let tail_entry = lcm_protocol::update::SHIM_BASE + 78 + 1;
     shim[8..12].copy_from_slice(&tail_entry.to_le_bytes());
     let mut bl = update::test_bl_image(64);
@@ -201,6 +201,7 @@ fn validate_shim_and_bundle_reject_vector_targets_before_code_start() -> Result<
 
     // Exact lower bound (offset 72) is accepted by shim validation and bundle creation/validation.
     let mut at_start = update::test_shim_image(80);
+    let code_end = lcm_protocol::update::SHIM_BASE + u32::try_from(at_start.len() - 2)?;
     at_start[4..8].copy_from_slice(&(code_start | 1).to_le_bytes());
     update::validate_shim(&at_start)?;
     let valid_bundle = update::create_bundle(&at_start, &bl, version, &app)?;
@@ -219,9 +220,13 @@ fn validate_shim_and_bundle_reject_vector_targets_before_code_start() -> Result<
         let mut bad_shim = update::test_shim_image(80);
         let bad_entry = (lcm_protocol::update::SHIM_BASE + bad_offset) | 1;
         bad_shim[slot_offset..slot_offset + 4].copy_from_slice(&bad_entry.to_le_bytes());
-        assert!(
-            update::validate_shim(&bad_shim).is_err(),
-            "slot {slot_offset} offset {bad_offset} must be rejected by validate_shim"
+        let error = update::validate_shim(&bad_shim).expect_err("must reject target before code");
+        let index = slot_offset / 4;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid shim vector entry {index} ({bad_entry:#010x}, expected Thumb in {code_start:#010x}..={code_end:#010x})"
+            )
         );
         assert!(
             update::create_bundle(&bad_shim, &bl, version, &app).is_err(),
