@@ -87,6 +87,11 @@ mod target {
         entry = updater_main,
     );
 
+    #[inline(never)]
+    fn slot_a_flash(flash: &MainFlash) -> &[u8; BL_SIZE] {
+        flash.region::<BL_BASE, BL_SIZE>()
+    }
+
     enum InstallError {
         Flash,
         InvalidImage,
@@ -135,7 +140,7 @@ mod target {
 
         // Commit the header last, then validate the full image before cleanup.
         body.commit(|target| ImagePage::header().program(flash, target, ramcode))?;
-        ResidentBootloader::verify(flash.region::<BL_BASE, BL_SIZE>())
+        ResidentBootloader::verify(slot_a_flash(flash))
             .map(|_| ())
             .ok_or(InstallError::InvalidImage)
     }
@@ -181,7 +186,7 @@ mod target {
         flash: &mut MainFlash,
         ramcode: &RamcodeReady,
     ) -> Result<Cleanup, InstallError> {
-        let current = flash.region::<BL_BASE, BL_SIZE>();
+        let current = slot_a_flash(flash);
         if current.iter().eq(&NEW_BL_PADDED) {
             return Ok(Cleanup::ManifestAndUpdater);
         }
