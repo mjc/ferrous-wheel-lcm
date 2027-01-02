@@ -348,8 +348,8 @@ proptest! {
             } else {
                 match slot {
                     SettingSlot::Brightness => {
-                        let count = usize::from(lcm_core::anim::ceil_div_by_10(
-                            prefs.headlight_preset.percent().get(),
+                        let count = usize::from(lcm_core::anim::pixels_for_percent(
+                            prefs.headlight_preset.percent(),
                         ));
                         prop_assert_eq!(&p.pixels[..count], &[[200; 3]; BAR_PIXELS][..count]);
                         prop_assert_eq!(&p.pixels[count..], &[[0; 3]; BAR_PIXELS][count..]);

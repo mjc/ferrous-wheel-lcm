@@ -1,4 +1,4 @@
-use super::color::{div_by_10, div_by_43, rem_by_6, rem_by_10};
+use super::color::{div_by_10, rem_by_6, rem_by_10};
 use super::*;
 use crate::FootpadState;
 
@@ -39,7 +39,9 @@ fn byte_division_reciprocals_and_remainders_are_exhaustive() {
     for value in 0..=u8::MAX {
         assert_eq!(div_by_10(value), value / 10);
         assert_eq!(rem_by_10(value), value % 10);
-        assert_eq!(div_by_43(value), value / 43);
+        if let Some(percent) = crate::Percent::try_new(value) {
+            assert_eq!(pixels_for_percent(percent), value.div_ceil(10));
+        }
         assert_eq!(rem_by_6(value), value % 6);
     }
 }

@@ -13,8 +13,6 @@ const LIFT_HIDE_PITCH_RANGE: core::ops::Range<u8> = 76..105;
 const DUTY_BAR_MIN: u8 = 70;
 /// Battery percentage at or below which the status bar renders red (always visible).
 const BATTERY_RED_MAX_PCT: u8 = 20;
-/// Battery percentage threshold where the amber zone begins.
-const BATTERY_AMBER_MIN_PCT: u8 = BATTERY_RED_MAX_PCT + 1;
 /// Battery percentage at or below which the status bar renders amber (always visible).
 const BATTERY_AMBER_MAX_PCT: u8 = 40;
 /// Absolute ERPM above which riding footpad indicators begin fading out.
@@ -27,9 +25,6 @@ const FOOTPAD_FADE_RECIP: [u8; 9] = [255, 128, 85, 64, 51, 43, 36, 32, 28];
 const SLOW_RIDE_MIN_ERPM: u32 = 20;
 /// Maximum absolute ERPM (exclusive) for ALCM slow-riding battery display.
 const SLOW_RIDE_MAX_ERPM: u32 = 2000;
-
-/// Fixed-point Q0.16 representation of `1/10` (`round(65536 / 10)`).
-const TENTH_Q16: u16 = 6_554;
 
 /// Decoded headlight direction without brightness scaling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,15 +112,27 @@ impl Headlight {
     }
 }
 
-/// Scale one color channel by a Q0.16 factor (`0..=65535`) without linking
-/// `__aeabi_uidiv` on Cortex-M0 and clamping nonzero channels to at least `1`.
-#[inline(always)]
-fn scale_q16_nonzero(intensity: u8, scale_q16: NonZeroU16) -> u8 {
-    if intensity == 0 {
-        return 0;
+/// Brightness of the partial pixel after the last whole one.
+#[derive(Clone, Copy)]
+struct PartialPixel(NonZeroU16);
+
+impl PartialPixel {
+    fn split(percent: Percent) -> (u8, Option<Self>) {
+        // One tenth in Q0.16. For 1..=9 tenths every u8 channel rounds down
+        // exactly as it would with integer division by ten.
+        const TENTH: u16 = 6_554;
+        let (whole, tenths) = vesc_math::div_rem_const_u8::<10>(percent.get());
+        let fraction = NonZeroU16::new(u16::from(tenths) * TENTH).map(Self);
+        (whole, fraction)
     }
-    // `(u8 * u16) >> 16 <= (255 * 65_535) >> 16 == 254`, always fits in `u8`.
-    ((u32::from(intensity) * u32::from(scale_q16.get())) >> 16).to_le_bytes()[0].max(1)
+
+    fn scale(self, intensity: u8) -> u8 {
+        let scaled = (u32::from(intensity) * u32::from(self.0.get())) >> 16;
+        // Keep lit channels visible, even at 1% charge.
+        u8::try_from(scaled)
+            .unwrap_or(u8::MAX)
+            .max(intensity.min(1))
+    }
 }
 
 /// Exact `value / 3` for `u8` without triggering `__aeabi_uidiv` on Cortex-M0.
@@ -134,153 +141,116 @@ fn div_by_3(value: u8) -> u8 {
     vesc_math::div_const_u8::<3>(value)
 }
 
-/// Status-bar colors shared by the gauge and footpad indicators.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BarColor(u8);
+type Rgb = [u8; 3];
+type Pixels = [Rgb; BAR_PIXELS];
+const BLACK: Rgb = [0; 3];
 
-impl BarColor {
-    const RED: Self = Self(1);
-    const GREEN: Self = Self(1 << 1);
-    const BLUE: Self = Self(1 << 2);
-    const DIM_GREEN: Self = Self(1 << 3);
-    const TEAL: Self = Self(Self::GREEN.0 | Self::BLUE.0);
-    const AMBER: Self = Self(Self::RED.0 | Self::DIM_GREEN.0);
-    const WHITE: Self = Self(Self::RED.0 | Self::TEAL.0);
+/// Which battery levels may take over the status bar.
+#[derive(Clone, Copy)]
+pub enum BatteryVisibility {
+    /// Include healthy packs when parked, riding slowly or showing a reminder.
+    Always,
+    /// Show only the red and amber ranges.
+    LowOnly,
+}
 
-    fn has(self, channel: Self) -> bool {
-        self.0 & channel.0 != 0
+impl BatteryVisibility {
+    fn for_motion(motion: Motion, erpm: i32, slow_ride_battery: bool) -> Self {
+        match motion {
+            Motion::Parked { .. } => Self::Always,
+            Motion::Riding { .. }
+                if slow_ride_battery
+                    && erpm.unsigned_abs() > SLOW_RIDE_MIN_ERPM
+                    && erpm.unsigned_abs() < SLOW_RIDE_MAX_ERPM =>
+            {
+                Self::Always
+            }
+            Motion::Riding { .. } => Self::LowOnly,
+        }
+    }
+}
+
+struct Gauge {
+    full: u8,
+    fraction: Option<PartialPixel>,
+    color: Rgb,
+}
+
+impl Gauge {
+    fn whole(full: u8, color: Rgb) -> Self {
+        Self {
+            full,
+            fraction: None,
+            color,
+        }
+    }
+
+    fn fractional(percent: Percent, color: Rgb) -> Self {
+        let (full, fraction) = PartialPixel::split(percent);
+        Self {
+            full,
+            fraction,
+            color,
+        }
+    }
+
+    fn duty(duty: Percent, alarm: DutyAlertThreshold, intensity: u8) -> Self {
+        let color = if duty.get() >= alarm.get() {
+            [intensity, 0, 0]
+        } else {
+            [0, intensity, 0]
+        };
+        Self::whole(div_by_10(duty.get()), color)
+    }
+
+    fn battery(percent: Percent, visibility: BatteryVisibility, intensity: u8) -> Option<Self> {
+        let red = [intensity, 0, 0];
+        let amber = [intensity, div_by_3(intensity), 0];
+        match (percent.get(), visibility) {
+            // A depleted pack must still light one red pixel.
+            (0, _) => Some(Self::whole(1, red)),
+            (..=BATTERY_RED_MAX_PCT, _) => Some(Self::fractional(percent, red)),
+            (..=BATTERY_AMBER_MAX_PCT, _) => Some(Self::fractional(percent, amber)),
+            (_, BatteryVisibility::Always) => Some(Self::fractional(percent, [intensity; 3])),
+            (_, BatteryVisibility::LowOnly) => None,
+        }
     }
 
     #[inline(always)]
-    fn to_rgb(self, intensity: u8) -> [u8; 3] {
-        let red = if self.has(Self::RED) { intensity } else { 0 };
-        let green = if self.has(Self::GREEN) {
-            intensity
-        } else if self.has(Self::DIM_GREEN) {
-            div_by_3(intensity)
-        } else {
-            0
+    fn paint(self, pixels: &mut Pixels) {
+        crate::anim::fill_bar(pixels, self.full, self.color);
+        let lead = pixels.get_mut(usize::from(self.full));
+        if let Some((pixel, partial)) = lead.zip(self.fraction) {
+            for (channel, value) in pixel.iter_mut().zip(self.color) {
+                *channel = partial.scale(value);
+            }
+        }
+    }
+}
+
+/// A visible footpad indicator, ready to paint over the battery gauge.
+pub struct FootpadBar {
+    pads: FootpadState,
+    color: Rgb,
+}
+
+impl FootpadBar {
+    fn default_color<B>(source: &Source<B>, intensity: u8) -> Rgb {
+        match source {
+            Source::Refloat { .. } => [0, intensity, intensity],
+            Source::Vesc => [0, 0, intensity],
+        }
+    }
+
+    /// Paint the active halves of the bar and clear the remaining pixels.
+    pub fn paint(self, pixels: &mut Pixels) {
+        let (start, end) = match self.pads {
+            FootpadState::None => (0, 0),
+            FootpadState::Left => (0, 5),
+            FootpadState::Right => (5, 10),
+            FootpadState::Both => (0, 10),
         };
-        let blue = if self.has(Self::BLUE) { intensity } else { 0 };
-        [red, green, blue]
-    }
-}
-
-/// Mutually exclusive status-bar rendering target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BarPattern {
-    /// Leave all pixels dark (normal riding with healthy battery and duty < 70%).
-    Off,
-    /// Fill `0..count` at full intensity and optionally dim pixel `count` by
-    /// `lead_q16 / 65536` when the optional fraction is present.
-    Gauge {
-        count: u8,
-        lead_q16: Option<NonZeroU16>,
-        color: BarColor,
-    },
-}
-
-/// Share the channel calculations across gauge modes on Cortex-M0.
-#[inline(never)]
-fn paint_gauge(
-    pixels: &mut [[u8; 3]; BAR_PIXELS],
-    count: u8,
-    lead_q16: Option<NonZeroU16>,
-    color: BarColor,
-    intensity: u8,
-) {
-    let rgb = color.to_rgb(intensity);
-    crate::anim::fill_bar(pixels, count, rgb);
-    if let Some((lead_q16, lead)) =
-        lead_q16.and_then(|q| pixels.get_mut(usize::from(count)).map(|p| (q, p)))
-    {
-        for (dst, ch) in lead.iter_mut().zip(rgb) {
-            *dst = scale_q16_nonzero(ch, lead_q16);
-        }
-    }
-}
-
-#[inline(always)]
-fn paint_footpads(pixels: &mut [[u8; 3]; BAR_PIXELS], pads: FootpadState, rgb: [u8; 3]) {
-    let (start, end) = match pads {
-        FootpadState::None => (0, 0),
-        FootpadState::Left => (0, 5),
-        FootpadState::Right => (5, 10),
-        FootpadState::Both => (0, 10),
-    };
-    crate::anim::fill_range(pixels, start, end, rgb);
-}
-
-/// Compute Floatwheel's footpad fade scale (`None` once faded out at `|erpm| >= 475`).
-///
-/// Parked footpads always render at full scale (`255`); riding footpads hold
-/// full scale through `250` ERPM and then fade via `1 + (|erpm| - 250) / 25`.
-#[inline(always)]
-fn footpad_fade_scale(motion: Motion, erpm: i32) -> Option<u8> {
-    let Motion::Riding { .. } = motion else {
-        return Some(255);
-    };
-    let abs_erpm = erpm.unsigned_abs();
-    if abs_erpm <= FOOTPAD_FADE_START_ERPM {
-        return Some(255);
-    }
-    // Exact `(abs_erpm - 250) / 25` (`0..=8`) without `__aeabi_uidiv` or 32-bit literal on Cortex-M0.
-    if abs_erpm >= FOOTPAD_FADE_END_ERPM {
-        return None;
-    }
-    let diff = (abs_erpm - FOOTPAD_FADE_START_ERPM).to_le_bytes()[0];
-    let step = ((u16::from(diff) * 41) >> 10).to_le_bytes()[0];
-    FOOTPAD_FADE_RECIP.get(usize::from(step)).copied()
-}
-
-/// Select the fractional leading-LED battery bar from an already-computed pack
-/// percentage (`0..=100`).
-///
-/// `0%` renders 1 solid red pixel so a depleted pack stays visible both parked
-/// and while riding. `1..=20%` is red, `21..=40%` is amber, and `> 40%` is
-/// white when parked or off while riding.
-#[inline(always)]
-fn classify_battery_bar(percent: Percent, parked: bool) -> BarPattern {
-    let percent = percent.get();
-    if percent > BATTERY_AMBER_MAX_PCT && !parked {
-        return BarPattern::Off;
-    }
-    let color = match percent {
-        0 => {
-            return BarPattern::Gauge {
-                count: 1,
-                lead_q16: None,
-                color: BarColor::RED,
-            };
-        }
-        1..=BATTERY_RED_MAX_PCT => BarColor::RED,
-        BATTERY_AMBER_MIN_PCT..=BATTERY_AMBER_MAX_PCT => BarColor::AMBER,
-        _ => BarColor::WHITE,
-    };
-    let (full, rem) = vesc_math::div_rem_const_u8::<10>(percent);
-    BarPattern::Gauge {
-        count: full,
-        lead_q16: NonZeroU16::new(u16::from(rem) * TENTH_Q16),
-        color,
-    }
-}
-
-#[inline(always)]
-const fn is_parked(motion: Motion) -> bool {
-    match motion {
-        Motion::Parked { .. } => true,
-        Motion::Riding { .. } => false,
-    }
-}
-
-#[inline(always)]
-const fn is_slow_riding(motion: Motion, erpm: i32) -> bool {
-    match motion {
-        Motion::Riding { .. } => {
-            let abs_erpm = erpm.unsigned_abs();
-            abs_erpm > SLOW_RIDE_MIN_ERPM && abs_erpm < SLOW_RIDE_MAX_ERPM
-        }
-        Motion::Parked { .. } => false,
+        crate::anim::fill_range(pixels, start, end, self.color);
     }
 }
 
@@ -301,24 +271,32 @@ impl Display {
     ) -> Option<Percent> {
         match (duty_alarm, motion) {
             (
-                Some(_threshold),
+                Some(_),
                 Motion::Riding {
                     duty: duty @ DUTY_BAR_MIN..=100,
                     ..
                 },
-            ) => match Percent::try_new(duty) {
-                Some(duty) => Some(duty),
-                None => None,
-            },
+            ) => Percent::try_new(duty),
             _ => None,
         }
     }
 
     /// Compute Floatwheel's footpad fade scale (`None` once faded out at `|erpm| >= 475`).
+    ///
+    /// Parked footpads always render at full scale (`255`); riding footpads hold
+    /// full scale through `250` ERPM and then fade via `1 + (|erpm| - 250) / 25`.
     #[inline(always)]
     #[must_use]
     pub fn footpad_fade_scale(motion: Motion, erpm: i32) -> Option<u8> {
-        footpad_fade_scale(motion, erpm)
+        match (motion, erpm.unsigned_abs()) {
+            (Motion::Parked { .. }, _) | (_, ..=FOOTPAD_FADE_START_ERPM) => Some(u8::MAX),
+            (_, FOOTPAD_FADE_END_ERPM..) => None,
+            (_, speed) => {
+                let delta = u8::try_from(speed - FOOTPAD_FADE_START_ERPM).ok()?;
+                let step = vesc_math::div_const_u8::<25>(delta);
+                FOOTPAD_FADE_RECIP.get(usize::from(step)).copied()
+            }
+        }
     }
 
     /// Track headlight direction only, without decoding or scaling brightness.
@@ -354,45 +332,25 @@ impl Display {
         duty: Percent,
         duty_alarm: DutyAlertThreshold,
         bar_intensity: u8,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
+        pixels: &mut Pixels,
     ) {
-        let color = if duty.get() >= duty_alarm.get() {
-            BarColor::RED
-        } else {
-            BarColor::GREEN
-        };
-        paint_gauge(pixels, div_by_10(duty.get()), None, color, bar_intensity);
+        Gauge::duty(duty, duty_alarm, bar_intensity).paint(pixels);
     }
 
-    /// Paint footpads with a precomputed `fade_scale`, returning `false` when
-    /// scaling collapsed the color to `[0; 3]` so the caller can fall through to
-    /// the battery bar.
-    pub fn paint_footpad_bar<I, V, B>(
+    /// Select the footpad indicator. A fully faded color leaves the battery visible.
+    #[must_use]
+    pub fn footpad_bar<I, V, B>(
         t: &Telemetry<I, V, B>,
-        fade_scale: u8,
-        bar_intensity: u8,
-        pad_color_rgb: Option<[u8; 3]>,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) -> bool {
-        let mut rgb = match pad_color_rgb {
-            Some(base) => base,
-            None => {
-                let color = match t.source {
-                    Source::Refloat { .. } => BarColor::TEAL,
-                    Source::Vesc => BarColor::BLUE,
-                };
-                color.to_rgb(bar_intensity)
-            }
-        };
-        for ch in &mut rgb {
-            *ch = scale_u8(*ch, fade_scale);
-        }
-        if rgb != [0; 3] {
-            paint_footpads(pixels, t.pads, rgb);
-            true
-        } else {
-            false
-        }
+        fade: u8,
+        intensity: u8,
+        custom: Option<Rgb>,
+    ) -> Option<FootpadBar> {
+        let base = custom.unwrap_or_else(|| FootpadBar::default_color(&t.source, intensity));
+        let color = base.map(|ch| scale_u8(ch, fade));
+        (color != BLACK && !t.pads.is_clear()).then_some(FootpadBar {
+            pads: t.pads,
+            color,
+        })
     }
 
     /// Paint the battery gauge (or clear while riding with healthy SoC).
@@ -401,27 +359,22 @@ impl Display {
         t: &Telemetry<I, V, B>,
         bar_intensity: u8,
         slow_ride_battery: bool,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
+        pixels: &mut Pixels,
     ) {
-        let show_healthy =
-            is_parked(t.motion) || (slow_ride_battery && is_slow_riding(t.motion, t.erpm));
-        Self::paint_charge(percent, show_healthy, bar_intensity, pixels);
+        let visibility = BatteryVisibility::for_motion(t.motion, t.erpm, slow_ride_battery);
+        Self::paint_charge(percent, visibility, bar_intensity, pixels);
     }
 
     /// Draw a charge gauge with explicit healthy-pack visibility for ride reminders.
     pub fn paint_charge(
         percent: Percent,
-        show_healthy: bool,
+        visibility: BatteryVisibility,
         bar_intensity: u8,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
+        pixels: &mut Pixels,
     ) {
-        match classify_battery_bar(percent, show_healthy) {
-            BarPattern::Off => crate::anim::fill_bar(pixels, 0, [0; 3]),
-            BarPattern::Gauge {
-                count,
-                lead_q16,
-                color,
-            } => paint_gauge(pixels, count, lead_q16, color, bar_intensity),
+        match Gauge::battery(percent, visibility, bar_intensity) {
+            Some(gauge) => gauge.paint(pixels),
+            None => crate::anim::fill_bar(pixels, 0, BLACK),
         }
     }
 }
@@ -431,10 +384,6 @@ mod tests {
     use super::*;
     use crate::{Decivolts, LcmBrightness, RefloatState};
 
-    fn nz(value: u16) -> NonZeroU16 {
-        NonZeroU16::new(value).expect("positive test scale")
-    }
-
     fn status_bar_with_options(
         percent: Percent,
         t: &Telemetry,
@@ -442,7 +391,7 @@ mod tests {
         duty_alarm_pct: u8,
         pad_color_rgb: Option<[u8; 3]>,
         slow_ride_battery: bool,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
+        pixels: &mut Pixels,
     ) {
         if let Some(threshold) = DutyAlertThreshold::try_new(duty_alarm_pct)
             && let Some(duty) = Display::high_duty_override(t.motion, Some(threshold))
@@ -452,8 +401,9 @@ mod tests {
         }
         if !t.pads.is_clear()
             && let Some(scale) = Display::footpad_fade_scale(t.motion, t.erpm)
-            && Display::paint_footpad_bar(t, scale, bar_intensity, pad_color_rgb, pixels)
+            && let Some(footpads) = Display::footpad_bar(t, scale, bar_intensity, pad_color_rgb)
         {
+            footpads.paint(pixels);
             return;
         }
         Display::paint_battery_bar(percent, t, bar_intensity, slow_ride_battery, pixels);
@@ -490,15 +440,18 @@ mod tests {
     fn fractional_tenth_matches_division_and_keeps_1pct_visible() {
         for intensity in 1..=u8::MAX {
             for rem in 1..=9u8 {
+                let (_, fraction) = PartialPixel::split(percent(rem));
+                let partial = fraction.expect("partial pixel");
                 let expected = (u32::from(intensity) * u32::from(rem) / 10) as u8;
                 assert_eq!(
-                    scale_q16_nonzero(intensity, nz(u16::from(rem) * TENTH_Q16)),
+                    partial.scale(intensity),
                     expected.max(1),
                     "intensity={intensity}, rem={rem}"
                 );
             }
         }
-        assert_eq!(scale_q16_nonzero(0, nz(5 * TENTH_Q16)), 0);
+        let (_, half) = PartialPixel::split(percent(5));
+        assert_eq!(half.expect("partial pixel").scale(0), 0);
     }
 
     #[test]
@@ -511,9 +464,6 @@ mod tests {
             assert_eq!(bar, ((u16::from(pct) * 255) / 100) as u8);
             assert_eq!(scale_u8(v, 0), 0);
             assert_eq!(scale_u8(v, 255), v);
-        }
-        for delta in 0..250u32 {
-            assert_eq!(((delta * 5_243) >> 17), delta / 25);
         }
     }
 
@@ -534,27 +484,21 @@ mod tests {
                 &mut parked_pixels,
             );
 
-            let expected_color = if pct <= 20 {
-                BarColor::RED
-            } else if pct <= 40 {
-                BarColor::AMBER
-            } else {
-                BarColor::WHITE
+            let expected_color = match pct {
+                0..=20 => [255, 0, 0],
+                21..=40 => [255, 85, 0],
+                _ => [255; 3],
             };
             let mut expected = [[0u8; 3]; BAR_PIXELS];
             if pct == 0 {
-                expected[0] = BarColor::RED.to_rgb(bar_intensity);
+                expected[0] = expected_color;
             } else {
                 let full = usize::from(pct / 10);
                 let rem = pct % 10;
-                for slot in &mut expected[..full] {
-                    *slot = expected_color.to_rgb(bar_intensity);
-                }
+                expected[..full].fill(expected_color);
                 if rem > 0 {
-                    expected[full] = expected_color.to_rgb(scale_q16_nonzero(
-                        bar_intensity,
-                        nz(u16::from(rem) * TENTH_Q16),
-                    ));
+                    expected[full] =
+                        expected_color.map(|ch| (u16::from(ch) * u16::from(rem) / 10) as u8);
                 }
             }
             assert_eq!(
@@ -675,7 +619,7 @@ mod tests {
                     );
                 }
                 None => {
-                    let expected_lead = scale_q16_nonzero(intensity, nz(5 * TENTH_Q16));
+                    let expected_lead = (intensity / 2).max(1);
                     assert_eq!(pixels[0], [intensity, 0, 0], "erpm={erpm}");
                     assert_eq!(pixels[1], [expected_lead, 0, 0], "erpm={erpm}");
                     assert_eq!(pixels[2..], [[0; 3]; 8], "erpm={erpm}");

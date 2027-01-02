@@ -7,7 +7,7 @@ mod tests;
 
 use color::rem_by_6;
 pub use color::{
-    BAR_PIXELS, ceil_div_by_10, fill_bar, fill_range, hsv_to_rgb, rem_by_10, scale_pct_to_u8,
+    BAR_PIXELS, fill_bar, fill_range, hsv_to_rgb, pixels_for_percent, rem_by_10, scale_pct_to_u8,
     scale_u8, tri_wave,
 };
 

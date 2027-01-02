@@ -33,8 +33,9 @@ fn status_bar_with_options(
     }
     if !t.pads.is_clear()
         && let Some(scale) = Display::footpad_fade_scale(t.motion, t.erpm)
-        && Display::paint_footpad_bar(t, scale, bar_intensity, pad_color_rgb, pixels)
+        && let Some(footpads) = Display::footpad_bar(t, scale, bar_intensity, pad_color_rgb)
     {
+        footpads.paint(pixels);
         return;
     }
     Display::paint_battery_bar(percent, t, bar_intensity, slow_ride_battery, pixels);

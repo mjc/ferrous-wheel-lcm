@@ -21,7 +21,9 @@ pub mod anim;
 /// Battery alert policy and board-agnostic VESC state-of-charge tracking.
 pub mod battery;
 mod display;
-pub use display::{Display, Headlight, HeadlightDir, HeadlightDrive};
+pub use display::{
+    BatteryVisibility, Display, FootpadBar, Headlight, HeadlightDir, HeadlightDrive,
+};
 /// Smooth headlight PWM fader, direction crossfade, and remote brightness tracking.
 pub mod fader;
 /// Fixed-point VESC `COMM_GET_IMU_DATA` decoder and lift/roll orientation tracking.
