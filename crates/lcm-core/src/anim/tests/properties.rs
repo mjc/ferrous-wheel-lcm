@@ -56,17 +56,6 @@ proptest! {
     }
 
     #[test]
-    fn ceil_div_by_10_exact_through_250_saturates_above(value in any::<u8>()) {
-        let got = ceil_div_by_10(value);
-        if value <= 250 {
-            prop_assert_eq!(got, value.div_ceil(10));
-        } else {
-            // Documents u8::saturating_add(9) capping at 255 -> 25 instead of 26.
-            prop_assert_eq!(got, 25);
-        }
-    }
-
-    #[test]
     fn hsv_to_rgb_preserves_value_and_full_saturation(hue in any::<u8>(), val in any::<u8>()) {
         let rgb = hsv_to_rgb(hue, val);
         let max_ch = rgb[0].max(rgb[1]).max(rgb[2]);

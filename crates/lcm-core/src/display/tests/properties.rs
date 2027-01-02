@@ -1,7 +1,7 @@
 use super::*;
 use crate::strategies::{arb_brightness, arb_footpad_state, arb_percent};
 use crate::{Decivolts, RefloatState};
-use core::num::{NonZeroU8, NonZeroU16};
+use core::num::NonZeroU8;
 use proptest::prelude::*;
 
 fn arb_source() -> impl Strategy<Value = Source> {
@@ -81,6 +81,27 @@ fn model_battery_pixels(percent: u8, intensity: u8, show_healthy: bool) -> [[u8;
     out
 }
 
+#[test]
+fn charge_gauge_matches_every_level_and_intensity() {
+    for (visibility, show_healthy) in [
+        (BatteryVisibility::Always, true),
+        (BatteryVisibility::LowOnly, false),
+    ] {
+        for level in 0..=100 {
+            let percent = Percent::try_new(level).expect("valid percent");
+            for intensity in 0..=u8::MAX {
+                let mut pixels = [[255; 3]; BAR_PIXELS];
+                Display::paint_charge(percent, visibility, intensity, &mut pixels);
+                assert_eq!(
+                    pixels,
+                    model_battery_pixels(level, intensity, show_healthy),
+                    "level={level}, intensity={intensity}, show_healthy={show_healthy}"
+                );
+            }
+        }
+    }
+}
+
 fn model_footpad_pixels(pads: FootpadState, rgb: [u8; 3]) -> [[u8; 3]; BAR_PIXELS] {
     let mut out = [[0u8; 3]; BAR_PIXELS];
     let (lo, hi) = match pads {
@@ -107,6 +128,21 @@ fn model_fade(motion: Motion, erpm: i32) -> Option<u8> {
     } else {
         let step = (abs_erpm - FOOTPAD_FADE_START_ERPM) / 25;
         Some(FOOTPAD_FADE_RECIP[step as usize])
+    }
+}
+
+#[test]
+fn footpad_fade_matches_every_step_in_both_directions() {
+    let riding = Motion::Riding {
+        duty: 20,
+        inverted: false,
+    };
+    for erpm in -500..=500 {
+        assert_eq!(
+            Display::footpad_fade_scale(riding, erpm),
+            model_fade(riding, erpm),
+            "erpm={erpm}"
+        );
     }
 }
 
@@ -137,16 +173,13 @@ proptest! {
         pct in arb_percent(),
     ) {
         prop_assert_eq!(div_by_3(value), value / 3);
-        let expected_q16 = if intensity == 0 || rem == 0 {
+        let expected_channel = if intensity == 0 || rem == 0 {
             0
         } else {
             ((u32::from(intensity) * u32::from(rem)) / 10).max(1) as u8
         };
-        if let Some(scale) = NonZeroU16::new(u16::from(rem) * TENTH_Q16) {
-            prop_assert_eq!(scale_q16_nonzero(intensity, scale), expected_q16);
-        } else {
-            prop_assert_eq!(expected_q16, 0);
-        }
+        let (_, fraction) = PartialPixel::split(Percent::try_new(rem).expect("valid percent"));
+        prop_assert_eq!(fraction.map_or(0, |pixel| pixel.scale(intensity)), expected_channel);
         let bar = crate::anim::scale_pct_to_u8(pct);
         prop_assert_eq!(bar, (u16::from(pct.get()) * 255 / 100) as u8);
     }
@@ -158,15 +191,15 @@ proptest! {
     ) {
         let riding = Motion::Riding { duty: 20, inverted: false };
         let parked = Motion::Parked { pitch: 0 };
-        prop_assert_eq!(footpad_fade_scale(parked, erpm), Some(255));
-        let s = footpad_fade_scale(riding, erpm);
+        prop_assert_eq!(Display::footpad_fade_scale(parked, erpm), Some(255));
+        let s = Display::footpad_fade_scale(riding, erpm);
         prop_assert_eq!(s, model_fade(riding, erpm));
-        prop_assert_eq!(s, footpad_fade_scale(riding, -erpm));
+        prop_assert_eq!(s, Display::footpad_fade_scale(riding, -erpm));
 
         let abs1 = erpm.unsigned_abs();
         let abs2 = abs1.saturating_add(delta);
-        let s1 = footpad_fade_scale(riding, abs1 as i32).unwrap_or(0);
-        let s2 = footpad_fade_scale(riding, abs2 as i32).unwrap_or(0);
+        let s1 = Display::footpad_fade_scale(riding, abs1 as i32).unwrap_or(0);
+        let s2 = Display::footpad_fade_scale(riding, abs2 as i32).unwrap_or(0);
         prop_assert!(s2 <= s1);
     }
 
