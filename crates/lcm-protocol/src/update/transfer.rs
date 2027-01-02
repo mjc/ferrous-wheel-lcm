@@ -98,8 +98,10 @@ impl Installer {
         }
     }
 
-    /// Encode the next page request. The current installed version is included
-    /// until the manifest is invalidated; subsequent requests use version zero.
+    /// Encode the next page request. Manifest requests announce the installed
+    /// version (or zero if none), subsequent page requests echo the accepted
+    /// manifest response's version header, completion sends the newly installed
+    /// version, and failure sends zero.
     pub fn request_into(&self, frame: &mut [u8; REQUEST_LEN]) {
         let version = match self.state {
             InstallerState::AwaitManifest { current } => current.map_or(0, ImageVersion::get),
