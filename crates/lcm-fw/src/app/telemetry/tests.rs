@@ -214,23 +214,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
-    fn fresh_input_bit_packing_round_trips(
-        pads in arb_footpad(),
-        stationary in any::<bool>(),
-        control_ok in any::<bool>(),
-        locked in any::<bool>(),
-        fault in any::<bool>(),
-    ) {
-        let fi = super::FreshInput::new(pads, stationary, control_ok, locked, fault);
-        prop_assert_eq!(fi.pads(), pads);
-        prop_assert_eq!(fi.allows_parked_actions(), stationary && pads.is_clear());
-        prop_assert_eq!(fi.control_pads(), control_ok.then_some(pads));
-        prop_assert_eq!(fi.locked(), locked);
-        prop_assert_eq!(fi.fault(), fault);
-    }
-
-    #[test]
-    fn fresh_input_maps_parked_pads_riding_and_fault_while_ignoring_opaque_relay(
+    fn live_reading_maps_parked_pads_riding_and_fault_while_ignoring_opaque_relay(
         state in arb_refloat_state(),
         pads in arb_footpad(),
         handtest in any::<bool>(),
@@ -272,7 +256,7 @@ proptest! {
         let ev_relay = poll_refloat(&mut t_relay, &buf_relay[..len_relay]);
 
         prop_assert_eq!(ev_plain, ev_relay);
-        prop_assert_eq!(t_plain.fresh_input(), t_relay.fresh_input());
+        prop_assert_eq!(t_plain.live(), t_relay.live());
         prop_assert_eq!(t_plain.allows_enter_ota(), t_relay.allows_enter_ota());
         prop_assert_eq!(t_plain.is_stationary_for_settings(), t_relay.is_stationary_for_settings());
         prop_assert_eq!(t_plain.allows_fault_kill(), t_relay.allows_fault_kill());
@@ -283,8 +267,8 @@ proptest! {
         };
         prop_assert_eq!(sample.pads, pads);
         assert!(matches!(sample.source, Source::Refloat { state: got, handtest: got_handtest, .. } if got == state && got_handtest == handtest));
-        prop_assert_eq!(t_plain.fresh_input().locked(), state == RefloatState::Disabled);
-        prop_assert_eq!(t_plain.fresh_input().fault(), fault != 0);
+        prop_assert_eq!(t_plain.live().is_some_and(super::Reading::locked), state == RefloatState::Disabled);
+        prop_assert_eq!(t_plain.live().is_some_and(super::Reading::fault), fault != 0);
         prop_assert_eq!(ev_plain, ev_relay);
     }
 
@@ -471,22 +455,15 @@ proptest! {
             if consecutive_misses >= u16::from(TELEMETRY_STALE_MISSES) {
                 prop_assert_eq!(tracker.current(), None);
             }
-            let input = tracker.fresh_input();
             prop_assert_eq!(tracker.is_stationary_for_settings(), expected_settings_stationary);
-            prop_assert_eq!(
-                tracker.allows_enter_ota(),
-                expected_settings_stationary && input.pads().is_clear()
-            );
-            if let Some(s) = tracker.fresh_current() {
+            prop_assert_eq!(tracker.allows_enter_ota(), expected_settings_stationary && tracker.current().is_some_and(|s| s.pads.is_clear()));
+            if let Some(input) = tracker.live() {
+                let s = tracker.display().expect("live reading has a display");
                 prop_assert_eq!(input.pads(), s.pads);
                 prop_assert_eq!(input.locked(), is_disabled_refloat(s));
                 prop_assert_eq!(input.fault(), s.fault.is_some());
-                prop_assert_eq!(input.control_pads(), tracker.is_stationary_for_settings().then_some(s.pads));
+                prop_assert_eq!(input.control_pads(), expected_settings_stationary.then_some(s.pads));
             } else {
-                prop_assert_eq!(input.pads(), FootpadState::None);
-                prop_assert_eq!(input.control_pads(), None);
-                prop_assert!(!input.locked());
-                prop_assert!(!input.fault());
                 prop_assert!(!tracker.allows_enter_ota());
                 prop_assert!(!tracker.is_stationary_for_settings());
             }
@@ -503,11 +480,7 @@ fn initial_state_is_unavailable_and_blocks_ota() {
     assert!(!tracker.allows_enter_ota());
     assert_eq!(tracker.missing_evidence(), ShutdownEvidence::Missing);
 
-    let input = tracker.fresh_input();
-    assert_eq!(input.control_pads(), None);
-    assert!(!input.allows_parked_actions());
-    assert!(!input.locked());
-    assert!(!input.fault());
+    assert!(tracker.live().is_none());
 }
 
 #[test]
@@ -521,7 +494,7 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
         poll_refloat(&mut tracker, &handtest[..len]),
         ShutdownEvidence::Unsafe
     );
-    let input = tracker.fresh_input();
+    let input = tracker.live().expect("fresh sample");
     assert_eq!(input.control_pads(), None);
     assert!(!input.allows_parked_actions());
     assert!(!input.locked());
@@ -533,7 +506,7 @@ fn handtest_and_active_disabled_refloat_samples_match_existing_policy() {
     let sample = tracker.fresh_current().expect("active disabled sample");
     assert!(is_disabled_refloat(sample));
     assert_eq!(evidence, ShutdownEvidence::Parked);
-    let input = tracker.fresh_input();
+    let input = tracker.live().expect("fresh sample");
     assert!(input.locked());
     assert_eq!(input.control_pads(), Some(FootpadState::None));
     assert!(input.allows_parked_actions());
@@ -569,7 +542,7 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     let sample = tracker.fresh_current().expect("vesc fallback sample");
     assert_eq!(sample.source, Source::Vesc);
     assert_eq!(sample.fault, NonZeroU8::new(3));
-    let input = tracker.fresh_input();
+    let input = tracker.live().expect("fresh sample");
     assert_eq!(input.control_pads(), Some(FootpadState::None));
     assert!(!input.allows_parked_actions());
     assert!(!input.locked());
@@ -737,7 +710,13 @@ fn vesc_fallback_defers_refloat_reprobe_while_menu_open() {
             tracker.observe_poll(Some(&vesc_ok)),
             ShutdownEvidence::Missing
         );
-        assert!(tracker.fresh_input().control_pads().is_some());
+        assert!(
+            tracker
+                .live()
+                .expect("fresh sample")
+                .control_pads()
+                .is_some()
+        );
     }
 
     // Closing the menu resumes Refloat re-probe within two polls.
@@ -762,4 +741,41 @@ fn adc_state_is_two_bytes_and_defaults_low() {
     let state = AdcState::default();
     assert_eq!(state.footpads, FootpadState::None);
     assert!(!state.pd2_high);
+}
+
+#[test]
+fn fallback_distinguishes_control_threshold_from_manual_hold() {
+    for erpm in [-101, -100, -1, 0, 1, 100, 101] {
+        for current in [-101, -100, 0, 100, 101] {
+            for pads in [
+                FootpadState::None,
+                FootpadState::Left,
+                FootpadState::Right,
+                FootpadState::Both,
+            ] {
+                let mut tracker = TelemetryTracker::new();
+                enter_vesc_fallback(&mut tracker);
+                let _ = tracker.request(false);
+                let payload = vesc_values_payload(0, erpm, current);
+                let evidence = tracker.observe_poll_with_adc(Some(&payload), pads);
+                let unloaded = current.unsigned_abs() <= 100;
+                let within_limits = erpm.unsigned_abs() <= 100 && unloaded && pads.is_clear();
+                let expected = if within_limits {
+                    ShutdownEvidence::Missing
+                } else {
+                    ShutdownEvidence::Unsafe
+                };
+                assert_eq!(evidence, expected);
+                assert_eq!(
+                    tracker.live().expect("fresh sample").control_pads(),
+                    (erpm == 0 && unloaded).then_some(pads)
+                );
+                assert_eq!(tracker.allows_enter_ota(), erpm == 0 && within_limits);
+                let _ = tracker.request(false);
+                assert_eq!(tracker.observe_poll(None), expected);
+                assert!(!tracker.allows_enter_ota());
+                assert_eq!(tracker.current().unwrap().pads, pads);
+            }
+        }
+    }
 }

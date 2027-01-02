@@ -215,7 +215,7 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
             }
         }
         if name == "fault" {
-            assert!(happ.telemetry.fresh_input().fault());
+            assert!(happ.telemetry.live().is_some_and(|r| r.fault()));
             assert_eq!(&hp.pixels[..3], &[[255, 0, 0]; 3]);
             assert_eq!(&hp.pixels[3..], &[[0; 3]; BAR_PIXELS - 3]);
         }

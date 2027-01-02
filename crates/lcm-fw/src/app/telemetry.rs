@@ -1,14 +1,11 @@
 //! Freshness-tracked telemetry and ADC input.
 
 use crate::power::{CommHealth, ShutdownEvidence};
+use core::num::NonZeroU8;
 use lcm_core::{
-    DisplaySample, FootpadState, Link, Percent, ReceiveStatus, Source, Telemetry,
+    DisplaySample, FootpadState, Link, Percent, Reply, Source, Telemetry,
     decode_values_selective_battery,
 };
-use lcm_protocol::settings::{
-    GUARD_FAULT_ACTIVE, GUARD_LOCKED, GUARD_PADS_ACTIVE, GUARD_STATIONARY,
-};
-
 // Count failed requests of each kind, independently of the frame cadence.
 const TELEMETRY_STALE_MISSES: u8 = 20;
 
@@ -25,121 +22,136 @@ pub struct AdcState {
 
 const _: () = assert!(core::mem::size_of::<AdcState>() == 2);
 
-/// A fresh poll carries the control inputs computed from that sample. After
-/// the first miss, only the miss count remains, even while display data lives.
-#[derive(Clone, Copy)]
-enum Freshness {
-    Unavailable,
-    Cached(u8),
-    Fresh(FreshInput),
-}
-
-/// Bit-packed 1-byte view of fresh telemetry inputs consumed during one control tick.
-///
-/// Replaces a 6-byte struct that forced `sret` stack returns on Cortex-M0:
-/// - bits `0..=1`: `FootpadState` (`0..=3`)
-/// - bit `2`: local control qualified (stationary Refloat or strict 0-ERPM VESC),
-///   aligned with the settings stationary guard
-/// - bit `3`: Refloat disabled/locked, aligned with the settings locked guard
-/// - bit `4`: active footpads, aligned with the settings pads guard
-/// - bit `5`: fresh stationary Refloat access
-/// - bit `6`: motor fault reported by a fresh sample, aligned with the settings fault guard
+/// A reading can authorize controls only until the next telemetry poll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FreshInput(u8);
+pub(super) struct Reading<'a> {
+    display: &'a DisplaySample,
+    access: Access,
+}
 
-const _: () = assert!(core::mem::size_of::<FreshInput>() == 1);
+/// The five outcomes of a live poll. A pad can operate the menu while
+/// preventing both deliberate and automatic shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    Blocked,
+    ManualOnly,
+    ControlsWithContact,
+    VescStopped,
+    RefloatParked,
+}
 
-const FI_STATIONARY: u8 = 1 << 5;
-const FI_CONTROL: u8 = GUARD_STATIONARY;
-const FI_LOCKED: u8 = GUARD_LOCKED;
-const FI_PADS_ACTIVE: u8 = GUARD_PADS_ACTIVE;
-const FI_FAULT: u8 = GUARD_FAULT_ACTIVE;
-
-impl FreshInput {
-    #[inline(always)]
-    const fn new(
-        pads: FootpadState,
-        stationary: bool,
-        control_ok: bool,
-        locked: bool,
-        fault: bool,
-    ) -> Self {
-        let mut bits = pads.id() & 0x03;
-        if stationary {
-            bits |= FI_STATIONARY;
+impl From<&Telemetry> for Access {
+    fn from(sample: &Telemetry) -> Self {
+        use lcm_core::Motion;
+        match (sample.source, sample.motion, sample.erpm, sample.pads) {
+            (Source::Vesc, Motion::Parked { .. }, 0, FootpadState::None) => Self::VescStopped,
+            (Source::Vesc, Motion::Parked { .. }, 0, _) => Self::ControlsWithContact,
+            (Source::Vesc, Motion::Parked { .. }, _, FootpadState::None) => Self::ManualOnly,
+            (Source::Refloat { .. }, _, _, pads) if sample.is_stationary_for_menu() => match pads {
+                FootpadState::None => Self::RefloatParked,
+                _ => Self::ControlsWithContact,
+            },
+            _ => Self::Blocked,
         }
-        if control_ok {
-            bits |= FI_CONTROL;
-        }
-        if !pads.is_clear() {
-            bits |= FI_PADS_ACTIVE;
-        }
-        if locked {
-            bits |= FI_LOCKED;
-        }
-        if fault {
-            bits |= FI_FAULT;
-        }
-        Self(bits)
-    }
-
-    #[inline(always)]
-    pub(super) const fn pads(self) -> FootpadState {
-        match FootpadState::from_wire_id(self.0 & 0x03) {
-            Some(p) => p,
-            None => FootpadState::None,
-        }
-    }
-
-    #[inline(always)]
-    pub(super) const fn allows_parked_actions(self) -> bool {
-        (self.0 & FI_STATIONARY != 0) && (self.0 & 0x03 == 0)
-    }
-
-    #[inline(always)]
-    pub(super) const fn control_pads(self) -> Option<FootpadState> {
-        if self.0 & FI_CONTROL != 0 {
-            Some(self.pads())
-        } else {
-            None
-        }
-    }
-
-    #[inline(always)]
-    pub(super) const fn locked(self) -> bool {
-        self.0 & FI_LOCKED != 0
-    }
-
-    #[inline(always)]
-    pub(super) const fn fault(self) -> bool {
-        self.0 & FI_FAULT != 0
-    }
-
-    /// Return settings guard bits already aligned with the wire representation.
-    #[inline(always)]
-    pub(super) const fn settings_guard_flags(self) -> u8 {
-        self.0 & (GUARD_STATIONARY | GUARD_LOCKED | GUARD_PADS_ACTIVE | GUARD_FAULT_ACTIVE)
     }
 }
 
-/// Freshness-tracked Refloat/VESC telemetry with sticky riding guard and comm health.
+impl Access {
+    fn shutdown_evidence(self) -> ShutdownEvidence {
+        match self {
+            Self::Blocked | Self::ControlsWithContact => ShutdownEvidence::Unsafe,
+            Self::ManualOnly | Self::VescStopped => ShutdownEvidence::Missing,
+            Self::RefloatParked => ShutdownEvidence::Parked,
+        }
+    }
+}
+
+impl Reading<'_> {
+    pub(super) fn pads(self) -> FootpadState {
+        self.display.pads
+    }
+
+    pub(super) fn control_pads(self) -> Option<FootpadState> {
+        use Access::*;
+        match self.access {
+            VescStopped | RefloatParked | ControlsWithContact => Some(self.pads()),
+            Blocked | ManualOnly => None,
+        }
+    }
+
+    pub(super) fn allows_parked_actions(self) -> bool {
+        self.access == Access::RefloatParked
+    }
+
+    pub(super) fn locked(self) -> bool {
+        is_disabled_refloat(self.display)
+    }
+    pub(super) fn fault(self) -> bool {
+        self.display.fault.is_some()
+    }
+}
+
+/// Once a reply is missed we can retain a veto, never proof of parking.
+#[derive(Clone, Copy)]
+enum ShutdownGuard {
+    Clear,
+    Blocked,
+}
+
+impl ShutdownGuard {
+    fn evidence(self) -> ShutdownEvidence {
+        match self {
+            Self::Clear => ShutdownEvidence::Missing,
+            Self::Blocked => ShutdownEvidence::Unsafe,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Reception {
+    Live {
+        sample: DisplaySample,
+        access: Access,
+    },
+    Cached {
+        sample: DisplaySample,
+        remaining: NonZeroU8,
+    },
+    Unavailable,
+}
+
+impl Reception {
+    fn on_miss(&mut self) {
+        const CACHE_LIFETIME: NonZeroU8 = NonZeroU8::new(TELEMETRY_STALE_MISSES - 1).unwrap();
+        match self {
+            Self::Live { sample, .. } => {
+                *self = Self::Cached {
+                    sample: *sample,
+                    remaining: CACHE_LIFETIME,
+                };
+            }
+            Self::Cached { remaining, .. } => match NonZeroU8::new(remaining.get() - 1) {
+                Some(next) => *remaining = next,
+                None => *self = Self::Unavailable,
+            },
+            Self::Unavailable => {}
+        }
+    }
+}
+
 pub(super) struct TelemetryTracker {
+    reception: Reception,
     link: Link<()>,
-    current: Option<DisplaySample>,
-    freshness: Freshness,
-    /// Sticky riding guard: `false` initially or after fresh parked/stationary telemetry;
-    /// `true` after active riding, charging, footpads, handtest, or moving/loaded VESC.
-    missing_shutdown_blocked: bool,
+    guard: ShutdownGuard,
     comm: CommHealth,
 }
 
 impl TelemetryTracker {
     pub(super) fn new() -> Self {
         Self {
+            reception: Reception::Unavailable,
             link: Link::streaming(),
-            current: None,
-            freshness: Freshness::Unavailable,
-            missing_shutdown_blocked: false,
+            guard: ShutdownGuard::Clear,
             comm: CommHealth::new(),
         }
     }
@@ -156,78 +168,61 @@ impl TelemetryTracker {
     }
 
     #[cfg(test)]
-    pub(super) const fn current(&self) -> Option<lcm_core::DisplaySample> {
-        self.current
+    pub(super) fn current(&self) -> Option<DisplaySample> {
+        self.display().copied()
     }
 
     #[cfg(any(feature = "mercury", all(feature = "imu-probe", target_os = "none")))]
     pub(super) fn is_riding(&self) -> bool {
-        self.is_fresh()
-            && self
-                .current_ref()
-                .is_some_and(|t| matches!(t.motion, lcm_core::Motion::Riding { .. }))
+        self.live()
+            .is_some_and(|r| matches!(r.display.motion, lcm_core::Motion::Riding { .. }))
     }
 
-    pub(super) const fn current_ref(&self) -> Option<&DisplaySample> {
-        self.current.as_ref()
+    pub(super) fn display(&self) -> Option<&DisplaySample> {
+        match &self.reception {
+            Reception::Live { sample, .. } | Reception::Cached { sample, .. } => Some(sample),
+            Reception::Unavailable => None,
+        }
+    }
+
+    pub(super) fn live(&self) -> Option<Reading<'_>> {
+        match &self.reception {
+            Reception::Live { sample, access } => Some(Reading {
+                display: sample,
+                access: *access,
+            }),
+            Reception::Cached { .. } | Reception::Unavailable => None,
+        }
     }
 
     #[cfg(test)]
-    pub(super) const fn fresh_current(&self) -> Option<&DisplaySample> {
-        if self.is_fresh() {
-            self.current.as_ref()
-        } else {
-            None
-        }
+    pub(super) fn fresh_current(&self) -> Option<&DisplaySample> {
+        self.live().map(|r| r.display)
     }
 
     pub(super) const fn comm_timeout_fault(&self) -> bool {
         self.comm.comm_timeout_fault()
     }
 
-    pub(super) const fn fresh_input(&self) -> FreshInput {
-        match self.freshness {
-            Freshness::Fresh(input) => input,
-            // A missing reply cannot report a motor fault or authorize a one-tap shutdown.
-            Freshness::Unavailable | Freshness::Cached(_) => FreshInput(0),
-        }
+    fn missing_evidence(&self) -> ShutdownEvidence {
+        self.guard.evidence()
     }
 
-    const fn missing_evidence(&self) -> ShutdownEvidence {
-        if self.missing_shutdown_blocked {
-            ShutdownEvidence::Unsafe
-        } else {
-            ShutdownEvidence::Missing
-        }
+    pub(super) fn allows_fault_kill(&self) -> bool {
+        self.missing_evidence() != ShutdownEvidence::Unsafe
     }
 
-    /// Return whether an immediate fault-kill button press is permitted
-    /// (requires the sticky riding shutdown guard not to be active).
-    #[inline(always)]
-    pub(super) const fn allows_fault_kill(&self) -> bool {
-        !self.missing_shutdown_blocked
-    }
-
-    /// Return whether an OTA control frame may be accepted right now.
-    ///
-    /// Accepts fresh parked Refloat telemetry with clear pads or fresh
-    /// stationary generic VESC telemetry (`0` ERPM, `<= 1 A`) with clear local
-    /// ADC footpads.
     pub(super) fn allows_enter_ota(&self) -> bool {
-        self.fresh_input().control_pads() == Some(FootpadState::None)
+        self.live().and_then(Reading::control_pads) == Some(FootpadState::None)
     }
 
-    #[inline(always)]
-    pub(super) const fn is_fresh(&self) -> bool {
-        match self.freshness {
-            Freshness::Fresh(_) => true,
-            Freshness::Unavailable | Freshness::Cached(_) => false,
-        }
+    pub(super) fn is_fresh(&self) -> bool {
+        self.live().is_some()
     }
 
     #[cfg(test)]
-    pub(super) const fn is_stationary_for_settings(&self) -> bool {
-        self.fresh_input().control_pads().is_some()
+    pub(super) fn is_stationary_for_settings(&self) -> bool {
+        self.live().and_then(Reading::control_pads).is_some()
     }
 
     #[inline(always)]
@@ -245,97 +240,51 @@ impl TelemetryTracker {
         pct
     }
 
-    fn clear_sample(&mut self) {
-        self.current = None;
-    }
-
     #[cfg(test)]
     pub(super) fn observe_poll_with_adc(
         &mut self,
         payload: Option<&[u8]>,
         adc_pads: FootpadState,
     ) -> ShutdownEvidence {
-        self.ingest(payload, adc_pads, |_, _| {})
+        self.ingest(payload, adc_pads, |_, _| ()).0
     }
 
     /// Deliver the current reply once, while the complete decoded fields are available.
     #[inline(never)]
-    pub(super) fn ingest(
+    pub(super) fn ingest<T>(
         &mut self,
         payload: Option<&[u8]>,
         adc_pads: FootpadState,
-        on_sample: impl FnOnce(&Telemetry, Option<Percent>),
-    ) -> ShutdownEvidence {
+        on_sample: impl FnOnce(&Telemetry, Option<Percent>) -> T,
+    ) -> (ShutdownEvidence, Option<T>) {
         let mut sample = None;
-        let (status, battery) = match payload {
-            Some(p) => self.link.receive_sample(p, &mut sample),
-            None => (ReceiveStatus::Error, None),
-        };
-        match status {
-            ReceiveStatus::Sample => {
+        match payload.and_then(|body| self.link.receive(body, &mut sample)) {
+            Some(Reply::Sample { telemetry, battery }) => {
                 self.comm.record_reply();
-                let Some(telemetry) = sample.as_mut() else {
-                    self.freshness = Freshness::Unavailable;
-                    self.missing_shutdown_blocked = true;
-                    return ShutdownEvidence::Unsafe;
+                if telemetry.source == Source::Vesc {
+                    telemetry.pads = adc_pads;
+                }
+                let result = on_sample(telemetry, battery);
+                let access = Access::from(&*telemetry);
+                let evidence = access.shutdown_evidence();
+                let sample = telemetry.display_sample();
+                self.reception = Reception::Live { sample, access };
+                self.guard = if evidence == ShutdownEvidence::Unsafe {
+                    ShutdownGuard::Blocked
+                } else {
+                    ShutdownGuard::Clear
                 };
-                let (stationary, control_ok, evidence) = match telemetry.source {
-                    Source::Vesc => {
-                        telemetry.pads = adc_pads;
-                        let still = telemetry.erpm == 0
-                            && telemetry.input_current.as_centiamps().unsigned_abs()
-                                <= lcm_core::PARKED_MAX_INPUT_CENTIAMPS;
-                        let evidence =
-                            if telemetry.is_stationary_vesc_for_shutdown() && adc_pads.is_clear() {
-                                ShutdownEvidence::Missing
-                            } else {
-                                ShutdownEvidence::Unsafe
-                            };
-                        (false, still, evidence)
-                    }
-                    Source::Refloat { .. } => {
-                        let stationary = telemetry.is_stationary_for_menu();
-                        let evidence = if stationary && telemetry.pads.is_clear() {
-                            ShutdownEvidence::Parked
-                        } else {
-                            ShutdownEvidence::Unsafe
-                        };
-                        (stationary, stationary, evidence)
-                    }
-                };
-                self.freshness = Freshness::Fresh(FreshInput::new(
-                    telemetry.pads,
-                    stationary,
-                    control_ok,
-                    is_disabled_refloat(telemetry),
-                    telemetry.fault.is_some(),
-                ));
-                on_sample(telemetry, battery);
-                self.current = Some(telemetry.display_sample());
-                self.missing_shutdown_blocked = evidence == ShutdownEvidence::Unsafe;
-                evidence
+                (evidence, Some(result))
             }
-            ReceiveStatus::Disabled => {
-                self.clear_sample();
+            Some(Reply::Disabled) => {
                 self.comm.record_reply();
-                self.freshness = Freshness::Unavailable;
-                self.missing_evidence()
+                self.reception = Reception::Unavailable;
+                (self.guard.evidence(), None)
             }
-            ReceiveStatus::Error => {
+            None => {
                 self.comm.record_miss();
-                self.freshness = match self.freshness {
-                    Freshness::Fresh(_) => Freshness::Cached(1),
-                    Freshness::Unavailable => Freshness::Unavailable,
-                    Freshness::Cached(misses) => {
-                        if misses + 1 < TELEMETRY_STALE_MISSES {
-                            Freshness::Cached(misses + 1)
-                        } else {
-                            self.clear_sample();
-                            Freshness::Unavailable
-                        }
-                    }
-                };
-                self.missing_evidence()
+                self.reception.on_miss();
+                (self.guard.evidence(), None)
             }
         }
     }
