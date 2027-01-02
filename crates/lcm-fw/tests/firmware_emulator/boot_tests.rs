@@ -3,7 +3,7 @@ use super::*;
 
 #[test]
 fn shim_selects_the_first_valid_slot_without_touching_sram() {
-    use lcm_protocol::update::BlHeader;
+    use lcm_protocol::update::{BL_HEADER_LEN, BlHeader, bootloader_fnv1a};
 
     // Cold reset only needs the reset flags and read-only flash. Leave SRAM
     // unmapped so even a temporary stack spill during verification faults.
@@ -44,6 +44,21 @@ fn shim_selects_the_first_valid_slot_without_touching_sram() {
     let updater = package_app(ImageVersion::try_new(1).unwrap(), &bins.updater).unwrap();
     let mut flash = build_flash_image(&bins.shim, &bins.bootloader, &updater);
     assert_eq!(handoff(&flash), Some(entry(&bins.bootloader)));
+
+    // A correct checksum alone cannot authorize a jump into the header,
+    // to a non-Thumb address, or past the last complete instruction.
+    let header = BlHeader::parse(bins.bootloader.first_chunk().unwrap());
+    let code_start = BL_BASE + u32::try_from(BL_HEADER_LEN).unwrap();
+    let image_end = BL_BASE + u32::from(header.body_len);
+    for entry_pc in [code_start - 1, code_start, image_end | 1] {
+        let mut candidate = flash;
+        let image = &mut candidate[SHIM_SIZE..][..bins.bootloader.len()];
+        let mut invalid = BlHeader { entry_pc, ..header };
+        image[..BL_HEADER_LEN].copy_from_slice(&invalid.encode());
+        invalid.fnv32 = bootloader_fnv1a(image).unwrap();
+        image[..BL_HEADER_LEN].copy_from_slice(&invalid.encode());
+        assert_eq!(handoff(&candidate), Some(entry(&bins.updater)));
+    }
 
     // Leave both headers intact and invalidate only the last covered byte.
     flash[SHIM_SIZE + bins.bootloader.len() - 1] ^= 1;
