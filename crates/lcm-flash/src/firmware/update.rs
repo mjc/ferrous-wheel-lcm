@@ -11,11 +11,6 @@ use lcm_protocol::update::{
     is_slot_b_header, validate_shim_image, verify_app,
 };
 
-/// Byte length of the loader/app identity marker.
-pub const MARKER_LEN: usize = APP_MARKER.len();
-/// Byte offset where executable Thumb code begins in a vector-less `PVAPP004` app.
-pub const CODE_OFFSET: usize = APP_CODE_OFFSET;
-const BL_OFFSET: usize = SHIM_SIZE;
 const _: () = assert!(BL_BASE == FLASH_BASE + SHIM_SIZE_U32);
 
 /// Validate an immutable Stage-0 micro-shim binary (`lcm-shim`, 256 B max).
@@ -78,7 +73,7 @@ pub fn validate_app(raw: &[u8]) -> Result<()> {
         raw.len()
     );
     ensure!(
-        raw.get(..CODE_OFFSET) == Some(APP_MARKER.as_slice()),
+        raw.get(..APP_CODE_OFFSET) == Some(APP_MARKER.as_slice()),
         "application marker mismatch at offset 0 (expected PVAPP004)"
     );
     audit::verify_binary(Policy::App, APP_BASE, raw)?;
@@ -114,8 +109,7 @@ pub fn create_bundle(
     validate_bootloader(bootloader_bin)?;
     let mut image = vec![0xff; FLASH_SIZE];
     image[..shim_bin.len()].copy_from_slice(shim_bin);
-    let bl_off = BL_OFFSET;
-    image[bl_off..bl_off + bootloader_bin.len()].copy_from_slice(bootloader_bin);
+    image[SHIM_SIZE..SHIM_SIZE + bootloader_bin.len()].copy_from_slice(bootloader_bin);
     let app_slot: &mut [u8; APP_SLOT_SIZE] = (&mut image[BOOTLOADER_SIZE..])
         .try_into()
         .context("bundle layout does not contain an app slot")?;
@@ -132,8 +126,7 @@ pub fn validate_bundle(bytes: &[u8]) -> Result<ImageVersion> {
     );
     let shim = &bytes[..SHIM_SIZE];
     validate_shim(trim_erased_tail(shim))?;
-    let bl_off = BL_OFFSET;
-    let bl_region = &bytes[bl_off..BOOTLOADER_SIZE];
+    let bl_region = &bytes[SHIM_SIZE..BOOTLOADER_SIZE];
     let declared_len = bl_region
         .get(BL_BODY_LEN_OFFSET..BL_BODY_LEN_OFFSET + 2)
         .and_then(|s| <[u8; 2]>::try_from(s).ok())
@@ -164,8 +157,8 @@ fn trim_erased_tail(bytes: &[u8]) -> &[u8] {
 #[cfg(test)]
 pub(crate) fn test_app_image(len: usize) -> Vec<u8> {
     let mut out = vec![0xffu8; len];
-    out[..CODE_OFFSET].copy_from_slice(APP_MARKER);
-    out[CODE_OFFSET..CODE_OFFSET + 2].copy_from_slice(&[0xfe, 0xe7]);
+    out[..APP_CODE_OFFSET].copy_from_slice(APP_MARKER);
+    out[APP_CODE_OFFSET..APP_CODE_OFFSET + 2].copy_from_slice(&[0xfe, 0xe7]);
     out
 }
 

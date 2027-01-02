@@ -42,13 +42,14 @@ proptest! {
 
     #[test]
     fn cli_build_and_update_versions_roundtrip(
-        version in any::<u32>(),
+        version in 1u32..=u32::MAX,
         app in token_strategy(),
         loader in token_strategy(),
         output in token_strategy(),
         port in token_strategy(),
     ) {
         let v = version.to_string();
+        let version = ImageVersion::try_new(version).unwrap();
 
         let cli = Cli::try_parse_from([
             "lcm-flash", "build", "--version", &v, "--app", &app, "--output", &output,
@@ -222,7 +223,7 @@ proptest! {
     fn cli_update_ble_flags_roundtrip(
         no_reboot in any::<bool>(),
         use_usb in any::<bool>(),
-        version in any::<u32>(),
+        version in 1u32..=u32::MAX,
         app in token_strategy(),
         device_name in "[a-zA-Z0-9 _-]{1,16}".prop_filter("non-flag", |s| !s.starts_with('-')),
     ) {
@@ -245,7 +246,7 @@ proptest! {
             return Err(TestCaseError::fail("expected update ble"));
         };
         prop_assert_eq!(ble_args.no_reboot, no_reboot);
-        prop_assert_eq!(ble_args.version, version);
+        prop_assert_eq!(ble_args.version.get(), version);
         prop_assert_eq!(ble_args.app, PathBuf::from(app));
     }
 }

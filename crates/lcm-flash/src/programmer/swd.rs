@@ -21,12 +21,12 @@ const fn widen_u32(value: u32) -> u64 {
     u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
 }
 
-const TARGET_NAME: &str = "HK32F030MF4P6";
-const CORE_NAME: &str = "main";
-const FLASH_NAME: &str = "FLASH";
-const FLASH_ALGO_NAME: &str = "hk32f030mxx_16";
-const FLASH_BASE: u64 = widen_u32(HK32_FLASH_BASE);
-const FLASH_END: u64 = FLASH_BASE + widen_u32(hk32f030m::memory::FLASH_SIZE_U32);
+pub(super) const TARGET_NAME: &str = "HK32F030MF4P6";
+pub(super) const CORE_NAME: &str = "main";
+pub(super) const FLASH_NAME: &str = "FLASH";
+pub(super) const FLASH_ALGO_NAME: &str = "hk32f030mxx_16";
+pub(super) const FLASH_BASE: u64 = widen_u32(HK32_FLASH_BASE);
+pub(super) const FLASH_END: u64 = FLASH_BASE + widen_u32(hk32f030m::memory::FLASH_SIZE_U32);
 const FLASH_PAGE_SIZE: u32 = hk32f030m::memory::PAGE_SIZE_U32;
 const FLASH_SECTOR_SIZE: u64 = {
     let [b0, b1, b2, b3] = hk32f030m::memory::PAGE_SIZE_U32.to_le_bytes();
@@ -34,10 +34,10 @@ const FLASH_SECTOR_SIZE: u64 = {
 };
 const FLASH_ERASED_BYTE: u8 = 0xaa;
 const SRAM_NAME: &str = "SRAM";
-const SRAM_BASE: u64 = widen_u32(HK32_SRAM_BASE);
+pub(super) const SRAM_BASE: u64 = widen_u32(HK32_SRAM_BASE);
 const SRAM_END: u64 = widen_u32(HK32_SRAM_END);
 const FLASH_WRPR_ADDR: u64 = widen_u32(HK32_FLASH_WRPR_ADDR);
-const OPT_BYTES_START: u64 = widen_u32(crate::chip::OPT_BYTES_BASE);
+pub(super) const OPT_BYTES_START: u64 = widen_u32(crate::chip::OPT_BYTES_BASE);
 
 const _: () = assert!(FLASH_LEN == 16_384 && hk32f030m::memory::FLASH_SIZE_U32 == 16_384);
 const _: () = assert!(FLASH_PAGE_SIZE == 128 && hk32f030m::memory::PAGE_SIZE == 128);
@@ -45,16 +45,6 @@ const CORE_INDEX: usize = 0;
 const SCB_CPUID: u64 = 0xe000_ed00;
 const DBGMCU_IDCODE: u64 = 0x4001_5800;
 const APB2ENR_DBGMCUEN: u32 = 1 << 22;
-
-pub(super) struct ValidatedTarget(Target);
-
-impl std::ops::Deref for ValidatedTarget {
-    type Target = Target;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
 
 fn expect_single<'a, T: 'a>(iter: impl Iterator<Item = &'a T>, label: &str) -> Result<&'a T> {
     let mut iter = iter;
@@ -175,7 +165,7 @@ impl StLink {
         }
 
         let mut session = probe
-            .attach_with_registry(target.0, Permissions::new(), &Registry::new())
+            .attach_with_registry(target, Permissions::new(), &Registry::new())
             .with_context(|| {
                 format!(
                     "attach to {TARGET_NAME} over SWD; hold bench power through reset and check SWD wiring (PD5 SWDIO, PB5 SWCLK, GND, VDD)"
@@ -402,7 +392,7 @@ pub(super) fn select_unique_stlink(
     Ok(index)
 }
 
-pub(super) fn prepare_plan(image: &[u8; FLASH_LEN]) -> Result<(ValidatedTarget, FlashLoader)> {
+pub(super) fn prepare_plan(image: &[u8; FLASH_LEN]) -> Result<(Target, FlashLoader)> {
     let target = load_and_validate_target()?;
 
     let mut loader = target.flash_loader();
@@ -414,7 +404,7 @@ pub(super) fn prepare_plan(image: &[u8; FLASH_LEN]) -> Result<(ValidatedTarget, 
     Ok((target, loader))
 }
 
-pub(super) fn load_and_validate_target() -> Result<ValidatedTarget> {
+pub(super) fn load_and_validate_target() -> Result<Target> {
     let registry = Registry::from_builtin_families();
     let mut target = registry
         .get_target_by_name(TARGET_NAME)
@@ -432,7 +422,7 @@ pub(super) fn load_and_validate_target() -> Result<ValidatedTarget> {
         _ => true,
     });
     validate_target(&target)?;
-    Ok(ValidatedTarget(target))
+    Ok(target)
 }
 
 pub(super) fn validate_target(target: &Target) -> Result<()> {
@@ -636,17 +626,4 @@ pub(super) fn validate_staged_chunks(
         "expected one complete main flash image and no other staged writes"
     );
     Ok(())
-}
-
-#[cfg(test)]
-pub(super) mod test_consts {
-    pub const TARGET_NAME: &str = super::TARGET_NAME;
-    pub const CORE_NAME: &str = super::CORE_NAME;
-    pub const FLASH_NAME: &str = super::FLASH_NAME;
-    pub const FLASH_ALGO_NAME: &str = super::FLASH_ALGO_NAME;
-    pub const FLASH_BASE: u64 = super::FLASH_BASE;
-    pub const FLASH_END: u64 = super::FLASH_END;
-    pub const FLASH_LEN: usize = super::FLASH_LEN;
-    pub const SRAM_BASE: u64 = super::SRAM_BASE;
-    pub const OPT_BYTES_START: u64 = super::OPT_BYTES_START;
 }

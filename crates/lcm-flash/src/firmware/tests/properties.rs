@@ -3,13 +3,11 @@ use crate::chip::{
     EEPROM_END, EEPROM_START, FLASH_BASE, FLASH_END, OPT_BYTES_BASE, OPT_BYTES_WORD_END,
     PERIPH_START, SRAM_BASE, SRAM_END, SYSTEM_MEM_START,
 };
-use crate::firmware::update::{
-    CODE_OFFSET, create_bundle, package_app, seal_bootloader, validate_bundle,
-};
+use crate::firmware::update::{create_bundle, package_app, seal_bootloader, validate_bundle};
 use lcm_protocol::update::{
-    APP_BODY_SIZE, APP_MARKER, APP_SLOT_SIZE, BL_BASE, BL_HEADER_LEN, BL_SIZE, BL_SLOT_A_MAGIC,
-    BOOTLOADER_PAGES_U8, BOOTLOADER_SIZE, BlHeader, ImageVersion, SHIM_BASE, SHIM_MARKER,
-    SHIM_SIZE, verify_app,
+    APP_BODY_SIZE, APP_CODE_OFFSET, APP_MARKER, APP_SLOT_SIZE, BL_BASE, BL_HEADER_LEN, BL_SIZE,
+    BL_SLOT_A_MAGIC, BOOTLOADER_PAGES_U8, BOOTLOADER_SIZE, BlHeader, ImageVersion, SHIM_BASE,
+    SHIM_MARKER, SHIM_SIZE, verify_app,
 };
 use proptest::prelude::*;
 
@@ -74,13 +72,13 @@ fn safe_bl_image(len: usize) -> Vec<u8> {
 
 fn safe_app_image(len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
-    out[..CODE_OFFSET].copy_from_slice(APP_MARKER);
-    let mut pos = CODE_OFFSET;
+    out[..APP_CODE_OFFSET].copy_from_slice(APP_MARKER);
+    let mut pos = APP_CODE_OFFSET;
     while pos + 2 < len {
         out[pos..pos + 2].copy_from_slice(&0x46c0u16.to_le_bytes());
         pos += 2;
     }
-    if len >= CODE_OFFSET + 2 {
+    if len >= APP_CODE_OFFSET + 2 {
         out[len - 2..len].copy_from_slice(&0xe7feu16.to_le_bytes());
     }
     out
@@ -341,8 +339,8 @@ proptest! {
             2 => BL_HEADER_LEN + 2..=BL_SIZE,
         ],
         app_len in prop_oneof![
-            2 => prop::sample::select(vec![CODE_OFFSET + 2, CODE_OFFSET + 4, APP_BODY_SIZE]),
-            2 => CODE_OFFSET + 2..=(CODE_OFFSET + 512),
+            2 => prop::sample::select(vec![APP_CODE_OFFSET + 2, APP_CODE_OFFSET + 4, APP_BODY_SIZE]),
+            2 => APP_CODE_OFFSET + 2..=(APP_CODE_OFFSET + 512),
         ],
         tamper_slot_idx in prop_oneof![
             0..APP_BODY_SIZE,

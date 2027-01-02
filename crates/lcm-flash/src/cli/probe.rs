@@ -1,7 +1,10 @@
 //! ST-Link SWD probe subcommands (`lcm-flash probe list|inspect|backup|verify|restore`).
 
 use super::{ReadProbeArgs, WriteArgs, read_full_flash};
-use crate::chip::{FLASH_SIZE, OptionBytes, WriteProtection, protection::split_complement_byte};
+use crate::chip::{
+    FLASH_SIZE, OptionBytes, WriteProtection,
+    protection::{ObrFlags, complement_byte},
+};
 use crate::programmer::{self, FlashDevice, swd};
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Subcommand};
@@ -65,13 +68,6 @@ pub struct InspectArgs {
 }
 
 #[derive(Debug, Serialize)]
-struct ObrFlagsReport {
-    opterr: bool,
-    rdprt1: bool,
-    rdprt2: bool,
-}
-
-#[derive(Debug, Serialize)]
 struct InspectReport {
     probe: String,
     flash_wrpr: u32,
@@ -79,7 +75,7 @@ struct InspectReport {
     flash_wrpr_status: &'static str,
     flash_obr: u32,
     flash_obr_hex: String,
-    obr_flags: ObrFlagsReport,
+    obr_flags: ObrFlags,
     rdp_level: &'static str,
     unlocked_check_ok: bool,
     warning: Option<String>,
@@ -93,7 +89,7 @@ struct InspectReport {
 
 impl InspectReport {
     fn from_device_state(probe: String, protection: WriteProtection, ob: OptionBytes) -> Self {
-        let (_, user_complement_ok) = split_complement_byte(ob.ob0(), 16);
+        let user_complement_ok = complement_byte(ob.ob0(), 16).is_valid();
         let warning = ob.verify_unlocked().err().map(|err| err.to_string());
         Self {
             probe,
@@ -102,12 +98,8 @@ impl InspectReport {
             flash_wrpr_status: protection.status_text(),
             flash_obr: ob.obr,
             flash_obr_hex: format!("{:#010x}", ob.obr),
-            obr_flags: ObrFlagsReport {
-                opterr: ob.opterr(),
-                rdprt1: ob.rdprt1(),
-                rdprt2: ob.rdprt2(),
-            },
-            rdp_level: ob.rdp_level_text(),
+            obr_flags: ob.obr_flags(),
+            rdp_level: ob.rdp_level().text(),
             unlocked_check_ok: warning.is_none(),
             warning,
             option_bytes_hex: ob.words.map(|w| format!("{w:#010x}")),
@@ -235,7 +227,7 @@ fn report_option_bytes_to(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<()> {
-    writeln!(out, "{}", ob.format_summary())?;
+    writeln!(out, "{ob}")?;
     if let Err(warning) = ob.verify_unlocked() {
         writeln!(err, "WARNING: {warning}")?;
     }

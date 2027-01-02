@@ -1,5 +1,9 @@
 //! Firmware update installation commands and first-install bundle creation.
 
+use super::{
+    build::{image_tag, parse_image_version},
+    read_file,
+};
 use crate::{
     firmware::update,
     programmer::{self, ble, swd, uart},
@@ -28,7 +32,8 @@ pub enum UpdateCommand {
         /// Sealed Stage-1 Slot A bootloader binary (`lcm-bootloader.bin`, `0x0800_0100`).
         bootloader: PathBuf,
         /// New non-zero firmware version.
-        version: u32,
+        #[arg(value_parser = parse_image_version)]
+        version: ImageVersion,
         /// Raw vector-less app binary linked at `0x0800_0800`.
         app: PathBuf,
         /// New full-chip image output file.
@@ -41,7 +46,8 @@ pub enum UpdateCommand {
     /// Install the app over direct UART or a `unix:` socket.
     Uart {
         /// New non-zero firmware version.
-        version: u32,
+        #[arg(value_parser = parse_image_version)]
+        version: ImageVersion,
         /// Raw app binary linked at `0x0800_0800`.
         app: PathBuf,
         /// Serial port path or `unix:<socket>` endpoint.
@@ -59,7 +65,8 @@ pub struct BleArgs {
     #[arg(long)]
     pub no_reboot: bool,
     /// New non-zero firmware version.
-    pub version: u32,
+    #[arg(value_parser = parse_image_version)]
+    pub version: ImageVersion,
     /// Raw app binary linked at `0x0800_0800`.
     pub app: PathBuf,
 }
@@ -81,13 +88,9 @@ pub(crate) fn run(args: UpdateArgs) -> Result<()> {
             app,
             output,
         } => {
-            let version =
-                ImageVersion::try_new(version).context("image version must be non-zero")?;
-            let shim = std::fs::read(&shim_path)
-                .with_context(|| format!("read {}", shim_path.display()))?;
-            let loader = std::fs::read(&loader_path)
-                .with_context(|| format!("read {}", loader_path.display()))?;
-            let raw = std::fs::read(&app).with_context(|| format!("read {}", app.display()))?;
+            let shim = read_file(&shim_path)?;
+            let loader = read_file(&loader_path)?;
+            let raw = read_file(&app)?;
             let image = update::create_bundle(&shim, &loader, version, &raw)?;
             let image: &[u8; crate::chip::FLASH_SIZE] = image
                 .as_slice()
@@ -97,22 +100,19 @@ pub(crate) fn run(args: UpdateArgs) -> Result<()> {
             programmer::save_new_file(&output, image)?;
             println!(
                 "Created 16 KiB bootloader bundle for {} at {}. SHA-256 {}",
-                super::build::image_tag(version),
+                image_tag(version),
                 output.display(),
                 programmer::digest(image)
             );
         }
         UpdateCommand::Ble(args) => {
-            let version =
-                ImageVersion::try_new(args.version).context("image version must be non-zero")?;
             let target = args
                 .device
                 .try_into_target()
                 .map_err(|err| anyhow!("invalid VESC device target: {err}"))?;
-            let raw =
-                std::fs::read(&args.app).with_context(|| format!("read {}", args.app.display()))?;
-            let image = update::package_app(version, &raw)?;
-            ble::update(&target, version, &image, !args.no_reboot)?;
+            let raw = read_file(&args.app)?;
+            let image = update::package_app(args.version, &raw)?;
+            ble::update(&target, args.version, &image, !args.no_reboot)?;
         }
         UpdateCommand::Reset(args) => {
             let target = args
@@ -123,9 +123,7 @@ pub(crate) fn run(args: UpdateArgs) -> Result<()> {
             println!("Cleared firmware update bridge session.");
         }
         UpdateCommand::Uart { version, app, port } => {
-            let version =
-                ImageVersion::try_new(version).context("image version must be non-zero")?;
-            let raw = std::fs::read(&app).with_context(|| format!("read {}", app.display()))?;
+            let raw = read_file(&app)?;
             let image = update::package_app(version, &raw)?;
             uart::update(&port, &image)?;
         }

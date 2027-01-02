@@ -4,6 +4,7 @@ use crate::chip::{
     LOADER_PROTECTED, OBR_OPTERR, OBR_RDPRT1, OBR_RDPRT2, OPT_BYTES_BASE, RDP_UNLOCKED_HALFWORD,
 };
 use anyhow::{Result, ensure};
+use serde::Serialize;
 use std::fmt;
 
 const IWDG_CUSTOM_RELOAD_KEY: u32 = 0x5b1e;
@@ -96,7 +97,7 @@ impl RdpLevel {
 }
 
 /// Decoded `FLASH_OBR` status bits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct ObrFlags {
     /// Option-byte load error flag (`OPTERR`).
     pub opterr: bool,
@@ -115,14 +116,6 @@ impl fmt::Display for WriteProtection {
 #[inline]
 const fn option_byte(word: u32, shift: u32) -> u8 {
     (word >> shift).to_le_bytes()[0]
-}
-
-/// Extract a complemented option byte (`[15:8]` = bitwise NOT of `[7:0]`).
-#[inline]
-#[must_use]
-pub const fn split_complement_byte(word: u32, shift: u32) -> (u8, bool) {
-    let byte = complement_byte(word, shift);
-    (byte.value, byte.is_valid())
 }
 
 /// Extract a complemented option byte (`[15:8]` = bitwise NOT of `[7:0]`).
@@ -270,12 +263,6 @@ impl OptionBytes {
         ]
     }
 
-    /// Plain-English RDP level decoded from `FLASH_OBR`.
-    #[must_use]
-    pub const fn rdp_level_text(self) -> &'static str {
-        self.rdp_level().text()
-    }
-
     fn format_ob0_and_ob1(self, out: &mut impl fmt::Write) -> fmt::Result {
         // OB0: [15:0] nRDP:RDP, [31:16] nUSER:USER
         let ob0 = self.ob0();
@@ -326,7 +313,7 @@ impl OptionBytes {
     }
 
     fn write_summary(&self, out: &mut impl fmt::Write) -> fmt::Result {
-        let rdp_level = self.rdp_level_text();
+        let rdp_level = self.rdp_level().text();
         let opterr_note = if self.opterr() {
             " [OPTERR: option-byte load error]"
         } else {
@@ -418,12 +405,6 @@ impl OptionBytes {
         Ok(())
     }
 
-    /// Format raw register hex and plain-English status for `FLASH_OBR` and `OB0..OB5`.
-    #[must_use]
-    pub fn format_summary(&self) -> String {
-        self.to_string()
-    }
-
     /// Verify the chip is at unlocked RDP0 with no option-byte load errors.
     ///
     /// # Errors
@@ -455,6 +436,7 @@ impl OptionBytes {
     }
 }
 
+/// Raw register hex and plain-English status for `FLASH_OBR` and `OB0..OB5`.
 impl fmt::Display for OptionBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.write_summary(f)

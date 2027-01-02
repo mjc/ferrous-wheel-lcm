@@ -18,8 +18,8 @@ proptest! {
         reply[4..8].copy_from_slice(&req_version.to_le_bytes());
         reply[8..12].copy_from_slice(&confirm_version.to_le_bytes());
 
-        let parsed = BridgeStatus::parse(&reply).unwrap();
-        prop_assert_eq!(parsed.state, BridgeOtaState::from_wire_id(state_id).unwrap());
+        let parsed = parse_status(&reply).unwrap();
+        prop_assert_eq!(parsed.state, OtaState::from_wire_id(state_id).unwrap());
         prop_assert_eq!(parsed.pages_sent, pages_sent);
         prop_assert_eq!(parsed.req_page, req_page);
         prop_assert_eq!(parsed.req_version, req_version);
@@ -36,14 +36,14 @@ proptest! {
         let mut valid = [CMD_UPDATE_STATUS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         valid[0] = bad_opcode;
         prop_assert_eq!(
-            BridgeStatus::parse(&valid).unwrap_err().to_string(),
+            parse_status(&valid).unwrap_err().to_string(),
             format!("unexpected CMD_UPDATE_STATUS reply: {valid:02x?}")
         );
 
         let mut invalid_state = [CMD_UPDATE_STATUS, bad_state, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         invalid_state[1] = bad_state;
         prop_assert_eq!(
-            BridgeStatus::parse(&invalid_state).unwrap_err().to_string(),
+            parse_status(&invalid_state).unwrap_err().to_string(),
             format!("unknown bridge update state {bad_state}")
         );
 
@@ -53,7 +53,7 @@ proptest! {
             wrong_len[0] = CMD_UPDATE_STATUS;
         }
         prop_assert_eq!(
-            BridgeStatus::parse(&wrong_len).unwrap_err().to_string(),
+            parse_status(&wrong_len).unwrap_err().to_string(),
             format!("unexpected CMD_UPDATE_STATUS reply: {wrong_len:02x?}")
         );
     }
@@ -94,13 +94,13 @@ proptest! {
     ) {
         let confirm_version = if matching { expected } else { confirm_version };
         let mut monitor = UpdateMonitor::new(ImageVersion::try_new(expected).unwrap(), true);
-        let done = BridgeStatus(UpdateStatus {
-            state: BridgeOtaState::Done,
+        let done = UpdateStatus {
+            state: OtaState::Done,
             pages_sent,
             req_page: 0xff,
             req_version: 0,
             confirm_version,
-        });
+        };
         let action = monitor.observe(done, Duration::from_millis(elapsed_ms));
         prop_assert_eq!(
             action == MonitorAction::Complete,
@@ -111,14 +111,12 @@ proptest! {
     #[test]
     fn classify_ack_reply_matches_opcode_prefix(
         expected in any::<u8>(),
-        status in any::<u8>(),
         reply in proptest::collection::vec(any::<u8>(), 0..=64),
     ) {
-        let expected_frame = [expected, status];
-        let actual = classify_ack_reply(expected, expected_frame, &reply);
+        let actual = classify_ack_reply(expected, &reply);
         if reply.first().copied() != Some(expected) {
             prop_assert_eq!(actual, AppDataReply::Ignore);
-        } else if reply.as_slice() == expected_frame {
+        } else if reply.as_slice() == [expected, 0] {
             prop_assert_eq!(actual, AppDataReply::Match(Ok(())));
         } else {
             let AppDataReply::Match(Err(mismatch)) = actual else {

@@ -2,19 +2,15 @@
 
 use anyhow::{Context, Result, ensure};
 use hk32f030m::PAGE_SIZE;
-/// Rev 3 bridge OTA state decoded from `CMD_UPDATE_STATUS`.
-pub use lcm_protocol::bridge::OtaState as BridgeOtaState;
 use lcm_protocol::bridge::{
     CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET,
-    CMD_UPDATE_STATUS, UpdateStatus, UpdateStatusError,
+    CMD_UPDATE_STATUS, OtaState, UpdateStatus, UpdateStatusError,
 };
 use lcm_protocol::update::ImageVersion;
 use lcm_protocol::update::{self, APP_SLOT_SIZE};
 use std::{
     convert::Infallible,
-    fmt,
-    ops::Deref,
-    thread,
+    fmt, thread,
     time::{Duration, Instant},
 };
 use vesc_protocol::LeWriter;
@@ -29,37 +25,17 @@ const ENTER_OTA_RETRY_INTERVAL: Duration = Duration::from_millis(1_500);
 const ENTER_OTA_MAX_TRIGGERS: u8 = 6;
 const OTA_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const _: () = assert!(APP_SLOT_SIZE.is_multiple_of(PAGE_SIZE));
-const _: () = assert!(APP_SLOT_SIZE / PAGE_SIZE == 112);
-const _: () = assert!(update::APP_PAGES_U8 == 112);
 
-/// Parsed 12-byte Rev 3 bridge status reply.
-///
-/// The fields of the shared [`UpdateStatus`] wire type are readable through [`Deref`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BridgeStatus(pub UpdateStatus);
-
-impl Deref for BridgeStatus {
-    type Target = UpdateStatus;
-
-    fn deref(&self) -> &UpdateStatus {
-        &self.0
-    }
-}
-
-impl BridgeStatus {
-    /// Decode the complete `CMD_UPDATE_STATUS` reply.
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        UpdateStatus::decode(bytes)
-            .map(Self)
-            .map_err(|err| match err {
-                UpdateStatusError::WrongLength(_) | UpdateStatusError::WrongCommand(_) => {
-                    anyhow::anyhow!("unexpected CMD_UPDATE_STATUS reply: {bytes:02x?}")
-                }
-                UpdateStatusError::UnknownState(state) => {
-                    anyhow::anyhow!("unknown bridge update state {state}")
-                }
-            })
-    }
+/// Decode the complete 12-byte Rev 3 `CMD_UPDATE_STATUS` reply.
+fn parse_status(bytes: &[u8]) -> Result<UpdateStatus> {
+    UpdateStatus::decode(bytes).map_err(|err| match err {
+        UpdateStatusError::WrongLength(_) | UpdateStatusError::WrongCommand(_) => {
+            anyhow::anyhow!("unexpected CMD_UPDATE_STATUS reply: {bytes:02x?}")
+        }
+        UpdateStatusError::UnknownState(state) => {
+            anyhow::anyhow!("unknown bridge update state {state}")
+        }
+    })
 }
 
 /// Construct the firmware update arm command with CRC-16 big-endian.
@@ -88,7 +64,7 @@ pub fn reset(target: &DeviceTarget) -> Result<()> {
     eprintln!("Connecting to VESC device {target:?}...");
     let mut session = open_vesc_session(target)
         .map_err(|err| anyhow::anyhow!("connect VESC device {target:?}: {err}"))?;
-    exchange_ack(&mut session, &[CMD_UPDATE_RESET], [CMD_UPDATE_RESET, 0])
+    exchange_ack(&mut session, &[CMD_UPDATE_RESET])
         .map_err(|err| err.into_report(Request::Command("CMD_UPDATE_RESET")))
 }
 
@@ -108,7 +84,7 @@ pub fn update(
     let mut session = open_vesc_session(target)
         .map_err(|err| anyhow::anyhow!("connect VESC device {target:?}: {err}"))?;
     exchange_with_retry(Request::Command("CMD_UPDATE_BEGIN"), || {
-        exchange_ack(&mut session, &[CMD_UPDATE_BEGIN], [CMD_UPDATE_BEGIN, 0])
+        exchange_ack(&mut session, &[CMD_UPDATE_BEGIN])
     })?;
     let (pages, _) = image.as_chunks::<PAGE_SIZE>();
     for (page_idx, bytes) in (0..update::APP_PAGES_U8).zip(pages) {
@@ -121,7 +97,7 @@ pub fn update(
     }
     let arm = update_arm_command(image);
     exchange_with_retry(Request::Command("CMD_UPDATE_ARM"), || {
-        exchange_ack(&mut session, &arm, [CMD_UPDATE_ARM, 0])
+        exchange_ack(&mut session, &arm)
     })?;
     await_confirm(&mut session, version, trigger_reboot)
 }
@@ -155,7 +131,7 @@ fn await_confirm(
 /// Ask the bridge to enter bootloader recovery once. Failures are reported but not
 /// fatal because the monitor schedules further triggers.
 fn trigger_recovery(session: &mut VescSession, attempt: u8) {
-    match exchange_ack(session, &[CMD_UPDATE_ENTER_OTA], [CMD_UPDATE_ENTER_OTA, 0]) {
+    match exchange_ack(session, &[CMD_UPDATE_ENTER_OTA]) {
         Ok(()) => {
             eprintln!("Queued bootloader recovery trigger ({attempt}/{ENTER_OTA_MAX_TRIGGERS})...")
         }
@@ -195,10 +171,7 @@ enum MonitorFailure {
     #[error("bridge reports bootloader OTA error (request page {req_page}, version {req_version})")]
     Bootloader { req_page: u8, req_version: u32 },
     #[error("bridge reset to {state:?} before bootloader CONFIRM (pages_sent={pages_sent})")]
-    BridgeReset {
-        state: BridgeOtaState,
-        pages_sent: u8,
-    },
+    BridgeReset { state: OtaState, pages_sent: u8 },
     #[error("timed out waiting for bootloader CONFIRM over BLE")]
     TimedOut,
 }
@@ -233,41 +206,41 @@ impl UpdateMonitor {
     /// Decide what to do with a status reply received at `elapsed`.
     ///
     /// Terminal bridge states are honored even if the reply arrived after the window.
-    fn observe(&mut self, status: BridgeStatus, elapsed: Duration) -> MonitorAction {
+    fn observe(&mut self, status: UpdateStatus, elapsed: Duration) -> MonitorAction {
         match status.state {
-            BridgeOtaState::Done if status.confirm_version != self.expected_version => {
+            OtaState::Done if status.confirm_version != self.expected_version => {
                 MonitorAction::Failed(MonitorFailure::VersionMismatch {
                     confirmed: status.confirm_version,
                     expected: self.expected_version,
                 })
             }
-            BridgeOtaState::Done if status.pages_sent < update::APP_PAGES_U8 => {
+            OtaState::Done if status.pages_sent < update::APP_PAGES_U8 => {
                 MonitorAction::Failed(MonitorFailure::IncompletePages {
                     pages_sent: status.pages_sent,
                 })
             }
-            BridgeOtaState::Done => MonitorAction::Complete,
-            BridgeOtaState::Error => MonitorAction::Failed(MonitorFailure::Bootloader {
+            OtaState::Done => MonitorAction::Complete,
+            OtaState::Error => MonitorAction::Failed(MonitorFailure::Bootloader {
                 req_page: status.req_page,
                 req_version: status.req_version,
             }),
-            BridgeOtaState::Idle | BridgeOtaState::Loading => {
+            OtaState::Idle | OtaState::Loading => {
                 MonitorAction::Failed(MonitorFailure::BridgeReset {
                     state: status.state,
                     pages_sent: status.pages_sent,
                 })
             }
-            BridgeOtaState::Armed | BridgeOtaState::Sending if Self::expired(elapsed) => {
+            OtaState::Armed | OtaState::Sending if Self::expired(elapsed) => {
                 MonitorAction::Failed(MonitorFailure::TimedOut)
             }
-            BridgeOtaState::Armed if status.pages_sent == 0 && self.recovery_due(elapsed) => {
+            OtaState::Armed if status.pages_sent == 0 && self.recovery_due(elapsed) => {
                 self.triggers_sent += 1;
                 self.last_trigger = Some(elapsed);
                 MonitorAction::TriggerRecovery {
                     attempt: self.triggers_sent,
                 }
             }
-            BridgeOtaState::Armed | BridgeOtaState::Sending => MonitorAction::Continue,
+            OtaState::Armed | OtaState::Sending => MonitorAction::Continue,
         }
     }
 
@@ -383,17 +356,17 @@ impl AckMismatch {
     }
 }
 
+/// Send `payload` and require its `[opcode, 0]` success ACK.
 fn exchange_ack<const N: usize>(
     session: &mut VescSession,
     payload: &[u8; N],
-    expected: [u8; 2],
 ) -> Result<(), ExchangeError> {
     const {
         assert!(N > 0, "BLE app-data request payload must not be empty");
     }
     let expected_opcode = payload[0];
     exchange_with(session, payload, |reply| {
-        classify_ack_reply(expected_opcode, expected, reply)
+        classify_ack_reply(expected_opcode, reply)
     })
     .map_err(ExchangeError::Transport)?
     .map_err(ExchangeError::Rejected)
@@ -413,13 +386,12 @@ fn exchange_page_ack(
 
 fn classify_ack_reply(
     expected_opcode: u8,
-    expected: [u8; 2],
     reply: &[u8],
 ) -> AppDataReply<std::result::Result<(), AckMismatch>, Infallible> {
     match reply.first().copied() {
         Some(opcode) if opcode != expected_opcode => AppDataReply::Ignore,
         None => AppDataReply::Ignore,
-        Some(_) if reply == expected => AppDataReply::Match(Ok(())),
+        Some(_) if reply == [expected_opcode, 0] => AppDataReply::Match(Ok(())),
         Some(_) => AppDataReply::Match(Err(AckMismatch::from_reply(reply))),
     }
 }
@@ -429,7 +401,6 @@ fn classify_page_ack_reply(
     reply: &[u8],
 ) -> AppDataReply<std::result::Result<(), AckMismatch>, Infallible> {
     match reply {
-        [CMD_UPDATE_PAGE, 0xfe..=0xff] => AppDataReply::Match(Err(AckMismatch::from_reply(reply))),
         [CMD_UPDATE_PAGE, page] if *page < update::APP_PAGES_U8 => {
             if *page < expected_page.as_u8() {
                 AppDataReply::Ignore
@@ -439,19 +410,17 @@ fn classify_page_ack_reply(
                 AppDataReply::Match(Err(AckMismatch::from_reply(reply)))
             }
         }
-        [CMD_UPDATE_PAGE, _] | [CMD_UPDATE_PAGE, ..] => {
-            AppDataReply::Match(Err(AckMismatch::from_reply(reply)))
-        }
+        [CMD_UPDATE_PAGE, ..] => AppDataReply::Match(Err(AckMismatch::from_reply(reply))),
         _ => AppDataReply::Ignore,
     }
 }
 
-fn exchange_status_reply(session: &mut VescSession) -> Result<BridgeStatus, ExchangeError> {
+fn exchange_status_reply(session: &mut VescSession) -> Result<UpdateStatus, ExchangeError> {
     exchange_with(session, &[CMD_UPDATE_STATUS], |reply| {
         if reply.first().copied() != Some(CMD_UPDATE_STATUS) {
             AppDataReply::Ignore
         } else {
-            AppDataReply::Match(BridgeStatus::parse(reply))
+            AppDataReply::Match(parse_status(reply))
         }
     })
     .map_err(ExchangeError::Transport)?
@@ -468,18 +437,18 @@ mod update_tests {
         reply[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         reply[8..12].copy_from_slice(&0x8765_4321u32.to_le_bytes());
         assert_eq!(
-            BridgeStatus::parse(&reply).unwrap(),
-            BridgeStatus(UpdateStatus {
-                state: BridgeOtaState::Armed,
+            parse_status(&reply).unwrap(),
+            UpdateStatus {
+                state: OtaState::Armed,
                 pages_sent: 17,
                 req_page: 9,
                 req_version: 0x1234_5678,
                 confirm_version: 0x8765_4321,
-            })
+            }
         );
-        assert!(BridgeStatus::parse(&reply[..11]).is_err());
+        assert!(parse_status(&reply[..11]).is_err());
         reply[1] = 6;
-        assert!(BridgeStatus::parse(&reply).is_err());
+        assert!(parse_status(&reply).is_err());
     }
 
     #[test]
@@ -732,7 +701,7 @@ mod update_tests {
     #[test]
     fn status_retry_recovers_exhausts_and_does_not_retry_malformed_reply() {
         let request = Request::Command("CMD_UPDATE_STATUS");
-        let expected = status(BridgeOtaState::Armed, 4, 0);
+        let expected = status(OtaState::Armed, 4, 0);
         let mut attempts = 0;
         let got = exchange_with_retry(request, || {
             attempts += 1;
@@ -747,7 +716,7 @@ mod update_tests {
         assert_eq!(attempts, EXCHANGE_MAX_ATTEMPTS);
 
         let mut exhausted = 0;
-        let result: Result<BridgeStatus> = exchange_with_retry(request, || {
+        let result: Result<UpdateStatus> = exchange_with_retry(request, || {
             exhausted += 1;
             Err(timeout(exhausted))
         });
@@ -759,7 +728,7 @@ mod update_tests {
         let mut parse_attempts = 0;
         let result = exchange_with_retry(request, || {
             parse_attempts += 1;
-            BridgeStatus::parse(&[CMD_UPDATE_STATUS, 99]).map_err(ExchangeError::Malformed)
+            parse_status(&[CMD_UPDATE_STATUS, 99]).map_err(ExchangeError::Malformed)
         });
         assert_eq!(parse_attempts, 1, "must not retry malformed status reply");
         assert!(format!("{:#}", result.unwrap_err()).contains("CMD_UPDATE_STATUS"));
@@ -802,14 +771,14 @@ mod update_tests {
 
     const VERSION: u32 = 7;
 
-    fn status(state: BridgeOtaState, pages_sent: u8, confirm_version: u32) -> BridgeStatus {
-        BridgeStatus(UpdateStatus {
+    fn status(state: OtaState, pages_sent: u8, confirm_version: u32) -> UpdateStatus {
+        UpdateStatus {
             state,
             pages_sent,
             req_page: 2,
             req_version: 9,
             confirm_version,
-        })
+        }
     }
 
     fn monitor(trigger_reboot: bool) -> UpdateMonitor {
@@ -818,7 +787,7 @@ mod update_tests {
 
     /// Feed an unanswered armed status every poll interval and record each trigger.
     fn trigger_times(monitor: &mut UpdateMonitor) -> Vec<(u8, Duration)> {
-        let waiting = status(BridgeOtaState::Armed, 0, 0);
+        let waiting = status(OtaState::Armed, 0, 0);
         std::iter::successors(Some(Duration::ZERO), |&at| {
             Some(at + OTA_STATUS_POLL_INTERVAL)
         })
@@ -835,15 +804,12 @@ mod update_tests {
     fn monitor_completes_only_once_all_pages_are_sent() {
         assert_eq!(update::APP_PAGES_U8, 112);
         assert_eq!(
-            monitor(true).observe(status(BridgeOtaState::Done, 112, VERSION), Duration::ZERO),
+            monitor(true).observe(status(OtaState::Done, 112, VERSION), Duration::ZERO),
             MonitorAction::Complete
         );
         for pages_sent in [0, 1, 111] {
             assert_eq!(
-                monitor(true).observe(
-                    status(BridgeOtaState::Done, pages_sent, VERSION),
-                    Duration::ZERO
-                ),
+                monitor(true).observe(status(OtaState::Done, pages_sent, VERSION), Duration::ZERO),
                 MonitorAction::Failed(MonitorFailure::IncompletePages { pages_sent })
             );
         }
@@ -855,10 +821,8 @@ mod update_tests {
 
     #[test]
     fn monitor_rejects_done_with_another_version() {
-        let action = monitor(true).observe(
-            status(BridgeOtaState::Done, 112, VERSION + 1),
-            Duration::ZERO,
-        );
+        let action =
+            monitor(true).observe(status(OtaState::Done, 112, VERSION + 1), Duration::ZERO);
         let MonitorAction::Failed(failure) = action else {
             panic!("expected failure, got {action:?}");
         };
@@ -878,7 +842,7 @@ mod update_tests {
 
     #[test]
     fn monitor_spaces_triggers_from_the_end_of_the_previous_exchange() {
-        let waiting = status(BridgeOtaState::Armed, 0, 0);
+        let waiting = status(OtaState::Armed, 0, 0);
         let mut monitor = monitor(true);
         assert_eq!(
             monitor.observe(waiting, Duration::ZERO),
@@ -898,9 +862,9 @@ mod update_tests {
     #[test]
     fn monitor_triggers_only_before_the_loader_requests_pages() {
         for busy in [
-            status(BridgeOtaState::Armed, 1, 0),
-            status(BridgeOtaState::Sending, 0, 0),
-            status(BridgeOtaState::Sending, 112, 0),
+            status(OtaState::Armed, 1, 0),
+            status(OtaState::Sending, 0, 0),
+            status(OtaState::Sending, 112, 0),
         ] {
             assert_eq!(
                 monitor(true).observe(busy, Duration::ZERO),
@@ -921,8 +885,8 @@ mod update_tests {
         assert!(!UpdateMonitor::expired(before));
         assert!(UpdateMonitor::expired(window));
         for pending in [
-            status(BridgeOtaState::Armed, 0, 0),
-            status(BridgeOtaState::Sending, 50, 0),
+            status(OtaState::Armed, 0, 0),
+            status(OtaState::Sending, 50, 0),
         ] {
             assert_eq!(
                 monitor(false).observe(pending, before),
@@ -935,7 +899,7 @@ mod update_tests {
         }
         // A confirmation already in flight when the window closes still counts.
         assert_eq!(
-            monitor(true).observe(status(BridgeOtaState::Done, 112, VERSION), window),
+            monitor(true).observe(status(OtaState::Done, 112, VERSION), window),
             MonitorAction::Complete
         );
     }
@@ -944,15 +908,15 @@ mod update_tests {
     fn monitor_fails_on_error_and_reset_states() {
         let cases = [
             (
-                BridgeOtaState::Error,
+                OtaState::Error,
                 "bridge reports bootloader OTA error (request page 2, version 9)",
             ),
             (
-                BridgeOtaState::Idle,
+                OtaState::Idle,
                 "bridge reset to Idle before bootloader CONFIRM (pages_sent=5)",
             ),
             (
-                BridgeOtaState::Loading,
+                OtaState::Loading,
                 "bridge reset to Loading before bootloader CONFIRM (pages_sent=5)",
             ),
         ];
@@ -968,31 +932,19 @@ mod update_tests {
     #[test]
     fn ack_classifier_ignores_unmatched_frames_and_keeps_rejected_bytes() {
         assert_eq!(
-            classify_ack_reply(CMD_UPDATE_STATUS, [CMD_UPDATE_STATUS, 0], &[]),
+            classify_ack_reply(CMD_UPDATE_STATUS, &[]),
             AppDataReply::Ignore
         );
         // Unrelated app-data traffic (e.g., Refloat notifications) with a different opcode byte.
         assert_eq!(
-            classify_ack_reply(
-                CMD_UPDATE_STATUS,
-                [CMD_UPDATE_STATUS, 0],
-                &[0x65, 0x01, 0x02]
-            ),
+            classify_ack_reply(CMD_UPDATE_STATUS, &[0x65, 0x01, 0x02]),
             AppDataReply::Ignore
         );
         assert!(matches!(
-            classify_ack_reply(
-                CMD_UPDATE_STATUS,
-                [CMD_UPDATE_STATUS, 0],
-                &[CMD_UPDATE_STATUS, 0]
-            ),
+            classify_ack_reply(CMD_UPDATE_STATUS, &[CMD_UPDATE_STATUS, 0]),
             AppDataReply::Match(Ok(()))
         ));
-        let mismatch = classify_ack_reply(
-            CMD_UPDATE_STATUS,
-            [CMD_UPDATE_STATUS, 0],
-            &[CMD_UPDATE_STATUS, 2, 17, 9],
-        );
+        let mismatch = classify_ack_reply(CMD_UPDATE_STATUS, &[CMD_UPDATE_STATUS, 2, 17, 9]);
         let AppDataReply::Match(Err(mismatch)) = mismatch else {
             panic!("matching opcode should retain rejected ACK bytes");
         };

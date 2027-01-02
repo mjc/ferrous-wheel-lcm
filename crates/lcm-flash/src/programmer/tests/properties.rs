@@ -204,7 +204,7 @@ proptest! {
         data in proptest::collection::vec(any::<u8>(), 0..=64),
         split_at in 1usize..FLASH_SIZE,
     ) {
-        let full = [0x33u8; test_consts::FLASH_LEN];
+        let full = [0x33u8; FLASH_SIZE];
 
         // Any partial chunk (len <= 64 < FLASH_SIZE) must be rejected.
         let res = validate_staged_chunks(&[(addr, &data)], &full);
@@ -212,7 +212,7 @@ proptest! {
 
         // Extra chunk appended to a complete main-flash image must be rejected.
         let res_extra = validate_staged_chunks(
-            &[(test_consts::FLASH_BASE, &full), (addr, &data)],
+            &[(swd::FLASH_BASE, &full), (addr, &data)],
             &full,
         );
         prop_assert!(res_extra.is_err());
@@ -221,8 +221,8 @@ proptest! {
         let (left, right) = full.split_at(split_at);
         let res_split = validate_staged_chunks(
             &[
-                (test_consts::FLASH_BASE, left),
-                (test_consts::FLASH_BASE + split_at as u64, right),
+                (swd::FLASH_BASE, left),
+                (swd::FLASH_BASE + split_at as u64, right),
             ],
             &full,
         );
@@ -234,7 +234,7 @@ proptest! {
         addr in chunk_addr_strategy(),
         len in 1usize..=64,
     ) {
-        let full = [0x5au8; test_consts::FLASH_LEN];
+        let full = [0x5au8; FLASH_SIZE];
         let data = vec![0xa5u8; len];
         let err = validate_staged_chunks(&[(addr, &data)], &full)
             .unwrap_err()

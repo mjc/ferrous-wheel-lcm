@@ -1,5 +1,6 @@
 //! Firmware build orchestration exposed by `cargo vesc lcm build`.
 
+use super::read_file;
 use crate::firmware::update;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -15,9 +16,6 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-
-const SRAM_SIZE: usize = 0x800;
-const _: () = assert!(SRAM_END == SRAM_BASE + 0x800);
 
 mod elf;
 
@@ -40,12 +38,21 @@ pub(super) fn image_tag(version: ImageVersion) -> Cow<'static, str> {
     }
 }
 
+/// Clap value parser for a non-zero numeric firmware ID.
+pub(super) fn parse_image_version(value: &str) -> Result<ImageVersion, String> {
+    let raw = value.parse::<u32>().map_err(|err| err.to_string())?;
+    ImageVersion::try_new(raw).ok_or_else(|| "image version must be non-zero".to_owned())
+}
+
+// `ImageVersion` has no `Display`, so the clap default below is spelled as text.
+const _: () = assert!(V0_0_2_IMAGE_ID == 2);
+
 /// Build all board images, or package a custom app binary as an update image.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct BuildArgs {
     /// Numeric firmware ID embedded in the image (2 for v0.0.2).
-    #[arg(long, default_value_t = V0_0_2_IMAGE_ID)]
-    pub version: u32,
+    #[arg(long, default_value = "2", value_parser = parse_image_version)]
+    pub version: ImageVersion,
     /// Package this already-built raw app instead of building the standard matrix.
     #[arg(long, requires = "output")]
     pub app: Option<PathBuf>,
@@ -55,54 +62,37 @@ pub struct BuildArgs {
 }
 
 pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
-    let version = ImageVersion::try_new(args.version).context("image version must be non-zero")?;
-    let mode = match (args.app, args.output) {
-        (Some(app), Some(output)) => BuildMode::Package { app, output },
-        (None, None) => BuildMode::Matrix,
+    let version = args.version;
+    match (args.app, args.output) {
+        (Some(app), Some(output)) => {
+            let raw = read_file(&app)?;
+            let image = update::package_app(version, &raw)?;
+            crate::programmer::save_new_file(&output, &image)?;
+            println!(
+                "Built {} bytes for {} at {}",
+                image.len(),
+                image_tag(version),
+                output.display()
+            );
+            return Ok(());
+        }
+        (None, None) => {}
         (Some(_), None) => bail!("--output is required with --app"),
         (None, Some(_)) => bail!("--app is required with --output"),
-    };
-    if let BuildMode::Package { app, output } = mode {
-        let raw = fs::read(&app).with_context(|| format!("read {}", app.display()))?;
-        let image = update::package_app(version, &raw)?;
-        crate::programmer::save_new_file(&output, &image)?;
-        println!(
-            "Built {} bytes for {} at {}",
-            image.len(),
-            image_tag(version),
-            output.display()
-        );
-        return Ok(());
     }
 
     let root = workspace_root()?;
     let target_dir = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref());
-    let release = target_dir.join(TARGET).join("release");
+    let release = release_dir(&target_dir);
     let mut rows = Vec::new();
     let mut packages = Vec::new();
     let shim = compile_and_audit(
-        BuildSpec {
-            root: &root,
-            target_dir: &target_dir,
-            release: &release,
-            bin: "lcm-shim",
-            region: SHIM_BASE..BL_BASE,
-            extra_args: &[],
-            env_kv: None,
-        },
+        BuildSpec::new(&root, &target_dir, "lcm-shim", SHIM_BASE..BL_BASE),
         OutputMode::Bytes,
     )?;
     rows.push(shim.row);
     let mut loader = compile_and_audit(
-        BuildSpec {
-            root: &root,
-            target_dir: &target_dir,
-            release: &release,
-            bin: "lcm-bootloader",
-            region: BL_BASE..APP_BASE,
-            extra_args: &[],
-            env_kv: None,
-        },
+        BuildSpec::new(&root, &target_dir, "lcm-bootloader", BL_BASE..APP_BASE),
         OutputMode::Bytes,
     )?;
     rows.push(loader.row);
@@ -110,13 +100,14 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     replace_file(&loader.path, &loader.bytes)?;
     let mut updater = compile_and_audit(
         BuildSpec {
-            root: &root,
-            target_dir: &target_dir,
-            release: &release,
-            bin: "lcm-bl-updater",
-            region: SLOT_B_BASE..SLOT_B_BASE + APP_BODY_SIZE_U32,
             extra_args: &["--features", "bl-updater"],
             env_kv: Some(("LCM_BL_IMAGE_PATH", &loader.path)),
+            ..BuildSpec::new(
+                &root,
+                &target_dir,
+                "lcm-bl-updater",
+                SLOT_B_BASE..SLOT_B_BASE + APP_BODY_SIZE_U32,
+            )
         },
         OutputMode::Bytes,
     )?;
@@ -124,15 +115,12 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     update::seal_bl_updater(&mut updater.bytes)?;
     replace_file(&updater.path, &updater.bytes)?;
     let app = compile_and_audit(
-        BuildSpec {
-            root: &root,
-            target_dir: &target_dir,
-            release: &release,
-            bin: "lcm-app",
-            region: APP_BASE..APP_BASE + APP_BODY_SIZE_U32,
-            extra_args: &[],
-            env_kv: None,
-        },
+        BuildSpec::new(
+            &root,
+            &target_dir,
+            "lcm-app",
+            APP_BASE..APP_BASE + APP_BODY_SIZE_U32,
+        ),
         OutputMode::Bytes,
     )?;
     rows.push(app.row);
@@ -157,15 +145,10 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     Ok(())
 }
 
-enum BuildMode {
-    Matrix,
-    Package { app: PathBuf, output: PathBuf },
-}
-
 pub(crate) fn run_size() -> Result<()> {
     let root = workspace_root()?;
     let target_dir = target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref());
-    let release = target_dir.join(TARGET).join("release");
+    let release = release_dir(&target_dir);
     let mut rows = Vec::new();
     for (bin, region, budget) in [
         ("lcm-shim", SHIM_BASE..BL_BASE, SHIM_SIZE),
@@ -177,15 +160,7 @@ pub(crate) fn run_size() -> Result<()> {
         ),
     ] {
         let compiled = compile_and_audit(
-            BuildSpec {
-                root: &root,
-                target_dir: &target_dir,
-                release: &release,
-                bin,
-                region,
-                extra_args: &[],
-                env_kv: None,
-            },
+            BuildSpec::new(&root, &target_dir, bin, region),
             OutputMode::SizeBudget(budget),
         )?;
         rows.push(compiled.row);
@@ -213,11 +188,29 @@ struct CompiledBinary {
 struct BuildSpec<'a> {
     root: &'a Path,
     target_dir: &'a Path,
-    release: &'a Path,
     bin: &'a str,
     region: std::ops::Range<u32>,
     extra_args: &'a [&'a str],
     env_kv: Option<(&'a str, &'a Path)>,
+}
+
+impl<'a> BuildSpec<'a> {
+    /// An `lcm-fw` binary with no extra Cargo arguments or environment.
+    const fn new(
+        root: &'a Path,
+        target_dir: &'a Path,
+        bin: &'a str,
+        region: std::ops::Range<u32>,
+    ) -> Self {
+        Self {
+            root,
+            target_dir,
+            bin,
+            region,
+            extra_args: &[],
+            env_kv: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -230,13 +223,13 @@ fn compile_and_audit(spec: BuildSpec<'_>, output_mode: OutputMode) -> Result<Com
     let BuildSpec {
         root,
         target_dir,
-        release,
         bin,
         region,
         extra_args,
         env_kv,
     } = spec;
     build_binary(root, target_dir, bin, extra_args, env_kv)?;
+    let release = release_dir(target_dir);
     let elf = release.join(bin);
     let ramcode = elf::audit(&elf, region)?;
     let path = release.join(match output_mode {
@@ -259,11 +252,11 @@ fn compile_and_audit(spec: BuildSpec<'_>, output_mode: OutputMode) -> Result<Com
         );
         (Vec::new(), flash, format!("{bin} (/ {max} B)"))
     } else {
-        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let bytes = read_file(&path)?;
         let flash = bytes.len();
         (bytes, flash, bin.to_owned())
     };
-    let sram = SRAM_SIZE;
+    let sram = usize::try_from(SRAM_END - SRAM_BASE)?;
     Ok(CompiledBinary {
         bytes,
         path,
@@ -368,6 +361,10 @@ fn target_dir(root: &Path, value: Option<&std::ffi::OsStr>) -> PathBuf {
         Some(path) => root.join(path),
         None => root.join("target"),
     }
+}
+
+fn release_dir(target_dir: &Path) -> PathBuf {
+    target_dir.join(TARGET).join("release")
 }
 
 #[cfg(test)]

@@ -116,7 +116,7 @@ fn bootloader_protection_text_matches_update_layout() {
         obr: 0,
         words: [0, 0, 0xffff_fff0, 0xffff_ffff, 0, 0],
     };
-    assert!(option_bytes.format_summary().contains(&format!(
+    assert!(option_bytes.to_string().contains(&format!(
         "first {bootloader_kib} KiB protected (bootloader only)"
     )));
 }
@@ -146,7 +146,7 @@ fn option_bytes_decodes_fields_and_formats_summary() {
     assert_eq!(ob.data_bytes(), [0x34, 0x12]);
     assert_eq!(ob.wrp_bytes(), [0x00, 0x55, 0xff, 0xff]);
 
-    let summary = ob.format_summary();
+    let summary = ob.to_string();
     for needle in [
         "FLASH_OBR = 0x00000000",
         "RDP0 (unlocked)",
@@ -186,7 +186,7 @@ fn option_bytes_decodes_fields_and_formats_summary() {
     };
     assert_eq!(hw_wdg.user_byte(), 0xfe);
     assert!(!hw_wdg.iwdg_sw());
-    let hw_summary = hw_wdg.format_summary();
+    let hw_summary = hw_wdg.to_string();
     for needle in [
         "RDP1 (read-protected)",
         "OPTERR",

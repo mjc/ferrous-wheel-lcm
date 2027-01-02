@@ -25,11 +25,27 @@ fn default_build_uses_the_v0_0_2_manifest_id() {
     let Command::Build(args) = cli.command else {
         panic!("expected build")
     };
-    assert_eq!(args.version, 2);
+    assert_eq!(args.version.get(), 2);
     for (id, label) in [(1, "v1"), (2, "v0.0.2"), (19, "v19")] {
         assert_eq!(
             build::image_tag(ImageVersion::try_new(id).unwrap()).as_ref(),
             label
+        );
+    }
+}
+
+#[test]
+fn zero_image_version_is_rejected_by_every_command() {
+    for args in [
+        &["build", "--version", "0"][..],
+        &["update", "bundle", "shim", "loader", "0", "app", "out"],
+        &["update", "uart", "0", "app", "port"],
+        &["update", "ble", "--usb", "0", "app"],
+    ] {
+        let err = Cli::try_parse_from(["lcm-flash"].iter().chain(args)).unwrap_err();
+        assert!(
+            err.to_string().contains("image version must be non-zero"),
+            "{args:?}: {err}"
         );
     }
 }

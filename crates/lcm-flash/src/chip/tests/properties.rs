@@ -1,5 +1,5 @@
 use super::*;
-use crate::chip::protection::split_complement_byte;
+use crate::chip::protection::complement_byte;
 use proptest::prelude::*;
 
 fn boundary_addr() -> impl Strategy<Value = u64> {
@@ -164,13 +164,14 @@ proptest! {
     }
 
     #[test]
-    fn split_complement_byte_matches_bit_extraction(
+    fn complement_byte_matches_bit_extraction(
         word in any::<u32>(),
         shift in 0u32..=16,
     ) {
         let val = ((word >> shift) & 0xff) as u8;
         let inv = ((word >> (shift + 8)) & 0xff) as u8;
-        prop_assert_eq!(split_complement_byte(word, shift), (val, val == !inv));
+        let byte = complement_byte(word, shift);
+        prop_assert_eq!((byte.value, byte.is_valid()), (val, val == !inv));
     }
 
     #[test]
@@ -221,13 +222,13 @@ proptest! {
         } else {
             "RDP0 (unlocked)"
         };
-        prop_assert_eq!(ob.rdp_level_text(), expected_level);
+        prop_assert_eq!(ob.rdp_level().text(), expected_level);
 
         let expected_unlocked = (ob.obr & (OBR_RDPRT2 | OBR_RDPRT1 | OBR_OPTERR)) == 0
             && (ob.words[0] & 0xffff) == RDP_UNLOCKED_HALFWORD;
         prop_assert_eq!(ob.verify_unlocked().is_ok(), expected_unlocked);
 
-        let summary = ob.format_summary();
+        let summary = ob.to_string();
         prop_assert!(summary.contains(expected_level));
         prop_assert_eq!(summary.contains("[OPTERR:"), (ob.obr & OBR_OPTERR) != 0);
         for (idx, word) in ob.words.iter().enumerate() {

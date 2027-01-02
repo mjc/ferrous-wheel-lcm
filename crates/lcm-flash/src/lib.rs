@@ -12,7 +12,7 @@
 //!   main-flash bounds checks, factory image bundle creation and validation in
 //!   [`firmware::update`], and the compiler-agnostic Thumb-1 static safety
 //!   verifier in [`firmware::audit`].
-//! - [`programmer`]: Probe-independent [`FlashDevice`] trait and guarded
+//! - [`programmer`]: Probe-independent [`programmer::FlashDevice`] trait and guarded
 //!   backup/verify/write workflows, backed by ST-Link SWD ([`programmer::swd`]),
 //!   direct UART / `unix:` ([`programmer::uart`]), and VESC BLE
 //!   ([`programmer::ble`]).
@@ -36,4 +36,3 @@ pub mod firmware;
 pub mod programmer;
 
 pub use cli::run_os_args;
-pub use programmer::FlashDevice;

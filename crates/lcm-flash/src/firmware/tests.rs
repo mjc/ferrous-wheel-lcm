@@ -197,7 +197,7 @@ fn validate_shim_and_bundle_reject_vector_targets_before_code_start() -> Result<
     let app = update::test_app_image(64);
     let version = lcm_protocol::update::ImageVersion::try_new(7).unwrap();
     let code_start = lcm_protocol::update::SHIM_BASE
-        + u32::try_from(hk32f030m::SHIM_VECTORS_LEN + update::MARKER_LEN)?;
+        + u32::try_from(hk32f030m::SHIM_VECTORS_LEN + lcm_protocol::update::SHIM_MARKER.len())?;
 
     // Exact lower bound (offset 72) is accepted by shim validation and bundle creation/validation.
     let mut at_start = update::test_shim_image(80);

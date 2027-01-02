@@ -55,17 +55,8 @@ pub fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Atomically write a full 16 KiB image to a new owner-only file without
-/// clobbering any existing file.
-///
-/// # Errors
-///
-/// Returns an error if `bytes` is not [`FLASH_SIZE`] bytes, I/O fails, readback
-/// differs, or `path` already exists.
-pub fn save(path: &Path, bytes: &[u8; FLASH_SIZE]) -> Result<()> {
-    save_new_file(path, bytes)
-}
-
+/// Atomically write `bytes` to a new owner-only file without clobbering any
+/// existing file, checking the readback before publishing it.
 pub(crate) fn save_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -97,7 +88,7 @@ pub fn backup(device: &mut impl FlashDevice, path: &Path) -> Result<()> {
     let bytes: [u8; FLASH_SIZE] = bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("device returned a non-16 KiB main flash image"))?;
-    save(path, &bytes)?;
+    save_new_file(path, &bytes)?;
     println!("Saved 16 KiB of main flash. SHA-256 {}", digest(&bytes));
     Ok(())
 }

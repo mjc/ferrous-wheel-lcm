@@ -6,8 +6,8 @@
     reason = "integration test harness"
 )]
 
-use lcm_flash::{chip, firmware::update::MARKER_LEN, programmer};
-use lcm_protocol::update::{APP_BASE, APP_MARKER};
+use lcm_flash::{chip, programmer};
+use lcm_protocol::update::{APP_BASE, APP_MARKER, APP_MARKER_LEN};
 use std::{
     fmt::Write as _,
     fs,
@@ -25,7 +25,7 @@ fn run(args: &[&str]) -> Output {
 
 fn build_thumb_image(
     base: u32,
-    marker: Option<&[u8; MARKER_LEN]>,
+    marker: Option<&[u8; APP_MARKER_LEN]>,
     insns: &[u16],
     pool: &[u32],
 ) -> Vec<u8> {

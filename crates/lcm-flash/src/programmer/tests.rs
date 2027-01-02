@@ -1,6 +1,6 @@
 use super::swd::{
     STLINK_USB_VID, check_identity, load_and_validate_target, parse_and_validate_selector, plan,
-    prepare_plan, select_unique_stlink, stlink_selectors, test_consts, validate_flash_algorithm,
+    prepare_plan, select_unique_stlink, stlink_selectors, validate_flash_algorithm,
     validate_staged_chunks, validate_staged_loader, validate_target,
 };
 use super::*;
@@ -268,47 +268,47 @@ fn main_flash_algorithm_matches_alcm_pyocd_pack() {
 
 #[test]
 fn plan_accepts_exact_16k_image() {
-    let image = vec![0x5a; test_consts::FLASH_LEN];
+    let image = vec![0x5a; FLASH_SIZE];
     plan(&image).unwrap();
 }
 
 #[test]
 fn plan_rejects_empty_short_and_long_images() {
     assert!(plan(&[]).is_err());
-    assert!(plan(&vec![0u8; test_consts::FLASH_LEN - 1]).is_err());
-    assert!(plan(&vec![0u8; test_consts::FLASH_LEN + 1]).is_err());
+    assert!(plan(&vec![0u8; FLASH_SIZE - 1]).is_err());
+    assert!(plan(&vec![0u8; FLASH_SIZE + 1]).is_err());
 }
 
 #[test]
 fn prepare_plan_stages_only_ordinary_flash() {
-    let image: [u8; test_consts::FLASH_LEN] = std::array::from_fn(|i| (i & 0xff) as u8);
+    let image: [u8; FLASH_SIZE] = std::array::from_fn(|i| (i & 0xff) as u8);
     let (_target, loader) = prepare_plan(&image).unwrap();
 
     let chunks: Vec<(u64, &[u8])> = loader.data().collect();
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].0, test_consts::FLASH_BASE);
+    assert_eq!(chunks[0].0, swd::FLASH_BASE);
     assert_eq!(chunks[0].1, image.as_slice());
 
-    assert!(loader.has_data_for_address(test_consts::FLASH_BASE));
-    assert!(loader.has_data_for_address(test_consts::FLASH_END - 1));
-    assert!(!loader.has_data_for_address(test_consts::FLASH_BASE - 1));
-    assert!(!loader.has_data_for_address(test_consts::FLASH_END));
+    assert!(loader.has_data_for_address(swd::FLASH_BASE));
+    assert!(loader.has_data_for_address(swd::FLASH_END - 1));
+    assert!(!loader.has_data_for_address(swd::FLASH_BASE - 1));
+    assert!(!loader.has_data_for_address(swd::FLASH_END));
     assert!(!loader.has_data_for_address(0x1fff_f800)); // option bytes
     assert!(!loader.has_data_for_address(0x0c00_0000)); // EEPROM
-    assert!(!loader.has_data_for_address(test_consts::SRAM_BASE));
+    assert!(!loader.has_data_for_address(swd::SRAM_BASE));
 }
 
 #[test]
 fn validate_target_rejects_corrupted_geometry() {
-    let base = (*load_and_validate_target().unwrap()).clone();
+    let base = load_and_validate_target().unwrap();
 
     // Wrong flash end.
     let mut wrong_flash = base.clone();
     for region in &mut wrong_flash.memory_map {
         if let MemoryRegion::Nvm(nvm) = region
-            && nvm.name.as_deref() == Some(test_consts::FLASH_NAME)
+            && nvm.name.as_deref() == Some(swd::FLASH_NAME)
         {
-            nvm.range = test_consts::FLASH_BASE..0x0800_8000;
+            nvm.range = swd::FLASH_BASE..0x0800_8000;
         }
     }
     assert!(validate_target(&wrong_flash).is_err());
@@ -317,8 +317,8 @@ fn validate_target_rejects_corrupted_geometry() {
     let mut extra_nvm = base.clone();
     extra_nvm.memory_map.push(MemoryRegion::Nvm(NvmRegion {
         name: Some("DUP".to_owned()),
-        range: (test_consts::FLASH_BASE + 0x100)..(test_consts::FLASH_BASE + 0x200),
-        cores: vec![test_consts::CORE_NAME.to_owned()],
+        range: (swd::FLASH_BASE + 0x100)..(swd::FLASH_BASE + 0x200),
+        cores: vec![swd::CORE_NAME.to_owned()],
         is_alias: false,
         access: None,
     }));
@@ -328,7 +328,7 @@ fn validate_target_rejects_corrupted_geometry() {
     let mut wrong_ram = base.clone();
     for region in &mut wrong_ram.memory_map {
         if let MemoryRegion::Ram(ram) = region {
-            ram.range = test_consts::SRAM_BASE..0x2000_0400;
+            ram.range = swd::SRAM_BASE..0x2000_0400;
         }
     }
     assert!(validate_target(&wrong_ram).is_err());
@@ -336,7 +336,7 @@ fn validate_target_rejects_corrupted_geometry() {
     // Wrong sector size.
     let mut wrong_sector = base.clone();
     for algo in &mut wrong_sector.flash_algorithms {
-        if algo.name == test_consts::FLASH_ALGO_NAME {
+        if algo.name == swd::FLASH_ALGO_NAME {
             algo.flash_properties.sectors[0].size = 0x400;
         }
     }
@@ -345,7 +345,7 @@ fn validate_target_rejects_corrupted_geometry() {
     // Wrong page size.
     let mut wrong_page = base.clone();
     for algo in &mut wrong_page.flash_algorithms {
-        if algo.name == test_consts::FLASH_ALGO_NAME {
+        if algo.name == swd::FLASH_ALGO_NAME {
             algo.flash_properties.page_size = 0x100;
         }
     }
@@ -354,7 +354,7 @@ fn validate_target_rejects_corrupted_geometry() {
     // Non-default flash algorithm.
     let mut non_default = base.clone();
     for algo in &mut non_default.flash_algorithms {
-        if algo.name == test_consts::FLASH_ALGO_NAME {
+        if algo.name == swd::FLASH_ALGO_NAME {
             algo.default = false;
         }
     }
@@ -364,7 +364,7 @@ fn validate_target_rejects_corrupted_geometry() {
     let mut missing_algo = base.clone();
     missing_algo
         .flash_algorithms
-        .retain(|algo| algo.name != test_consts::FLASH_ALGO_NAME);
+        .retain(|algo| algo.name != swd::FLASH_ALGO_NAME);
     assert!(validate_target(&missing_algo).is_err());
 
     // Extra algorithm intersecting ordinary flash.
@@ -372,7 +372,7 @@ fn validate_target_rejects_corrupted_geometry() {
     let mut dup = overlap_algo
         .flash_algorithms
         .iter()
-        .find(|algo| algo.name == test_consts::FLASH_ALGO_NAME)
+        .find(|algo| algo.name == swd::FLASH_ALGO_NAME)
         .unwrap()
         .clone();
     dup.name = "other_algo".to_owned();
@@ -384,7 +384,7 @@ fn validate_target_rejects_corrupted_geometry() {
     let mut opt = opt_algo.flash_algorithms[0].clone();
     opt.name = "hk32f030mxx_opt".to_owned();
     opt.default = false;
-    opt.flash_properties.address_range = test_consts::OPT_BYTES_START..OPT_BYTES_END;
+    opt.flash_properties.address_range = swd::OPT_BYTES_START..OPT_BYTES_END;
     opt_algo.flash_algorithms.push(opt);
     assert!(validate_target(&opt_algo).is_err());
 
@@ -392,8 +392,8 @@ fn validate_target_rejects_corrupted_geometry() {
     let mut opt_nvm = base;
     opt_nvm.memory_map.push(MemoryRegion::Nvm(NvmRegion {
         name: Some("OPT".to_owned()),
-        range: test_consts::OPT_BYTES_START..OPT_BYTES_END,
-        cores: vec![test_consts::CORE_NAME.to_owned()],
+        range: swd::OPT_BYTES_START..OPT_BYTES_END,
+        cores: vec![swd::CORE_NAME.to_owned()],
         is_alias: false,
         access: None,
     }));
@@ -403,20 +403,17 @@ fn validate_target_rejects_corrupted_geometry() {
 #[test]
 fn validate_staged_loader_rejects_wrong_address_and_length() {
     let target = load_and_validate_target().unwrap();
-    let full = [0x33; test_consts::FLASH_LEN];
+    let full = [0x33; FLASH_SIZE];
 
     let mut short = target.flash_loader();
     short
-        .add_data(test_consts::FLASH_BASE, &full[..test_consts::FLASH_LEN - 1])
+        .add_data(swd::FLASH_BASE, &full[..FLASH_SIZE - 1])
         .unwrap();
     assert!(validate_staged_loader(&short, &full).is_err());
 
     let mut shifted = target.flash_loader();
     shifted
-        .add_data(
-            test_consts::FLASH_BASE + 1,
-            &full[..test_consts::FLASH_LEN - 1],
-        )
+        .add_data(swd::FLASH_BASE + 1, &full[..FLASH_SIZE - 1])
         .unwrap();
     assert!(validate_staged_loader(&shifted, &full).is_err());
 
@@ -424,7 +421,7 @@ fn validate_staged_loader_rejects_wrong_address_and_length() {
     let mut opt_stripped = target.flash_loader();
     assert!(
         opt_stripped
-            .add_data(test_consts::OPT_BYTES_START, &[0xff; 2])
+            .add_data(swd::OPT_BYTES_START, &[0xff; 2])
             .is_err()
     );
     let mut eeprom_stripped = target.flash_loader();
@@ -433,11 +430,10 @@ fn validate_staged_loader_rejects_wrong_address_and_length() {
     // Even on an unstripped raw target definition, validate_staged_loader
     // must explicitly reject Option Bytes, System Memory, EEPROM, and peripherals.
     let raw_target = Registry::from_builtin_families()
-        .get_target_by_name(test_consts::TARGET_NAME)
+        .get_target_by_name(swd::TARGET_NAME)
         .unwrap();
     let mut opt = raw_target.flash_loader();
-    opt.add_data(test_consts::OPT_BYTES_START, &[0xff; 2])
-        .unwrap();
+    opt.add_data(swd::OPT_BYTES_START, &[0xff; 2]).unwrap();
     let err = validate_staged_loader(&opt, &full).unwrap_err().to_string();
     assert!(err.contains("Option Bytes"), "unexpected error: {err}");
 
