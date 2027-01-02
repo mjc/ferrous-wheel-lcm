@@ -2,7 +2,7 @@
 
 use lcm_core::{
     Display, DisplaySample, Source,
-    anim::{Effect, ceil_div_by_10, fill_range, rem_by_10, scale_u8, tri_wave},
+    anim::{Effect, fill_range, pixels_for_percent, rem_by_10, scale_u8, tri_wave},
     prefs::AnimSlot,
 };
 
@@ -69,7 +69,7 @@ impl Lighting {
                 }
                 match slot {
                     SettingSlot::Brightness => {
-                        let count = ceil_div_by_10(input.prefs.headlight_preset.percent().get());
+                        let count = pixels_for_percent(input.prefs.headlight_preset.percent());
                         Span::bar(count, [SLOT_INTENSITY; 3])
                     }
                     SettingSlot::BarLook => {

@@ -3,7 +3,7 @@
 use lcm_core::{
     Display, DisplaySample, Motion,
     anim::{
-        Effect, ceil_div_by_10, decay_pixels, fill_range, hsv_to_rgb, pulse_half, scale_u8,
+        Effect, decay_pixels, fill_range, hsv_to_rgb, pixels_for_percent, pulse_half, scale_u8,
         tri_wave,
     },
     battery::BatteryAlert,
@@ -85,7 +85,7 @@ impl Lighting {
                         } else {
                             [0, pulse, 0]
                         };
-                        (ceil_div_by_10(bounded).max(1), rgb)
+                        (pixels_for_percent(pct).max(1), rgb)
                     }
                     // Unknown SoC (e.g. out-of-range VESC battery_level) must not fake <20% red.
                     None => (1, [pulse, pulse, pulse]),
@@ -254,13 +254,14 @@ impl Lighting {
             Display::paint_duty_bar(duty, threshold, status_intensity, &mut self.pixels);
             return None;
         }
-        if let Some(scale) = pad_scale {
-            let pad_rgb = (hue != 0).then(|| hsv_to_rgb(hue, status_intensity));
-            if Display::paint_footpad_bar(t, scale, status_intensity, pad_rgb, &mut self.pixels) {
-                return None;
-            }
-        }
-        if let Some(soc) = self.battery.percent() {
+        let footpads = pad_scale.and_then(|scale| {
+            let custom = (hue != 0).then(|| hsv_to_rgb(hue, status_intensity));
+            Display::footpad_bar(t, scale, status_intensity, custom)
+        });
+        if let Some(footpads) = footpads {
+            footpads.paint(&mut self.pixels);
+            None
+        } else if let Some(soc) = self.battery.percent() {
             Display::paint_battery_bar(soc, t, status_intensity, true, &mut self.pixels);
             None
         } else {

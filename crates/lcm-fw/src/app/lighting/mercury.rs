@@ -157,7 +157,7 @@ impl Mercury {
         if let Reminder::Showing(_) = self.reminder
             && let Some(soc) = charge
         {
-            Display::paint_charge(soc, true, intensity, pixels);
+            Display::paint_charge(soc, lcm_core::BatteryVisibility::Always, intensity, pixels);
         } else if let Some(pool) = &self.pool {
             pool.paint(intensity, pixels);
         } else {
