@@ -7,7 +7,7 @@ Start in [`run_app`](../crates/lcm-fw/src/app_board.rs). It passes controller re
 To make the bar react to telemetry, follow the existing high-duty warning.
 
 1. [`TelemetryTracker::ingest`](../crates/lcm-fw/src/app/telemetry.rs) saves a `DisplaySample`. On a lighting tick, the app puts the current sample, preferences and board state into [`LightingInput`](../crates/lcm-fw/src/app/lighting/mod.rs).
-2. [`bar.rs`](../crates/lcm-fw/src/app/lighting/bar.rs) calls [`Display::high_duty_override`](../crates/lcm-core/src/display.rs) with the rider’s motion and configured threshold. This is where the warning takes priority over the usual ride effect.
+2. [`bar.rs`](../crates/lcm-fw/src/app/lighting/bar.rs) checks the configured duty-alert threshold and calls [`Display::high_duty_override`](../crates/lcm-core/src/display.rs) with the rider’s motion. This is where the warning takes priority over the usual ride effect.
 3. [`overlays.rs`](../crates/lcm-fw/src/app/lighting/overlays.rs) decides when a menu, fault or shutdown indication covers the base scene. [`render_pixels_mode`](../crates/lcm-fw/src/app/lighting/mod.rs) also handles frames with no telemetry and sends the final pixels to `Platform::show_pixels`.
 4. [`status_bar.rs`](../crates/lcm-fw/src/status_bar.rs) converts the ten RGB pixels to the strip’s GRB wire order.
 

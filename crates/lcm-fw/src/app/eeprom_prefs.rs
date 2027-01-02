@@ -23,36 +23,17 @@ impl SaveState {
     const FAILED: Self = Self(1);
     const PENDING: Self = Self(Self::FAILED.0 + MAX_WRITE_ATTEMPTS);
 
-    const fn kind(self) -> SaveKind {
-        match self.0 {
-            0 => SaveKind::Clean,
-            1 => SaveKind::Failed,
-            value => SaveKind::Pending {
-                attempts_remaining: value - Self::FAILED.0,
-            },
-        }
-    }
-
     const fn after_failure(self) -> Self {
-        match self.kind() {
-            SaveKind::Clean => Self::CLEAN,
-            SaveKind::Failed => Self::FAILED,
-            SaveKind::Pending { attempts_remaining } => {
-                Self(Self::FAILED.0 + (attempts_remaining - 1))
-            }
+        if self.pending() {
+            Self(self.0 - 1)
+        } else {
+            self
         }
     }
 
     const fn pending(self) -> bool {
         self.0 > Self::FAILED.0
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SaveKind {
-    Clean,
-    Failed,
-    Pending { attempts_remaining: u8 },
 }
 
 pub(super) struct PrefsStore {

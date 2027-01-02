@@ -57,7 +57,7 @@ impl Lighting {
 
         let duty_alarm = input.prefs.duty_alert_pct;
         if input.prefs.enable_duty_alerts()
-            && let Some(duty) = Display::high_duty_override(t.motion, Some(duty_alarm))
+            && let Some(duty) = Display::high_duty_override(t.motion)
         {
             if !overlay_active {
                 Display::paint_duty_bar(duty, duty_alarm, status_intensity, &mut self.pixels);
@@ -271,7 +271,7 @@ impl Lighting {
 
     fn render_battery(&mut self, t: &DisplaySample, intensity: u8) -> Option<Span> {
         if let Some(soc) = self.battery.percent() {
-            Display::paint_battery_bar(soc, t, intensity, true, &mut self.pixels);
+            Display::paint_battery_bar(soc, t, intensity, &mut self.pixels);
             None
         } else {
             Span::bar(0, [0; 3])

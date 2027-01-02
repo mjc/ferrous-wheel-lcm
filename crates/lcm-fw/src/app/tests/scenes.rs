@@ -377,7 +377,7 @@ proptest! {
         } else if handtest {
             let mut expected = [[0; 3]; BAR_PIXELS];
             let mut anim = Animator::new();
-            let st_int = scale_percent(prefs.status_brightness.get()).max(128);
+            let st_int = lcm_core::anim::scale_pct_to_u8(prefs.status_brightness).max(128);
             anim.render_handtest_idle(pads, phase, st_int, &mut expected);
             prop_assert_eq!(p.pixels, expected);
         } else if comm_fault {
@@ -511,7 +511,6 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
         255,
         refloat_app.store.prefs.duty_alert_pct.get(),
         None,
-        true,
         &mut expected_battery,
     );
     assert_eq!(refloat_pixels, expected_battery);
@@ -920,13 +919,13 @@ mod pixel_stream {
         for i in [2, 3, 12, 15, 18] {
             let mut bad = body.clone();
             bad[i] = 255;
-            assert!(lcm_core::decode_rgb_relay(&bad).is_none());
+            assert!(lcm_core::RgbRelay::decode(&bad).is_none());
         }
         for n in 0..body.len() {
-            assert!(lcm_core::decode_rgb_relay(&body[..n]).is_none());
+            assert!(lcm_core::RgbRelay::decode(&body[..n]).is_none());
         }
         body.push(0);
-        assert!(lcm_core::decode_rgb_relay(&body).is_none());
+        assert!(lcm_core::RgbRelay::decode(&body).is_none());
         let mut bad_crc = packet(3, [200; 30]);
         bad_crc[30] ^= 1;
         app.observe_frame(PollKind::Pixels, Some(&bad_crc), &mut p);

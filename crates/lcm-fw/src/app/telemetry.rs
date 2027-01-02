@@ -208,7 +208,7 @@ impl PollOutcome<'_> {
 /// Freshness-tracked Refloat/VESC telemetry with sticky riding guard and comm health.
 pub(super) struct TelemetryTracker {
     reception: Reception,
-    link: Link<()>,
+    link: Link,
     guard: ShutdownGuard,
     comm: CommHealth,
 }
@@ -217,7 +217,7 @@ impl TelemetryTracker {
     pub(super) fn new() -> Self {
         Self {
             reception: Reception::Unavailable,
-            link: Link::streaming(),
+            link: Link::new(),
             guard: ShutdownGuard::Clear,
             comm: CommHealth::new(),
         }

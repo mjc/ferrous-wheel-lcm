@@ -77,13 +77,7 @@ impl Lighting {
                         if effect == Effect::Battery
                             && let (Some(soc), Some(t)) = (self.battery.percent(), t)
                         {
-                            Display::paint_battery_bar(
-                                soc,
-                                t,
-                                SLOT_INTENSITY,
-                                true,
-                                &mut self.pixels,
-                            );
+                            Display::paint_battery_bar(soc, t, SLOT_INTENSITY, &mut self.pixels);
                         } else {
                             self.animator.render_effect_with_step(
                                 effect,

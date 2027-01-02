@@ -698,7 +698,7 @@ fn unchanged_bar_effect_write_clears_preview_without_persisting() {
     expected_anim.render_effect(
         Effect::Wave,
         0,
-        scale_percent(app.store.prefs.status_brightness.get()),
+        lcm_core::anim::scale_pct_to_u8(app.store.prefs.status_brightness),
         &mut expected_wave,
     );
     let wave_pixels = render_once(&mut app, &mut p, LightingFlags::default());

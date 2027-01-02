@@ -2,7 +2,6 @@ extern crate std;
 
 use super::eeprom_prefs::MAX_WRITE_ATTEMPTS;
 use super::imu::IMU_STALE_MISSES;
-use super::lighting::scale_pct_to_u8 as scale_percent;
 use super::*;
 use crate::menu::SettingSlot;
 use crate::tests::strategies::{arb_brightness, arb_footpad, arb_refloat_state};
@@ -22,11 +21,10 @@ fn status_bar_with_options(
     bar_intensity: u8,
     duty_alarm_pct: u8,
     pad_color_rgb: Option<[u8; 3]>,
-    slow_ride_battery: bool,
     pixels: &mut [[u8; 3]; BAR_PIXELS],
 ) {
     if let Some(threshold) = lcm_core::prefs::DutyAlertThreshold::try_new(duty_alarm_pct)
-        && let Some(duty) = Display::high_duty_override(t.motion, Some(threshold))
+        && let Some(duty) = Display::high_duty_override(t.motion)
     {
         Display::paint_duty_bar(duty, threshold, bar_intensity, pixels);
         return;
@@ -38,7 +36,7 @@ fn status_bar_with_options(
         footpads.paint(pixels);
         return;
     }
-    Display::paint_battery_bar(percent, t, bar_intensity, slow_ride_battery, pixels);
+    Display::paint_battery_bar(percent, t, bar_intensity, pixels);
 }
 
 #[derive(Default)]

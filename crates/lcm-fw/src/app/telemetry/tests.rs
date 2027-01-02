@@ -10,7 +10,7 @@ use proptest::prelude::*;
 use refloat_protocol::{
     LCM_POLL_HEADER, LcmExtension, LcmPollReply, LcmSample, Relay, encode_lcm_poll_reply,
 };
-use vesc_protocol::comm::COMM_GET_VALUES;
+use vesc_protocol::telemetry::{SelectiveValuesLcm, VALUES_SETUP_LCM_PAYLOAD_LEN};
 
 use super::{AdcState, PollOutcome, TELEMETRY_STALE_MISSES, TelemetryTracker, is_disabled_refloat};
 use crate::power::ShutdownEvidence;
@@ -161,15 +161,20 @@ fn disabled_refloat_sample_payload() -> [u8; 12] {
     buf[..len].try_into().unwrap()
 }
 
-fn vesc_values_payload(fault: u8, erpm: i32, input_centiamps: i32) -> [u8; 54] {
-    let mut payload = [0u8; 54];
-    payload[0] = COMM_GET_VALUES;
-    payload[9..13].copy_from_slice(&input_centiamps.to_be_bytes());
-    payload[21..23].copy_from_slice(&0i16.to_be_bytes()); // duty permille
-    payload[23..27].copy_from_slice(&erpm.to_be_bytes());
-    payload[27..29].copy_from_slice(&600i16.to_be_bytes()); // decivolts
-    payload[53] = fault;
-    payload
+fn vesc_values_payload(
+    fault: u8,
+    erpm: i32,
+    input_centiamps: i32,
+) -> [u8; VALUES_SETUP_LCM_PAYLOAD_LEN] {
+    SelectiveValuesLcm {
+        input_centiamps,
+        duty_permille: 0,
+        erpm,
+        decivolts: 600,
+        battery_permille: 500,
+        fault,
+    }
+    .encode()
 }
 
 fn disabled_header_payload() -> [u8; 3] {
@@ -182,7 +187,7 @@ fn poll_refloat(tracker: &mut TelemetryTracker, payload: &[u8]) -> ShutdownEvide
 }
 
 fn enter_vesc_fallback(tracker: &mut TelemetryTracker) {
-    // 3 missed Refloat probes trigger VESC GET_VALUES fallback on the 4th request.
+    // 3 missed Refloat probes trigger VESC cmd 51 fallback on the 4th request.
     for _ in 0..3 {
         let _ = tracker.request(false);
         assert_eq!(tracker.observe_poll(None), ShutdownEvidence::Missing);
@@ -624,7 +629,7 @@ fn rejected_payloads_count_as_misses_without_clearing_cached_early_or_guard() {
     assert_eq!(tracker.current(), cached);
     assert!(!tracker.allows_enter_ota());
 
-    // Unexpected VESC GET_VALUES reply to a Refloat request counts as miss #2.
+    // Unexpected VESC cmd 51 reply to a Refloat request counts as miss #2.
     let vesc_reply = vesc_values_payload(0, 0, 0);
     let _ = tracker.request(false);
     assert_eq!(

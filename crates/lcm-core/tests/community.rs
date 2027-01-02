@@ -1,8 +1,8 @@
 //! Wire fixtures use the stock Refloat poll layout and independent CRC-16/XMODEM values.
 use lcm_core::{
     Display, FootpadState, LCM_COMMAND_EXTERNAL_SHUTDOWN_STATUS, LCM_COMMAND_ID, LcmBrightness,
-    Link, MAX_FRAME, Motion, Percent, ReceiveStatus, RefloatState, Source, Telemetry,
-    UNIVERSAL_LCM_POLL_FRAME, VALUES_SETUP_SELECTIVE_MASK, VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
+    Link, MAX_FRAME, Motion, Percent, RefloatState, Source, Telemetry, UNIVERSAL_LCM_POLL_FRAME,
+    VALUES_SETUP_SELECTIVE_MASK, VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
     is_external_shutdown_payload,
 };
 use refloat_protocol::{LCM_POLL_HEADER, encode_lcm_poll_frame};
@@ -23,49 +23,73 @@ enum Reply {
     Sample(Telemetry),
 }
 
-fn receive_frame(link: &mut Link, frame: &[u8]) -> Result<Option<Telemetry>, Error> {
+fn receive_body(link: &mut Link, body: &[u8]) -> Option<(Reply, Option<Percent>)> {
+    let mut slot = None;
+    match link.receive(body, &mut slot)? {
+        lcm_core::Reply::Sample {
+            telemetry, battery, ..
+        } => Some((Reply::Sample(*telemetry), battery)),
+        lcm_core::Reply::Disabled => Some((Reply::Disabled, None)),
+    }
+}
+
+fn parse_frame(frame: &[u8]) -> Result<&[u8], Error> {
     if frame.len() > MAX_FRAME {
         return Err(Error::Frame);
     }
-    let body = vesc_protocol::parse_short_frame(frame).ok_or(Error::Frame)?;
-    let mut out = None;
-    match link.receive_body_into(body, &mut out) {
-        ReceiveStatus::Sample => Ok(out),
-        ReceiveStatus::Disabled => Ok(None),
-        ReceiveStatus::Error => Err(Error::Unexpected),
+    vesc_protocol::parse_short_frame(frame).ok_or(Error::Frame)
+}
+
+fn receive_frame(link: &mut Link, frame: &[u8]) -> Result<Option<Telemetry>, Error> {
+    match receive_body(link, parse_frame(frame)?) {
+        Some((Reply::Sample(sample), _)) => Ok(Some(sample)),
+        Some((Reply::Disabled, _)) => Ok(None),
+        None => Err(Error::Unexpected),
     }
 }
 
 fn decode(frame: &[u8]) -> Result<Reply, Error> {
-    if frame.len() > MAX_FRAME {
-        return Err(Error::Frame);
-    }
-    let body = vesc_protocol::parse_short_frame(frame).ok_or(Error::Frame)?;
-    let mut link = Link::default();
-    if matches!(
-        body.first(),
-        Some(&COMM_GET_VALUES | &COMM_GET_VALUES_SETUP_SELECTIVE)
-    ) {
+    let body = parse_frame(frame)?;
+    let mut link = Link::new();
+    if body.first() == Some(&COMM_GET_VALUES_SETUP_SELECTIVE) {
         link.expect_settings_telemetry();
     } else {
         let _ = link.request_universal();
     }
-    let mut out = None;
-    match link.receive_body_into(body, &mut out) {
-        ReceiveStatus::Sample => Ok(Reply::Sample(out.ok_or(Error::Payload)?)),
-        ReceiveStatus::Disabled => Ok(Reply::Disabled),
-        ReceiveStatus::Error => Err(Error::Payload),
-    }
+    receive_body(&mut link, body)
+        .map(|(reply, _)| reply)
+        .ok_or(Error::Payload)
 }
 
 fn decode_values_selective(body: &[u8]) -> Result<(Telemetry, Option<Percent>), Error> {
-    let mut link = Link::default();
+    let mut link = Link::new();
     link.expect_settings_telemetry();
-    let mut out = None;
-    if link.receive_body_into(body, &mut out) != ReceiveStatus::Sample {
-        return Err(Error::Payload);
+    match receive_body(&mut link, body) {
+        Some((Reply::Sample(sample), battery)) => Ok((sample, battery)),
+        Some((Reply::Disabled, _)) | None => Err(Error::Payload),
     }
-    Ok((out.ok_or(Error::Payload)?, link.last_vesc_battery_pct()))
+}
+
+/// Encode a `cmd 51` reply independently of the SDK.
+fn selective_values(
+    mask: u32,
+    curr_in: i32,
+    duty: i16,
+    erpm: i32,
+    dv: i16,
+    batt: i16,
+    fault: u8,
+) -> [u8; 20] {
+    let mut p = [0u8; 20];
+    p[0] = COMM_GET_VALUES_SETUP_SELECTIVE;
+    p[1..5].copy_from_slice(&mask.to_be_bytes());
+    p[5..9].copy_from_slice(&curr_in.to_be_bytes());
+    p[9..11].copy_from_slice(&duty.to_be_bytes());
+    p[11..15].copy_from_slice(&erpm.to_be_bytes());
+    p[15..17].copy_from_slice(&dv.to_be_bytes());
+    p[17..19].copy_from_slice(&batt.to_be_bytes());
+    p[19] = fault;
+    p
 }
 
 fn status_bar_with_options(
@@ -74,11 +98,10 @@ fn status_bar_with_options(
     bar_intensity: u8,
     duty_alarm_pct: u8,
     pad_color_rgb: Option<[u8; 3]>,
-    slow_ride_battery: bool,
     pixels: &mut [[u8; 3]; lcm_core::anim::BAR_PIXELS],
 ) {
     if let Some(threshold) = lcm_core::prefs::DutyAlertThreshold::try_new(duty_alarm_pct)
-        && let Some(duty) = Display::high_duty_override(t.motion, Some(threshold))
+        && let Some(duty) = Display::high_duty_override(t.motion)
     {
         Display::paint_duty_bar(duty, threshold, bar_intensity, pixels);
         return;
@@ -90,7 +113,7 @@ fn status_bar_with_options(
         footpads.paint(pixels);
         return;
     }
-    Display::paint_battery_bar(percent, t, bar_intensity, slow_ride_battery, pixels);
+    Display::paint_battery_bar(percent, t, bar_intensity, pixels);
 }
 
 const RUN: [u8; 20] = [
@@ -190,18 +213,18 @@ fn reject_partial_corrupt_or_extra_bytes() {
 
 #[test]
 fn universal_profile_polls_with_fwlcm_identity_without_a_tx_buffer() {
-    let mut link = Link::default();
+    let mut link = Link::new();
     let mut payload = LCM_POLL_HEADER.to_vec();
     payload.extend(b"FWLCM_0_1_0\0");
     assert_eq!(link.request_universal(), frame(&payload));
     receive_frame(&mut link, &RUN).unwrap();
     assert_eq!(link.request_universal(), DISABLED);
-    assert!(size_of::<Link>() <= 4);
+    assert_eq!(size_of::<Link>(), 2);
 }
 
 #[test]
 fn detect_external_mode_and_reprobe_after_fallback() {
-    let mut link = Link::default();
+    let mut link = Link::new();
     let id = UNIVERSAL_LCM_POLL_FRAME;
     assert_eq!(link.request_universal(), id);
     receive_frame(&mut link, &RUN).unwrap().unwrap();
@@ -219,19 +242,20 @@ fn detect_external_mode_and_reprobe_after_fallback() {
 
 #[test]
 fn no_reply_eventually_polls_vesc_and_rejects_late_replies() {
-    let mut link = Link::default();
+    let mut link = Link::new();
     assert!(receive_frame(&mut link, &RUN).is_err());
     assert!((0..10).any(|_| link.request_universal() == VALUES_SETUP_SELECTIVE_REQUEST_FRAME));
-    let mut p = [0; 74];
-    p[0] = COMM_GET_VALUES;
-    p[9..13].copy_from_slice(&(-230i32).to_be_bytes());
-    p[21..23].copy_from_slice(&(-875i16).to_be_bytes());
-    p[23..27].copy_from_slice(&(-72000i32).to_be_bytes());
-    p[27..29].copy_from_slice(&621i16.to_be_bytes());
-    p[53] = 8;
-    assert!(decode(&frame(&p[..28])).is_err());
+    let p = selective_values(
+        VALUES_SETUP_SELECTIVE_MASK,
+        -230,
+        -875,
+        -72_000,
+        621,
+        735,
+        8,
+    );
+    assert!(decode(&frame(&p[..19])).is_err());
     let t = receive_frame(&mut link, &frame(&p)).unwrap().unwrap();
-    assert_eq!(link.last_vesc_battery_pct(), None);
     assert_eq!(t.source, Source::Vesc);
     assert_eq!(
         t.motion,
@@ -344,12 +368,14 @@ fn reverse_duty_and_headlight_dir() {
     let mut pixels = [[0u8; 3]; lcm_core::anim::BAR_PIXELS];
     for (level, count) in [(69, 0), (70, 7), (89, 8), (90, 9), (100, 10)] {
         body[5] = level;
+        // Too fast for the slow-ride battery gauge, so only duty can light the bar.
+        body[6..8].copy_from_slice(&(-2_500i16).to_be_bytes());
         let Ok(Reply::Sample(t)) = decode(&frame(&body)) else {
             panic!()
         };
         assert_eq!(display.headlight_dir(&t), lcm_core::HeadlightDir::Reverse);
         let pct = Percent::try_new(80).unwrap();
-        status_bar_with_options(pct, &t, 127, 90, None, false, &mut pixels);
+        status_bar_with_options(pct, &t, 127, 90, None, &mut pixels);
         assert_eq!(pixels.iter().filter(|&&p| p != [0; 3]).count(), count);
     }
 }
@@ -373,7 +399,7 @@ fn idle_lift_and_contacts() {
         };
         assert_eq!(display.headlight_dir(&t), dir);
         let pct = Percent::try_new(80).unwrap();
-        status_bar_with_options(pct, &t, 127, 90, None, false, &mut pixels);
+        status_bar_with_options(pct, &t, 127, 90, None, &mut pixels);
         assert_eq!(pixels[..5], [[0, 127, 127]; 5]);
         assert_eq!(pixels[5..], [[0; 3]; 5]);
     }
@@ -389,14 +415,14 @@ fn low_pack_remains_visible_on_a_quiet_ride() {
     };
     let mut pixels = [[0u8; 3]; lcm_core::anim::BAR_PIXELS];
     let pct = Percent::try_new(0).unwrap();
-    status_bar_with_options(pct, &t, 127, 90, None, false, &mut pixels);
+    status_bar_with_options(pct, &t, 127, 90, None, &mut pixels);
     assert_eq!(pixels[0], [127, 0, 0]);
     assert_eq!(pixels[1..], [[0; 3]; 9]);
 }
 
 #[test]
 fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
-    let mut link = Link::default();
+    let mut link = Link::new();
     let identity = link.request_universal();
     assert_ne!(identity, &VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
     assert_ne!(identity, &DISABLED);
@@ -404,10 +430,15 @@ fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
         assert_eq!(link.request_universal(), identity);
     }
 
-    let mut values_payload = [0; 54];
-    values_payload[0] = COMM_GET_VALUES;
-    values_payload[27..29].copy_from_slice(&600_i16.to_be_bytes());
-    let values_reply = frame(&values_payload);
+    let values_reply = frame(&selective_values(
+        VALUES_SETUP_SELECTIVE_MASK,
+        0,
+        0,
+        0,
+        600,
+        500,
+        0,
+    ));
     for slot in 0..49 {
         assert_eq!(
             link.request_universal(),
@@ -437,20 +468,8 @@ fn fallback_slots_are_counted_by_requests_and_a_good_probe_resets_misses() {
 }
 
 #[test]
-fn values_setup_selective_roundtrip_and_link_battery_pct() {
-    let make = |mask: u32, curr_in: i32, duty: i16, erpm: i32, dv: i16, batt: i16, fault: u8| {
-        let mut p = [0u8; 20];
-        p[0] = COMM_GET_VALUES_SETUP_SELECTIVE;
-        p[1..5].copy_from_slice(&mask.to_be_bytes());
-        p[5..9].copy_from_slice(&curr_in.to_be_bytes());
-        p[9..11].copy_from_slice(&duty.to_be_bytes());
-        p[11..15].copy_from_slice(&erpm.to_be_bytes());
-        p[15..17].copy_from_slice(&dv.to_be_bytes());
-        p[17..19].copy_from_slice(&batt.to_be_bytes());
-        p[19] = fault;
-        p
-    };
-
+fn values_setup_selective_roundtrip_and_per_reply_battery_pct() {
+    let make = selective_values;
     let riding = make(
         VALUES_SETUP_SELECTIVE_MASK,
         -230,
@@ -526,56 +545,31 @@ fn values_setup_selective_roundtrip_and_link_battery_pct() {
         None
     );
 
-    // Link tracks last_vesc_battery_pct across selective, cmd 4, and Refloat replies.
-    let mut link = Link::default();
-    assert_eq!(link.last_vesc_battery_pct(), None);
-    for _ in 0..4 {
+    // Each reply carries only its own battery percentage, and only once.
+    let mut link = Link::new();
+    for _ in 0..3 {
         let _ = link.request_universal();
     }
-    assert!(receive_frame(&mut link, &frame(&riding)).unwrap().is_some());
-    assert_eq!(link.last_vesc_battery_pct(), Percent::try_new(73));
-
-    // Unexpected reply leaves cached battery percentage untouched.
-    assert_eq!(
-        receive_frame(&mut link, &frame(&riding)),
-        Err(Error::Unexpected)
-    );
-    assert_eq!(link.last_vesc_battery_pct(), Percent::try_new(73));
-
-    assert_eq!(
-        link.request_universal(),
-        VALUES_SETUP_SELECTIVE_REQUEST_FRAME
-    );
-    let zero_pct = make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 600, 0, 0);
-    let parked = receive_frame(&mut link, &frame(&zero_pct))
-        .unwrap()
-        .unwrap();
-    assert!(parked.is_stationary_vesc_for_shutdown());
-    assert_eq!(link.last_vesc_battery_pct(), Percent::try_new(0));
-
-    assert_eq!(
-        link.request_universal(),
-        VALUES_SETUP_SELECTIVE_REQUEST_FRAME
-    );
-    let full_pct = make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 840, 1000, 0);
-    assert!(
-        receive_frame(&mut link, &frame(&full_pct))
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(link.last_vesc_battery_pct(), Some(Percent::MAX));
-
-    assert_eq!(
-        link.request_universal(),
-        VALUES_SETUP_SELECTIVE_REQUEST_FRAME
-    );
-    let bad_pct = make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 840, 1001, 0);
-    assert!(
-        receive_frame(&mut link, &frame(&bad_pct))
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(link.last_vesc_battery_pct(), None);
+    for (permille, expected) in [
+        (735, Percent::try_new(73)),
+        (0, Percent::try_new(0)),
+        (1000, Some(Percent::MAX)),
+        (1001, None),
+    ] {
+        assert_eq!(
+            link.request_universal(),
+            VALUES_SETUP_SELECTIVE_REQUEST_FRAME
+        );
+        let body = make(VALUES_SETUP_SELECTIVE_MASK, 0, 0, 0, 600, permille, 0);
+        let Some((Reply::Sample(parked), battery)) = receive_body(&mut link, &body) else {
+            panic!("expected parked sample at {permille} permille");
+        };
+        assert_eq!(battery, expected);
+        assert_eq!(parked.motion, Motion::Parked { pitch: 0 });
+        // Parked VESC telemetry cannot prove the board is safe for menu navigation.
+        assert!(!parked.is_stationary_for_menu());
+        assert_eq!(receive_body(&mut link, &body), None);
+    }
 }
 
 #[test]
@@ -631,7 +625,7 @@ fn status_bar_erases_old_pixels_and_clears_direction_on_park() {
         lcm_core::HeadlightDir::Forward
     );
     let pct = Percent::try_new(80).unwrap();
-    status_bar_with_options(pct, &sample, 127, 90, None, false, &mut pixels);
+    status_bar_with_options(pct, &sample, 127, 90, None, &mut pixels);
     assert_eq!(pixels[..5], [[0; 3]; 5]);
     assert_eq!(pixels[5..], [[0, 127, 127]; 5]);
 
@@ -645,7 +639,7 @@ fn status_bar_erases_old_pixels_and_clears_direction_on_park() {
         lcm_core::HeadlightDir::Forward
     );
     // At |erpm| = 100 (inside the 250 ERPM footpad hold), right pad stays teal while direction holds.
-    status_bar_with_options(pct, &sample, 127, 90, None, false, &mut pixels);
+    status_bar_with_options(pct, &sample, 127, 90, None, &mut pixels);
     assert_eq!(pixels[..5], [[0; 3]; 5]);
     assert_eq!(pixels[5..], [[0, 127, 127]; 5]);
 }

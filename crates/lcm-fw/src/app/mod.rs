@@ -35,23 +35,6 @@ pub use self::telemetry::AdcState;
 #[cfg(target_os = "none")]
 pub(crate) use self::telemetry::decode_adc_bits;
 use self::telemetry::{Pd2State, PollOutcome, Reading, TelemetryTracker};
-
-#[derive(Clone, Copy)]
-enum MenuInput {
-    Locked,
-    Unavailable,
-    Ready(FootpadState),
-}
-
-impl From<Option<Reading<'_>>> for MenuInput {
-    fn from(reading: Option<Reading<'_>>) -> Self {
-        match reading {
-            Some(r) if r.locked() => Self::Locked,
-            Some(r) => r.control_pads().map_or(Self::Unavailable, Self::Ready),
-            None => Self::Unavailable,
-        }
-    }
-}
 use crate::{
     buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
     divider::Divider,
@@ -335,7 +318,8 @@ impl App {
     #[must_use]
     pub fn new<P: Platform>(platform: &mut P) -> Self {
         let mut app = Self::new_blank();
-        app.load_prefs(platform);
+        let mut raw = [0u8; lcm_core::prefs::PREFS_BYTES];
+        app.load_prefs_with_buf(platform, &mut raw);
         app
     }
 
@@ -369,12 +353,6 @@ impl App {
             anim_div: Divider::new(),
             phase_div: Divider::new(),
         }
-    }
-
-    #[cfg(not(target_os = "none"))]
-    pub(crate) fn load_prefs<P: Platform>(&mut self, platform: &mut P) {
-        let mut raw = [0u8; lcm_core::prefs::PREFS_BYTES];
-        self.load_prefs_with_buf(platform, &mut raw);
     }
 
     pub(crate) fn load_prefs_with_buf<P: Platform>(
@@ -881,21 +859,19 @@ impl App {
 
     #[inline(never)]
     fn handle_button_and_slots(&mut self, sample: ButtonSample) {
-        let pads = match MenuInput::from(self.telemetry.live()) {
-            MenuInput::Locked => {
-                if sample.click != 0 {
-                    self.pending_tone = Some(ToneId::LockInhibited);
-                }
-                self.button.reset_chain();
-                self.menu.close();
-                return;
+        let reading = self.telemetry.live();
+        if reading.is_some_and(Reading::locked) {
+            if sample.click != 0 {
+                self.pending_tone = Some(ToneId::LockInhibited);
             }
-            MenuInput::Unavailable => {
-                self.button.reset_chain();
-                None
-            }
-            MenuInput::Ready(pads) => Some(pads),
-        };
+            self.button.reset_chain();
+            self.menu.close();
+            return;
+        }
+        let pads = reading.and_then(Reading::control_pads);
+        if pads.is_none() {
+            self.button.reset_chain();
+        }
         let mut pips = 0;
         if let (Some(pads), Some(action)) = (pads, self.button.take_action(self.menu.is_active())) {
             match (action, pads) {

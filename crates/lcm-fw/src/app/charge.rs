@@ -3,6 +3,8 @@
 use core::num::NonZeroU32;
 use lcm_core::{DisplaySample, RefloatState, Source};
 
+/// Cadence in milliseconds of [`ChargeTracker::update_20ms`].
+const CHARGE_TICK_MS: u16 = 20;
 /// Dwell time at full charge (`>= 99%`) before transitioning to [`ChargeState::Full`].
 const FULL_CHARGE_DWELL_MS: u16 = 2_000;
 /// Interval between single-pip reminders while staying plugged in at full charge (1 hour).
@@ -217,7 +219,7 @@ impl ChargeTracker {
                 }
                 ChargeState::Full
             }
-            phase => Self::advance_dwell(phase, is_full_soc, 20),
+            phase => Self::advance_dwell(phase, is_full_soc),
         }
     }
 
@@ -237,13 +239,13 @@ impl ChargeTracker {
     }
 
     #[inline(always)]
-    fn advance_dwell(phase: &mut ChargePhase, is_full_soc: bool, dt_ms: u16) -> ChargeState {
+    fn advance_dwell(phase: &mut ChargePhase, is_full_soc: bool) -> ChargeState {
         let prev = match *phase {
             ChargePhase::Charging { full_dwell_ms } => full_dwell_ms,
             ChargePhase::None | ChargePhase::Full { .. } => 0,
         };
         let full_dwell_ms = if is_full_soc {
-            prev.saturating_add(dt_ms)
+            prev.saturating_add(CHARGE_TICK_MS)
         } else {
             0
         };

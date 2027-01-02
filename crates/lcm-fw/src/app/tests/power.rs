@@ -923,15 +923,16 @@ impl Platform for WideMock {
 }
 
 fn vesc_values_frame(erpm: i32, input_centiamps: i32) -> Vec<u8> {
-    let mut payload = [0u8; 54];
-    payload[0] = vesc_protocol::comm::COMM_GET_VALUES;
-    payload[9..13].copy_from_slice(&input_centiamps.to_be_bytes());
-    payload[23..27].copy_from_slice(&erpm.to_be_bytes());
-    payload[27..29].copy_from_slice(&600i16.to_be_bytes());
-    let mut out = std::vec![0u8; payload.len() + SHORT_FRAME_OVERHEAD];
-    out[2..2 + payload.len()].copy_from_slice(&payload);
-    assert!(seal_short_frame(&mut out));
-    out
+    vesc_protocol::telemetry::SelectiveValuesLcm {
+        input_centiamps,
+        duty_permille: 0,
+        erpm,
+        decivolts: 600,
+        battery_permille: 500,
+        fault: 0,
+    }
+    .encode_frame()
+    .to_vec()
 }
 
 #[test]
@@ -975,7 +976,7 @@ fn production_allows_manual_shutdown_on_stationary_vesc_fallback_and_blocks_moti
         ..WideMock::default()
     };
     let mut app = App::new(&mut p);
-    // Refloat reports Disabled -> Link transitions to COMM_GET_VALUES fallback.
+    // Refloat reports Disabled -> Link transitions to COMM_GET_VALUES_SETUP_SELECTIVE fallback.
     assert_eq!(
         app.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
         AppAction::Continue

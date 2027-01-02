@@ -68,21 +68,40 @@ fn standalone_rgb_relay_requires_valid_refloat_telemetry() {
     let mut body = [42; 50];
     body[..12].copy_from_slice(&valid_refloat_body());
     body[12..20].copy_from_slice(&[100, 50, 20, b'R', b'G', b'B', 1, 7]);
-    assert_eq!(decode_rgb_relay(&body), Some((7, &[42; 30])));
+    assert_eq!(
+        RgbRelay::decode(&body).map(RgbRelay::parts),
+        Some((7, &[42; 30]))
+    );
 
     for header_byte in 0..3 {
         let mut invalid = body;
         invalid[header_byte] ^= 1;
-        assert_eq!(decode_rgb_relay(&invalid), None);
+        assert!(RgbRelay::decode(&invalid).is_none());
     }
     let mut invalid_flags = body;
     invalid_flags[3] |= 0x40;
-    assert_eq!(decode_rgb_relay(&invalid_flags), None);
+    assert!(RgbRelay::decode(&invalid_flags).is_none());
 
     for voltage in [0u16, 32_768, u16::MAX] {
         let mut invalid = body;
         invalid[10..12].copy_from_slice(&voltage.to_be_bytes());
-        assert_eq!(decode_rgb_relay(&invalid), None);
+        assert!(RgbRelay::decode(&invalid).is_none());
+    }
+}
+
+/// Comparable form of a [`Reply`] without its borrows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Received {
+    Sample(Option<Percent>),
+    Disabled,
+    Rejected,
+}
+
+fn receive(link: &mut Link, body: &[u8], slot: &mut Option<Telemetry>) -> Received {
+    match link.receive(body, slot) {
+        Some(Reply::Sample { battery, .. }) => Received::Sample(battery),
+        Some(Reply::Disabled) => Received::Disabled,
+        None => Received::Rejected,
     }
 }
 
@@ -113,12 +132,6 @@ proptest! {
     #[test]
     fn permille_to_percent_matches_division(permille in 0u16..=1000) {
         prop_assert_eq!(permille_to_percent(permille), (permille / 10) as u8);
-    }
-
-    #[test]
-    fn decode_raw_pct_matches_offset_encoding(raw in any::<u8>()) {
-        let expected = raw.checked_sub(1).and_then(Percent::try_new);
-        prop_assert_eq!(decode_percent(NonZeroU8::new(raw)), expected);
     }
 
     #[test]
@@ -174,14 +187,16 @@ proptest! {
         prop_assert_eq!(sample.decivolts.get(), dv.cast_unsigned());
         prop_assert_eq!(sample.fault, NonZeroU8::new(fault));
 
-        let mut link = Link::default();
+        let mut link = Link::new();
         link.expect_settings_telemetry();
         let mut via_link = None;
         let sealed = seal(&body);
         let body_from_frame = vesc_protocol::parse_short_frame(&sealed).expect("valid short frame");
-        prop_assert_eq!(link.receive_body_into(body_from_frame, &mut via_link), ReceiveStatus::Sample);
+        prop_assert_eq!(
+            receive(&mut link, body_from_frame, &mut via_link),
+            Received::Sample(expected_pct)
+        );
         prop_assert_eq!(via_link, Some(sample));
-        prop_assert_eq!(link.last_vesc_battery_pct(), expected_pct);
     }
 
     #[test]
@@ -272,7 +287,7 @@ proptest! {
             decivolts: Decivolts::try_new(500).expect("valid dv"),
         };
         let mut got = Some(sentinel);
-        let mut link = Link::streaming();
+        let mut link = Link::new();
         prop_assert_eq!(link.request_universal_kind(), UniversalRequest::IdentifyRefloat);
         let reply = link.receive(&body, &mut got);
 
@@ -318,12 +333,9 @@ proptest! {
     fn link_state_machine_matches_reference_model(
         ops in prop::collection::vec(arb_link_op(), 0..80),
     ) {
-        let mut link = Link::default();
-        let mut stream = Link::streaming();
-        let mut stream_out = None;
+        let mut link = Link::new();
         let mut pending: Option<PendingSource> = None;
         let mut phase = PHASE_REFLOAT_UNIDENTIFIED;
-        let mut last_pct: Option<Percent> = None;
         let mut slot_out: Option<Telemetry> = None;
 
         let account_miss = |pending: Option<PendingSource>, phase: &mut u8| {
@@ -355,7 +367,6 @@ proptest! {
                     }
 
                     let req = link.request_universal();
-                    prop_assert_eq!(stream.request_universal_kind().frame(), req);
                     if expect_selective {
                         prop_assert_eq!(req, &VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
                     } else {
@@ -365,48 +376,38 @@ proptest! {
                 LinkOp::ExpectSettings => {
                     pending = Some(PendingSource::Vesc);
                     link.expect_settings_telemetry();
-                    stream.expect_settings_telemetry();
                 }
                 LinkOp::DeferReprobe => {
                     if phase == PHASE_VESC_FALLBACK_MIN {
                         phase = PHASE_VESC_FALLBACK_MIN + 1;
                     }
                     link.defer_refloat_reprobe();
-                    stream.defer_refloat_reprobe();
                 }
                 LinkOp::ReceiveRefloatSample => {
                     let body = valid_refloat_body();
                     let prev_out = slot_out;
-                    let st = link.receive_body_into(&body, &mut slot_out);
-                    let (stream_status, battery) = stream.receive_sample(&body, &mut stream_out);
-                    prop_assert_eq!(stream_status, st);
-                    prop_assert_eq!(battery, if st == ReceiveStatus::Sample { link.last_vesc_battery_pct() } else { None });
+                    let received = receive(&mut link, &body, &mut slot_out);
                     if pending == Some(PendingSource::Refloat) {
                         pending = None;
                         phase = PHASE_REFLOAT_IDENTIFIED;
-                        last_pct = None;
-                        prop_assert_eq!(st, ReceiveStatus::Sample);
+                        prop_assert_eq!(received, Received::Sample(None));
                         prop_assert!(slot_out.is_some());
                     } else {
-                        prop_assert_eq!(st, ReceiveStatus::Error);
+                        prop_assert_eq!(received, Received::Rejected);
                         prop_assert_eq!(slot_out, prev_out);
                     }
                 }
                 LinkOp::ReceiveDisabled => {
                     let body = [COMM_CUSTOM_APP_DATA, 101, 24];
                     let prev_out = slot_out;
-                    let st = link.receive_body_into(&body, &mut slot_out);
-                    let (stream_status, battery) = stream.receive_sample(&body, &mut stream_out);
-                    prop_assert_eq!(stream_status, st);
-                    prop_assert_eq!(battery, if st == ReceiveStatus::Sample { link.last_vesc_battery_pct() } else { None });
+                    let received = receive(&mut link, &body, &mut slot_out);
                     if pending == Some(PendingSource::Refloat) {
                         pending = None;
                         phase = PHASE_VESC_FALLBACK_FULL;
-                        last_pct = None;
-                        prop_assert_eq!(st, ReceiveStatus::Disabled);
+                        prop_assert_eq!(received, Received::Disabled);
                         prop_assert_eq!(slot_out, None);
                     } else {
-                        prop_assert_eq!(st, ReceiveStatus::Error);
+                        prop_assert_eq!(received, Received::Rejected);
                         prop_assert_eq!(slot_out, prev_out);
                     }
                 }
@@ -424,34 +425,27 @@ proptest! {
                         &[],
                     );
                     let prev_out = slot_out;
-                    let st = link.receive_body_into(&body, &mut slot_out);
-                    let (stream_status, battery) = stream.receive_sample(&body, &mut stream_out);
-                    prop_assert_eq!(stream_status, st);
-                    prop_assert_eq!(battery, if st == ReceiveStatus::Sample { link.last_vesc_battery_pct() } else { None });
+                    let received = receive(&mut link, &body, &mut slot_out);
                     if pending == Some(PendingSource::Vesc) {
                         pending = None;
-                        last_pct = (batt <= 1000)
+                        let expected_pct = (batt <= 1000)
                             .then(|| Percent::try_new((batt / 10) as u8).expect("valid pct"));
-                        prop_assert_eq!(st, ReceiveStatus::Sample);
+                        prop_assert_eq!(received, Received::Sample(expected_pct));
                         prop_assert!(slot_out.is_some());
                     } else {
-                        prop_assert_eq!(st, ReceiveStatus::Error);
+                        prop_assert_eq!(received, Received::Rejected);
                         prop_assert_eq!(slot_out, prev_out);
                     }
                 }
                 LinkOp::ReceiveCorrupt => {
                     let body = [COMM_CUSTOM_APP_DATA, 99, 0];
                     let prev_out = slot_out;
-                    prop_assert_eq!(link.receive_body_into(&body, &mut slot_out), ReceiveStatus::Error);
-                    prop_assert_eq!(stream.receive_sample(&body, &mut stream_out), (ReceiveStatus::Error, None));
+                    prop_assert_eq!(receive(&mut link, &body, &mut slot_out), Received::Rejected);
                     prop_assert_eq!(slot_out, prev_out);
                 }
             }
 
-            prop_assert_eq!(stream_out, slot_out);
-            prop_assert_eq!(stream.in_vesc_fallback(), link.in_vesc_fallback());
             prop_assert_eq!(link.in_vesc_fallback(), phase >= PHASE_VESC_FALLBACK_MIN);
-            prop_assert_eq!(link.last_vesc_battery_pct(), last_pct);
         }
     }
 }

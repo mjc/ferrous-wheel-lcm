@@ -148,21 +148,16 @@ fn footpad_fade_matches_every_step_in_both_directions() {
 
 proptest! {
     #[test]
-    fn headlight_clamps_and_drive_roundtrips(value in any::<i8>()) {
-        let h = Headlight::from_signed_clamped(value);
-        let expected = value.clamp(-100, 100);
-        prop_assert_eq!(h.signed_percent(), expected);
-        match h.drive() {
-            HeadlightDrive::Off => prop_assert_eq!(expected, 0),
-            HeadlightDrive::Forward(pct) => {
-                prop_assert!(expected > 0);
-                prop_assert_eq!(i8::try_from(pct.get()).ok(), Some(expected));
-            }
-            HeadlightDrive::Reverse(pct) => {
-                prop_assert!(expected < 0);
-                prop_assert_eq!(i8::try_from(pct.get()).ok(), expected.checked_neg());
-            }
-        }
+    fn headlight_constructors_roundtrip_through_drive(level in arb_percent()) {
+        let signed = i8::try_from(level.get()).expect("percent fits i8");
+        let forward = Headlight::forward(level);
+        let reverse = Headlight::reverse(level);
+        prop_assert_eq!(forward.signed_percent(), signed);
+        prop_assert_eq!(reverse.signed_percent(), -signed);
+
+        let pct = NonZeroU8::new(level.get());
+        prop_assert_eq!(forward.drive(), pct.map_or(HeadlightDrive::Off, HeadlightDrive::Forward));
+        prop_assert_eq!(reverse.drive(), pct.map_or(HeadlightDrive::Off, HeadlightDrive::Reverse));
     }
 
     #[test]
@@ -243,7 +238,6 @@ proptest! {
         bar_intensity in any::<u8>(),
         duty_alarm_pct in prop_oneof![Just(0), 70u8..=95],
         pad_color_rgb in prop::option::of(prop::array::uniform3(any::<u8>())),
-        slow_ride_battery in any::<bool>(),
     ) {
         let mut pixels = [[123u8; 3]; BAR_PIXELS];
         status_bar_with_options(
@@ -252,7 +246,6 @@ proptest! {
             bar_intensity,
             duty_alarm_pct,
             pad_color_rgb,
-            slow_ride_battery,
             &mut pixels,
         );
 
@@ -285,9 +278,7 @@ proptest! {
             model_footpad_pixels(t.pads, faded)
         } else {
             let show_healthy = matches!(t.motion, Motion::Parked { .. })
-                || (slow_ride_battery
-                    && matches!(t.motion, Motion::Riding { .. })
-                    && t.erpm.unsigned_abs() > SLOW_RIDE_MIN_ERPM
+                || (t.erpm.unsigned_abs() > SLOW_RIDE_MIN_ERPM
                     && t.erpm.unsigned_abs() < SLOW_RIDE_MAX_ERPM);
             model_battery_pixels(pct.get(), bar_intensity, show_healthy)
         };

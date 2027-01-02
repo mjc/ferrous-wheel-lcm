@@ -12,11 +12,7 @@ pub use refloat_protocol::{
 };
 #[cfg(test)]
 use refloat_protocol::{LcmPollReply, decode_lcm_poll_payload};
-#[cfg(not(target_os = "none"))]
-use vesc_protocol::comm::COMM_GET_VALUES;
 use vesc_protocol::comm::{COMM_CUSTOM_APP_DATA, COMM_GET_VALUES_SETUP_SELECTIVE};
-#[cfg(not(target_os = "none"))]
-use vesc_protocol::telemetry::decode_values_view as decode_vesc_values_view;
 pub use vesc_units::CentiampCurrent;
 
 /// Unified Refloat identification poll frame used by universal LCM firmware.
@@ -77,26 +73,6 @@ pub const fn is_external_shutdown_payload(payload: &[u8]) -> bool {
         && payload[3] == 1
 }
 
-pub type EncodedPercent = Option<NonZeroU8>;
-
-#[inline(always)]
-const fn encode_percent(percent: u8) -> EncodedPercent {
-    NonZeroU8::new(percent + 1)
-}
-
-#[inline(always)]
-const fn decode_percent(encoded: EncodedPercent) -> Option<Percent> {
-    // Collapse the niche check and offset subtraction into one Thumb-1 compare.
-    let raw = match encoded {
-        Some(value) => value.get(),
-        None => 0,
-    };
-    match raw.checked_sub(1) {
-        Some(pct) => Percent::try_new(pct),
-        None => None,
-    }
-}
-
 /// Maximum absolute electrical RPM allowed for guarded shutdown.
 const SHUTDOWN_MAX_ERPM: u32 = 10;
 /// Maximum absolute battery current (centiamps) allowed for guarded shutdown.
@@ -122,7 +98,7 @@ pub enum Source<B = Option<LcmBrightness>> {
         /// Validated riding, idle, and status-bar brightness percentages (`0..=100`).
         brightness: B,
     },
-    /// Generic VESC `GET_VALUES` fallback.
+    /// Generic VESC `COMM_GET_VALUES_SETUP_SELECTIVE` fallback.
     Vesc,
 }
 
@@ -234,23 +210,6 @@ impl Telemetry {
     pub const fn is_stationary_for_menu(&self) -> bool {
         self.is_stationary_refloat()
     }
-
-    /// Return `true` when this generic VESC fallback sample is parked.
-    ///
-    /// Reuses [`Motion::Parked`] (`|erpm| <= 100`, `|input_centiamps| <= 100`)
-    /// from the `GET_VALUES` decoder so Thumb-1 avoids duplicate range checks.
-    /// The broader parked predicate supplies telemetry evidence only for manual
-    /// button-hold shutdown. Firmware local controls use fresh parked VESC
-    /// telemetry at exactly `0` ERPM together with local ADC footpad state.
-    /// Guarded OTA additionally requires clear footpads.
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_stationary_vesc_for_shutdown(&self) -> bool {
-        match (self.source, self.motion) {
-            (Source::Vesc, Motion::Parked { .. }) => true,
-            (Source::Vesc, Motion::Riding { .. }) | (Source::Refloat { .. }, _) => false,
-        }
-    }
 }
 
 #[inline(always)]
@@ -287,19 +246,6 @@ fn vesc_telemetry(
         input_current,
         decivolts,
     }
-}
-
-#[cfg(not(target_os = "none"))]
-fn decode_values(body: &[u8]) -> Option<Telemetry> {
-    let values = decode_vesc_values_view(body)?;
-    let voltage = Decivolts::from_wire_i16(values.decivolts())?;
-    Some(vesc_telemetry(
-        values.duty_percent(),
-        values.erpm(),
-        values.input_current(),
-        voltage,
-        NonZeroU8::new(values.fault()),
-    ))
 }
 
 #[inline(never)]
@@ -421,13 +367,6 @@ impl<'a> RgbRelay<'a> {
     }
 }
 
-/// Validate a standalone pixel response without advancing the link state.
-/// The RGB1 frame must occupy the entire relay extension.
-#[must_use]
-pub fn decode_rgb_relay(body: &[u8]) -> Option<(u8, &[u8; 30])> {
-    RgbRelay::decode(body).map(RgbRelay::parts)
-}
-
 fn decode_refloat(body: &[u8], out: &mut Option<Telemetry>) -> Option<()> {
     let (&refloat_protocol::LCM_POLL_HEADER, payload) = body.split_first_chunk()? else {
         return None;
@@ -524,33 +463,17 @@ enum PendingSource {
 }
 
 /// Single outstanding request. Start a new slot only after a reply or timeout.
-/// The default link remembers battery percentage. [`Link::streaming`] delegates
-/// that history to the consumer.
-pub struct Link<B = EncodedPercent> {
+/// Battery readings go straight to the consumer with the reply that carried them.
+pub struct Link {
     pending: Option<PendingSource>,
     discovery: Discovery,
-    last_vesc_battery_pct: B,
 }
+
+const _: () = assert!(core::mem::size_of::<Link>() == 2);
 
 impl Default for Link {
     fn default() -> Self {
-        Self {
-            pending: None,
-            discovery: Discovery::IDENTIFY,
-            last_vesc_battery_pct: None,
-        }
-    }
-}
-
-impl Link {
-    /// Return the VESC-reported `battery_level` percentage from the most recent
-    /// accepted `COMM_GET_VALUES_SETUP_SELECTIVE` reply, or `None` when the
-    /// latest sample came from Refloat, `COMM_GET_VALUES`, or lacked a valid
-    /// percentage.
-    #[inline(always)]
-    #[must_use]
-    pub const fn last_vesc_battery_pct(&self) -> Option<Percent> {
-        decode_percent(self.last_vesc_battery_pct)
+        Self::new()
     }
 }
 
@@ -569,47 +492,51 @@ pub enum Reply<'a> {
     Disabled,
 }
 
-impl Link<()> {
-    /// Forward battery observations directly to the consumer, with no stored history.
+impl Link {
+    /// Start by identifying Refloat, with no request outstanding.
     #[must_use]
-    pub const fn streaming() -> Self {
+    pub const fn new() -> Self {
         Self {
             pending: None,
             discovery: Discovery::IDENTIFY,
-            last_vesc_battery_pct: (),
         }
     }
 
     /// Borrow a decoded sample from the supplied slot. Invalid or unexpected
     /// payloads yield no reply, even if the slot still holds an older sample.
+    /// The battery percentage belongs to this reply only.
     #[inline]
     pub fn receive<'a>(
         &mut self,
         body: &'a [u8],
         slot: &'a mut Option<Telemetry>,
     ) -> Option<Reply<'a>> {
-        self.decode(body, slot)
+        let source = self.pending?;
+        let reply = match source {
+            PendingSource::Refloat => {
+                decode_refloat(body, slot)?;
+                match slot.as_mut() {
+                    Some(telemetry) => Reply::Sample {
+                        telemetry,
+                        battery: None,
+                        relay: RgbRelay::from_validated(body),
+                    },
+                    None => Reply::Disabled,
+                }
+            }
+            PendingSource::Vesc => {
+                let battery = decode_values_selective_into(body, Some(slot))?;
+                Reply::Sample {
+                    telemetry: slot.as_mut()?,
+                    battery,
+                    relay: None,
+                }
+            }
+        };
+        self.accept_source(source, matches!(reply, Reply::Disabled));
+        Some(reply)
     }
 
-    /// The percentage belongs to this reply only. An invalid or non-VESC reply
-    /// cannot replay an old percentage.
-    #[inline(always)]
-    pub fn receive_sample(
-        &mut self,
-        body: &[u8],
-        out: &mut Option<Telemetry>,
-    ) -> (ReceiveStatus, Option<Percent>) {
-        match self.receive(body, out) {
-            Some(Reply::Sample { battery, .. }) => (ReceiveStatus::Sample, battery),
-            Some(Reply::Disabled) => (ReceiveStatus::Disabled, None),
-            None => (ReceiveStatus::Error, None),
-        }
-    }
-}
-
-const _: () = assert!(core::mem::size_of::<Link<()>>() == 2);
-
-impl<B> Link<B> {
     /// Return `true` while the link is in generic VESC fallback mode (already
     /// polling `COMM_GET_VALUES_SETUP_SELECTIVE` on every telemetry slot).
     #[inline(always)]
@@ -668,84 +595,18 @@ impl<B> Link<B> {
     }
 }
 
-/// Compact 1-byte outcome of [`Link::receive_body_into`], avoiding a 28-byte
-/// `Result<Option<Telemetry>, Error>` sret copy on Cortex-M0.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReceiveStatus {
-    /// A valid telemetry sample was written into `out`.
-    Sample = 0,
-    /// Refloat reported `Disabled`; `out` was cleared to `None`.
-    Disabled = 1,
-    /// Payload was invalid or unexpected; `out` was left untouched.
-    Error = 2,
-}
-
-impl Link {
-    /// Decode one verified short-frame payload directly into `out`, returning a
-    /// 1-byte [`ReceiveStatus`] without copying [`Telemetry`] across the ABI boundary.
-    #[inline(always)]
-    pub fn receive_body_into(&mut self, body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
-        match self.decode(body, out) {
-            Some(Reply::Sample { battery, .. }) => {
-                self.last_vesc_battery_pct = battery.and_then(|pct| encode_percent(pct.get()));
-                ReceiveStatus::Sample
-            }
-            Some(Reply::Disabled) => {
-                self.last_vesc_battery_pct = None;
-                ReceiveStatus::Disabled
-            }
-            None => ReceiveStatus::Error,
-        }
-    }
-}
-
-impl<B> Link<B> {
-    #[inline]
-    fn decode<'a>(&mut self, body: &'a [u8], slot: &'a mut Option<Telemetry>) -> Option<Reply<'a>> {
-        let source = self.pending?;
-        let reply = match source {
-            PendingSource::Refloat => {
-                decode_refloat(body, slot)?;
-                match slot.as_mut() {
-                    Some(telemetry) => Reply::Sample {
-                        telemetry,
-                        battery: None,
-                        relay: RgbRelay::from_validated(body),
-                    },
-                    None => Reply::Disabled,
-                }
-            }
-            PendingSource::Vesc => match body.first()? {
-                #[cfg(not(target_os = "none"))]
-                &COMM_GET_VALUES => Reply::Sample {
-                    telemetry: slot.insert(decode_values(body)?),
-                    battery: None,
-                    relay: None,
-                },
-                _ => {
-                    let battery = decode_values_selective_into(body, Some(slot))?;
-                    Reply::Sample {
-                        telemetry: slot.as_mut()?,
-                        battery,
-                        relay: None,
-                    }
-                }
-            },
-        };
-        self.accept_source(source, matches!(reply, Reply::Disabled));
-        Some(reply)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn stationary_vesc_shutdown_check_follows_vesc_parked_motion() {
+    fn parked_vesc_samples_cannot_open_the_menu() {
         let parked = Telemetry {
-            source: Source::Vesc,
+            source: Source::Refloat {
+                state: RefloatState::FaultStartup,
+                handtest: false,
+                brightness: None,
+            },
             motion: Motion::Parked { pitch: 0 },
             pads: FootpadState::None,
             fault: None,
@@ -753,27 +614,13 @@ mod tests {
             input_current: CentiampCurrent::ZERO,
             decivolts: Decivolts::try_new(600).unwrap(),
         };
-        assert!(parked.is_stationary_vesc_for_shutdown());
-        assert!(!parked.is_stationary_for_menu());
+        assert!(parked.is_stationary_for_menu());
 
-        let riding = Telemetry {
-            motion: Motion::Riding {
-                duty: 10,
-                inverted: false,
-            },
+        let vesc = Telemetry {
+            source: Source::Vesc,
             ..parked
         };
-        assert!(!riding.is_stationary_vesc_for_shutdown());
-
-        let refloat = Telemetry {
-            source: Source::Refloat {
-                state: RefloatState::FaultStartup,
-                handtest: false,
-                brightness: None,
-            },
-            ..parked
-        };
-        assert!(!refloat.is_stationary_vesc_for_shutdown());
+        assert!(!vesc.is_stationary_for_menu());
     }
 
     #[test]
@@ -789,7 +636,7 @@ mod tests {
                 decivolts: Decivolts::try_new(500).unwrap(),
             });
             let sentinel = got;
-            let mut link = Link::streaming();
+            let mut link = Link::new();
             assert_eq!(
                 link.request_universal_kind(),
                 UniversalRequest::IdentifyRefloat

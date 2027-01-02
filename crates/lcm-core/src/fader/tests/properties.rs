@@ -3,7 +3,7 @@ use crate::strategies::{arb_brightness, arb_percent};
 use proptest::prelude::*;
 
 fn arb_headlight() -> impl Strategy<Value = Headlight> {
-    (-100i8..=100).prop_map(Headlight::from_signed_clamped)
+    (-100i8..=100).prop_map(Headlight::from_bounded_slew)
 }
 
 fn arb_mode() -> impl Strategy<Value = HeadlightMode> {

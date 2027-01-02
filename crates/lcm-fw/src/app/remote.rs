@@ -10,27 +10,6 @@ use lcm_protocol::settings::{
     SettingsAction, SettingsRequest, SettingsSnapshot, SettingsStatus,
 };
 
-enum SettingsActionOutcome {
-    Immediate(SettingsStatus),
-    Saved(bool),
-}
-
-impl SettingsActionOutcome {
-    fn finish(self, mut guard_flags: u8) -> (SettingsStatus, u8) {
-        match self {
-            Self::Immediate(status) => (status, guard_flags),
-            Self::Saved(true) => {
-                guard_flags |= GUARD_PREFS_SAVED;
-                (SettingsStatus::Ok, guard_flags)
-            }
-            Self::Saved(false) => {
-                guard_flags &= !GUARD_PREFS_SAVED;
-                (SettingsStatus::SaveFailed, guard_flags)
-            }
-        }
-    }
-}
-
 /// Queued remote settings response capturing the authoritative guard byte
 /// computed when the request was handled.
 #[derive(Clone, Copy)]
@@ -135,10 +114,8 @@ impl App {
         req: SettingsRequest,
         platform: &mut P,
     ) {
-        let (guard_flags, denial) = self.settings_write_gate();
-        let (status, guard_flags) = self
-            .apply_settings_action(req.action, denial, platform)
-            .finish(guard_flags);
+        let (mut guard_flags, denial) = self.settings_write_gate();
+        let status = self.apply_settings_action(req.action, denial, &mut guard_flags, platform);
         self.pending_settings = Some(PendingSettings {
             seq: req.seq,
             status,
@@ -151,16 +128,15 @@ impl App {
         &mut self,
         action: SettingsAction,
         denial: Option<SettingsStatus>,
+        guard_flags: &mut u8,
         platform: &mut P,
-    ) -> SettingsActionOutcome {
+    ) -> SettingsStatus {
         let p = &mut self.store.prefs;
         let changed = match (action, denial) {
-            (SettingsAction::Get, _) => {
-                return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
-            }
+            (SettingsAction::Get, _) => return SettingsStatus::Ok,
             (_, Some(status)) => {
                 self.lighting.clear_previews();
-                return SettingsActionOutcome::Immediate(status);
+                return status;
             }
             (SettingsAction::PreviewBarEffect(opt), None) => {
                 match opt.and_then(Effect::from_wire_id) {
@@ -206,11 +182,17 @@ impl App {
         };
         self.idle.pause_for_config();
         let Some(changed) = changed else {
-            return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
+            return SettingsStatus::Ok;
         };
         if changed || self.store.is_dirty() {
             self.store.mark_dirty();
         }
-        SettingsActionOutcome::Saved(self.store.flush_now(platform))
+        if self.store.flush_now(platform) {
+            *guard_flags |= GUARD_PREFS_SAVED;
+            SettingsStatus::Ok
+        } else {
+            *guard_flags &= !GUARD_PREFS_SAVED;
+            SettingsStatus::SaveFailed
+        }
     }
 }

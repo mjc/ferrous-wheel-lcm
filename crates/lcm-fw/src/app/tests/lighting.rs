@@ -490,10 +490,9 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
     status_bar_with_options(
         Percent::try_new(55).unwrap(),
         &parked,
-        scale_percent(app.store.prefs.status_brightness.get()),
+        lcm_core::anim::scale_pct_to_u8(app.store.prefs.status_brightness),
         app.store.prefs.duty_alert_pct.get(),
         None,
-        true,
         &mut expected_battery,
     );
     for _ in 0..8 {
@@ -514,10 +513,9 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
     status_bar_with_options(
         Percent::try_new(55).unwrap(),
         &with_pad,
-        scale_percent(app.store.prefs.status_brightness.get()),
+        lcm_core::anim::scale_pct_to_u8(app.store.prefs.status_brightness),
         app.store.prefs.duty_alert_pct.get(),
         None,
-        true,
         &mut expected_pad,
     );
     p.reply = Some(refloat_frame(
@@ -546,10 +544,9 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
     status_bar_with_options(
         Percent::try_new(55).unwrap(),
         &high_duty,
-        scale_percent(app.store.prefs.status_brightness.get()),
+        lcm_core::anim::scale_pct_to_u8(app.store.prefs.status_brightness),
         app.store.prefs.duty_alert_pct.get(),
         None,
-        true,
         &mut expected_duty,
     );
     p.reply = Some(riding_frame(85));
@@ -612,10 +609,9 @@ proptest! {
         status_bar_with_options(
             soc,
             &parked_a,
-            scale_percent(prefs.status_brightness.get()),
+            lcm_core::anim::scale_pct_to_u8(prefs.status_brightness),
             prefs.duty_alert_pct.get(),
             None,
-            true,
             &mut expected,
         );
         prop_assert_eq!(p_a.pixels, expected);
@@ -823,17 +819,6 @@ proptest! {
     }
 
     #[test]
-    fn scale_percent_is_monotone_and_bounded(a in 0u8..=100u8, b in 0u8..=100u8) {
-        prop_assert_eq!(scale_percent(0), 0);
-        prop_assert_eq!(scale_percent(100), 255);
-        if a <= b {
-            prop_assert!(scale_percent(a) <= scale_percent(b));
-        } else {
-            prop_assert!(scale_percent(a) >= scale_percent(b));
-        }
-    }
-
-    #[test]
     fn headlight_safety_suppression_and_ramp_bounds(
         steps in prop::collection::vec(
             (
@@ -981,7 +966,6 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
         255,
         prefs.duty_alert_pct.get(),
         None,
-        true,
         &mut expected_pads,
     );
     lighting.observe_sample(&riding, None);
@@ -1016,7 +1000,6 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
         255,
         prefs.duty_alert_pct.get(),
         None,
-        true,
         &mut expected_duty,
     );
     lighting.observe_sample(&riding, None);

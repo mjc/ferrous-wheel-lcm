@@ -43,16 +43,19 @@ mod sim {
     use std::process::ExitCode;
     use std::thread;
     use std::time::Duration;
-    use vesc_protocol::comm::COMM_GET_VALUES;
-    use vesc_protocol::telemetry::VALUES_REQUEST_FRAME;
-    use vesc_protocol::{SHORT_FRAME_OVERHEAD, parse_short_frame, seal_short_frame};
+    use vesc_protocol::parse_short_frame;
+    use vesc_protocol::telemetry::{SelectiveValuesLcm, VALUES_SETUP_LCM_FRAME_LEN};
 
-    const VESC_VALUES_BODY_LEN: usize = 54;
+    /// State of charge reported unless a scenario sets its own.
+    const DEFAULT_BATTERY_PCT: u8 = 80;
     const DEFAULT_BRIGHTNESS: [u8; 3] = [85, 25, 100];
     const DEFAULT_DEMO_DELAY_MS: u64 = 80;
     const PIXEL_COUNT: usize = 10;
-    // Allow for an IMU poll every eighth tick during 31 parked samples.
-    const SHUTDOWN_HOLD_TICKS: usize = 36;
+    // One tick to debounce the press, 31 parked samples, and up to five slow
+    // polls, which land on every eighth tick.
+    const SHUTDOWN_HOLD_TICKS: usize = 37;
+    // Battery polls take every other slow slot, so this dwell always catches one.
+    const BATTERY_POLL_TICKS: usize = 16;
 
     /// Target board profile selected on the CLI.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,7 +174,7 @@ Commands:
   ride [v=600] [erpm=1200] [duty=40] [dark=0|1] [fault=0]
   vesc [v=600] [erpm=0] [duty=0] [fault=0]
   click
-  hold [ticks=36]
+  hold [ticks=37]
   step [n=1]
   help
   quit"
@@ -188,6 +191,7 @@ Commands:
         pub erpm: i16,
         pub input_amps: i16,
         pub decivolts: u16,
+        pub battery_pct: u8,
         pub brightness: [u8; 3],
     }
 
@@ -202,6 +206,7 @@ Commands:
                 erpm: 0,
                 input_amps: 0,
                 decivolts,
+                battery_pct: DEFAULT_BATTERY_PCT,
                 brightness: DEFAULT_BRIGHTNESS,
             }
         }
@@ -220,6 +225,7 @@ Commands:
                 erpm,
                 input_amps: if erpm == 0 { 0 } else { 5 },
                 decivolts,
+                battery_pct: DEFAULT_BATTERY_PCT,
                 brightness: DEFAULT_BRIGHTNESS,
             }
         }
@@ -257,9 +263,28 @@ Commands:
             debug_assert_eq!(written, Ok(frame.len()));
             frame
         }
+
+        /// Encode the controller's own view of this ride, including its battery charge.
+        pub fn encode_values_frame(self) -> [u8; VALUES_SETUP_LCM_FRAME_LEN] {
+            // The level byte holds pitch while parked.
+            let duty = if self.state.is_riding() {
+                self.level
+            } else {
+                0
+            };
+            SelectiveValuesLcm {
+                input_centiamps: i32::from(self.input_amps) * 100,
+                duty_permille: i16::from(duty) * 10,
+                erpm: i32::from(self.erpm),
+                decivolts: self.decivolts,
+                battery_permille: u16::from(self.battery_pct) * 10,
+                fault: self.fault,
+            }
+            .encode_frame()
+        }
     }
 
-    /// Validated VESC `COMM_GET_VALUES` frame parameters.
+    /// Validated VESC `COMM_GET_VALUES_SETUP_SELECTIVE` frame parameters.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct VescSpec {
         pub decivolts: u16,
@@ -269,32 +294,25 @@ Commands:
     }
 
     impl VescSpec {
-        pub fn encode_frame(self) -> [u8; VESC_VALUES_BODY_LEN + SHORT_FRAME_OVERHEAD] {
-            // `vesc_protocol::telemetry::Values` keeps `duty_permille` private with no
-            // constructor, so build the 54-byte body directly with SDK command/framing helpers.
-            let mut frame = [0u8; VESC_VALUES_BODY_LEN + SHORT_FRAME_OVERHEAD];
-            let body = &mut frame[2..2 + VESC_VALUES_BODY_LEN];
-            body[0] = COMM_GET_VALUES;
-            let input_centiamps: i32 = if self.erpm.unsigned_abs() > 100 {
-                400
-            } else {
-                0
-            };
-            body[9..13].copy_from_slice(&input_centiamps.to_be_bytes());
-            let clamped_duty = i16::from(self.duty.min(100));
-            let signed_duty_permille = if self.erpm < 0 {
-                -clamped_duty * 10
-            } else {
-                clamped_duty * 10
-            };
-            body[21..23].copy_from_slice(&signed_duty_permille.to_be_bytes());
-            body[23..27].copy_from_slice(&self.erpm.to_be_bytes());
-            let dv_i16 = i16::try_from(self.decivolts.min(Decivolts::MAX_RAW)).unwrap_or(i16::MAX);
-            body[27..29].copy_from_slice(&dv_i16.to_be_bytes());
-            body[53] = self.fault;
-            let sealed = seal_short_frame(&mut frame);
-            debug_assert!(sealed);
-            frame
+        pub fn encode_frame(self) -> [u8; VALUES_SETUP_LCM_FRAME_LEN] {
+            let duty_permille = i16::from(self.duty.min(100)) * 10;
+            SelectiveValuesLcm {
+                input_centiamps: if self.erpm.unsigned_abs() > 100 {
+                    400
+                } else {
+                    0
+                },
+                duty_permille: if self.erpm < 0 {
+                    -duty_permille
+                } else {
+                    duty_permille
+                },
+                erpm: self.erpm,
+                decivolts: self.decivolts.min(Decivolts::MAX_RAW),
+                battery_permille: u16::from(DEFAULT_BATTERY_PCT) * 10,
+                fault: self.fault,
+            }
+            .encode_frame()
         }
     }
 
@@ -391,29 +409,26 @@ Commands:
             self.last_link_note = None;
             let req_body = parse_short_frame(request)?;
             let is_refloat_poll = req_body.starts_with(&LCM_POLL_HEADER);
-            let is_vesc_values = request == VALUES_REQUEST_FRAME
-                || request == lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME;
+            let is_values_poll = request == lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME;
 
             match self.source {
-                TelemetrySource::Standby => None,
-                TelemetrySource::Refloat(spec) => {
-                    if is_refloat_poll {
-                        copy_reply(&spec.encode_frame(), rx)
-                    } else {
-                        self.last_link_note = Some("(awaiting Refloat reprobe)");
-                        None
-                    }
+                TelemetrySource::Refloat(spec) if is_refloat_poll => {
+                    copy_reply(&spec.encode_frame(), rx)
                 }
-                TelemetrySource::Vesc(spec) => {
-                    if is_vesc_values {
-                        copy_reply(&spec.encode_frame(), rx)
-                    } else if is_refloat_poll {
-                        self.last_link_note = Some("(Refloat->VESC fallback)");
-                        copy_reply(&encode_refloat_disabled_frame(), rx)
-                    } else {
-                        None
-                    }
+                TelemetrySource::Refloat(spec) if is_values_poll => {
+                    copy_reply(&spec.encode_values_frame(), rx)
                 }
+                TelemetrySource::Vesc(spec) if is_values_poll => {
+                    copy_reply(&spec.encode_frame(), rx)
+                }
+                TelemetrySource::Vesc(_) if is_refloat_poll => {
+                    self.last_link_note = Some("(Refloat->VESC fallback)");
+                    copy_reply(&encode_refloat_disabled_frame(), rx)
+                }
+                // IMU polls go unanswered: the simulated board has no orientation.
+                TelemetrySource::Standby
+                | TelemetrySource::Refloat(_)
+                | TelemetrySource::Vesc(_) => None,
             }
         }
 
@@ -661,7 +676,7 @@ Commands:
                 Ok(Some(SimCommand::Click))
             }
             "hold" => {
-                let mut ticks = 36usize;
+                let mut ticks = SHUTDOWN_HOLD_TICKS;
                 for tok in parts {
                     let raw = if let Some((key, val)) = tok.split_once('=') {
                         if key != "ticks" {
@@ -843,7 +858,8 @@ Commands:
         }
     }
 
-    fn battery_sweep_points(board: SimBoard) -> &'static [(u16, u8)] {
+    /// Resting pack voltage and state of charge for each sweep step.
+    pub fn battery_sweep_points(board: SimBoard) -> &'static [(u16, u8)] {
         match board {
             SimBoard::PintV => &[
                 (625, 100),
@@ -877,6 +893,31 @@ Commands:
         writeln!(out, "{line}")?;
         out.flush()?;
         Ok(step)
+    }
+
+    /// Press for two ticks, then stay released until the multi-click window
+    /// expires and the firmware commits the single click.
+    fn run_click<W: Write>(
+        sim: &mut Simulator,
+        out: &mut W,
+        press_label: &str,
+        release_label: Option<&str>,
+    ) -> io::Result<AppAction> {
+        let commit_ticks =
+            u32::from(lcm_fw::input::INTER_CLICK_MS).div_ceil(lcm_fw::power::IDLE_TICK_MS) + 1;
+        for (held, ticks, label) in [
+            (true, 2, Some(press_label)),
+            (false, commit_ticks, release_label),
+        ] {
+            sim.set_button_held(held);
+            for _ in 0..ticks {
+                let step = run_step_emit(sim, out, label)?;
+                if step != AppAction::Continue {
+                    return Ok(step);
+                }
+            }
+        }
+        Ok(AppAction::Continue)
     }
 
     /// Run the scripted demo tour across all major LCM states, ending in guarded shutdown.
@@ -946,18 +987,23 @@ Commands:
         }
 
         // 4. Battery sweep 100%..~5% (parked, pads clear).
-        for &(dv, approx_pct) in battery_sweep_points(board) {
+        for &(dv, battery_pct) in battery_sweep_points(board) {
             let label = format!(
-                "Battery Sweep ~{approx_pct}% ({:.1}V)",
+                "Battery Sweep ~{battery_pct}% ({:.1}V)",
                 f32::from(dv) / 10.0
             );
             sim.set_scenario(
-                TelemetrySource::Refloat(RefloatSpec::parked(dv, 0, 0)),
+                TelemetrySource::Refloat(RefloatSpec {
+                    battery_pct,
+                    ..RefloatSpec::parked(dv, 0, 0)
+                }),
                 label,
             );
-            let step = run_step_emit(sim, out, None)?;
-            if step != AppAction::Continue {
-                return Ok(sim.summary(step));
+            for _ in 0..BATTERY_POLL_TICKS {
+                let step = run_step_emit(sim, out, None)?;
+                if step != AppAction::Continue {
+                    return Ok(sim.summary(step));
+                }
             }
         }
 
@@ -1005,23 +1051,10 @@ Commands:
             return Ok(sim.summary(step));
         }
         for action in ["off", "on"] {
-            sim.set_button_held(true);
-            for _ in 0..2 {
-                let label = format!("Short-Click (toggle {action})");
-                let step = run_step_emit(sim, out, Some(&label))?;
-                if step != AppAction::Continue {
-                    return Ok(sim.summary(step));
-                }
-            }
-            sim.set_button_held(false);
-            // Release and let the multi-click window expire before the next shortcut.
-            let wait_ticks =
-                u32::from(lcm_fw::input::INTER_CLICK_MS).div_ceil(lcm_fw::power::IDLE_TICK_MS);
-            for _ in 0..=wait_ticks {
-                let step = run_step_emit(sim, out, None)?;
-                if step != AppAction::Continue {
-                    return Ok(sim.summary(step));
-                }
+            let press_label = format!("Short-Click (toggle {action})");
+            let step = run_click(sim, out, &press_label, None)?;
+            if step != AppAction::Continue {
+                return Ok(sim.summary(step));
             }
             let label = format!("Headlights toggled {action}");
             let step = run_step_emit(sim, out, Some(&label))?;
@@ -1139,21 +1172,10 @@ Commands:
                     last = run_step_emit(sim, out, None)?;
                 }
                 SimCommand::Click => {
-                    // Release first if held, then press for 2 ticks, then release for 1 tick.
                     sim.set_button_held(false);
                     last = run_step_emit(sim, out, Some("Click (release)"))?;
                     if last == AppAction::Continue {
-                        sim.set_button_held(true);
-                        for _ in 0..2 {
-                            last = run_step_emit(sim, out, Some("Click (press)"))?;
-                            if last != AppAction::Continue {
-                                break;
-                            }
-                        }
-                    }
-                    if last == AppAction::Continue {
-                        sim.set_button_held(false);
-                        last = run_step_emit(sim, out, Some("Click (toggle)"))?;
+                        last = run_click(sim, out, "Click (press)", Some("Click (toggle)"))?;
                     }
                 }
                 SimCommand::Hold { ticks } => {
@@ -1239,9 +1261,9 @@ Commands:
 mod tests {
     use crate::sim::{
         CliConfig, FrameSnapshot, RefloatSpec, SimBoard, SimCommand, SimMode, Simulator, VescSpec,
-        format_frame, parse_args, parse_command, run_demo, run_interactive,
+        battery_sweep_points, format_frame, parse_args, parse_command, run_demo, run_interactive,
     };
-    use lcm_core::Headlight;
+    use lcm_core::{Headlight, Link, Motion, Percent, Reply, Telemetry};
     use lcm_fw::app::AppAction;
     use std::io::Cursor;
 
@@ -1308,7 +1330,7 @@ mod tests {
         assert_eq!(parse_command("click"), Ok(Some(SimCommand::Click)));
         assert_eq!(
             parse_command("hold"),
-            Ok(Some(SimCommand::Hold { ticks: 36 }))
+            Ok(Some(SimCommand::Hold { ticks: 37 }))
         );
         assert_eq!(
             parse_command("hold ticks=12"),
@@ -1350,7 +1372,7 @@ mod tests {
             tick: 7,
             pixels,
             headlight: Headlight::reverse(
-                lcm_core::Percent::try_new(85).expect("valid reverse headlight level"),
+                Percent::try_new(85).expect("valid reverse headlight level"),
             ),
             status_led_on: true,
             buzzer_on: true,
@@ -1387,26 +1409,56 @@ mod tests {
         assert!(off_plain.contains("BTN:up  "));
     }
 
+    fn decode(link: &mut Link, frame: &[u8]) -> Option<(Telemetry, Option<u8>)> {
+        let body = vesc_protocol::parse_short_frame(frame)?;
+        let mut slot = None;
+        match link.receive(body, &mut slot)? {
+            Reply::Sample {
+                telemetry, battery, ..
+            } => Some((*telemetry, battery.map(Percent::get))),
+            Reply::Disabled => None,
+        }
+    }
+
     #[test]
     fn encoded_frames_decode_via_lcm_core() {
-        let mut link = lcm_core::Link::default();
-        let mut out = None;
+        let mut link = Link::new();
 
         let _ = link.request_universal();
-        let parked = RefloatSpec::parked(600, 0b10, 0).encode_frame();
-        let body = vesc_protocol::parse_short_frame(&parked).expect("valid parked frame");
-        assert_eq!(
-            link.receive_body_into(body, &mut out),
-            lcm_core::ReceiveStatus::Sample
-        );
+        let parked = RefloatSpec::parked(600, 0b10, 0);
+        let (sample, battery) =
+            decode(&mut link, &parked.encode_frame()).expect("valid parked frame");
+        assert_eq!(sample.decivolts.get(), 600);
+        assert_eq!(battery, None);
 
         let _ = link.request_universal();
-        let riding = RefloatSpec::riding(590, -1200, 92, true, 3).encode_frame();
-        let body = vesc_protocol::parse_short_frame(&riding).expect("valid riding frame");
+        let riding = RefloatSpec::riding(590, -1200, 92, true, 3);
+        let (sample, _) = decode(&mut link, &riding.encode_frame()).expect("valid riding frame");
+        assert_eq!(sample.erpm, -1200);
+
+        // The controller reports the same ride, plus the scenario's battery charge.
+        link.expect_settings_telemetry();
+        let values = RefloatSpec {
+            battery_pct: 35,
+            ..riding
+        }
+        .encode_values_frame();
+        let (sample, battery) = decode(&mut link, &values).expect("valid battery frame");
         assert_eq!(
-            link.receive_body_into(body, &mut out),
-            lcm_core::ReceiveStatus::Sample
+            sample.motion,
+            Motion::Riding {
+                duty: 92,
+                inverted: false
+            }
         );
+        assert_eq!((sample.erpm, sample.decivolts.get()), (-1200, 590));
+        assert_eq!(battery, Some(35));
+
+        // Pitch must not leak into the duty field while parked.
+        link.expect_settings_telemetry();
+        let lifted = RefloatSpec::parked(600, 0, 180).encode_values_frame();
+        let (sample, _) = decode(&mut link, &lifted).expect("valid lifted frame");
+        assert_eq!(sample.motion, Motion::Parked { pitch: 0 });
 
         link.expect_settings_telemetry();
         let vesc = VescSpec {
@@ -1416,23 +1468,20 @@ mod tests {
             fault: 0,
         }
         .encode_frame();
-        let body = vesc_protocol::parse_short_frame(&vesc).expect("valid vesc frame");
-        assert_eq!(
-            link.receive_body_into(body, &mut out),
-            lcm_core::ReceiveStatus::Sample
-        );
+        let (sample, _) = decode(&mut link, &vesc).expect("valid vesc frame");
+        assert_eq!((sample.erpm, sample.decivolts.get()), (1500, 580));
     }
 
     #[test]
     fn demo_runs_to_guarded_shutdown_for_pintv_and_adv2() {
-        for (name, res) in [
-            ("pintv", {
+        for (name, board, res) in [
+            ("pintv", SimBoard::PintV, {
                 let mut sim = Simulator::new(SimBoard::PintV, false, 0);
                 let mut buf = Vec::new();
                 let summary = run_demo(&mut sim, &mut buf).expect("pintv demo");
                 (summary, String::from_utf8(buf).expect("utf8"))
             }),
-            ("adv2", {
+            ("adv2", SimBoard::Adv2, {
                 let mut sim = Simulator::new(SimBoard::Adv2, false, 0);
                 let mut buf = Vec::new();
                 let summary = run_demo(&mut sim, &mut buf).expect("adv2 demo");
@@ -1454,6 +1503,17 @@ mod tests {
             assert!(output.contains("Riding FWD"), "{name}");
             assert!(output.contains("Duty Alarm 92%"), "{name}");
             assert!(output.contains("Fault 3"), "{name}");
+            assert!(!output.contains("awaiting Refloat"), "{name}");
+            // At 5% and below the critical alert replaces the gauge.
+            for &(_, pct) in battery_sweep_points(board).iter().filter(|p| p.1 > 5) {
+                let label = format!("Battery Sweep ~{pct}% ");
+                let line = output
+                    .lines()
+                    .rfind(|line| line.contains(&label))
+                    .expect("sweep step");
+                let lit = 10 - line.matches("[0,0,0]").count();
+                assert_eq!(lit, usize::from(pct.div_ceil(10)), "{name}: {line}");
+            }
             assert!(
                 output.contains("HL:OFF   0%"),
                 "{name} headlight click did not turn off"
@@ -1474,7 +1534,7 @@ park v=600 pads=3 pitch=0
 ride v=600 erpm=1200 duty=92 fault=3
 park v=600 pads=0 pitch=0
 click
-hold 36
+hold
 ";
         let mut sim = Simulator::new(SimBoard::PintV, false, 0);
         let mut buf = Vec::new();
@@ -1485,7 +1545,13 @@ hold 36
         assert!(output.contains("Standby"));
         assert!(output.contains("pads=L+R"));
         assert!(output.contains("Fault 3"));
-        assert!(output.contains("HL:OFF   0%"));
+        // The toggle commits on the last click tick, then the lamp takes 520 ms to fade.
+        // Check mid-hold, before shutdown itself turns the headlight off.
+        let post_click = output
+            .lines()
+            .find(|line| line.contains("Hold (20/37)"))
+            .expect("hold after click");
+        assert!(post_click.contains("HL:OFF   0%"), "{post_click}");
         assert!(output.contains("Shutdown"));
 
         // Exercise VESC fallback path cleanly (2% per fader step reaches 100% in 50 steps).

@@ -413,12 +413,3 @@ impl Lighting {
         self.brightness.effective_status(saved)
     }
 }
-
-#[inline(always)]
-#[cfg(test)]
-pub(super) fn scale_pct_to_u8(percent: u8) -> u8 {
-    match Percent::try_new(percent) {
-        Some(percent) => lcm_core::anim::scale_pct_to_u8(percent),
-        None => lcm_core::anim::scale_pct_to_u8(Percent::MAX),
-    }
-}

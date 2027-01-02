@@ -17,7 +17,7 @@ fn lighting_orientation_excludes_tracker_history_and_high_bits() {
     imu.observe(decode_imu_flags(&side_roll));
 
     // A first side-roll sample records history before confirming the orientation.
-    assert!(imu.flags.has(IMU_PREV_SIDE_ROLL));
+    assert!(imu.flags & IMU_PREV_SIDE_ROLL != 0);
     assert_eq!(imu.orientation().bits(), 0);
     assert_eq!(
         LightingFlags::from_orientation(imu.orientation()),
