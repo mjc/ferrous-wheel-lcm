@@ -84,10 +84,9 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
     assert!(matches!(status, FrameStatus::Response { page, .. } if page.as_u8() == 0));
 
     // Premature CONFIRM before all pages are served must be ignored.
-    let send =
-        |t: &mut StagedImage, page: u8, ver: u32, resp: &mut [u8; update::RESPONSE_LEN]| {
-            handle_frame(t, &request(page, ver), resp)
-        };
+    let send = |t: &mut StagedImage, page: u8, ver: u32, resp: &mut [u8; update::RESPONSE_LEN]| {
+        handle_frame(t, &request(page, ver), resp)
+    };
     assert_eq!(
         send(&mut transfer, update::DONE_PAGE_INDEX, 9, &mut response),
         FrameStatus::Ignored
