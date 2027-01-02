@@ -64,6 +64,16 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
     let image = valid_image(9, 0x5a);
     let mut transfer = StagedImage::new();
     upload(&mut transfer, &image, None);
+    assert_eq!(
+        transfer.status(),
+        UpdateStatus {
+            state: OtaState::Loading,
+            pages_sent: 0,
+            req_page: u8::MAX,
+            req_version: 0,
+            confirm_version: 0,
+        }
+    );
     transfer.arm(lcm_protocol::crc(&image)).unwrap();
     let generation = transfer.generation();
     let mut response = [0_u8; update::RESPONSE_LEN];
@@ -74,19 +84,19 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
     assert!(matches!(status, FrameStatus::Response { page, .. } if page.as_u8() == 0));
 
     // Premature CONFIRM before all pages are served must be ignored.
+    let send =
+        |t: &mut StagedImage, page: u8, ver: u32, resp: &mut [u8; update::RESPONSE_LEN]| {
+            handle_frame(t, &request(page, ver), resp)
+        };
     assert_eq!(
-        handle_frame(
-            &mut transfer,
-            &request(update::DONE_PAGE_INDEX, 9),
-            &mut response
-        ),
+        send(&mut transfer, update::DONE_PAGE_INDEX, 9, &mut response),
         FrameStatus::Ignored
     );
 
     for raw_page in [0, 63, update::MANIFEST_PAGE_INDEX] {
         let page = update::PageIndex::try_new(raw_page).unwrap();
         assert_eq!(
-            handle_frame(&mut transfer, &request(page.as_u8(), 1), &mut response),
+            send(&mut transfer, page.as_u8(), 1, &mut response),
             FrameStatus::Response { generation, page }
         );
         // Unsent UART write must not count toward served pages.
@@ -103,7 +113,7 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
 
     // An LCM reset loses its progress, but repeated requests are safe while ESC RAM stays armed.
     assert_eq!(
-        handle_frame(&mut transfer, &request(0, 1), &mut response),
+        send(&mut transfer, 0, 1, &mut response),
         FrameStatus::Response {
             generation,
             page: update::PageIndex::FIRST
@@ -117,7 +127,7 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
     for raw_page in 0..update::APP_PAGES_U8 {
         let page = update::PageIndex::try_new(raw_page).unwrap();
         assert_eq!(
-            handle_frame(&mut transfer, &request(page.as_u8(), 1), &mut response),
+            send(&mut transfer, page.as_u8(), 1, &mut response),
             FrameStatus::Response { generation, page }
         );
         if raw_page != 106 {
@@ -126,11 +136,7 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
     }
     assert_eq!(transfer.served_count(), update::APP_PAGES_U8 - 1);
     assert_eq!(
-        handle_frame(
-            &mut transfer,
-            &request(update::DONE_PAGE_INDEX, 9),
-            &mut response
-        ),
+        send(&mut transfer, update::DONE_PAGE_INDEX, 9, &mut response),
         FrameStatus::Ignored
     );
     let page106 = update::PageIndex::try_new(106).unwrap();
@@ -139,24 +145,26 @@ fn serves_requests_rejects_premature_or_mismatched_confirm_and_resumes_after_lcm
 
     // Wrong version CONFIRM must still be ignored.
     assert_eq!(
-        handle_frame(
-            &mut transfer,
-            &request(update::DONE_PAGE_INDEX, 8),
-            &mut response
-        ),
+        send(&mut transfer, update::DONE_PAGE_INDEX, 8, &mut response),
         FrameStatus::Ignored
     );
     assert_eq!(
-        handle_frame(
-            &mut transfer,
-            &request(update::DONE_PAGE_INDEX, 9),
-            &mut response
-        ),
+        send(&mut transfer, update::DONE_PAGE_INDEX, 9, &mut response),
         FrameStatus::Confirmed {
             generation: generation.next()
         }
     );
     assert!(!transfer.record_response_sent(generation, update::PageIndex::FIRST));
+    assert_eq!(
+        transfer.status(),
+        UpdateStatus {
+            state: OtaState::Done,
+            pages_sent: update::APP_PAGES_U8,
+            req_page: update::MANIFEST_PAGE_INDEX,
+            req_version: 1,
+            confirm_version: 9,
+        }
+    );
 }
 
 #[test]

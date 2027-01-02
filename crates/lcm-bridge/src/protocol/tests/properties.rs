@@ -332,48 +332,29 @@ proptest! {
     }
 
     #[test]
-    fn encode_update_status_roundtrips_and_preflights(
-        state in ota_state_strategy(),
-        pages_sent in any::<u8>(),
-        req_page in any::<u8>(),
-        req_version in any::<u32>(),
-        confirm_version in any::<u32>(),
+    fn update_status_command_roundtrips_and_preflights(
+        loading in any::<bool>(),
         buf_len in 0..=20_usize,
     ) {
-        let snapshot = UpdateSnapshot {
-            state,
-            pages_sent,
-            req_page,
-            req_version,
-            confirm_version,
-        };
+        let mut bridge = BridgeState::new();
+        if loading {
+            bridge.update_begin();
+        }
         let mut buf = std::vec![0xa5_u8; buf_len];
+        let len = handle_command(&mut bridge, &[CMD_UPDATE_STATUS], &mut buf);
         if buf_len < UPDATE_STATUS_REPLY_LEN {
-            prop_assert_eq!(encode_update_status(&mut buf, snapshot), None);
+            prop_assert_eq!(len, None);
             prop_assert!(buf.iter().all(|&b| b == 0xa5));
         } else {
-            prop_assert_eq!(
-                encode_update_status(&mut buf, snapshot),
-                Some(UPDATE_STATUS_REPLY_LEN)
-            );
+            prop_assert_eq!(len, Some(UPDATE_STATUS_REPLY_LEN));
             prop_assert_eq!(buf[0], CMD_UPDATE_STATUS);
-            prop_assert_eq!(buf[1], state.as_u8());
-            prop_assert_eq!(buf[2], pages_sent);
-            prop_assert_eq!(buf[3], req_page);
-            prop_assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), req_version);
-            prop_assert_eq!(
-                u32::from_le_bytes(buf[8..12].try_into().unwrap()),
-                confirm_version
-            );
+            prop_assert_eq!(buf[1], u8::from(loading));
+            prop_assert_eq!(buf[2], 0);
+            prop_assert_eq!(buf[3], 0xff);
+            prop_assert_eq!(&buf[4..12], &[0; 8]);
             prop_assert_eq!(
                 UpdateStatus::decode(&buf[..UPDATE_STATUS_REPLY_LEN]),
-                Ok(UpdateStatus {
-                    state,
-                    pages_sent,
-                    req_page,
-                    req_version,
-                    confirm_version,
-                })
+                Ok(bridge.update_snapshot())
             );
             prop_assert!(buf[UPDATE_STATUS_REPLY_LEN..].iter().all(|&b| b == 0xa5));
         }

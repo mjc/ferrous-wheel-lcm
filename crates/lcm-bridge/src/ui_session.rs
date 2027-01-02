@@ -191,29 +191,11 @@ impl UiSession {
         self.lease_remaining_ms = SESSION_LEASE_MS;
 
         let controller_settings_busy = self.settings.cancel();
-        let mut effects = SessionEffects {
+        let effects = SessionEffects {
             cancel_settings: settings_busy || controller_settings_busy,
+            reset_update: self.update.reopen(ota_state),
             ..SessionEffects::default()
         };
-        if self.update.phase == UiUpdatePhase::Uploading {
-            self.update = update::UpdateFlow::idle();
-            effects.reset_update = true;
-        } else if matches!(
-            self.update.phase,
-            UiUpdatePhase::Idle | UiUpdatePhase::Done | UiUpdatePhase::Error
-        ) && matches!(
-            ota_state,
-            OtaState::Loading | OtaState::Armed | OtaState::Sending
-        ) {
-            self.update.adopt(ota_state);
-        } else if matches!(
-            self.update.phase,
-            UiUpdatePhase::Done | UiUpdatePhase::Error
-        ) {
-            // Terminal results belong to the UI session that observed them.
-            // A new session can adopt active work, but must not replay an old result.
-            self.update = update::UpdateFlow::idle();
-        }
         OpenResult {
             token: SessionToken(self.active_token),
             effects,
@@ -237,11 +219,29 @@ mod tests {
         UiUpdatePhase,
     };
     use crate::protocol::OtaState;
+    use lcm_protocol::update::ImageVersion;
 
     fn opened(ota_state: OtaState) -> (UiSession, SessionToken) {
         let mut session = UiSession::new();
         let opened = session.open(ota_state, false);
         (session, opened.token)
+    }
+
+    fn version(raw: u32) -> ImageVersion {
+        ImageVersion::try_new(raw).unwrap()
+    }
+
+    fn arm_file_upload(session: &mut UiSession, token: SessionToken) {
+        let crc16 = 0x9d37;
+        assert_eq!(session.begin_image(token, 7, crc16, false, false), Ok(()));
+        for page in 0..UPDATE_PAGE_COUNT - 1 {
+            assert_eq!(session.accept_page(token, page), Ok(PageDecision::Accepted));
+        }
+        assert_eq!(
+            session.accept_page(token, UPDATE_PAGE_COUNT - 1),
+            Ok(PageDecision::Complete { crc16 })
+        );
+        assert_eq!(session.image_armed(token, true), Ok(()));
     }
 
     #[test]
@@ -299,17 +299,8 @@ mod tests {
     #[test]
     fn final_page_retry_remains_duplicate_while_sending_and_done() {
         let (mut session, token) = opened(OtaState::Idle);
-        let crc16 = 0x9d37;
-        assert_eq!(session.begin_image(token, 7, crc16, false, false), Ok(()));
-        for page in 0..UPDATE_PAGE_COUNT - 1 {
-            assert_eq!(session.accept_page(token, page), Ok(PageDecision::Accepted));
-        }
+        arm_file_upload(&mut session, token);
         let final_page = UPDATE_PAGE_COUNT - 1;
-        assert_eq!(
-            session.accept_page(token, final_page),
-            Ok(PageDecision::Complete { crc16 })
-        );
-        assert_eq!(session.image_armed(token, true), Ok(()));
 
         session.advance(1, OtaState::Sending, 1, 0);
         assert_eq!(session.update_phase(), UiUpdatePhase::Sending);
@@ -327,18 +318,69 @@ mod tests {
     }
 
     #[test]
+    fn embedded_update_clears_receipt_from_completed_file_under_same_token() {
+        let (mut session, token) = opened(OtaState::Idle);
+        arm_file_upload(&mut session, token);
+        let final_page = UPDATE_PAGE_COUNT - 1;
+        session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT, 7);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Done);
+        assert_eq!(session.upload_page(), UPDATE_PAGE_COUNT);
+        assert_eq!(
+            session.accept_page(token, final_page),
+            Ok(PageDecision::Duplicate)
+        );
+
+        // Reuse even the same version to ensure identity comes from the upload itself.
+        assert_eq!(session.embedded_armed(token, version(7)), Ok(()));
+        assert_eq!(session.update_phase(), UiUpdatePhase::Waiting);
+        assert_eq!(session.upload_page(), 0);
+        assert_eq!(
+            session.accept_page(token, 0),
+            Err(SessionError::NotUploading)
+        );
+        assert_eq!(
+            session.accept_page(token, final_page),
+            Err(SessionError::NotUploading)
+        );
+    }
+
+    #[test]
+    fn file_receipt_survives_reopening_and_manual_recovery_of_the_same_upload() {
+        let (mut session, token) = opened(OtaState::Idle);
+        arm_file_upload(&mut session, token);
+        let final_page = UPDATE_PAGE_COUNT - 1;
+        for _ in 0..6 {
+            assert!(session.touch(token));
+            assert!(session.advance(1_500, OtaState::Armed, 0, 0).enter_ota);
+        }
+        assert!(!session.advance(1_500, OtaState::Armed, 0, 0).enter_ota);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Ready);
+
+        let reopened = session.open(OtaState::Armed, false);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Ready);
+        assert!(!reopened.effects.reset_update);
+        assert_eq!(
+            session.accept_page(token, final_page),
+            Err(SessionError::StaleToken)
+        );
+        assert_eq!(
+            session.accept_page(reopened.token, final_page),
+            Ok(PageDecision::Duplicate)
+        );
+        assert_eq!(session.retry_recovery(reopened.token), Ok(()));
+        assert_eq!(session.update_phase(), UiUpdatePhase::Waiting);
+        assert_eq!(session.target_version(), 7);
+        assert_eq!(
+            session.accept_page(reopened.token, final_page),
+            Ok(PageDecision::Duplicate)
+        );
+    }
+
+    #[test]
     fn final_page_retry_after_error_keeps_token_and_upload_identity_checks() {
         let (mut session, token) = opened(OtaState::Idle);
-        assert_eq!(session.begin_image(token, 7, 0x9d37, false, false), Ok(()));
-        for page in 0..UPDATE_PAGE_COUNT - 1 {
-            assert_eq!(session.accept_page(token, page), Ok(PageDecision::Accepted));
-        }
+        arm_file_upload(&mut session, token);
         let final_page = UPDATE_PAGE_COUNT - 1;
-        assert!(matches!(
-            session.accept_page(token, final_page),
-            Ok(PageDecision::Complete { .. })
-        ));
-        assert_eq!(session.image_armed(token, true), Ok(()));
         session.advance(1, OtaState::Error, 0, 0);
         assert_eq!(session.update_phase(), UiUpdatePhase::Error);
         assert_eq!(
@@ -409,10 +451,7 @@ mod tests {
             Err(SessionError::StaleToken)
         );
 
-        assert_eq!(
-            session.embedded_armed(reopened.token, 9, false, false),
-            Ok(())
-        );
+        assert_eq!(session.embedded_armed(reopened.token, version(9)), Ok(()));
         let next = session.open(OtaState::Armed, false);
         assert!(!next.effects.reset_update);
         assert_eq!(session.update_phase(), UiUpdatePhase::Waiting);
@@ -422,7 +461,7 @@ mod tests {
     #[test]
     fn recovery_retries_are_bounded_and_spaced_by_the_backoff() {
         let (mut session, token) = opened(OtaState::Idle);
-        assert_eq!(session.embedded_armed(token, 9, false, false), Ok(()));
+        assert_eq!(session.embedded_armed(token, version(9)), Ok(()));
         let mut requests = 0_u8;
         for attempt in 0..6 {
             assert!(session.touch(token));
@@ -445,17 +484,17 @@ mod tests {
     #[test]
     fn completion_requires_matching_version_and_all_pages() {
         let (mut session, token) = opened(OtaState::Idle);
-        assert_eq!(session.embedded_armed(token, 9, false, false), Ok(()));
+        assert_eq!(session.embedded_armed(token, version(9)), Ok(()));
         session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT - 1, 9);
         assert_eq!(session.update_phase(), UiUpdatePhase::Error);
         assert_eq!(session.update_error(), UiUpdateError::VersionMismatch);
 
-        assert_eq!(session.embedded_armed(token, 9, false, false), Ok(()));
+        assert_eq!(session.embedded_armed(token, version(9)), Ok(()));
         session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT, 8);
         assert_eq!(session.update_phase(), UiUpdatePhase::Error);
         assert_eq!(session.update_error(), UiUpdateError::VersionMismatch);
 
-        assert_eq!(session.embedded_armed(token, 9, false, false), Ok(()));
+        assert_eq!(session.embedded_armed(token, version(9)), Ok(()));
         session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT, 9);
         assert_eq!(session.update_phase(), UiUpdatePhase::Done);
         assert_eq!(session.update_error(), UiUpdateError::None);
@@ -481,9 +520,39 @@ mod tests {
     }
 
     #[test]
+    fn reopening_preserves_recovery_backoff_and_monitoring_deadlines() {
+        let (mut waiting, token) = opened(OtaState::Idle);
+        assert_eq!(waiting.embedded_armed(token, version(9)), Ok(()));
+        assert!(waiting.advance(1, OtaState::Armed, 0, 0).enter_ota);
+        assert!(!waiting.advance(1_000, OtaState::Armed, 0, 0).enter_ota);
+        assert!(!waiting.open(OtaState::Armed, false).effects.reset_update);
+        assert_eq!(waiting.update_phase(), UiUpdatePhase::Waiting);
+        assert!(!waiting.advance(499, OtaState::Armed, 0, 0).enter_ota);
+        assert!(waiting.advance(1, OtaState::Armed, 0, 0).enter_ota);
+
+        for (ota, phase) in [
+            (OtaState::Armed, UiUpdatePhase::Ready),
+            (OtaState::Sending, UiUpdatePhase::Sending),
+        ] {
+            let (mut session, token) = opened(ota);
+            assert_eq!(session.update_phase(), phase);
+            session.advance(60_000, ota, 0, 0);
+            let reopened = session.open(ota, false);
+            assert!(!reopened.effects.reset_update);
+            assert_eq!(session.update_phase(), phase);
+            assert!(!session.touch(token));
+            session.advance(59_999, ota, 0, 0);
+            assert_eq!(session.update_phase(), phase);
+            session.advance(1, ota, 0, 0);
+            assert_eq!(session.update_phase(), UiUpdatePhase::Error);
+            assert_eq!(session.update_error(), UiUpdateError::Unconfirmed);
+        }
+    }
+
+    #[test]
     fn new_ui_session_suppresses_terminal_results_but_adopts_active_updates() {
         let (mut session, token) = opened(OtaState::Idle);
-        assert_eq!(session.embedded_armed(token, 9, false, false), Ok(()));
+        assert_eq!(session.embedded_armed(token, version(9)), Ok(()));
         session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT, 9);
         assert_eq!(session.update_phase(), UiUpdatePhase::Done);
 
@@ -509,12 +578,40 @@ mod tests {
     }
 
     #[test]
+    fn reopening_preserves_external_loading_until_the_other_client_arms() {
+        let (mut session, token) = opened(OtaState::Idle);
+        let idle = session.open(OtaState::Idle, false);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Idle);
+        assert!(!idle.effects.reset_update);
+        assert!(!session.touch(token));
+
+        session.advance(20, OtaState::Loading, 0, 0);
+        assert_eq!(session.update_phase(), UiUpdatePhase::ExternalLoading);
+        let reopened = session.open(OtaState::Loading, false);
+        assert_eq!(session.update_phase(), UiUpdatePhase::ExternalLoading);
+        assert!(!reopened.effects.reset_update);
+        assert!(!session.touch(idle.token));
+
+        session.advance(20, OtaState::Armed, 0, 0);
+        assert_eq!(session.update_phase(), UiUpdatePhase::Ready);
+        assert!(session.watching_existing());
+        assert_eq!(session.target_version(), 0);
+        assert_eq!(session.upload_page(), 0);
+    }
+
+    #[test]
     fn adopted_update_can_be_restarted_and_confirmed_without_known_version() {
         let (mut session, token) = opened(OtaState::Armed);
+        assert!(session.watching_existing());
+        assert_eq!(session.target_version(), 0);
         assert_eq!(session.retry_recovery(token), Ok(()));
+        assert!(session.watching_existing());
+        assert_eq!(session.target_version(), 0);
         session.advance(1, OtaState::Sending, 1, 0);
         session.advance(1, OtaState::Done, UPDATE_PAGE_COUNT, 42);
         assert_eq!(session.update_phase(), UiUpdatePhase::Done);
+        assert_eq!(session.update_error(), UiUpdateError::None);
+        assert!(session.watching_existing());
     }
 
     #[test]
@@ -562,7 +659,7 @@ mod tests {
     #[test]
     fn update_monitoring_deadlines_fail_closed() {
         let (mut waiting, token) = opened(OtaState::Idle);
-        assert_eq!(waiting.embedded_armed(token, 9, false, false), Ok(()));
+        assert_eq!(waiting.embedded_armed(token, version(9)), Ok(()));
         let effects = waiting.advance(45_000, OtaState::Armed, 0, 0);
         assert!(!effects.enter_ota);
         assert_eq!(waiting.update_phase(), UiUpdatePhase::Error);

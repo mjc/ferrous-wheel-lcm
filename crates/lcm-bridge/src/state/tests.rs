@@ -47,7 +47,8 @@ fn loader_traffic_invalidates_idle_ui_settings() {
 fn ui_snapshot_encodes_rust_update_error_in_reserved_poll_flag_bits() {
     let mut state = BridgeState::new();
     let token = state.ui.open(OtaState::Idle, false).token;
-    assert!(state.ui.embedded_armed(token, 9, false, false).is_ok());
+    let version = lcm_protocol::update::ImageVersion::try_new(9).unwrap();
+    assert_eq!(state.ui.embedded_armed(token, version), Ok(()));
     state
         .ui
         .advance(1, OtaState::Done, lcm_protocol::update::APP_PAGES_U8 - 1, 9);
@@ -64,26 +65,31 @@ fn ui_snapshot_encodes_rust_update_error_in_reserved_poll_flag_bits() {
 #[test]
 fn idle_ui_session_hides_previous_terminal_update_state() {
     for state in [OtaState::Done, OtaState::Error] {
-        let update = UpdateSnapshot {
+        let update = UpdateStatus {
             state,
             pages_sent: 112,
             req_page: 0,
             req_version: 2,
             confirm_version: 2,
         };
-        let idle = update.for_ui_session(UiUpdatePhase::Idle);
-        assert_eq!(idle.state, OtaState::Idle);
-        assert_eq!(idle.pages_sent, 0);
-        assert_eq!(update.for_ui_session(UiUpdatePhase::Error), update);
+        assert_eq!(
+            update_status_for_ui(update, UiUpdatePhase::Idle),
+            UpdateStatus {
+                state: OtaState::Idle,
+                pages_sent: 0,
+                ..update
+            }
+        );
+        assert_eq!(update_status_for_ui(update, UiUpdatePhase::Error), update);
     }
-    let active = UpdateSnapshot {
+    let active = UpdateStatus {
         state: OtaState::Sending,
         pages_sent: 42,
         req_page: 42,
         req_version: 2,
         confirm_version: 0,
     };
-    assert_eq!(active.for_ui_session(UiUpdatePhase::Idle), active);
+    assert_eq!(update_status_for_ui(active, UiUpdatePhase::Idle), active);
 }
 
 #[test]
@@ -268,6 +274,54 @@ fn armed_update_request_returns_a_144_byte_recovery_action() {
     );
     assert_eq!(state.update_snapshot().pages_sent, 1);
     assert!(state.is_ota_active());
+}
+
+#[test]
+fn delayed_uart_completion_from_prior_generation_cannot_advance_new_image() {
+    use lcm_protocol::update;
+
+    let mut state = BridgeState::new();
+    let old = crate::support::fallback(4);
+    let new = crate::support::fallback(5);
+    let mut request = [0_u8; update::REQUEST_LEN];
+    request[2..7].copy_from_slice(&update::FRAME_PREFIX);
+    request[8] = 7;
+    assert!(vesc_protocol::seal_short_frame(&mut request));
+    let mut tx = [0; MAX_TX_CHUNK];
+
+    state
+        .update_arm_fallback(old, lcm_protocol::crc(old))
+        .unwrap();
+    let mut offset = 0;
+    let TxAction::SendPage {
+        generation: old_gen,
+        page,
+    } = state.process_rx_until_action(&request, &mut offset, &mut tx)
+    else {
+        panic!("expected page from the first image");
+    };
+    state
+        .update_arm_fallback(new, lcm_protocol::crc(new))
+        .unwrap();
+    offset = 0;
+    let TxAction::SendPage {
+        generation: new_gen,
+        page: new_page,
+    } = state.process_rx_until_action(&request, &mut offset, &mut tx)
+    else {
+        panic!("expected page from the second image");
+    };
+    assert_ne!(new_gen, old_gen);
+    assert_eq!(new_page, page);
+    assert_eq!(state.update_snapshot().state, OtaState::Sending);
+    let before = state.update_snapshot();
+    let written = u16::try_from(update::RESPONSE_LEN).unwrap();
+    state.record_update_sent(old_gen, page, written);
+    assert_eq!(state.update_snapshot(), before);
+    assert_eq!(before.pages_sent, 0);
+
+    state.record_update_sent(new_gen, new_page, written);
+    assert_eq!(state.update_snapshot().pages_sent, 1);
 }
 
 #[cfg(not(target_arch = "arm"))]

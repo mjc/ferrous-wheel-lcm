@@ -1,13 +1,14 @@
 //! Cohesive firmware update bridge session tracker owning staging and wire status.
 
 use lcm_protocol::PAGE_SIZE;
+use lcm_protocol::bridge::UpdateStatus;
 use lcm_protocol::update::{self, Message, PageIndex};
 
 use crate::MAX_TX_CHUNK;
 use crate::protocol::PageStatus;
 use crate::staging::{ArmError, FrameStatus, SessionGen, StagedImage, WritePageError};
 
-use super::{TxAction, UpdateSnapshot};
+use super::TxAction;
 
 const LOADING_TIMEOUT_MS: u32 = 90_000;
 
@@ -129,15 +130,8 @@ impl UpdateSession {
         }
     }
 
-    pub(super) const fn snapshot(&self) -> UpdateSnapshot {
-        let (state, pages_sent, req_page, req_version, confirm_version) = self.staging.status();
-        UpdateSnapshot {
-            state,
-            pages_sent,
-            req_page,
-            req_version,
-            confirm_version,
-        }
+    pub(super) const fn snapshot(&self) -> UpdateStatus {
+        self.staging.status()
     }
 
     fn restart_loading_timeout(&mut self) {

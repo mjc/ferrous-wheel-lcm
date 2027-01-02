@@ -3,8 +3,8 @@
 //! The image is deliberately initialized in its final heap allocation: this
 //! avoids placing a 14 KiB array temporary on the `LispBM` init stack.
 
-use crate::protocol::OtaState;
 use lcm_protocol::PAGE_SIZE;
+use lcm_protocol::bridge::{OtaState, UpdateStatus};
 use lcm_protocol::update;
 
 /// Monotonic generation token used to reject stale asynchronous UART completions.
@@ -429,14 +429,14 @@ impl StagedImage {
         self.enter_ota_queued = false;
     }
 
-    pub(crate) const fn status(&self) -> (OtaState, u8, u8, u32, u32) {
-        (
-            self.phase.to_ota_state(),
-            self.served_count(),
-            self.last_req_page,
-            self.last_req_version,
-            update::ImageVersion::option_to_raw(self.confirmed),
-        )
+    pub(crate) const fn status(&self) -> UpdateStatus {
+        UpdateStatus {
+            state: self.state(),
+            pages_sent: self.served_count(),
+            req_page: self.last_req_page,
+            req_version: self.last_req_version,
+            confirm_version: update::ImageVersion::option_to_raw(self.confirmed),
+        }
     }
 }
 

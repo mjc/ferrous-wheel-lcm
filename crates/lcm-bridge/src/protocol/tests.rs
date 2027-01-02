@@ -2,7 +2,7 @@ use super::*;
 use crate::state::SettingsPhase;
 use crate::ui_session::{UiUpdateError, UiUpdatePhase};
 use lcm_protocol::PAGE_SIZE;
-use lcm_protocol::bridge::UPDATE_STATUS_REPLY_LEN;
+use lcm_protocol::bridge::{UPDATE_STATUS_REPLY_LEN, UpdateStatus};
 use lcm_protocol::update as layout;
 use std::{format, string::ToString};
 
@@ -116,68 +116,70 @@ fn encode_ack_and_status_enforces_bounds_without_panicking() {
 }
 
 #[test]
-fn encode_update_status_enforces_bounds_and_matches_shared_protocol() {
-    let state: lcm_protocol::bridge::OtaState = OtaState::Armed;
-    let snapshot = UpdateSnapshot {
-        state,
-        pages_sent: 17,
-        req_page: 9,
-        req_version: 0x1234_5678,
-        confirm_version: 0x8765_4321,
-    };
+fn update_status_command_encodes_live_staging_and_preflights_reply() {
+    let mut bridge = BridgeState::new();
+    let packet = [CMD_UPDATE_STATUS];
     let mut short = [0xa5_u8; UPDATE_STATUS_REPLY_LEN - 1];
-    assert_eq!(encode_update_status(&mut short, snapshot), None);
+    assert_eq!(handle_command(&mut bridge, &packet, &mut short), None);
     assert!(short.iter().all(|&b| b == 0xa5));
 
     let mut reply = [0xa5_u8; UPDATE_STATUS_REPLY_LEN + 2];
     assert_eq!(
-        encode_update_status(&mut reply, snapshot),
+        handle_command(&mut bridge, &packet, &mut reply),
+        Some(UPDATE_STATUS_REPLY_LEN)
+    );
+    assert_eq!(
+        &reply[..UPDATE_STATUS_REPLY_LEN],
+        &[CMD_UPDATE_STATUS, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+
+    let image = crate::support::fallback(4);
+    bridge
+        .update_arm_fallback(image, lcm_protocol::crc(image))
+        .unwrap();
+    let current_version = 0x1234_5678_u32;
+    let mut request = [0_u8; layout::REQUEST_LEN];
+    request[2..7].copy_from_slice(&layout::FRAME_PREFIX);
+    request[8] = 9;
+    request[9..13].copy_from_slice(&current_version.to_le_bytes());
+    assert!(vesc_protocol::seal_short_frame(&mut request));
+    let mut tx = [0_u8; MAX_TX_CHUNK];
+    let mut offset = 0;
+    let crate::state::TxAction::SendPage { generation, page } =
+        bridge.process_rx_until_action(&request, &mut offset, &mut tx)
+    else {
+        panic!("expected an armed update to serve the requested page");
+    };
+    bridge.record_update_sent(
+        generation,
+        page,
+        u16::try_from(layout::RESPONSE_LEN).unwrap(),
+    );
+    assert_eq!(
+        handle_command(&mut bridge, &packet, &mut reply),
         Some(UPDATE_STATUS_REPLY_LEN)
     );
     assert_eq!(
         &reply[..UPDATE_STATUS_REPLY_LEN],
         &[
             CMD_UPDATE_STATUS,
-            OtaState::Armed.id(),
-            17,
+            3,
+            1,
             9,
             0x78,
             0x56,
             0x34,
             0x12,
-            0x21,
-            0x43,
-            0x65,
-            0x87,
+            0,
+            0,
+            0,
+            0
         ]
     );
     assert_eq!(&reply[UPDATE_STATUS_REPLY_LEN..], &[0xa5, 0xa5]);
     assert_eq!(
         UpdateStatus::decode(&reply[..UPDATE_STATUS_REPLY_LEN]),
-        Ok(UpdateStatus {
-            state: OtaState::Armed,
-            pages_sent: 17,
-            req_page: 9,
-            req_version: 0x1234_5678,
-            confirm_version: 0x8765_4321,
-        })
-    );
-
-    let mut bridge = BridgeState::new();
-    let mut buf = [0xa5_u8; MAX_REPLY_LEN];
-    assert_eq!(
-        handle_command(&mut bridge, &[CMD_UPDATE_STATUS], &mut buf),
-        Some(UPDATE_STATUS_REPLY_LEN)
-    );
-    assert_eq!(
-        UpdateStatus::decode(&buf[..UPDATE_STATUS_REPLY_LEN]),
-        Ok(UpdateStatus {
-            state: OtaState::Idle,
-            pages_sent: 0,
-            req_page: 0xff,
-            req_version: 0,
-            confirm_version: 0,
-        })
+        Ok(bridge.update_snapshot())
     );
 }
 
@@ -571,7 +573,7 @@ fn qml_source_offsets_select_expected_ui_snapshot_bytes() {
     });
     let snapshot = UiSnapshot {
         update_phase: UiUpdatePhase::ExternalLoading,
-        update: UpdateSnapshot {
+        update: UpdateStatus {
             state: OtaState::Sending,
             pages_sent: 0x22,
             req_page: 0,
@@ -801,6 +803,64 @@ fn ui_file_upload_is_ordered_idempotent_and_reopened_partial_upload_is_reset() {
     let (current, current_len) = ui_poll(&mut state, ui_token(&reply));
     assert_eq!(current_len, UI_POLL_REPLY_LEN);
     assert_eq!(current[5], UiUpdatePhase::Idle.id());
+}
+
+#[test]
+fn final_upload_page_can_only_be_replayed_after_the_image_is_verified() {
+    let image = crate::support::valid_image(7, 0x5a);
+    let crc = lcm_protocol::crc(&image);
+    for (expected_crc, final_status, replay_status, final_phase) in [
+        (
+            crc,
+            UI_STATUS_OK,
+            UI_STATUS_DUPLICATE,
+            UiUpdatePhase::Waiting,
+        ),
+        (
+            crc ^ 1,
+            UI_STATUS_INVALID,
+            UI_STATUS_STATE,
+            UiUpdatePhase::Error,
+        ),
+    ] {
+        let mut state = BridgeState::new();
+        let mut reply = [0; MAX_REPLY_LEN];
+        command(&mut state, &[CMD_UI_SESSION, UI_OPEN], &mut reply);
+        let token = SessionToken::from_raw(ui_token(&reply));
+        let mut begin = [0; 6];
+        begin[..4].copy_from_slice(&7_u32.to_le_bytes());
+        begin[4..].copy_from_slice(&expected_crc.to_le_bytes());
+        assert_eq!(
+            intent(&mut state, token, 1, UI_BEGIN_IMAGE, &begin, &mut reply),
+            UI_STATUS_OK
+        );
+
+        let [lo, hi] = token.as_u16().to_le_bytes();
+        let mut packet = [0; 5 + PAGE_SIZE];
+        packet[..4].copy_from_slice(&[CMD_UI_SESSION, UI_PAGE, lo, hi]);
+        for (page, bytes) in image.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
+            let page = u8::try_from(page).unwrap();
+            packet[4] = page;
+            packet[5..].copy_from_slice(bytes);
+            assert_eq!(command(&mut state, &packet, &mut reply), UI_PREFIX_LEN + 1);
+            let expected = if page == layout::MANIFEST_PAGE_INDEX {
+                final_status
+            } else {
+                UI_STATUS_OK
+            };
+            assert_eq!(reply[2], expected);
+        }
+
+        let staged = state.update_snapshot();
+        // Model a lost final-page reply and a retry after the QML request timeout.
+        state.tick_ui(3_000);
+        assert_eq!(command(&mut state, &packet, &mut reply), UI_PREFIX_LEN + 1);
+        assert_eq!(reply[2], replay_status);
+        assert_eq!(state.update_snapshot(), staged);
+        let (poll, _) = ui_poll(&mut state, token.as_u16());
+        assert_eq!(poll[5], final_phase.id());
+        assert_eq!(poll[8], layout::APP_PAGES_U8);
+    }
 }
 
 #[test]

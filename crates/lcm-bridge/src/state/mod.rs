@@ -9,6 +9,7 @@ pub use crate::ui_session::{
     OpenResult, PageDecision, SessionError, SessionToken, SettingsIntent, SettingsIntentKind,
     SettingsRequest, UiSession, UiUpdatePhase,
 };
+use lcm_protocol::bridge::UpdateStatus;
 use lcm_protocol::settings::{self, SettingsAction, SettingsStatus};
 use lcm_protocol::update::Message as UpdateMessage;
 
@@ -88,30 +89,19 @@ pub enum TxAction {
     ReplyRefloatPoll,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UpdateSnapshot {
-    pub(crate) state: OtaState,
-    pub(crate) pages_sent: u8,
-    pub(crate) req_page: u8,
-    pub(crate) req_version: u32,
-    pub(crate) confirm_version: u32,
-}
-
-impl UpdateSnapshot {
-    fn for_ui_session(mut self, phase: UiUpdatePhase) -> Self {
-        if phase == UiUpdatePhase::Idle && matches!(self.state, OtaState::Done | OtaState::Error) {
-            self.state = OtaState::Idle;
-            self.pages_sent = 0;
-        }
-        self
+fn update_status_for_ui(mut status: UpdateStatus, phase: UiUpdatePhase) -> UpdateStatus {
+    if phase == UiUpdatePhase::Idle && matches!(status.state, OtaState::Done | OtaState::Error) {
+        status.state = OtaState::Idle;
+        status.pages_sent = 0;
     }
+    status
 }
 
 /// Compact state returned to the current QML UI session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiSnapshot<'a> {
     pub(crate) update_phase: UiUpdatePhase,
-    pub(crate) update: UpdateSnapshot,
+    pub(crate) update: UpdateStatus,
     pub(crate) target_version: u32,
     pub(crate) upload_page: u8,
     pub(crate) flags: UiSnapshotFlags,
@@ -362,7 +352,7 @@ impl BridgeState {
         self.update.reset();
     }
 
-    pub(crate) const fn update_snapshot(&self) -> UpdateSnapshot {
+    pub(crate) const fn update_snapshot(&self) -> UpdateStatus {
         self.update.snapshot()
     }
 
@@ -410,11 +400,10 @@ impl BridgeState {
         if !self.ui.touch(token) {
             return None;
         }
+        let update_phase = self.ui.update_phase();
         Some(UiSnapshot {
-            update_phase: self.ui.update_phase(),
-            update: self
-                .update_snapshot()
-                .for_ui_session(self.ui.update_phase()),
+            update_phase,
+            update: update_status_for_ui(self.update_snapshot(), update_phase),
             target_version: self.ui.target_version(),
             upload_page: self.ui.upload_page(),
             flags: UiSnapshotFlags::from_bits(
@@ -484,8 +473,7 @@ impl BridgeState {
             .then_some(())
             .ok_or(SessionError::StaleToken)?;
         let app = crate::embedded::EMBEDDED_APP.ok_or(SessionError::InvalidImage)?;
-        self.ui
-            .embedded_armed(token, app.version.get(), false, false)?;
+        self.ui.embedded_armed(token, app.version)?;
         if self.update.arm_fallback(app.bytes, app.crc16).is_err() {
             let _ = self.ui.reset_update(token);
             self.update.reset();

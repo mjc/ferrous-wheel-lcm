@@ -6,14 +6,11 @@ pub use ui::UiCommand;
 #[cfg(test)]
 use ui::encode_snapshot as encode_ui_snapshot;
 
-use lcm_protocol::bridge::UpdateStatus;
 use lcm_protocol::settings::SettingsAction;
 use vesc_protocol::{LeReader, wire_enum};
 use vescpkg_rs::UartError;
 
-use crate::state::{
-    BridgeState, HelloSnapshot, SettingsPollSnapshot, StatusSnapshot, UpdateSnapshot,
-};
+use crate::state::{BridgeState, HelloSnapshot, SettingsPollSnapshot, StatusSnapshot};
 #[cfg(test)]
 use crate::state::{SessionToken, SettingsIntent, SettingsIntentKind, UiSnapshot};
 pub use lcm_protocol::bridge::{
@@ -317,17 +314,6 @@ fn encode_status(reply: &mut [u8], status: &StatusSnapshot<'_>) -> Option<usize>
     Some(total_len)
 }
 
-fn encode_update_status(reply: &mut [u8], status: UpdateSnapshot) -> Option<usize> {
-    UpdateStatus {
-        state: status.state,
-        pages_sent: status.pages_sent,
-        req_page: status.req_page,
-        req_version: status.req_version,
-        confirm_version: status.confirm_version,
-    }
-    .encode_into(reply)
-}
-
 fn encode_embedded_info(reply: &mut [u8], version: Option<u32>) -> Option<usize> {
     let (dst, _) = reply.split_first_chunk_mut::<EMBEDDED_INFO_LEN>()?;
     let version_bytes = version.unwrap_or(0).to_le_bytes();
@@ -566,7 +552,7 @@ fn handle_update_command(
             };
             Some(encode_ack(ack, CMD_UPDATE_ARM, status))
         }
-        UpdateCommand::Status => encode_update_status(reply, state.update_snapshot()),
+        UpdateCommand::Status => state.update_snapshot().encode_into(reply),
         UpdateCommand::EnterOta => {
             let (ack, _) = reply.split_first_chunk_mut::<ACK_LEN>()?;
             if state.is_settings_in_flight() {
