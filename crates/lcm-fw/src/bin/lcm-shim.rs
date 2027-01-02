@@ -75,18 +75,32 @@ mod target {
         let mut max_len = BL_SIZE_U32;
         let mut magic = MAGIC_A;
         loop {
-            // SAFETY: `base` (`0x0800_0100` or `0x0800_0800`) is 128-byte aligned flash,
-            // so the first four `u32` words are aligned and always readable.
-            let ptr = core::ptr::without_provenance::<u32>(mmio::addr_to_usize(base));
+            // `base` (`0x0800_0100` or `0x0800_0800`) is 128-byte aligned flash outside
+            // the shim's own Rust allocations, so exposed-provenance volatile reads are valid.
+            let ptr = core::ptr::with_exposed_provenance::<u32>(mmio::addr_to_usize(base));
+            #[expect(
+                unsafe_code,
+                reason = "volatile read of aligned slot magic word outside shim allocations"
+            )]
+            // SAFETY: `base` is 4-byte aligned inside main flash (`FLASH_END` asserted above)
+            // and disjoint from `lcm-shim`.
+            let slot_magic = unsafe { ptr.read_volatile() };
             #[expect(
                 unsafe_code,
                 clippy::multiple_unsafe_ops_per_block,
-                reason = "read aligned 12-byte slot header in main flash"
+                reason = "volatile read of aligned slot body length halfword outside shim allocations"
             )]
-            // SAFETY: `base` is 128-byte aligned inside main flash (`FLASH_END` asserted above).
-            let (slot_magic, entry, w2) =
-                unsafe { (ptr.read(), ptr.add(1).read(), ptr.add(2).read()) };
-            let len = w2 & 0xffff;
+            // SAFETY: `base + 8` is 2-byte aligned inside main flash (`FLASH_END` asserted above)
+            // and disjoint from `lcm-shim`.
+            let len = u32::from(unsafe { ptr.cast::<u16>().add(4).read_volatile() });
+            #[expect(
+                unsafe_code,
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "volatile read of aligned slot entry word outside shim allocations"
+            )]
+            // SAFETY: `base + 4` is 4-byte aligned inside main flash (`FLASH_END` asserted above)
+            // and disjoint from `lcm-shim`.
+            let entry = unsafe { ptr.add(1).read_volatile() };
             // `entry` must be odd (Thumb) so `entry & !1 == entry - 1`, letting us
             // check `base + 16 <= entry - 1 <= base + len - 2` in one unsigned subtract.
             if slot_magic == magic
@@ -105,20 +119,22 @@ mod target {
                     #[expect(
                         unsafe_code,
                         clippy::multiple_unsafe_ops_per_block,
-                        reason = "read FNV-1a body bytes inside validated slot"
+                        reason = "volatile read of FNV-1a body bytes inside validated slot"
                     )]
-                    // SAFETY: `len <= max_len` lies strictly inside read-only main flash.
-                    let b = unsafe { bytes.add(mmio::addr_to_usize(i)).read() };
+                    // SAFETY: `len <= max_len` lies strictly inside read-only main flash
+                    // disjoint from `lcm-shim`.
+                    let b = unsafe { bytes.add(mmio::addr_to_usize(i)).read_volatile() };
                     hash = (hash ^ u32::from(b)).wrapping_mul(FNV1A_PRIME);
                     i += 1;
                 }
                 #[expect(
                     unsafe_code,
                     clippy::multiple_unsafe_ops_per_block,
-                    reason = "read expected FNV-1a word in main flash"
+                    reason = "volatile read of expected FNV-1a word in main flash"
                 )]
-                // SAFETY: `base + 12` lies inside the aligned 16-byte slot header in main flash.
-                let expected = unsafe { ptr.add(3).read() };
+                // SAFETY: `base + 12` lies inside the aligned 16-byte slot header in main flash
+                // disjoint from `lcm-shim`.
+                let expected = unsafe { ptr.add(3).read_volatile() };
                 if hash == expected {
                     #[expect(unsafe_code, reason = "jump to validated Stage-1 Thumb entry")]
                     // SAFETY: validated magic, length, odd Thumb `entry_pc`, and FNV-1a;

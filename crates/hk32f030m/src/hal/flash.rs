@@ -75,17 +75,23 @@ pub fn wrpr() -> u32 {
     unsafe { read(FLASH_WRPR_ADDR) }
 }
 
+/// Convert a validated physical main-flash address into a pointer with exposed
+/// provenance for flash memory outside the running image's Rust allocations.
+#[cfg(target_pointer_width = "32")]
+#[inline]
+#[must_use]
+const fn flash_ptr<T>(addr: u32) -> *const T {
+    core::ptr::with_exposed_provenance(super::mmio::addr_to_usize(addr))
+}
+
 /// Borrow a validated 128-byte main-flash page as `&[u8; PAGE_SIZE]`.
 #[cfg(target_pointer_width = "32")]
 #[inline]
 #[must_use]
 pub fn page_bytes(page: MainFlashPage) -> &'static [u8; PAGE_SIZE] {
     // SAFETY: `page` guarantees a 128-byte-aligned page inside contiguous main flash.
-    unsafe {
-        &*core::ptr::without_provenance::<[u8; PAGE_SIZE]>(super::mmio::addr_to_usize(
-            page.address(),
-        ))
-    }
+    // Callers only borrow flash regions disjoint from the running image's Rust allocations.
+    unsafe { &*flash_ptr::<[u8; PAGE_SIZE]>(page.address()) }
 }
 
 /// Borrow a compile-time bounds-checked main-flash region `[BASE, BASE + N)` as `&[u8; N]`.
@@ -108,7 +114,8 @@ pub fn main_flash<const BASE: u32, const N: usize>() -> &'static [u8; N] {
         );
     }
     // SAFETY: `BASE..BASE + N` is verified at compile time to lie inside main flash.
-    unsafe { &*core::ptr::without_provenance::<[u8; N]>(super::mmio::addr_to_usize(BASE)) }
+    // Callers only borrow flash regions disjoint from the running image's Rust allocations.
+    unsafe { &*flash_ptr::<[u8; N]>(BASE) }
 }
 
 /// Borrow a compile-time bounds- and alignment-checked main-flash page as `&FlashPage`.
@@ -134,7 +141,8 @@ pub fn main_flash_page<const BASE: u32>() -> &'static FlashPage {
         );
     }
     // SAFETY: `BASE..BASE + PAGE_SIZE` is 4-byte aligned and inside main flash.
-    unsafe { &*core::ptr::without_provenance::<FlashPage>(super::mmio::addr_to_usize(BASE)) }
+    // Callers only borrow flash regions disjoint from the running image's Rust allocations.
+    unsafe { &*flash_ptr::<FlashPage>(BASE) }
 }
 
 /// Copy `.ramcode` from ROM into executable SRAM (`SRAM_BASE`, 256 B max as asserted
