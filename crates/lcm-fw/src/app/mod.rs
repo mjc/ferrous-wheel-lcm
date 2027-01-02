@@ -443,7 +443,7 @@ impl App {
         if let Some(body) = payload {
             if !is_pixels && is_enter_ota(body) {
                 if self.telemetry.allows_enter_ota() {
-                    self.store.flush(platform);
+                    self.store.flush_all(platform);
                     return AppAction::EnterOta;
                 }
                 return self.apply_poll_result(kind, None, platform);
@@ -830,7 +830,7 @@ impl App {
         platform.set_buzzer(true);
         platform.delay_ms(chirp_ms);
         platform.set_buzzer(false);
-        self.store.flush(platform);
+        self.store.flush_all(platform);
         AppAction::Shutdown
     }
 

@@ -171,6 +171,21 @@ impl PrefsStore {
         false
     }
 
+    /// Retry immediately up to the remaining `MAX_WRITE_ATTEMPTS` budget before
+    /// shutdown or OTA reset, when the foreground loop will not run again.
+    ///
+    /// Each `write_eeprom` attempt pets the watchdog inside `eeprom::wait_ready`.
+    /// Returns `true` when clean or persisted, and `false` once retries are exhausted.
+    #[inline(never)]
+    pub(super) fn flush_all(&mut self, platform: &mut impl Platform) -> bool {
+        while self.save.pending() {
+            if self.flush_now(platform) {
+                return true;
+            }
+        }
+        !self.is_dirty()
+    }
+
     fn write_copies<P: Platform>(&mut self, platform: &mut P) -> Result<(), P::WriteError> {
         let mut raw = [0u8; PREFS_BYTES];
         self.prefs.encode_into(&mut raw);

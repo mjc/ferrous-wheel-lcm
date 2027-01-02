@@ -16,6 +16,107 @@ fn failed_eeprom_write_stops_retrying_after_bound() {
     assert!(p.storage.is_none());
 }
 
+fn prepare_parked_dirty_app(mock: &mut Mock, hue: u8) -> App {
+    let mut app = App::new(mock);
+    let parked = parked_frame();
+    let len = usize::from(parked[1]) + 5;
+    let kind = app.next_poll_request().kind();
+    assert_eq!(
+        app.observe_frame(kind, Some(&parked[..len]), mock),
+        AppAction::Continue
+    );
+    app.store.prefs.personal_color_hue = hue;
+    app.store.mark_dirty();
+    app
+}
+
+fn exit_via_action(app: &mut App, mock: &mut Mock, ota: bool) -> AppAction {
+    if ota {
+        let kind = app.next_poll_request().kind();
+        app.observe_frame(kind, Some(&lcm_protocol::update::ENTER_OTA_FRAME), mock)
+    } else {
+        app.shutdown_outputs(mock, 1)
+    }
+}
+
+#[test]
+fn shutdown_and_ota_retry_eeprom_flush_until_persisted_or_budget_exhausted() {
+    for (name, ota, expected_action) in [
+        ("shutdown", false, AppAction::Shutdown),
+        ("ota", true, AppAction::EnterOta),
+    ] {
+        // First write fails, retry succeeds and persists both mirrored slots.
+        let mut p = Mock {
+            fail_write: Some(1),
+            ..Mock::default()
+        };
+        let mut app = prepare_parked_dirty_app(&mut p, 77);
+        let expected_prefs = app.store.prefs;
+        assert_eq!(exit_via_action(&mut app, &mut p, ota), expected_action);
+        assert_eq!(p.writes, [64, 64, 0], "{name}: retry after first failure");
+        assert!(!app.store.is_dirty(), "{name}: store should be clean");
+        assert_eq!(
+            decode_slot(p.storage.as_ref(), 0),
+            Some(expected_prefs),
+            "{name}: primary slot must contain saved prefs"
+        );
+        assert_eq!(
+            decode_slot(p.storage.as_ref(), 64),
+            Some(expected_prefs),
+            "{name}: backup slot must contain saved prefs"
+        );
+        assert_eq!(PrefsStore::load(&mut p).prefs, expected_prefs);
+
+        // One foreground failure leaves two remaining attempts (never exceeds MAX_WRITE_ATTEMPTS).
+        let mut p_partial = Mock {
+            fail_eeprom_writes: true,
+            ..Mock::default()
+        };
+        let mut app_partial = prepare_parked_dirty_app(&mut p_partial, 88);
+        assert!(!app_partial.store.flush_now(&mut p_partial));
+        assert_eq!(p_partial.writes.len(), 1);
+        assert_eq!(
+            exit_via_action(&mut app_partial, &mut p_partial, ota),
+            expected_action
+        );
+        assert_eq!(
+            p_partial.writes.len(),
+            usize::from(MAX_WRITE_ATTEMPTS),
+            "{name}: must consume only remaining retry budget"
+        );
+        assert!(p_partial.storage.is_none());
+
+        // Exhausted retries return immediately without looping or extra writes.
+        let before = p_partial.writes.len();
+        assert_eq!(
+            exit_via_action(&mut app_partial, &mut p_partial, ota),
+            expected_action
+        );
+        assert_eq!(
+            p_partial.writes.len(),
+            before,
+            "{name}: exhausted store must not retry again"
+        );
+
+        // Permanent failure from scratch tries exactly MAX_WRITE_ATTEMPTS times and exits.
+        let mut p_fail = Mock {
+            fail_eeprom_writes: true,
+            ..Mock::default()
+        };
+        let mut app_fail = prepare_parked_dirty_app(&mut p_fail, 99);
+        assert_eq!(
+            exit_via_action(&mut app_fail, &mut p_fail, ota),
+            expected_action
+        );
+        assert_eq!(
+            p_fail.writes.len(),
+            usize::from(MAX_WRITE_ATTEMPTS),
+            "{name}: permanent failure must stop at MAX_WRITE_ATTEMPTS"
+        );
+        assert!(p_fail.storage.is_none());
+    }
+}
+
 #[test]
 fn corrupt_primary_eeprom_recovers_from_mirrored_backup_slot() {
     let mut saved = Preferences::defaults();
