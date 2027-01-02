@@ -68,10 +68,13 @@ fn expected_solid_red(intensity: u8) -> [[u8; 3]; BAR_PIXELS] {
 
 fn fault_frame(fault: u8) -> [u8; 24] {
     let mut payload = [0u8; 12];
-    payload[0] = 36;
-    payload[1] = 101;
-    payload[2] = 24;
-    payload[3] = lcm_core::RefloatState::FaultStartup.as_u8() & 0x0f;
+    payload[..3].copy_from_slice(&refloat_protocol::LCM_POLL_HEADER);
+    payload[3] = LcmFlags {
+        state: lcm_core::RefloatState::FaultStartup,
+        footpad: FootpadState::None,
+        handtest: false,
+    }
+    .encode();
     payload[4] = fault;
     let v = 600i16.to_be_bytes();
     payload[10] = v[0];
@@ -520,7 +523,7 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
     let mut app = App::new(&mut p);
     app.store.prefs = boot_test_prefs(Effect::Battery, Effect::Battery, Effect::Rainbow);
     let disabled = frame(&refloat_protocol::LCM_POLL_HEADER);
-    let disabled_len = usize::from(disabled[1]) + 5;
+    let disabled_len = usize::from(disabled[1]) + SHORT_FRAME_OVERHEAD;
     let kind = app.next_poll_request().kind();
     assert_eq!(
         app.observe_frame(kind, Some(&disabled[..disabled_len]), &mut p),
@@ -695,7 +698,7 @@ mod pixel_stream {
     }
 
     fn seal(body: &[u8]) -> Vec<u8> {
-        let mut out = std::vec![0; body.len()+5];
+        let mut out = std::vec![0; body.len() + SHORT_FRAME_OVERHEAD];
         out[2..2 + body.len()].copy_from_slice(body);
         assert!(seal_short_frame(&mut out));
         out

@@ -1,5 +1,5 @@
-/* Slot B bootloader updater (FWB2): isolate the 16-byte header on page 20
- * so erasing page 20 during cleanup never erases executing code. */
+/* Slot B bootloader updater (FWB2): isolate the 16-byte header on page 16
+ * so erasing page 16 during cleanup never erases executing code. */
 ENTRY(Reset)
 MEMORY {
     ROM (rx) : ORIGIN = image_base, LENGTH = image_size

@@ -636,40 +636,43 @@ proptest! {
             let action = match ev {
                 0 => {
                     let f = parked_frame();
-                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + SHORT_FRAME_OVERHEAD]), &mut p)
                 }
                 1 => {
                     let f = riding_frame(30);
-                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + SHORT_FRAME_OVERHEAD]), &mut p)
                 }
                 2 => {
                     let f = refloat_frame(lcm_core::RefloatState::Charging, FootpadState::None, 0, 600, None, &[]);
-                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + SHORT_FRAME_OVERHEAD]), &mut p)
                 }
                 3 => {
                     let f = refloat_frame(lcm_core::RefloatState::Disabled, FootpadState::None, 0, 600, None, &[]);
-                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + SHORT_FRAME_OVERHEAD]), &mut p)
                 }
                 4 => {
                     let f = refloat_frame(lcm_core::RefloatState::FaultStartup, FootpadState::Left, 0, 600, None, &[]);
-                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + SHORT_FRAME_OVERHEAD]), &mut p)
                 }
                 5 => {
                     let mut payload = [0u8; 12];
-                    payload[0] = 36;
-                    payload[1] = 101;
-                    payload[2] = 24;
-                    payload[3] = (lcm_core::RefloatState::FaultStartup.as_u8() & 0x0f) | 0x80;
+                    payload[..3].copy_from_slice(&refloat_protocol::LCM_POLL_HEADER);
+                    payload[3] = LcmFlags {
+                        state: lcm_core::RefloatState::FaultStartup,
+                        footpad: FootpadState::None,
+                        handtest: true,
+                    }
+                    .encode();
                     let v = 600i16.to_be_bytes();
                     payload[10] = v[0];
                     payload[11] = v[1];
                     let f = frame(&payload);
-                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + SHORT_FRAME_OVERHEAD]), &mut p)
                 }
                 6 => app.observe_frame(kind, None, &mut p),
                 7 => {
                     let f = frame(&[0xff, 0xaa]);
-                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + 5]), &mut p)
+                    app.observe_frame(kind, Some(&f[..usize::from(f[1]) + SHORT_FRAME_OVERHEAD]), &mut p)
                 }
                 8 => {
                     app.observe_adc(AdcState::default());
@@ -709,12 +712,13 @@ proptest! {
 
         for (pressed, state, pads, duty, handtest) in steps {
             let mut payload = [0u8; 12];
-            payload[0] = 36;
-            payload[1] = 101;
-            payload[2] = 24;
-            payload[3] = (state.as_u8() & 0x0f)
-                | ((pads.id() & 0x03) << 4)
-                | if handtest { 0x80 } else { 0 };
+            payload[..3].copy_from_slice(&refloat_protocol::LCM_POLL_HEADER);
+            payload[3] = LcmFlags {
+                state,
+                footpad: pads,
+                handtest,
+            }
+            .encode();
             payload[5] = u8::try_from(duty).unwrap();
             let v = 600i16.to_be_bytes();
             payload[10] = v[0];
@@ -915,7 +919,7 @@ fn cooperative_1khz_gates_ws2812_on_uart_idle_and_supports_button_menu() {
     let mut p = Mock::default();
     let mut app = App::new(&mut p);
     let parked = parked_frame();
-    let len = usize::from(parked[1]) + 5;
+    let len = usize::from(parked[1]) + SHORT_FRAME_OVERHEAD;
     let kind = app.next_poll_request().kind();
     assert_eq!(
         app.observe_frame(kind, Some(&parked[..len]), &mut p),
@@ -948,7 +952,7 @@ fn cooperative_1khz_refreshes_ws2812_at_250hz_and_paces_animation_phase() {
     let mut app = App::new(&mut p);
     app.store.prefs.animations = [lcm_core::anim::Effect::RainbowBar; 5];
     let parked = parked_frame();
-    let len = usize::from(parked[1]) + 5;
+    let len = usize::from(parked[1]) + SHORT_FRAME_OVERHEAD;
     let kind = app.next_poll_request().kind();
     assert_eq!(
         app.observe_frame(kind, Some(&parked[..len]), &mut p),

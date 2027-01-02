@@ -170,11 +170,13 @@ fn receive(request: Exchange, input: &[u8]) -> Option<Vec<u8>> {
 
 #[test]
 fn traffic_before_a_reply_does_not_end_the_poll() {
-    let refloat = frame(&[36, 101, 24, 11, 0, 2, 0, 0, 0, 0, 2, 102, 50, 50, 20]);
+    let [p0, p1, p2] = refloat_protocol::LCM_POLL_HEADER;
+    let refloat = frame(&[p0, p1, p2, 11, 0, 2, 0, 0, 0, 0, 2, 102, 50, 50, 20]);
     let refloat = &refloat[..20];
     let values = vesc_selective_frame(614, 780);
     let print = frame(&[vesc_protocol::comm::COMM_PRINT, b'x']);
-    let other_app = frame(&[36, 101, 25, 1]);
+    let [i0, i1, i2] = refloat_protocol::LCM_LIGHT_INFO_HEADER;
+    let other_app = frame(&[i0, i1, i2, 1]);
     let mut bad_crc = values;
     bad_crc[22] ^= 1;
     for (poll, expected, late) in [

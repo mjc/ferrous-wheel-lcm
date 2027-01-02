@@ -8,7 +8,7 @@ use hk32f030m::EepromRegion;
 use hk32f030m::hal::{
     clock::BootPeripherals, eeprom, iwdg::Watchdog, system, tim1::Pwm977Hz, time::MillisecondTick,
 };
-use lcm_core::Headlight;
+use lcm_core::{Headlight, anim::BAR_PIXELS};
 
 use crate::app::{App, AppAction, Exchange, Platform, PollKind};
 use crate::board::{
@@ -67,7 +67,7 @@ impl Platform for BoardPlatform {
         self.tick.wait_ms_at_least(ms);
     }
 
-    fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]) {
+    fn show_pixels(&mut self, pixels: &[[u8; 3]; BAR_PIXELS]) {
         show_pixels(pixels);
     }
 

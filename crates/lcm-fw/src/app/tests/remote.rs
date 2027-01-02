@@ -166,7 +166,7 @@ fn remote_settings_enforces_safety_gates_invalid_values_and_save_failure() {
 
     // 3. Locked (Disabled) Refloat rejects writes.
     let feed_telemetry = |app: &mut App, p: &mut Mock, raw: [u8; 24]| {
-        let len = usize::from(raw[1]) + 5;
+        let len = usize::from(raw[1]) + SHORT_FRAME_OVERHEAD;
         let kind = loop {
             let k = app.next_poll_request().kind();
             if k == PollKind::Telemetry {
@@ -330,7 +330,7 @@ fn arb_invalid_settings_op_val() -> impl Strategy<Value = (u8, u8)> {
 }
 
 fn feed_telemetry_frame(app: &mut App, p: &mut Mock, raw: [u8; 24]) {
-    let len = usize::from(raw[1]) + 5;
+    let len = usize::from(raw[1]) + SHORT_FRAME_OVERHEAD;
     let kind = loop {
         let k = app.next_poll_request().kind();
         if k == PollKind::Telemetry {
@@ -537,10 +537,13 @@ proptest! {
             }
             GateScenario::Fault => {
                 let mut payload = [0u8; 12];
-                payload[0] = 36;
-                payload[1] = 101;
-                payload[2] = 24;
-                payload[3] = lcm_core::RefloatState::FaultStartup.as_u8() & 0x0f;
+                payload[..3].copy_from_slice(&refloat_protocol::LCM_POLL_HEADER);
+                payload[3] = LcmFlags {
+                    state: lcm_core::RefloatState::FaultStartup,
+                    footpad: FootpadState::None,
+                    handtest: false,
+                }
+                .encode();
                 payload[4] = 3;
                 let v = 600i16.to_be_bytes();
                 payload[10] = v[0];

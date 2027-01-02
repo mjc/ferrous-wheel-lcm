@@ -1,7 +1,7 @@
 //! Mirrored preference records with 2-second debounced persistence.
 
 use hk32f030m::EepromRegion;
-use lcm_core::prefs::{PREFS_BYTES, Preferences};
+use lcm_core::prefs::{PREFS_BACKUP_OFFSET, PREFS_BYTES, Preferences};
 
 use super::Platform;
 
@@ -11,7 +11,7 @@ pub(super) const EEPROM_DEBOUNCE_20MS: u8 = 100;
 
 type Record = EepromRegion<PREFS_BYTES>;
 const PRIMARY: Record = Record::try_new(0).unwrap();
-const BACKUP: Record = Record::try_new(64).unwrap();
+const BACKUP: Record = Record::try_new(PREFS_BACKUP_OFFSET).unwrap();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SaveState(u8);

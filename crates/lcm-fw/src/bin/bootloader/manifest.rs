@@ -5,14 +5,10 @@ use hk32f030m::hal::{
     system,
 };
 use lcm_protocol::update::{
-    APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET_U32, APP_MARKER, BL_HEADER_LEN,
+    APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_ENTRY_PC, APP_MARKER, BL_HEADER_LEN_U32,
     BL_SLOT_B_MAGIC, ImageVersion, MANIFEST_FIELDS_LEN, manifest_version, validate_manifest_header,
 };
 use vesc_protocol::crc16_update;
-
-const APP_ENTRY_PC: u32 = APP_BASE + APP_CODE_OFFSET_U32 + 1;
-const BL_HEADER_LEN_U32: u32 = 16;
-const _: () = assert!(BL_HEADER_LEN == 16);
 
 pub(super) struct VerifiedEntry(u32);
 

@@ -36,7 +36,7 @@ use hk32f030m::hal::{
     usart::{RxPoll, Uart1Ready},
 };
 use hk32f030m::regs::{GPIOA_BASE, GPIOC_BASE, GPIOD_BASE, Pin};
-use lcm_core::{FootpadState, Headlight};
+use lcm_core::{FootpadState, Headlight, anim::BAR_PIXELS};
 use vesc_leds::hk32f030m::Bitbang;
 
 /// Zero-sized board output pin that refuses `PC5` at compile time.
@@ -211,7 +211,7 @@ pub const fn status_bar() -> Bitbang<Output<GPIOD_BASE, 4>> {
 }
 
 /// Bitbang 10 RGB pixels onto the `PD4` WS2812 status bar.
-pub fn show_pixels(pixels: &[[u8; 3]; 10]) {
+pub fn show_pixels(pixels: &[[u8; 3]; BAR_PIXELS]) {
     let Ok(()) = crate::status_bar::write(&mut status_bar(), pixels);
 }
 

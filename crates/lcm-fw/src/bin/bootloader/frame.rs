@@ -9,14 +9,12 @@ use lcm_protocol::update::{
     BodyPage, CONFIRM_LEN, DONE_PAGE_INDEX, FRAME_PREFIX, MANIFEST_PAGE_INDEX, REQUEST_LEN,
     REQUEST_PAYLOAD_LEN, RESPONSE_LEN,
 };
-use vesc_protocol::{SHORT_FRAME_OVERHEAD, crc16_update};
+use vesc_protocol::{SHORT_FRAME_END, SHORT_FRAME_OVERHEAD, SHORT_FRAME_START, crc16_update};
 
 const WIRE_OFFSET: usize = size_of::<u32>() - 1;
 const WIRE_END: usize = WIRE_OFFSET + RESPONSE_LEN;
 const DATA_OFFSET: usize = 2 + REQUEST_PAYLOAD_LEN;
 const RESPONSE_CRC_END: usize = RESPONSE_LEN - 1;
-const FRAME_START: u8 = 2;
-const FRAME_END: u8 = 3;
 
 const fn first_header_word(frame_len: usize) -> u32 {
     let payload_len = frame_len - SHORT_FRAME_OVERHEAD;
@@ -199,13 +197,13 @@ impl FrameBuffer {
         let request = &mut self.bytes[WIRE_OFFSET..WIRE_OFFSET + REQUEST_LEN];
         let (header, trailer) = request.split_at_mut(DATA_OFFSET);
         let wire = header.write_copy_of_slice(&[0; DATA_OFFSET]);
-        wire[0] = FRAME_START;
+        wire[0] = SHORT_FRAME_START;
         wire[1..5].copy_from_slice(&first_header_word(REQUEST_LEN).to_le_bytes());
         wire[5..9].copy_from_slice(&page.0.to_le_bytes());
         wire[9..].copy_from_slice(&version.to_le_bytes());
         let checksum = crc16_update(0, &wire[2..]);
         trailer[..2].write_copy_of_slice(&checksum.to_be_bytes());
-        trailer[2].write(FRAME_END);
+        trailer[2].write(SHORT_FRAME_END);
         // SAFETY: the fixed header, checksum and terminator initialize all 16 bytes.
         unsafe { request.assume_init_ref() }
     }
@@ -230,7 +228,7 @@ impl FrameBuffer {
                 RxPoll::Error => next = WIRE_OFFSET,
                 RxPoll::Byte(byte) => {
                     self.bytes[next].write(byte);
-                    if next != WIRE_OFFSET || byte == FRAME_START {
+                    if next != WIRE_OFFSET || byte == SHORT_FRAME_START {
                         next += 1;
                     }
                 }
@@ -251,7 +249,7 @@ impl FrameBuffer {
         };
         reply.page_header == page
             && reply.prefix == const { first_header_word(RESPONSE_LEN) }
-            && wire[RESPONSE_CRC_END] == FRAME_END
+            && wire[RESPONSE_CRC_END] == SHORT_FRAME_END
             && crc16_update(0, &wire[2..RESPONSE_CRC_END]) == 0
     }
 }

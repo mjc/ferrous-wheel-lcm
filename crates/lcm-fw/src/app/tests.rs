@@ -73,7 +73,7 @@ impl Platform for Mock {
             return Some(reply.len());
         }
         let frame = self.reply?;
-        let len = usize::from(frame[1]) + 5;
+        let len = usize::from(frame[1]) + SHORT_FRAME_OVERHEAD;
         rx[..len].copy_from_slice(&frame[..len]);
         Some(len)
     }

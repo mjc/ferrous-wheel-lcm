@@ -40,11 +40,13 @@ fn render_production_bar(
 
 fn handtest_frame(pads: FootpadState) -> [u8; 24] {
     let mut payload = [0u8; 12];
-    payload[0] = 36;
-    payload[1] = 101;
-    payload[2] = 24;
-    payload[3] =
-        (lcm_core::RefloatState::FaultStartup.as_u8() & 0x0f) | ((pads.id() & 0x03) << 4) | 0x80;
+    payload[..3].copy_from_slice(&refloat_protocol::LCM_POLL_HEADER);
+    payload[3] = LcmFlags {
+        state: lcm_core::RefloatState::FaultStartup,
+        footpad: pads,
+        handtest: true,
+    }
+    .encode();
     payload[4] = 3;
     payload[10..12].copy_from_slice(&600i16.to_be_bytes());
     frame(&payload)

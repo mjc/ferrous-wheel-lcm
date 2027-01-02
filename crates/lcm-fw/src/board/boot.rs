@@ -17,6 +17,7 @@ use hk32f030m::{
         Pin, PinMode, PortConfig, Pull,
     },
 };
+use lcm_core::anim::BAR_PIXELS;
 use lcm_protocol::update::{BL_BASE, BodyPage, BootSlot, SLOT_B_BASE, SlotBodyPage};
 use vesc_leds::Grb;
 
@@ -184,7 +185,7 @@ pub fn recovery_led(hardware: &PolledHardware, on: bool) {
     // Steady dim cyan-blue across the status bar.
     const RECOVERY: Grb = Grb::new(0, 16, 32);
     StatusLed::default().set_active(on);
-    status_bar().fill_grb_masked::<10>(
+    status_bar().fill_grb_masked::<BAR_PIXELS>(
         if on { RECOVERY } else { Grb::OFF },
         hardware.critical_section(),
     );

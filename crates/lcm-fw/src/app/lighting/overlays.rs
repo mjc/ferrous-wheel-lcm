@@ -9,7 +9,7 @@ use lcm_core::{
     prefs::AnimSlot,
 };
 
-use super::{Lighting, LightingInput, OverlayKind, Span, TOGGLE_FLASH_MS};
+use super::{BAR_LEN, Lighting, LightingInput, OverlayKind, Span, TOGGLE_FLASH_MS};
 use crate::{menu::SettingSlot, power::IdleMode};
 
 const SLOT_INTENSITY: u8 = 200;
@@ -53,7 +53,9 @@ impl Lighting {
     ) -> Option<Span> {
         let t = input.telemetry;
         match kind {
-            OverlayKind::ExtShutdown => Span::bar(10 - rem_by_10(input.phase >> 3), [255, 0, 0]),
+            OverlayKind::ExtShutdown => {
+                Span::bar(BAR_LEN - rem_by_10(input.phase >> 3), [255, 0, 0])
+            }
             OverlayKind::ShutdownFlash => Span::solid([255, 0, 0]),
             OverlayKind::Menu => {
                 let slot = input.active_slot?;
@@ -122,7 +124,10 @@ impl Lighting {
             OverlayKind::Fault => {
                 let code = t?.fault?;
                 let blink = (input.phase >> 5) & 1 == 0;
-                Span::bar(code.get().min(10), [if blink { 255 } else { 63 }, 0, 0])
+                Span::bar(
+                    code.get().min(BAR_LEN),
+                    [if blink { 255 } else { 63 }, 0, 0],
+                )
             }
         }
     }

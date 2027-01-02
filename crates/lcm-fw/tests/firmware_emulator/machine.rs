@@ -34,6 +34,7 @@ pub enum Pc5Policy {
 }
 
 pub const OFF_OBSERVATION_MS: u32 = 300;
+const RAMCODE_MAX_BYTES: u64 = widen_usize(hk32f030m::RAMCODE_MAX_LEN);
 
 type StreamProducer = fn(u32) -> Option<Vec<u8>>;
 
@@ -403,7 +404,7 @@ fn fail_hook(uc: &mut Unicorn<'_, EmuState<'_>>, msg: String) -> bool {
 fn gpio_port_for_addr(addr: u64) -> Option<u32> {
     let addr32 = u32::try_from(addr).ok()?;
     for port in [GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE] {
-        if (port..port + 0x400).contains(&addr32) {
+        if (port..port + (GPIOB_BASE - GPIOA_BASE)).contains(&addr32) {
             return Some(port);
         }
     }
@@ -614,13 +615,13 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         .expect("set Cortex-M0 model");
 
     for (start, size) in [
-        (ROM, 16_384u64),
+        (ROM, u64::from(FLASH_SIZE_U32)),
         (EEPROM, 4_096),
         (RAM, 4_096),
         (0x1fff_f000, 4_096),
-        (0x4000_3000, 4_096),
+        (u64::from(IWDG_BASE), 4_096),
         (0x4001_2000, 8_192),
-        (0x4002_1000, 8_192),
+        (u64::from(RCC_BASE), 8_192),
         (GPIO, 4_096),
         (0xe000_e000, 4_096),
     ] {
@@ -717,7 +718,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
     // Peripheral register read hook.
     cpu.add_mem_hook(
         HookType::MEM_READ,
-        0x4000_0000,
+        u64::from(PERIPH_START),
         0xe000_ffff,
         |uc, _mem_type, addr, _size, _value| {
             let pc_now = uc.reg_read(RegisterARM::PC).expect("read PC");
@@ -782,8 +783,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                                     // byte. Release earlier bytes in 1 ms groups at
                                     // 115200 baud, 8N1. The current byte is already in RDR.
                                     let remaining_bits = st.rx.len() as u32 * 10;
-                                    st.app_reply_delay_ms
-                                        .saturating_sub(remaining_bits * 1000 / 115_200)
+                                    st.app_reply_delay_ms.saturating_sub(
+                                        remaining_bits * 1000 / hk32f030m::UART_BAUD_RATE,
+                                    )
                                 } else {
                                     st.app_reply_delay_ms
                                 }
@@ -857,11 +859,12 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 let count = st.lckr_reads.entry(addr).or_insert(0);
                 *count += 1;
                 // STM32F0/HK32 hardware may return LCKK=0 on read 1 and LCKK=1 on read 2.
-                let locked = *count >= 2 && seq == [0x0001_00ff, 0x0000_00ff, 0x0001_00ff];
+                let lck_key = GPIO_LCKR_LOCK_KEY | GPIO_LCKR_ALL_PINS;
+                let locked = *count >= 2 && seq == [lck_key, GPIO_LCKR_ALL_PINS, lck_key];
                 if locked && let Some(port) = gpio_port_for_addr(addr) {
                     st.locked_ports.insert(port, true);
                 }
-                put_u32(uc, addr, if locked { 0x0001_00ff } else { 0 });
+                put_u32(uc, addr, if locked { lck_key } else { 0 });
             }
             true
         },
@@ -1262,7 +1265,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         st.app_min_sp = st.app_min_sp.min(sp_now);
                     } else {
                         st.bootloader_min_sp = st.bootloader_min_sp.min(sp_now);
-                        if addr < RAM + 256 && sp_now >= RAM + 256 {
+                        if addr < RAM + RAMCODE_MAX_BYTES && sp_now >= RAM + RAMCODE_MAX_BYTES {
                             st.ramcode_max_offset =
                                 st.ramcode_max_offset.max(addr + size as u64 - RAM);
                         }
@@ -1564,7 +1567,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                                     format!("unexpected flash erase when disallowed: {dest:#x}"),
                                 );
                             }
-                            if !(RAM..RAM + 256).contains(&pc_now) {
+                            if !(RAM..RAM + RAMCODE_MAX_BYTES).contains(&pc_now) {
                                 return fail_hook(
                                     uc,
                                     format!("flash erase not executing from .ramcode: pc={pc_now:#x}"),
@@ -1625,7 +1628,10 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                             if !(EEPROM_START..EEPROM_END).contains(&dest) {
                                 return fail_hook(
                                     uc,
-                                    format!("EEPROM erase outside 448 B EEPROM: {dest:#x}"),
+                                    format!(
+                                        "EEPROM erase outside {} B EEPROM: {dest:#x}",
+                                        hk32f030m::EEPROM_SIZE
+                                    ),
                                 );
                             }
                             uc.mem_write(u64::from(dest), &[0xff])
@@ -1652,7 +1658,10 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                 if !(u64::from(EEPROM_START)..u64::from(EEPROM_END)).contains(&addr) {
                     return fail_hook(
                         uc,
-                        format!("EEPROM write outside 448 B region: {addr:#x}"),
+                        format!(
+                            "EEPROM write outside {} B region: {addr:#x}",
+                            hk32f030m::EEPROM_SIZE
+                        ),
                     );
                 }
                 if !st.flash_unlocked || (st.flash_ecr & flash::ECR_EEPROM_BPG == 0) || size != 1 {
@@ -1714,7 +1723,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         format!("flash write hit write-protected page: {addr:#x} (WRPR={wrpr:#x})"),
                     );
                 }
-                if !(RAM..RAM + 256).contains(&pc_now) {
+                if !(RAM..RAM + RAMCODE_MAX_BYTES).contains(&pc_now) {
                     return fail_hook(
                         uc,
                         format!("flash write not executing from .ramcode: pc={pc_now:#x}"),
@@ -1829,8 +1838,10 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                     }
                     if frame[8] == DONE_PAGE_INDEX {
                         assert_eq!(frame.len(), CONFIRM_LEN);
-                        let event = decode_request_payload(&frame[2..13])
-                            .expect("valid bootloader confirm frame");
+                        let event = decode_request_payload(
+                            &frame[2..2 + lcm_protocol::update::REQUEST_PAYLOAD_LEN],
+                        )
+                        .expect("valid bootloader confirm frame");
                         let Message::Confirm { version } = event else {
                             return fail_hook(uc, "expected bootloader CONFIRM event".to_owned());
                         };
@@ -1917,7 +1928,8 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                         st.trace.imu.push(st.sim_ms);
                         if probe.imu_ms.is_some() && !(probe.drop_fourth && st.trace.imu.len() == 4) {
                             let mut payload = [0u8; 11];
-                            payload[..3].copy_from_slice(&[65, 0, 3]);
+                            payload[..3]
+                                .copy_from_slice(&vesc_protocol::telemetry::IMU_ROLL_PITCH_REQUEST);
                             let roll = if probe.level_after_ms.is_some_and(|ms| st.sim_ms >= ms) {
                                 0.0
                             } else if st.sim_ms % 800 < 400 { 0.2_f32 } else { -0.2 };
@@ -2136,13 +2148,13 @@ pub fn assert_app_running_cleanly(res: &EmuResult) {
         "app did not emit IMU/VESC telemetry frame"
     );
     assert!(
-        res.ramcode_bytes + res.bootloader_stack_bytes <= SRAM_BYTES - 256,
+        res.ramcode_bytes + res.bootloader_stack_bytes <= SRAM_BYTES - RAMCODE_MAX_BYTES,
         "bootloader RAM (.ramcode {} B + stack {} B) left insufficient margin in {SRAM_BYTES} B SRAM",
         res.ramcode_bytes,
         res.bootloader_stack_bytes
     );
     assert!(
-        res.app_stack_bytes <= SRAM_BYTES - 256,
+        res.app_stack_bytes <= SRAM_BYTES - RAMCODE_MAX_BYTES,
         "app peak stack {} B left insufficient margin in {SRAM_BYTES} B SRAM",
         res.app_stack_bytes
     );

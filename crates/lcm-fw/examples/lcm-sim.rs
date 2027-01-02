@@ -32,7 +32,7 @@ fn main() -> std::process::ExitCode {
 mod sim {
     use core::fmt::Write as _;
     use hk32f030m::EepromRegion;
-    use lcm_core::{Headlight, HeadlightDrive, MAX_FRAME, RefloatState};
+    use lcm_core::{Headlight, HeadlightDrive, MAX_FRAME, RefloatState, anim::BAR_PIXELS};
     use lcm_fw::app::{App, AppAction, Platform};
     use refloat_protocol::{
         Decivolts, FootpadState, LCM_POLL_HEADER, LcmBrightness, LcmExtension, LcmFlags,
@@ -50,7 +50,6 @@ mod sim {
     const DEFAULT_BATTERY_PCT: u8 = 80;
     const DEFAULT_BRIGHTNESS: [u8; 3] = [85, 25, 100];
     const DEFAULT_DEMO_DELAY_MS: u64 = 80;
-    const PIXEL_COUNT: usize = 10;
     // One tick to debounce the press, 31 parked samples, and up to five slow
     // polls, which land on every eighth tick.
     const SHUTDOWN_HOLD_TICKS: usize = 37;
@@ -341,7 +340,7 @@ Commands:
         elapsed_ms: u64,
         pub pets: usize,
         pub headlight: Headlight,
-        pub pixels: [[u8; 3]; PIXEL_COUNT],
+        pub pixels: [[u8; 3]; BAR_PIXELS],
         pub last_link_note: Option<&'static str>,
     }
 
@@ -355,7 +354,7 @@ Commands:
                 elapsed_ms: 0,
                 pets: 0,
                 headlight: Headlight::OFF,
-                pixels: [[0; 3]; PIXEL_COUNT],
+                pixels: [[0; 3]; BAR_PIXELS],
                 last_link_note: None,
             }
         }
@@ -436,7 +435,7 @@ Commands:
             self.headlight = level;
         }
 
-        fn show_pixels(&mut self, pixels: &[[u8; 3]; PIXEL_COUNT]) {
+        fn show_pixels(&mut self, pixels: &[[u8; 3]; BAR_PIXELS]) {
             self.pixels = *pixels;
         }
     }
@@ -445,7 +444,7 @@ Commands:
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct FrameSnapshot {
         pub tick: usize,
-        pub pixels: [[u8; 3]; PIXEL_COUNT],
+        pub pixels: [[u8; 3]; BAR_PIXELS],
         pub headlight: Headlight,
         pub status_led_on: bool,
         pub buzzer_on: bool,
@@ -1263,7 +1262,7 @@ mod tests {
         CliConfig, FrameSnapshot, RefloatSpec, SimBoard, SimCommand, SimMode, Simulator, VescSpec,
         battery_sweep_points, format_frame, parse_args, parse_command, run_demo, run_interactive,
     };
-    use lcm_core::{Headlight, Link, Motion, Percent, Reply, Telemetry};
+    use lcm_core::{Headlight, Link, Motion, Percent, Reply, Telemetry, anim::BAR_PIXELS};
     use lcm_fw::app::AppAction;
     use std::io::Cursor;
 
@@ -1365,7 +1364,7 @@ mod tests {
 
     #[test]
     fn frame_formatter_emits_truecolor_or_plain_ascii() {
-        let mut pixels = [[0u8; 3]; 10];
+        let mut pixels = [[0u8; 3]; BAR_PIXELS];
         pixels[0] = [255, 0, 0];
         pixels[5] = [0, 32, 24];
         let snap = FrameSnapshot {
@@ -1511,7 +1510,7 @@ mod tests {
                     .lines()
                     .rfind(|line| line.contains(&label))
                     .expect("sweep step");
-                let lit = 10 - line.matches("[0,0,0]").count();
+                let lit = BAR_PIXELS - line.matches("[0,0,0]").count();
                 assert_eq!(lit, usize::from(pct.div_ceil(10)), "{name}: {line}");
             }
             assert!(

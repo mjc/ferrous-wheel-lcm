@@ -327,7 +327,7 @@ mod tests {
         }
     }
 
-    static REQ_FRAME: [u8; 6] = [0x02, 0x01, 0x04, 0x40, 0x84, 0x03];
+    static REQ_FRAME: [u8; 6] = vesc_protocol::telemetry::VALUES_REQUEST_FRAME;
 
     fn make_reply(payload: &[u8]) -> Vec<u8> {
         let mut frame = std::vec![0u8; payload.len() + vesc_protocol::SHORT_FRAME_OVERHEAD];

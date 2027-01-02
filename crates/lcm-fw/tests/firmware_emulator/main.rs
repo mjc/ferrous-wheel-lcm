@@ -22,13 +22,15 @@ use std::{
 };
 
 use hk32f030m::memory::{
-    EEPROM_END, EEPROM_START, FLASH_BASE, FLASH_SIZE, INITIAL_MSP, PAGE_SIZE, SRAM_BASE,
+    EEPROM_END, EEPROM_START, FLASH_BASE, FLASH_SIZE, FLASH_SIZE_U32, INITIAL_MSP, OPT_BYTES_BASE,
+    OPT_BYTES_WORD_END, PAGE_SIZE, PERIPH_START, SRAM_BASE,
 };
 use hk32f030m::regs::{
     ADC1_BASE, FLASH_CR_FORBIDDEN_MASK, FLASH_CTRL_BASE, FLASH_CTRL_END, FLASH_OPTKEYR, GPIO_AFRH,
-    GPIO_AFRL, GPIO_BASE, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR, GPIO_MODER, GPIO_ODR,
-    GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, HK32_SWD_MODER_AF, IWDG_BASE, IWDG_KEY_RELOAD,
-    IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_SR_ADDR, RCC_BASE, RCC_END, SWD_MODER_AF, TIM1_BASE,
+    GPIO_AFRL, GPIO_BASE, GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_LCKR, GPIO_LCKR_ALL_PINS,
+    GPIO_LCKR_LOCK_KEY, GPIO_MODER, GPIO_ODR, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR,
+    HK32_SWD_MODER_AF, IWDG_BASE, IWDG_KEY_RELOAD, IWDG_KEY_START, IWDG_KEY_UNLOCK, IWDG_SR_ADDR,
+    Pin, RCC_BASE, RCC_END, SCB_AIRCR_SYSRESETREQ, SWD_MODER_AF, SYST_CSR, SYST_RVR, TIM1_BASE,
     USART1_BASE,
 };
 
@@ -43,7 +45,8 @@ use lcm_protocol::ImageVersion;
 use lcm_protocol::update::{
     APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_SLOT_SIZE, APP_WRITABLE_MASK, BL_BASE, BL_SIZE,
     BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC, BOOTLOADER_SIZE, CONFIRM_LEN, DONE_PAGE_INDEX,
-    ENTER_OTA_FRAME, FRAME_PREFIX, MANIFEST_ENTRY_PC_OFFSET, MANIFEST_PAGE_INDEX, REQUEST_LEN,
+    ENTER_OTA_FRAME, FRAME_PREFIX, LEGACY_APP_BODY_SIZE, LEGACY_APP_SLOT_SIZE,
+    LEGACY_BOOTLOADER_SIZE, MANIFEST_ENTRY_PC_OFFSET, MANIFEST_PAGE_INDEX, REQUEST_LEN,
     RESPONSE_LEN, SHIM_SIZE, SLOT_B_BASE, seal_bl_image, verify_bl_slot,
 };
 
@@ -65,12 +68,31 @@ const HALFWORDS_PER_PAGE: usize = PAGE_SIZE / 2;
 /// Fill byte for the legacy manifest page (physical page 127) in migrator fixtures.
 const LEGACY_MANIFEST_FILL: u8 = 0x5a;
 
+const fn widen_u32(value: u32) -> u64 {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
+const fn widen_usize(value: usize) -> u64 {
+    const {
+        assert!(std::mem::size_of::<usize>() <= std::mem::size_of::<u64>());
+    }
+    let src = value.to_le_bytes();
+    let mut dst = [0u8; 8];
+    let mut i = 0;
+    while i < src.len() {
+        dst[i] = src[i];
+        i += 1;
+    }
+    u64::from_le_bytes(dst)
+}
+
 const ROM: u64 = FLASH_BASE as u64;
 const APP_ROM: u64 = APP_BASE as u64;
 const EEPROM: u64 = EEPROM_START as u64;
 const EEPROM_BYTES: usize = hk32f030m::EEPROM_SIZE;
 const RAM: u64 = SRAM_BASE as u64;
-const SRAM_BYTES: u64 = 2_048;
+const SRAM_BYTES: u64 = widen_u32(hk32f030m::SRAM_END - hk32f030m::SRAM_BASE);
 const IWDG: u64 = IWDG_BASE as u64;
 const ADC1: u64 = ADC1_BASE as u64;
 const TIM1: u64 = TIM1_BASE as u64;
@@ -81,21 +103,20 @@ const RCC_APB2ENR: u64 = (RCC_BASE + rcc::APB2ENR) as u64;
 const RCC_CSR: u64 = (RCC_BASE + rcc::CSR) as u64;
 const FLASH: u64 = FLASH_CTRL_BASE as u64;
 const GPIO: u64 = GPIO_BASE as u64;
-const TICK: u64 = 0xe000_e010;
-const TICK_RVR: u64 = 0xe000_e014;
-const SCB_AIRCR: u64 = 0xe000_ed0c;
-const SCB_AIRCR_SYSRESETREQ: u32 = 0x05fa_0004;
-const OPT_BYTES_START: u64 = 0x1fff_f800;
-const OPT_BYTES_END: u64 = 0x1fff_f818;
+const TICK: u64 = widen_u32(SYST_CSR);
+const TICK_RVR: u64 = widen_u32(SYST_RVR);
+const SCB_AIRCR: u64 = widen_u32(hk32f030m::regs::SCB_AIRCR);
+const OPT_BYTES_START: u64 = widen_u32(OPT_BYTES_BASE);
+const OPT_BYTES_END: u64 = widen_u32(OPT_BYTES_WORD_END);
 /// Active-low `FLASH_WRPR` protecting bootloader pages while keeping app slot pages writable.
 const BOOTLOADER_WRPR_PROTECTED: u32 = APP_WRITABLE_MASK;
 const IWDG_SIM_RELOAD_TICKS: u32 = 3_000;
-const PA1_BIT: u32 = 1 << 1;
-const PA2_BIT: u32 = 1 << 2;
-const PC5_BIT: u32 = 1 << 5;
-const PC6_BIT: u32 = 1 << 6;
-const PC7_BIT: u32 = 1 << 7;
-const PD4_BIT: u32 = 1 << 4;
+const PA1_BIT: u32 = Pin::<GPIOA_BASE, 1>::new().bit();
+const PA2_BIT: u32 = Pin::<GPIOA_BASE, 2>::new().bit();
+const PC5_BIT: u32 = Pin::<GPIOC_BASE, 5>::new().bit();
+const PC6_BIT: u32 = Pin::<GPIOC_BASE, 6>::new().bit();
+const PC7_BIT: u32 = Pin::<GPIOC_BASE, 7>::new().bit();
+const PD4_BIT: u32 = Pin::<GPIOD_BASE, 4>::new().bit();
 const HEADLIGHT_DIR_MASK: u32 = PC6_BIT | PC7_BIT;
 
 fn target_root() -> PathBuf {
@@ -194,13 +215,13 @@ fn compile_one(
     bin
 }
 
-fn legacy_migrator_slot() -> &'static [u8; 13_824] {
+fn legacy_migrator_slot() -> &'static [u8; LEGACY_APP_SLOT_SIZE] {
     // Parallel migration tests share one ELF and its objcopy output.
-    static SLOT: OnceLock<[u8; 13_824]> = OnceLock::new();
+    static SLOT: OnceLock<[u8; LEGACY_APP_SLOT_SIZE]> = OnceLock::new();
     SLOT.get_or_init(|| build_migrator_legacy_slot(build_firmware()))
 }
 
-fn build_migrator_legacy_slot(bins: &FirmwareBinaries) -> [u8; 13_824] {
+fn build_migrator_legacy_slot(bins: &FirmwareBinaries) -> [u8; LEGACY_APP_SLOT_SIZE] {
     let root = target_root();
     let cache =
         target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref()).join("lcm-shim-emu-cache");
@@ -244,14 +265,14 @@ fn build_migrator_legacy_slot(bins: &FirmwareBinaries) -> [u8; 13_824] {
     assert!(status.success(), "objcopy failed for lcm-shim-migrator");
     let raw = fs::read(&bin).expect("read migrator bin");
     assert!(
-        raw.len() <= 13_696,
-        "migrator ({} B) exceeds legacy 13,696 B body",
+        raw.len() <= LEGACY_APP_BODY_SIZE,
+        "migrator ({} B) exceeds legacy {LEGACY_APP_BODY_SIZE} B body",
         raw.len()
     );
-    let mut slot = [0xffu8; 13_824];
+    let mut slot = [0xffu8; LEGACY_APP_SLOT_SIZE];
     slot[..raw.len()].copy_from_slice(&raw);
     // Stand in for the legacy manifest so tests can tell an erased page from an untouched one.
-    slot[13_824 - PAGE_SIZE..].fill(LEGACY_MANIFEST_FILL);
+    slot[LEGACY_APP_SLOT_SIZE - PAGE_SIZE..].fill(LEGACY_MANIFEST_FILL);
     slot
 }
 

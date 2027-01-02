@@ -1051,7 +1051,7 @@ fn unicorn_protected_bootloader_update_safety() {
         "updater manifest entry must differ from the fixed app Reset entry"
     );
 
-    for wrpr in [0xffff_fff0, 0xffff_fffd] {
+    for wrpr in [APP_WRITABLE_MASK, 0xffff_fffd] {
         let flash = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
         let mut cfg = EmuConfig::cold_boot();
         cfg.wrpr = wrpr;
@@ -1077,7 +1077,7 @@ fn unicorn_protected_bootloader_update_safety() {
     seal_bl_image(&mut old_bl, BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).unwrap();
     let mut old_slot = [0xff; BL_SIZE];
     old_slot[..old_bl.len()].copy_from_slice(&old_bl);
-    for wrpr in [0xffff_fff0, 0xffff_fffd] {
+    for wrpr in [APP_WRITABLE_MASK, 0xffff_fffd] {
         let flash = build_flash_image(&bins.shim, &old_slot, &updater);
         let mut cfg = EmuConfig::cold_boot();
         cfg.wrpr = wrpr;
@@ -1108,7 +1108,7 @@ fn unicorn_protected_bootloader_update_safety() {
     let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &safe_app).unwrap();
     let flash = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
     let mut cfg = EmuConfig::cold_boot();
-    cfg.wrpr = 0xffff_fff0;
+    cfg.wrpr = APP_WRITABLE_MASK;
     cfg.reset_csr = rcc::CSR_IWDGRSTF;
     cfg.allow_flash_writes = true;
     cfg.allow_slot_b_standalone = true;
@@ -1161,18 +1161,16 @@ fn slot_b_manifest_erase_failure_retires_updater_only_when_slot_a_is_current() {
 
 #[test]
 fn unicorn_legacy_shim_migrator_end_to_end() {
-    const LEGACY_BL_SIZE: usize = 2_560;
-    const LEGACY_APP_SLOT_SIZE: usize = 13_824;
-
     let bins = build_firmware();
     let migrator_slot = legacy_migrator_slot();
     let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package app");
 
     // Simulate legacy PVSTG003 bootloader handoff: fake pages 0..20, locked GPIOA..D,
     // PA2 output HIGH, IWDG armed, WRPR unprotected, starting straight at migrator Reset
-    // linked at legacy `0x0800_0A00` (`LEGACY_BL_SIZE = 2,560`).
+    // linked at legacy `0x0800_0A00` (`LEGACY_BOOTLOADER_SIZE = 2,560`).
     let mut flash = [0xa5u8; FLASH_SIZE];
-    flash[LEGACY_BL_SIZE..LEGACY_BL_SIZE + LEGACY_APP_SLOT_SIZE].copy_from_slice(migrator_slot);
+    flash[LEGACY_BOOTLOADER_SIZE..LEGACY_BOOTLOADER_SIZE + LEGACY_APP_SLOT_SIZE]
+        .copy_from_slice(migrator_slot);
     let mig_reset = u32::from_le_bytes(migrator_slot[4..8].try_into().unwrap());
     flash[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
     flash[4..8].copy_from_slice(&mig_reset.to_le_bytes());
@@ -1317,13 +1315,12 @@ fn slot_b_exhausted_retry_parks_until_fresh_press() {
 
 #[test]
 fn unicorn_legacy_shim_migrator_stops_after_retries_when_page_never_verifies() {
-    const LEGACY_BL_SIZE: usize = 2_560;
-    const LEGACY_APP_SLOT_SIZE: usize = 13_824;
     const FAILED_PAGE: u8 = 2;
 
     let migrator_slot = legacy_migrator_slot();
     let mut flash = [0xa5u8; FLASH_SIZE];
-    flash[LEGACY_BL_SIZE..LEGACY_BL_SIZE + LEGACY_APP_SLOT_SIZE].copy_from_slice(migrator_slot);
+    flash[LEGACY_BOOTLOADER_SIZE..LEGACY_BOOTLOADER_SIZE + LEGACY_APP_SLOT_SIZE]
+        .copy_from_slice(migrator_slot);
     let mig_reset = u32::from_le_bytes(migrator_slot[4..8].try_into().unwrap());
     flash[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
     flash[4..8].copy_from_slice(&mig_reset.to_le_bytes());
@@ -1686,8 +1683,8 @@ fn bootloader_packed_register_table_leaves_swd_configuration_intact() {
     let res = run_unicorn(&flash, cfg);
 
     assert_app_running_cleanly(&res);
-    assert_eq!(res.boot_rcc_ahbenr, 0x001e_0000);
-    assert_eq!(res.boot_rcc_apb2enr, 0x0000_4000);
+    assert_eq!(res.boot_rcc_ahbenr, rcc::AHBENR_GPIOA_TO_D);
+    assert_eq!(res.boot_rcc_apb2enr, rcc::APB2ENR_USART1);
     assert_eq!(
         res.boot_gpio_config,
         std::collections::HashMap::from([

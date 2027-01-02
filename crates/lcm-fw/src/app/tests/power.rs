@@ -2,10 +2,13 @@ use super::*;
 
 fn motor_fault_frame(code: u8) -> [u8; 24] {
     let mut payload = [0u8; 12];
-    payload[0] = 36;
-    payload[1] = 101;
-    payload[2] = 24;
-    payload[3] = lcm_core::RefloatState::FaultStartup.as_u8() & 0x0f;
+    payload[..3].copy_from_slice(&refloat_protocol::LCM_POLL_HEADER);
+    payload[3] = LcmFlags {
+        state: lcm_core::RefloatState::FaultStartup,
+        footpad: FootpadState::None,
+        handtest: false,
+    }
+    .encode();
     payload[4] = code;
     payload[10..12].copy_from_slice(&600i16.to_be_bytes());
     frame(&payload)
@@ -27,7 +30,11 @@ fn observe_telemetry(app: &mut App, p: &mut Mock, frame: &[u8; 24]) -> AppAction
             break kind;
         }
     };
-    app.observe_frame(kind, Some(&frame[..usize::from(frame[1]) + 5]), p)
+    app.observe_frame(
+        kind,
+        Some(&frame[..usize::from(frame[1]) + SHORT_FRAME_OVERHEAD]),
+        p,
+    )
 }
 
 #[test]
@@ -176,7 +183,12 @@ fn shutdown_warning_tone_fires_once_per_period_under_tick_1ms() {
     let period_ms = usize::from(super::SHUTDOWN_WARN_PERIOD_MS);
     let sample_ms = period_ms * 2;
     let parked = parked_frame();
-    let ext_shutdown = frame(&[vesc_protocol::comm::COMM_CUSTOM_APP_DATA, 202, 0, 1]);
+    let ext_shutdown = frame(&[
+        vesc_protocol::comm::COMM_CUSTOM_APP_DATA,
+        lcm_core::LCM_COMMAND_ID,
+        0,
+        1,
+    ]);
 
     for (name, use_external) in [("idle_shutdown", false), ("external_shutdown", true)] {
         let mut p = Mock::default();
@@ -200,8 +212,8 @@ fn shutdown_warning_tone_fires_once_per_period_under_tick_1ms() {
             assert_eq!(
                 app.observe_frame(
                     kind,
-                    Some(&ext_shutdown[..usize::from(ext_shutdown[1]) + 5]),
-                    &mut p
+                    Some(&ext_shutdown[..usize::from(ext_shutdown[1]) + SHORT_FRAME_OVERHEAD]),
+                    &mut p,
                 ),
                 AppAction::Continue
             );
@@ -970,7 +982,7 @@ fn production_allows_manual_shutdown_when_no_refloat_or_vesc_responds() {
 #[test]
 fn production_allows_manual_shutdown_on_stationary_vesc_fallback_and_blocks_motion() {
     let disabled = frame(&refloat_protocol::LCM_POLL_HEADER);
-    let disabled_len = usize::from(disabled[1]) + 5;
+    let disabled_len = usize::from(disabled[1]) + SHORT_FRAME_OVERHEAD;
     let mut p = WideMock {
         reply: Some(disabled[..disabled_len].to_vec()),
         ..WideMock::default()
@@ -1032,7 +1044,7 @@ fn production_allows_manual_shutdown_on_stationary_vesc_fallback_and_blocks_moti
 #[test]
 fn missing_telemetry_after_riding_still_blocks_manual_shutdown_until_stationary() {
     let riding = riding_frame(30);
-    let riding_len = usize::from(riding[1]) + 5;
+    let riding_len = usize::from(riding[1]) + SHORT_FRAME_OVERHEAD;
     let mut p = WideMock {
         reply: Some(riding[..riding_len].to_vec()),
         ..WideMock::default()
@@ -1118,19 +1130,19 @@ proptest! {
             p.reply = match pf {
                 PowerFrame::Parked => {
                     let f = parked_frame();
-                    Some(f[..usize::from(f[1]) + 5].to_vec())
+                    Some(f[..usize::from(f[1]) + SHORT_FRAME_OVERHEAD].to_vec())
                 }
                 PowerFrame::Riding(d) => {
                     let f = riding_frame(d);
-                    Some(f[..usize::from(f[1]) + 5].to_vec())
+                    Some(f[..usize::from(f[1]) + SHORT_FRAME_OVERHEAD].to_vec())
                 }
                 PowerFrame::Charging => {
                     let f = refloat_frame(lcm_core::RefloatState::Charging, FootpadState::None, 0, 600, None, &[]);
-                    Some(f[..usize::from(f[1]) + 5].to_vec())
+                    Some(f[..usize::from(f[1]) + SHORT_FRAME_OVERHEAD].to_vec())
                 }
                 PowerFrame::Pads(pads) => {
                     let f = refloat_frame(lcm_core::RefloatState::FaultStartup, pads, 0, 600, None, &[]);
-                    Some(f[..usize::from(f[1]) + 5].to_vec())
+                    Some(f[..usize::from(f[1]) + SHORT_FRAME_OVERHEAD].to_vec())
                 }
                 PowerFrame::Missing => None,
                 PowerFrame::VescStill => Some(vesc_values_frame(0, 0)),

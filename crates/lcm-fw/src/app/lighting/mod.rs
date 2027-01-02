@@ -161,6 +161,12 @@ pub(super) struct LightingInput<'a> {
     pub(super) dt_ms: u16,
 }
 
+/// [`BAR_PIXELS`] as a `u8` for span and overlay bounds.
+const BAR_LEN: u8 = {
+    assert!(BAR_PIXELS <= 255);
+    BAR_PIXELS.to_le_bytes()[0]
+};
+
 /// A uniform prefix of the bar. Other scenes draw directly into the pixels.
 struct Span {
     end: u8,
@@ -169,7 +175,7 @@ struct Span {
 
 impl Span {
     const fn solid(color: [u8; 3]) -> Option<Self> {
-        Self::bar(10, color)
+        Self::bar(BAR_LEN, color)
     }
 
     const fn bar(end: u8, color: [u8; 3]) -> Option<Self> {

@@ -43,12 +43,7 @@ pub const fn decode_adc_bits(bits: u8, failed: u8) -> (Option<FootpadState>, Opt
     let footpads = if failed & 3 != 0 {
         None
     } else {
-        Some(match bits & 3 {
-            1 => FootpadState::Left,
-            2 => FootpadState::Right,
-            3 => FootpadState::Both,
-            _ => FootpadState::None,
-        })
+        FootpadState::from_wire_id(bits & 3)
     };
     let pd2_high = if failed & 4 != 0 {
         None

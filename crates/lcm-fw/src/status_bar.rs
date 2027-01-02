@@ -1,10 +1,11 @@
 //! Translate the animation history to the status bar's GRB wire order.
 
+use lcm_core::anim::BAR_PIXELS;
 use vesc_leds::{Grb, LedStrip};
 
 /// Convert before the bitbang driver masks interrupts. The animation engine
 /// keeps its RGB history for the next frame.
-pub fn write<S: LedStrip>(strip: &mut S, pixels: &[[u8; 3]; 10]) -> Result<(), S::Error> {
+pub fn write<S: LedStrip>(strip: &mut S, pixels: &[[u8; 3]; BAR_PIXELS]) -> Result<(), S::Error> {
     let wire = pixels.map(|[r, g, b]| Grb::new(r, g, b));
     strip.write(&wire)
 }
@@ -21,7 +22,7 @@ fn status_bar_sends_one_grb_frame_without_modifying_animation_history() {
         }
     }
 
-    let mut rgb = [[0; 3]; 10];
+    let mut rgb = [[0; 3]; BAR_PIXELS];
     rgb[0] = [1, 2, 3];
     rgb[9] = [4, 5, 6];
     let mut strip = Capture([0xff; 30], 0);

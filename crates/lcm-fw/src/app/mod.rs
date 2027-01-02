@@ -17,7 +17,7 @@ use hk32f030m::EepromRegion;
 
 use lcm_core::{
     FootpadState, Headlight, Motion, Percent, UniversalRequest,
-    VALUES_SETUP_SELECTIVE_REQUEST_FRAME, imu::COMM_GET_IMU_DATA_FRAME,
+    VALUES_SETUP_SELECTIVE_REQUEST_FRAME, anim::BAR_PIXELS, imu::COMM_GET_IMU_DATA_FRAME,
     is_external_shutdown_payload,
 };
 use lcm_protocol::{
@@ -251,7 +251,7 @@ pub trait Platform {
     /// Wait for a fixed interval, independent of the current frame.
     fn delay_ms(&mut self, ms: u32);
     /// Write ten RGB status pixels.
-    fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]);
+    fn show_pixels(&mut self, pixels: &[[u8; 3]; BAR_PIXELS]);
     /// Platform-specific failure when storing a record.
     type WriteError;
     /// Read one fixed-size image directly into `dst`, returning `false` when storage is unavailable.

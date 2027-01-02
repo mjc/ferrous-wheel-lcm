@@ -19,7 +19,7 @@ fn failed_eeprom_write_stops_retrying_after_bound() {
 fn prepare_parked_dirty_app(mock: &mut Mock, hue: u8) -> App {
     let mut app = App::new(mock);
     let parked = parked_frame();
-    let len = usize::from(parked[1]) + 5;
+    let len = usize::from(parked[1]) + SHORT_FRAME_OVERHEAD;
     let kind = app.next_poll_request().kind();
     assert_eq!(
         app.observe_frame(kind, Some(&parked[..len]), mock),
