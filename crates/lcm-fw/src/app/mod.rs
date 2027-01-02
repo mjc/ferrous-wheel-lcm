@@ -34,7 +34,9 @@ use self::lighting::{
     LIGHT_ADVANCE_ANIM, LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_SAFE, Lighting, LightingInput,
 };
 pub use self::telemetry::AdcState;
-use self::telemetry::{FreshInput, TelemetryTracker};
+#[cfg(target_os = "none")]
+pub(crate) use self::telemetry::decode_adc_bits;
+use self::telemetry::{FreshInput, Pd2State, TelemetryTracker};
 use crate::{
     buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
     divider::Divider,
@@ -295,7 +297,8 @@ pub struct App {
     pending_tone: Option<ToneId>,
     boot_batt_announced: bool,
     last_hold_step: u8,
-    adc: AdcState,
+    adc_footpads: FootpadState,
+    adc_pd2: Pd2State,
     imu: ImuTracker,
     idle: IdleTimer,
     bms: BmsState,
@@ -336,7 +339,8 @@ impl App {
             charge: ChargeTracker::new(),
             voltage_watch: VoltageDropWatch::new(),
             buzzer: BuzzerEngine::new(),
-            adc: AdcState::default(),
+            adc_footpads: FootpadState::None,
+            adc_pd2: Pd2State::Unknown,
             pending_tone: None,
             boot_batt_announced: false,
             last_hold_step: 0,
@@ -371,12 +375,28 @@ impl App {
     /// A `PD2 >= 2.5 V` reading is treated as evidence of an active-low ADV2
     /// `CHG_IN` pull-up and latches `active_low_charge_sense` into persistent prefs.
     pub fn observe_adc(&mut self, adc: AdcState) {
-        self.adc = adc;
-        if adc.pd2_high && !self.store.prefs.active_low_charge_sense() {
-            self.store
-                .prefs
-                .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
-            self.store.mark_dirty();
+        self.observe_adc_sample(Some(adc.footpads), Some(adc.pd2_high));
+    }
+
+    /// Apply a polled `ADC1` reading while ignoring any channel whose conversion
+    /// timed out so transient timeouts never spoof clear footpads or active-low
+    /// charger presence.
+    pub(crate) fn observe_adc_sample(
+        &mut self,
+        footpads: Option<FootpadState>,
+        pd2_high: Option<bool>,
+    ) {
+        if let Some(pads) = footpads {
+            self.adc_footpads = pads;
+        }
+        if let Some(high) = pd2_high {
+            self.adc_pd2 = if high { Pd2State::High } else { Pd2State::Low };
+            if high && !self.store.prefs.active_low_charge_sense() {
+                self.store
+                    .prefs
+                    .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+                self.store.mark_dirty();
+            }
         }
     }
 
@@ -533,7 +553,7 @@ impl App {
                 let mut charger_rise = false;
                 let ev = self
                     .telemetry
-                    .ingest(payload, self.adc.footpads, |sample, battery| {
+                    .ingest(payload, self.adc_footpads, |sample, battery| {
                         self.lighting.observe_sample(sample, battery);
                         charger_rise = self
                             .voltage_watch
@@ -635,7 +655,8 @@ impl App {
                 self.lighting.battery_soc().percent().is_some(),
             );
             self.store.tick_debounce_20ms(1);
-            let charger_present = self.store.prefs.active_low_charge_sense() && !self.adc.pd2_high;
+            let charger_present =
+                self.store.prefs.active_low_charge_sense() && self.adc_pd2 == Pd2State::Low;
             self.charge.update_20ms(
                 current,
                 charger_present,

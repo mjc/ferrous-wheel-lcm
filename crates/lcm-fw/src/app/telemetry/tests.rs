@@ -765,3 +765,44 @@ fn adc_state_is_two_bytes_and_defaults_low() {
     assert_eq!(state.footpads, FootpadState::None);
     assert!(!state.pd2_high);
 }
+
+#[test]
+fn decode_adc_bits_distinguishes_channel_timeouts_from_low_volts() {
+    use super::{Pd2State, decode_adc_bits};
+    assert_eq!(core::mem::size_of::<Pd2State>(), 1);
+    assert_eq!(Pd2State::default(), Pd2State::Unknown);
+
+    assert_eq!(
+        decode_adc_bits(0b000, 0),
+        (Some(FootpadState::None), Some(false))
+    );
+    assert_eq!(
+        decode_adc_bits(0b001, 0),
+        (Some(FootpadState::Left), Some(false))
+    );
+    assert_eq!(
+        decode_adc_bits(0b010, 0),
+        (Some(FootpadState::Right), Some(false))
+    );
+    assert_eq!(
+        decode_adc_bits(0b111, 0),
+        (Some(FootpadState::Both), Some(true))
+    );
+
+    // ChargeSense (bit 2) timeout leaves footpads valid and pd2 unknown.
+    assert_eq!(
+        decode_adc_bits(0b001, 0b100),
+        (Some(FootpadState::Left), None)
+    );
+    assert_eq!(
+        decode_adc_bits(0b010, 0b100),
+        (Some(FootpadState::Right), None)
+    );
+
+    // Either footpad channel (bit 0 or bit 1) timeout invalidates footpads only.
+    assert_eq!(decode_adc_bits(0b110, 0b001), (None, Some(true)));
+    assert_eq!(decode_adc_bits(0b001, 0b010), (None, Some(false)));
+
+    // All channels timed out.
+    assert_eq!(decode_adc_bits(0b000, 0b111), (None, None));
+}

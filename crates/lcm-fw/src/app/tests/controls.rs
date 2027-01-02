@@ -1050,3 +1050,61 @@ fn generic_vesc_stationary_supports_local_controls_and_guarded_ota() {
     }
     assert!(!app.store.prefs.enable_headlights());
 }
+
+#[test]
+fn adc_channel_timeouts_preserve_last_valid_footpads_and_pd2_state() {
+    let mut p = Mock::default();
+    let mut app = App::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+
+    // Persisted active-low charge sense must NOT enter Charging if PD2 timed out at boot.
+    app.store
+        .prefs
+        .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+    app.observe_adc_sample(Some(FootpadState::None), None);
+    for _ in 0..25 {
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    }
+    assert_eq!(app.charge.state(), super::super::charge::ChargeState::None);
+
+    // Valid high PD2 + Left footpad.
+    app.observe_adc_sample(Some(FootpadState::Left), Some(true));
+
+    // A transient timeout on PD2 keeps it high (not charging), while a valid footpad update still applies.
+    app.observe_adc_sample(Some(FootpadState::Right), None);
+    for _ in 0..25 {
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    }
+    assert_eq!(app.charge.state(), super::super::charge::ChargeState::None);
+    assert_eq!(app.adc_footpads, FootpadState::Right);
+
+    // Enter VESC fallback and verify a footpad timeout does NOT spoof clear pads / allow OTA.
+    for _ in 0..8 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    let vesc_still = vesc_selective_frame(600, 720);
+    app.observe_adc_sample(None, Some(true));
+    let kind = loop {
+        let kind = app.next_poll_request().kind();
+        if kind == PollKind::Telemetry {
+            break kind;
+        }
+    };
+    assert_eq!(
+        app.observe_frame(kind, Some(&vesc_still), &mut p),
+        AppAction::Continue
+    );
+    assert_eq!(app.telemetry.fresh_input().pads(), FootpadState::Right);
+    assert!(!app.telemetry.allows_enter_ota());
+    assert!(!app.telemetry.fresh_input().allows_parked_display());
+
+    // An explicit low PD2 reading still triggers Charging normally.
+    app.observe_adc_sample(Some(FootpadState::None), Some(false));
+    for _ in 0..25 {
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    }
+    assert_eq!(
+        app.charge.state(),
+        super::super::charge::ChargeState::Charging
+    );
+}

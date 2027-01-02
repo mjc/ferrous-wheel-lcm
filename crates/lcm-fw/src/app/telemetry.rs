@@ -25,6 +25,42 @@ pub struct AdcState {
 
 const _: () = assert!(core::mem::size_of::<AdcState>() == 2);
 
+/// Single-byte `PD2` (`CHG_IN`) state with all-zero `Unknown` default so an
+/// unread or timed-out channel never spoofs active-low charging.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Pd2State {
+    #[default]
+    Unknown = 0,
+    Low = 1,
+    High = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Pd2State>() == 1);
+
+/// Decode thresholded `(footpads, pd2_high)` from `ChargeSense` (bit 2),
+/// `Footpad2` (bit 1), and `Footpad1` (bit 0) value/failure bitmasks.
+#[cfg(any(test, target_os = "none"))]
+#[inline(always)]
+pub const fn decode_adc_bits(bits: u8, failed: u8) -> (Option<FootpadState>, Option<bool>) {
+    let footpads = if failed & 3 != 0 {
+        None
+    } else {
+        Some(match bits & 3 {
+            1 => FootpadState::Left,
+            2 => FootpadState::Right,
+            3 => FootpadState::Both,
+            _ => FootpadState::None,
+        })
+    };
+    let pd2_high = if failed & 4 != 0 {
+        None
+    } else {
+        Some(bits & 4 != 0)
+    };
+    (footpads, pd2_high)
+}
+
 /// A fresh poll carries the control inputs computed from that sample. After
 /// the first miss, only the miss count remains, even while display data lives.
 #[derive(Clone, Copy)]

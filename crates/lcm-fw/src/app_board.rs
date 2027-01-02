@@ -11,7 +11,7 @@ use hk32f030m::hal::{
 };
 use lcm_core::Headlight;
 
-use crate::app::{AdcState, App, AppAction, Exchange, Platform, PollKind};
+use crate::app::{App, AppAction, Exchange, Platform, PollKind};
 use crate::board::{
     Buzzer, PowerButton, PowerLatch, StatusLed, Uart1Port, read_adc, set_headlights, show_pixels,
 };
@@ -154,10 +154,7 @@ pub fn run_app() -> ! {
             // Finish a due scan before arming the next poll, never during a reply.
             if let Some(idle) = uart.idle_when_due(&mut adc_div) {
                 let sample = read_adc(&adc, idle);
-                app.observe_adc(AdcState {
-                    footpads: sample.footpads,
-                    pd2_high: sample.pd2_high,
-                });
+                app.observe_adc_sample(sample.footpads, sample.pd2_high);
             }
 
             #[cfg(feature = "imu-probe")]

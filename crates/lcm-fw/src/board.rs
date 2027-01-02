@@ -204,10 +204,13 @@ impl UartPort for Uart1Port {
 const FOOTPAD_THRESHOLD_COUNTS: u16 = mv_to_counts(Millivolts::new(2_500));
 
 /// Decoded analog input readings from `ADC1` (`PC4`, `PD3`, `PD2`).
+///
+/// A `None` field means at least one conversion for that input timed out and
+/// must not be treated as a real `0 V` reading.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AdcReading {
-    pub(crate) footpads: FootpadState,
-    pub(crate) pd2_high: bool,
+    pub(crate) footpads: Option<FootpadState>,
+    pub(crate) pd2_high: Option<bool>,
 }
 
 /// Sample all three analog board channels and decode thresholded states.
@@ -219,21 +222,16 @@ pub(crate) fn read_adc(adc: &Adc1, _idle: UartIdle<'_, crate::app::PollKind>) ->
         AdcChannel::Footpad1,
     ];
     let mut bits: u8 = 0;
+    let mut failed: u8 = 0;
     for ch in CHANNELS {
-        bits = (bits << 1)
-            | u8::from(
-                adc.read_raw(ch)
-                    .is_some_and(|counts| counts >= FOOTPAD_THRESHOLD_COUNTS),
-            );
+        bits <<= 1;
+        failed <<= 1;
+        if let Some(counts) = adc.read_raw(ch) {
+            bits |= u8::from(counts >= FOOTPAD_THRESHOLD_COUNTS);
+        } else {
+            failed |= 1;
+        }
     }
-    let footpads = match bits & 3 {
-        1 => FootpadState::Left,
-        2 => FootpadState::Right,
-        3 => FootpadState::Both,
-        _ => FootpadState::None,
-    };
-    AdcReading {
-        footpads,
-        pd2_high: bits & 4 != 0,
-    }
+    let (footpads, pd2_high) = crate::app::decode_adc_bits(bits, failed);
+    AdcReading { footpads, pd2_high }
 }
