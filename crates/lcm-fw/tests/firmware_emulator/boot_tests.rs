@@ -2,6 +2,57 @@ use super::machine::*;
 use super::*;
 
 #[test]
+fn shim_selects_the_first_valid_slot_without_touching_sram() {
+    use lcm_protocol::update::BlHeader;
+
+    // Cold reset only needs the reset flags and read-only flash. Leave SRAM
+    // unmapped so even a temporary stack spill during verification faults.
+    fn handoff(flash: &[u8; FLASH_SIZE]) -> Option<u64> {
+        let mut cpu = Unicorn::new(Arch::ARM, Mode::MCLASS | Mode::THUMB).unwrap();
+        cpu.ctl_set_cpu_model(ArmCpuModel::CORTEX_M0 as i32)
+            .unwrap();
+        cpu.mem_map(ROM, FLASH_SIZE as u64, Prot::READ | Prot::EXEC)
+            .unwrap();
+        cpu.mem_map(u64::from(RCC_BASE), 4096, Prot::READ).unwrap();
+        cpu.mem_write(ROM, flash).unwrap();
+        cpu.reg_write(RegisterARM::SP, u64::from(INITIAL_MSP))
+            .unwrap();
+        cpu.add_block_hook(
+            u64::from(BL_BASE),
+            ROM + FLASH_SIZE as u64 - 1,
+            |uc, _, _| {
+                uc.emu_stop().unwrap();
+            },
+        )
+        .unwrap();
+
+        let reset = u32::from_le_bytes(flash[4..8].try_into().unwrap());
+        cpu.emu_start(u64::from(reset), 0, 0, 250_000).unwrap();
+        assert_eq!(
+            cpu.reg_read(RegisterARM::SP).unwrap(),
+            u64::from(INITIAL_MSP)
+        );
+        let pc = cpu.reg_read(RegisterARM::PC).unwrap();
+        (pc >= u64::from(BL_BASE)).then_some(pc)
+    }
+
+    let bins = build_firmware();
+    let entry = |image: &[u8]| {
+        let header = BlHeader::parse(image.first_chunk().unwrap());
+        u64::from(header.entry_pc & !1)
+    };
+    let updater = package_app(ImageVersion::try_new(1).unwrap(), &bins.updater).unwrap();
+    let mut flash = build_flash_image(&bins.shim, &bins.bootloader, &updater);
+    assert_eq!(handoff(&flash), Some(entry(&bins.bootloader)));
+
+    // Leave both headers intact and invalidate only the last covered byte.
+    flash[SHIM_SIZE + bins.bootloader.len() - 1] ^= 1;
+    assert_eq!(handoff(&flash), Some(entry(&bins.updater)));
+    flash[BOOTLOADER_SIZE + bins.updater.len() - 1] ^= 1;
+    assert_eq!(handoff(&flash), None);
+}
+
+#[test]
 fn unicorn_cold_boot_boots_app_and_measures_stack() {
     let bins = build_firmware();
     let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package v1");
