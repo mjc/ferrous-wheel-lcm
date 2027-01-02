@@ -57,24 +57,17 @@ enum Verification {
     Full,
 }
 
-enum BodyHeader {
-    Application,
-    Updater,
-}
-
-impl BodyHeader {
-    fn parse(body: &[u8; APP_BODY_SIZE], entry_pc: u32) -> Result<Self, Error> {
-        let (words, _) = body.as_chunks::<4>();
-        let (marker, _) = APP_MARKER.as_chunks::<4>();
-        let (kind, expected) = match words[0] {
-            magic if magic == marker[0] => (Self::Application, marker[1]),
-            magic if magic == *BL_SLOT_B_MAGIC && entry_pc > APP_BASE + BL_HEADER_LEN_U32 => {
-                (Self::Updater, entry_pc.to_le_bytes())
-            }
-            _ => return Err(Error),
-        };
-        (words[1] == expected).then_some(kind).ok_or(Error)
-    }
+fn valid_body_header(body: &[u8; APP_BODY_SIZE], entry_pc: u32) -> bool {
+    let (words, _) = body.as_chunks::<4>();
+    let (marker, _) = APP_MARKER.as_chunks::<4>();
+    let expected = match words[0] {
+        magic if magic == marker[0] => marker[1],
+        magic if magic == *BL_SLOT_B_MAGIC && entry_pc > APP_BASE + BL_HEADER_LEN_U32 => {
+            entry_pc.to_le_bytes()
+        }
+        _ => return false,
+    };
+    words[1] == expected
 }
 
 #[inline(never)]
@@ -84,7 +77,9 @@ fn inspect(flash: &MainFlash, page: &FlashPage, mode: Verification) -> Option<He
         let body = flash.region::<APP_BASE, APP_BODY_SIZE>();
         // `PVAPP004` manifest CRC-16 below covers the entire body; `lcm-shim` verifies
         // `FWB2`'s header FNV-1a on Slot B fallback, so only check header/entry bounds here.
-        BodyHeader::parse(body, entry_pc).ok()?;
+        if !valid_body_header(body, entry_pc) {
+            return None;
+        }
         let fields = &page.bytes[..MANIFEST_FIELDS_LEN];
         let calc = crc16_update(crc16_update(0, fields), body);
         let (_, crc_bytes) = page.bytes.split_last_chunk::<2>()?;

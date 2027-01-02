@@ -9,17 +9,6 @@ use hk32f030m::hal::startup::ResetEntry;
 use lcm_fw::board::boot;
 use lcm_protocol::update::{BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8, ResidentBootloader};
 
-#[expect(
-    clippy::panic,
-    reason = "non-zero timing constants are compile-time checked"
-)]
-const fn nonzero_u32(value: u32) -> core::num::NonZeroU32 {
-    match core::num::NonZeroU32::new(value) {
-        Some(value) => value,
-        None => panic!("timing constants must be nonzero"),
-    }
-}
-
 hk32f030m::boot_bl_image!(
     magic = ResidentBootloader::MAGIC,
     bl_version = BL_VERSION_CURRENT,

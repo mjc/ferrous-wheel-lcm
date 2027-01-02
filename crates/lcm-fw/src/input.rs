@@ -35,34 +35,17 @@ pub struct Button {
     timer_ms: u16,
     bounce: u8,
     run: Option<ClickCount>,
-    state: ButtonState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ButtonState {
-    Released,
-    Pressed,
-    BootDisarmed,
+    down: bool,
 }
 
 /// Non-zero click count in `1..=MAX_CLICK_RUN`, niche-packed into 1 byte inside `Option`.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ClickCount(NonZeroU8);
 
 impl ClickCount {
-    const ONE: Self = match NonZeroU8::new(1) {
-        Some(v) => Self(v),
-        #[expect(clippy::unreachable, reason = "1 is statically non-zero")]
-        None => unreachable!(),
-    };
-    const THREE: Self = match NonZeroU8::new(MAX_CLICK_RUN) {
-        Some(v) => Self(v),
-        #[expect(
-            clippy::unreachable,
-            reason = "MAX_CLICK_RUN (3) is statically non-zero"
-        )]
-        None => unreachable!(),
-    };
+    const ONE: Self = Self(NonZeroU8::new(1).unwrap());
+    const THREE: Self = Self(NonZeroU8::new(MAX_CLICK_RUN).unwrap());
 
     #[inline(always)]
     const fn get(self) -> u8 {
@@ -104,7 +87,7 @@ impl Button {
             timer_ms: HOLD_MS,
             bounce: 0,
             run: None,
-            state: ButtonState::BootDisarmed,
+            down: true,
         }
     }
 
@@ -118,18 +101,19 @@ impl Button {
         self.run.is_some()
     }
 
-    /// Return the current debounced button level, treating the boot-disarmed
-    /// state as pressed until a stable release has been observed.
+    /// Return the current debounced button level, starting pressed until a
+    /// stable release has been observed.
     pub(crate) const fn pressed(&self) -> bool {
-        !matches!(self.state, ButtonState::Released)
+        self.down
     }
 
     /// Commit a shortcut only once a longer one is impossible. In the menu
     /// each release stands alone, even immediately after the entry click.
     pub(crate) fn take_action(&mut self, in_menu: bool) -> Option<ButtonAction> {
-        let (ButtonState::Released, Some(run)) = (self.state, self.run) else {
+        if self.down {
             return None;
-        };
+        }
+        let run = self.run?;
         let action = if in_menu {
             ButtonAction::NextSetting
         } else if run == ClickCount::THREE {
@@ -147,15 +131,8 @@ impl Button {
 
     /// Sample the normalized active-low button (`true` = pressed) at 1 kHz (1 ms cadence).
     pub fn sample_ms(&mut self, raw_pressed: bool) -> ButtonSample {
-        self.step(raw_pressed, 1, DEBOUNCE_MS)
-    }
-
-    fn step(&mut self, raw_pressed: bool, dt_ms: u16, debounce_ticks: u8) -> ButtonSample {
-        self.timer_ms = self.timer_ms.saturating_add(dt_ms);
-        let down = match self.state {
-            ButtonState::BootDisarmed | ButtonState::Pressed => true,
-            ButtonState::Released => false,
-        };
+        self.timer_ms = self.timer_ms.saturating_add(1);
+        let down = self.down;
         if raw_pressed == down {
             self.bounce = 0;
             return ButtonSample {
@@ -164,7 +141,7 @@ impl Button {
             };
         }
         self.bounce = self.bounce.wrapping_add(1);
-        if self.bounce < debounce_ticks {
+        if self.bounce < DEBOUNCE_MS {
             return ButtonSample {
                 pressed: down,
                 click: 0,
@@ -176,10 +153,10 @@ impl Button {
             if elapsed > INTER_CLICK_MS {
                 self.run = None;
             }
-            self.state = ButtonState::Pressed;
+            self.down = true;
             0
         } else {
-            self.state = ButtonState::Released;
+            self.down = false;
             if elapsed >= HOLD_MS {
                 self.run = None;
                 0

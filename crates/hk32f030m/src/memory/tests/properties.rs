@@ -206,9 +206,6 @@ proptest! {
             let actual: Vec<MainFlashPage> = iter.by_ref().collect();
             prop_assert_eq!(&actual, &expected);
             prop_assert_eq!(iter.next(), None);
-            let actual_rev: Vec<MainFlashPage> = range.into_iter().rev().collect();
-            let expected_rev: Vec<MainFlashPage> = expected.into_iter().rev().collect();
-            prop_assert_eq!(actual_rev, expected_rev);
             if let Some((head, tail)) = range.split_first() {
                 prop_assert_eq!(head, MainFlashPage::from_index(start).unwrap());
                 prop_assert_eq!(tail.len(), range.len() - 1);

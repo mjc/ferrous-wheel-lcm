@@ -26,7 +26,7 @@ fn brightness_slot_changes_the_saved_preset_and_stops_at_both_ends() {
 
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Right), 1),
-        (true, SlotCue::pips(2))
+        (true, SlotCue::Pips(2))
     );
     assert_eq!(
         prefs.headlight_preset,
@@ -36,7 +36,7 @@ fn brightness_slot_changes_the_saved_preset_and_stops_at_both_ends() {
 
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Left), 1),
-        (true, SlotCue::pips(1))
+        (true, SlotCue::Pips(1))
     );
     assert_eq!(
         prefs.headlight_preset,
@@ -44,11 +44,11 @@ fn brightness_slot_changes_the_saved_preset_and_stops_at_both_ends() {
     );
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::None), 1),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Left), 1),
-        (false, SlotCue::LIMIT)
+        (false, SlotCue::Limit)
     );
 }
 
@@ -61,7 +61,7 @@ fn duty_alarm_slot_enables_alerts_and_clamps_threshold() {
 
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Right), 1),
-        (true, SlotCue::pips(2))
+        (true, SlotCue::Pips(2))
     );
     assert_eq!(prefs.duty_alert_pct.get(), 80);
     assert!(prefs.enable_duty_alerts());
@@ -71,7 +71,7 @@ fn duty_alarm_slot_enables_alerts_and_clamps_threshold() {
     editor.open(SettingSlot::DutyAlarm, FootpadState::None);
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Right), 1),
-        (false, SlotCue::LIMIT)
+        (false, SlotCue::Limit)
     );
 }
 
@@ -83,20 +83,20 @@ fn idle_timeout_slot_toggles_and_rejects_repeated_choice() {
 
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Left), 1),
-        (true, SlotCue::TICK)
+        (true, SlotCue::Tick)
     );
     assert!(!prefs.idle_timeout_enabled());
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::None), 1),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Left), 1),
-        (false, SlotCue::LIMIT)
+        (false, SlotCue::Limit)
     );
     assert_eq!(
         editor.update(&mut prefs, Some(FootpadState::Right), 1),
-        (true, SlotCue::CONFIRM)
+        (true, SlotCue::Confirm)
     );
     assert!(prefs.idle_timeout_enabled());
 }
@@ -109,7 +109,7 @@ fn bar_look_home_effect_splits_ride_rainbow_and_repeats_on_hold() {
 
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), 20),
-        (true, SlotCue::TICK)
+        (true, SlotCue::Tick)
     );
     let next = p.animation(AnimSlot::Idle);
     assert_eq!(next, Effect::Battery.next());
@@ -117,21 +117,21 @@ fn bar_look_home_effect_splits_ride_rainbow_and_repeats_on_hold() {
 
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), BAR_LOOK_REPEAT_MS - 1),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), 1),
-        (true, SlotCue::TICK)
+        (true, SlotCue::Tick)
     );
     assert_eq!(p.animation(AnimSlot::Idle), next.next());
 
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Left), 20),
-        (true, SlotCue::TICK)
+        (true, SlotCue::Tick)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Left), BAR_LOOK_REPEAT_MS),
-        (true, SlotCue::CONFIRM)
+        (true, SlotCue::Confirm)
     );
     assert_eq!(p.animation(AnimSlot::Idle), Effect::Battery);
     assert_eq!(p.animation(AnimSlot::Ride), Effect::Rainbow);
@@ -146,44 +146,44 @@ fn shared_elapsed_time_resets_at_idle_and_hold_transitions() {
     // Idle time before a press must not make a later release time out early.
     assert_eq!(
         e.update(&mut p, Some(FootpadState::None), SLOT_TIMEOUT_MS - 1),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), 0),
-        (true, SlotCue::TICK)
+        (true, SlotCue::Tick)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), BAR_LOOK_REPEAT_MS - 1),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::None), 500),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), 0),
-        (true, SlotCue::TICK)
+        (true, SlotCue::Tick)
     );
 
     // Held time from before release must not advance the new repeat interval.
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), BAR_LOOK_REPEAT_MS - 1),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), 1),
-        (true, SlotCue::TICK)
+        (true, SlotCue::Tick)
     );
 
     // The release starts a fresh idle interval, measured from that transition.
     assert_eq!(
         e.update(&mut p, Some(FootpadState::None), SLOT_TIMEOUT_MS - 1),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert!(e.is_active());
     assert_eq!(
         e.update(&mut p, Some(FootpadState::None), 1),
-        (false, SlotCue::EXIT)
+        (false, SlotCue::Exit)
     );
 }
 
@@ -195,23 +195,23 @@ fn bar_look_direction_change_at_zero_dt_edits_and_restarts_repeat_cadence() {
 
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), 200),
-        (true, SlotCue::TICK)
+        (true, SlotCue::Tick)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), 200),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Left), 0),
-        (true, SlotCue::CONFIRM)
+        (true, SlotCue::Confirm)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Left), BAR_LOOK_REPEAT_MS - 1),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Left), 1),
-        (true, SlotCue::TICK)
+        (true, SlotCue::Tick)
     );
 }
 
@@ -224,16 +224,16 @@ fn opening_bar_look_with_held_pad_preserves_repeat_cadence_without_initial_edit(
 
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), 0),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert_eq!(p.animation(AnimSlot::Idle), initial);
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), BAR_LOOK_REPEAT_MS - 1),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Right), 1),
-        (true, SlotCue::TICK)
+        (true, SlotCue::Tick)
     );
 }
 
@@ -245,23 +245,23 @@ fn both_pads_unsafe_telemetry_and_timeout_close_immediately() {
     e.open(SettingSlot::Brightness, FootpadState::None);
     assert_eq!(
         e.update(&mut p, Some(FootpadState::Both), 20),
-        (false, SlotCue::EXIT)
+        (false, SlotCue::Exit)
     );
     assert!(!e.is_active());
 
     e.open(SettingSlot::BarLook, FootpadState::None);
-    assert_eq!(e.update(&mut p, None, 20), (false, SlotCue::EXIT));
+    assert_eq!(e.update(&mut p, None, 20), (false, SlotCue::Exit));
     assert!(!e.is_active());
 
     e.open(SettingSlot::DutyAlarm, FootpadState::None);
     assert_eq!(
         e.update(&mut p, Some(FootpadState::None), SLOT_TIMEOUT_MS - 1),
-        (false, SlotCue::NONE)
+        (false, SlotCue::Silent)
     );
     assert!(e.is_active());
     assert_eq!(
         e.update(&mut p, Some(FootpadState::None), 1),
-        (false, SlotCue::EXIT)
+        (false, SlotCue::Exit)
     );
     assert!(!e.is_active());
 }

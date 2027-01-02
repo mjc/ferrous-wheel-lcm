@@ -222,6 +222,6 @@ impl BootPeripherals {
                 read(apb2enr) | Apb2Clocks::TIM1.union(Apb2Clocks::ADC1).bits(),
             );
         }
-        (Pwm977Hz::init_977hz(), Adc1::init_clocked())
+        (Pwm977Hz::init(), Adc1::init_clocked())
     }
 }

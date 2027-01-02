@@ -2,7 +2,6 @@
 mod button;
 
 use super::{Buzzer, StatusLed, status_bar, wait_for_wake};
-use crate::signal::ActiveOutput;
 use hk32f030m::{
     MainFlashPage,
     hal::{

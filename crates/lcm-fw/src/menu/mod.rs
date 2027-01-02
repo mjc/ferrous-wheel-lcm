@@ -66,38 +66,6 @@ pub enum SlotCue {
     Exit,
 }
 
-impl SlotCue {
-    /// No audible cue.
-    pub const NONE: Self = Self::Silent;
-    /// Short detent tick.
-    pub const TICK: Self = Self::Tick;
-    /// Double-blip confirmation.
-    pub const CONFIRM: Self = Self::Confirm;
-    /// Rejection at a clamped end stop.
-    pub const LIMIT: Self = Self::Limit;
-    /// Slot closed.
-    pub const EXIT: Self = Self::Exit;
-
-    /// Announce a preset or alarm stop.
-    #[must_use]
-    pub const fn pips(count: u8) -> Self {
-        Self::Pips(count)
-    }
-
-    /// Original one-byte cue encoding for callers outside the editor.
-    #[must_use]
-    pub const fn raw(self) -> u8 {
-        match self {
-            Self::Silent => 0,
-            Self::Pips(count) => count,
-            Self::Tick => 5,
-            Self::Confirm => 6,
-            Self::Limit => 7,
-            Self::Exit => 8,
-        }
-    }
-}
-
 /// Compact parked setting-slot editor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SlotEditor {
@@ -184,12 +152,12 @@ impl SlotEditor {
         dt_ms: u16,
     ) -> (bool, SlotCue) {
         let Some(slot) = self.slot else {
-            return (false, SlotCue::NONE);
+            return (false, SlotCue::Silent);
         };
         let pads = match stationary_pads {
             None | Some(FootpadState::Both) => {
                 self.close();
-                return (false, SlotCue::EXIT);
+                return (false, SlotCue::Exit);
             }
             Some(pads) => pads,
         };
@@ -206,9 +174,9 @@ impl SlotEditor {
             };
             if self.elapsed_ms >= SLOT_TIMEOUT_MS {
                 self.close();
-                return (false, SlotCue::EXIT);
+                return (false, SlotCue::Exit);
             }
-            return (false, SlotCue::NONE);
+            return (false, SlotCue::Silent);
         }
 
         let trigger = if pads != prev {
@@ -227,7 +195,7 @@ impl SlotEditor {
             false
         };
         if !trigger {
-            return (false, SlotCue::NONE);
+            return (false, SlotCue::Silent);
         }
 
         self.marker_ms = 0;
@@ -240,36 +208,36 @@ fn apply_edit(prefs: &mut Preferences, slot: SettingSlot, right: bool) -> (bool,
         SettingSlot::Brightness => match prefs.headlight_preset.step_clamped(right) {
             Some(preset) => {
                 prefs.apply_headlight_preset(preset);
-                (true, SlotCue::pips(4 - preset.id()))
+                (true, SlotCue::Pips(4 - preset.id()))
             }
-            None => (false, SlotCue::LIMIT),
+            None => (false, SlotCue::Limit),
         },
         SettingSlot::BarLook => {
             let next = prefs.animation(AnimSlot::Idle).step(right);
             prefs.apply_bar_effect(next);
             let cue = if next == Effect::Battery {
-                SlotCue::CONFIRM
+                SlotCue::Confirm
             } else {
-                SlotCue::TICK
+                SlotCue::Tick
             };
             (true, cue)
         }
         SettingSlot::DutyAlarm => match prefs.duty_alert_pct.step_clamped(right) {
             Some((threshold, pips)) => {
                 prefs.apply_duty_alarm(threshold);
-                (true, SlotCue::pips(pips))
+                (true, SlotCue::Pips(pips))
             }
-            None => (false, SlotCue::LIMIT),
+            None => (false, SlotCue::Limit),
         },
         SettingSlot::IdleTimeout => {
             if prefs.idle_timeout_enabled() == right {
-                (false, SlotCue::LIMIT)
+                (false, SlotCue::Limit)
             } else {
                 prefs.apply_idle_timeout(right);
                 let cue = if right {
-                    SlotCue::CONFIRM
+                    SlotCue::Confirm
                 } else {
-                    SlotCue::TICK
+                    SlotCue::Tick
                 };
                 (true, cue)
             }

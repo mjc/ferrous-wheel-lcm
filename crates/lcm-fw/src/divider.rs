@@ -69,12 +69,6 @@ impl<const PERIOD: u8> Divider<PERIOD> {
             false
         }
     }
-
-    /// Reset the remaining count back to a full period.
-    #[inline(always)]
-    pub fn reset(&mut self) {
-        self.rem = PERIOD - 1;
-    }
 }
 
 impl<const PERIOD: u8> Default for Divider<PERIOD> {
@@ -95,14 +89,12 @@ mod tests {
     enum DivOp {
         Tick,
         TickWhen(bool),
-        Reset,
     }
 
     fn div_op_strategy() -> impl Strategy<Value = DivOp> {
         prop_oneof![
             4 => Just(DivOp::Tick),
             4 => any::<bool>().prop_map(DivOp::TickWhen),
-            1 => Just(DivOp::Reset),
         ]
     }
 
@@ -136,10 +128,6 @@ mod tests {
                         elapsed = 0;
                     }
                     prop_assert_eq!(div.tick_when(ready), expected);
-                }
-                DivOp::Reset => {
-                    elapsed = 0;
-                    div.reset();
                 }
             }
         }

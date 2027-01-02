@@ -38,7 +38,6 @@ pub fn halt() -> ! {
 /// Pass a two-argument Rust function pointer through a no-op register
 /// barrier so LLVM keeps an indirect `blx` call instead of folding a
 /// flash-to-SRAM call into a Thumb-1 long-call veneer.
-#[cfg(target_arch = "arm")]
 #[expect(
     clippy::inline_always,
     reason = "inline no-op barrier avoids spilling callee-saved registers in flash_ramcode"
@@ -58,14 +57,6 @@ pub fn opaque_fn2<A, B, R>(mut f: unsafe fn(A, B) -> R) -> unsafe fn(A, B) -> R 
             options(nomem, nostack, preserves_flags),
         );
     }
-    f
-}
-
-/// Host fallback for [`opaque_fn2`].
-#[cfg(not(target_arch = "arm"))]
-#[inline]
-#[must_use]
-pub fn opaque_fn2<A, B, R>(f: unsafe fn(A, B) -> R) -> unsafe fn(A, B) -> R {
     f
 }
 

@@ -4,7 +4,6 @@
 //! nonblocking UART session, and WS2812 helpers from [`crate::board`].
 #![cfg(target_os = "none")]
 
-use embedded_hal::delay::DelayNs;
 use hk32f030m::EepromRegion;
 use hk32f030m::hal::{
     clock::BootPeripherals, eeprom, iwdg::Watchdog, system, tim1::Pwm977Hz, time::MillisecondTick,
@@ -16,7 +15,6 @@ use crate::board::{
     Buzzer, PowerButton, PowerLatch, StatusLed, Uart1Port, read_adc, set_headlights, show_pixels,
 };
 use crate::divider::Divider;
-use crate::signal::{ActiveInput, ActiveOutput};
 use crate::uart::UartSession;
 
 const POLL_PERIOD_MS: u8 = {
@@ -34,8 +32,8 @@ struct BoardPlatform {
 }
 
 impl BoardPlatform {
-    fn enter_ota(&mut self) -> ! {
-        self.tick.delay_ms(2);
+    fn enter_ota(&self) -> ! {
+        self.tick.wait_ms_at_least(2);
         system::sys_reset()
     }
 
@@ -66,7 +64,7 @@ impl Platform for BoardPlatform {
     }
 
     fn delay_ms(&mut self, ms: u32) {
-        self.tick.delay_ms(ms);
+        self.tick.wait_ms_at_least(ms);
     }
 
     fn show_pixels(&mut self, pixels: &[[u8; 3]; 10]) {

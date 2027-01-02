@@ -299,14 +299,7 @@ impl Shutdown {
 /// BMS-wait window after an ADV2 external shutdown request (`LCM_COMMAND_ID = 202`).
 pub const EXTERNAL_SHUTDOWN_WAIT_MS: u16 = 4_000;
 
-const EXTERNAL_SHUTDOWN_WAIT: NonZeroU16 = match NonZeroU16::new(EXTERNAL_SHUTDOWN_WAIT_MS) {
-    Some(v) => v,
-    #[expect(
-        clippy::unreachable,
-        reason = "EXTERNAL_SHUTDOWN_WAIT_MS (4_000) is statically non-zero"
-    )]
-    None => unreachable!(),
-};
+const EXTERNAL_SHUTDOWN_WAIT: NonZeroU16 = NonZeroU16::new(EXTERNAL_SHUTDOWN_WAIT_MS).unwrap();
 
 /// State of the ADV2 external shutdown animation/recovery window (`Power_Flag = 5`),
 /// niche-packed into 2 bytes via `Option<NonZeroU16>` countdown.

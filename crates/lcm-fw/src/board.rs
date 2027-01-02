@@ -21,7 +21,7 @@
 /// Board setup and shutdown shared by both bootloader slots.
 pub mod boot;
 
-use crate::signal::{ActiveHigh, ActiveInput, ActiveLow, ActiveOutput};
+use crate::signal::{ActiveHigh, ActiveLow};
 use crate::uart::{RxByte, UartIdle, UartPort};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, OutputPin};
@@ -214,9 +214,6 @@ pub const fn status_bar() -> Bitbang<Output<GPIOD_BASE, 4>> {
 pub fn show_pixels(pixels: &[[u8; 3]; 10]) {
     let Ok(()) = crate::status_bar::write(&mut status_bar(), pixels);
 }
-
-/// Default timeout (`ms`) for transmitting one short recovery or poll frame.
-pub const TX_TIMEOUT_MS: u32 = 10;
 
 /// Hardware `USART1` adapter implementing [`UartPort`] for the nonblocking session driver.
 pub(crate) struct Uart1Port(pub(crate) Uart1Ready);

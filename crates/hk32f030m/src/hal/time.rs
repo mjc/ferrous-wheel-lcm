@@ -1,8 +1,7 @@
-//! Cortex-M0 `SysTick` 1 ms timer implementing `embedded-hal::delay::DelayNs`.
+//! Cortex-M0 `SysTick` 1 ms polling timer.
 
 pub use crate::regs::SysTickReload;
 use cortex_m::peripheral::SYST;
-use embedded_hal::delay::DelayNs;
 
 const SYST_CSR_COUNTFLAG: u32 = 1 << 16;
 
@@ -14,11 +13,10 @@ const SYST_CSR_COUNTFLAG: u32 = 1 << 16;
 ///
 /// # Delay semantics
 ///
-/// - [`DelayNs::delay_ms`], [`DelayNs::delay_us`], and [`DelayNs::delay_ns`]
-///   honor the strict `embedded-hal` minimum-delay contract by delegating to
-///   [`Self::wait_ms_at_least`]: `0` returns immediately, while any positive
-///   duration drains stale `COUNTFLAG`, waits for a fresh rollover edge, and
-///   then counts `ms` full 1 ms intervals (elapsed time in `[ms, ms + 1]` ms).
+/// [`Self::wait_ms_at_least`] guarantees a minimum delay: `0` returns
+/// immediately, while any positive duration drains stale `COUNTFLAG`, waits for
+/// a fresh rollover edge, and then counts `ms` full 1 ms intervals (elapsed time
+/// in `[ms, ms + 1]` ms).
 #[derive(Debug)]
 pub struct MillisecondTick {
     _private: (),
@@ -58,40 +56,6 @@ impl MillisecondTick {
     }
 }
 
-impl DelayNs for MillisecondTick {
-    #[inline]
-    fn delay_ns(&mut self, ns: u32) {
-        self.wait_ms_at_least(ns.div_ceil(1_000_000));
-    }
-
-    #[inline]
-    fn delay_us(&mut self, us: u32) {
-        self.wait_ms_at_least(us.div_ceil(1_000));
-    }
-
-    #[inline]
-    fn delay_ms(&mut self, ms: u32) {
-        self.wait_ms_at_least(ms);
-    }
-}
-
-impl DelayNs for &MillisecondTick {
-    #[inline]
-    fn delay_ns(&mut self, ns: u32) {
-        self.wait_ms_at_least(ns.div_ceil(1_000_000));
-    }
-
-    #[inline]
-    fn delay_us(&mut self, us: u32) {
-        self.wait_ms_at_least(us.div_ceil(1_000));
-    }
-
-    #[inline]
-    fn delay_ms(&mut self, ms: u32) {
-        self.wait_ms_at_least(ms);
-    }
-}
-
 /// Return `true` if `SysTick` wrapped since the previous poll (clearing `COUNTFLAG`).
 ///
 /// Prefer [`MillisecondTick::tick`] when a [`MillisecondTick`] handle is available.
@@ -105,8 +69,8 @@ pub(crate) fn tick() -> bool {
 /// Wait `ms` 1 ms `SysTick` `COUNTFLAG` transitions (division-free hot path).
 ///
 /// Note that a stale `COUNTFLAG` or imminent rollover can cause elapsed time
-/// to be shorter than `ms` milliseconds. Use [`wait_ms_at_least`] for the
-/// strict `embedded-hal` minimum-delay contract.
+/// to be shorter than `ms` milliseconds. Use [`wait_ms_at_least`] for a strict
+/// minimum delay.
 pub(crate) fn wait_ms_ticks(mut ms: u32) {
     while ms != 0 {
         if tick() {

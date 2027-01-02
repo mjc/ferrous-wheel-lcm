@@ -116,10 +116,9 @@ fn pending_scan_resumes_on_timeout_even_across_clock_wrap() {
     let mut adc = Divider::<100>::fire_first();
     let mut buf = [0; lcm_core::MAX_FRAME];
     let start = 250u8;
-    uart.start(
+    uart.begin(
         &mut wire,
-        &VALUES_SETUP_SELECTIVE_REQUEST_FRAME,
-        PollKind::Telemetry,
+        Exchange::Poll(PollRequest::Telemetry(UniversalRequest::VescValues)),
         start,
     );
     assert!(uart.idle_when_due(&mut adc).is_none());

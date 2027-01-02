@@ -234,27 +234,6 @@ impl MainFlashPageRange {
         ))
     }
 
-    /// Remove and return the last page alongside the preceding range.
-    #[inline]
-    #[must_use]
-    pub const fn split_last(self) -> Option<(MainFlashPage, Self)> {
-        if self.is_empty() {
-            return None;
-        }
-        // Invariant: `FLASH_BASE <= self.start < self.end`, so subtracting
-        // `PAGE_SIZE_U32` stays at or above `FLASH_BASE` (non-zero).
-        let Some(last) = NonZeroU32::new(self.end.get() - PAGE_SIZE_U32) else {
-            return None;
-        };
-        Some((
-            MainFlashPage(last),
-            Self {
-                start: self.start,
-                end: last,
-            },
-        ))
-    }
-
     /// Iterate over every validated [`MainFlashPage`] in ascending address order.
     #[inline]
     #[must_use]
@@ -292,15 +271,6 @@ impl Iterator for MainFlashPageIter {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let remaining = self.0.len();
         (remaining, Some(remaining))
-    }
-}
-
-impl DoubleEndedIterator for MainFlashPageIter {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        let (page, rest) = self.0.split_last()?;
-        self.0 = rest;
-        Some(page)
     }
 }
 
@@ -629,9 +599,7 @@ mod tests {
         assert_eq!(empty_start.len(), 0);
         assert_eq!(empty_start.first(), None);
         assert_eq!(empty_start.split_first(), None);
-        assert_eq!(empty_start.split_last(), None);
         assert_eq!(empty_start.into_iter().next(), None);
-        assert_eq!(empty_start.into_iter().next_back(), None);
 
         let empty_end = MainFlashPageRange::from_indices(128, 128).unwrap();
         assert!(empty_end.is_empty());
@@ -644,9 +612,6 @@ mod tests {
         let (head, tail) = single.split_first().unwrap();
         assert_eq!(head, MainFlashPage::from_index(2).unwrap());
         assert!(tail.is_empty());
-        let (last, prefix) = single.split_last().unwrap();
-        assert_eq!(last, head);
-        assert!(prefix.is_empty());
 
         let slot_a = MainFlashPageRange::from_indices(2, 16).unwrap();
         assert_eq!(slot_a.len(), 14);
@@ -660,17 +625,11 @@ mod tests {
         assert_eq!(iter.next(), None);
         assert_eq!(iter.next(), None);
 
-        let mut rev = slot_a.into_iter().rev();
-        for idx in (2u8..16).rev() {
-            assert_eq!(rev.next(), MainFlashPage::from_index(idx));
-        }
-        assert_eq!(rev.next(), None);
-
         let full = MainFlashPageRange::from_indices(0, MAIN_FLASH_PAGES_U8).unwrap();
         assert_eq!(full.len(), 128);
         assert_eq!(full.into_iter().count(), 128);
         assert_eq!(
-            full.into_iter().next_back(),
+            full.into_iter().last(),
             MainFlashPage::from_index(MAIN_FLASH_PAGES_U8 - 1)
         );
     }

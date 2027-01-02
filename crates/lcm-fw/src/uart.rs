@@ -79,26 +79,9 @@ pub trait UartRequest: Copy {
     }
 }
 
-/// General-purpose caller-supplied frame and response tag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Frame<K> {
-    tx: Option<&'static [u8]>,
-    kind: K,
-}
-
-impl<K: Copy> UartRequest for Frame<K> {
-    type Kind = K;
-    fn frame(self) -> Option<&'static [u8]> {
-        self.tx
-    }
-    fn kind(self) -> K {
-        self.kind
-    }
-}
-
 /// Single-owner nonblocking request/response session using wrapping 8-bit millisecond ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UartSession<K: Copy = u8, R: UartRequest<Kind = K> = Frame<K>> {
+pub struct UartSession<K: Copy, R: UartRequest<Kind = K>> {
     request: Option<R>,
     phase: Phase,
     pos: u8,
@@ -274,18 +257,6 @@ pub(crate) fn verified_payload(frame: &[u8]) -> Option<&[u8]> {
     }
 }
 
-impl<K: Copy> UartSession<K> {
-    /// Start a static frame with a caller-supplied reply tag.
-    pub fn start(&mut self, port: &mut impl UartPort, tx: &'static [u8], kind: K, now_ms: u8) {
-        self.begin(port, Frame { tx: Some(tx), kind }, now_ms);
-    }
-
-    /// Start a frame stored in the shared TX/RX buffer.
-    pub fn start_buffered(&mut self, port: &mut impl UartPort, kind: K, now_ms: u8) {
-        self.begin(port, Frame { tx: None, kind }, now_ms);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -295,6 +266,32 @@ mod tests {
     use std::collections::VecDeque;
     use std::vec::Vec;
     use vesc_protocol::{parse_short_frame, seal_short_frame};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Frame<K> {
+        tx: Option<&'static [u8]>,
+        kind: K,
+    }
+
+    impl<K: Copy> UartRequest for Frame<K> {
+        type Kind = K;
+        fn frame(self) -> Option<&'static [u8]> {
+            self.tx
+        }
+        fn kind(self) -> K {
+            self.kind
+        }
+    }
+
+    impl<K: Copy> UartSession<K, Frame<K>> {
+        fn start(&mut self, port: &mut impl UartPort, tx: &'static [u8], kind: K, now_ms: u8) {
+            self.begin(port, Frame { tx: Some(tx), kind }, now_ms);
+        }
+
+        fn start_buffered(&mut self, port: &mut impl UartPort, kind: K, now_ms: u8) {
+            self.begin(port, Frame { tx: None, kind }, now_ms);
+        }
+    }
 
     struct MockPort {
         tx_accept: usize,

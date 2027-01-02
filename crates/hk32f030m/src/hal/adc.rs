@@ -131,16 +131,6 @@ impl Millivolts {
     /// Maximum value representable by the ADC reference.
     pub const MAX: u16 = 3_300;
 
-    /// Construct a validated millivolt value.
-    #[must_use]
-    pub const fn try_new(mv: u16) -> Option<Self> {
-        if mv <= Self::MAX {
-            Some(Self(mv))
-        } else {
-            None
-        }
-    }
-
     /// Construct a compile-time millivolt threshold.
     ///
     /// # Panics

@@ -9,30 +9,6 @@
 use core::convert::Infallible;
 use embedded_hal::digital::{InputPin, OutputPin, PinState};
 
-/// Logical digital input whose electrical polarity is encoded in its type.
-pub trait ActiveInput {
-    /// Return `true` when the signal is in its active electrical state.
-    fn is_active(&mut self) -> bool;
-}
-
-/// Logical digital output whose electrical polarity is encoded in its type.
-pub trait ActiveOutput {
-    /// Drive the signal to its active (`true`) or inactive (`false`) state.
-    fn set_active(&mut self, active: bool);
-
-    /// Drive the signal to its active electrical state.
-    #[inline(always)]
-    fn activate(&mut self) {
-        self.set_active(true);
-    }
-
-    /// Drive the signal to its inactive electrical state.
-    #[inline(always)]
-    fn deactivate(&mut self) {
-        self.set_active(false);
-    }
-}
-
 /// Digital signal wrapper whose electrical polarity is encoded in `ACTIVE_HIGH`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Signal<P, const ACTIVE_HIGH: bool>(P);
@@ -58,11 +34,10 @@ impl<P, const ACTIVE_HIGH: bool> Signal<P, ACTIVE_HIGH> {
     }
 }
 
-impl<P: InputPin<Error = Infallible>, const ACTIVE_HIGH: bool> ActiveInput
-    for Signal<P, ACTIVE_HIGH>
-{
+impl<P: InputPin<Error = Infallible>, const ACTIVE_HIGH: bool> Signal<P, ACTIVE_HIGH> {
+    /// Return `true` when the signal is in its active electrical state.
     #[inline(always)]
-    fn is_active(&mut self) -> bool {
+    pub fn is_active(&mut self) -> bool {
         if ACTIVE_HIGH {
             let Ok(high) = self.0.is_high();
             high
@@ -73,12 +48,23 @@ impl<P: InputPin<Error = Infallible>, const ACTIVE_HIGH: bool> ActiveInput
     }
 }
 
-impl<P: OutputPin<Error = Infallible>, const ACTIVE_HIGH: bool> ActiveOutput
-    for Signal<P, ACTIVE_HIGH>
-{
+impl<P: OutputPin<Error = Infallible>, const ACTIVE_HIGH: bool> Signal<P, ACTIVE_HIGH> {
+    /// Drive the signal to its active (`true`) or inactive (`false`) state.
     #[inline(always)]
-    fn set_active(&mut self, active: bool) {
+    pub fn set_active(&mut self, active: bool) {
         let Ok(()) = self.0.set_state(PinState::from(active == ACTIVE_HIGH));
+    }
+
+    /// Drive the signal to its active electrical state.
+    #[inline(always)]
+    pub fn activate(&mut self) {
+        self.set_active(true);
+    }
+
+    /// Drive the signal to its inactive electrical state.
+    #[inline(always)]
+    pub fn deactivate(&mut self) {
+        self.set_active(false);
     }
 }
 

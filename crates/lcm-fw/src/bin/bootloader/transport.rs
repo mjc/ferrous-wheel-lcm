@@ -4,23 +4,20 @@ use core::{
     num::NonZeroU32,
 };
 
-use super::{
-    frame::{FrameBuffer, RequestPage, RxFrame},
-    nonzero_u32,
-};
+use super::frame::{FrameBuffer, RequestPage, RxFrame};
 use hk32f030m::hal::{
     clock::BootPeripherals,
     usart::{RxPoll, TransmitTimeout},
 };
-use lcm_fw::board::TX_TIMEOUT_MS;
 use lcm_protocol::update::{BodyPage, ImageVersion};
 
 const CONFIRM_COUNT: u32 = 3;
-const RX_TIMEOUT_MS: u32 = 150;
-const TX_BUDGET: NonZeroU32 = nonzero_u32(TX_TIMEOUT_MS + 2);
-const MAX_DRAIN_POLLS: NonZeroU32 = nonzero_u32(64);
+const RX_TIMEOUT_MS: NonZeroU32 = NonZeroU32::new(150).unwrap();
+const TX_TIMEOUT_MS: u32 = 10;
+const TX_BUDGET: NonZeroU32 = NonZeroU32::new(TX_TIMEOUT_MS + 2).unwrap();
+const MAX_DRAIN_POLLS: NonZeroU32 = NonZeroU32::new(64).unwrap();
 // 12 ticks without pre-clearing SysTick COUNTFLAG guarantees >= 10 ms between confirmations.
-const CONFIRM_GAP_TICKS: NonZeroU32 = nonzero_u32(12);
+const CONFIRM_GAP_TICKS: NonZeroU32 = NonZeroU32::new(12).unwrap();
 
 #[derive(Clone, Copy)]
 pub(super) enum Request {
@@ -101,7 +98,7 @@ impl<'hw> Transport<'hw> {
     #[inline(always)]
     pub(super) fn incoming(&self) -> impl Iterator<Item = RxPoll> + use<'hw> {
         let peripherals = self.0;
-        let mut ticks_left = nonzero_u32(RX_TIMEOUT_MS);
+        let mut ticks_left = RX_TIMEOUT_MS;
         from_fn(move || {
             ticks_left = NonZeroU32::new(ticks_left.get() - u32::from(peripherals.tick.tick()))?;
             Some(peripherals.uart1.poll_rx())
