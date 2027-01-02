@@ -3,6 +3,8 @@ use crate::chip::{
     CHARGER_ENABLE_PIN, FLASH_BASE, GPIO_BRR, GPIOA_BASE, GPIOB_BASE, GPIOC_BASE, GPIOD_BASE,
     INITIAL_MSP, OPT_KEY1, OPT_KEY2,
 };
+use hk32f030m::memory::HSI_TRIM_ADDR;
+use hk32f030m::regs::{IWDG_KEY_UNLOCK, SYST_CSR, USART1_BASE, rcc, usart1};
 const CODE_OFFSET: usize = VECTORS_LEN + 8;
 use lcm_protocol::update::{APP_BASE, APP_MARKER, BOOTLOADER_MARKER};
 
@@ -72,22 +74,20 @@ fn patch_literal_refs(
 /// RCC clocks, GPIOA/C/D init (preserving PA13/PA14 and PD5 SWDIO), USART1,
 /// and `SysTick` setup, plus an optional trailing fault instruction sequence.
 fn build_gcc_startup_fixture(extra_insns: &[u16], extra_pool: &[u32]) -> Vec<u8> {
-    const USART1_BASE: u32 = 0x4001_3800;
-    const SYSTICK_BASE: u32 = 0xe000_e010;
     const CODE_OFF: usize = 16;
 
     let mut code = vec![
-        // RCC_AHBENR (offset 0x14): enable GPIOA/B/C/D clocks
+        // RCC_AHBENR: enable GPIOA/B/C/D clocks
         0u16, // ldr r0, =RCC_BASE
-        ldr_imm(1, 0, 0x14),
-        0, // ldr r2, =0x001e_0000
+        ldr_imm(1, 0, rcc::AHBENR),
+        0, // ldr r2, =rcc::AHBENR_GPIOA_TO_D
         orrs(1, 2),
-        str_imm(1, 0, 0x14),
-        // RCC_APB2ENR (offset 0x18): enable USART1 clock
-        ldr_imm(1, 0, 0x18),
-        0, // ldr r2, =0x0000_4000
+        str_imm(1, 0, rcc::AHBENR),
+        // RCC_APB2ENR: enable USART1 clock
+        ldr_imm(1, 0, rcc::APB2ENR),
+        0, // ldr r2, =rcc::APB2ENR_USART1
         orrs(1, 2),
-        str_imm(1, 0, 0x18),
+        str_imm(1, 0, rcc::APB2ENR),
         // GPIOA: safe RMW on MODER for PA2/PA3 (leaves PA13/PA14 SWD untouched)
         0, // ldr r0, =GPIOA_BASE
         ldr_imm(1, 0, GPIO_MODER),
@@ -109,14 +109,14 @@ fn build_gcc_startup_fixture(extra_insns: &[u16], extra_pool: &[u32]) -> Vec<u8>
         0, // ldr r2, =0x0000_300c
         bics(1, 2),
         str_imm(1, 0, GPIO_MODER),
-        // USART1: BRR (0x0c) and CR1 (0x00)
+        // USART1: BRR and CR1
         0, // ldr r0, =USART1_BASE
         movs_imm(1, 0x68),
-        str_imm(1, 0, 0x0c),
+        str_imm(1, 0, usart1::BRR),
         movs_imm(1, 0x0d), // UE | TE | RE
-        str_imm(1, 0, 0x00),
+        str_imm(1, 0, usart1::CR1),
         // SysTick: LOAD (0x04), VAL (0x08), CTRL (0x00)
-        0, // ldr r0, =SYSTICK_BASE
+        0, // ldr r0, =SYST_CSR
         0, // ldr r1, =47_999
         str_imm(1, 0, 0x04),
         movs_imm(1, 0),
@@ -127,14 +127,14 @@ fn build_gcc_startup_fixture(extra_insns: &[u16], extra_pool: &[u32]) -> Vec<u8>
 
     let mut pool = vec![
         RCC_BASE,
-        0x001e_0000,
-        0x0000_4000,
+        rcc::AHBENR_GPIOA_TO_D,
+        rcc::APB2ENR_USART1,
         GPIOA_BASE,
         GPIOC_BASE,
         GPIOD_BASE,
         0x0000_300c,
         USART1_BASE,
-        SYSTICK_BASE,
+        SYST_CSR,
         47_999,
     ];
     let mut pool_refs: Vec<(usize, u16, usize)> = vec![
@@ -518,7 +518,7 @@ fn standalone_allows_normal_gpio_and_rejects_swd_pin_reconfiguration() {
         FLASH_BASE,
         Some(BOOTLOADER_MARKER),
         &[0x4801, 0x6801, 0xe7fe, 0x46c0],
-        &[0x1fff_f820],
+        &[HSI_TRIM_ADDR],
     );
     verify_binary(Policy::Standalone, FLASH_BASE, &hsi_trim).unwrap();
 }
@@ -603,7 +603,7 @@ fn app_allows_iwdg_reload_only() {
         APP_BASE,
         Some(APP_MARKER),
         &[0x4801, 0x4902, 0x6001, 0xe7fe],
-        &[IWDG_KR, 0x5555],
+        &[IWDG_KR, IWDG_KEY_UNLOCK],
     );
     assert!(matches!(
         verify_binary(Policy::App, APP_BASE, &unlock),
@@ -1102,7 +1102,7 @@ fn fwbl_helper_before_reset_and_shim_reset_in_vectors_are_audited() {
 
     // 2. Shim-marked image whose reset vector points into the vector table before offset 72.
     let mut shim_img = vec![0xffu8; 128];
-    shim_img[0..4].copy_from_slice(&0x2000_0800u32.to_le_bytes());
+    shim_img[0..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
     shim_img[4..8].copy_from_slice(&(FLASH_BASE + 8 + 1).to_le_bytes()); // target inside vectors
     // Store GPIOB_MODER = 0 at offset 8 before the PVSHM004 marker at offset 64.
     let evil: [u16; 4] = [ldr_lit(0, 1), movs_imm(1, 0), str_imm(1, 0, 0), 0xe7fe];

@@ -5,8 +5,9 @@ use super::swd::{
 };
 use super::*;
 use crate::chip::{
-    EEPROM_START as HK32_EEPROM_START, LOADER_PROTECTED, OBR_OPTERR, OBR_RDPRT1, OBR_RDPRT2,
-    OPT_BYTES_WORD_END as HK32_OPT_BYTES_WORD_END, SYSTEM_MEM_START as HK32_SYSTEM_MEM_START,
+    EEPROM_START as HK32_EEPROM_START, FLASH_OPTKEYR, LOADER_PROTECTED, OBR_OPTERR, OBR_RDPRT1,
+    OBR_RDPRT2, OPT_BYTES_BASE, OPT_BYTES_WORD_END as HK32_OPT_BYTES_WORD_END,
+    SYSTEM_MEM_START as HK32_SYSTEM_MEM_START,
 };
 use probe_rs::config::{MemoryRegion, NvmRegion, Registry};
 use probe_rs::probe::list::{Accessibility, ProbeListItem};
@@ -293,8 +294,8 @@ fn prepare_plan_stages_only_ordinary_flash() {
     assert!(loader.has_data_for_address(swd::FLASH_END - 1));
     assert!(!loader.has_data_for_address(swd::FLASH_BASE - 1));
     assert!(!loader.has_data_for_address(swd::FLASH_END));
-    assert!(!loader.has_data_for_address(0x1fff_f800)); // option bytes
-    assert!(!loader.has_data_for_address(0x0c00_0000)); // EEPROM
+    assert!(!loader.has_data_for_address(u64::from(OPT_BYTES_BASE))); // option bytes
+    assert!(!loader.has_data_for_address(EEPROM_START)); // EEPROM
     assert!(!loader.has_data_for_address(swd::SRAM_BASE));
 }
 
@@ -449,7 +450,7 @@ fn validate_staged_loader_rejects_wrong_address_and_length() {
         .to_string();
     assert!(err.contains("EEPROM"), "unexpected error: {err}");
 
-    let err = validate_staged_chunks(&[(0x4002_2008, &[0x00; 4])], &full)
+    let err = validate_staged_chunks(&[(u64::from(FLASH_OPTKEYR), &[0x00; 4])], &full)
         .unwrap_err()
         .to_string();
     assert!(err.contains("peripheral space"), "unexpected error: {err}");

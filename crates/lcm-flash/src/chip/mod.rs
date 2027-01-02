@@ -23,7 +23,7 @@ pub use hk32f030m::regs::{
     SWD_OTYPE_MASK, SYSCFG_BASE, SYSCFG_END,
 };
 pub use lcm_protocol::update::APP_WRITABLE_MASK as LOADER_PROTECTED;
-pub use protection::{OptionBytes, WriteProtection};
+pub use protection::{OPTION_BYTE_WORDS, OptionBytes, WriteProtection};
 
 /// `PC5` pin left as a floating input by the bootloader and blocked from being driven by apps.
 ///

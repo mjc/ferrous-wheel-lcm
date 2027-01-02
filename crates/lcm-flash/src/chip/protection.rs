@@ -11,6 +11,18 @@ const IWDG_CUSTOM_RELOAD_KEY: u32 = 0x5b1e;
 const LSI_FOLLOWS_LSION_KEY: u32 = 0x369c;
 const CPU_DEBUG_CLOCK_DISABLED_KEY: u32 = 0x12de;
 
+/// Number of 32-bit Option Byte words (`OB0..=OB5`) in HK32F030M Option Bytes.
+pub const OPTION_BYTE_WORDS: usize = {
+    let span = hk32f030m::memory::OPT_BYTES_WORD_END - hk32f030m::memory::OPT_BYTES_BASE;
+    assert!(span.is_multiple_of(4));
+    let count = span / 4;
+    let [b0, b1, b2, b3] = count.to_le_bytes();
+    assert!(b1 == 0 && b2 == 0 && b3 == 0);
+    let mut bytes = [0u8; core::mem::size_of::<usize>()];
+    bytes[0] = b0;
+    usize::from_le_bytes(bytes)
+};
+
 /// Decoded snapshot of the `FLASH_WRPR` write-protection register.
 ///
 /// Each bit covers a flash write-protection group where `1` means writable and
@@ -144,7 +156,7 @@ pub struct OptionBytes {
     /// Raw `FLASH_OBR` register value (`0x4002_201C`).
     pub obr: u32,
     /// Raw Option Byte words `OB0..OB5` (`0x1FFF_F800..0x1FFF_F818`).
-    pub words: [u32; 6],
+    pub words: [u32; OPTION_BYTE_WORDS],
 }
 
 impl OptionBytes {

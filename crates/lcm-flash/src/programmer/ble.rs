@@ -4,7 +4,8 @@ use anyhow::{Context, Result, ensure};
 use hk32f030m::PAGE_SIZE;
 use lcm_protocol::bridge::{
     CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET,
-    CMD_UPDATE_STATUS, OtaState, UpdateStatus, UpdateStatusError,
+    CMD_UPDATE_STATUS, OtaState, UPDATE_ARM_STARTED, UPDATE_BEGIN_STARTED, UPDATE_MAX_ATTEMPTS,
+    UPDATE_RETRY_DELAY_MS, UPDATE_WAIT_TIMEOUT_MS, UpdateStatus, UpdateStatusError,
 };
 use lcm_protocol::update::ImageVersion;
 use lcm_protocol::update::{self, APP_SLOT_SIZE};
@@ -18,11 +19,21 @@ use vescpkg_client::{
     AppDataExchangeError, AppDataReply, DeviceTarget, VescSession, open_vesc_session,
 };
 
+const fn millis_u32(ms: u32) -> Duration {
+    let [b0, b1, b2, b3] = ms.to_le_bytes();
+    Duration::from_millis(u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0]))
+}
+
+const fn millis_u16(ms: u16) -> Duration {
+    let [b0, b1] = ms.to_le_bytes();
+    Duration::from_millis(u64::from_le_bytes([b0, b1, 0, 0, 0, 0, 0, 0]))
+}
+
 const EXCHANGE_MAX_ATTEMPTS: u8 = 3;
 const EXCHANGE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
-const BOOTLOADER_UPDATE_TIMEOUT: Duration = Duration::from_secs(45);
-const ENTER_OTA_RETRY_INTERVAL: Duration = Duration::from_millis(1_500);
-const ENTER_OTA_MAX_TRIGGERS: u8 = 6;
+const BOOTLOADER_UPDATE_TIMEOUT: Duration = millis_u32(UPDATE_WAIT_TIMEOUT_MS);
+const ENTER_OTA_RETRY_INTERVAL: Duration = millis_u16(UPDATE_RETRY_DELAY_MS);
+const ENTER_OTA_MAX_TRIGGERS: u8 = UPDATE_MAX_ATTEMPTS;
 const OTA_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const _: () = assert!(APP_SLOT_SIZE.is_multiple_of(PAGE_SIZE));
 
@@ -388,10 +399,15 @@ fn classify_ack_reply(
     expected_opcode: u8,
     reply: &[u8],
 ) -> AppDataReply<std::result::Result<(), AckMismatch>, Infallible> {
+    let expected_status = match expected_opcode {
+        CMD_UPDATE_BEGIN => UPDATE_BEGIN_STARTED,
+        CMD_UPDATE_ARM => UPDATE_ARM_STARTED,
+        _ => 0,
+    };
     match reply.first().copied() {
         Some(opcode) if opcode != expected_opcode => AppDataReply::Ignore,
         None => AppDataReply::Ignore,
-        Some(_) if reply == [expected_opcode, 0] => AppDataReply::Match(Ok(())),
+        Some(_) if reply == [expected_opcode, expected_status] => AppDataReply::Match(Ok(())),
         Some(_) => AppDataReply::Match(Err(AckMismatch::from_reply(reply))),
     }
 }
@@ -430,6 +446,9 @@ fn exchange_status_reply(session: &mut VescSession) -> Result<UpdateStatus, Exch
 #[cfg(test)]
 mod update_tests {
     use super::*;
+    use lcm_protocol::bridge::{
+        PAGE_STATUS_INVALID_LENGTH, PAGE_STATUS_REJECTED, UPDATE_BEGIN_REJECTED,
+    };
 
     #[test]
     fn status_parses_all_fields_and_rejects_bad_wire_values() {
@@ -508,7 +527,7 @@ mod update_tests {
         let mut attempts = 0;
         let result: Result<()> = exchange_with_retry(Request::Page(109), || {
             attempts += 1;
-            Err(rejected(&[CMD_UPDATE_PAGE, 0xff]))
+            Err(rejected(&[CMD_UPDATE_PAGE, PAGE_STATUS_REJECTED]))
         });
         assert_eq!(attempts, 1);
         assert_eq!(
@@ -561,7 +580,7 @@ mod update_tests {
     #[test]
     fn page_ack_rejections_fail_immediately() {
         let current = update::PageIndex::try_new(11).unwrap();
-        for status in [0xfe, 0xff] {
+        for status in [PAGE_STATUS_INVALID_LENGTH, PAGE_STATUS_REJECTED] {
             assert_eq!(
                 classify_page_ack_reply(current, &[CMD_UPDATE_PAGE, status]),
                 AppDataReply::Match(Err(AckMismatch::from_reply(&[CMD_UPDATE_PAGE, status,])))
@@ -619,10 +638,7 @@ mod update_tests {
     }
 
     fn short_reply(payload: &[u8; 3]) -> [u8; 8] {
-        let mut frame = [0; 8];
-        frame[2..5].copy_from_slice(payload);
-        assert!(vesc_protocol::seal_short_frame(&mut frame));
-        frame
+        vesc_protocol::encode_short_frame::<8>(payload).unwrap()
     }
 
     struct RepeatingReplies {
@@ -657,7 +673,10 @@ mod update_tests {
     #[test]
     fn begin_and_arm_retry_recover_after_timeouts() {
         for (command, bad_reply) in [
-            ("CMD_UPDATE_BEGIN", [CMD_UPDATE_BEGIN, 1]),
+            (
+                "CMD_UPDATE_BEGIN",
+                [CMD_UPDATE_BEGIN, UPDATE_BEGIN_REJECTED],
+            ),
             ("CMD_UPDATE_ARM", [CMD_UPDATE_ARM, 3]),
         ] {
             let request = Request::Command(command);
@@ -834,7 +853,7 @@ mod update_tests {
 
     #[test]
     fn monitor_sends_six_recovery_triggers_at_fixed_spacing() {
-        let expected: Vec<_> = (1..=6u8)
+        let expected: Vec<_> = (1..=ENTER_OTA_MAX_TRIGGERS)
             .map(|attempt| (attempt, ENTER_OTA_RETRY_INTERVAL * u32::from(attempt - 1)))
             .collect();
         assert_eq!(trigger_times(&mut monitor(true)), expected);
@@ -880,7 +899,7 @@ mod update_tests {
 
     #[test]
     fn monitor_times_out_after_the_update_window() {
-        let window = Duration::from_secs(45);
+        let window = BOOTLOADER_UPDATE_TIMEOUT;
         let before = window - Duration::from_millis(1);
         assert!(!UpdateMonitor::expired(before));
         assert!(UpdateMonitor::expired(window));

@@ -2,10 +2,14 @@
 
 use crate::chip::{
     FLASH_BASE as HK32_FLASH_BASE, FLASH_OBR_ADDR, FLASH_SIZE as FLASH_LEN,
-    FLASH_WRPR_ADDR as HK32_FLASH_WRPR_ADDR, MemoryArea, OptionBytes, SRAM_BASE as HK32_SRAM_BASE,
-    SRAM_END as HK32_SRAM_END, classify_range,
+    FLASH_WRPR_ADDR as HK32_FLASH_WRPR_ADDR, MemoryArea, OPTION_BYTE_WORDS, OptionBytes,
+    SRAM_BASE as HK32_SRAM_BASE, SRAM_END as HK32_SRAM_END, classify_range,
 };
 use anyhow::{Context, Result, bail, ensure};
+use hk32f030m::regs::{
+    CPUID_ARM_CORTEX_M0, CPUID_IMPLEMENTER_PARTNO_MASK, DBGMCU_DEV_ID_MASK, DBGMCU_IDCODE,
+    HK32F030M_DEV_ID, RCC_BASE, SCB_CPUID, rcc,
+};
 use probe_rs::config::{
     CoreType, MemoryRange, MemoryRegion, NvmRegion, RamRegion, RawFlashAlgorithm, Registry,
 };
@@ -42,9 +46,6 @@ pub(super) const OPT_BYTES_START: u64 = widen_u32(crate::chip::OPT_BYTES_BASE);
 const _: () = assert!(FLASH_LEN == 16_384 && hk32f030m::memory::FLASH_SIZE_U32 == 16_384);
 const _: () = assert!(FLASH_PAGE_SIZE == 128 && hk32f030m::memory::PAGE_SIZE == 128);
 const CORE_INDEX: usize = 0;
-const SCB_CPUID: u64 = 0xe000_ed00;
-const DBGMCU_IDCODE: u64 = 0x4001_5800;
-const APB2ENR_DBGMCUEN: u32 = 1 << 22;
 
 fn expect_single<'a, T: 'a>(iter: impl Iterator<Item = &'a T>, label: &str) -> Result<&'a T> {
     let mut iter = iter;
@@ -174,12 +175,12 @@ impl StLink {
 
         {
             let mut core = session.core(CORE_INDEX)?;
-            let cpuid = core.read_word_32(SCB_CPUID)?;
+            let cpuid = core.read_word_32(u64::from(SCB_CPUID))?;
             check_identity(cpuid, None)?;
-            let apb2enr = u64::from(hk32f030m::regs::RCC_BASE + hk32f030m::regs::rcc::APB2ENR);
+            let apb2enr = u64::from(RCC_BASE + rcc::APB2ENR);
             let apb2 = core.read_word_32(apb2enr)?;
-            if apb2 & APB2ENR_DBGMCUEN != 0 {
-                let id = core.read_word_32(DBGMCU_IDCODE)?;
+            if apb2 & rcc::APB2ENR_DBGMCUEN != 0 {
+                let id = core.read_word_32(u64::from(DBGMCU_IDCODE))?;
                 check_identity(cpuid, Some(id))?;
                 eprintln!("Cortex-M0, DBGMCU_IDCODE {id:#010x}");
             } else {
@@ -197,11 +198,14 @@ impl StLink {
 // multiple parts). Never change target clock gates just to read that ID.
 pub(super) fn check_identity(cpuid: u32, id: Option<u32>) -> Result<()> {
     ensure!(
-        cpuid & 0xff00_fff0 == 0x4100_c200,
+        cpuid & CPUID_IMPLEMENTER_PARTNO_MASK == CPUID_ARM_CORTEX_M0,
         "expected ARM Cortex-M0, got CPUID {cpuid:#010x}"
     );
     if let Some(raw) = id {
-        ensure!(raw & 0xfff == 3, "unexpected DBGMCU_IDCODE {raw:#010x}");
+        ensure!(
+            raw & DBGMCU_DEV_ID_MASK == HK32F030M_DEV_ID,
+            "unexpected DBGMCU_IDCODE {raw:#010x}"
+        );
     }
     Ok(())
 }
@@ -240,7 +244,7 @@ impl super::FlashDevice for StLink {
         let obr = core
             .read_word_32(u64::from(FLASH_OBR_ADDR))
             .with_context(|| format!("read FLASH_OBR at {FLASH_OBR_ADDR:#010x}"))?;
-        let mut words = [0u32; 6];
+        let mut words = [0u32; OPTION_BYTE_WORDS];
         for (word, addr) in words.iter_mut().zip((OPT_BYTES_START..).step_by(4)) {
             *word = core
                 .read_word_32(addr)

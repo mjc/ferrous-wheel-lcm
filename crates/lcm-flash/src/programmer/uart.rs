@@ -8,7 +8,7 @@ use std::{
 };
 use vesc_protocol::ShortFrameDecoder;
 
-const BAUD: u32 = 115_200;
+const BAUD: u32 = hk32f030m::UART_BAUD_RATE;
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
 

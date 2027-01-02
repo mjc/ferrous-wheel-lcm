@@ -1,7 +1,7 @@
 //! Check the linked firmware before turning it into a flash image.
 use super::command_output;
 use anyhow::{Context, Result, ensure};
-use hk32f030m::{SRAM_BASE, SRAM_END};
+use hk32f030m::{RAMCODE_MAX_LEN, SRAM_BASE, SRAM_END};
 use std::{fs, path::Path, process::Command};
 
 const ELF32_HEADER_SIZE: usize = 52;
@@ -21,8 +21,8 @@ pub(super) fn audit(elf: &Path, flash: core::ops::Range<u32>) -> Result<usize> {
     let sections = command_output(Command::new("arm-none-eabi-size").arg("-A").arg(elf))?;
     let ramcode = section_size(&sections, ".ramcode")?;
     ensure!(
-        ramcode <= 256,
-        "{} .ramcode is {ramcode} B (limit 256 B)",
+        ramcode <= RAMCODE_MAX_LEN,
+        "{} .ramcode is {ramcode} B (limit {RAMCODE_MAX_LEN} B)",
         elf.display()
     );
     for section in [".data", ".bss"] {

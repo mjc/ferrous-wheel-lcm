@@ -86,7 +86,7 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> String {
 fn audit_and_flash_dry_run_reject_missing_reset_handler() {
     let dir = tempfile::tempdir().unwrap();
     let mut vector_only = Vec::new();
-    vector_only.extend_from_slice(&0x2000_0800u32.to_le_bytes());
+    vector_only.extend_from_slice(&chip::INITIAL_MSP.to_le_bytes());
     vector_only.extend_from_slice(&0x0800_0009u32.to_le_bytes());
     let bin = write_file(dir.path(), "vector-only.bin", &vector_only);
     for args in [vec!["audit", &bin], vec!["flash", "--dry-run", &bin]] {

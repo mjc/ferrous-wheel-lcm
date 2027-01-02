@@ -187,7 +187,7 @@ pub(crate) fn test_bl_image(len: usize) -> Vec<u8> {
         magic: *ResidentBootloader::MAGIC,
         entry_pc: BL_BASE + u32::try_from(lcm_protocol::update::BL_HEADER_LEN).unwrap() + 1,
         body_len: 0,
-        bl_version: 1,
+        bl_version: lcm_protocol::update::BL_VERSION_CURRENT,
         app_start_page: lcm_protocol::update::BOOTLOADER_PAGES_U8,
         fnv32: 0,
     };
