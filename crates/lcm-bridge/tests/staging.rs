@@ -60,10 +60,12 @@ fn handle_frame(
     frame: &[u8],
     response: &mut [u8; update::RESPONSE_LEN],
 ) -> FrameStatus {
-    let Some(payload) = vesc_protocol::parse_short_frame(frame) else {
+    let Some(event) =
+        vesc_protocol::parse_short_frame(frame).and_then(update::decode_request_payload)
+    else {
         return FrameStatus::Ignored;
     };
-    bridge.handle_payload(payload, response)
+    bridge.handle_event(event, response)
 }
 
 fn request_page(

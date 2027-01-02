@@ -3,15 +3,10 @@
 
 #![deny(warnings, clippy::pedantic)]
 
-use lcm_protocol::update::{
-    APP_BODY_SIZE, APP_MARKER, APP_MARKER_LEN, APP_SLOT_SIZE, MANIFEST_VERSION_OFFSET,
-    V0_0_2_IMAGE_TAG,
-};
+use lcm_protocol::update::{APP_MARKER, APP_SLOT_SIZE, V0_0_2_IMAGE_TAG, verify_app};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-
-const MANIFEST_OFFSET: usize = APP_BODY_SIZE;
 
 fn resolve_embedded_app_path() -> Option<PathBuf> {
     if let Some(raw) = env::var_os("LCM_EMBED_APP")
@@ -60,27 +55,18 @@ fn validate_lcm_file(path: &PathBuf) {
         path.display(),
         bytes.len()
     );
-    assert_eq!(
-        &bytes[..APP_MARKER_LEN],
-        APP_MARKER,
+    // `verify_app` also accepts Slot B updater images, which must not be embedded as apps.
+    assert!(
+        bytes.starts_with(APP_MARKER),
         "embedded LCM image {} is missing body marker",
         path.display()
     );
-    assert_eq!(
-        &bytes[MANIFEST_OFFSET..MANIFEST_OFFSET + APP_MARKER_LEN],
-        APP_MARKER,
-        "embedded LCM image {} is missing manifest marker",
-        path.display()
-    );
-    let version = u32::from_le_bytes([
-        bytes[MANIFEST_OFFSET + MANIFEST_VERSION_OFFSET],
-        bytes[MANIFEST_OFFSET + MANIFEST_VERSION_OFFSET + 1],
-        bytes[MANIFEST_OFFSET + MANIFEST_VERSION_OFFSET + 2],
-        bytes[MANIFEST_OFFSET + MANIFEST_VERSION_OFFSET + 3],
-    ]);
     assert!(
-        version != 0,
-        "embedded LCM image {} has version 0",
+        <&[u8; APP_SLOT_SIZE]>::try_from(bytes.as_slice())
+            .ok()
+            .and_then(verify_app)
+            .is_some(),
+        "embedded LCM image {} failed manifest or CRC verification",
         path.display()
     );
 }

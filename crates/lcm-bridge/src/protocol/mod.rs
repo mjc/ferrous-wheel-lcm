@@ -404,28 +404,6 @@ fn encode_hello_into(dst: &mut [u8; HELLO_LEN], reply: HelloReply) -> usize {
     HELLO_LEN
 }
 
-#[cfg(test)]
-fn encode_hello(
-    reply: &mut [u8],
-    hello: HelloSnapshot,
-    embedded_version: Option<u32>,
-    settings_ack_status: u8,
-    settings_seq: u8,
-    settings_phase: u8,
-) -> Option<usize> {
-    let (dst, _) = reply.split_first_chunk_mut::<HELLO_LEN>()?;
-    Some(encode_hello_into(
-        dst,
-        HelloReply {
-            hello,
-            embedded_version,
-            settings_ack_status,
-            settings_seq,
-            settings_phase,
-        },
-    ))
-}
-
 fn settings_preflight(state: &BridgeState) -> Option<(SettingsAck, u8)> {
     if state.is_update_busy() {
         return Some((SettingsAck::BusyOta, 0));

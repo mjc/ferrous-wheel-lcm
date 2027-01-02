@@ -39,7 +39,6 @@ vescpkg-build-support = { workspace = true }
 [features]
 default = ["embed-app"]
 embed-app = []
-test-support = ["vescpkg-rs/test-support"]
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 proptest.workspace = true

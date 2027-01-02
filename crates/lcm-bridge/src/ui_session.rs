@@ -21,54 +21,27 @@ impl SessionToken {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum UiUpdatePhase {
-    Idle = 0,
-    Uploading = 1,
-    Waiting = 2,
-    Ready = 3,
-    Sending = 4,
-    Done = 5,
-    Error = 6,
-    ExternalLoading = 7,
-}
-
-/// VESC-side classification for a failed update outcome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum UiUpdateError {
-    None = 0,
-    FirmwareFailed = 1,
-    VersionMismatch = 2,
-    Unconfirmed = 3,
-    Interrupted = 4,
-}
-
-impl UiUpdateError {
-    pub(crate) const fn id(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::FirmwareFailed => 1,
-            Self::VersionMismatch => 2,
-            Self::Unconfirmed => 3,
-            Self::Interrupted => 4,
-        }
+wire_enum! {
+    pub enum UiUpdatePhase {
+        Idle = 0,
+        Uploading = 1,
+        Waiting = 2,
+        Ready = 3,
+        Sending = 4,
+        Done = 5,
+        Error = 6,
+        ExternalLoading = 7,
     }
 }
 
-impl UiUpdatePhase {
-    pub(crate) const fn id(self) -> u8 {
-        match self {
-            Self::Idle => 0,
-            Self::Uploading => 1,
-            Self::Waiting => 2,
-            Self::Ready => 3,
-            Self::Sending => 4,
-            Self::Done => 5,
-            Self::Error => 6,
-            Self::ExternalLoading => 7,
-        }
+wire_enum! {
+    /// VESC-side classification for a failed update outcome.
+    pub enum UiUpdateError {
+        None = 0,
+        FirmwareFailed = 1,
+        VersionMismatch = 2,
+        Unconfirmed = 3,
+        Interrupted = 4,
     }
 }
 

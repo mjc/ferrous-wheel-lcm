@@ -19,10 +19,12 @@ fn handle_frame(
     frame: &[u8],
     response: &mut [u8; update::RESPONSE_LEN],
 ) -> FrameStatus {
-    let Some(payload) = vesc_protocol::parse_short_frame(frame) else {
+    let Some(event) =
+        vesc_protocol::parse_short_frame(frame).and_then(update::decode_request_payload)
+    else {
         return FrameStatus::Ignored;
     };
-    transfer.handle_payload(payload, response)
+    transfer.handle_event(event, response)
 }
 
 fn request(page: u8, version: u32) -> [u8; update::REQUEST_LEN] {
@@ -209,6 +211,55 @@ fn arm_retry_on_staged_image_is_idempotent_without_clearing_queued_ota() {
     // Fallback-armed images still reject staged arm retries.
     let fb = fallback(4);
     assert_eq!(transfer.arm_fallback(fb, lcm_protocol::crc(fb)), Ok(()));
+    assert_eq!(transfer.arm(crc), Err(ArmError::NotLoading));
+}
+
+#[test]
+fn arm_retry_succeeds_after_the_loader_starts_and_finishes() {
+    let image = valid_image(3, 0x7c);
+    let crc = lcm_protocol::crc(&image);
+    let mut transfer = StagedImage::new();
+    upload(&mut transfer, &image, None);
+    assert_eq!(transfer.arm(crc), Ok(()));
+    let generation = transfer.generation();
+    let mut response = [0_u8; update::RESPONSE_LEN];
+
+    assert!(matches!(
+        handle_frame(&mut transfer, &request(0, 1), &mut response),
+        FrameStatus::Response { .. }
+    ));
+    let sending = transfer.status();
+    assert_eq!(sending.state, OtaState::Sending);
+    assert_eq!(transfer.arm(crc ^ 1), Err(ArmError::CrcMismatch));
+    assert_eq!(transfer.arm(crc), Ok(()));
+    assert_eq!(transfer.status(), sending);
+    assert_eq!(transfer.generation(), generation);
+
+    for raw_page in 0..update::APP_PAGES_U8 {
+        let page = update::PageIndex::try_new(raw_page).unwrap();
+        assert!(transfer.record_response_sent(generation, page));
+    }
+    assert!(matches!(
+        handle_frame(
+            &mut transfer,
+            &request(update::DONE_PAGE_INDEX, 3),
+            &mut response
+        ),
+        FrameStatus::Confirmed { .. }
+    ));
+    let done = transfer.status();
+    assert_eq!(done.state, OtaState::Done);
+    assert_eq!(transfer.arm(crc ^ 1), Err(ArmError::CrcMismatch));
+    assert_eq!(transfer.arm(crc), Ok(()));
+    assert_eq!(transfer.status(), done);
+
+    // A fallback transfer stays rejected after the loader starts.
+    let fb = fallback(4);
+    assert_eq!(transfer.arm_fallback(fb, lcm_protocol::crc(fb)), Ok(()));
+    assert!(matches!(
+        handle_frame(&mut transfer, &request(0, 1), &mut response),
+        FrameStatus::Response { .. }
+    ));
     assert_eq!(transfer.arm(crc), Err(ArmError::NotLoading));
 }
 

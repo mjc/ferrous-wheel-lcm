@@ -271,8 +271,9 @@ impl StagedImage {
 
     /// Verify complete image CRC-16/XMODEM, manifest, and vectors, then arm the staged RAM image.
     ///
-    /// Retrying while already armed with the same staged RAM image and matching CRC
-    /// succeeds idempotently without disturbing the active generation or queued trigger.
+    /// Retrying with the same staged RAM image and matching CRC while armed, sending,
+    /// or done succeeds idempotently without disturbing the phase, active generation,
+    /// or queued trigger. This covers a lost reply after the LCM has already moved on.
     ///
     /// # Errors
     ///
@@ -281,7 +282,9 @@ impl StagedImage {
     /// [`ArmError::CrcMismatch`] when the image checksum differs, or
     /// [`ArmError::InvalidImage`] when the Rev 3 manifest or vectors fail verification.
     pub fn arm(&mut self, expected_crc16: u16) -> Result<(), ArmError> {
-        if self.phase == Phase::Armed && self.fallback.is_none() {
+        if matches!(self.phase, Phase::Armed | Phase::Sending | Phase::Done)
+            && self.fallback.is_none()
+        {
             return if lcm_protocol::crc(&self.image) == expected_crc16 {
                 Ok(())
             } else {
@@ -342,7 +345,7 @@ impl StagedImage {
     }
 
     /// Encode a page response or record completion from an already-decoded event.
-    pub(crate) fn handle_event(
+    pub fn handle_event(
         &mut self,
         event: update::Message,
         response: &mut [u8; update::RESPONSE_LEN],
@@ -382,18 +385,6 @@ impl StagedImage {
                     page,
                 }
             }
-        }
-    }
-
-    /// Decode and validate a bootloader payload, then handle the resulting event.
-    pub fn handle_payload(
-        &mut self,
-        payload: &[u8],
-        response: &mut [u8; update::RESPONSE_LEN],
-    ) -> FrameStatus {
-        match update::decode_request_payload(payload) {
-            Some(event) => self.handle_event(event, response),
-            None => FrameStatus::Ignored,
         }
     }
 

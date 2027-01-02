@@ -66,21 +66,14 @@ pub use state::BridgeState;
 use state::TxAction;
 
 const FOOTPAD_ACTIVE_VOLTS: f32 = 1.5_f32;
-const _: () = assert!(
-    vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN > 6
-        && vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN <= 260
-);
+const _: () = assert!(vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN <= MAX_TX_CHUNK);
 
-#[expect(
-    clippy::expect_used,
-    reason = "MAX_TX_CHUNK is statically larger than the fixed telemetry frame"
-)]
 fn encode_selective_values_reply(
     telemetry: vescpkg_rs::FirmwareMotorTelemetry,
     out: &mut [u8; MAX_TX_CHUNK],
 ) -> Option<usize> {
     let snap = telemetry.poll_snapshot();
-    let sample = vesc_protocol::telemetry::SelectiveValuesLcm::try_from_telemetry_f32(
+    let frame = vesc_protocol::telemetry::SelectiveValuesLcm::try_from_telemetry_f32(
         snap.input_current_amps,
         snap.duty_ratio,
         snap.erpm,
@@ -88,15 +81,10 @@ fn encode_selective_values_reply(
         snap.battery_fraction,
         snap.fault_active,
         snap.fault_wire_code,
-    )?;
-    let (frame, _) = out
-        .split_first_chunk_mut::<{ vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN }>()
-        .expect("fixed telemetry frame fits TX buffer");
-    let (_, rest) = frame.split_at_mut(2);
-    let (payload, _) = rest.split_at_mut(vesc_protocol::telemetry::VALUES_SETUP_LCM_PAYLOAD_LEN);
-    payload.copy_from_slice(&sample.encode());
-    let _ = vesc_protocol::seal_short_frame(frame);
-    Some(vesc_protocol::telemetry::VALUES_SETUP_LCM_FRAME_LEN)
+    )?
+    .encode_frame();
+    out.get_mut(..frame.len())?.copy_from_slice(&frame);
+    Some(frame.len())
 }
 
 fn sample_footpads(gpio: vescpkg_rs::Gpio) -> refloat_protocol::FootpadState {

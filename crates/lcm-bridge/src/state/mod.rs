@@ -3,7 +3,6 @@
 mod settings_session;
 #[cfg(test)]
 mod tests;
-mod update_session;
 
 pub use crate::ui_session::{
     OpenResult, PageDecision, SessionError, SessionToken, SettingsIntent, SettingsIntentKind,
@@ -16,12 +15,13 @@ use lcm_protocol::update::Message as UpdateMessage;
 pub use self::settings_session::SettingsPhase;
 pub use self::settings_session::SettingsPollSnapshot;
 use self::settings_session::SettingsSession;
-use self::update_session::UpdateSession;
 use crate::protocol::{
     FrameKind, LIVE_FRAME_MAX_AGE_MS, MAX_CAPTURED_FRAME, MAX_TX_CHUNK, OtaState, PageStatus,
     UartStatus,
 };
-use crate::staging::{ArmError, SessionGen};
+use crate::staging::{ArmError, FrameStatus, SessionGen, StagedImage, WritePageError};
+
+const LOADING_TIMEOUT_MS: u32 = 90_000;
 
 /// One buffer holds the last verified frame for status while the other receives.
 struct CapturedFrame {
@@ -104,28 +104,10 @@ pub struct UiSnapshot<'a> {
     pub(crate) update: UpdateStatus,
     pub(crate) target_version: u32,
     pub(crate) upload_page: u8,
-    pub(crate) flags: UiSnapshotFlags,
+    pub(crate) flags: u8,
     pub(crate) settings_current: Option<SettingsIntentKind>,
     pub(crate) settings: SettingsPollSnapshot<'a>,
     pub(crate) uart_status: UartStatus,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UiSnapshotFlags(u8);
-
-impl UiSnapshotFlags {
-    const fn from_bits(bits: u8) -> Self {
-        Self(bits)
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn from_bits_for_test(bits: u8) -> Self {
-        Self(bits)
-    }
-
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
 }
 
 /// Read-only snapshot of bridge status counters and latest captured frame for `CMD_STATUS`.
@@ -158,7 +140,8 @@ pub struct BridgeState {
     ms_since_frame_rx: u16,
     last_frame_kind: FrameKind,
     capture: CapturedFrame,
-    update: UpdateSession,
+    staging: StagedImage,
+    loading_remaining_ms: u32,
     settings: SettingsSession,
     ui: UiSession,
 }
@@ -185,7 +168,8 @@ impl BridgeState {
             ms_since_frame_rx: u16::MAX,
             last_frame_kind: FrameKind::None,
             capture: CapturedFrame::init_in_place(),
-            update: UpdateSession::init_in_place(),
+            staging: StagedImage::init_in_place(),
+            loading_remaining_ms: 0,
             settings: SettingsSession::init_in_place(),
             ui: UiSession::new(),
         })
@@ -203,7 +187,8 @@ impl BridgeState {
             ms_since_frame_rx: u16::MAX,
             last_frame_kind: FrameKind::None,
             capture: CapturedFrame::new(),
-            update: UpdateSession::new(),
+            staging: StagedImage::new(),
+            loading_remaining_ms: 0,
             settings: SettingsSession::new(),
             ui: UiSession::new(),
         }
@@ -220,7 +205,7 @@ impl BridgeState {
         self.last_frame_kind = decoded.frame_kind();
         match decoded {
             DecodedPayload::AppPoll(poll) => {
-                if self.update.take_enter_ota() {
+                if self.staging.take_enter_ota() {
                     return TxAction::EnterOta;
                 }
                 if !self.is_update_busy() {
@@ -240,9 +225,15 @@ impl BridgeState {
                 TxAction::ReplySelectiveValues
             }
             DecodedPayload::Update(event) => {
-                let was_sending = self.update.state() == OtaState::Sending;
-                let action = self.update.handle_rx_event(event, ota_reply);
-                if !was_sending && self.update.state() == OtaState::Sending {
+                let was_sending = self.staging.state() == OtaState::Sending;
+                self.staging.cancel_enter_ota();
+                let action = match self.staging.handle_event(event, ota_reply) {
+                    FrameStatus::Response { generation, page } => {
+                        TxAction::SendPage { generation, page }
+                    }
+                    FrameStatus::Confirmed { .. } | FrameStatus::Ignored => TxAction::None,
+                };
+                if !was_sending && self.staging.state() == OtaState::Sending {
                     self.settings.invalidate_cache();
                     self.ui.invalidate_settings();
                 } else if !self.settings.is_in_flight() {
@@ -317,15 +308,18 @@ impl BridgeState {
         written: u16,
     ) {
         self.record_tx_bytes(written);
-        self.update.record_sent(generation, page, written);
+        if usize::from(written) == lcm_protocol::update::RESPONSE_LEN {
+            let _ = self.staging.record_response_sent(generation, page);
+        }
     }
 
     pub(crate) fn queue_update_enter_ota(&mut self) -> bool {
-        self.update.queue_enter_ota()
+        self.staging.queue_enter_ota()
     }
 
     pub(crate) fn update_begin(&mut self) {
-        self.update.begin();
+        self.staging.begin();
+        self.restart_loading_timeout();
     }
 
     pub(crate) fn update_write_page(
@@ -333,11 +327,21 @@ impl BridgeState {
         page: lcm_protocol::update::PageIndex,
         bytes: &[u8; lcm_protocol::PAGE_SIZE],
     ) -> PageStatus {
-        self.update.write_page(page, bytes)
+        match self.staging.write_page(page, bytes) {
+            Ok(()) => {
+                self.restart_loading_timeout();
+                PageStatus::Accepted(page)
+            }
+            Err(WritePageError::NotLoading) => PageStatus::Rejected,
+        }
     }
 
     pub(crate) fn update_arm(&mut self, crc16: u16) -> Result<(), ArmError> {
-        self.update.arm(crc16)
+        let result = self.staging.arm(crc16);
+        if result.is_ok() {
+            self.loading_remaining_ms = 0;
+        }
+        result
     }
 
     pub(crate) fn update_arm_fallback(
@@ -345,25 +349,48 @@ impl BridgeState {
         image: &'static [u8; lcm_protocol::update::APP_SLOT_SIZE],
         crc16: u16,
     ) -> Result<(), ArmError> {
-        self.update.arm_fallback(image, crc16)
+        let result = self.staging.arm_fallback(image, crc16);
+        if result.is_ok() {
+            self.loading_remaining_ms = 0;
+        }
+        result
     }
 
     pub(crate) fn update_reset(&mut self) {
-        self.update.reset();
+        self.staging.reset();
+        self.loading_remaining_ms = 0;
     }
 
     pub(crate) const fn update_snapshot(&self) -> UpdateStatus {
-        self.update.snapshot()
+        self.staging.status()
     }
 
     pub(crate) const fn is_ota_active(&self) -> bool {
-        self.update.is_armed()
+        self.staging.armed_generation().is_some()
     }
 
     pub(crate) const fn is_update_busy(&self) -> bool {
-        match self.update.state() {
+        match self.staging.state() {
             OtaState::Loading | OtaState::Armed | OtaState::Sending => true,
             OtaState::Idle | OtaState::Done | OtaState::Error => false,
+        }
+    }
+
+    fn restart_loading_timeout(&mut self) {
+        self.loading_remaining_ms = LOADING_TIMEOUT_MS;
+    }
+
+    fn tick_loading(&mut self, elapsed_ms: u16) {
+        if self.staging.state() != OtaState::Loading {
+            self.loading_remaining_ms = 0;
+            return;
+        }
+        if u32::from(elapsed_ms) >= self.loading_remaining_ms {
+            self.update_reset();
+        } else {
+            self.loading_remaining_ms = self
+                .loading_remaining_ms
+                .saturating_sub(u32::from(elapsed_ms));
         }
     }
 
@@ -381,17 +408,19 @@ impl BridgeState {
 
     pub(crate) fn cancel_settings(&mut self) {
         self.settings.cancel();
+        // A UI request waiting on the cancelled flight would never finish.
+        self.ui.invalidate_settings();
     }
 
     pub(crate) fn ui_open(&mut self) -> OpenResult {
         let result = self
             .ui
-            .open(self.update.state(), self.settings.is_in_flight());
+            .open(self.staging.state(), self.settings.is_in_flight());
         if result.effects.cancel_settings {
             self.settings.cancel();
         }
         if result.effects.reset_update {
-            self.update.reset();
+            self.update_reset();
         }
         result
     }
@@ -406,15 +435,13 @@ impl BridgeState {
             update: update_status_for_ui(self.update_snapshot(), update_phase),
             target_version: self.ui.target_version(),
             upload_page: self.ui.upload_page(),
-            flags: UiSnapshotFlags::from_bits(
-                u8::from(self.is_app_live())
-                    | (u8::from(self.ui.watching_existing()) << 1)
-                    | (u8::from(self.ui.settings_attempted()) << 2)
-                    | (u8::from(self.ui.preview_unsupported()) << 3)
-                    | (u8::from(self.ui.settings_loaded()) << 4)
-                    // The upper three bits were reserved; legacy clients mask the lower five.
-                    | (self.ui.update_error().id() << 5),
-            ),
+            flags: u8::from(self.is_app_live())
+                | (u8::from(self.ui.watching_existing()) << 1)
+                | (u8::from(self.ui.settings_attempted()) << 2)
+                | (u8::from(self.ui.preview_unsupported()) << 3)
+                | (u8::from(self.ui.settings_loaded()) << 4)
+                // The upper three bits were reserved; legacy clients mask the lower five.
+                | (self.ui.update_error().id() << 5),
             settings_current: self.ui.settings_current(),
             settings: self.settings_snapshot(),
             uart_status: self.uart_status,
@@ -431,7 +458,7 @@ impl BridgeState {
         let settings_busy = self.is_settings_in_flight();
         self.ui
             .begin_image(token, version, crc16, update_busy, settings_busy)?;
-        self.update.begin();
+        self.update_begin();
         Ok(())
     }
 
@@ -443,21 +470,23 @@ impl BridgeState {
     ) -> Result<PageDecision, SessionError> {
         let decision = self.ui.accept_page(token, page)?;
         if decision == PageDecision::Duplicate {
-            self.update.touch_loading();
+            if self.staging.state() == OtaState::Loading {
+                self.restart_loading_timeout();
+            }
             return Ok(decision);
         }
         let page_index =
             lcm_protocol::update::PageIndex::try_new(page).ok_or(SessionError::PageOutOfRange)?;
-        if self.update.write_page(page_index, bytes) != PageStatus::Accepted(page_index) {
+        if self.update_write_page(page_index, bytes) != PageStatus::Accepted(page_index) {
             let _ = self.ui.fail_upload(token);
-            self.update.reset();
+            self.update_reset();
             return Err(SessionError::NotUploading);
         }
         if let PageDecision::Complete { crc16 } = decision {
-            let armed = self.update.arm(crc16).is_ok();
+            let armed = self.update_arm(crc16).is_ok();
             self.ui.image_armed(token, armed)?;
             if !armed {
-                self.update.reset();
+                self.update_reset();
                 return Err(SessionError::InvalidImage);
             }
         }
@@ -474,9 +503,9 @@ impl BridgeState {
             .ok_or(SessionError::StaleToken)?;
         let app = crate::embedded::EMBEDDED_APP.ok_or(SessionError::InvalidImage)?;
         self.ui.embedded_armed(token, app.version)?;
-        if self.update.arm_fallback(app.bytes, app.crc16).is_err() {
+        if self.update_arm_fallback(app.bytes, app.crc16).is_err() {
             let _ = self.ui.reset_update(token);
-            self.update.reset();
+            self.update_reset();
             return Err(SessionError::InvalidImage);
         }
         Ok(())
@@ -488,7 +517,7 @@ impl BridgeState {
 
     pub(crate) fn ui_reset_update(&mut self, token: SessionToken) -> Result<(), SessionError> {
         self.ui.reset_update(token)?;
-        self.update.reset();
+        self.update_reset();
         Ok(())
     }
 
@@ -524,8 +553,8 @@ impl BridgeState {
     }
 
     pub(crate) fn tick_ui(&mut self, elapsed_ms: u16) {
-        self.update.tick_loading(elapsed_ms);
-        let update = self.update.snapshot();
+        self.tick_loading(elapsed_ms);
+        let update = self.update_snapshot();
         let effects = self.ui.advance(
             elapsed_ms,
             update.state,
@@ -536,10 +565,10 @@ impl BridgeState {
             self.settings.cancel();
         }
         if effects.reset_update {
-            self.update.reset();
+            self.update_reset();
         }
         if effects.enter_ota {
-            let _ = self.update.queue_enter_ota();
+            let _ = self.queue_update_enter_ota();
         }
 
         let settings = self.settings.poll_snapshot();
@@ -590,7 +619,7 @@ impl BridgeState {
             rx_frames: self.rx_frames,
             rx_age_ms: self.ms_since_frame_rx,
             frame_kind: self.last_frame_kind,
-            ota_state: self.update.state(),
+            ota_state: self.staging.state(),
         }
     }
 }

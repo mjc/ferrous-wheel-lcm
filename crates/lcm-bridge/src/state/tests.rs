@@ -44,6 +44,34 @@ fn loader_traffic_invalidates_idle_ui_settings() {
 }
 
 #[test]
+fn legacy_settings_cancel_does_not_wedge_the_ui_session() {
+    let mut state = BridgeState::new();
+    let token = state.ui_open().token;
+    let read = SettingsIntent::from_raw(SettingsIntentKind::Read, 0, 0).unwrap();
+    assert!(matches!(
+        state.ui_queue_settings(token, read),
+        Ok(SettingsRequest::Start(_))
+    ));
+
+    let mut reply = [0_u8; crate::protocol::MAX_REPLY_LEN];
+    crate::protocol::handle_command(
+        &mut state,
+        &[crate::protocol::CMD_SETTINGS_CANCEL],
+        &mut reply,
+    )
+    .unwrap();
+    state.tick_ui(1);
+
+    assert_eq!(state.ui.settings_current(), None);
+    // The next request starts instead of queueing behind the cancelled one.
+    assert!(matches!(
+        state.ui_queue_settings(token, read),
+        Ok(SettingsRequest::Start(_))
+    ));
+    assert!(state.is_settings_in_flight());
+}
+
+#[test]
 fn ui_snapshot_encodes_rust_update_error_in_reserved_poll_flag_bits() {
     let mut state = BridgeState::new();
     let token = state.ui.open(OtaState::Idle, false).token;
@@ -57,7 +85,7 @@ fn ui_snapshot_encodes_rust_update_error_in_reserved_poll_flag_bits() {
         panic!("active UI session must return a snapshot");
     };
     assert_eq!(
-        (snapshot.flags.bits() & 0xe0) >> 5,
+        (snapshot.flags & 0xe0) >> 5,
         UiUpdateError::VersionMismatch.id()
     );
 }
@@ -137,7 +165,7 @@ fn ui_upload_expiry_is_reported_even_while_polls_renew_the_session() {
         } else {
             assert_eq!(snapshot.update_phase, UiUpdatePhase::Error);
             assert_eq!(
-                (snapshot.flags.bits() & 0xe0) >> 5,
+                (snapshot.flags & 0xe0) >> 5,
                 UiUpdateError::Interrupted.id()
             );
         }
@@ -252,7 +280,8 @@ fn armed_update_request_returns_a_144_byte_recovery_action() {
         )
         .is_some()
     );
-    assert!(state.update.is_armed());
+    assert!(state.is_ota_active());
+    assert_eq!(state.update_snapshot().state, OtaState::Armed);
     let mut output = [0_u8; MAX_TX_CHUNK];
     let mut offset = 0;
     let action = state.process_rx_until_action(&request, &mut offset, &mut output);

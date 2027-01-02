@@ -98,9 +98,10 @@ enum ModelPhase {
         served: BTreeSet<u8>,
         image: std::boxed::Box<[u8; update::APP_SLOT_SIZE]>,
         fallback: bool,
-        sending: bool,
     },
-    Done,
+    Done {
+        fallback: bool,
+    },
 }
 
 fn fill_all_pages(
@@ -270,16 +271,14 @@ proptest! {
                                 served: BTreeSet::new(),
                                 image: staged_bytes.clone(),
                                 fallback: false,
-                                sending: false,
                             };
                         } else {
                             prop_assert_eq!(res, Err(ArmError::InvalidImage));
                         }
                     } else if let ModelPhase::Armed {
-                        fallback: false,
-                        sending: false,
-                        ..
-                    } = &phase
+                        fallback: false, ..
+                    }
+                    | ModelPhase::Done { fallback: false } = &phase
                     {
                         if crc == real_crc {
                             prop_assert_eq!(res, Ok(()));
@@ -301,7 +300,6 @@ proptest! {
                         served: BTreeSet::new(),
                         image: std::boxed::Box::new(image),
                         fallback: false,
-                        sending: false,
                     };
                 }
                 Op::ArmFallback { version, valid_crc } => {
@@ -321,7 +319,6 @@ proptest! {
                             served: BTreeSet::new(),
                             image: std::boxed::Box::new(*img),
                             fallback: true,
-                            sending: false,
                         };
                     } else {
                         prop_assert_eq!(res, Err(ArmError::CrcMismatch));
@@ -339,8 +336,7 @@ proptest! {
                 } => {
                     let mut resp = [0_u8; update::RESPONSE_LEN];
                     let status = handle_frame(&mut staging, &request(page, current_version), &mut resp);
-                    if let ModelPhase::Armed { image, sending, .. } = &mut phase {
-                        *sending = true;
+                    if let ModelPhase::Armed { image, .. } = &phase {
                         prop_assert_eq!(
                             status,
                             FrameStatus::Response {
@@ -372,6 +368,7 @@ proptest! {
                         ModelPhase::Armed {
                             expected_version,
                             served,
+                            fallback,
                             ..
                         } if confirm_ver == *expected_version
                             && served.len() == usize::from(update::APP_PAGES_U8) =>
@@ -384,7 +381,9 @@ proptest! {
                                     generation: SessionGen(gen_num),
                                 }
                             );
-                            phase = ModelPhase::Done;
+                            phase = ModelPhase::Done {
+                                fallback: *fallback,
+                            };
                         }
                         _ => prop_assert_eq!(status, FrameStatus::Ignored),
                     }
@@ -428,7 +427,7 @@ proptest! {
                     prop_assert_eq!(staging.armed_generation(), Some(SessionGen(gen_num)));
                     prop_assert_eq!(usize::from(staging.served_count()), served.len());
                 }
-                ModelPhase::Done => {
+                ModelPhase::Done { .. } => {
                     prop_assert_eq!(staging.armed_generation(), None);
                     prop_assert_eq!(staging.served_count(), update::APP_PAGES_U8);
                 }

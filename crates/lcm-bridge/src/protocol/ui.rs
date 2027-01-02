@@ -234,7 +234,7 @@ pub(super) fn encode_snapshot(
     let settings_kind = snapshot
         .settings_current
         .map_or(0xff, SettingsIntentKind::id);
-    let flags = snapshot.flags.bits();
+    let flags = snapshot.flags;
     *dst = [
         CMD_UI_SESSION,
         UI_POLL,

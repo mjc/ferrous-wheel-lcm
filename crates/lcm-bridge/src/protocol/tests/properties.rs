@@ -399,31 +399,15 @@ proptest! {
             ota_state,
         };
         let mut buf = std::vec![0xa5_u8; buf_len];
-        if buf_len < HELLO_LEN {
-            prop_assert_eq!(
-                encode_hello(
-                    &mut buf,
-                    snapshot,
-                    embedded_version,
-                    settings_ack,
-                    settings_seq,
-                    settings_phase
-                ),
-                None
-            );
-            prop_assert!(buf.iter().all(|&b| b == 0xa5));
-        } else {
-            prop_assert_eq!(
-                encode_hello(
-                    &mut buf,
-                    snapshot,
-                    embedded_version,
-                    settings_ack,
-                    settings_seq,
-                    settings_phase
-                ),
-                Some(HELLO_LEN)
-            );
+        if let Some((dst, _)) = buf.split_first_chunk_mut::<HELLO_LEN>() {
+            let reply = HelloReply {
+                hello: snapshot,
+                embedded_version,
+                settings_ack_status: settings_ack,
+                settings_seq,
+                settings_phase,
+            };
+            prop_assert_eq!(encode_hello_into(dst, reply), HELLO_LEN);
             prop_assert_eq!(buf[0], CMD_HELLO);
             prop_assert_eq!(buf[1], uart_status.as_u8());
             prop_assert_eq!(u32::from_le_bytes(buf[2..6].try_into().unwrap()), rx_frames);
@@ -439,6 +423,10 @@ proptest! {
             prop_assert_eq!(buf[16], settings_seq);
             prop_assert_eq!(buf[17], settings_phase);
             prop_assert!(buf[HELLO_LEN..].iter().all(|&b| b == 0xa5));
+        } else {
+            let mut state = BridgeState::new();
+            prop_assert_eq!(handle_command(&mut state, &[CMD_HELLO], &mut buf), None);
+            prop_assert!(buf.iter().all(|&b| b == 0xa5));
         }
     }
 

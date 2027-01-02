@@ -582,7 +582,7 @@ fn qml_source_offsets_select_expected_ui_snapshot_bytes() {
         },
         target_version: 0x3433_3231,
         upload_page: 0x41,
-        flags: crate::state::UiSnapshotFlags::from_bits_for_test(0x1f | (3 << 5)),
+        flags: 0x1f | (3 << 5),
         settings_current: Some(SettingsIntentKind::Commit),
         settings: SettingsPollSnapshot {
             phase: SettingsPhase::Done,
