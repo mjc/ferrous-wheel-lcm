@@ -911,14 +911,14 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
     const LEGACY_APP_SLOT_SIZE: usize = 13_824;
 
     let bins = build_firmware();
-    let migrator_slot = build_migrator_legacy_slot(bins);
+    let migrator_slot = legacy_migrator_slot();
     let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).expect("package app");
 
     // Simulate legacy PVSTG003 bootloader handoff: fake pages 0..20, locked GPIOA..D,
     // PA2 output HIGH, IWDG armed, WRPR unprotected, starting straight at migrator Reset
     // linked at legacy `0x0800_0A00` (`LEGACY_BL_SIZE = 2,560`).
     let mut flash = [0xa5u8; FLASH_SIZE];
-    flash[LEGACY_BL_SIZE..LEGACY_BL_SIZE + LEGACY_APP_SLOT_SIZE].copy_from_slice(&migrator_slot);
+    flash[LEGACY_BL_SIZE..LEGACY_BL_SIZE + LEGACY_APP_SLOT_SIZE].copy_from_slice(migrator_slot);
     let mig_reset = u32::from_le_bytes(migrator_slot[4..8].try_into().unwrap());
     flash[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
     flash[4..8].copy_from_slice(&mig_reset.to_le_bytes());
@@ -1067,10 +1067,9 @@ fn unicorn_legacy_shim_migrator_stops_after_retries_when_page_never_verifies() {
     const LEGACY_APP_SLOT_SIZE: usize = 13_824;
     const FAILED_PAGE: u8 = 2;
 
-    let bins = build_firmware();
-    let migrator_slot = build_migrator_legacy_slot(bins);
+    let migrator_slot = legacy_migrator_slot();
     let mut flash = [0xa5u8; FLASH_SIZE];
-    flash[LEGACY_BL_SIZE..LEGACY_BL_SIZE + LEGACY_APP_SLOT_SIZE].copy_from_slice(&migrator_slot);
+    flash[LEGACY_BL_SIZE..LEGACY_BL_SIZE + LEGACY_APP_SLOT_SIZE].copy_from_slice(migrator_slot);
     let mig_reset = u32::from_le_bytes(migrator_slot[4..8].try_into().unwrap());
     flash[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
     flash[4..8].copy_from_slice(&mig_reset.to_le_bytes());
