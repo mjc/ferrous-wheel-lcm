@@ -47,6 +47,16 @@ use crate::{
 const SHUTDOWN_CHIRP_MS: u32 = 50;
 /// Longer buzzer-on duration used when shutdown follows a parked state.
 const PARKED_SHUTDOWN_CHIRP_MS: u32 = 80;
+/// Repeat period in milliseconds for the 320 ms [`ToneId::Shutdown`] warning melody.
+const SHUTDOWN_WARN_PERIOD_MS: u16 = 400;
+const SHUTDOWN_WARN_BUZZ_TICKS: u8 = {
+    let buzz_ms = u16::from_le_bytes([BUZZER_TICK_MS, 0]);
+    let ticks = SHUTDOWN_WARN_PERIOD_MS / buzz_ms;
+    assert!(ticks * buzz_ms == SHUTDOWN_WARN_PERIOD_MS);
+    let [lo, hi] = ticks.to_le_bytes();
+    assert!(hi == 0 && lo >= 32);
+    lo
+};
 // One in eight polls is reserved for slow VESC queries (alternating IMU and battery SoC).
 const SLOW_SLOT_PERIOD: u8 = 8;
 const _: () = assert!(SLOW_SLOT_PERIOD.is_power_of_two());
@@ -274,6 +284,7 @@ pub trait Platform {
 #[repr(C, align(4))]
 pub struct App {
     buzz_div: Divider<BUZZER_TICK_MS>,
+    shutdown_tone_div: Divider<SHUTDOWN_WARN_BUZZ_TICKS>,
     headlight_div: Divider<HEADLIGHT_PERIOD_MS>,
     ws_div: Divider<WS2812_PERIOD_MS>,
     anim_div: Divider<ANIM_DIV_FRAMES>,
@@ -333,6 +344,7 @@ impl App {
             tick: 0,
             phase: 0,
             buzz_div: Divider::fire_first(),
+            shutdown_tone_div: Divider::fire_first(),
             headlight_div: Divider::fire_first(),
             ws_div: Divider::fire_first(),
             anim_div: Divider::new(),
@@ -779,9 +791,13 @@ impl App {
         }
         let current = self.telemetry.current_ref();
         let shutting_down = mode == IdleMode::ShuttingDown;
-        // Retrigger every 16 animation steps (~384 ms) so the 320 ms `ToneId::Shutdown` finishes cleanly.
-        if (ext_active || (shutting_down && current.is_some())) && self.phase.is_multiple_of(16) {
-            tone = Some(ToneId::Shutdown);
+        let warn_active = ext_active || (shutting_down && current.is_some());
+        if warn_active {
+            if self.shutdown_tone_div.tick() {
+                tone = Some(ToneId::Shutdown);
+            }
+        } else {
+            self.shutdown_tone_div = Divider::fire_first();
         }
         let duty = if self.store.prefs.enable_duty_alerts() {
             current.map_or(0, |t| match t.motion {

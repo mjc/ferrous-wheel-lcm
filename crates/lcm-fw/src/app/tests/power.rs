@@ -173,6 +173,87 @@ fn shutdown_countdown_accelerates_until_power_off() {
 }
 
 #[test]
+fn shutdown_warning_tone_fires_once_per_period_under_tick_1ms() {
+    let period_ms = usize::from(super::SHUTDOWN_WARN_PERIOD_MS);
+    let sample_ms = period_ms * 2;
+    let parked = parked_frame();
+    let ext_shutdown = frame(&[vesc_protocol::comm::COMM_CUSTOM_APP_DATA, 202, 0, 1]);
+
+    for (name, use_external) in [("idle_shutdown", false), ("external_shutdown", true)] {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        app.boot_batt_announced = true;
+        // Let the boot-disarmed button finish debouncing before entering shutdown warning.
+        tick_continue(&mut app, &mut p, usize::from(crate::input::DEBOUNCE_MS));
+        // Align phase/dividers so the warning starts cleanly at ms = 0.
+        assert_eq!(
+            observe_telemetry(&mut app, &mut p, &parked),
+            AppAction::Continue
+        );
+        app.buzz_div = Divider::fire_first();
+        app.ws_div = Divider::new();
+        app.anim_div = Divider::new();
+        app.phase_div = Divider::new();
+        app.phase = 0;
+
+        if use_external {
+            let kind = app.next_poll_request().kind();
+            assert_eq!(
+                app.observe_frame(
+                    kind,
+                    Some(&ext_shutdown[..usize::from(ext_shutdown[1]) + 5]),
+                    &mut p
+                ),
+                AppAction::Continue
+            );
+        } else {
+            while app.idle.mode() != IdleMode::ShuttingDown {
+                let _ = app.idle.update(false, ShutdownEvidence::Parked);
+            }
+        }
+
+        let mut buzz_trace = Vec::with_capacity(sample_ms);
+        let mut led_trace = Vec::with_capacity(sample_ms);
+        for _ in 0..sample_ms {
+            assert_eq!(
+                app.tick_1ms(&mut p, Some(crate::uart::UartIdle::simulated())),
+                AppAction::Continue
+            );
+            buzz_trace.push(p.buzz);
+            led_trace.push(p.led);
+        }
+
+        // ToneId::Shutdown (0xF0F0, 320 ms at 20 ms/bit) must play ONCE per 400 ms period:
+        // 80 ms ON, 80 ms OFF, 80 ms ON, 160 ms OFF (80 ms tail + 80 ms inter-period gap).
+        for (ms, &on) in buzz_trace.iter().enumerate() {
+            let offset = ms % period_ms;
+            let expected_on = offset < 80 || (160..240).contains(&offset);
+            assert_eq!(
+                on, expected_on,
+                "{name}: buzzer mismatch at ms={ms} (offset={offset})"
+            );
+        }
+
+        // Status LED blinks on phase & 16 == 0 (16 * 24 ms = 384 ms ON, 384 ms OFF).
+        // With 0-indexed ms, the 24th tick is ms=23 and the 384th tick is ms=383.
+        assert!(led_trace[0], "{name}: LED should start ON");
+        assert!(
+            led_trace[382],
+            "{name}: LED should still be ON before 384th tick"
+        );
+        assert!(!led_trace[383], "{name}: LED should turn OFF on 384th tick");
+        assert!(
+            !led_trace[766],
+            "{name}: LED should still be OFF before 768th tick"
+        );
+        assert!(
+            led_trace[767],
+            "{name}: LED should turn back ON on 768th tick"
+        );
+    }
+}
+
+#[test]
 fn continuous_button_hold_reaches_shutdown_when_parked_and_never_while_riding() {
     // Production build with fresh parked Refloat stream reaches Shutdown at 31 held samples.
     let mut p = Mock {
