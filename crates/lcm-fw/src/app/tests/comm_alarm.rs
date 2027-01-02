@@ -35,7 +35,7 @@ fn lost_link_warns_visually_without_sounding_buzzer() {
     }
     assert!(magenta(&board.pixels));
     board.button = false;
-    assert!(!app.telemetry.fresh_input().fault());
+    assert!(!app.telemetry.live().is_some_and(|r| r.fault()));
     for _ in 0..120_000 {
         assert_eq!(app.tick_1ms(&mut board, None), AppAction::Continue);
     }
@@ -56,7 +56,7 @@ fn lost_link_warns_visually_without_sounding_buzzer() {
     fault[21] = 1;
     assert!(seal_short_frame(&mut fault));
     poll(&mut app, &mut board, Some(&fault));
-    assert!(app.telemetry.fresh_input().fault());
+    assert!(app.telemetry.live().is_some_and(|r| r.fault()));
     for _ in 0..10 {
         app.tick_1ms(&mut board, None);
     }

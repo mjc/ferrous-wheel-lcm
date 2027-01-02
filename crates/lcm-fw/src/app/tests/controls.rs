@@ -443,7 +443,7 @@ fn both_pads_on_click_release_override_menu_entry_and_advance() {
         ));
         app.step(&mut p, &mut rx);
         assert_eq!(
-            app.telemetry.fresh_input().control_pads(),
+            app.telemetry.live().and_then(|r| r.control_pads()),
             Some(FootpadState::Both)
         );
         assert!(!app.menu.is_active());
@@ -726,13 +726,13 @@ proptest! {
             if action != AppAction::Continue {
                 break;
             }
-            let input = app.telemetry.fresh_input();
-            if input.locked() {
+            let input = app.telemetry.live();
+            if input.is_some_and(|r| r.locked()) {
                 prop_assert!(!app.menu.is_active());
                 prop_assert_eq!(app.store.prefs, prefs_before);
-            } else if input.control_pads().is_none()
+            } else if input.and_then(|r| r.control_pads()).is_none()
                 // Battery and IMU polls do not consume the generated pad sample.
-                || app.telemetry.current_ref().is_some_and(|t| t.pads == FootpadState::Both)
+                || app.telemetry.display().is_some_and(|t| t.pads == FootpadState::Both)
             {
                 prop_assert!(!app.menu.is_active());
             }
@@ -1008,7 +1008,12 @@ fn generic_vesc_stationary_supports_local_controls_and_guarded_ota() {
         app.observe_frame(kind, Some(&vesc_still), &mut p),
         AppAction::Continue
     );
-    assert!(app.telemetry.fresh_input().control_pads().is_some());
+    assert!(
+        app.telemetry
+            .live()
+            .and_then(|r| r.control_pads())
+            .is_some()
+    );
     assert!(
         app.telemetry.allows_enter_ota(),
         "0-ERPM / <=1 A generic VESC with clear ADC pads allows OTA entry"
@@ -1025,7 +1030,12 @@ fn generic_vesc_stationary_supports_local_controls_and_guarded_ota() {
         app.observe_frame(kind, Some(&vesc_still), &mut p),
         AppAction::Continue
     );
-    assert!(app.telemetry.fresh_input().control_pads().is_some());
+    assert!(
+        app.telemetry
+            .live()
+            .and_then(|r| r.control_pads())
+            .is_some()
+    );
     assert!(
         !app.telemetry.allows_enter_ota(),
         "active local ADC footpad must block VESC OTA entry"

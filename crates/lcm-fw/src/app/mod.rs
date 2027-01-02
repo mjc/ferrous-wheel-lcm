@@ -34,7 +34,25 @@ use self::lighting::{
     LIGHT_ADVANCE_ANIM, LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_SAFE, Lighting, LightingInput,
 };
 pub use self::telemetry::AdcState;
-use self::telemetry::{FreshInput, TelemetryTracker};
+use self::telemetry::{Reading, TelemetryTracker};
+
+#[derive(Clone, Copy)]
+enum MenuInput {
+    Locked,
+    Unavailable,
+    Ready(FootpadState),
+}
+
+impl From<Option<Reading<'_>>> for MenuInput {
+    fn from(reading: Option<Reading<'_>>) -> Self {
+        match reading {
+            Some(r) if r.locked() => Self::Locked,
+            Some(r) => r.control_pads().map_or(Self::Unavailable, Self::Ready),
+            None => Self::Unavailable,
+        }
+    }
+}
+
 use crate::{
     buzzer::{BUZZER_TICK_MS, BuzzerEngine, BuzzerInput, ToneId},
     divider::Divider,
@@ -518,15 +536,15 @@ impl App {
                 None
             }
             PollKind::Telemetry | PollKind::SettingsReply => {
-                let mut charger_rise = false;
-                let ev = self
-                    .telemetry
-                    .ingest(payload, self.adc.footpads, |sample, battery| {
-                        self.lighting.observe_sample(sample, battery);
-                        charger_rise = self
-                            .voltage_watch
-                            .observe(sample.decivolts.get(), self.idle.mode() >= IdleMode::Dozing);
-                    });
+                let (ev, charger_rise) =
+                    self.telemetry
+                        .ingest(payload, self.adc.footpads, |sample, battery| {
+                            self.lighting.observe_sample(sample, battery);
+                            self.voltage_watch.observe(
+                                sample.decivolts.get(),
+                                self.idle.mode() >= IdleMode::Dozing,
+                            )
+                        });
                 #[cfg(feature = "mercury")]
                 if !self.telemetry.is_riding() {
                     self.lighting.mercury.clear();
@@ -538,15 +556,14 @@ impl App {
                 if self.shutdown.update(pressed, ev) {
                     return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
                 }
-                if charger_rise {
+                if charger_rise == Some(true) {
                     self.idle.reset_dozing();
                 }
                 Some(ev)
             }
         };
-        let input = self.telemetry.fresh_input();
         if !self.boot_batt_announced {
-            self.maybe_announce_boot_battery(input);
+            self.maybe_announce_boot_battery();
         }
 
         if self.idle_inhibited() {
@@ -555,7 +572,10 @@ impl App {
         }
         match evidence {
             None => {
-                let safe = input.allows_parked_actions();
+                let safe = self
+                    .telemetry
+                    .live()
+                    .is_some_and(Reading::allows_parked_actions);
                 let _ = self.idle.observe_imu_slot(pressed, safe);
             }
             Some(ev) => {
@@ -586,11 +606,10 @@ impl App {
         self.lighting.stream.elapse(1);
 
         let sample = self.button.sample_ms(platform.button_pressed());
-        let input = self.telemetry.fresh_input();
 
         if self.shutdown.immediate_fault_kill(
             sample.pressed,
-            input.fault() && self.telemetry.allows_fault_kill(),
+            self.telemetry.live().is_some_and(Reading::fault) && self.telemetry.allows_fault_kill(),
         ) {
             return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
         }
@@ -600,20 +619,17 @@ impl App {
 
         let ext_active = self.bms.tick_external_shutdown_ms(1);
         if self.button.has_clicks() || self.menu.is_active() {
-            #[cfg(target_os = "none")]
-            self.handle_button_and_slots(sample, input);
-            #[cfg(not(target_os = "none"))]
-            self.handle_button_and_slots(sample, input, 1);
+            self.handle_button_and_slots(sample);
         }
 
         // Inhibited timers reset above. Opening the menu also resets the timer.
         let mode = self.idle.mode();
 
         if self.buzz_div.tick() {
-            self.step_buzzer(platform, input, mode, ext_active, sample.pressed);
+            self.step_buzzer(platform, mode, ext_active, sample.pressed);
         }
 
-        let current = self.telemetry.current_ref();
+        let current = self.telemetry.display();
 
         let do_headlights = self.headlight_div.tick();
         if do_headlights {
@@ -642,8 +658,8 @@ impl App {
         }
 
         if do_headlights || do_pixels {
-            let flags = self.lighting_flags(ext_active, input)
-                | if advance_anim { LIGHT_ADVANCE_ANIM } else { 0 };
+            let flags =
+                self.lighting_flags(ext_active) | if advance_anim { LIGHT_ADVANCE_ANIM } else { 0 };
             let light_in = LightingInput {
                 telemetry: current,
                 prefs: &self.store.prefs,
@@ -699,13 +715,13 @@ impl App {
     }
 
     /// Announce initial battery quartile (`1..=4` pips) once after boot for bar-less boards.
-    fn maybe_announce_boot_battery(&mut self, input: FreshInput) {
-        if input.control_pads().is_none() {
-            if self.telemetry.current_ref().is_some() {
+    fn maybe_announce_boot_battery(&mut self) {
+        let Some(input) = self.telemetry.live().filter(|r| r.control_pads().is_some()) else {
+            if self.telemetry.display().is_some() {
                 self.boot_batt_announced = true;
             }
             return;
-        }
+        };
         if let Some(pct) = self.lighting.battery_soc().percent() {
             self.boot_batt_announced = true;
             if !self.menu.is_active() && !input.locked() && !input.fault() {
@@ -715,9 +731,13 @@ impl App {
     }
 
     #[inline(always)]
-    fn lighting_flags(&self, ext_active: bool, input: FreshInput) -> u8 {
+    fn lighting_flags(&self, ext_active: bool) -> u8 {
         let mut flags = self.imu.light_flags();
-        if input.allows_parked_actions() {
+        if self
+            .telemetry
+            .live()
+            .is_some_and(Reading::allows_parked_actions)
+        {
             flags |= LIGHT_SAFE;
         }
         if ext_active {
@@ -759,7 +779,6 @@ impl App {
     fn step_buzzer<P: Platform>(
         &mut self,
         platform: &mut P,
-        input: FreshInput,
         mode: IdleMode,
         ext_active: bool,
         pressed: bool,
@@ -777,7 +796,7 @@ impl App {
                 tone = Some(ToneId::MenuTick);
             }
         }
-        let current = self.telemetry.current_ref();
+        let current = self.telemetry.display();
         let shutting_down = mode == IdleMode::ShuttingDown;
         // Retrigger every 16 animation steps (~384 ms) so the 320 ms `ToneId::Shutdown` finishes cleanly.
         if (ext_active || (shutting_down && current.is_some())) && self.phase.is_multiple_of(16) {
@@ -795,12 +814,16 @@ impl App {
             || tone == Some(ToneId::MuteOn)
             || tone == Some(ToneId::MuteOff)
             || hold_step >= 4;
+        let (fault_active, lock_alarm_active) = match self.telemetry.live() {
+            Some(r) => (r.fault(), r.locked() && (pressed || !r.pads().is_clear())),
+            None => (false, false),
+        };
         let buzz = self.buzzer.step_10ms(BuzzerInput {
             duty,
             duty_alert_pct: self.store.prefs.duty_alert_pct,
             flywheel_active: current.is_some_and(lcm_core::DisplaySample::is_flywheel),
-            fault_active: input.fault(),
-            lock_alarm_active: input.locked() && (pressed || !input.pads().is_clear()),
+            fault_active,
+            lock_alarm_active,
             force_unmuted,
             muted: !self.store.prefs.enable_beep(),
             trigger: tone,
@@ -818,39 +841,24 @@ impl App {
         AppAction::Shutdown
     }
 
-    #[cfg(target_os = "none")]
     #[inline(never)]
-    fn handle_button_and_slots(&mut self, sample: ButtonSample, input: FreshInput) {
-        self.handle_button_and_slots_with_dt(sample, input, 1);
-    }
-
-    #[cfg(not(target_os = "none"))]
-    #[inline(never)]
-    fn handle_button_and_slots(&mut self, sample: ButtonSample, input: FreshInput, dt_ms: u16) {
-        self.handle_button_and_slots_with_dt(sample, input, dt_ms);
-    }
-
-    #[inline(always)]
-    fn handle_button_and_slots_with_dt(
-        &mut self,
-        sample: ButtonSample,
-        input: FreshInput,
-        dt_ms: u16,
-    ) {
-        if input.locked() {
-            if sample.click != 0 {
-                self.pending_tone = Some(ToneId::LockInhibited);
+    fn handle_button_and_slots(&mut self, sample: ButtonSample) {
+        let pads = match MenuInput::from(self.telemetry.live()) {
+            MenuInput::Locked => {
+                if sample.click != 0 {
+                    self.pending_tone = Some(ToneId::LockInhibited);
+                }
+                self.button.reset_chain();
+                self.menu.close();
+                return;
             }
-            self.button.reset_chain();
-            self.menu.close();
-            return;
-        }
-
+            MenuInput::Unavailable => {
+                self.button.reset_chain();
+                None
+            }
+            MenuInput::Ready(pads) => Some(pads),
+        };
         let mut pips = 0;
-        let pads = input.control_pads();
-        if pads.is_none() {
-            self.button.reset_chain();
-        }
         if let (Some(pads), Some(action)) = (pads, self.button.take_action(self.menu.is_active())) {
             match (action, pads) {
                 (ButtonAction::ToggleLights, _) => {
@@ -886,7 +894,7 @@ impl App {
         } else if self.menu.is_active() {
             // A press begun inside the menu belongs to it through release.
             // Keep checking motion and both pads even while the button is down.
-            let elapsed = if sample.pressed { 0 } else { dt_ms };
+            let elapsed = u16::from(!sample.pressed);
             let (dirty, cue) = self.menu.update(&mut self.store.prefs, pads, elapsed);
             if dirty {
                 self.store.mark_dirty();

@@ -79,7 +79,7 @@ fn boot_release_and_fault_reply_do_not_cut_power_before_debounce() {
         app.telemetry.current().is_some(),
         "fault frame was not accepted"
     );
-    assert!(app.telemetry.fresh_input().fault());
+    assert!(app.telemetry.live().is_some_and(|r| r.fault()));
     assert_eq!(
         app.tick_1ms(&mut p, Some(crate::uart::UartIdle::simulated())),
         AppAction::Continue
@@ -150,7 +150,6 @@ fn debounced_hold_still_shuts_down_after_31_parked_samples() {
 fn shutdown_countdown_accelerates_until_power_off() {
     let mut p = Mock::default();
     let mut app = App::new(&mut p);
-    let input = app.telemetry.fresh_input();
     let mut ticks = Vec::new();
 
     for step in 0..=30 {
@@ -161,7 +160,7 @@ fn shutdown_countdown_accelerates_until_power_off() {
         // Sample the buzzer throughout the hold step, including the gaps between ticks.
         p.buzz_seen = false;
         for _ in 0..8 {
-            app.step_buzzer(&mut p, input, IdleMode::Active, false, pressed);
+            app.step_buzzer(&mut p, IdleMode::Active, false, pressed);
         }
         if p.buzz_seen {
             ticks.push(step);
