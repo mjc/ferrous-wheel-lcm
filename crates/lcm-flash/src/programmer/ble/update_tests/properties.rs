@@ -85,6 +85,30 @@ proptest! {
     }
 
     #[test]
+    fn monitor_completes_only_on_expected_version_and_all_pages(
+        expected in 1u32..=u32::MAX,
+        confirm_version in prop_oneof![any::<u32>(), Just(0u32)],
+        matching in any::<bool>(),
+        pages_sent in prop_oneof![any::<u8>(), Just(update::APP_PAGES_U8)],
+        elapsed_ms in 0u64..=90_000,
+    ) {
+        let confirm_version = if matching { expected } else { confirm_version };
+        let mut monitor = UpdateMonitor::new(ImageVersion::try_new(expected).unwrap(), true);
+        let done = BridgeStatus(UpdateStatus {
+            state: BridgeOtaState::Done,
+            pages_sent,
+            req_page: 0xff,
+            req_version: 0,
+            confirm_version,
+        });
+        let action = monitor.observe(done, Duration::from_millis(elapsed_ms));
+        prop_assert_eq!(
+            action == MonitorAction::Complete,
+            confirm_version == expected && pages_sent >= update::APP_PAGES_U8
+        );
+    }
+
+    #[test]
     fn classify_ack_reply_matches_opcode_prefix(
         expected in any::<u8>(),
         status in any::<u8>(),
