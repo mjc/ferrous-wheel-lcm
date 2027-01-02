@@ -102,22 +102,36 @@ pub type PowerButton = ActiveLow<Input<GPIOC_BASE, 3>>;
 #[inline(always)]
 pub fn wait_for_wake(tick: &MillisecondTick) -> ! {
     const STABLE_MS: u32 = 50;
-    // Edge 0 requires release, edge 1 requires a new press. Keep the
-    // phase word-sized so Thumb-1 needs no narrowing on the hot path.
-    let mut edge = 0u32;
+    // Word-sized phases avoid narrowing the expected level on every sample.
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    enum WakePhase {
+        Released,
+        Pressed,
+    }
+    impl WakePhase {
+        fn accepts(self, pressed: bool) -> bool {
+            let expected = match self {
+                Self::Released => 0,
+                Self::Pressed => 1,
+            };
+            u32::from(pressed) == expected
+        }
+    }
+    let mut want = WakePhase::Released;
     let mut left = STABLE_MS;
     loop {
         Watchdog::pet();
         while !tick.tick() {}
-        if u32::from(PowerButton::default().is_active()) == edge {
+        if want.accepts(PowerButton::default().is_active()) {
             left -= 1;
             if left != 0 {
                 continue;
             }
-            edge += 1;
-            if edge == 2 {
-                system::sys_reset()
-            }
+            want = match want {
+                WakePhase::Released => WakePhase::Pressed,
+                WakePhase::Pressed => system::sys_reset(),
+            };
         }
         left = STABLE_MS;
     }
