@@ -12,7 +12,7 @@ use refloat_protocol::{
 };
 use vesc_protocol::comm::COMM_GET_VALUES;
 
-use super::{AdcState, TELEMETRY_STALE_MISSES, TelemetryTracker, is_disabled_refloat};
+use super::{AdcState, PollOutcome, TELEMETRY_STALE_MISSES, TelemetryTracker, is_disabled_refloat};
 use crate::power::ShutdownEvidence;
 
 #[derive(Clone, Copy)]
@@ -92,16 +92,45 @@ fn ingest_delivers_the_borrowed_rgb_relay_with_its_sample() {
     payload[..12].copy_from_slice(&parked_payload());
     payload[12..20].copy_from_slice(&[100, 50, 20, b'R', b'G', b'B', 1, 7]);
 
-    let (evidence, observed) = tracker.ingest(Some(&payload), FootpadState::None, |sample| {
-        assert_eq!(sample.telemetry.decivolts.get(), 600);
-        assert_eq!(sample.battery, None);
-        let (seq, pixels) = sample.relay.unwrap().parts();
-        assert_eq!(seq, 7);
-        assert!(core::ptr::eq(pixels, payload.last_chunk::<30>().unwrap()));
-    });
-    assert!(observed.is_some());
+    let mut slot = None;
+    let PollOutcome::Sample {
+        evidence,
+        telemetry,
+        battery,
+        relay,
+    } = tracker.ingest(Some(&payload), FootpadState::None, &mut slot)
+    else {
+        panic!("expected accepted sample");
+    };
+    assert_eq!(telemetry.decivolts.get(), 600);
+    assert_eq!(battery, None);
+    let (seq, pixels) = relay.unwrap().parts();
+    assert_eq!(seq, 7);
+    assert!(core::ptr::eq(pixels, payload.last_chunk::<30>().unwrap()));
     assert_eq!(evidence, ShutdownEvidence::Parked);
     assert!(tracker.is_fresh());
+}
+
+#[test]
+fn ingest_reusing_a_populated_slot_never_replays_old_samples_on_miss() {
+    let mut tracker = TelemetryTracker::new();
+    let _ = tracker.request(false);
+    let payload = parked_payload();
+    let mut slot = None;
+    assert!(matches!(
+        tracker.ingest(Some(&payload), FootpadState::None, &mut slot),
+        PollOutcome::Sample {
+            evidence: ShutdownEvidence::Parked,
+            ..
+        }
+    ));
+    assert!(slot.is_some());
+
+    let _ = tracker.request(false);
+    assert!(matches!(
+        tracker.ingest(None, FootpadState::None, &mut slot),
+        PollOutcome::Missed(ShutdownEvidence::Missing)
+    ));
 }
 
 fn riding_payload(duty: i8, fault: u8) -> [u8; 12] {

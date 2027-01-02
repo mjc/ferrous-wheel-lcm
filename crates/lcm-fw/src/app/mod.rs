@@ -34,7 +34,7 @@ use self::lighting::{Lighting, LightingFlags, LightingInput};
 pub use self::telemetry::AdcState;
 #[cfg(target_os = "none")]
 pub(crate) use self::telemetry::decode_adc_bits;
-use self::telemetry::{Pd2State, Reading, TelemetryTracker};
+use self::telemetry::{Pd2State, PollOutcome, Reading, TelemetryTracker};
 
 #[derive(Clone, Copy)]
 enum MenuInput {
@@ -562,33 +562,9 @@ impl App {
                 None
             }
             PollKind::Telemetry | PollKind::SettingsReply => {
-                struct SampleUpdate {
-                    charger_rise: bool,
-                }
-                let (ev, update) = self.telemetry.ingest(payload, self.adc_footpads, |sample| {
-                    self.lighting
-                        .observe_sample(sample.telemetry, sample.battery);
-                    #[cfg(feature = "pixel-stream")]
-                    self.lighting.stream.observe_relay(sample.relay);
-                    let charger_rise = self.voltage_watch.observe(
-                        sample.telemetry.decivolts.get(),
-                        self.idle.mode() >= IdleMode::Dozing,
-                    );
-                    SampleUpdate { charger_rise }
-                });
-                #[cfg(feature = "mercury")]
-                if !self.telemetry.is_riding() {
-                    self.lighting.mercury.clear();
-                }
-                #[cfg(feature = "pixel-stream")]
-                if update.is_none() {
-                    self.lighting.stream.clear();
-                }
+                let ev = self.apply_telemetry_poll(payload);
                 if self.shutdown.update(pressed, ev) {
                     return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
-                }
-                if update.is_some_and(|sample| sample.charger_rise) {
-                    self.idle.reset_dozing();
                 }
                 Some(ev)
             }
@@ -619,6 +595,40 @@ impl App {
             }
         }
         AppAction::Continue
+    }
+
+    fn apply_telemetry_poll(&mut self, payload: Option<&[u8]>) -> ShutdownEvidence {
+        let mut slot = None;
+        let ev = match self.telemetry.ingest(payload, self.adc_footpads, &mut slot) {
+            PollOutcome::Sample {
+                evidence,
+                telemetry,
+                battery,
+                #[cfg(feature = "pixel-stream")]
+                relay,
+            } => {
+                self.lighting.observe_sample(telemetry, battery);
+                #[cfg(feature = "pixel-stream")]
+                self.lighting.stream.observe_relay(relay);
+                if self.voltage_watch.observe(
+                    telemetry.decivolts.get(),
+                    self.idle.mode() >= IdleMode::Dozing,
+                ) {
+                    self.idle.reset_dozing();
+                }
+                evidence
+            }
+            PollOutcome::Missed(evidence) => {
+                #[cfg(feature = "pixel-stream")]
+                self.lighting.stream.clear();
+                evidence
+            }
+        };
+        #[cfg(feature = "mercury")]
+        if !self.telemetry.is_riding() {
+            self.lighting.mercury.clear();
+        }
+        ev
     }
 
     /// Run one 1 kHz (1 ms) cooperative control tick.

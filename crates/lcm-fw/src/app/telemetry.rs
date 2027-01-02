@@ -77,6 +77,7 @@ enum Access {
 }
 
 impl From<&Telemetry> for Access {
+    #[inline(never)]
     fn from(sample: &Telemetry) -> Self {
         use lcm_core::Motion;
         match (sample.source, sample.motion, sample.erpm, sample.pads) {
@@ -184,11 +185,24 @@ impl Reception {
     }
 }
 
-pub(super) struct PollSample<'a> {
-    pub(super) telemetry: &'a Telemetry,
-    pub(super) battery: Option<Percent>,
-    #[cfg(feature = "pixel-stream")]
-    pub(super) relay: Option<lcm_core::RgbRelay<'a>>,
+pub(super) enum PollOutcome<'a> {
+    Sample {
+        evidence: ShutdownEvidence,
+        telemetry: &'a Telemetry,
+        battery: Option<Percent>,
+        #[cfg(feature = "pixel-stream")]
+        relay: Option<lcm_core::RgbRelay<'a>>,
+    },
+    Missed(ShutdownEvidence),
+}
+
+#[cfg(test)]
+impl PollOutcome<'_> {
+    pub(super) const fn evidence(&self) -> ShutdownEvidence {
+        match *self {
+            Self::Sample { evidence, .. } | Self::Missed(evidence) => evidence,
+        }
+    }
 }
 
 /// Freshness-tracked Refloat/VESC telemetry with sticky riding guard and comm health.
@@ -299,19 +313,19 @@ impl TelemetryTracker {
         payload: Option<&[u8]>,
         adc_pads: FootpadState,
     ) -> ShutdownEvidence {
-        self.ingest(payload, adc_pads, |_| ()).0
+        let mut slot = None;
+        self.ingest(payload, adc_pads, &mut slot).evidence()
     }
 
-    /// Consume the current sample while the UART buffer is still borrowed.
-    #[inline(never)]
-    pub(super) fn ingest<T>(
+    /// Decode one poll into `slot`, update tracker freshness and safety guards,
+    /// and borrow any accepted sample while the UART buffer is live.
+    pub(super) fn ingest<'a>(
         &mut self,
-        payload: Option<&[u8]>,
+        payload: Option<&'a [u8]>,
         adc_pads: FootpadState,
-        observe: impl FnOnce(PollSample<'_>) -> T,
-    ) -> (ShutdownEvidence, Option<T>) {
-        let mut slot = None;
-        match payload.and_then(|body| self.link.receive(body, &mut slot)) {
+        slot: &'a mut Option<Telemetry>,
+    ) -> PollOutcome<'a> {
+        match payload.and_then(|body| self.link.receive(body, slot)) {
             Some(Reply::Sample {
                 telemetry,
                 battery,
@@ -321,12 +335,6 @@ impl TelemetryTracker {
                 if telemetry.source == Source::Vesc {
                     telemetry.pads = adc_pads;
                 }
-                let result = observe(PollSample {
-                    telemetry,
-                    battery,
-                    #[cfg(feature = "pixel-stream")]
-                    relay: _relay,
-                });
                 let access = Access::from(&*telemetry);
                 let evidence = access.shutdown_evidence();
                 let sample = telemetry.display_sample();
@@ -336,17 +344,23 @@ impl TelemetryTracker {
                 } else {
                     ShutdownGuard::Clear
                 };
-                (evidence, Some(result))
+                PollOutcome::Sample {
+                    evidence,
+                    telemetry,
+                    battery,
+                    #[cfg(feature = "pixel-stream")]
+                    relay: _relay,
+                }
             }
             Some(Reply::Disabled) => {
                 self.comm.record_reply();
                 self.reception = Reception::Unavailable;
-                (self.guard.evidence(), None)
+                PollOutcome::Missed(self.guard.evidence())
             }
             None => {
                 self.comm.record_miss();
                 self.reception.on_miss();
-                (self.guard.evidence(), None)
+                PollOutcome::Missed(self.guard.evidence())
             }
         }
     }
