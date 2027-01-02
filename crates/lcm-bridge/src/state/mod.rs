@@ -9,7 +9,7 @@ pub use crate::ui_session::{
     OpenResult, PageDecision, SessionError, SessionToken, SettingsIntent, SettingsIntentKind,
     SettingsRequest, UiSession, UiUpdatePhase,
 };
-use lcm_protocol::settings::{self, SettingsAction};
+use lcm_protocol::settings::{self, SettingsAction, SettingsStatus};
 use lcm_protocol::update::Message as UpdateMessage;
 
 pub use self::settings_session::SettingsPhase;
@@ -115,7 +115,7 @@ pub struct UiSnapshot<'a> {
     pub(crate) target_version: u32,
     pub(crate) upload_page: u8,
     pub(crate) flags: UiSnapshotFlags,
-    pub(crate) settings_current: Option<SettingsIntent>,
+    pub(crate) settings_current: Option<SettingsIntentKind>,
     pub(crate) settings: SettingsPollSnapshot<'a>,
     pub(crate) uart_status: UartStatus,
 }
@@ -509,22 +509,12 @@ impl BridgeState {
         token: SessionToken,
         intent: SettingsIntent,
     ) -> Result<SettingsRequest, SessionError> {
-        if !self.ui.touch(token) {
-            return Err(SessionError::StaleToken);
-        }
-        if self.is_update_busy() {
-            return Err(SessionError::Busy);
-        }
-        if intent.kind != SettingsIntentKind::Read && !self.ui.settings_loaded() {
-            return Err(SessionError::NotRead);
-        }
-        if settings_action(intent).is_none() {
-            return Err(SessionError::InvalidIntent);
-        }
+        let update_busy = self.is_update_busy();
         let bridge_busy = self.settings.is_in_flight();
-        let request = self.ui.queue_settings(token, intent, bridge_busy)?;
-        if let SettingsRequest::Start(intent) = request {
-            let action = settings_action(intent).ok_or(SessionError::InvalidIntent)?;
+        let request = self
+            .ui
+            .queue_settings(token, intent, update_busy, bridge_busy)?;
+        if let SettingsRequest::Start(action) = request {
             self.settings.queue(action);
         }
         Ok(request)
@@ -564,29 +554,16 @@ impl BridgeState {
             let _ = self.update.queue_enter_ota();
         }
 
-        if let Some(current) = self.ui.settings_current() {
-            let phase = self.settings.poll_snapshot().phase;
-            if matches!(
-                phase,
-                SettingsPhase::Done | SettingsPhase::Timeout | SettingsPhase::Unsupported
-            ) {
-                let settings = self.settings.poll_snapshot();
-                if phase == SettingsPhase::Done && settings.has_snapshot {
-                    self.ui.set_settings_loaded(true);
-                } else if phase != SettingsPhase::Done || !settings.has_snapshot {
-                    self.ui.set_settings_loaded(false);
-                }
-                let preview_unsupported = current.kind == SettingsIntentKind::Preview
-                    || current.kind == SettingsIntentKind::ClearPreview;
-                let preview_unsupported = preview_unsupported
-                    && (phase == SettingsPhase::Unsupported
-                        || settings.status == lcm_protocol::settings::SettingsStatus::InvalidValue);
-                if let Some(next) = self.ui.settings_finished(preview_unsupported)
-                    && let Some(action) = settings_action(next)
-                {
-                    self.settings.queue(action);
-                }
-            }
+        let settings = self.settings.poll_snapshot();
+        let invalid_value = settings.status == SettingsStatus::InvalidValue;
+        let (loaded, preview_failed) = match settings.phase {
+            SettingsPhase::Done => (settings.has_snapshot, invalid_value),
+            SettingsPhase::Timeout => (false, invalid_value),
+            SettingsPhase::Unsupported => (false, true),
+            SettingsPhase::Idle | SettingsPhase::Queued | SettingsPhase::WaitingReply => return,
+        };
+        if let Some(action) = self.ui.settings_finished(loaded, preview_failed) {
+            self.settings.queue(action);
         }
     }
 
@@ -627,16 +604,6 @@ impl BridgeState {
             frame_kind: self.last_frame_kind,
             ota_state: self.update.state(),
         }
-    }
-}
-
-fn settings_action(intent: SettingsIntent) -> Option<SettingsAction> {
-    match intent.kind {
-        SettingsIntentKind::Read => Some(SettingsAction::Get),
-        SettingsIntentKind::Preview
-        | SettingsIntentKind::ClearPreview
-        | SettingsIntentKind::Commit => SettingsAction::from_raw(intent.op, intent.value)
-            .filter(|action| *action != SettingsAction::Get),
     }
 }
 

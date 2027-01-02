@@ -581,7 +581,7 @@ fn qml_source_offsets_select_expected_ui_snapshot_bytes() {
         target_version: 0x3433_3231,
         upload_page: 0x41,
         flags: crate::state::UiSnapshotFlags::from_bits_for_test(0x1f | (3 << 5)),
-        settings_current: Some(SettingsIntent::new(SettingsIntentKind::Commit, 0x52, 0x63)),
+        settings_current: Some(SettingsIntentKind::Commit),
         settings: SettingsPollSnapshot {
             phase: SettingsPhase::Done,
             seq: 0x42,
@@ -627,7 +627,7 @@ fn qml_source_offsets_select_expected_ui_snapshot_bytes() {
         ("settingsPersonalHue", 0x49),
         ("pollFlags", 0x7f),
         ("uartStatus", UartStatus::Ready.id()),
-        ("settingsKind", SettingsIntentKind::Commit as u8),
+        ("settingsKind", 3),
     ] {
         assert_eq!(byte(name), expected, "QML offset {name}");
     }
@@ -886,6 +886,60 @@ fn intent(
 }
 
 #[test]
+fn settings_intent_construction_checks_the_kind_and_wire_operand() {
+    use SettingsIntentKind::{ClearPreview, Commit, Preview, Read};
+
+    for op in 0..=u8::MAX {
+        for value in 0..=u8::MAX {
+            let expected_kind = match (op, value) {
+                (0, 0) => Some(Read),
+                (2, 0xff) => Some(ClearPreview),
+                (2, 0x80..=0x98) | (8, _) => Some(Preview),
+                (1, 0..=3) | (2, 0..=24) | (3, 70 | 80 | 90 | 95) | (4..=6, 0..=1) | (7, _) => {
+                    Some(Commit)
+                }
+                _ => None,
+            };
+            for kind in [Read, Preview, ClearPreview, Commit] {
+                assert_eq!(
+                    SettingsIntent::from_raw(kind, op, value).is_some(),
+                    Some(kind) == expected_kind,
+                    "{kind:?}, {op:#04x}, {value:#04x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mismatched_settings_intents_are_rejected_without_renewing_the_lease() {
+    for args in [[0, 1, 0], [1, 2, 4], [2, 2, 0x84], [3, 8, 42], [4, 0, 0]] {
+        let mut state = BridgeState::new();
+        let token = state.ui_open().token;
+        let [lo, hi] = token.as_u16().to_le_bytes();
+        let mut reply = [0; MAX_REPLY_LEN];
+        state.tick_ui(9_999);
+        assert_eq!(
+            intent(&mut state, token, 42, UI_SETTINGS, &args, &mut reply),
+            UI_STATUS_INVALID,
+            "{args:?}"
+        );
+        assert_eq!(
+            &reply[..UI_INTENT_ACK_LEN],
+            &[CMD_UI_SESSION, UI_INTENT, UI_STATUS_INVALID, lo, hi, 42]
+        );
+        assert_eq!(state.settings_snapshot().phase, SettingsPhase::Idle);
+        assert_eq!(state.settings_snapshot().seq, 0);
+        state.tick_ui(1);
+        let (poll, len) = ui_poll(&mut state, token.as_u16());
+        assert_eq!(
+            &poll[..len],
+            &[CMD_UI_SESSION, UI_POLL, UI_STATUS_STALE, lo, hi]
+        );
+    }
+}
+
+#[test]
 fn ui_session_packet_shapes_are_decoded_and_replied_to_by_handle_command() {
     // The packets below are built independently and exercise the Rust parser.
     // They do not execute or prove QML's JavaScript packet constructors.
@@ -914,13 +968,16 @@ fn ui_session_packet_shapes_are_decoded_and_replied_to_by_handle_command() {
         UI_STATUS_OK
     );
     for (request_id, args) in [(3, [1, 2, 0x84]), (4, [2, 2, 0xff]), (5, [3, 2, 3])] {
-        intent(
-            &mut state,
-            token,
-            request_id,
-            UI_SETTINGS,
-            &args,
-            &mut reply,
+        assert_eq!(
+            intent(
+                &mut state,
+                token,
+                request_id,
+                UI_SETTINGS,
+                &args,
+                &mut reply
+            ),
+            UI_STATUS_STATE
         );
     }
 

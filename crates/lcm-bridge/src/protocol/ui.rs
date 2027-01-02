@@ -162,14 +162,12 @@ fn handle_intent(state: &mut BridgeState, token: SessionToken, kind: u8, args: &
             let [raw_kind, op, value] = args else {
                 return UI_STATUS_INVALID;
             };
-            let kind = match raw_kind {
-                0 => SettingsIntentKind::Read,
-                1 => SettingsIntentKind::Preview,
-                2 => SettingsIntentKind::ClearPreview,
-                3 => SettingsIntentKind::Commit,
-                _ => return UI_STATUS_INVALID,
+            let Some(kind) = SettingsIntentKind::from_wire_id(*raw_kind) else {
+                return UI_STATUS_INVALID;
             };
-            let intent = SettingsIntent::new(kind, *op, *value);
+            let Some(intent) = SettingsIntent::from_raw(kind, *op, *value) else {
+                return UI_STATUS_INVALID;
+            };
             match state.ui_queue_settings(token, intent) {
                 Ok(SettingsRequest::Start(_)) => UI_STATUS_OK,
                 Ok(SettingsRequest::Queued) => UI_STATUS_QUEUED,
@@ -185,9 +183,7 @@ fn error_status(error: SessionError) -> u8 {
     match error {
         SessionError::StaleToken => UI_STATUS_STALE,
         SessionError::Busy | SessionError::SettingsBusy => UI_STATUS_BUSY,
-        SessionError::InvalidImage | SessionError::InvalidIntent | SessionError::PageOutOfRange => {
-            UI_STATUS_INVALID
-        }
+        SessionError::InvalidImage | SessionError::PageOutOfRange => UI_STATUS_INVALID,
         SessionError::NotUploading
         | SessionError::NotRead
         | SessionError::PageOutOfOrder
@@ -237,12 +233,7 @@ pub(super) fn encode_snapshot(
     let token = token.as_u16().to_le_bytes();
     let settings_kind = snapshot
         .settings_current
-        .map_or(0xff, |intent| match intent.kind {
-            SettingsIntentKind::Read => 0,
-            SettingsIntentKind::Preview => 1,
-            SettingsIntentKind::ClearPreview => 2,
-            SettingsIntentKind::Commit => 3,
-        });
+        .map_or(0xff, SettingsIntentKind::id);
     let flags = snapshot.flags.bits();
     *dst = [
         CMD_UI_SESSION,

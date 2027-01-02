@@ -1,11 +1,11 @@
 use super::*;
 use crate::protocol::{
     CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET, CMD_STATUS,
-    CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET,
-    CMD_UPDATE_STATUS, MAX_REPLY_LEN, handle_command,
+    CMD_UI_SESSION, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE,
+    CMD_UPDATE_RESET, CMD_UPDATE_STATUS, MAX_REPLY_LEN, handle_command,
 };
 use lcm_protocol::settings::{
-    self, SettingsAction, SettingsResponse, SettingsSnapshot, SettingsStatus,
+    self, SettingsAction, SettingsOp, SettingsResponse, SettingsSnapshot, SettingsStatus,
 };
 use lcm_protocol::update;
 use proptest::collection::vec as prop_vec;
@@ -295,6 +295,81 @@ fn bridge_op_strategy() -> impl Strategy<Value = BridgeOp> {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn mismatched_settings_intents_preserve_active_and_pending_requests(
+        action in valid_settings_action(),
+        pending_hue in any::<u8>(),
+        unknown_kind in 4_u8..=u8::MAX,
+        request_id in any::<u8>(),
+    ) {
+        let mut state = BridgeState::new();
+        let token = state.ui_open().token;
+        let [lo, hi] = token.as_u16().to_le_bytes();
+        let mut reply = [0; MAX_REPLY_LEN];
+        let mut tx = [0; MAX_TX_CHUNK];
+
+        let read = SettingsIntent::from_raw(SettingsIntentKind::Read, 0, 0).unwrap();
+        prop_assert_eq!(
+            state.ui_queue_settings(token, read),
+            Ok(SettingsRequest::Start(SettingsAction::Get))
+        );
+        let read_seq = state.settings_snapshot().seq;
+        let request_len = u16::try_from(settings::REQUEST_FRAME_LEN).unwrap();
+        state.record_settings_sent(read_seq, request_len);
+        let read_response = settings_response_frame(read_seq, SettingsStatus::Ok, SettingsSnapshot::empty());
+        feed(&mut state, &read_response, &mut tx);
+        state.tick_ui(0);
+
+        let preview = SettingsIntent::from_raw(SettingsIntentKind::Preview, 2, 0x84).unwrap();
+        let commit = SettingsIntent::from_raw(SettingsIntentKind::Commit, 7, pending_hue).unwrap();
+        prop_assert_eq!(
+            state.ui_queue_settings(token, preview),
+            Ok(SettingsRequest::Start(SettingsAction::PreviewBarEffect(Some(4))))
+        );
+        prop_assert_eq!(state.ui_queue_settings(token, commit), Ok(SettingsRequest::Queued));
+
+        let (op, value) = action.to_raw();
+        let valid_kind = match op {
+            SettingsOp::Get => 0,
+            SettingsOp::PreviewPersonalColor => 1,
+            SettingsOp::SetBarEffect if value == settings::BAR_EFFECT_CLEAR_PREVIEW => 2,
+            SettingsOp::SetBarEffect if value & settings::BAR_EFFECT_PREVIEW_FLAG != 0 => 1,
+            _ => 3,
+        };
+        let poll = [CMD_UI_SESSION, 1, lo, hi];
+        let mut before = [0; MAX_REPLY_LEN];
+        let before_len = handle_command(&mut state, &poll, &mut before).unwrap();
+        for kind in [0, 1, 2, 3, unknown_kind] {
+            if kind == valid_kind {
+                continue;
+            }
+            let packet = [CMD_UI_SESSION, 3, lo, hi, request_id, 4, kind, op.id(), value];
+            let len = handle_command(&mut state, &packet, &mut reply).unwrap();
+            prop_assert_eq!(&reply[..len], &[CMD_UI_SESSION, 3, 3, lo, hi, request_id]);
+            let after_len = handle_command(&mut state, &poll, &mut reply).unwrap();
+            prop_assert_eq!(&reply[..after_len], &before[..before_len]);
+        }
+
+        for expected in [
+            SettingsAction::PreviewBarEffect(Some(4)),
+            SettingsAction::SetPersonalColor(pending_hue),
+        ] {
+            let seq = state.settings.take_tx_into(&mut tx).unwrap();
+            let payload = vesc_protocol::parse_short_frame(&tx[..usize::from(request_len)]).unwrap();
+            prop_assert_eq!(
+                settings::decode_request_payload(payload),
+                Some(settings::SettingsRequest { seq, action: expected })
+            );
+            state.record_settings_sent(seq, request_len);
+            let response = settings_response_frame(seq, SettingsStatus::Ok, SettingsSnapshot::empty());
+            feed(&mut state, &response, &mut tx);
+            state.tick_ui(0);
+        }
+        let snapshot = state.ui_snapshot(token).unwrap();
+        prop_assert_eq!(snapshot.settings_current, None);
+        prop_assert_eq!(snapshot.settings.phase, SettingsPhase::Done);
+    }
 
     #[test]
     fn transport_segmentation_matches_single_byte_processing(

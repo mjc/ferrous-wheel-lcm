@@ -1,5 +1,8 @@
 //! Session-scoped update and settings orchestration for the bridge UI.
 
+use lcm_protocol::settings::SettingsAction;
+use vesc_protocol::wire_enum;
+
 use crate::protocol::OtaState;
 
 /// Covers the 3 s QML request timeout plus its one retry.
@@ -69,37 +72,55 @@ impl UiUpdatePhase {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingsIntentKind {
-    Read,
-    Preview,
-    ClearPreview,
-    Commit,
+wire_enum! {
+    pub enum SettingsIntentKind {
+        Read = 0,
+        Preview = 1,
+        ClearPreview = 2,
+        Commit = 3,
+    }
 }
 
+impl SettingsIntentKind {
+    const fn is_preview(self) -> bool {
+        match self {
+            Self::Preview | Self::ClearPreview => true,
+            Self::Read | Self::Commit => false,
+        }
+    }
+}
+
+/// A decoded settings action with its validated UI queue behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettingsIntent {
-    pub(crate) kind: SettingsIntentKind,
-    pub(crate) op: u8,
-    pub(crate) value: u8,
+    kind: SettingsIntentKind,
+    action: SettingsAction,
 }
 
 impl SettingsIntent {
-    pub(crate) const fn new(kind: SettingsIntentKind, op: u8, value: u8) -> Self {
-        Self { kind, op, value }
-    }
-
-    const fn is_preview(self) -> bool {
-        matches!(
-            self.kind,
-            SettingsIntentKind::Preview | SettingsIntentKind::ClearPreview
-        )
+    pub(crate) fn from_raw(kind: SettingsIntentKind, op: u8, value: u8) -> Option<Self> {
+        let action = SettingsAction::from_raw(op, value)?;
+        let action_kind = match action {
+            SettingsAction::Get => SettingsIntentKind::Read,
+            SettingsAction::PreviewBarEffect(Some(_)) | SettingsAction::PreviewPersonalColor(_) => {
+                SettingsIntentKind::Preview
+            }
+            SettingsAction::PreviewBarEffect(None) => SettingsIntentKind::ClearPreview,
+            SettingsAction::SetBrightness(_)
+            | SettingsAction::SetBarEffect(_)
+            | SettingsAction::SetDutyAlarm(_)
+            | SettingsAction::SetIdleTimeout(_)
+            | SettingsAction::SetLights(_)
+            | SettingsAction::SetSound(_)
+            | SettingsAction::SetPersonalColor(_) => SettingsIntentKind::Commit,
+        };
+        (kind == action_kind).then_some(Self { kind, action })
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsRequest {
-    Start(SettingsIntent),
+    Start(SettingsAction),
     Queued,
     Ignored,
 }
@@ -115,7 +136,6 @@ pub enum SessionError {
     NotReady,
     SettingsBusy,
     InvalidImage,
-    InvalidIntent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,8 +232,9 @@ impl UiSession {
 #[cfg(test)]
 mod tests {
     use super::{
-        PageDecision, SessionError, SessionToken, SettingsIntent, SettingsIntentKind,
-        SettingsRequest, UPDATE_PAGE_COUNT, UiSession, UiUpdateError, UiUpdatePhase,
+        PageDecision, SessionError, SessionToken, SettingsAction, SettingsIntent,
+        SettingsIntentKind, SettingsRequest, UPDATE_PAGE_COUNT, UiSession, UiUpdateError,
+        UiUpdatePhase,
     };
     use crate::protocol::OtaState;
 
@@ -235,10 +256,10 @@ mod tests {
     #[test]
     fn reopened_ui_invalidates_old_intents_and_cancels_settings() {
         let (mut session, old) = opened(OtaState::Idle);
-        let read = SettingsIntent::new(SettingsIntentKind::Read, 0, 0);
+        let read = SettingsIntent::from_raw(SettingsIntentKind::Read, 0, 0).unwrap();
         assert_eq!(
-            session.queue_settings(old, read, false),
-            Ok(SettingsRequest::Start(read))
+            session.queue_settings(old, read, false, false),
+            Ok(SettingsRequest::Start(SettingsAction::Get))
         );
 
         let reopened = session.open(OtaState::Idle, true);
@@ -499,11 +520,15 @@ mod tests {
     #[test]
     fn cancelled_read_remains_attempted_and_unloaded() {
         let (mut session, token) = opened(OtaState::Idle);
-        let read = SettingsIntent::new(SettingsIntentKind::Read, 0, 0);
-        session.set_settings_loaded(true);
+        let read = SettingsIntent::from_raw(SettingsIntentKind::Read, 0, 0).unwrap();
         assert_eq!(
-            session.queue_settings(token, read, false),
-            Ok(SettingsRequest::Start(read))
+            session.queue_settings(token, read, false, false),
+            Ok(SettingsRequest::Start(SettingsAction::Get))
+        );
+        assert_eq!(session.settings_finished(true, false), None);
+        assert_eq!(
+            session.queue_settings(token, read, false, false),
+            Ok(SettingsRequest::Start(SettingsAction::Get))
         );
         assert_eq!(session.cancel_settings(token), Ok(true));
         assert!(session.settings_attempted());
@@ -513,8 +538,13 @@ mod tests {
 
     #[test]
     fn reopening_idle_settings_preserves_loaded_state() {
-        let (mut session, _) = opened(OtaState::Idle);
-        session.set_settings_loaded(true);
+        let (mut session, token) = opened(OtaState::Idle);
+        let read = SettingsIntent::from_raw(SettingsIntentKind::Read, 0, 0).unwrap();
+        assert_eq!(
+            session.queue_settings(token, read, false, false),
+            Ok(SettingsRequest::Start(SettingsAction::Get))
+        );
+        assert_eq!(session.settings_finished(true, false), None);
         let reopened = session.open(OtaState::Idle, false);
         assert!(!reopened.effects.cancel_settings);
         assert!(session.settings_loaded());
@@ -554,41 +584,63 @@ mod tests {
     #[test]
     fn settings_coalesce_preview_and_preserve_a_pending_commit() {
         let (mut session, token) = opened(OtaState::Idle);
-        let read = SettingsIntent::new(SettingsIntentKind::Read, 0, 0);
-        let effect = SettingsIntent::new(SettingsIntentKind::Preview, 2, 0x84);
-        let hue = SettingsIntent::new(SettingsIntentKind::Preview, 8, 120);
-        let commit = SettingsIntent::new(SettingsIntentKind::Commit, 2, 4);
+        let read = SettingsIntent::from_raw(SettingsIntentKind::Read, 0, 0).unwrap();
+        let effect = SettingsIntent::from_raw(SettingsIntentKind::Preview, 2, 0x84).unwrap();
+        let hue = SettingsIntent::from_raw(SettingsIntentKind::Preview, 8, 120).unwrap();
+        let commit = SettingsIntent::from_raw(SettingsIntentKind::Commit, 2, 4).unwrap();
         assert_eq!(
-            session.queue_settings(token, read, false),
-            Ok(SettingsRequest::Start(read))
+            session.queue_settings(token, effect, false, false),
+            Err(SessionError::NotRead)
         );
         assert_eq!(
-            session.queue_settings(token, effect, true),
+            session.queue_settings(token, read, false, false),
+            Ok(SettingsRequest::Start(SettingsAction::Get))
+        );
+        assert_eq!(session.settings_finished(true, false), None);
+        assert_eq!(
+            session.queue_settings(token, read, false, false),
+            Ok(SettingsRequest::Start(SettingsAction::Get))
+        );
+        assert_eq!(
+            session.queue_settings(token, effect, false, true),
             Ok(SettingsRequest::Queued)
         );
         assert_eq!(
-            session.queue_settings(token, hue, true),
+            session.queue_settings(token, hue, false, true),
+            Ok(SettingsRequest::Queued)
+        );
+        assert_eq!(session.settings_current(), Some(SettingsIntentKind::Read));
+        assert_eq!(
+            session.settings_finished(true, false),
+            Some(SettingsAction::PreviewPersonalColor(120))
+        );
+        assert_eq!(
+            session.queue_settings(token, commit, false, true),
             Ok(SettingsRequest::Queued)
         );
         assert_eq!(
-            session.queue_settings(token, commit, true),
-            Ok(SettingsRequest::Queued)
-        );
-        assert_eq!(
-            session.queue_settings(token, effect, true),
+            session.queue_settings(token, effect, false, true),
             Ok(SettingsRequest::Ignored)
         );
-        assert_eq!(session.settings_finished(false), Some(commit));
-        assert_eq!(session.settings_finished(false), None);
+        assert_eq!(
+            session.settings_finished(true, false),
+            Some(SettingsAction::SetBarEffect(4))
+        );
+        assert_eq!(session.settings_current(), Some(SettingsIntentKind::Commit));
+        assert_eq!(
+            session.queue_settings(token, effect, false, true),
+            Ok(SettingsRequest::Ignored)
+        );
+        assert_eq!(session.settings_finished(true, false), None);
     }
 
     #[test]
     fn session_expiry_cancels_settings_and_partial_upload() {
         let (mut session, token) = opened(OtaState::Idle);
-        let read = SettingsIntent::new(SettingsIntentKind::Read, 0, 0);
+        let read = SettingsIntent::from_raw(SettingsIntentKind::Read, 0, 0).unwrap();
         assert_eq!(
-            session.queue_settings(token, read, false),
-            Ok(SettingsRequest::Start(read))
+            session.queue_settings(token, read, false, false),
+            Ok(SettingsRequest::Start(SettingsAction::Get))
         );
         assert_eq!(
             session.begin_image(token, 7, 1, false, true),

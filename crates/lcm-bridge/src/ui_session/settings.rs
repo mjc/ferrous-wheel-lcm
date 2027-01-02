@@ -1,23 +1,38 @@
 //! Settings request coalescing and cache state for a UI session.
 
+use lcm_protocol::settings::SettingsAction;
+
 use super::{
     SessionError, SessionToken, SettingsIntent, SettingsIntentKind, SettingsRequest, UiSession,
 };
 
 #[derive(Clone, Copy)]
 pub(super) struct SettingsFlow {
-    pub(super) current: Option<SettingsIntent>,
-    pub(super) pending: Option<SettingsIntent>,
-    pub(super) preview_unsupported: bool,
-    pub(super) attempted: bool,
-    pub(super) loaded: bool,
+    active: Option<ActiveSettings>,
+    preview_unsupported: bool,
+    attempted: bool,
+    loaded: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveSettings {
+    kind: SettingsIntentKind,
+    pending: Option<SettingsIntent>,
+}
+
+impl ActiveSettings {
+    const fn new(kind: SettingsIntentKind) -> Self {
+        Self {
+            kind,
+            pending: None,
+        }
+    }
 }
 
 impl SettingsFlow {
     pub(super) const fn new() -> Self {
         Self {
-            current: None,
-            pending: None,
+            active: None,
             preview_unsupported: false,
             attempted: false,
             loaded: false,
@@ -26,7 +41,7 @@ impl SettingsFlow {
 
     /// Drop work in flight. An idle cache stays usable across a lease renewal.
     pub(super) fn cancel(&mut self) -> bool {
-        let was_active = self.current.is_some() || self.pending.is_some();
+        let was_active = self.active.is_some();
         if was_active {
             *self = Self {
                 preview_unsupported: self.preview_unsupported,
@@ -42,60 +57,56 @@ impl UiSession {
         &mut self,
         token: SessionToken,
         intent: SettingsIntent,
+        update_busy: bool,
         bridge_busy: bool,
     ) -> Result<SettingsRequest, SessionError> {
         if !self.touch(token) {
             return Err(SessionError::StaleToken);
         }
-        if self.settings.preview_unsupported && intent.is_preview() {
+        if update_busy {
+            return Err(SessionError::Busy);
+        }
+        if intent.kind != SettingsIntentKind::Read && !self.settings.loaded {
+            return Err(SessionError::NotRead);
+        }
+        let preview = intent.kind.is_preview();
+        if self.settings.preview_unsupported && preview {
             return Ok(SettingsRequest::Ignored);
         }
-        if self.settings.current.is_none() && !bridge_busy {
-            self.settings.current = Some(intent);
+        let Some(active) = &mut self.settings.active else {
+            if bridge_busy {
+                return Err(SessionError::SettingsBusy);
+            }
+            self.settings.active = Some(ActiveSettings::new(intent.kind));
             self.settings.attempted = true;
-            return Ok(SettingsRequest::Start(intent));
-        }
-        if self.settings.current.is_none() {
-            return Err(SessionError::SettingsBusy);
-        }
-        if self
-            .settings
-            .pending
-            .is_some_and(|pending| pending.kind == SettingsIntentKind::Commit)
-            && intent.is_preview()
+            return Ok(SettingsRequest::Start(intent.action));
+        };
+        if preview
+            && (active.kind == SettingsIntentKind::Commit
+                || active
+                    .pending
+                    .is_some_and(|pending| pending.kind == SettingsIntentKind::Commit))
         {
             return Ok(SettingsRequest::Ignored);
         }
-        if self
-            .settings
-            .current
-            .is_some_and(|current| current.kind == SettingsIntentKind::Commit)
-            && intent.is_preview()
-        {
-            return Ok(SettingsRequest::Ignored);
-        }
-        self.settings.pending = Some(intent);
+        active.pending = Some(intent);
         self.settings.attempted = true;
         Ok(SettingsRequest::Queued)
     }
 
     pub(crate) fn settings_finished(
         &mut self,
-        preview_unsupported: bool,
-    ) -> Option<SettingsIntent> {
-        self.settings.current = None;
-        self.settings.preview_unsupported |= preview_unsupported;
-        if self.settings.preview_unsupported
-            && self
-                .settings
-                .pending
-                .is_some_and(SettingsIntent::is_preview)
-        {
-            self.settings.pending = None;
-        }
-        let pending = self.settings.pending.take()?;
-        self.settings.current = Some(pending);
-        Some(pending)
+        loaded: bool,
+        preview_failed: bool,
+    ) -> Option<SettingsAction> {
+        let active = self.settings.active.take()?;
+        self.settings.loaded = loaded;
+        self.settings.preview_unsupported |= active.kind.is_preview() && preview_failed;
+        let pending = active
+            .pending
+            .filter(|intent| !(self.settings.preview_unsupported && intent.kind.is_preview()))?;
+        self.settings.active = Some(ActiveSettings::new(pending.kind));
+        Some(pending.action)
     }
 
     pub(crate) fn cancel_settings(&mut self, token: SessionToken) -> Result<bool, SessionError> {
@@ -113,8 +124,8 @@ impl UiSession {
         self.settings = SettingsFlow::new();
     }
 
-    pub(crate) fn settings_current(&self) -> Option<SettingsIntent> {
-        self.settings.current
+    pub(crate) fn settings_current(&self) -> Option<SettingsIntentKind> {
+        self.settings.active.map(|active| active.kind)
     }
 
     pub(crate) const fn preview_unsupported(&self) -> bool {
@@ -127,9 +138,5 @@ impl UiSession {
 
     pub(crate) const fn settings_loaded(&self) -> bool {
         self.settings.loaded
-    }
-
-    pub(crate) fn set_settings_loaded(&mut self, loaded: bool) {
-        self.settings.loaded = loaded;
     }
 }

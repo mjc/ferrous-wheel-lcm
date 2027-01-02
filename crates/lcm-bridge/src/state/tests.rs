@@ -29,10 +29,9 @@ fn feed(state: &mut BridgeState, bytes: &[u8], tx: &mut [u8; MAX_TX_CHUNK]) {
 fn loader_traffic_invalidates_idle_ui_settings() {
     let mut state = BridgeState::new();
     let token = state.ui.open(OtaState::Idle, false).token;
-    let read = SettingsIntent::new(SettingsIntentKind::Read, 0, 0);
-    assert!(state.ui.queue_settings(token, read, false).is_ok());
-    state.ui.settings_finished(false);
-    state.ui.set_settings_loaded(true);
+    let read = SettingsIntent::from_raw(SettingsIntentKind::Read, 0, 0).unwrap();
+    assert!(state.ui.queue_settings(token, read, false, false).is_ok());
+    assert_eq!(state.ui.settings_finished(true, false), None);
     let mut request = [0_u8; lcm_protocol::update::REQUEST_LEN];
     request[1] = 11;
     request[2..7].copy_from_slice(&lcm_protocol::update::FRAME_PREFIX);
