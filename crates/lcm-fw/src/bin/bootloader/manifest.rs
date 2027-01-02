@@ -1,6 +1,6 @@
 //! A header can start a transfer. Only a verified body can supply a jump address.
 use hk32f030m::hal::{
-    flash::{self, FlashPage},
+    flash::{FlashPage, MainFlash},
     gpio::PortsLocked,
     system,
 };
@@ -78,10 +78,10 @@ impl BodyHeader {
 }
 
 #[inline(never)]
-fn inspect(page: &FlashPage, mode: Verification) -> Option<Header> {
+fn inspect(flash: &MainFlash, page: &FlashPage, mode: Verification) -> Option<Header> {
     let (_, entry_pc) = validate_manifest_header(&page.bytes).ok()?;
     if matches!(mode, Verification::Full) {
-        let body = flash::main_flash::<APP_BASE, APP_BODY_SIZE>();
+        let body = flash.region::<APP_BASE, APP_BODY_SIZE>();
         // `PVAPP004` manifest CRC-16 below covers the entire body; `lcm-shim` verifies
         // `FWB2`'s header FNV-1a on Slot B fallback, so only check header/entry bounds here.
         BodyHeader::parse(body, entry_pc).ok()?;
@@ -98,19 +98,23 @@ fn inspect(page: &FlashPage, mode: Verification) -> Option<Header> {
     })
 }
 
-pub(super) fn header(page: &FlashPage) -> Option<Header> {
-    inspect(page, Verification::Header)
+pub(super) fn header(flash: &MainFlash, page: &FlashPage) -> Option<Header> {
+    inspect(flash, page, Verification::Header)
 }
 
 #[inline(always)]
-pub(super) fn verify(page: &FlashPage) -> Result<BootableApp, Error> {
-    let parsed = inspect(page, Verification::Full).ok_or(Error)?;
+pub(super) fn verify(flash: &MainFlash, page: &FlashPage) -> Result<BootableApp, Error> {
+    let parsed = inspect(flash, page, Verification::Full).ok_or(Error)?;
     Ok(BootableApp {
         version: parsed.version,
         entry: VerifiedEntry(parsed.entry),
     })
 }
 
-pub(super) fn installed() -> Option<BootableApp> {
-    verify(flash::main_flash_page::<{ APP_BASE + APP_BODY_SIZE_U32 }>()).ok()
+pub(super) fn installed(flash: &MainFlash) -> Option<BootableApp> {
+    verify(
+        flash,
+        flash.page_aligned::<{ APP_BASE + APP_BODY_SIZE_U32 }>(),
+    )
+    .ok()
 }

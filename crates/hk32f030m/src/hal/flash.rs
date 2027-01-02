@@ -4,16 +4,14 @@
 //! Never touches Option Bytes (`FLASH_OPTKEYR` or `OPT*` bits in `FLASH_CR`).
 //!
 //! Because `lcm.ld` uses `KEEP(*(.ramcode))`, the `.ramcode` programmer is
-//! emitted via [`crate::flash_ramcode!`] only in bootloader binaries so
+//! emitted via `flash_ramcode!` only in bootloader binaries so
 //! apps never link `.ramcode` or `FLASH_CTRL` constants.
 
-use super::mmio::read;
-#[cfg(target_pointer_width = "32")]
-use crate::MainFlashPage;
-use crate::memory::PAGE_SIZE;
-#[cfg(target_pointer_width = "32")]
-use crate::memory::{FLASH_BASE, FLASH_SIZE};
-use crate::regs::FLASH_WRPR_ADDR;
+#[cfg(target_os = "none")]
+use super::mmio::{addr_to_usize, read};
+#[cfg(target_os = "none")]
+use crate::{FLASH_BASE, FLASH_SIZE, regs::FLASH_WRPR_ADDR};
+use crate::{MainFlashPage, PAGE_SIZE};
 
 /// 4-byte aligned 128-byte main-flash page buffer safe to view as halfwords.
 #[repr(C, align(4))]
@@ -70,96 +68,152 @@ pub enum FlashProgramError {
 /// Read the active-low flash write-protection bitmap (`FLASH_WRPR`).
 #[inline]
 #[must_use]
+#[cfg(target_os = "none")]
 pub fn wrpr() -> u32 {
     // SAFETY: `FLASH_WRPR` is a read-only status register.
     unsafe { read(FLASH_WRPR_ADDR) }
 }
 
-/// Borrow a validated 128-byte main-flash page as `&[u8; PAGE_SIZE]`.
-#[cfg(target_pointer_width = "32")]
+/// Unique access to the memory-mapped main flash of this image.
+///
+/// A read must end before a writer can borrow the flash exclusively.
+///
+/// ```compile_fail,E0502
+/// use hk32f030m::{MainFlashPage, hal::flash::MainFlash};
+///
+/// fn stale_read(flash: &mut MainFlash, page: MainFlashPage,
+///               erase: fn(&mut MainFlash, MainFlashPage)) -> u8 {
+///     let bytes = flash.page(page);
+///     erase(flash, page);
+///     bytes[0]
+/// }
+/// ```
+///
+/// Reading again after the operation is valid.
+///
+/// ```
+/// use hk32f030m::{MainFlashPage, hal::flash::MainFlash};
+///
+/// fn read_back(flash: &mut MainFlash, page: MainFlashPage,
+///              erase: fn(&mut MainFlash, MainFlashPage)) -> u8 {
+///     erase(flash, page);
+///     flash.page(page)[0]
+/// }
+/// ```
+#[derive(Debug)]
+pub struct MainFlash {
+    _private: (),
+}
+
+const _: () = assert!(size_of::<MainFlash>() == 0);
+
+/// # Safety
+///
+/// The address must be aligned for `T` and its complete extent must be in
+/// main flash. Every possible bit pattern there must be valid for `T`.
 #[inline]
-#[must_use]
-pub fn page_bytes(page: MainFlashPage) -> &'static [u8; PAGE_SIZE] {
-    // SAFETY: `page` guarantees a 128-byte-aligned page inside contiguous main flash.
-    unsafe {
-        &*core::ptr::without_provenance::<[u8; PAGE_SIZE]>(super::mmio::addr_to_usize(
-            page.address(),
-        ))
+unsafe fn mapped<T>(_flash: &MainFlash, address: usize) -> &T {
+    // SAFETY: the caller checked layout and bounds in the memory-mapped
+    // flash. Borrowing the claim keeps that mapping idle and immutable.
+    unsafe { &*core::ptr::with_exposed_provenance::<T>(address) }
+}
+
+impl MainFlash {
+    /// Claim main flash once at image entry.
+    ///
+    /// # Safety
+    ///
+    /// Main flash must be mapped, readable and idle. No other claim or
+    /// outstanding views may exist. Until handoff, all main-flash writes
+    /// must go through this capability, including those from interrupt handlers.
+    #[cfg(target_os = "none")]
+    #[inline]
+    #[must_use]
+    pub unsafe fn claim() -> Self {
+        Self { _private: () }
+    }
+
+    /// Borrow one validated page until the next exclusive flash operation.
+    #[inline]
+    #[must_use]
+    pub fn page(&self, page: MainFlashPage) -> &[u8; PAGE_SIZE] {
+        #[cfg(target_pointer_width = "32")]
+        let address = usize::from_ne_bytes(page.address().to_ne_bytes());
+        #[cfg(target_pointer_width = "64")]
+        let address = usize::from_ne_bytes(u64::from(page.address()).to_ne_bytes());
+        // SAFETY: MainFlashPage guarantees a complete, readable page of bytes.
+        unsafe { mapped(self, address) }
     }
 }
 
-/// Borrow a compile-time bounds-checked main-flash region `[BASE, BASE + N)` as `&[u8; N]`.
-#[cfg(target_pointer_width = "32")]
-#[expect(
-    clippy::inline_always,
-    reason = "single-use bootloader helper avoids call overhead and keeps flash within budget"
-)]
-#[inline(always)]
-#[must_use]
-pub fn main_flash<const BASE: u32, const N: usize>() -> &'static [u8; N] {
-    const {
-        let flash_size_u32 = u32::from_ne_bytes(FLASH_SIZE.to_ne_bytes());
-        let n_u32 = u32::from_ne_bytes(N.to_ne_bytes());
-        assert!(BASE >= FLASH_BASE, "region starts before main flash");
-        assert!(N <= FLASH_SIZE, "region larger than main flash");
-        assert!(
-            BASE - FLASH_BASE <= flash_size_u32 - n_u32,
-            "region extends past main flash"
-        );
+#[cfg(target_os = "none")]
+impl MainFlash {
+    /// Borrow a main-flash region with compile-time bounds checks.
+    #[expect(
+        clippy::inline_always,
+        reason = "keep constant flash addresses in the bootloader caller"
+    )]
+    #[inline(always)]
+    #[must_use]
+    pub fn region<const BASE: u32, const N: usize>(&self) -> &[u8; N] {
+        const {
+            assert!(BASE >= FLASH_BASE, "region starts before main flash");
+            assert!(N <= FLASH_SIZE, "region larger than main flash");
+            assert!(
+                addr_to_usize(BASE - FLASH_BASE) <= FLASH_SIZE - N,
+                "region extends past main flash"
+            );
+        }
+        // SAFETY: the entire byte array is in main flash by the checks above.
+        unsafe { mapped(self, addr_to_usize(BASE)) }
     }
-    // SAFETY: `BASE..BASE + N` is verified at compile time to lie inside main flash.
-    unsafe { &*core::ptr::without_provenance::<[u8; N]>(super::mmio::addr_to_usize(BASE)) }
+
+    /// Borrow a full, word-aligned page from main flash.
+    #[inline]
+    #[must_use]
+    pub fn page_aligned<const BASE: u32>(&self) -> &FlashPage {
+        const { assert!(MainFlashPage::try_new(BASE).is_some()) };
+        // SAFETY: FlashPage is one page of bytes. Page alignment exceeds its required alignment.
+        unsafe { mapped(self, addr_to_usize(BASE)) }
+    }
+
+    /// Borrow a slot whose first four words are its aligned header.
+    #[inline]
+    #[must_use]
+    pub fn aligned_slot<const BASE: u32, const N: usize>(&self) -> AlignedSlot<'_> {
+        const {
+            assert!(BASE.is_multiple_of(4));
+            assert!(N >= size_of::<[u32; 4]>());
+        }
+        let image = self.region::<BASE, N>();
+        // SAFETY: the checked image begins with four aligned words. Every
+        // bit pattern is valid and both views borrow the same claim.
+        let header = unsafe { mapped(self, image.as_ptr().addr()) };
+        AlignedSlot { header, image }
+    }
 }
 
-/// Borrow a compile-time bounds- and 4-byte-alignment-checked main-flash region as `&[u32; WORDS]`.
-#[cfg(target_pointer_width = "32")]
-#[expect(
-    clippy::inline_always,
-    reason = "keeps Stage-0 aligned header reads inline without linking __aeabi_uread4"
-)]
-#[inline(always)]
-#[must_use]
-pub fn main_flash_words<const BASE: u32, const WORDS: usize>() -> &'static [u32; WORDS] {
-    const {
-        let flash_size_u32 = u32::from_ne_bytes(FLASH_SIZE.to_ne_bytes());
-        let bytes = WORDS * core::mem::size_of::<u32>();
-        let bytes_u32 = u32::from_ne_bytes(bytes.to_ne_bytes());
-        assert!(BASE >= FLASH_BASE, "region starts before main flash");
-        assert!(BASE.is_multiple_of(4), "word region must be 4-byte aligned");
-        assert!(bytes <= FLASH_SIZE, "region larger than main flash");
-        assert!(
-            BASE - FLASH_BASE <= flash_size_u32 - bytes_u32,
-            "region extends past main flash"
-        );
-    }
-    // SAFETY: `BASE..BASE + WORDS * 4` is verified at compile time to be 4-byte aligned inside main flash.
-    unsafe { &*core::ptr::without_provenance::<[u32; WORDS]>(super::mmio::addr_to_usize(BASE)) }
+/// One word-aligned image, including at least four header words.
+#[derive(Clone, Copy)]
+pub struct AlignedSlot<'a> {
+    header: &'a [u32; 4],
+    image: &'a [u8],
 }
 
-/// Borrow a compile-time bounds- and alignment-checked main-flash page as `&FlashPage`.
-#[cfg(target_pointer_width = "32")]
-#[expect(
-    clippy::inline_always,
-    reason = "single-use bootloader helper avoids call overhead and keeps flash within budget"
-)]
-#[inline(always)]
-#[must_use]
-pub fn main_flash_page<const BASE: u32>() -> &'static FlashPage {
-    const {
-        assert!(
-            BASE.is_multiple_of(4),
-            "flash page address must be 4-byte aligned"
-        );
-        let flash_size_u32 = u32::from_ne_bytes(FLASH_SIZE.to_ne_bytes());
-        let page_size_u32 = u32::from_ne_bytes(PAGE_SIZE.to_ne_bytes());
-        assert!(BASE >= FLASH_BASE, "page starts before main flash");
-        assert!(
-            BASE - FLASH_BASE <= flash_size_u32 - page_size_u32,
-            "page extends past main flash"
-        );
+impl<'a> AlignedSlot<'a> {
+    /// The complete slot, starting at the header.
+    #[inline]
+    #[must_use]
+    pub const fn image(self) -> &'a [u8] {
+        self.image
     }
-    // SAFETY: `BASE..BASE + PAGE_SIZE` is 4-byte aligned and inside main flash.
-    unsafe { &*core::ptr::without_provenance::<FlashPage>(super::mmio::addr_to_usize(BASE)) }
+
+    /// The first four words of this same slot.
+    #[inline]
+    #[must_use]
+    pub const fn header(self) -> &'a [u32; 4] {
+        self.header
+    }
 }
 
 /// Copy `.ramcode` from ROM into executable SRAM (`SRAM_BASE`, 256 B max as asserted
@@ -173,6 +227,7 @@ pub fn main_flash_page<const BASE: u32>() -> &'static FlashPage {
 /// at least 256 readable flash bytes at and after `ram_source` (true for every
 /// bootloader/updater/migrator image).
 #[must_use]
+#[cfg(target_os = "none")]
 pub unsafe fn copy_ramcode() -> RamcodeReady {
     unsafe extern "C" {
         static ram_source: u32;
@@ -201,7 +256,8 @@ pub unsafe fn copy_ramcode() -> RamcodeReady {
 
 /// Emit the SRAM erase/program routine and its flash-resident verification step.
 /// Invoke this in a private module so only the owning firmware can issue a
-/// `PageOperation` with its `RamcodeReady` token.
+/// `PageOperation` with exclusive main flash and a separate `RamcodeReady` token.
+#[cfg(target_os = "none")]
 #[macro_export]
 macro_rules! flash_ramcode {
     () => {
@@ -231,6 +287,7 @@ macro_rules! flash_ramcode {
         /// which cannot contain active code. Program data must reside in SRAM.
         #[inline(always)]
         pub(super) unsafe fn replace_and_verify_main_page(
+            _flash: &mut $crate::hal::flash::MainFlash,
             _ready: &RamcodeReady,
             page: MainFlashPage,
             operation: PageOperation<'_>,

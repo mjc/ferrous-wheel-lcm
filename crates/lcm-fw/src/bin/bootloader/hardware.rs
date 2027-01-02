@@ -3,7 +3,7 @@ use super::{frame::RxFrame, install, manifest::VerifiedEntry};
 use hk32f030m::{
     MainFlashPage,
     hal::{
-        flash::{self, FlashProgramError, RamcodeReady},
+        flash::{self, FlashProgramError, MainFlash, RamcodeReady},
         gpio::PortsLocked,
         startup::PolledHardware,
     },
@@ -21,25 +21,33 @@ mod ramcode {
 pub(super) struct FlashInit(());
 
 impl FlashInit {
-    pub(super) fn prepare(self) -> FlashWriter {
+    pub(super) fn prepare(self, flash: &mut MainFlash) -> FlashWriter<'_> {
         #[expect(unsafe_code, reason = "copy the page writer to reserved SRAM once")]
         // SAFETY: prepare_handoff issues one token while IRQs are masked.
         // The Slot A linker script reserves 256 bytes at SRAM_BASE and
         // supplies ram_source in flash with at least 256 readable bytes.
-        FlashWriter(unsafe { flash::copy_ramcode() })
+        let ready = unsafe { flash::copy_ramcode() };
+        FlashWriter { flash, ready }
     }
 }
 
-pub(super) struct FlashWriter(RamcodeReady);
+pub(super) struct FlashWriter<'a> {
+    flash: &'a mut MainFlash,
+    ready: RamcodeReady,
+}
 
-impl FlashWriter {
-    pub(super) fn begin(&self) -> Result<SlotInstall<SLOT_B_BASE>, FlashProgramError> {
+impl FlashWriter<'_> {
+    pub(super) fn flash(&self) -> &MainFlash {
+        self.flash
+    }
+
+    pub(super) fn begin(&mut self) -> Result<SlotInstall<SLOT_B_BASE>, FlashProgramError> {
         SlotInstall::begin(|page| self.apply(page, PageOperation::Erase))
     }
 
     // Borrow the invalidated slot only for the duration of a body write.
     pub(super) fn write_body_page(
-        &self,
+        &mut self,
         _slot: &SlotInstall<SLOT_B_BASE>,
         page: BodyPage,
         frame: &RxFrame,
@@ -51,7 +59,7 @@ impl FlashWriter {
     }
 
     pub(super) fn commit(
-        &self,
+        &mut self,
         body: BodyComplete<SLOT_B_BASE>,
         manifest: &RxFrame,
     ) -> Result<(), FlashProgramError> {
@@ -60,7 +68,7 @@ impl FlashWriter {
 
     #[inline(never)]
     fn apply(
-        &self,
+        &mut self,
         page: MainFlashPage,
         operation: PageOperation<'_>,
     ) -> Result<(), FlashProgramError> {
@@ -68,7 +76,7 @@ impl FlashWriter {
         // SAFETY: BodyPage and the Slot B commit page both select application
         // flash. Frame data lives in SRAM and interrupts remain masked.
         unsafe {
-            ramcode::replace_and_verify_main_page(&self.0, page, operation)
+            ramcode::replace_and_verify_main_page(self.flash, &self.ready, page, operation)
         }
     }
 }
@@ -95,8 +103,8 @@ impl WriteAccess {
 
 /// Try the verified app or return the hardware needed to park.
 #[inline(always)]
-pub(super) fn prepare_handoff(board: PolledHardware) -> Result<Handoff, PolledHardware> {
-    let handoff = install::maintenance(&board, FlashInit(())).and_then(|entry| {
+pub(super) fn prepare_handoff(mut board: PolledHardware) -> Result<Handoff, PolledHardware> {
+    let handoff = install::maintenance(&mut board, FlashInit(())).and_then(|entry| {
         let ports_locked = board.lock_gpio()?;
         Some(Handoff {
             entry,

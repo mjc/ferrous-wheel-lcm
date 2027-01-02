@@ -16,7 +16,7 @@ fn main() {}
 #[cfg(all(target_os = "none", feature = "shim-migrator"))]
 mod target {
     use hk32f030m::hal::{
-        flash::{self, FlashPage, RamcodeReady},
+        flash::{self, FlashPage, MainFlash, RamcodeReady},
         gpio,
         iwdg::Watchdog,
         system,
@@ -63,15 +63,22 @@ mod target {
     }
 
     #[inline(never)]
-    fn ensure_page(index: u8, buf: &mut FlashPage, writer: Option<&RamcodeReady>) -> bool {
+    fn ensure_page(
+        flash: &mut MainFlash,
+        index: u8,
+        buf: &mut FlashPage,
+        writer: Option<&RamcodeReady>,
+    ) -> bool {
         let page = MainFlashPage::from_index(index).unwrap_or_else(|| system::halt());
         fill_expected_page(&mut buf.bytes, index);
-        flash::page_bytes(page).iter().eq(&buf.bytes)
-            || writer.is_some_and(|ready| apply_checked(ready, page, PageOperation::Program(buf)))
+        flash.page(page).iter().eq(&buf.bytes)
+            || writer
+                .is_some_and(|ready| apply_checked(flash, ready, page, PageOperation::Program(buf)))
     }
 
     #[inline(never)]
     fn apply_checked(
+        flash: &mut MainFlash,
         ramcode: &RamcodeReady,
         page: MainFlashPage,
         operation: PageOperation<'_>,
@@ -81,13 +88,9 @@ mod target {
             #[expect(unsafe_code, reason = "invoke the SRAM writer with IRQs disabled")]
             // SAFETY: only inactive boot pages and the legacy manifest are targets.
             // Program data is staged on the stack and interrupts remain masked.
-            unsafe { ramcode::replace_and_verify_main_page(ramcode, page, operation) }.is_ok()
+            unsafe { ramcode::replace_and_verify_main_page(flash, ramcode, page, operation) }
+                .is_ok()
         })
-    }
-
-    #[inline(never)]
-    fn slot_a_flash() -> &'static [u8; BL_SIZE] {
-        flash::main_flash::<BL_BASE, BL_SIZE>()
     }
 
     fn migrate_main() -> ! {
@@ -105,6 +108,12 @@ mod target {
             system::halt();
         }
 
+        #[expect(
+            unsafe_code,
+            reason = "the legacy entry transfers ownership of main flash"
+        )]
+        // SAFETY: the legacy loader has handed off idle flash and interrupts are masked.
+        let mut flash = unsafe { MainFlash::claim() };
         #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
@@ -121,9 +130,10 @@ mod target {
             // Verify the whole chain before retiring the legacy manifest.
             slot_a
                 .chain(shim)
-                .all(|index| ensure_page(index, &mut buf, Some(&ramcode)))
-                && (0..BOOTLOADER_PAGES_U8).all(|index| ensure_page(index, &mut buf, None))
-                && ResidentBootloader::verify(slot_a_flash()).is_some()
+                .all(|index| ensure_page(&mut flash, index, &mut buf, Some(&ramcode)))
+                && (0..BOOTLOADER_PAGES_U8)
+                    .all(|index| ensure_page(&mut flash, index, &mut buf, None))
+                && ResidentBootloader::verify(flash.region::<BL_BASE, BL_SIZE>()).is_some()
         });
 
         if !migrated {
@@ -137,6 +147,7 @@ mod target {
         // Erase our own PVAPP003 manifest (page 127) so the new bootloader boots
         // directly into its 90-second recovery window waiting for PVAPP004.
         let _ = apply_checked(
+            &mut flash,
             &ramcode,
             PageIndex::MANIFEST.flash_page(),
             PageOperation::Erase,

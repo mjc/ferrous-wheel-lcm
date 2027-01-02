@@ -14,7 +14,7 @@ fn main() {}
 #[cfg(all(target_os = "none", feature = "bl-updater"))]
 mod target {
     use hk32f030m::hal::{
-        flash::{self, FlashPage, FlashProgramError, RamcodeReady},
+        flash::{self, FlashPage, FlashProgramError, MainFlash, RamcodeReady},
         iwdg::Watchdog,
         startup::ResetEntry,
         system,
@@ -63,19 +63,20 @@ mod target {
         }
 
         #[inline(never)]
-        fn is_current(self, page: SlotBodyPage<BL_BASE>) -> bool {
-            flash::page_bytes(page.flash_page()).iter().eq(self.0)
+        fn is_current(self, flash: &MainFlash, page: SlotBodyPage<BL_BASE>) -> bool {
+            flash.page(page.flash_page()).iter().eq(self.0)
         }
 
         // Share the SRAM staging copy between the header and body writes.
         #[inline(never)]
         fn program(
             self,
+            flash: &mut MainFlash,
             page: MainFlashPage,
             ramcode: &RamcodeReady,
         ) -> Result<(), FlashProgramError> {
             let staged = FlashPage { bytes: *self.0 };
-            apply(ramcode, page, PageOperation::Program(&staged))
+            apply(flash, ramcode, page, PageOperation::Program(&staged))
         }
     }
 
@@ -85,11 +86,6 @@ mod target {
         app_start_page = BOOTLOADER_PAGES_U8,
         entry = updater_main,
     );
-
-    #[inline(never)]
-    fn slot_a_flash() -> &'static [u8; BL_SIZE] {
-        flash::main_flash::<BL_BASE, BL_SIZE>()
-    }
 
     enum InstallError {
         Flash,
@@ -105,6 +101,7 @@ mod target {
 
     #[inline(never)]
     fn apply(
+        flash: &mut MainFlash,
         ramcode: &RamcodeReady,
         page: MainFlashPage,
         operation: PageOperation<'_>,
@@ -114,34 +111,38 @@ mod target {
         // SAFETY: only Slot A, the updater header and the manifest are targets.
         // Program data is staged on the stack and interrupts remain masked.
         unsafe {
-            ramcode::replace_and_verify_main_page(ramcode, page, operation)
+            ramcode::replace_and_verify_main_page(flash, ramcode, page, operation)
         }
     }
 
-    fn install_slot_a_once(ramcode: &RamcodeReady) -> Result<(), InstallError> {
+    fn install_slot_a_once(
+        flash: &mut MainFlash,
+        ramcode: &RamcodeReady,
+    ) -> Result<(), InstallError> {
         // Invalidate the Slot A header first so a power cut falls back to Slot B.
-        let install =
-            SlotInstall::<BL_BASE>::begin(|page| apply(ramcode, page, PageOperation::Erase))?;
+        let install = SlotInstall::<BL_BASE>::begin(|page| {
+            apply(flash, ramcode, page, PageOperation::Erase)
+        })?;
 
         let mut images = ImagePage::body();
         let body = install.write_body(|page| -> Result<(), InstallError> {
             let image = images.next().ok_or(InstallError::InvalidImage)?;
-            if !image.is_current(page) {
-                image.program(page.flash_page(), ramcode)?;
+            if !image.is_current(flash, page) {
+                image.program(flash, page.flash_page(), ramcode)?;
             }
             Ok(())
         })?;
 
         // Commit the header last, then validate the full image before cleanup.
-        body.commit(|target| ImagePage::header().program(target, ramcode))?;
-        ResidentBootloader::verify(slot_a_flash())
+        body.commit(|target| ImagePage::header().program(flash, target, ramcode))?;
+        ResidentBootloader::verify(flash.region::<BL_BASE, BL_SIZE>())
             .map(|_| ())
             .ok_or(InstallError::InvalidImage)
     }
 
-    fn install_slot_a(ramcode: &RamcodeReady) -> Result<(), InstallError> {
+    fn install_slot_a(flash: &mut MainFlash, ramcode: &RamcodeReady) -> Result<(), InstallError> {
         (0..MAX_ATTEMPTS)
-            .any(|_| install_slot_a_once(ramcode).is_ok())
+            .any(|_| install_slot_a_once(flash, ramcode).is_ok())
             .then_some(())
             .ok_or(InstallError::AttemptsExhausted)
     }
@@ -152,10 +153,11 @@ mod target {
     }
 
     impl Cleanup {
-        fn finish(self, ramcode: &RamcodeReady) -> Result<(), InstallError> {
+        fn finish(self, flash: &mut MainFlash, ramcode: &RamcodeReady) -> Result<(), InstallError> {
             // The manifest goes first. If Slot A was already current or has just
             // been installed, the shim prefers it and both erases are best-effort.
             let manifest = apply(
+                flash,
                 ramcode,
                 PageIndex::MANIFEST.flash_page(),
                 PageOperation::Erase,
@@ -163,30 +165,39 @@ mod target {
             match self {
                 Self::ManifestOnly => manifest.map_err(InstallError::from),
                 Self::ManifestAndUpdater => {
-                    let _ = apply(ramcode, PageIndex::FIRST.flash_page(), PageOperation::Erase);
+                    let _ = apply(
+                        flash,
+                        ramcode,
+                        PageIndex::FIRST.flash_page(),
+                        PageOperation::Erase,
+                    );
                     Ok(())
                 }
             }
         }
     }
 
-    fn prepare_slot_a(ramcode: &RamcodeReady) -> Result<Cleanup, InstallError> {
-        if slot_a_flash().iter().eq(&NEW_BL_PADDED) {
+    fn prepare_slot_a(
+        flash: &mut MainFlash,
+        ramcode: &RamcodeReady,
+    ) -> Result<Cleanup, InstallError> {
+        let current = flash.region::<BL_BASE, BL_SIZE>();
+        if current.iter().eq(&NEW_BL_PADDED) {
             return Ok(Cleanup::ManifestAndUpdater);
         }
 
         // A protected Slot A must already be bootable before retiring the
         // app manifest. The shim can then boot Slot A into app recovery.
         if flash::wrpr() & BOOTLOADER_WRPR_MASK != BOOTLOADER_WRPR_MASK {
-            ResidentBootloader::verify(slot_a_flash()).ok_or(InstallError::InvalidImage)?;
+            ResidentBootloader::verify(current).ok_or(InstallError::InvalidImage)?;
             return Ok(Cleanup::ManifestOnly);
         }
 
-        install_slot_a(ramcode)?;
+        install_slot_a(flash, ramcode)?;
         Ok(Cleanup::ManifestAndUpdater)
     }
 
-    fn update_slot_a() -> Result<(), InstallError> {
+    fn update_slot_a(flash: &mut MainFlash) -> Result<(), InstallError> {
         let (embedded, _) = NEW_BL_PADDED.split_at(NEW_BL.len());
         ResidentBootloader::verify(embedded).ok_or(InstallError::InvalidImage)?;
 
@@ -194,14 +205,14 @@ mod target {
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
 
-        let cleanup = prepare_slot_a(&ramcode)?;
-        cleanup.finish(&ramcode)
+        let cleanup = prepare_slot_a(flash, &ramcode)?;
+        cleanup.finish(flash, &ramcode)
     }
 
     fn updater_main(reset: ResetEntry) -> ! {
-        let board = boot::start(reset);
+        let mut board = boot::start(reset);
         boot::arm_watchdog();
-        match update_slot_a() {
+        match update_slot_a(board.flash()) {
             Ok(()) => system::sys_reset(),
             Err(_) => boot::park(board),
         }

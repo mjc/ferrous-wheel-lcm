@@ -58,7 +58,7 @@ impl BeforeErase {
 
     fn invalidate(
         self,
-        writer: &FlashWriter,
+        writer: &mut FlashWriter<'_>,
     ) -> Result<SlotInstall<SLOT_B_BASE>, FlashProgramError> {
         writer.begin()
     }
@@ -86,13 +86,13 @@ impl ApprovedOffer<'_> {
     fn install(
         self,
         fallback: BeforeErase,
-        installer: &Installer<'_>,
+        installer: &mut Installer<'_>,
         frame: &mut FrameBuffer,
     ) -> Result<BootableApp, InstallError> {
         // Invalidation consumes fallback before any body page is written.
-        let slot = fallback.invalidate(&installer.writer)?;
+        let slot = fallback.invalidate(&mut installer.writer)?;
         let body = installer.receive_body(slot, self.0.echoed_version(), frame)?;
-        let app = manifest::verify(self.0.data())?;
+        let app = manifest::verify(installer.writer.flash(), self.0.data())?;
         installer.writer.commit(body, self.0)?;
         Ok(app)
     }
@@ -100,7 +100,7 @@ impl ApprovedOffer<'_> {
 
 struct Installer<'a> {
     transport: Transport<'a>,
-    writer: FlashWriter,
+    writer: FlashWriter<'a>,
 }
 
 impl Installer<'_> {
@@ -114,13 +114,13 @@ impl Installer<'_> {
             frame,
             Request::Manifest(current),
             &mut repeat_n((), polls.get()),
-            |reply| manifest::header(reply.data()),
+            |reply| manifest::header(self.writer.flash(), reply.data()),
         )?;
         Ok(InstallOffer { frame, header })
     }
 
     fn receive_body(
-        &self,
+        &mut self,
         slot: SlotInstall<SLOT_B_BASE>,
         version: u32,
         frame: &mut FrameBuffer,
@@ -149,9 +149,9 @@ fn recovery_window(hardware: &PolledHardware) -> Option<NonZeroUsize> {
 }
 
 #[inline(always)]
-pub(super) fn maintenance(hardware: &PolledHardware, flash: FlashInit) -> Option<VerifiedEntry> {
+pub(super) fn maintenance(hardware: &mut PolledHardware, init: FlashInit) -> Option<VerifiedEntry> {
     let window = recovery_window(hardware);
-    let fallback = BeforeErase(manifest::installed());
+    let fallback = BeforeErase(manifest::installed(hardware.flash()));
     let access = WriteAccess::current();
     let current = fallback.version();
     // A missing image gets the full recovery window even on a cold boot.
@@ -167,9 +167,10 @@ pub(super) fn maintenance(hardware: &PolledHardware, flash: FlashInit) -> Option
     };
 
     recovery_led(hardware, true);
-    let installer = Installer {
-        transport: Transport(hardware.peripherals()),
-        writer: flash.prepare(),
+    let (peripherals, flash) = hardware.peripherals_and_flash();
+    let mut installer = Installer {
+        transport: Transport(peripherals),
+        writer: init.prepare(flash),
     };
 
     let mut manifest = FrameBuffer::new();
@@ -180,7 +181,7 @@ pub(super) fn maintenance(hardware: &PolledHardware, flash: FlashInit) -> Option
         Err(_) => fallback.boot(),
         Ok(offer) => {
             let mut body = FrameBuffer::new();
-            let installed = offer.install(fallback, &installer, &mut body).ok()?;
+            let installed = offer.install(fallback, &mut installer, &mut body).ok()?;
             installer
                 .transport
                 .send_confirmations(&mut body, installed.version);

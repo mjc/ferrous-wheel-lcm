@@ -14,6 +14,7 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod target {
+    use hk32f030m::hal::flash::MainFlash;
     use lcm_fw::board;
     use lcm_protocol::update::SHIM_MARKER;
 
@@ -22,10 +23,9 @@ mod target {
     hk32f030m::boot_shim_image!(marker = SHIM_MARKER, entry = shim_main);
 
     mod slot {
-        use hk32f030m::hal::{flash, system};
-        use lcm_protocol::update::{
-            BL_HEADER_LEN, ResidentBootloader, StagedUpdater, verify_bl_slot_aligned,
-        };
+        use super::MainFlash;
+        use hk32f030m::hal::{flash::AlignedSlot, system};
+        use lcm_protocol::update::{ResidentBootloader, StagedUpdater, verify_bl_slot_aligned};
 
         /// Stage-1 Thumb entry address, constructible only by validating a
         /// [`BootCandidate`] in main flash.
@@ -46,35 +46,25 @@ mod target {
         }
 
         #[derive(Clone, Copy)]
-        pub(super) struct BootCandidate {
-            header: &'static [u32; BL_HEADER_LEN / 4],
-            image: &'static [u8],
+        pub(super) struct BootCandidate<'a> {
+            slot: AlignedSlot<'a>,
             magic: [u8; 4],
         }
 
-        impl BootCandidate {
+        impl<'a> BootCandidate<'a> {
             #[inline(always)]
-            fn resident() -> Self {
+            fn resident(flash: &'a MainFlash) -> Self {
                 Self {
-                    header: flash::main_flash_words::<
-                        { ResidentBootloader::BASE },
-                        { BL_HEADER_LEN / 4 },
-                    >(),
-                    image: flash::main_flash::<
-                        { ResidentBootloader::BASE },
-                        { ResidentBootloader::CAPACITY },
-                    >(),
+                    slot: flash.aligned_slot::<{ ResidentBootloader::BASE }, { ResidentBootloader::CAPACITY }>(),
                     magic: *ResidentBootloader::MAGIC,
                 }
             }
 
             #[inline(always)]
-            fn updater() -> Self {
+            fn updater(flash: &'a MainFlash) -> Self {
                 Self {
-                    header: flash::main_flash_words::<{ StagedUpdater::BASE }, { BL_HEADER_LEN / 4 }>(
-                    ),
-                    image: flash::main_flash::<{ StagedUpdater::BASE }, { StagedUpdater::CAPACITY }>(
-                    ),
+                    slot: flash
+                        .aligned_slot::<{ StagedUpdater::BASE }, { StagedUpdater::CAPACITY }>(),
                     magic: *StagedUpdater::MAGIC,
                 }
             }
@@ -83,22 +73,22 @@ mod target {
             fn base(self) -> u32 {
                 // Recover the flash base from the slice pointer so LLVM reuses
                 // the pointer register instead of carrying a duplicate address.
-                u32::from_ne_bytes(self.image.as_ptr().addr().to_ne_bytes())
+                u32::from_ne_bytes(self.slot.image().as_ptr().addr().to_ne_bytes())
             }
 
             #[inline(always)]
-            fn fallback(self) -> Option<Self> {
-                (self.base() == ResidentBootloader::BASE).then(Self::updater)
+            fn fallback(self, flash: &'a MainFlash) -> Option<Self> {
+                (self.base() == ResidentBootloader::BASE).then(|| Self::updater(flash))
             }
 
             #[inline(always)]
-            pub(super) fn select() -> VerifiedEntry {
-                let mut slot = Self::resident();
+            pub(super) fn select(flash: &'a MainFlash) -> VerifiedEntry {
+                let mut slot = Self::resident(flash);
                 loop {
                     if let Some(entry) = slot.verified_entry() {
                         return entry;
                     }
-                    let Some(next) = slot.fallback() else {
+                    let Some(next) = slot.fallback(flash) else {
                         system::halt()
                     };
                     slot = next;
@@ -107,14 +97,7 @@ mod target {
 
             #[inline(always)]
             pub(super) fn verified_entry(self) -> Option<VerifiedEntry> {
-                verify_bl_slot_aligned(
-                    self.header,
-                    self.image,
-                    &self.magic,
-                    self.base(),
-                    self.image.len(),
-                )
-                .map(VerifiedEntry)
+                verify_bl_slot_aligned(self.slot, &self.magic, self.base()).map(VerifiedEntry)
             }
         }
     }
@@ -122,6 +105,12 @@ mod target {
     #[inline(always)]
     fn shim_main() -> ! {
         board::retain_power_on_warm_reset();
-        BootCandidate::select().boot()
+        #[expect(
+            unsafe_code,
+            reason = "Stage-0 owns main flash from reset until handoff"
+        )]
+        // SAFETY: the shim is the first image after reset and issues no flash writes.
+        let flash = unsafe { MainFlash::claim() };
+        BootCandidate::select(&flash).boot()
     }
 }

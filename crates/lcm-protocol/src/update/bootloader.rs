@@ -4,7 +4,7 @@
 //! `SLOT_B_BASE = 0x0800_0800`) share the same 16-byte header so the immutable
 //! Stage-0 micro-shim (`lcm-shim`) uses a single verifier for both slots.
 
-use hk32f030m::{MainFlashPage, MainFlashPageRange, PAGE_SIZE};
+use hk32f030m::{MainFlashPage, MainFlashPageRange, PAGE_SIZE, hal::flash::AlignedSlot};
 use vesc_protocol::LeWriter;
 
 use super::layout::{
@@ -321,19 +321,17 @@ pub fn verify_bl_slot(
 #[inline]
 #[must_use]
 pub fn verify_bl_slot_aligned(
-    header: &[u32; BL_HEADER_LEN / 4],
-    image: &[u8],
+    slot: AlignedSlot<'_>,
     expected_magic: &[u8; 4],
     base: u32,
-    max_len: usize,
 ) -> Option<u32> {
     verify_bl_slot_impl(
-        header,
+        slot.header(),
         BlHeader::from_le_words,
-        image,
+        slot.image(),
         expected_magic,
         base,
-        max_len,
+        slot.image().len(),
     )
 }
 

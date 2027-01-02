@@ -29,6 +29,14 @@ pub mod regs;
 #[cfg(target_os = "none")]
 pub mod hal;
 
+// Keep the flash borrow contract visible to host doctests. Only firmware
+// can claim the hardware or invoke the SRAM writer.
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub mod hal {
+    pub mod flash;
+}
+
 #[cfg(target_os = "none")]
 pub use cortex_m;
 

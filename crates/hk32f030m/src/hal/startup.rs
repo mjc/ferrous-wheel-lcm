@@ -2,6 +2,7 @@
 
 use super::{
     clock::{self, BootPeripherals, ResetFlags},
+    flash::MainFlash,
     gpio::{self, PortsLocked},
     mmio, system,
 };
@@ -199,7 +200,7 @@ const fn encode_gpio<const N: usize>(
 }
 
 /// Exclusive access to startup hardware from the image reset entry.
-pub struct ResetEntry(());
+pub struct ResetEntry(MainFlash);
 
 impl ResetEntry {
     /// Mask interrupts and claim reset hardware.
@@ -207,13 +208,15 @@ impl ResetEntry {
     /// # Safety
     ///
     /// Call once at image entry with exclusive access to the startup
-    /// peripherals, in privileged thread mode using `MSP`. Keep interrupts
+    /// peripherals and idle, readable main flash, in privileged thread mode
+    /// using `MSP`. No earlier flash views may survive entry. Keep interrupts
     /// masked and preserve that ownership and stack mode until image handoff.
     #[inline]
     #[must_use]
     pub unsafe fn claim() -> Self {
         system::disable_interrupts();
-        Self(())
+        // SAFETY: the reset contract transfers unique ownership of main flash.
+        Self(unsafe { MainFlash::claim() })
     }
 }
 
@@ -262,7 +265,7 @@ impl<const N: usize, const SECOND_GPIO: usize> StartupPlan<N, SECOND_GPIO> {
     )]
     pub fn begin(
         &self,
-        _entry: ResetEntry,
+        entry: ResetEntry,
         clock_wait_limit: u32,
         preset_outputs: impl FnOnce(),
     ) -> FirstGpioReady<'_, N, SECOND_GPIO> {
@@ -287,7 +290,11 @@ impl<const N: usize, const SECOND_GPIO: usize> StartupPlan<N, SECOND_GPIO> {
         }
         FirstGpioReady {
             plan: self,
-            hardware: PolledHardware { peripherals, reset },
+            hardware: PolledHardware {
+                peripherals,
+                reset,
+                flash: entry.0,
+            },
         }
     }
 }
@@ -329,6 +336,7 @@ impl<const N: usize, const SECOND_GPIO: usize> FirstGpioReady<'_, N, SECOND_GPIO
 /// The configured polling peripherals and GPIO from both startup batches.
 pub struct PolledHardware {
     peripherals: BootPeripherals,
+    flash: MainFlash,
     reset: ResetFlags,
 }
 
@@ -343,6 +351,18 @@ impl PolledHardware {
     #[must_use]
     pub const fn peripherals(&self) -> &BootPeripherals {
         &self.peripherals
+    }
+
+    /// Borrow main flash for an update.
+    #[inline]
+    pub fn flash(&mut self) -> &mut MainFlash {
+        &mut self.flash
+    }
+
+    /// Use the polling peripherals while holding exclusive access to flash.
+    #[inline]
+    pub fn peripherals_and_flash(&mut self) -> (&BootPeripherals, &mut MainFlash) {
+        (&self.peripherals, &mut self.flash)
     }
 
     /// Provide the critical section already established at image entry.
