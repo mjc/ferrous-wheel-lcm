@@ -1,4 +1,5 @@
 use super::*;
+use vesc_protocol::telemetry::VALUES_SETUP_LCM_REQUEST_FRAME;
 
 #[test]
 fn hello_reports_liveness_age_frame_kind_and_auto_queues_settings() {
@@ -27,7 +28,7 @@ fn hello_reports_liveness_age_frame_kind_and_auto_queues_settings() {
     assert!(!state.is_settings_in_flight());
 
     // Receiving a valid app poll resets rx_age_ms to 0 and marks FrameKind::App.
-    let poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+    let poll = VALUES_SETUP_LCM_REQUEST_FRAME;
     let mut tx = [0_u8; MAX_TX_CHUNK];
     let mut offset = 0;
     let _ = state.process_rx_until_action(&poll, &mut offset, &mut tx);
@@ -126,7 +127,9 @@ fn arm_update_via_commands(
     assert_eq!(&reply[..2], &[CMD_UPDATE_BEGIN, 0]);
     for page in 0..lcm_protocol::update::APP_PAGES_U8 {
         let mut packet = std::vec![CMD_UPDATE_PAGE, page];
-        packet.extend_from_slice(&image[usize::from(page) * 128..(usize::from(page) + 1) * 128]);
+        packet.extend_from_slice(
+            &image[usize::from(page) * PAGE_SIZE..(usize::from(page) + 1) * PAGE_SIZE],
+        );
         assert_eq!(handle_command(state, &packet, &mut reply), Some(2));
         assert_eq!(&reply[..2], &[CMD_UPDATE_PAGE, page]);
     }
@@ -305,7 +308,7 @@ fn golden_vector_for_status_with_stale_scratch() {
     let mut state = BridgeState::new();
     state.set_uart_status(UartStatus::Ready);
     let mut ota_reply = [0_u8; MAX_TX_CHUNK];
-    let payload = [36_u8, 101, 24];
+    let payload = refloat_protocol::LCM_POLL_HEADER;
     let frame_crc = lcm_protocol::crc(&payload).to_be_bytes();
     let frame = [
         0x02,
@@ -688,11 +691,10 @@ fn prime_bridge_settings_cache(
         Some(3)
     );
     let seq = reply[2];
-    let app_poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
     let mut tx = [0_u8; MAX_TX_CHUNK];
     let mut offset = 0;
     assert_eq!(
-        state.process_rx_until_action(&app_poll, &mut offset, &mut tx),
+        state.process_rx_until_action(&VALUES_SETUP_LCM_REQUEST_FRAME, &mut offset, &mut tx),
         TxAction::SettingsRequest { seq }
     );
     state.record_settings_sent(seq, u16::try_from(settings::REQUEST_FRAME_LEN).unwrap());
@@ -790,7 +792,8 @@ fn settings_cache_is_cleared_at_first_send_even_if_update_is_aborted() {
 
 type SettingsResponseFrame = [u8; lcm_protocol::settings::RESPONSE_FRAME_LEN];
 
-const SETTINGS_TEST_APP_POLL: [u8; 10] = [0x02, 0x05, 51, 0, 1, 1, 0xb8, 0xc0, 0xee, 3];
+const SETTINGS_TEST_APP_POLL: [u8; VALUES_SETUP_LCM_REQUEST_FRAME.len()] =
+    VALUES_SETUP_LCM_REQUEST_FRAME;
 
 fn bridge_ui_poll(state: &mut BridgeState, token: u16, reply: &mut [u8; MAX_REPLY_LEN]) {
     let token_bytes = token.to_le_bytes();
@@ -972,7 +975,7 @@ fn completed_update_invalidates_old_settings_and_retries_a_new_read() {
 fn settings_roundtrip_stale_drop_cancel_and_mutual_exclusion() {
     use lcm_protocol::settings;
 
-    let poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+    let poll = VALUES_SETUP_LCM_REQUEST_FRAME;
     let mut state = BridgeState::new();
     let mut reply = [0_u8; MAX_REPLY_LEN];
     let mut tx = [0_u8; MAX_TX_CHUNK];
@@ -1066,7 +1069,7 @@ fn settings_roundtrip_stale_drop_cancel_and_mutual_exclusion() {
 fn settings_cancel_invalid_and_ota_exclusion() {
     use lcm_protocol::settings;
 
-    let poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+    let poll = VALUES_SETUP_LCM_REQUEST_FRAME;
     let mut state = BridgeState::new();
     let mut reply = [0_u8; MAX_REPLY_LEN];
     let mut tx = [0_u8; MAX_TX_CHUNK];
@@ -1169,7 +1172,7 @@ fn settings_cancel_invalid_and_ota_exclusion() {
 fn settings_detects_timeout_and_unsupported_firmware() {
     use lcm_protocol::settings;
 
-    let poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+    let poll = VALUES_SETUP_LCM_REQUEST_FRAME;
     let mut reply = [0_u8; MAX_REPLY_LEN];
     let mut tx = [0_u8; MAX_TX_CHUNK];
 

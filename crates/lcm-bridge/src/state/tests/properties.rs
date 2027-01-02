@@ -18,7 +18,7 @@ const CONTRACT_UNSUPPORTED_POLL_THRESHOLD: u8 = 6;
 const CONTRACT_TIMEOUT_POLL_THRESHOLD: u8 = 12;
 const CONTRACT_TIMEOUT_STEP_TICKS: u16 = 600;
 
-const SELECTIVE_POLL_FRAME: [u8; 10] = [0x02, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+use vesc_protocol::telemetry::VALUES_SETUP_LCM_REQUEST_FRAME as SELECTIVE_POLL_FRAME;
 
 use crate::support::{fallback, valid_image};
 

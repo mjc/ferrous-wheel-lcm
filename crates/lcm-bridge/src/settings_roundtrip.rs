@@ -195,7 +195,8 @@ fn refloat_poll_reply_enables_parked_ota_and_blocks_footpads_or_motion() {
     );
     for page in 0..lcm_protocol::update::APP_PAGES_U8 {
         let mut pkt = std::vec![CMD_UPDATE_PAGE, page];
-        pkt.extend_from_slice(&img[usize::from(page) * 128..(usize::from(page) + 1) * 128]);
+        let start = usize::from(page) * lcm_protocol::PAGE_SIZE;
+        pkt.extend_from_slice(&img[start..start + lcm_protocol::PAGE_SIZE]);
         assert_eq!(handle_command(&mut board.bridge, &pkt, &mut reply), Some(2));
     }
     let mut arm = [CMD_UPDATE_ARM, 0, 0];

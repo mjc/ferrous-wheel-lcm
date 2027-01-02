@@ -6,6 +6,7 @@ pub use ui::UiCommand;
 #[cfg(test)]
 use ui::encode_snapshot as encode_ui_snapshot;
 
+use lcm_protocol::bridge::{PAGE_STATUS_INVALID_LENGTH, PAGE_STATUS_REJECTED};
 use lcm_protocol::settings::SettingsAction;
 use vesc_protocol::{LeReader, wire_enum};
 use vescpkg_rs::UartError;
@@ -17,6 +18,7 @@ pub use lcm_protocol::bridge::{
     CMD_HELLO, CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET,
     CMD_STATUS, CMD_UI_SESSION, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED,
     CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, OtaState,
+    UPDATE_ARM_ALREADY_ACTIVE, UPDATE_ARM_STARTED, UPDATE_BEGIN_REJECTED, UPDATE_BEGIN_STARTED,
 };
 
 /// Maximum age in milliseconds for a captured frame to count as live on initial connect.
@@ -60,10 +62,6 @@ const UI_STATUS_QUEUED: u8 = 6;
 const UI_STATUS_IGNORED: u8 = 7;
 pub const PRESENCE_ABSENT: u8 = 0;
 pub const PRESENCE_PRESENT: u8 = 1;
-pub const UPDATE_BEGIN_STARTED: u8 = 0;
-pub const UPDATE_BEGIN_REJECTED: u8 = 1;
-pub const UPDATE_ARM_STARTED: u8 = 0;
-pub const UPDATE_ARM_ALREADY_ACTIVE: u8 = 1;
 
 const _: () = assert!(MAX_TX_CHUNK >= lcm_protocol::update::RESPONSE_LEN && MAX_TX_CHUNK <= 0xff);
 
@@ -149,8 +147,8 @@ impl PageStatus {
     pub(crate) const fn as_u8(self) -> u8 {
         match self {
             Self::Accepted(page) => page.as_u8(),
-            Self::InvalidLength => 0xfe,
-            Self::Rejected => 0xff,
+            Self::InvalidLength => PAGE_STATUS_INVALID_LENGTH,
+            Self::Rejected => PAGE_STATUS_REJECTED,
         }
     }
 }

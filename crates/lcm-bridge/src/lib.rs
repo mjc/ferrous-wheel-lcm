@@ -123,7 +123,7 @@ fn encode_refloat_poll_reply(
     refloat_protocol::encode_lcm_poll_reply_frame_into(&reply, out).ok()
 }
 
-const UART_BAUD_RATE: u32 = 115_200;
+const UART_BAUD_RATE: u32 = hk32f030m::UART_BAUD_RATE;
 const UART_BAUD: BaudRate = BaudRate::new(core::num::NonZeroU32::new(UART_BAUD_RATE).unwrap());
 const UART_RX_CHUNK_LEN: usize = 64;
 const WORKER_STACK_BYTES: usize = 2_048;

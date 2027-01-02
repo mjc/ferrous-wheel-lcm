@@ -1,5 +1,6 @@
 //! Firmware update state machine and session operations.
 
+use lcm_protocol::bridge::{UPDATE_MAX_ATTEMPTS, UPDATE_RETRY_DELAY_MS, UPDATE_WAIT_TIMEOUT_MS};
 use lcm_protocol::update::ImageVersion;
 
 use super::{
@@ -8,11 +9,11 @@ use super::{
 };
 use crate::protocol::OtaState;
 
-const UPDATE_RECOVERY_TIMEOUT_MS: u32 = 45_000;
+const UPDATE_RECOVERY_TIMEOUT_MS: u32 = UPDATE_WAIT_TIMEOUT_MS;
 const UPDATE_READY_TIMEOUT_MS: u32 = 120_000;
-const UPDATE_RESTART_BACKOFF_MS: u16 = 1_500;
-const MAX_AUTOMATIC_RESTARTS: u8 = 6;
-const MAX_MANUAL_RESTARTS: u8 = 6;
+const UPDATE_RESTART_BACKOFF_MS: u16 = UPDATE_RETRY_DELAY_MS;
+const MAX_AUTOMATIC_RESTARTS: u8 = UPDATE_MAX_ATTEMPTS;
+const MAX_MANUAL_RESTARTS: u8 = UPDATE_MAX_ATTEMPTS;
 pub(super) const UPDATE_PAGE_COUNT: u8 = lcm_protocol::update::APP_PAGES_U8;
 
 enum Target {

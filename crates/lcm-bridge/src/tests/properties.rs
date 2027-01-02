@@ -314,7 +314,7 @@ proptest! {
         };
         prop_assert_eq!(settings_queued, queue_settings && !arm_ota);
 
-        let poll = [0x02_u8, 0x05, 51, 0x00, 0x01, 0x01, 0xb8, 0xc0, 0xee, 0x03];
+        let poll = VALUES_SETUP_LCM_REQUEST_FRAME;
         let mut tx = [0_u8; MAX_TX_CHUNK];
         let mut offset = 0;
         let action = state.process_rx_until_action(&poll, &mut offset, &mut tx);
