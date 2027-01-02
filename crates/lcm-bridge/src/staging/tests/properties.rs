@@ -97,6 +97,8 @@ enum ModelPhase {
         expected_version: u32,
         served: BTreeSet<u8>,
         image: std::boxed::Box<[u8; update::APP_SLOT_SIZE]>,
+        fallback: bool,
+        sending: bool,
     },
     Done,
 }
@@ -267,9 +269,22 @@ proptest! {
                                 expected_version: ver.get(),
                                 served: BTreeSet::new(),
                                 image: staged_bytes.clone(),
+                                fallback: false,
+                                sending: false,
                             };
                         } else {
                             prop_assert_eq!(res, Err(ArmError::InvalidImage));
+                        }
+                    } else if let ModelPhase::Armed {
+                        fallback: false,
+                        sending: false,
+                        ..
+                    } = &phase
+                    {
+                        if crc == real_crc {
+                            prop_assert_eq!(res, Ok(()));
+                        } else {
+                            prop_assert_eq!(res, Err(ArmError::CrcMismatch));
                         }
                     } else {
                         prop_assert_eq!(res, Err(ArmError::NotLoading));
@@ -285,6 +300,8 @@ proptest! {
                         expected_version: gen_num,
                         served: BTreeSet::new(),
                         image: std::boxed::Box::new(image),
+                        fallback: false,
+                        sending: false,
                     };
                 }
                 Op::ArmFallback { version, valid_crc } => {
@@ -303,6 +320,8 @@ proptest! {
                             expected_version: u32::from(version),
                             served: BTreeSet::new(),
                             image: std::boxed::Box::new(*img),
+                            fallback: true,
+                            sending: false,
                         };
                     } else {
                         prop_assert_eq!(res, Err(ArmError::CrcMismatch));
@@ -320,7 +339,8 @@ proptest! {
                 } => {
                     let mut resp = [0_u8; update::RESPONSE_LEN];
                     let status = handle_frame(&mut staging, &request(page, current_version), &mut resp);
-                    if let ModelPhase::Armed { image, .. } = &phase {
+                    if let ModelPhase::Armed { image, sending, .. } = &mut phase {
+                        *sending = true;
                         prop_assert_eq!(
                             status,
                             FrameStatus::Response {

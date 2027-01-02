@@ -271,6 +271,9 @@ impl StagedImage {
 
     /// Verify complete image CRC-16/XMODEM, manifest, and vectors, then arm the staged RAM image.
     ///
+    /// Retrying while already armed with the same staged RAM image and matching CRC
+    /// succeeds idempotently without disturbing the active generation or queued trigger.
+    ///
     /// # Errors
     ///
     /// Returns [`ArmError::NotLoading`] if no upload is active,
@@ -278,6 +281,13 @@ impl StagedImage {
     /// [`ArmError::CrcMismatch`] when the image checksum differs, or
     /// [`ArmError::InvalidImage`] when the Rev 3 manifest or vectors fail verification.
     pub fn arm(&mut self, expected_crc16: u16) -> Result<(), ArmError> {
+        if self.phase == Phase::Armed && self.fallback.is_none() {
+            return if lcm_protocol::crc(&self.image) == expected_crc16 {
+                Ok(())
+            } else {
+                Err(ArmError::CrcMismatch)
+            };
+        }
         if self.phase != Phase::Loading {
             return Err(ArmError::NotLoading);
         }

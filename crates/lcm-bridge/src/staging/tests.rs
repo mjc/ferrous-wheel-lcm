@@ -185,6 +185,27 @@ fn embedded_rodata_fallback_arms_and_serves_without_upload() {
 }
 
 #[test]
+fn arm_retry_on_staged_image_is_idempotent_without_clearing_queued_ota() {
+    let image = valid_image(3, 0x7c);
+    let crc = lcm_protocol::crc(&image);
+    let mut transfer = StagedImage::new();
+    upload(&mut transfer, &image, None);
+    assert_eq!(transfer.arm(crc), Ok(()));
+    let generation = transfer.generation();
+    assert!(transfer.queue_enter_ota());
+
+    assert_eq!(transfer.arm(crc ^ 1), Err(ArmError::CrcMismatch));
+    assert_eq!(transfer.arm(crc), Ok(()));
+    assert_eq!(transfer.generation(), generation);
+    assert!(transfer.take_enter_ota());
+
+    // Fallback-armed images still reject staged arm retries.
+    let fb = fallback(4);
+    assert_eq!(transfer.arm_fallback(fb, lcm_protocol::crc(fb)), Ok(()));
+    assert_eq!(transfer.arm(crc), Err(ArmError::NotLoading));
+}
+
+#[test]
 fn init_in_place_matches_zeroed_heap_construction() {
     let pinned = std::boxed::Box::pin_with(StagedImage::init_in_place()).unwrap();
     assert_eq!(pinned.generation(), SessionGen::ZERO);
