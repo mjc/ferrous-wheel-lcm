@@ -56,12 +56,10 @@ mod target {
             Self(&NEW_BL_PADDED.as_chunks::<PAGE_SIZE>().0[0])
         }
 
-        fn body() -> impl Iterator<Item = (SlotBodyPage<BL_BASE>, Self)> {
-            ResidentBootloader::body_pages().zip(
-                NEW_BL_PADDED.as_chunks::<PAGE_SIZE>().0[1..]
-                    .iter()
-                    .map(Self),
-            )
+        fn body() -> impl Iterator<Item = Self> {
+            NEW_BL_PADDED.as_chunks::<PAGE_SIZE>().0[1..]
+                .iter()
+                .map(Self)
         }
 
         #[inline(never)]
@@ -125,15 +123,17 @@ mod target {
         let install =
             SlotInstall::<BL_BASE>::begin(|page| apply(ramcode, page, PageOperation::Erase))?;
 
-        // Both iterators have the same compile-time-validated page count.
-        ImagePage::body()
-            .filter(|&(page, image)| !image.is_current(page))
-            .try_for_each(|(page, image)| {
-                install.write_body(page, |target| image.program(target, ramcode))
-            })?;
+        let mut images = ImagePage::body();
+        let body = install.write_body(|page| -> Result<(), InstallError> {
+            let image = images.next().ok_or(InstallError::InvalidImage)?;
+            if !image.is_current(page) {
+                image.program(page.flash_page(), ramcode)?;
+            }
+            Ok(())
+        })?;
 
         // Commit the header last, then validate the full image before cleanup.
-        install.commit(|target| ImagePage::header().program(target, ramcode))?;
+        body.commit(|target| ImagePage::header().program(target, ramcode))?;
         ResidentBootloader::verify(slot_a_flash())
             .map(|_| ())
             .ok_or(InstallError::InvalidImage)

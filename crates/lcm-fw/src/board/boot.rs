@@ -18,31 +18,53 @@ use hk32f030m::{
         Pin, PinMode, PortConfig, Pull,
     },
 };
-use lcm_protocol::update::{BootSlot, SlotBodyPage};
+use lcm_protocol::update::{BL_BASE, BodyPage, BootSlot, SLOT_B_BASE, SlotBodyPage};
 use vesc_leds::Grb;
 
 /// An installation whose commit page has been invalidated.
 pub struct SlotInstall<const BASE: u32>(());
 
+/// Every body page in this slot has been processed successfully.
+pub struct BodyComplete<const BASE: u32>(());
+
 impl<const BASE: u32> SlotInstall<BASE> {
     /// Invalidate the commit page before starting body writes.
+    #[inline(always)]
     pub fn begin<Error>(
         erase: impl FnOnce(MainFlashPage) -> Result<(), Error>,
     ) -> Result<Self, Error> {
         erase(BootSlot::<BASE>::COMMIT_PAGE)?;
         Ok(Self(()))
     }
+}
 
-    /// Program a body page belonging to this slot.
+impl SlotInstall<BL_BASE> {
+    /// Visit every resident page after the header, including unchanged pages.
+    #[inline(always)]
     pub fn write_body<Error>(
-        &self,
-        page: SlotBodyPage<BASE>,
-        write: impl FnOnce(MainFlashPage) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        write(page.flash_page())
+        self,
+        write: impl FnMut(SlotBodyPage<BL_BASE>) -> Result<(), Error>,
+    ) -> Result<BodyComplete<BL_BASE>, Error> {
+        BootSlot::<BL_BASE>::body_pages().try_for_each(write)?;
+        Ok(BodyComplete(()))
     }
+}
 
-    /// Write the commit page after the caller has written the body.
+impl SlotInstall<SLOT_B_BASE> {
+    /// Visit the entire application body in wire order, excluding the manifest.
+    #[inline(always)]
+    pub fn write_body<Error>(
+        self,
+        mut write: impl FnMut(&Self, BodyPage) -> Result<(), Error>,
+    ) -> Result<BodyComplete<SLOT_B_BASE>, Error> {
+        BodyPage::all().try_for_each(|page| write(&self, page))?;
+        Ok(BodyComplete(()))
+    }
+}
+
+impl<const BASE: u32> BodyComplete<BASE> {
+    /// Restore the slot's commit page after the full body traversal.
+    #[inline(always)]
     pub fn commit<Error>(
         self,
         write: impl FnOnce(MainFlashPage) -> Result<(), Error>,

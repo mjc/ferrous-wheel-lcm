@@ -9,9 +9,9 @@ use super::{
 };
 use hk32f030m::hal::{flash::FlashProgramError, startup::PolledHardware};
 use lcm_fw::board::boot::{
-    SlotInstall, recovery_led, recovery_requested, wait_for_recovery_release,
+    BodyComplete, SlotInstall, recovery_led, recovery_requested, wait_for_recovery_release,
 };
-use lcm_protocol::update::{BodyPage, ImageVersion, SLOT_B_BASE};
+use lcm_protocol::update::{ImageVersion, SLOT_B_BASE};
 
 const MAINTENANCE_POLLS: NonZeroUsize = NonZeroUsize::new(600).unwrap();
 const RECOVERY_POLLS: NonZeroUsize = NonZeroUsize::new(20).unwrap();
@@ -91,9 +91,9 @@ impl ApprovedOffer<'_> {
     ) -> Result<BootableApp, InstallError> {
         // Invalidation consumes fallback before any body page is written.
         let slot = fallback.invalidate(&installer.writer)?;
-        installer.receive_body(&slot, self.0.echoed_version(), frame)?;
+        let body = installer.receive_body(slot, self.0.echoed_version(), frame)?;
         let app = manifest::verify(self.0.data())?;
-        installer.writer.commit(slot, self.0)?;
+        installer.writer.commit(body, self.0)?;
         Ok(app)
     }
 }
@@ -121,17 +121,17 @@ impl Installer<'_> {
 
     fn receive_body(
         &self,
-        slot: &SlotInstall<SLOT_B_BASE>,
+        slot: SlotInstall<SLOT_B_BASE>,
         version: u32,
         frame: &mut FrameBuffer,
-    ) -> Result<(), InstallError> {
+    ) -> Result<BodyComplete<SLOT_B_BASE>, InstallError> {
         let mut polls = repeat_n((), MAINTENANCE_POLLS.get());
-        BodyPage::all().try_for_each(|page| {
+        slot.write_body(|slot, page| {
             let reply = self
                 .transport
                 .receive_page(frame, page, version, &mut polls)?;
             self.writer
-                .write_body(slot, page, reply)
+                .write_body_page(slot, page, reply)
                 .map_err(InstallError::from)
         })
     }

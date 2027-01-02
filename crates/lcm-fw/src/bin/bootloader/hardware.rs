@@ -8,7 +8,7 @@ use hk32f030m::{
         startup::PolledHardware,
     },
 };
-use lcm_fw::board::boot::{self, SlotInstall};
+use lcm_fw::board::boot::{self, BodyComplete, SlotInstall};
 use lcm_protocol::update::{APP_WRITABLE_MASK, BodyPage, SLOT_B_BASE};
 
 use ramcode::PageOperation;
@@ -37,23 +37,25 @@ impl FlashWriter {
         SlotInstall::begin(|page| self.apply(page, PageOperation::Erase))
     }
 
-    pub(super) fn write_body(
+    // Borrow the invalidated slot only for the duration of a body write.
+    pub(super) fn write_body_page(
         &self,
-        slot: &SlotInstall<SLOT_B_BASE>,
+        _slot: &SlotInstall<SLOT_B_BASE>,
         page: BodyPage,
         frame: &RxFrame,
     ) -> Result<(), FlashProgramError> {
-        slot.write_body(page.into(), |target| {
-            self.apply(target, PageOperation::Program(frame.data()))
-        })
+        self.apply(
+            page.as_page_index().flash_page(),
+            PageOperation::Program(frame.data()),
+        )
     }
 
     pub(super) fn commit(
         &self,
-        slot: SlotInstall<SLOT_B_BASE>,
+        body: BodyComplete<SLOT_B_BASE>,
         manifest: &RxFrame,
     ) -> Result<(), FlashProgramError> {
-        slot.commit(|page| self.apply(page, PageOperation::Program(manifest.data())))
+        body.commit(|page| self.apply(page, PageOperation::Program(manifest.data())))
     }
 
     #[inline(never)]
@@ -63,8 +65,8 @@ impl FlashWriter {
         operation: PageOperation<'_>,
     ) -> Result<(), FlashProgramError> {
         #[expect(unsafe_code, reason = "call the resident SRAM writer with IRQs masked")]
-        // SAFETY: SlotInstall selects an application page, the received data lives
-        // in SRAM, and startup keeps interrupts masked through the last write.
+        // SAFETY: BodyPage and the Slot B commit page both select application
+        // flash. Frame data lives in SRAM and interrupts remain masked.
         unsafe {
             ramcode::replace_and_verify_main_page(&self.0, page, operation)
         }
