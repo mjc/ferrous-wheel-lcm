@@ -2,7 +2,10 @@
 
 use lcm_core::{
     Display, DisplaySample, Source,
-    anim::{Effect, fill_range, pixels_for_percent, rem_by_10, scale_u8, tri_wave},
+    anim::{
+        Direction, Effect, RenderOptions, StepOrder, fill_range, pixels_for_percent, rem_by_10,
+        scale_u8, tri_wave,
+    },
     prefs::AnimSlot,
 };
 
@@ -46,7 +49,7 @@ impl Lighting {
         kind: OverlayKind,
         input: &LightingInput<'_>,
         status_intensity: u8,
-        advance_after: bool,
+        step: StepOrder,
     ) -> Option<Span> {
         let t = input.telemetry;
         match kind {
@@ -82,23 +85,12 @@ impl Lighting {
                                 &mut self.pixels,
                             );
                         } else {
-                            #[cfg(not(target_os = "none"))]
-                            if advance_after {
-                                self.animator.render_effect(
-                                    effect,
-                                    input.prefs.personal_color_hue,
-                                    SLOT_INTENSITY,
-                                    &mut self.pixels,
-                                );
-                                return None;
-                            }
-                            let _ = advance_after;
-                            self.animator.render_effect_paced(
+                            self.animator.render_effect_with_step(
                                 effect,
                                 input.prefs.personal_color_hue,
                                 SLOT_INTENSITY,
-                                input.flags.advance_anim(),
-                                &mut self.pixels,
+                                RenderOptions::new(step, Direction::Normal),
+                                Some(&mut self.pixels),
                             );
                         }
                         None

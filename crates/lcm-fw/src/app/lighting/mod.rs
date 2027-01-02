@@ -11,7 +11,7 @@ mod stream;
 
 use lcm_core::{
     Display, DisplaySample, Headlight, Percent, Telemetry,
-    anim::{Animator, BAR_PIXELS, Effect, fill_range},
+    anim::{Animator, BAR_PIXELS, Effect, StepOrder, fill_range},
     battery::BatterySoc,
     fader::{BrightnessTracker, HeadlightFader},
     imu::ImuFlags,
@@ -53,11 +53,6 @@ struct BarStyle {
     intensity: u8,
     overlay: Option<OverlayKind>,
 }
-
-// Transitional masks for bar.rs.
-pub(super) const LIGHT_ROLL_NEG: u8 = ImuFlags::ROLL_NEGATIVE;
-pub(super) const LIGHT_SAFE: u8 = LightingFlags::PARKED_DISPLAY;
-pub(super) const LIGHT_ADVANCE_ANIM: u8 = LightingFlags::ADVANCE_ANIM;
 
 /// Compact orientation and render decisions for one lighting frame.
 #[repr(transparent)]
@@ -164,19 +159,6 @@ pub(super) struct LightingInput<'a> {
     pub(super) flags: LightingFlags,
     pub(super) phase: u8,
     pub(super) dt_ms: u16,
-}
-
-impl LightingInput<'_> {
-    // Transitional accessor for bar.rs.
-    #[inline(always)]
-    const fn flag(&self, bit: u8) -> bool {
-        match bit {
-            LIGHT_ROLL_NEG => self.flags.is_roll_negative(),
-            LIGHT_SAFE => self.flags.parked_display(),
-            LIGHT_ADVANCE_ANIM => self.flags.advance_anim(),
-            _ => self.flags.has(bit),
-        }
-    }
 }
 
 /// A uniform prefix of the bar. Other scenes draw directly into the pixels.
@@ -324,21 +306,25 @@ impl Lighting {
         platform: &mut P,
         input: &LightingInput<'_>,
     ) {
-        self.render_pixels_mode(platform, input, false);
+        self.render_pixels_mode(
+            platform,
+            input,
+            StepOrder::before_if(input.flags.advance_anim()),
+        );
     }
 
     /// Render a single frame for isolated lighting tests and host previews.
     #[cfg(test)]
     pub(super) fn render<P: Platform>(&mut self, platform: &mut P, input: LightingInput<'_>) {
         self.update_headlights(platform, &input);
-        self.render_pixels_mode(platform, &input, true);
+        self.render_pixels_mode(platform, &input, StepOrder::AdvanceAfter);
     }
 
     fn render_pixels_mode<P: Platform>(
         &mut self,
         platform: &mut P,
         input: &LightingInput<'_>,
-        advance_after: bool,
+        step: StepOrder,
     ) {
         self.toggle_flash_ms = self.toggle_flash_ms.saturating_sub(input.dt_ms);
 
@@ -377,7 +363,7 @@ impl Lighting {
                     t,
                     input,
                     style,
-                    advance_after,
+                    step,
                     #[cfg(feature = "mercury")]
                     reminder,
                 ),
@@ -407,7 +393,7 @@ impl Lighting {
         };
 
         let span = if let Some(kind) = style.overlay {
-            self.render_overlay(kind, input, style.intensity, advance_after)
+            self.render_overlay(kind, input, style.intensity, step)
         } else {
             span
         };
