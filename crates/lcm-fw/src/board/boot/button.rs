@@ -13,11 +13,16 @@ const RELEASE_WAIT_MS: NonZeroU32 = NonZeroU32::new(10_240).unwrap();
 
 // PC3 is active low. Compare the sampled pin with its electrical level.
 const BUTTON_BIT: u32 = Pin::<GPIOC_BASE, 3>::new().bit();
+#[derive(Clone, Copy)]
 struct ButtonLevel(u32);
 
 impl ButtonLevel {
     const RELEASED: Self = Self(BUTTON_BIT);
     const PRESSED: Self = Self(0);
+
+    fn is_sampled(self) -> bool {
+        (gpio::read_idr::<GPIOC_BASE>() ^ self.0) & BUTTON_BIT == 0
+    }
 }
 
 pub(super) fn wait_for_wake_press(tick: &MillisecondTick) {
@@ -54,14 +59,14 @@ fn wait_button(
 ) -> bool {
     let mut left = samples.get();
     let tolerance = tolerance.get();
-    let mut miss = tolerance;
+    let mut grace = tolerance;
     loop {
-        if (gpio::read_idr::<GPIOC_BASE>() ^ want.0) & BUTTON_BIT == 0 {
-            miss = tolerance;
+        if want.is_sampled() {
+            grace = tolerance;
             left -= 1;
         } else {
-            miss -= 1;
-            if miss == 0 {
+            grace -= 1;
+            if grace == 0 {
                 return false;
             }
         }
