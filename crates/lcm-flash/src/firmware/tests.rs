@@ -237,5 +237,160 @@ fn validate_shim_and_bundle_reject_vector_targets_before_code_start() -> Result<
     Ok(())
 }
 
+#[test]
+fn bundle_supports_fwb2_updater_with_standalone_policy_and_keeps_app_restricted() -> Result<()> {
+    use crate::chip::{FLASH_CTRL_BASE, GPIOB_BASE, GPIOC_BASE, OPT_BYTES_BASE};
+    use lcm_protocol::update::{
+        APP_BASE, APP_CODE_OFFSET, APP_MARKER, BL_HEADER_LEN, BL_VERSION_CURRENT,
+        BOOTLOADER_PAGES_U8, BOOTLOADER_SIZE, BlHeader, SLOT_B_BASE, StagedUpdater,
+    };
+
+    let build_fwb2 = |insns: &[u16], pool: &[u32]| {
+        let mut out = Vec::new();
+        let hdr = BlHeader {
+            magic: *StagedUpdater::MAGIC,
+            entry_pc: SLOT_B_BASE + u32::try_from(BL_HEADER_LEN).unwrap() + 1,
+            body_len: 0,
+            bl_version: BL_VERSION_CURRENT,
+            app_start_page: BOOTLOADER_PAGES_U8,
+            fnv32: 0,
+        };
+        out.extend_from_slice(&hdr.encode());
+        for &hw in insns {
+            out.extend_from_slice(&hw.to_le_bytes());
+        }
+        while !out.len().is_multiple_of(4) {
+            out.extend_from_slice(&0x46c0u16.to_le_bytes());
+        }
+        for &word in pool {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        StagedUpdater::seal(&mut out).expect("seal FWB2 fixture");
+        out
+    };
+
+    let build_pvapp = |insns: &[u16], pool: &[u32]| {
+        let mut out = Vec::from(*APP_MARKER);
+        for &hw in insns {
+            out.extend_from_slice(&hw.to_le_bytes());
+        }
+        while !out.len().is_multiple_of(4) {
+            out.extend_from_slice(&0x46c0u16.to_le_bytes());
+        }
+        for &word in pool {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out
+    };
+
+    let pack_raw_bundle = |shim: &[u8],
+                           bl: &[u8],
+                           version: lcm_protocol::update::ImageVersion,
+                           body: &[u8],
+                           entry| {
+        let mut image = vec![0xffu8; crate::chip::FLASH_SIZE];
+        image[..shim.len()].copy_from_slice(shim);
+        let bl_off = usize::try_from(lcm_protocol::update::BL_BASE - FLASH_BASE).unwrap();
+        image[bl_off..bl_off + bl.len()].copy_from_slice(bl);
+        let slot = lcm_protocol::update::package_app_with_entry(version, body, entry).unwrap();
+        image[BOOTLOADER_SIZE..].copy_from_slice(&slot);
+        image
+    };
+
+    let shim = update::test_shim_image(80);
+    let bl = update::test_bl_image(64);
+    let version = lcm_protocol::update::ImageVersion::try_new(7).unwrap();
+    let app_entry = APP_BASE + u32::try_from(APP_CODE_OFFSET)? + 1;
+    let fwb2_entry = SLOT_B_BASE + u32::try_from(BL_HEADER_LEN)? + 1;
+
+    // A sealed FWB2 updater writing main-flash FLASH_CR bits (PG / PER) must pass
+    // validate_app, package_app, create_bundle, and validate_bundle.
+    for flash_cr_bit in [0x01u16, 0x02u16] {
+        let updater = build_fwb2(
+            &[0x4801, 0x2100 | flash_cr_bit, 0x6101, 0xe7fe],
+            &[FLASH_CTRL_BASE],
+        );
+        update::validate_app(&updater)?;
+        let _ = update::package_app(version, &updater)?;
+        let bundle = update::create_bundle(&shim, &bl, version, &updater)?;
+        assert_eq!(update::validate_bundle(&bundle)?, version);
+
+        // The exact same instruction sequence in a PVAPP004 app must remain rejected by Policy::App.
+        let app = build_pvapp(
+            &[0x4801, 0x2100 | flash_cr_bit, 0x6101, 0xe7fe],
+            &[FLASH_CTRL_BASE],
+        );
+        let err = update::validate_app(&app).unwrap_err().to_string();
+        assert!(err.contains("FLASH_CR"), "unexpected app err: {err}");
+        assert!(update::package_app(version, &app).is_err());
+        assert!(update::create_bundle(&shim, &bl, version, &app).is_err());
+        let raw_app_bundle = pack_raw_bundle(&shim, &bl, version, &app, app_entry);
+        let err = update::validate_bundle(&raw_app_bundle)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("FLASH_CR"),
+            "unexpected raw app bundle err: {err}"
+        );
+    }
+
+    // PVAPP004 PC5 charger-gate protection remains enforced in Policy::App.
+    let pc5_app = build_pvapp(&[0x4801, 0x2120, 0x6181, 0xe7fe], &[GPIOC_BASE]);
+    let err = update::validate_app(&pc5_app).unwrap_err().to_string();
+    assert!(err.contains("PC5"), "unexpected PC5 err: {err}");
+    let raw_pc5_bundle = pack_raw_bundle(&shim, &bl, version, &pc5_app, app_entry);
+    let err = update::validate_bundle(&raw_pc5_bundle)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("PC5"), "unexpected raw PC5 bundle err: {err}");
+
+    // FWB2 still enforces all Policy::Standalone protections (Option Bytes, FLASH_CR option bits, SWD).
+    for (label, insns, pool, expected) in [
+        (
+            "FLASH_CR.OPTPG",
+            &[0x4801u16, 0x2110, 0x6101, 0xe7fe][..],
+            &[FLASH_CTRL_BASE][..],
+            "FLASH_CR option-byte write",
+        ),
+        (
+            "PB5 SWCLK MODER overwrite",
+            &[0x4801u16, 0x2100, 0x6001, 0xe7fe][..],
+            &[GPIOB_BASE][..],
+            "PB5 (SWCLK)",
+        ),
+        (
+            "Option Bytes literal",
+            &[0x4800u16, 0xe7fe][..],
+            &[OPT_BYTES_BASE][..],
+            "Option Bytes",
+        ),
+    ] {
+        let bad_updater = build_fwb2(insns, pool);
+        let err = update::create_bundle(&shim, &bl, version, &bad_updater)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(expected),
+            "{label} create_bundle expected {expected:?}, got: {err}"
+        );
+        let raw_bad_bundle = pack_raw_bundle(&shim, &bl, version, &bad_updater, fwb2_entry);
+        let err = update::validate_bundle(&raw_bad_bundle)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(expected),
+            "{label} validate_bundle expected {expected:?}, got: {err}"
+        );
+    }
+
+    // Spoofing the FWB2 magic prefix on a PVAPP004 body without a valid FNV-1a checksum must fail.
+    let mut spoofed = build_pvapp(&[0x4801, 0x2102, 0x6101, 0xe7fe], &[FLASH_CTRL_BASE]);
+    spoofed[..4].copy_from_slice(StagedUpdater::MAGIC);
+    let spoofed_bundle = pack_raw_bundle(&shim, &bl, version, &spoofed, fwb2_entry);
+    assert!(update::validate_bundle(&spoofed_bundle).is_err());
+
+    Ok(())
+}
+
 #[cfg(not(target_arch = "arm"))]
 mod properties;

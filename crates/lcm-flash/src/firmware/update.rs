@@ -148,7 +148,7 @@ pub fn package_app_into(
     Ok(())
 }
 
-/// Build a padded 16 KiB factory image: `lcm-shim` + Slot A `lcm-bootloader` + `lcm-app`.
+/// Build a padded 16 KiB factory image: `lcm-shim` + Slot A `lcm-bootloader` + `PVAPP004`/`FWB2` slot.
 pub fn create_bundle(
     shim_bin: &[u8],
     bootloader_bin: &[u8],
@@ -190,11 +190,7 @@ pub fn validate_bundle(bytes: &[u8]) -> Result<ImageVersion> {
         .try_into()
         .context("validated bundle does not contain an app slot")?;
     let version = verify_app(slot).context("app slot manifest or checksum invalid")?;
-    audit::verify_binary(
-        Policy::App,
-        APP_BASE,
-        &bytes[BOOTLOADER_SIZE..BOOTLOADER_SIZE + APP_BODY_SIZE],
-    )?;
+    validate_app(&slot[..APP_BODY_SIZE])?;
     Ok(version)
 }
 
