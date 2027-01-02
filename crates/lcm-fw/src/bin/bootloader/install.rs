@@ -158,7 +158,12 @@ pub(super) fn maintenance(hardware: &PolledHardware, flash: FlashInit) -> Option
     let polls = match (access.application_locked(), current, window) {
         (false, None, _) => MAINTENANCE_POLLS,
         (false, _, Some(polls)) => polls,
-        _ => return fallback.boot(),
+        _ => {
+            // Keep recovery contiguous in Reset. This layout saves 12 bytes on
+            // Thumb-1 even though a normal cold boot takes this early exit.
+            core::hint::cold_path();
+            return fallback.boot();
+        }
     };
 
     recovery_led(hardware, true);

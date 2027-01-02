@@ -12,6 +12,7 @@ use lcm_protocol::update::{
 use vesc_protocol::{SHORT_FRAME_OVERHEAD, crc16_update};
 
 const WIRE_OFFSET: usize = size_of::<u32>() - 1;
+const WIRE_END: usize = WIRE_OFFSET + RESPONSE_LEN;
 const DATA_OFFSET: usize = 2 + REQUEST_PAYLOAD_LEN;
 const RESPONSE_CRC_END: usize = RESPONSE_LEN - 1;
 const FRAME_START: u8 = 2;
@@ -91,8 +92,7 @@ pub(super) struct RxFrame {
 /// The transport only borrows a typed reply once all wire bytes are present.
 #[repr(C, align(4))]
 pub(super) struct FrameBuffer {
-    padding: [MaybeUninit<u8>; WIRE_OFFSET],
-    wire: [MaybeUninit<u8>; RESPONSE_LEN],
+    bytes: [MaybeUninit<u8>; WIRE_END],
 }
 
 const _: () = {
@@ -100,29 +100,28 @@ const _: () = {
 
     assert!(size_of::<FrameBuffer>() == size_of::<RxFrame>());
     assert!(core::mem::align_of::<FrameBuffer>() == core::mem::align_of::<RxFrame>());
-    assert!(offset_of!(FrameBuffer, wire) == WIRE_OFFSET);
+    assert!(offset_of!(FrameBuffer, bytes) == 0);
     assert!(offset_of!(RxFrame, start) == WIRE_OFFSET);
     assert!(offset_of!(RxFrame, prefix) == WIRE_OFFSET + 1);
     assert!(offset_of!(RxFrame, page_header) == WIRE_OFFSET + 5);
     assert!(offset_of!(RxFrame, version) == WIRE_OFFSET + 9);
     assert!(offset_of!(RxFrame, data) == WIRE_OFFSET + DATA_OFFSET);
     assert!(offset_of!(RxFrame, trailer) == WIRE_OFFSET + DATA_OFFSET + PAGE_SIZE);
-    assert!(offset_of!(RxFrame, trailer) + 3 == WIRE_OFFSET + RESPONSE_LEN);
+    assert!(offset_of!(RxFrame, trailer) + 3 == WIRE_END);
 };
 
-// Keep the shared, out-of-line transaction's return value to one register.
+// A zero CRC maps directly to PageReady. Keep the result in one register.
 #[repr(u32)]
 enum WireProgress {
-    TransmitTimeout,
-    NextFrame,
     PageReady,
+    NextFrame,
+    TransmitTimeout,
 }
 
 impl FrameBuffer {
     pub(super) const fn new() -> Self {
         Self {
-            padding: [MaybeUninit::uninit(); WIRE_OFFSET],
-            wire: [MaybeUninit::uninit(); RESPONSE_LEN],
+            bytes: [MaybeUninit::uninit(); WIRE_END],
         }
     }
 
@@ -177,12 +176,14 @@ impl FrameBuffer {
     ) -> WireProgress {
         let page = page.header();
         let bytes = self.prepare_request(page, version);
-        let incoming = match transport.send(bytes, page.is_confirmation()) {
-            Err(_) => return WireProgress::TransmitTimeout,
-            Ok(None) => return WireProgress::NextFrame,
-            Ok(Some(incoming)) => incoming,
-        };
-        if self.read_response(incoming, page) {
+        if transport.send(bytes).is_err() {
+            return WireProgress::TransmitTimeout;
+        }
+        if page.is_confirmation() {
+            transport.wait_confirmation_gap();
+            return WireProgress::NextFrame;
+        }
+        if self.read_response(transport.incoming(), page) {
             WireProgress::PageReady
         } else {
             WireProgress::NextFrame
@@ -195,7 +196,8 @@ impl FrameBuffer {
         reason = "the header and checksum writes cover exactly the request"
     )]
     fn prepare_request(&mut self, page: PageHeader, version: u32) -> &[u8] {
-        let (header, trailer) = self.wire[..REQUEST_LEN].split_at_mut(DATA_OFFSET);
+        let request = &mut self.bytes[WIRE_OFFSET..WIRE_OFFSET + REQUEST_LEN];
+        let (header, trailer) = request.split_at_mut(DATA_OFFSET);
         let wire = header.write_copy_of_slice(&[0; DATA_OFFSET]);
         wire[0] = FRAME_START;
         wire[1..5].copy_from_slice(&first_header_word(REQUEST_LEN).to_le_bytes());
@@ -205,7 +207,7 @@ impl FrameBuffer {
         trailer[..2].write_copy_of_slice(&checksum.to_be_bytes());
         trailer[2].write(FRAME_END);
         // SAFETY: the fixed header, checksum and terminator initialize all 16 bytes.
-        unsafe { self.wire[..REQUEST_LEN].assume_init_ref() }
+        unsafe { request.assume_init_ref() }
     }
 
     /// Find a complete response within the input stream.
@@ -220,34 +222,30 @@ impl FrameBuffer {
         mut incoming: impl Iterator<Item = RxPoll>,
         page: PageHeader,
     ) -> bool {
-        let mut used = 0;
-        let complete = {
-            let wire = &mut self.wire;
-            incoming.any(|event| {
-                used = match event {
-                    RxPoll::Empty => used,
-                    RxPoll::Error => 0,
-                    RxPoll::Byte(byte) => {
-                        wire[used].write(byte);
-                        if used != 0 || byte == FRAME_START {
-                            used + 1
-                        } else {
-                            used
-                        }
+        // Index from the aligned base so RX needs no separate wire pointer.
+        let mut next = WIRE_OFFSET;
+        let complete = incoming.any(|event| {
+            match event {
+                RxPoll::Empty => {}
+                RxPoll::Error => next = WIRE_OFFSET,
+                RxPoll::Byte(byte) => {
+                    self.bytes[next].write(byte);
+                    if next != WIRE_OFFSET || byte == FRAME_START {
+                        next += 1;
                     }
-                };
-                used >= RESPONSE_LEN
-            })
-        };
+                }
+            }
+            next >= WIRE_END
+        });
         if !complete {
             return false;
         }
-        // SAFETY: used reached RESPONSE_LEN after writing every byte in order.
+        // SAFETY: next reached WIRE_END after writing every wire byte in order.
         // Layout assertions place every typed RxFrame field inside the initialized
         // wire slice, leaving leading/trailing padding unaccessed.
         let (wire, reply) = unsafe {
             (
-                self.wire.assume_init_ref(),
+                self.bytes[WIRE_OFFSET..].assume_init_ref(),
                 &*core::ptr::from_ref(self).cast::<RxFrame>(),
             )
         };

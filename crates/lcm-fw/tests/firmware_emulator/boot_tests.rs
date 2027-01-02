@@ -1657,6 +1657,11 @@ fn bootloader_requests_every_real_page_then_confirms_and_waits() {
         .collect::<Vec<_>>();
     assert_eq!(res.recovery_pages, expected_pages);
     assert_eq!(res.confirms, vec![9; 3]);
+    assert!(
+        res.bootloader_stack_bytes <= 384,
+        "recovery used {} bytes of stack",
+        res.bootloader_stack_bytes
+    );
     assert_eq!(res.confirm_ms.len(), 3);
     for pair in res.confirm_ms.windows(2) {
         let gap = pair[1] - pair[0];
