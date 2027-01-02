@@ -35,18 +35,27 @@ proptest! {
     ) {
         let mut valid = [CMD_UPDATE_STATUS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         valid[0] = bad_opcode;
-        prop_assert!(BridgeStatus::parse(&valid).is_err());
+        prop_assert_eq!(
+            BridgeStatus::parse(&valid).unwrap_err().to_string(),
+            format!("unexpected CMD_UPDATE_STATUS reply: {valid:02x?}")
+        );
 
         let mut invalid_state = [CMD_UPDATE_STATUS, bad_state, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         invalid_state[1] = bad_state;
-        prop_assert!(BridgeStatus::parse(&invalid_state).is_err());
+        prop_assert_eq!(
+            BridgeStatus::parse(&invalid_state).unwrap_err().to_string(),
+            format!("unknown bridge update state {bad_state}")
+        );
 
         let mut wrong_len = payload;
         wrong_len.resize(bad_len, 0);
         if !wrong_len.is_empty() {
             wrong_len[0] = CMD_UPDATE_STATUS;
         }
-        prop_assert!(BridgeStatus::parse(&wrong_len).is_err());
+        prop_assert_eq!(
+            BridgeStatus::parse(&wrong_len).unwrap_err().to_string(),
+            format!("unexpected CMD_UPDATE_STATUS reply: {wrong_len:02x?}")
+        );
     }
 
     #[test]

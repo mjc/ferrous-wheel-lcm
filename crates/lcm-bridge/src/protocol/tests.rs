@@ -2,6 +2,7 @@ use super::*;
 use crate::state::SettingsPhase;
 use crate::ui_session::{UiUpdateError, UiUpdatePhase};
 use lcm_protocol::PAGE_SIZE;
+use lcm_protocol::bridge::UPDATE_STATUS_REPLY_LEN;
 use lcm_protocol::update as layout;
 use std::{format, string::ToString};
 
@@ -111,6 +112,72 @@ fn encode_ack_and_status_enforces_bounds_without_panicking() {
             0xcc,
             0x03,
         ]
+    );
+}
+
+#[test]
+fn encode_update_status_enforces_bounds_and_matches_shared_protocol() {
+    let state: lcm_protocol::bridge::OtaState = OtaState::Armed;
+    let snapshot = UpdateSnapshot {
+        state,
+        pages_sent: 17,
+        req_page: 9,
+        req_version: 0x1234_5678,
+        confirm_version: 0x8765_4321,
+    };
+    let mut short = [0xa5_u8; UPDATE_STATUS_REPLY_LEN - 1];
+    assert_eq!(encode_update_status(&mut short, snapshot), None);
+    assert!(short.iter().all(|&b| b == 0xa5));
+
+    let mut reply = [0xa5_u8; UPDATE_STATUS_REPLY_LEN + 2];
+    assert_eq!(
+        encode_update_status(&mut reply, snapshot),
+        Some(UPDATE_STATUS_REPLY_LEN)
+    );
+    assert_eq!(
+        &reply[..UPDATE_STATUS_REPLY_LEN],
+        &[
+            CMD_UPDATE_STATUS,
+            OtaState::Armed.id(),
+            17,
+            9,
+            0x78,
+            0x56,
+            0x34,
+            0x12,
+            0x21,
+            0x43,
+            0x65,
+            0x87,
+        ]
+    );
+    assert_eq!(&reply[UPDATE_STATUS_REPLY_LEN..], &[0xa5, 0xa5]);
+    assert_eq!(
+        UpdateStatus::decode(&reply[..UPDATE_STATUS_REPLY_LEN]),
+        Ok(UpdateStatus {
+            state: OtaState::Armed,
+            pages_sent: 17,
+            req_page: 9,
+            req_version: 0x1234_5678,
+            confirm_version: 0x8765_4321,
+        })
+    );
+
+    let mut bridge = BridgeState::new();
+    let mut buf = [0xa5_u8; MAX_REPLY_LEN];
+    assert_eq!(
+        handle_command(&mut bridge, &[CMD_UPDATE_STATUS], &mut buf),
+        Some(UPDATE_STATUS_REPLY_LEN)
+    );
+    assert_eq!(
+        UpdateStatus::decode(&buf[..UPDATE_STATUS_REPLY_LEN]),
+        Ok(UpdateStatus {
+            state: OtaState::Idle,
+            pages_sent: 0,
+            req_page: 0xff,
+            req_version: 0,
+            confirm_version: 0,
+        })
     );
 }
 

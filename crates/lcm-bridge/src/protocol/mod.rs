@@ -6,6 +6,7 @@ pub use ui::UiCommand;
 #[cfg(test)]
 use ui::encode_snapshot as encode_ui_snapshot;
 
+use lcm_protocol::bridge::UpdateStatus;
 use lcm_protocol::settings::SettingsAction;
 use vesc_protocol::{LeReader, wire_enum};
 use vescpkg_rs::UartError;
@@ -18,8 +19,7 @@ use crate::state::{SessionToken, SettingsIntent, SettingsIntentKind, UiSnapshot}
 pub use lcm_protocol::bridge::{
     CMD_HELLO, CMD_SETTINGS_CANCEL, CMD_SETTINGS_GET, CMD_SETTINGS_POLL, CMD_SETTINGS_SET,
     CMD_STATUS, CMD_UI_SESSION, CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_EMBEDDED,
-    CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS,
-    UPDATE_STATUS_REPLY_LEN,
+    CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET, CMD_UPDATE_STATUS, OtaState,
 };
 
 /// Maximum age in milliseconds for a captured frame to count as live on initial connect.
@@ -38,7 +38,6 @@ const HELLO_ACTION_AUTO_SETTINGS: u8 = 0x01;
 const SETTINGS_ACK_LEN: usize = 3;
 const SETTINGS_POLL_LEN: usize = 14;
 const STATUS_HEADER_LEN: usize = 15;
-const UPDATE_STATUS_LEN: usize = UPDATE_STATUS_REPLY_LEN;
 const EMBEDDED_INFO_LEN: usize = 6;
 const EMBEDDED_ACTION_ARM: u8 = 0x01;
 const UI_PREFIX_LEN: usize = 5;
@@ -134,41 +133,6 @@ impl FrameKind {
         match self {
             Self::App => true,
             Self::None | Self::Loader => false,
-        }
-    }
-}
-
-wire_enum! {
-    /// State of the buffered local UART OTA sender.
-    pub enum OtaState {
-        /// No OTA image loaded.
-        Idle = 0,
-        /// Receiving 128-byte slot pages over BLE.
-        Loading = 1,
-        /// Verified application buffered; waiting for `lcm-bootloader` `REQUEST` polls.
-        Armed = 2,
-        /// Actively serving pages to `lcm-bootloader` over UART.
-        Sending = 3,
-        /// Received valid `CONFIRM` from `lcm-bootloader` for the expected version.
-        Done = 4,
-        /// The transfer failed.
-        Error = 5,
-    }
-}
-
-impl OtaState {
-    /// Return the wire state byte for `CMD_UPDATE_STATUS`.
-    #[must_use]
-    pub const fn as_u8(self) -> u8 {
-        self.id()
-    }
-
-    /// Return `true` when the bridge is actively waiting for or serving loader requests.
-    #[must_use]
-    pub const fn is_active(self) -> bool {
-        match self {
-            Self::Armed | Self::Sending => true,
-            Self::Idle | Self::Loading | Self::Done | Self::Error => false,
         }
     }
 }
@@ -354,24 +318,14 @@ fn encode_status(reply: &mut [u8], status: &StatusSnapshot<'_>) -> Option<usize>
 }
 
 fn encode_update_status(reply: &mut [u8], status: UpdateSnapshot) -> Option<usize> {
-    let (dst, _) = reply.split_first_chunk_mut::<UPDATE_STATUS_LEN>()?;
-    let req_version = status.req_version.to_le_bytes();
-    let confirm_version = status.confirm_version.to_le_bytes();
-    *dst = [
-        CMD_UPDATE_STATUS,
-        status.state.id(),
-        status.pages_sent,
-        status.req_page,
-        req_version[0],
-        req_version[1],
-        req_version[2],
-        req_version[3],
-        confirm_version[0],
-        confirm_version[1],
-        confirm_version[2],
-        confirm_version[3],
-    ];
-    Some(UPDATE_STATUS_LEN)
+    UpdateStatus {
+        state: status.state,
+        pages_sent: status.pages_sent,
+        req_page: status.req_page,
+        req_version: status.req_version,
+        confirm_version: status.confirm_version,
+    }
+    .encode_into(reply)
 }
 
 fn encode_embedded_info(reply: &mut [u8], version: Option<u32>) -> Option<usize> {

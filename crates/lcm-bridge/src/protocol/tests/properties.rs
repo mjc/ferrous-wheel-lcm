@@ -348,11 +348,14 @@ proptest! {
             confirm_version,
         };
         let mut buf = std::vec![0xa5_u8; buf_len];
-        if buf_len < UPDATE_STATUS_LEN {
+        if buf_len < UPDATE_STATUS_REPLY_LEN {
             prop_assert_eq!(encode_update_status(&mut buf, snapshot), None);
             prop_assert!(buf.iter().all(|&b| b == 0xa5));
         } else {
-            prop_assert_eq!(encode_update_status(&mut buf, snapshot), Some(UPDATE_STATUS_LEN));
+            prop_assert_eq!(
+                encode_update_status(&mut buf, snapshot),
+                Some(UPDATE_STATUS_REPLY_LEN)
+            );
             prop_assert_eq!(buf[0], CMD_UPDATE_STATUS);
             prop_assert_eq!(buf[1], state.as_u8());
             prop_assert_eq!(buf[2], pages_sent);
@@ -362,7 +365,17 @@ proptest! {
                 u32::from_le_bytes(buf[8..12].try_into().unwrap()),
                 confirm_version
             );
-            prop_assert!(buf[UPDATE_STATUS_LEN..].iter().all(|&b| b == 0xa5));
+            prop_assert_eq!(
+                UpdateStatus::decode(&buf[..UPDATE_STATUS_REPLY_LEN]),
+                Ok(UpdateStatus {
+                    state,
+                    pages_sent,
+                    req_page,
+                    req_version,
+                    confirm_version,
+                })
+            );
+            prop_assert!(buf[UPDATE_STATUS_REPLY_LEN..].iter().all(|&b| b == 0xa5));
         }
     }
 

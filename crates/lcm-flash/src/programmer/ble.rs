@@ -2,9 +2,11 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use hk32f030m::PAGE_SIZE;
+/// Rev 3 bridge OTA state decoded from `CMD_UPDATE_STATUS`.
+pub use lcm_protocol::bridge::OtaState as BridgeOtaState;
 use lcm_protocol::bridge::{
     CMD_UPDATE_ARM, CMD_UPDATE_BEGIN, CMD_UPDATE_ENTER_OTA, CMD_UPDATE_PAGE, CMD_UPDATE_RESET,
-    CMD_UPDATE_STATUS, UPDATE_STATUS_REPLY_LEN,
+    CMD_UPDATE_STATUS, UpdateStatus, UpdateStatusError,
 };
 use lcm_protocol::update::ImageVersion;
 use lcm_protocol::update::{self, APP_SLOT_SIZE};
@@ -13,7 +15,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use vesc_protocol::{LeWriter, wire_enum};
+use vesc_protocol::LeWriter;
 use vescpkg_client::{
     AppDataExchangeError, AppDataReply, DeviceTarget, VescSession, open_vesc_session,
 };
@@ -28,24 +30,6 @@ const OTA_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const _: () = assert!(APP_SLOT_SIZE.is_multiple_of(PAGE_SIZE));
 const _: () = assert!(APP_SLOT_SIZE / PAGE_SIZE == 112);
 const _: () = assert!(update::APP_PAGES_U8 == 112);
-
-wire_enum! {
-    /// Rev 3 bridge OTA state decoded from `CMD_UPDATE_STATUS`.
-    pub enum BridgeOtaState {
-        /// No app image is buffered.
-        Idle = 0,
-        /// Bridge is receiving app pages.
-        Loading = 1,
-        /// Image is verified and waiting for loader requests.
-        Armed = 2,
-        /// Loader requests are being served.
-        Sending = 3,
-        /// Loader confirmed the installed application.
-        Done = 4,
-        /// Loader rejected the image or request.
-        Error = 5,
-    }
-}
 
 /// Parsed 12-byte Rev 3 bridge status reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,30 +49,20 @@ pub struct BridgeStatus {
 impl BridgeStatus {
     /// Decode the complete `CMD_UPDATE_STATUS` reply.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        ensure!(
-            bytes.len() == UPDATE_STATUS_REPLY_LEN && bytes[0] == CMD_UPDATE_STATUS,
-            "unexpected CMD_UPDATE_STATUS reply: {bytes:02x?}"
-        );
-        let [
-            _opcode,
-            state_byte,
+        let UpdateStatus {
+            state,
             pages_sent,
             req_page,
-            req_v0,
-            req_v1,
-            req_v2,
-            req_v3,
-            confirm_v0,
-            confirm_v1,
-            confirm_v2,
-            confirm_v3,
-        ]: [u8; UPDATE_STATUS_REPLY_LEN] = bytes
-            .try_into()
-            .context("validated status reply has unexpected length")?;
-        let state = BridgeOtaState::from_wire_id(state_byte)
-            .ok_or_else(|| anyhow::anyhow!("unknown bridge update state {state_byte}"))?;
-        let req_version = u32::from_le_bytes([req_v0, req_v1, req_v2, req_v3]);
-        let confirm_version = u32::from_le_bytes([confirm_v0, confirm_v1, confirm_v2, confirm_v3]);
+            req_version,
+            confirm_version,
+        } = UpdateStatus::decode(bytes).map_err(|err| match err {
+            UpdateStatusError::WrongLength(_) | UpdateStatusError::WrongCommand(_) => {
+                anyhow::anyhow!("unexpected CMD_UPDATE_STATUS reply: {bytes:02x?}")
+            }
+            UpdateStatusError::UnknownState(state) => {
+                anyhow::anyhow!("unknown bridge update state {state}")
+            }
+        })?;
         Ok(Self {
             state,
             pages_sent,
