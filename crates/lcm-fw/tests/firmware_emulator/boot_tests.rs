@@ -142,7 +142,7 @@ fn unicorn_bootloader_watchdog_crash_recovers_and_allows_downgrade() {
     assert_eq!(res2.erase_count, usize::from(BODY_PAGES) + 2);
     assert_eq!(
         res2.halfword_writes,
-        (usize::from(BODY_PAGES) + 2) * HALFWORDS_PER_PAGE
+        (usize::from(BODY_PAGES) + 1) * HALFWORDS_PER_PAGE
     );
     assert_eq!(res2.confirms, vec![2, 2, 2]);
     assert_eq!(
@@ -263,17 +263,11 @@ fn unicorn_bootloader_interrupted_update_every_erase_program_and_manifest_bounda
     let commit_replace = usize::from(BODY_PAGES) + 1; // Manifest follows the body.
 
     // Collect every Unicorn power-cut boundary:
-    // - Manifest invalidation page erase + mid-program halfword 16 (replace 0)
+    // - Manifest invalidation (erase only)
     // - Erase each body page
     // - Representative body page mid-program halfwords
-    // - Manifest commit page erase + halfword 10 (after manifest fields) + halfword 62 & 63 (before trailing CRC-16 at offset 126)
-    let mut cuts = vec![
-        FlashCut::Erase { replace: 0 },
-        FlashCut::Program {
-            replace: 0,
-            halfwords: 16,
-        },
-    ];
+    // - Manifest commit page erase and cuts after halfwords 12, 62 and 63 (before the final CRC).
+    let mut cuts = vec![FlashCut::Erase { replace: 0 }];
     for page in 0..usize::from(BODY_PAGES) {
         cuts.push(FlashCut::Erase { replace: page + 1 });
     }
@@ -363,7 +357,7 @@ fn unicorn_bootloader_interrupted_update_every_erase_program_and_manifest_bounda
             assert_eq!(
                 &res.flash[manifest_off + PAGE_SIZE - 2..manifest_off + PAGE_SIZE],
                 &[0xff, 0xff],
-                "trailing CRC-16 must remain erased at halfword 10 cut"
+                "trailing CRC-16 must remain erased at halfword 12 cut"
             );
         } else if cut
             == (FlashCut::Program {
@@ -592,6 +586,23 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
     let erased_slot_a = build_flash_image(&bins.shim, &[0xff; BL_SIZE], &updater_slot);
     let clean = run_unicorn(&erased_slot_a, updater_cfg(None));
     assert_eq!(clean.stop_reason, Some(StopReason::SysResetReq));
+    println!(
+        "[slot A install] erases={}, halfwords={}, stack={} B",
+        clean.erase_count,
+        clean.halfword_writes,
+        clean.bootloader_stack_bytes.max(clean.app_stack_bytes)
+    );
+
+    // A failed header readback must leave the recovery image available for retry.
+    let mut stuck = updater_cfg(None);
+    stuck.incomplete_erase_page = Some(u8::try_from(SHIM_SIZE / PAGE_SIZE).unwrap());
+    let failed = run_unicorn(&erased_slot_a, stuck);
+    assert_eq!(failed.stop_reason, Some(StopReason::PowerOff));
+    assert_eq!(failed.erase_count, 3);
+    assert_eq!(failed.halfword_writes, 0);
+    assert!(!failed.flash_unlocked);
+    assert_eq!(&failed.flash[BOOTLOADER_SIZE..], &updater_slot);
+
     assert_eq!(&clean.flash[..bins.shim.len()], bins.shim.as_slice());
     assert_eq!(
         &clean.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
@@ -632,23 +643,23 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
     assert_app_running_cleanly(&booted);
     assert_eq!(booted.confirms, vec![1, 1, 1]);
 
-    // Case 2: Exhaustive power cuts during EVERY single page replace (header invalidate,
-    // all 15 body pages, header commit, and cleanup erases) starting from erased Slot A.
+    // Invalidate first, then program changed body pages and the header.
+    // Both cleanup operations are erase-only.
     let total_replaces = clean.erase_count;
     assert!(
         total_replaces >= 16,
         "expected full Slot A + cleanup writes (got {total_replaces})"
     );
 
+    let programmed = 1..total_replaces - 2;
+    assert_eq!(clean.halfword_writes, programmed.len() * HALFWORDS_PER_PAGE);
     let mut cut_count = 0usize;
     for replace in 0..total_replaces {
-        for cut in [
-            FlashCut::Erase { replace },
-            FlashCut::Program {
-                replace,
-                halfwords: 16,
-            },
-        ] {
+        let mid_program = programmed.contains(&replace).then_some(FlashCut::Program {
+            replace,
+            halfwords: 16,
+        });
+        for cut in std::iter::once(FlashCut::Erase { replace }).chain(mid_program) {
             let torn = run_unicorn(&erased_slot_a, updater_cfg(Some(cut)));
             assert!(torn.cut_hit, "cut not reached: {cut:?}");
             assert_eq!(torn.stop_reason, Some(StopReason::PowerCut));
@@ -719,6 +730,7 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
     let older_flash = build_flash_image(&bins.shim, &older_bl, &updater_slot);
     let upgraded = run_unicorn(&older_flash, updater_cfg(None));
     assert_eq!(upgraded.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(upgraded.halfword_writes, HALFWORDS_PER_PAGE);
     assert_eq!(
         upgraded.erase_count, 4,
         "only the differing header and the two cleanup pages should be erased"
@@ -762,7 +774,7 @@ fn unicorn_shim_zero_brick_power_cut_matrix() {
     );
 
     println!(
-        "[unicorn_shim_zero_brick] verified {cut_count} power cuts across {total_replaces} flash replaces + warm-reset IWDG + locked-GPIO BL handoff — ZERO brick window!"
+        "[unicorn_shim_zero_brick] verified {cut_count} simulated cuts across {total_replaces} erases, warm-reset watchdog and locked-GPIO handoff"
     );
 }
 
@@ -820,6 +832,7 @@ fn unicorn_protected_bootloader_update_safety() {
         cfg.writable_flash_range = BL_BASE as u64..ROM + FLASH_SIZE as u64;
         let retired = run_unicorn(&flash, cfg);
         assert_eq!(retired.stop_reason, Some(StopReason::SysResetReq));
+        assert_eq!(retired.halfword_writes, 0);
         assert_eq!(
             retired.erase_count, 1,
             "only manifest cleanup, WRPR={wrpr:#x}"
@@ -880,6 +893,7 @@ fn slot_b_manifest_erase_failure_retires_updater_only_when_slot_a_is_current() {
     let reset = run_unicorn(&current, config());
     assert_eq!(reset.stop_reason, Some(StopReason::SysResetReq));
     assert_eq!(reset.erase_count, 2);
+    assert_eq!(reset.halfword_writes, 0);
     assert_eq!(&reset.flash[..BOOTLOADER_SIZE], &current[..BOOTLOADER_SIZE]);
     assert_eq!(
         &reset.flash[BOOTLOADER_SIZE..BOOTLOADER_SIZE + PAGE_SIZE],
@@ -924,6 +938,10 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
     };
     let migrated = run_unicorn(&flash, cfg);
     assert_eq!(migrated.stop_reason, Some(StopReason::SysResetReq));
+    assert_eq!(
+        migrated.halfword_writes,
+        (migrated.erase_count - 1) * HALFWORDS_PER_PAGE
+    );
     assert_eq!(&migrated.flash[..bins.shim.len()], bins.shim.as_slice());
     assert_eq!(
         &migrated.flash[SHIM_SIZE..SHIM_SIZE + bins.bootloader.len()],
@@ -946,8 +964,12 @@ fn unicorn_legacy_shim_migrator_end_to_end() {
     assert_app_running_cleanly(&booted);
     assert_eq!(booted.confirms, vec![1, 1, 1]);
     println!(
-        "[unicorn_legacy_shim_migrator] migrated 16 pages ({} erases, {} halfwords), erased page 127, rebooted into lcm-shim -> FWBL -> PVAPP004 app!",
-        migrated.erase_count, migrated.halfword_writes
+        "[migration] migrated 16 pages, retired page 127 and booted the app, erases={}, halfwords={}, stack={} B",
+        migrated.erase_count,
+        migrated.halfword_writes,
+        migrated
+            .bootloader_stack_bytes
+            .max(migrated.app_stack_bytes)
     );
 }
 
@@ -1209,28 +1231,54 @@ fn bootloader_rejects_each_corrupted_response_header_version_terminator_and_crc(
 }
 
 #[test]
-fn bootloader_work_buffer_invalidation_is_ff_with_dirty_sram() {
+fn bootloader_invalidates_manifest_without_programming_even_with_dirty_sram() {
     let bins = build_firmware();
     let image = package_app(ImageVersion::try_new(7).unwrap(), &bins.app).expect("package app");
-    let flash = build_flash_image(&bins.shim, &bins.bootloader, &[0xff; APP_SLOT_SIZE]);
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
     let mut cfg = EmuConfig::cold_boot();
     cfg.reset_csr = rcc::CSR_SFTRSTF;
     cfg.hold_ms = 0;
     cfg.allow_flash_writes = true;
     cfg.sender_image = Some(image);
     cfg.sram_fill = 0xa5;
-    cfg.cut = Some(FlashCut::Program {
-        replace: 0,
-        halfwords: 1,
-    });
+    // Cut on the first body erase, after invalidation and its readback.
+    cfg.cut = Some(FlashCut::Erase { replace: 1 });
     let res = run_unicorn(&flash, cfg);
     assert_eq!(res.stop_reason, Some(StopReason::PowerCut));
     assert!(res.cut_hit);
+    assert_eq!(res.halfword_writes, 0);
     assert_eq!(
-        &res.flash[BOOTLOADER_SIZE + APP_BODY_SIZE..BOOTLOADER_SIZE + APP_BODY_SIZE + 2],
-        &[0xff, 0xff],
-        "the first invalidation halfword must come from the all-0xff work page despite dirty SRAM"
+        &res.flash[BOOTLOADER_SIZE + APP_BODY_SIZE..],
+        &[0xff; PAGE_SIZE]
     );
+}
+
+#[test]
+fn incomplete_manifest_erase_stops_before_the_first_body_page() {
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(7).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
+    let result = run_unicorn(
+        &flash,
+        EmuConfig {
+            reset_csr: rcc::CSR_SFTRSTF,
+            hold_ms: 0,
+            allow_flash_writes: true,
+            sender_image: Some(image),
+            incomplete_erase_page: Some(u8::try_from(FLASH_SIZE / PAGE_SIZE - 1).unwrap()),
+            ..EmuConfig::cold_boot()
+        },
+    );
+    assert_eq!(result.stop_reason, Some(StopReason::PowerOff));
+    assert_eq!(result.erase_count, 1);
+    assert_eq!(result.halfword_writes, 0);
+    assert_eq!(result.recovery_requests, 1);
+    assert!(!result.flash_unlocked);
+    assert!(!result.app_entered);
+    assert!(result.confirms.is_empty());
+    let manifest = FLASH_SIZE - PAGE_SIZE;
+    assert_eq!(result.flash[..manifest], flash[..manifest]);
+    assert_eq!(result.flash.last(), Some(&0xfe));
 }
 
 #[test]
