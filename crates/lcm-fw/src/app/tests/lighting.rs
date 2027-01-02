@@ -52,7 +52,7 @@ fn handtest_frame(pads: FootpadState) -> [u8; 24] {
 #[test]
 fn lock_indicator_beats_footpads_and_status_leds_off() {
     let mut prefs = Preferences::defaults();
-    prefs.set_flag(Preferences::FLAG_STATUS_LEDS, false);
+    prefs.apply_status_leds_enabled(false);
     let mut telemetry = safe_telemetry();
     telemetry.source = Source::Refloat {
         state: lcm_core::RefloatState::Disabled,
@@ -219,7 +219,7 @@ fn fault_handtest_and_menu_overlay_precedence_is_preserved() {
 #[test]
 fn status_leds_off_is_dark_but_footpads_still_render() {
     let mut prefs = Preferences::defaults();
-    prefs.set_flag(Preferences::FLAG_STATUS_LEDS, false);
+    prefs.apply_status_leds_enabled(false);
     let mut telemetry = safe_telemetry();
 
     assert_eq!(
@@ -257,7 +257,7 @@ fn status_leds_off_is_dark_but_footpads_still_render() {
 #[test]
 fn overlay_does_not_stop_the_hidden_animation_from_advancing() {
     let mut prefs = Preferences::defaults();
-    prefs.set_animation(AnimSlot::Ride, Effect::Rainbow);
+    prefs.apply_animation(AnimSlot::Ride, Effect::Rainbow);
     let mut telemetry = safe_telemetry();
     telemetry.fault = Some(NonZeroU8::new(2).unwrap());
     let mut lighting = super::super::lighting::Lighting::new();
@@ -340,9 +340,7 @@ fn preview_and_output_paths_drive_buzzer_led_and_refloat_charging_display() {
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
-    app.store
-        .prefs
-        .set_flag(Preferences::FLAG_STATUS_LEDS, true);
+    app.store.prefs.apply_status_leds_enabled(true);
     app.buzzer.step_10ms(BuzzerInput {
         duty_alert_pct: app.store.prefs.duty_alert_pct,
         trigger: Some(ToneId::MuteOn),
@@ -498,10 +496,10 @@ fn status_bar_preserves_battery_footpads_and_high_duty_over_decorative_effects()
     // Active footpads must win over a decorative Idle/Ride animation (Rainbow).
     app.store
         .prefs
-        .set_animation(AnimSlot::Idle, Effect::Rainbow);
+        .apply_animation(AnimSlot::Idle, Effect::Rainbow);
     app.store
         .prefs
-        .set_animation(AnimSlot::Ride, Effect::Rainbow);
+        .apply_animation(AnimSlot::Ride, Effect::Rainbow);
     let mut with_pad = safe_telemetry();
     with_pad.pads = FootpadState::Left;
     let mut expected_pad = [[0; 3]; BAR_PIXELS];
@@ -626,10 +624,10 @@ fn battery_slot_updates_soc_without_clobbering_refloat_telemetry_across_tick_wra
     let mut app = App::new(&mut p);
     app.store
         .prefs
-        .set_animation(AnimSlot::Ride, Effect::Battery);
+        .apply_animation(AnimSlot::Ride, Effect::Battery);
     app.store
         .prefs
-        .set_animation(AnimSlot::Idle, Effect::Battery);
+        .apply_animation(AnimSlot::Idle, Effect::Battery);
     app.tick = 254;
     let mut rx = [0; lcm_core::MAX_FRAME];
     // Tick 255: Refloat telemetry; tick 0: IMU; ticks 1..=7: telemetry; tick 8 (`8 & 8 != 0`): cmd 51 updates SoC to 42%.
@@ -855,7 +853,7 @@ proptest! {
         let lifted_flags = LightingFlags::from_orientation(imu.orientation());
         for (has_tel, pads, flywheel, hl_on, lifted, safe, preview, mode) in steps {
             let mut prefs = prefs_base;
-            prefs.set_flag(Preferences::FLAG_HEADLIGHTS, hl_on);
+            prefs.apply_headlights_enabled(hl_on);
             let mut t = safe_telemetry();
             t.pads = pads;
             if flywheel {
@@ -915,7 +913,7 @@ proptest! {
 fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
     let mut prefs = Preferences::defaults();
     prefs.status_brightness = Percent::MAX;
-    prefs.set_animation(AnimSlot::Ride, Effect::Weld);
+    prefs.apply_animation(AnimSlot::Ride, Effect::Weld);
 
     let mut lighting = super::super::lighting::Lighting::new();
     let mut p = Mock::default();
@@ -1087,7 +1085,7 @@ fn charging_at_zero_soc_keeps_one_red_pixel_on_the_production_renderer() {
         let mut lighting = super::super::lighting::Lighting::new();
         let mut prefs = Preferences::defaults();
         prefs.status_brightness = Percent::try_new(brightness).unwrap();
-        prefs.set_animation(AnimSlot::Idle, Effect::Off);
+        prefs.apply_animation(AnimSlot::Idle, Effect::Off);
         let mut p = Mock::default();
         let parked = safe_telemetry();
         lighting.observe_sample(&parked, None);

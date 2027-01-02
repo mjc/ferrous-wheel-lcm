@@ -4,9 +4,9 @@ fn boot_test_prefs(boot: Effect, idle: Effect, ride: Effect) -> Preferences {
     let mut prefs = Preferences::defaults();
     prefs.status_brightness = Percent::MAX;
     prefs.personal_color_hue = 0;
-    prefs.set_animation(AnimSlot::Boot, boot);
-    prefs.set_animation(AnimSlot::Idle, idle);
-    prefs.set_animation(AnimSlot::Ride, ride);
+    prefs.apply_animation(AnimSlot::Boot, boot);
+    prefs.apply_animation(AnimSlot::Idle, idle);
+    prefs.apply_animation(AnimSlot::Ride, ride);
     prefs
 }
 
@@ -204,7 +204,7 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
         happ.store.prefs.personal_color_hue = 96;
         happ.store
             .prefs
-            .set_flag(Preferences::FLAG_STATUS_LEDS, status_leds_enabled);
+            .apply_status_leds_enabled(status_leds_enabled);
         if low_soc {
             happ.lighting.observe_battery(Percent::try_new(3).unwrap());
         }
@@ -222,9 +222,7 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
             assert_eq!(&hp.pixels[3..], &[[0; 3]; BAR_PIXELS - 3]);
         }
 
-        happ.store
-            .prefs
-            .set_flag(Preferences::FLAG_STATUS_LEDS, true);
+        happ.store.prefs.apply_status_leds_enabled(true);
         if low_soc {
             happ.lighting.observe_battery(Percent::try_new(80).unwrap());
         }
@@ -418,7 +416,7 @@ proptest! {
         let mut app = App::new(&mut p);
         app.store.prefs = boot_test_prefs(Effect::Solid, Effect::Off, Effect::Off);
         app.store.prefs.personal_color_hue = 96;
-        app.store.prefs.set_flag(Preferences::FLAG_STATUS_LEDS, status_leds_on);
+        app.store.prefs.apply_status_leds_enabled(status_leds_on);
         if low_soc {
             app.lighting.observe_battery(Percent::try_new(3).unwrap());
         }
@@ -433,7 +431,7 @@ proptest! {
             }
         }
 
-        app.store.prefs.set_flag(Preferences::FLAG_STATUS_LEDS, true);
+        app.store.prefs.apply_status_leds_enabled(true);
         if low_soc {
             app.lighting.observe_battery(Percent::try_new(80).unwrap());
         }
@@ -836,7 +834,9 @@ mod pixel_stream {
         let mut app = App::new(&mut p);
         app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
         app.store.prefs.apply_idle_timeout(true);
-        app.store.prefs.set_animation(AnimSlot::Doze, Effect::Solid);
+        app.store
+            .prefs
+            .apply_animation(AnimSlot::Doze, Effect::Solid);
         // Let the boot button debounce before advancing the parked timer.
         render(&mut app, &mut p, 10);
         for _ in 0..crate::power::IDLE_DOZING_AT {

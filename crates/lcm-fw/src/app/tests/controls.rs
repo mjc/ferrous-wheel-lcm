@@ -891,9 +891,7 @@ fn self_calibrating_pd2_charge_sense_transitions_to_full_and_survives_factory_re
     assert!(app.lighting.battery_soc().is_full());
 
     // Resetting preferences preserves the latched hardware capability flag.
-    app.store
-        .prefs
-        .reset_to_defaults(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE);
+    app.store.prefs.reset_user_defaults();
     assert!(app.store.prefs.active_low_charge_sense());
 
     // Dropping PD2 < 2.5 V now enters Charging and reaches Full after 2,000 ms dwell.
@@ -1068,9 +1066,7 @@ fn adc_channel_timeouts_preserve_last_valid_footpads_and_pd2_state() {
     let mut rx = [0; lcm_core::MAX_FRAME];
 
     // Persisted active-low charge sense must NOT enter Charging if PD2 timed out at boot.
-    app.store
-        .prefs
-        .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+    app.store.prefs.latch_active_low_charge_sense();
     app.observe_adc_sample(Some(FootpadState::None), None);
     for _ in 0..25 {
         assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);

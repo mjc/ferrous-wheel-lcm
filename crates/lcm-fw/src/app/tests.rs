@@ -8,7 +8,7 @@ use crate::menu::SettingSlot;
 use crate::tests::strategies::{arb_brightness, arb_footpad, arb_refloat_state};
 use core::num::NonZeroU8;
 use lcm_core::anim::{Animator, BAR_PIXELS, Effect};
-use lcm_core::prefs::{AnimSlot, PREFS_BYTES};
+use lcm_core::prefs::{AnimSlot, PREFS_BYTES, Preferences};
 use lcm_core::{Display, FootpadState, LcmBrightness, Percent, Source, Telemetry};
 use proptest::prelude::*;
 use refloat_protocol::{
@@ -294,16 +294,25 @@ fn arb_prefs() -> impl Strategy<Value = Preferences> {
         prop::array::uniform5(arb_effect()),
     )
         .prop_map(
-            |(flags, preset, hl_pct, st_pct, hue, duty_alert_pct, animations)| Preferences {
-                flags,
-                headlight_preset: preset,
-                headlight_brightness: Percent::try_new(hl_pct).unwrap(),
-                status_brightness: Percent::try_new(st_pct).unwrap(),
-                personal_color_hue: hue,
-                duty_alert_pct,
-                animations,
+            |(flags, preset, hl_pct, st_pct, hue, duty_alert_pct, animations)| {
+                let mut prefs = Preferences::blank();
+                prefs.headlight_preset = preset;
+                prefs.headlight_brightness = Percent::try_new(hl_pct).unwrap();
+                prefs.status_brightness = Percent::try_new(st_pct).unwrap();
+                prefs.personal_color_hue = hue;
+                prefs.duty_alert_pct = duty_alert_pct;
+                prefs.animations = animations;
+                with_eeprom_flags(prefs, flags)
             },
         )
+}
+
+fn with_eeprom_flags(prefs: Preferences, flags: u8) -> Preferences {
+    let mut raw = prefs.encode();
+    raw[3] = flags;
+    let crc = vesc_protocol::crc16(&raw[..14]).to_be_bytes();
+    raw[14..].copy_from_slice(&crc);
+    Preferences::decode(&raw).unwrap()
 }
 
 #[test]

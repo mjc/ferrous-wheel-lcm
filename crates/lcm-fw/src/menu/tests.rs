@@ -55,7 +55,7 @@ fn brightness_slot_changes_the_saved_preset_and_stops_at_both_ends() {
 #[test]
 fn duty_alarm_slot_enables_alerts_and_clamps_threshold() {
     let mut prefs = Preferences::defaults();
-    prefs.set_flag(Preferences::FLAG_DUTY_ALERTS, false);
+    prefs.apply_duty_alerts_enabled(false);
     let mut editor = SlotEditor::new();
     editor.open(SettingSlot::DutyAlarm, FootpadState::None);
 

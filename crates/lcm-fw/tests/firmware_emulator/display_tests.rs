@@ -13,11 +13,9 @@ fn every_effect_drives_the_bar_and_fits_the_stack() {
     let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
     for id in 0..Effect::COUNT {
         let effect = Effect::from_wire_id(id).unwrap();
-        let prefs = Preferences {
-            animations: [effect; 5],
-            personal_color_hue: 87,
-            ..Preferences::defaults()
-        };
+        let mut prefs = Preferences::defaults();
+        prefs.animations = [effect; 5];
+        prefs.personal_color_hue = 87;
         let mut cfg = EmuConfig {
             decivolts: 800,
             ..EmuConfig::adv2_cold_boot()
@@ -64,13 +62,11 @@ fn menu_walk_drives_the_bar_and_fits_the_stack() {
     let bins = build_firmware();
     let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
     let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
-    let mut prefs = Preferences {
-        headlight_preset: HeadlightPreset::Medium,
-        personal_color_hue: 73,
-        animations: [Effect::Solid; 5],
-        ..Preferences::defaults()
-    };
-    prefs.set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+    let mut prefs = Preferences::defaults();
+    prefs.headlight_preset = HeadlightPreset::Medium;
+    prefs.personal_color_hue = 73;
+    prefs.animations = [Effect::Solid; 5];
+    prefs.latch_active_low_charge_sense();
     let mut cfg = EmuConfig {
         decivolts: 800,
         // Three clicks open settings, then mix rapid clicks and pauses.
@@ -410,11 +406,9 @@ fn pixel_stream_30() {
     .unwrap();
     let image = package_app(ImageVersion::try_new(1).unwrap(), &app).unwrap();
     let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
-    let prefs = Preferences {
-        status_brightness: lcm_core::Percent::MAX,
-        animations: [Effect::Solid; 5],
-        ..Preferences::defaults()
-    };
+    let mut prefs = Preferences::defaults();
+    prefs.status_brightness = lcm_core::Percent::MAX;
+    prefs.animations = [Effect::Solid; 5];
     // Lose the last additional read before a primary poll in one run.
     for (delay, drop_third) in [(6, false), (10, false), (15, false), (6, true)] {
         let mut cfg = EmuConfig {

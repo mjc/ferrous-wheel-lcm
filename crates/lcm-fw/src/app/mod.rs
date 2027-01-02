@@ -18,7 +18,7 @@ use hk32f030m::EepromRegion;
 use lcm_core::{
     FootpadState, Headlight, Motion, Percent, UniversalRequest,
     VALUES_SETUP_SELECTIVE_REQUEST_FRAME, imu::COMM_GET_IMU_DATA_FRAME,
-    is_external_shutdown_payload, prefs::Preferences,
+    is_external_shutdown_payload,
 };
 use lcm_protocol::{
     settings::{self, DecodedSettingsRequest},
@@ -406,10 +406,7 @@ impl App {
         }
         if let Some(high) = pd2_high {
             self.adc_pd2 = if high { Pd2State::High } else { Pd2State::Low };
-            if high && !self.store.prefs.active_low_charge_sense() {
-                self.store
-                    .prefs
-                    .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+            if high && self.store.prefs.latch_active_low_charge_sense() {
                 self.store.mark_dirty();
             }
         }

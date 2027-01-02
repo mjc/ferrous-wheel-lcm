@@ -10,12 +10,135 @@ use crate::anim::Effect;
 pub const PREFS_BYTES: usize = 16;
 const MAGIC: [u8; 2] = *b"LP";
 const VERSION: u8 = 2;
-const DEFAULT_FLAGS: u8 = Preferences::FLAG_BEEP
-    | Preferences::FLAG_HEADLIGHTS
-    | Preferences::FLAG_STATUS_LEDS
-    | Preferences::FLAG_DUTY_ALERTS
-    | Preferences::FLAG_IDLE_TIMEOUT;
-const RESERVED_FLAGS_MASK: u8 = !(DEFAULT_FLAGS | Preferences::FLAG_ACTIVE_LOW_CHG_SENSE);
+
+/// EEPROM preference bits for user settings and the latched charge-sense capability.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreferenceFlags(u8);
+
+impl PreferenceFlags {
+    const ACTIVE_LOW_CHARGE_SENSE: u8 = 1 << 5;
+    const RESERVED: u8 = !(settings::PREF_FLAGS_MASK | Self::ACTIVE_LOW_CHARGE_SENSE);
+    const DEFAULT: Self = Self(settings::PREF_FLAGS_MASK);
+
+    /// Decode the EEPROM flags byte, rejecting any reserved bits.
+    #[must_use]
+    pub const fn try_from_eeprom(raw: u8) -> Option<Self> {
+        if raw & Self::RESERVED == 0 {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Return only the five preference bits visible to remote settings clients.
+    #[inline(always)]
+    #[must_use]
+    pub const fn settings_bits(self) -> u8 {
+        self.0 & settings::PREF_FLAGS_MASK
+    }
+
+    /// Return whether audible buzzer feedback is enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn enable_beep(self) -> bool {
+        self.0 & settings::PREF_BEEP != 0
+    }
+
+    /// Return whether headlight output is enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn enable_headlights(self) -> bool {
+        self.0 & settings::PREF_HEADLIGHTS != 0
+    }
+
+    /// Return whether status LEDs are enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn enable_status_leds(self) -> bool {
+        self.0 & settings::PREF_STATUS_LEDS != 0
+    }
+
+    /// Return whether high-duty alerts are enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn enable_duty_alerts(self) -> bool {
+        self.0 & settings::PREF_DUTY_ALERTS != 0
+    }
+
+    /// Return whether idle auto-shutdown timeout is enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn idle_timeout_enabled(self) -> bool {
+        self.0 & settings::PREF_IDLE_TIMEOUT != 0
+    }
+
+    /// Return whether active-low `PD2` (`CHG_IN`) charge sense is latched.
+    #[inline(always)]
+    #[must_use]
+    pub const fn active_low_charge_sense(self) -> bool {
+        self.0 & Self::ACTIVE_LOW_CHARGE_SENSE != 0
+    }
+
+    #[inline(always)]
+    fn set_bits(&mut self, mask: u8, enabled: bool) -> bool {
+        let next = if enabled {
+            self.0 | mask
+        } else {
+            self.0 & !mask
+        };
+        let changed = self.0 != next;
+        self.0 = next;
+        changed
+    }
+
+    /// Update audible feedback and report whether the flags changed.
+    #[inline(always)]
+    pub fn set_sound_enabled(&mut self, enabled: bool) -> bool {
+        self.set_bits(settings::PREF_BEEP, enabled)
+    }
+
+    /// Update headlight output and report whether the flags changed.
+    #[inline(always)]
+    pub fn set_headlights_enabled(&mut self, enabled: bool) -> bool {
+        self.set_bits(settings::PREF_HEADLIGHTS, enabled)
+    }
+
+    /// Update status LEDs and report whether the flags changed.
+    #[inline(always)]
+    pub fn set_status_leds_enabled(&mut self, enabled: bool) -> bool {
+        self.set_bits(settings::PREF_STATUS_LEDS, enabled)
+    }
+
+    /// Update high-duty alerts and report whether the flags changed.
+    #[inline(always)]
+    pub fn set_duty_alerts_enabled(&mut self, enabled: bool) -> bool {
+        self.set_bits(settings::PREF_DUTY_ALERTS, enabled)
+    }
+
+    /// Update idle auto-shutdown and report whether the flags changed.
+    #[inline(always)]
+    pub fn set_idle_timeout_enabled(&mut self, enabled: bool) -> bool {
+        self.set_bits(settings::PREF_IDLE_TIMEOUT, enabled)
+    }
+
+    /// Update both headlight output and status LEDs and report whether the flags changed.
+    #[inline(always)]
+    pub fn set_lights_enabled(&mut self, enabled: bool) -> bool {
+        self.set_bits(
+            settings::PREF_HEADLIGHTS | settings::PREF_STATUS_LEDS,
+            enabled,
+        )
+    }
+
+    /// Latch the active-low charge-sense capability and report whether it changed.
+    #[inline(always)]
+    pub fn latch_active_low_charge_sense(&mut self) -> bool {
+        self.set_bits(Self::ACTIVE_LOW_CHARGE_SENSE, true)
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<PreferenceFlags>() == 1);
 
 wire_enum! {
     /// Headlight brightness presets in EEPROM order.
@@ -141,13 +264,12 @@ wire_enum! {
 /// Persistent lighting, alert, and animation preferences.
 ///
 /// Stored wire-natively (`#[repr(C)]`, 11 bytes matching EEPROM bytes `3..14`)
-/// with all six boolean toggles packed into [`Self::flags`] so EEPROM encode/decode
-/// avoids bit-packing/unpacking shifts and stack spills on Cortex-M0.
+/// with all six flags packed into a single byte so EEPROM encode/decode avoids
+/// bit-packing/unpacking shifts and stack spills on Cortex-M0.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preferences {
-    /// Packed option flags matching wire byte 3 (`FLAG_*`).
-    pub flags: u8,
+    flags: PreferenceFlags,
     /// Headlight preset, from 0 through 3.
     pub headlight_preset: HeadlightPreset,
     /// Manual headlight brightness, from 0 through 100.
@@ -169,19 +291,6 @@ const _: () = {
 };
 
 impl Preferences {
-    /// Enable audible feedback (bit 0).
-    pub const FLAG_BEEP: u8 = settings::PREF_BEEP;
-    /// Enable headlight output (bit 1).
-    pub const FLAG_HEADLIGHTS: u8 = settings::PREF_HEADLIGHTS;
-    /// Enable status LEDs (bit 2).
-    pub const FLAG_STATUS_LEDS: u8 = settings::PREF_STATUS_LEDS;
-    /// Enable high duty alerts (bit 3).
-    pub const FLAG_DUTY_ALERTS: u8 = settings::PREF_DUTY_ALERTS;
-    /// Enable idle timeout behavior (bit 4).
-    pub const FLAG_IDLE_TIMEOUT: u8 = settings::PREF_IDLE_TIMEOUT;
-    /// Latched hardware capability: `PD2` (`CHG_IN`) has an active-low pull-up (bit 5).
-    pub const FLAG_ACTIVE_LOW_CHG_SENSE: u8 = 1 << 5;
-
     /// Sensible enabled defaults for a community light module.
     #[must_use]
     pub const fn defaults() -> Self {
@@ -191,7 +300,7 @@ impl Preferences {
         )]
         let status_brightness = Percent::try_new(20).unwrap();
         Self {
-            flags: DEFAULT_FLAGS,
+            flags: PreferenceFlags::DEFAULT,
             headlight_preset: HeadlightPreset::Full,
             headlight_brightness: Percent::MAX,
             status_brightness,
@@ -217,7 +326,7 @@ impl Preferences {
         )]
         let zero = Percent::try_new(0).unwrap();
         Self {
-            flags: 0,
+            flags: PreferenceFlags(0),
             headlight_preset: HeadlightPreset::Full,
             headlight_brightness: zero,
             status_brightness: zero,
@@ -227,73 +336,70 @@ impl Preferences {
         }
     }
 
-    /// Reset all preference fields to [`Self::defaults`] in place, preserving
-    /// any latched hardware capability bits (`FLAG_ACTIVE_LOW_CHG_SENSE`).
-    pub fn reset_to_defaults(&mut self, preserve_mask: u8) {
-        let kept = self.flags & preserve_mask;
-        *self = Self {
-            flags: DEFAULT_FLAGS | kept,
-            ..Self::defaults()
-        };
+    /// Restore user defaults, keeping the latched hardware capability, and report any change.
+    pub fn reset_user_defaults(&mut self) -> bool {
+        let mut next = Self::defaults();
+        if self.active_low_charge_sense() {
+            next.latch_active_low_charge_sense();
+        }
+        let changed = *self != next;
+        *self = next;
+        changed
     }
 
-    /// Return whether a `FLAG_*` bit is enabled.
+    /// Return only the five preference bits visible to remote settings clients.
     #[inline(always)]
     #[must_use]
-    pub const fn flag(&self, bit: u8) -> bool {
-        self.flags & bit != 0
-    }
-
-    /// Set or clear a `FLAG_*` bit.
-    #[inline(always)]
-    pub fn set_flag(&mut self, bit: u8, on: bool) {
-        if on {
-            self.flags |= bit;
-        } else {
-            self.flags &= !bit;
-        }
+    pub const fn settings_bits(&self) -> u8 {
+        self.flags.settings_bits()
     }
 
     /// Return whether audible buzzer feedback is enabled.
     #[inline(always)]
     #[must_use]
     pub const fn enable_beep(&self) -> bool {
-        self.flag(Self::FLAG_BEEP)
+        self.flags.enable_beep()
     }
 
     /// Return whether headlight output is enabled.
     #[inline(always)]
     #[must_use]
     pub const fn enable_headlights(&self) -> bool {
-        self.flag(Self::FLAG_HEADLIGHTS)
+        self.flags.enable_headlights()
     }
 
     /// Return whether status LEDs are enabled.
     #[inline(always)]
     #[must_use]
     pub const fn enable_status_leds(&self) -> bool {
-        self.flag(Self::FLAG_STATUS_LEDS)
+        self.flags.enable_status_leds()
     }
 
     /// Return whether high-duty alerts are enabled.
     #[inline(always)]
     #[must_use]
     pub const fn enable_duty_alerts(&self) -> bool {
-        self.flag(Self::FLAG_DUTY_ALERTS)
+        self.flags.enable_duty_alerts()
     }
 
     /// Return whether idle auto-shutdown timeout is enabled.
     #[inline(always)]
     #[must_use]
     pub const fn idle_timeout_enabled(&self) -> bool {
-        self.flag(Self::FLAG_IDLE_TIMEOUT)
+        self.flags.idle_timeout_enabled()
     }
 
     /// Return whether active-low `PD2` (`CHG_IN`) charge sense is latched.
     #[inline(always)]
     #[must_use]
     pub const fn active_low_charge_sense(&self) -> bool {
-        self.flag(Self::FLAG_ACTIVE_LOW_CHG_SENSE)
+        self.flags.active_low_charge_sense()
+    }
+
+    /// Latch the active-low charge-sense capability and report whether it changed.
+    #[inline(always)]
+    pub fn latch_active_low_charge_sense(&mut self) -> bool {
+        self.flags.latch_active_low_charge_sense()
     }
 
     /// Return the animation assigned to a slot.
@@ -302,22 +408,50 @@ impl Preferences {
         self.animations[usize::from(slot.id())]
     }
 
-    /// Assign an animation to a slot.
-    pub fn set_animation(&mut self, slot: AnimSlot, effect: Effect) {
-        self.animations[usize::from(slot.id())] = effect;
+    /// Assign an animation to a slot and report whether it changed.
+    #[inline]
+    pub fn apply_animation(&mut self, slot: AnimSlot, effect: Effect) -> bool {
+        let current = &mut self.animations[usize::from(slot.id())];
+        let changed = *current != effect;
+        *current = effect;
+        changed
     }
 
-    /// Select a headlight preset and synchronize manual headlight brightness.
-    pub fn apply_headlight_preset(&mut self, preset: HeadlightPreset) {
+    /// Select a headlight preset, synchronize brightness, and report any change.
+    pub fn apply_headlight_preset(&mut self, preset: HeadlightPreset) -> bool {
+        let preset_changed = self.headlight_preset != preset;
         self.headlight_preset = preset;
-        self.headlight_brightness = preset.percent();
+        self.apply_headlight_brightness(preset.percent()) | preset_changed
+    }
+
+    /// Update manual headlight brightness and report whether it changed.
+    #[inline]
+    pub fn apply_headlight_brightness(&mut self, brightness: Percent) -> bool {
+        let changed = self.headlight_brightness != brightness;
+        self.headlight_brightness = brightness;
+        changed
+    }
+
+    /// Update status brightness and report whether it changed.
+    pub fn apply_status_brightness(&mut self, brightness: Percent) -> bool {
+        let changed = self.status_brightness != brightness;
+        self.status_brightness = brightness;
+        changed
+    }
+
+    /// Update personal color hue and report whether it changed.
+    #[inline]
+    pub fn apply_personal_color_hue(&mut self, hue: u8) -> bool {
+        let changed = self.personal_color_hue != hue;
+        self.personal_color_hue = hue;
+        changed
     }
 
     /// Set the status-bar effect while preserving the `Battery -> Ride: Rainbow`
-    /// split and enabling status LEDs unless `Effect::Off` is selected.
-    pub fn apply_bar_effect(&mut self, effect: Effect) {
-        self.set_animation(AnimSlot::Idle, effect);
-        self.set_animation(
+    /// split, enabling status LEDs unless `Effect::Off` is selected. Report any change.
+    pub fn apply_bar_effect(&mut self, effect: Effect) -> bool {
+        let idle_changed = self.apply_animation(AnimSlot::Idle, effect);
+        let ride_changed = self.apply_animation(
             AnimSlot::Ride,
             if effect == Effect::Battery {
                 Effect::Rainbow
@@ -325,33 +459,58 @@ impl Preferences {
                 effect
             },
         );
-        self.set_flag(Self::FLAG_STATUS_LEDS, effect != Effect::Off);
+        let leds_changed = self.apply_status_leds_enabled(effect != Effect::Off);
+        idle_changed | ride_changed | leds_changed
     }
 
-    /// Set the high-duty alert threshold while keeping duty alerts enabled.
-    pub fn apply_duty_alarm(&mut self, threshold: DutyAlertThreshold) {
+    /// Set the high-duty alert threshold, enable duty alerts, and report any change.
+    pub fn apply_duty_alarm(&mut self, threshold: DutyAlertThreshold) -> bool {
+        let threshold_changed = self.apply_duty_alert_pct(threshold);
+        self.apply_duty_alerts_enabled(true) | threshold_changed
+    }
+
+    /// Set only the high-duty alert threshold and report whether it changed.
+    #[inline]
+    pub fn apply_duty_alert_pct(&mut self, threshold: DutyAlertThreshold) -> bool {
+        let changed = self.duty_alert_pct != threshold;
         self.duty_alert_pct = threshold;
-        self.set_flag(Self::FLAG_DUTY_ALERTS, true);
+        changed
     }
 
-    /// Enable or disable idle auto-shutoff.
+    /// Enable or disable high-duty alerts and report whether they changed.
     #[inline(always)]
-    pub fn apply_idle_timeout(&mut self, enabled: bool) {
-        self.set_flag(Self::FLAG_IDLE_TIMEOUT, enabled);
+    pub fn apply_duty_alerts_enabled(&mut self, enabled: bool) -> bool {
+        self.flags.set_duty_alerts_enabled(enabled)
     }
 
-    /// Enable or disable lights (headlights and status LEDs together, matching
-    /// the single-click board shortcut).
+    /// Enable or disable idle auto-shutoff and report whether it changed.
     #[inline(always)]
-    pub fn apply_lights_enabled(&mut self, enabled: bool) {
-        self.set_flag(Self::FLAG_HEADLIGHTS, enabled);
-        self.set_flag(Self::FLAG_STATUS_LEDS, enabled);
+    pub fn apply_idle_timeout(&mut self, enabled: bool) -> bool {
+        self.flags.set_idle_timeout_enabled(enabled)
     }
 
-    /// Enable or disable audible buzzer feedback.
+    /// Enable or disable headlight output and report whether it changed.
     #[inline(always)]
-    pub fn apply_sound_enabled(&mut self, enabled: bool) {
-        self.set_flag(Self::FLAG_BEEP, enabled);
+    pub fn apply_headlights_enabled(&mut self, enabled: bool) -> bool {
+        self.flags.set_headlights_enabled(enabled)
+    }
+
+    /// Enable or disable status LEDs and report whether they changed.
+    #[inline(always)]
+    pub fn apply_status_leds_enabled(&mut self, enabled: bool) -> bool {
+        self.flags.set_status_leds_enabled(enabled)
+    }
+
+    /// Update both lights, as on a single click, and report any change.
+    #[inline(always)]
+    pub fn apply_lights_enabled(&mut self, enabled: bool) -> bool {
+        self.flags.set_lights_enabled(enabled)
+    }
+
+    /// Enable or disable audible buzzer feedback and report whether it changed.
+    #[inline(always)]
+    pub fn apply_sound_enabled(&mut self, enabled: bool) -> bool {
+        self.flags.set_sound_enabled(enabled)
     }
 
     /// Encode this record into the fixed-size EEPROM wire representation.
@@ -368,7 +527,7 @@ impl Preferences {
         out[0] = MAGIC[0];
         out[1] = MAGIC[1];
         out[2] = VERSION;
-        out[3] = self.flags;
+        out[3] = self.flags.0;
         out[4] = self.headlight_preset.id();
         out[5] = self.headlight_brightness.get();
         out[6] = self.status_brightness.get();
@@ -387,9 +546,11 @@ impl Preferences {
     /// Decode a record into `self`, leaving `self` untouched on failure.
     #[must_use]
     pub fn decode_into(&mut self, raw: &[u8; PREFS_BYTES]) -> bool {
+        let Some(flags) = PreferenceFlags::try_from_eeprom(raw[3]) else {
+            return false;
+        };
         if [raw[0], raw[1]] != MAGIC
             || raw[2] != VERSION
-            || raw[3] & RESERVED_FLAGS_MASK != 0
             || u16::from_be_bytes([raw[14], raw[15]]) != crc16(&raw[..PREFS_BYTES - 2])
         {
             return false;
@@ -413,7 +574,7 @@ impl Preferences {
             };
             *slot = effect;
         }
-        self.flags = raw[3];
+        self.flags = flags;
         self.headlight_preset = headlight_preset;
         self.headlight_brightness = headlight_brightness;
         self.status_brightness = status_brightness;
@@ -459,7 +620,8 @@ mod tests {
         assert!(!p.active_low_charge_sense());
         let b = p.encode();
         assert_eq!(Preferences::decode(&b), Some(p));
-        p.set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+        assert!(p.latch_active_low_charge_sense());
+        assert!(!p.latch_active_low_charge_sense());
         assert!(p.active_low_charge_sense());
         assert_eq!(Preferences::decode(&p.encode()), Some(p));
         assert_eq!(Effect::Off.next(), Effect::Solid);
@@ -473,6 +635,23 @@ mod tests {
             b[15] = sum[1];
             let decoded = Preferences::decode(&b).expect("retired ID must decode");
             assert_eq!(decoded.animation(AnimSlot::Ride).id(), retired);
+        }
+    }
+
+    #[test]
+    fn eeprom_flag_positions_and_remote_projection() {
+        for raw in 0..=u8::MAX {
+            let flags = PreferenceFlags::try_from_eeprom(raw);
+            assert_eq!(flags.is_some(), raw < 0x40);
+            if let Some(flags) = flags {
+                assert_eq!(flags.settings_bits(), raw & 0x1f);
+                assert_eq!(flags.enable_beep(), raw & 0x01 != 0);
+                assert_eq!(flags.enable_headlights(), raw & 0x02 != 0);
+                assert_eq!(flags.enable_status_leds(), raw & 0x04 != 0);
+                assert_eq!(flags.enable_duty_alerts(), raw & 0x08 != 0);
+                assert_eq!(flags.idle_timeout_enabled(), raw & 0x10 != 0);
+                assert_eq!(flags.active_low_charge_sense(), raw & 0x20 != 0);
+            }
         }
     }
 

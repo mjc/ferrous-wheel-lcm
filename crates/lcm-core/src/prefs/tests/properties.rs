@@ -12,7 +12,7 @@ fn arb_anim_slot() -> impl Strategy<Value = AnimSlot> {
 
 fn arb_preferences() -> impl Strategy<Value = Preferences> {
     (
-        0u8..=!RESERVED_FLAGS_MASK,
+        0u8..=0x3f,
         arb_preset(),
         arb_percent(),
         arb_percent(),
@@ -30,7 +30,7 @@ fn arb_preferences() -> impl Strategy<Value = Preferences> {
                 duty_alert_pct,
                 animations,
             )| Preferences {
-                flags,
+                flags: PreferenceFlags::try_from_eeprom(flags).unwrap(),
                 headlight_preset,
                 headlight_brightness,
                 status_brightness,
@@ -95,7 +95,7 @@ proptest! {
                 raw[2] = bad_byte;
             }
             2 => {
-                prop_assume!(bad_byte & RESERVED_FLAGS_MASK != 0);
+                prop_assume!(bad_byte & 0xc0 != 0);
                 raw[3] = bad_byte;
             }
             3 => {
@@ -181,20 +181,40 @@ proptest! {
         effect in arb_effect(),
         preset in arb_preset(),
         duty in arb_duty(),
+        brightness in arb_percent(),
+        hue in any::<u8>(),
         enabled in any::<bool>(),
-        preserve_mask in 0u8..=!RESERVED_FLAGS_MASK,
     ) {
         let mut s = prefs;
-        s.set_animation(slot, effect);
+        let changed = s.apply_animation(slot, effect);
+        prop_assert_eq!(changed, s != prefs);
         prop_assert_eq!(s.animation(slot), effect);
 
         let mut h = prefs;
-        h.apply_headlight_preset(preset);
+        let changed = h.apply_headlight_preset(preset);
+        prop_assert_eq!(changed, h != prefs);
         prop_assert_eq!(h.headlight_preset, preset);
         prop_assert_eq!(h.headlight_brightness, preset.percent());
 
+        let mut manual = prefs;
+        let changed = manual.apply_headlight_brightness(brightness);
+        prop_assert_eq!(changed, manual != prefs);
+        prop_assert_eq!(manual.headlight_brightness, brightness);
+        prop_assert_eq!(manual.headlight_preset, prefs.headlight_preset);
+
+        let mut status = prefs;
+        let changed = status.apply_status_brightness(brightness);
+        prop_assert_eq!(changed, status != prefs);
+        prop_assert_eq!(status.status_brightness, brightness);
+
+        let mut color = prefs;
+        let changed = color.apply_personal_color_hue(hue);
+        prop_assert_eq!(changed, color != prefs);
+        prop_assert_eq!(color.personal_color_hue, hue);
+
         let mut b = prefs;
-        b.apply_bar_effect(effect);
+        let changed = b.apply_bar_effect(effect);
+        prop_assert_eq!(changed, b != prefs);
         prop_assert_eq!(b.animation(AnimSlot::Idle), effect);
         prop_assert_eq!(
             b.animation(AnimSlot::Ride),
@@ -206,27 +226,40 @@ proptest! {
         prop_assert_eq!(b.animation(AnimSlot::Shutdown), prefs.animation(AnimSlot::Shutdown));
 
         let mut d = prefs;
-        d.apply_duty_alarm(duty);
+        let changed = d.apply_duty_alert_pct(duty);
+        prop_assert_eq!(changed, d != prefs);
+        prop_assert_eq!(d.duty_alert_pct, duty);
+        prop_assert_eq!(d.enable_duty_alerts(), prefs.enable_duty_alerts());
+
+        let mut d = prefs;
+        let changed = d.apply_duty_alarm(duty);
+        prop_assert_eq!(changed, d != prefs);
         prop_assert_eq!(d.duty_alert_pct, duty);
         prop_assert!(d.enable_duty_alerts());
 
         let mut i = prefs;
-        i.apply_idle_timeout(enabled);
+        let changed = i.apply_idle_timeout(enabled);
+        prop_assert_eq!(changed, i != prefs);
         prop_assert_eq!(i.idle_timeout_enabled(), enabled);
 
         let mut l = prefs;
-        l.apply_lights_enabled(enabled);
+        let changed = l.apply_lights_enabled(enabled);
+        prop_assert_eq!(changed, l != prefs);
         prop_assert_eq!(l.enable_headlights(), enabled);
         prop_assert_eq!(l.enable_status_leds(), enabled);
 
         let mut snd = prefs;
-        snd.apply_sound_enabled(enabled);
+        let changed = snd.apply_sound_enabled(enabled);
+        prop_assert_eq!(changed, snd != prefs);
         prop_assert_eq!(snd.enable_beep(), enabled);
 
         let mut r = prefs;
-        r.reset_to_defaults(preserve_mask);
-        let mut expected_reset = Preferences::defaults();
-        expected_reset.flags |= prefs.flags & preserve_mask;
-        prop_assert_eq!(r, expected_reset);
+        let changed = r.reset_user_defaults();
+        prop_assert_eq!(changed, r != prefs);
+        let mut expected = Preferences::defaults().encode();
+        expected[3] = 0x1f | (prefs.encode()[3] & 0x20);
+        resign(&mut expected);
+        prop_assert_eq!(r.encode(), expected);
+        prop_assert!(!r.reset_user_defaults());
     }
 }

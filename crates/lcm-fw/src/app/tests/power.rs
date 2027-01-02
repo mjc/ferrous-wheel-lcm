@@ -371,10 +371,7 @@ fn idle_timeout_tracks_all_tiers_and_can_be_disabled() {
     );
 
     let mut no_timeout = App::new(&mut p);
-    no_timeout
-        .store
-        .prefs
-        .set_flag(Preferences::FLAG_IDLE_TIMEOUT, false);
+    no_timeout.store.prefs.apply_idle_timeout(false);
     for _ in 0..max_ticks {
         assert_eq!(
             no_timeout.step(&mut p, &mut [0; lcm_core::MAX_FRAME]),
@@ -553,9 +550,7 @@ fn charging_inhibits_idle_shutdown_even_with_parked_telemetry() {
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
-    app.store
-        .prefs
-        .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+    app.store.prefs.latch_active_low_charge_sense();
     app.observe_adc(AdcState {
         footpads: FootpadState::None,
         pd2_high: false,
@@ -651,9 +646,7 @@ fn missing_battery_polls_expire_full_charge_in_the_app() {
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
-    app.store
-        .prefs
-        .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+    app.store.prefs.latch_active_low_charge_sense();
     app.observe_adc(AdcState {
         footpads: FootpadState::None,
         pd2_high: false,
@@ -681,9 +674,7 @@ fn full_charge_reminder_is_taken_after_the_pending_tone_clears() {
     let mut p = Mock::default();
     let mut app = App::new(&mut p);
     app.boot_batt_announced = true;
-    app.store
-        .prefs
-        .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+    app.store.prefs.latch_active_low_charge_sense();
     app.observe_adc(AdcState {
         footpads: FootpadState::None,
         pd2_high: false,
@@ -714,10 +705,7 @@ fn full_charge_reminder_is_taken_after_the_pending_tone_clears() {
     let mut step_p = Mock::default();
     let mut step_app = App::new(&mut step_p);
     step_app.boot_batt_announced = true;
-    step_app
-        .store
-        .prefs
-        .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+    step_app.store.prefs.latch_active_low_charge_sense();
     step_app.observe_adc(AdcState {
         footpads: FootpadState::None,
         pd2_high: false,

@@ -35,14 +35,16 @@ fn remote_settings_reads_edits_preserves_invariants_and_persists() {
     // Customize unrelated prefs to verify they survive remote edits intact.
     app.store.prefs.status_brightness = Percent::try_new(35).unwrap();
     app.store.prefs.personal_color_hue = 142;
-    app.store.prefs.set_animation(AnimSlot::Boot, Effect::Wave);
-    app.store.prefs.set_animation(AnimSlot::Doze, Effect::Comet);
     app.store
         .prefs
-        .set_animation(AnimSlot::Shutdown, Effect::Sparkle);
+        .apply_animation(AnimSlot::Boot, Effect::Wave);
     app.store
         .prefs
-        .set_flag(Preferences::FLAG_ACTIVE_LOW_CHG_SENSE, true);
+        .apply_animation(AnimSlot::Doze, Effect::Comet);
+    app.store
+        .prefs
+        .apply_animation(AnimSlot::Shutdown, Effect::Sparkle);
+    app.store.prefs.latch_active_low_charge_sense();
     app.store.mark_dirty();
     assert!(app.store.flush_now(&mut p));
     p.writes.clear();
@@ -57,6 +59,8 @@ fn remote_settings_reads_edits_preserves_invariants_and_persists() {
     assert_eq!(get.status, SettingsStatus::Ok);
     assert_ne!(get.snapshot.guard_flags() & settings::GUARD_CAN_WRITE, 0);
     assert_ne!(get.snapshot.guard_flags() & settings::GUARD_PREFS_SAVED, 0);
+    assert_eq!(get.snapshot.pref_flags(), 0x1f);
+    assert_eq!(app.store.prefs.encode()[3], 0x3f);
     assert_eq!(get.snapshot.headlight_preset(), 0);
     assert_eq!(get.snapshot.headlight_brightness(), 100);
     assert_eq!(get.snapshot.idle_effect(), Effect::Battery.id());
@@ -76,7 +80,7 @@ fn remote_settings_reads_edits_preserves_invariants_and_persists() {
     );
     assert_eq!(p.writes.len(), 2);
 
-    // Bar effect -> Off clears FLAG_STATUS_LEDS, then -> Battery restores Ride=Rainbow & FLAG_STATUS_LEDS.
+    // Off clears status LEDs, then Battery restores status LEDs and uses Rainbow for riding.
     let r = send_settings_req(
         &mut app,
         &mut p,
@@ -236,6 +240,16 @@ fn remote_settings_enforces_safety_gates_invalid_values_and_save_failure() {
     let r = send_settings_req(&mut app, &mut p, 7, SettingsAction::SetBrightness(3));
     assert_eq!(r.status, SettingsStatus::SaveFailed);
     assert_eq!(r.snapshot.guard_flags() & settings::GUARD_PREFS_SAVED, 0);
+    assert!(app.store.is_dirty());
+
+    // The same value still flushes a pending edit once EEPROM recovers.
+    p.fail_eeprom_writes = false;
+    p.writes.clear();
+    let r = send_settings_req(&mut app, &mut p, 8, SettingsAction::SetBrightness(3));
+    assert_eq!(r.status, SettingsStatus::Ok);
+    assert_ne!(r.snapshot.guard_flags() & settings::GUARD_PREFS_SAVED, 0);
+    assert_eq!(p.writes.len(), 2);
+    assert!(!app.store.is_dirty());
 }
 
 #[test]
@@ -466,7 +480,7 @@ proptest! {
             }
 
             // Snapshot always mirrors live model and domain constraints.
-            prop_assert_eq!(resp.snapshot.pref_flags(), model.flags & settings::PREF_FLAGS_MASK);
+            prop_assert_eq!(resp.snapshot.pref_flags(), model.encode()[3] & 0x1f);
             prop_assert_eq!(resp.snapshot.headlight_preset(), model.headlight_preset.id());
             prop_assert_eq!(resp.snapshot.headlight_brightness(), model.headlight_brightness.get());
             prop_assert_eq!(resp.snapshot.idle_effect(), model.animation(AnimSlot::Idle).id());
@@ -619,7 +633,7 @@ proptest! {
 }
 
 #[test]
-fn preview_bar_effect_renders_without_persisting_and_clear_reverts() {
+fn unchanged_bar_effect_write_clears_preview_without_persisting() {
     use lcm_protocol::settings::{SettingsAction, SettingsStatus};
 
     let mut p = Mock {
@@ -630,10 +644,10 @@ fn preview_bar_effect_renders_without_persisting_and_clear_reverts() {
     let mut app = App::new(&mut p);
     app.store
         .prefs
-        .set_animation(AnimSlot::Idle, Effect::Battery);
+        .apply_animation(AnimSlot::Idle, Effect::Battery);
     app.store
         .prefs
-        .set_animation(AnimSlot::Boot, Effect::Battery);
+        .apply_animation(AnimSlot::Boot, Effect::Battery);
     app.lighting.observe_battery(Percent::try_new(72).unwrap());
 
     let mut rx = [0; lcm_core::MAX_FRAME];
@@ -707,8 +721,13 @@ fn preview_bar_effect_renders_without_persisting_and_clear_reverts() {
     }
     assert_eq!(off_pixels, [[0; 3]; BAR_PIXELS]);
 
-    // Clearing preview reverts to the saved Battery bar.
-    let r = send_settings_req(&mut app, &mut p, 3, SettingsAction::PreviewBarEffect(None));
+    // Re-selecting the saved effect clears its preview even with no EEPROM edit.
+    let r = send_settings_req(
+        &mut app,
+        &mut p,
+        3,
+        SettingsAction::SetBarEffect(Effect::Battery.id()),
+    );
     assert_eq!(r.status, SettingsStatus::Ok);
     assert_eq!(app.store.prefs, saved_prefs);
     assert!(p.writes.is_empty());
@@ -725,8 +744,12 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
         ..Mock::default()
     };
     let mut app = App::new(&mut p);
-    app.store.prefs.set_animation(AnimSlot::Idle, Effect::Solid);
-    app.store.prefs.set_animation(AnimSlot::Boot, Effect::Solid);
+    app.store
+        .prefs
+        .apply_animation(AnimSlot::Idle, Effect::Solid);
+    app.store
+        .prefs
+        .apply_animation(AnimSlot::Boot, Effect::Solid);
     app.store.prefs.personal_color_hue = 0;
 
     let mut rx = [0; lcm_core::MAX_FRAME];
@@ -793,7 +816,9 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
 
     // PreviewPersonalColor falls back to Solid when the active effect ignores personal_color_hue
     // (such as Weld) and overrides ChargeState::Full so bench color/effect previews stay visible.
-    app.store.prefs.set_animation(AnimSlot::Idle, Effect::Weld);
+    app.store
+        .prefs
+        .apply_animation(AnimSlot::Idle, Effect::Weld);
     let r = send_settings_req(
         &mut app,
         &mut p,

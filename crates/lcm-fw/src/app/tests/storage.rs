@@ -120,7 +120,7 @@ fn shutdown_and_ota_retry_eeprom_flush_until_persisted_or_budget_exhausted() {
 #[test]
 fn corrupt_primary_eeprom_recovers_from_mirrored_backup_slot() {
     let mut saved = Preferences::defaults();
-    saved.set_flag(Preferences::FLAG_IDLE_TIMEOUT, false);
+    saved.apply_idle_timeout(false);
     saved.personal_color_hue = 123;
     let backup = saved.encode();
     let mut storage = [0xff; hk32f030m::EEPROM_SIZE];
@@ -196,36 +196,34 @@ fn seed_71_interrupted_update_and_retry_preserve_complete_records() {
     use lcm_core::prefs::{DutyAlertThreshold, HeadlightPreset};
 
     // The original ascending writer accepted mixed settings after byte 11.
-    let old = Preferences {
-        flags: 43,
-        headlight_preset: HeadlightPreset::Dim,
-        headlight_brightness: Percent::try_new(52).unwrap(),
-        status_brightness: Percent::try_new(11).unwrap(),
-        personal_color_hue: 218,
-        animations: [
-            Effect::EddyCurrent,
-            Effect::EddyCurrent,
-            Effect::RainbowBar,
-            Effect::Off,
-            Effect::Off,
-        ],
-        ..Preferences::blank()
-    };
-    let next = Preferences {
-        flags: 20,
-        headlight_preset: HeadlightPreset::Medium,
-        headlight_brightness: Percent::try_new(41).unwrap(),
-        status_brightness: Percent::try_new(44).unwrap(),
-        personal_color_hue: 242,
-        duty_alert_pct: DutyAlertThreshold::try_new(82).unwrap(),
-        animations: [
-            Effect::Fire,
-            Effect::Off,
-            Effect::Temper,
-            Effect::Off,
-            Effect::Solid,
-        ],
-    };
+    let mut old = Preferences::blank();
+    old.headlight_preset = HeadlightPreset::Dim;
+    old.headlight_brightness = Percent::try_new(52).unwrap();
+    old.status_brightness = Percent::try_new(11).unwrap();
+    old.personal_color_hue = 218;
+    old.animations = [
+        Effect::EddyCurrent,
+        Effect::EddyCurrent,
+        Effect::RainbowBar,
+        Effect::Off,
+        Effect::Off,
+    ];
+    let old = with_eeprom_flags(old, 43);
+
+    let mut next = Preferences::blank();
+    next.headlight_preset = HeadlightPreset::Medium;
+    next.headlight_brightness = Percent::try_new(41).unwrap();
+    next.status_brightness = Percent::try_new(44).unwrap();
+    next.personal_color_hue = 242;
+    next.duty_alert_pct = DutyAlertThreshold::try_new(82).unwrap();
+    next.animations = [
+        Effect::Fire,
+        Effect::Off,
+        Effect::Temper,
+        Effect::Off,
+        Effect::Solid,
+    ];
+    let next = with_eeprom_flags(next, 20);
     let mut board = Mock::default();
     let mut store = PrefsStore::load(&mut board);
     check_cuts(&mut store, &mut board, Preferences::blank());
@@ -248,16 +246,10 @@ fn every_interrupted_mirror_write_recovers_a_complete_record() {
     let mut a = Preferences::defaults();
     a.personal_color_hue = 0xff;
     let mut b = a;
-    b.set_flag(
-        Preferences::FLAG_HEADLIGHTS,
-        !b.flag(Preferences::FLAG_HEADLIGHTS),
-    );
+    b.apply_headlights_enabled(!b.enable_headlights());
     let mut c = b;
     c.personal_color_hue = 42;
-    c.set_flag(
-        Preferences::FLAG_IDLE_TIMEOUT,
-        !c.flag(Preferences::FLAG_IDLE_TIMEOUT),
-    );
+    c.apply_idle_timeout(!c.idle_timeout_enabled());
 
     let mut board = Mock::default();
     let mut store = PrefsStore::load(&mut board);

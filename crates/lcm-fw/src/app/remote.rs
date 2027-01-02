@@ -119,7 +119,7 @@ impl App {
         let prefs = &self.store.prefs;
         SettingsSnapshot::from_trusted_parts(settings::SettingsSnapshotFields {
             guard_flags,
-            pref_flags: prefs.flags & settings::PREF_FLAGS_MASK,
+            pref_flags: prefs.settings_bits(),
             headlight_preset: prefs.headlight_preset.id(),
             headlight_brightness: prefs.headlight_brightness.get(),
             idle_effect: prefs.animation(AnimSlot::Idle).id(),
@@ -153,85 +153,60 @@ impl App {
         denial: Option<SettingsStatus>,
         platform: &mut P,
     ) -> SettingsActionOutcome {
-        if action == SettingsAction::Get {
-            return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
-        }
-        if let Some(status) = denial {
-            self.lighting.clear_previews();
-            return SettingsActionOutcome::Immediate(status);
-        }
-        use lcm_core::prefs::Preferences;
-        self.idle.pause_for_config();
         let p = &mut self.store.prefs;
-        let changed = match action {
-            SettingsAction::Get => return SettingsActionOutcome::Immediate(SettingsStatus::Ok),
-            SettingsAction::PreviewBarEffect(opt) => {
+        let changed = match (action, denial) {
+            (SettingsAction::Get, _) => {
+                return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
+            }
+            (_, Some(status)) => {
+                self.lighting.clear_previews();
+                return SettingsActionOutcome::Immediate(status);
+            }
+            (SettingsAction::PreviewBarEffect(opt), None) => {
                 match opt.and_then(Effect::from_wire_id) {
                     Some(effect) => self.lighting.set_preview_effect(Some(effect)),
                     None => self.lighting.clear_previews(),
                 }
-                return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
+                None
             }
-            SettingsAction::PreviewPersonalColor(hue) => {
+            (SettingsAction::PreviewPersonalColor(hue), None) => {
                 self.lighting.set_preview_hue(Some(hue));
-                return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
+                None
             }
-            SettingsAction::SetBrightness(raw) => {
-                if let Some(preset) = HeadlightPreset::from_wire_id(raw) {
-                    let pct = preset.percent();
-                    let diff = p.headlight_preset != preset || p.headlight_brightness != pct;
-                    p.apply_headlight_preset(preset);
-                    self.lighting.set_local_headlight(pct);
-                    diff
-                } else {
-                    false
-                }
+            (SettingsAction::SetBrightness(raw), None) => {
+                Some(HeadlightPreset::from_wire_id(raw).is_some_and(|preset| {
+                    let changed = p.apply_headlight_preset(preset);
+                    self.lighting.set_local_headlight(p.headlight_brightness);
+                    changed
+                }))
             }
-            SettingsAction::SetBarEffect(raw) => {
-                if let Some(effect) = Effect::from_wire_id(raw) {
-                    let old_idle = p.animation(AnimSlot::Idle);
-                    let old_ride = p.animation(AnimSlot::Ride);
-                    let old_flags = p.flags;
-                    p.apply_bar_effect(effect);
+            (SettingsAction::SetBarEffect(raw), None) => {
+                Some(Effect::from_wire_id(raw).is_some_and(|effect| {
+                    let changed = p.apply_bar_effect(effect);
                     self.lighting.set_preview_effect(None);
-                    p.animation(AnimSlot::Idle) != old_idle
-                        || p.animation(AnimSlot::Ride) != old_ride
-                        || p.flags != old_flags
-                } else {
-                    false
-                }
+                    changed
+                }))
             }
-            SettingsAction::SetDutyAlarm(pct) => {
-                if let Some(threshold) = DutyAlertThreshold::try_new(pct) {
-                    let diff = p.duty_alert_pct != threshold || !p.enable_duty_alerts();
-                    p.apply_duty_alarm(threshold);
-                    diff
-                } else {
-                    false
-                }
-            }
-            SettingsAction::SetPersonalColor(hue) => {
-                let diff = p.personal_color_hue != hue;
-                p.personal_color_hue = hue;
+            // The protocol decoder has already limited this operand to the four stops.
+            (SettingsAction::SetDutyAlarm(pct), None) => Some(
+                DutyAlertThreshold::try_new(pct)
+                    .is_some_and(|threshold| p.apply_duty_alarm(threshold)),
+            ),
+            (SettingsAction::SetPersonalColor(hue), None) => {
+                let changed = p.apply_personal_color_hue(hue);
                 self.lighting.set_preview_hue(None);
-                diff
+                Some(changed)
             }
-            SettingsAction::SetIdleTimeout(on)
-            | SettingsAction::SetLights(on)
-            | SettingsAction::SetSound(on) => {
-                let mask = match action {
-                    SettingsAction::SetIdleTimeout(_) => Preferences::FLAG_IDLE_TIMEOUT,
-                    SettingsAction::SetLights(_) => {
-                        self.lighting.trigger_toggle_flash(on);
-                        Preferences::FLAG_HEADLIGHTS | Preferences::FLAG_STATUS_LEDS
-                    }
-                    _ => Preferences::FLAG_BEEP,
-                };
-                let next = if on { p.flags | mask } else { p.flags & !mask };
-                let diff = next != p.flags;
-                p.flags = next;
-                diff
+            (SettingsAction::SetIdleTimeout(on), None) => Some(p.apply_idle_timeout(on)),
+            (SettingsAction::SetLights(on), None) => {
+                self.lighting.trigger_toggle_flash(on);
+                Some(p.apply_lights_enabled(on))
             }
+            (SettingsAction::SetSound(on), None) => Some(p.apply_sound_enabled(on)),
+        };
+        self.idle.pause_for_config();
+        let Some(changed) = changed else {
+            return SettingsActionOutcome::Immediate(SettingsStatus::Ok);
         };
         if changed || self.store.is_dirty() {
             self.store.mark_dirty();

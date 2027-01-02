@@ -1,6 +1,5 @@
 //! Mirrored preference records with 2-second debounced persistence.
 
-use core::num::NonZeroU8;
 use hk32f030m::EepromRegion;
 use lcm_core::prefs::{PREFS_BYTES, Preferences};
 
@@ -18,8 +17,8 @@ const BACKUP: Record = Record::try_new(64).unwrap();
 struct SaveState(u8);
 
 impl SaveState {
-    // Reserve 0 for clean and 1 for exhausted. Each failed attempt steps
-    // down one count, including the transition to exhausted.
+    // Reserve 0 for clean. A dirty state stores one plus the remaining attempts,
+    // so 1 is dirty with no retries left.
     const CLEAN: Self = Self(0);
     const FAILED: Self = Self(1);
     const PENDING: Self = Self(Self::FAILED.0 + MAX_WRITE_ATTEMPTS);
@@ -28,9 +27,8 @@ impl SaveState {
         match self.0 {
             0 => SaveKind::Clean,
             1 => SaveKind::Failed,
-            value => match NonZeroU8::new(value) {
-                Some(attempts) => SaveKind::Pending(attempts),
-                None => SaveKind::Clean,
+            value => SaveKind::Pending {
+                attempts_remaining: value - Self::FAILED.0,
             },
         }
     }
@@ -39,15 +37,14 @@ impl SaveState {
         match self.kind() {
             SaveKind::Clean => Self::CLEAN,
             SaveKind::Failed => Self::FAILED,
-            SaveKind::Pending(attempts) => Self(attempts.get() - 1),
+            SaveKind::Pending { attempts_remaining } => {
+                Self(Self::FAILED.0 + (attempts_remaining - 1))
+            }
         }
     }
 
     const fn pending(self) -> bool {
-        match self.kind() {
-            SaveKind::Pending(_) => true,
-            SaveKind::Clean | SaveKind::Failed => false,
-        }
+        self.0 > Self::FAILED.0
     }
 }
 
@@ -55,7 +52,7 @@ impl SaveState {
 enum SaveKind {
     Clean,
     Failed,
-    Pending(NonZeroU8),
+    Pending { attempts_remaining: u8 },
 }
 
 pub(super) struct PrefsStore {
@@ -69,6 +66,7 @@ pub(super) struct PrefsStore {
 const _: () = {
     assert!(PRIMARY.range().end <= BACKUP.range().start);
     assert!(EEPROM_DEBOUNCE_20MS == 100);
+    assert!(core::mem::size_of::<SaveState>() == 1);
     assert!(core::mem::size_of::<PrefsStore>() <= core::mem::size_of::<Preferences>() + 3);
 };
 
@@ -95,7 +93,7 @@ impl PrefsStore {
             }
             if self.primary_first {
                 self.primary_first = false;
-                self.prefs.reset_to_defaults(0);
+                self.prefs = Preferences::defaults();
                 return;
             }
             self.primary_first = true;
