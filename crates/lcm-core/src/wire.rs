@@ -476,23 +476,52 @@ fn decode_refloat_into(body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatu
     ReceiveStatus::Sample
 }
 
-/// Compact 1-byte protocol discovery and fallback state for [`Link`]:
-/// - `0..=2`: Refloat unidentified with `misses = 0..=2` (all-zero initial state)
-/// - `3..=5`: Refloat identified with `misses = 0..=2`
-/// - `6..=54`: Generic VESC fallback with `remaining = state - 5` (`1..=49`)
-const PHASE_REFLOAT_UNIDENTIFIED: u8 = 0;
-const PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS: u8 = PHASE_REFLOAT_UNIDENTIFIED + REFLOAT_MAX_MISSES;
-const PHASE_REFLOAT_IDENTIFIED: u8 = PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS + 1;
-const PHASE_REFLOAT_IDENTIFIED_MAX_MISS: u8 = PHASE_REFLOAT_IDENTIFIED + REFLOAT_MAX_MISSES;
-const PHASE_VESC_FALLBACK_MIN: u8 = PHASE_REFLOAT_IDENTIFIED_MAX_MISS + 1;
-const PHASE_VESC_FALLBACK_FULL: u8 = PHASE_VESC_FALLBACK_MIN - 1 + VESC_FALLBACK_SLOTS;
+/// A position in the polling schedule. The two Refloat windows count up
+/// on missed replies. The VESC window counts down on requests sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Discovery(u8);
 
-const _: () = {
-    assert!(PHASE_REFLOAT_UNIDENTIFIED == 0);
-    assert!(PHASE_REFLOAT_IDENTIFIED == 3);
-    assert!(PHASE_VESC_FALLBACK_MIN == 6);
-    assert!(PHASE_VESC_FALLBACK_FULL == 54);
-};
+impl Discovery {
+    const IDENTIFY: Self = Self(0);
+    const REPROBE: Self = Self(REFLOAT_MAX_MISSES);
+    const REFLOAT: Self = Self(Self::REPROBE.0 + 1);
+    const LAST_POLL: Self = Self(Self::REFLOAT.0 + REFLOAT_MAX_MISSES);
+    const LAST_VESC: Self = Self(Self::LAST_POLL.0 + 1);
+    const FALLBACK: Self = Self(Self::LAST_POLL.0 + VESC_FALLBACK_SLOTS);
+
+    const fn in_fallback(self) -> bool {
+        self.0 >= Self::LAST_VESC.0
+    }
+
+    fn missed_refloat(self) -> Self {
+        match self {
+            Self::REPROBE | Self::LAST_POLL => Self::FALLBACK,
+            _ => Self(self.0 + 1),
+        }
+    }
+
+    fn defer_reprobe(&mut self) {
+        if *self == Self::LAST_VESC {
+            self.0 += 1;
+        }
+    }
+
+    fn next_request(&mut self) -> UniversalRequest {
+        if self.in_fallback() {
+            // After fallback, allow a single identification attempt.
+            *self = if *self == Self::LAST_VESC {
+                Self::REPROBE
+            } else {
+                Self(self.0 - 1)
+            };
+            UniversalRequest::VescValues
+        } else if self.0 >= Self::REFLOAT.0 {
+            UniversalRequest::Refloat
+        } else {
+            UniversalRequest::IdentifyRefloat
+        }
+    }
+}
 
 /// Wire protocol of the single outstanding request in [`Link`] (`None` = `0`).
 #[repr(u8)]
@@ -507,7 +536,7 @@ enum PendingSource {
 /// that history to the consumer.
 pub struct Link<B = EncodedPercent> {
     pending: Option<PendingSource>,
-    phase: u8,
+    discovery: Discovery,
     last_vesc_battery_pct: B,
 }
 
@@ -515,7 +544,7 @@ impl Default for Link {
     fn default() -> Self {
         Self {
             pending: None,
-            phase: PHASE_REFLOAT_UNIDENTIFIED,
+            discovery: Discovery::IDENTIFY,
             last_vesc_battery_pct: None,
         }
     }
@@ -539,7 +568,7 @@ impl Link<()> {
     pub const fn streaming() -> Self {
         Self {
             pending: None,
-            phase: PHASE_REFLOAT_UNIDENTIFIED,
+            discovery: Discovery::IDENTIFY,
             last_vesc_battery_pct: (),
         }
     }
@@ -566,7 +595,7 @@ impl<B> Link<B> {
     #[inline(always)]
     #[must_use]
     pub const fn in_vesc_fallback(&self) -> bool {
-        self.phase >= PHASE_VESC_FALLBACK_MIN
+        self.discovery.in_fallback()
     }
 
     /// Hold off the periodic Refloat re-probe by one slot while local settings
@@ -574,9 +603,7 @@ impl<B> Link<B> {
     /// close the menu early.
     #[inline(always)]
     pub fn defer_refloat_reprobe(&mut self) {
-        if self.phase == PHASE_VESC_FALLBACK_MIN {
-            self.phase = PHASE_VESC_FALLBACK_MIN + 1;
-        }
+        self.discovery.defer_reprobe();
     }
 
     /// The Update Bridge answers a settings response with selective VESC
@@ -600,44 +627,23 @@ impl<B> Link<B> {
     /// Advance universal link state and return a one-byte outbound request selector.
     #[inline(always)]
     pub fn request_universal_kind(&mut self) -> UniversalRequest {
-        self.account_for_unanswered_refloat();
-        if self.phase >= PHASE_VESC_FALLBACK_MIN {
-            self.phase = if self.phase > PHASE_VESC_FALLBACK_MIN {
-                self.phase - 1
-            } else {
-                PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
-            };
-            self.pending = Some(PendingSource::Vesc);
-            UniversalRequest::VescValues
-        } else {
-            self.pending = Some(PendingSource::Refloat);
-            if self.phase >= PHASE_REFLOAT_IDENTIFIED {
-                UniversalRequest::Refloat
-            } else {
-                UniversalRequest::IdentifyRefloat
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn account_for_unanswered_refloat(&mut self) {
         if self.pending == Some(PendingSource::Refloat) {
-            self.phase = if self.phase == PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS
-                || self.phase == PHASE_REFLOAT_IDENTIFIED_MAX_MISS
-            {
-                PHASE_VESC_FALLBACK_FULL
-            } else {
-                self.phase + 1
-            };
+            self.discovery = self.discovery.missed_refloat();
         }
+        let request = self.discovery.next_request();
+        self.pending = Some(match request {
+            UniversalRequest::VescValues => PendingSource::Vesc,
+            UniversalRequest::IdentifyRefloat | UniversalRequest::Refloat => PendingSource::Refloat,
+        });
+        request
     }
 
     fn accept_source(&mut self, source: PendingSource, disabled: bool) {
         self.pending = None;
         if disabled {
-            self.phase = PHASE_VESC_FALLBACK_FULL;
+            self.discovery = Discovery::FALLBACK;
         } else if source == PendingSource::Refloat {
-            self.phase = PHASE_REFLOAT_IDENTIFIED;
+            self.discovery = Discovery::REFLOAT;
         }
     }
 }
