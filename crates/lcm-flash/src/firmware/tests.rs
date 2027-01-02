@@ -191,5 +191,51 @@ fn validate_bundle_accepts_bootloader_ending_in_0xff_and_odd_shim_tail() -> Resu
     Ok(())
 }
 
+#[test]
+fn validate_shim_and_bundle_reject_vector_targets_before_code_start() -> Result<()> {
+    let bl = update::test_bl_image(64);
+    let app = update::test_app_image(64);
+    let version = lcm_protocol::update::ImageVersion::try_new(7).unwrap();
+    let code_start = lcm_protocol::update::SHIM_BASE
+        + u32::try_from(hk32f030m::SHIM_VECTORS_LEN + update::MARKER_LEN)?;
+
+    // Exact lower bound (offset 72) is accepted by shim validation and bundle creation/validation.
+    let mut at_start = update::test_shim_image(80);
+    at_start[4..8].copy_from_slice(&(code_start | 1).to_le_bytes());
+    update::validate_shim(&at_start)?;
+    let valid_bundle = update::create_bundle(&at_start, &bl, version, &app)?;
+    assert_eq!(update::validate_bundle(&valid_bundle)?, version);
+
+    // Targets in the vector table or marker (offsets 24..72) must be rejected for any vector slot.
+    for (slot_offset, bad_offset) in [
+        (4usize, 24u32),
+        (4, 60),
+        (4, 64),
+        (4, 65),
+        (4, 70),
+        (4, 71),
+        (8, 65),
+    ] {
+        let mut bad_shim = update::test_shim_image(80);
+        let bad_entry = (lcm_protocol::update::SHIM_BASE + bad_offset) | 1;
+        bad_shim[slot_offset..slot_offset + 4].copy_from_slice(&bad_entry.to_le_bytes());
+        assert!(
+            update::validate_shim(&bad_shim).is_err(),
+            "slot {slot_offset} offset {bad_offset} must be rejected by validate_shim"
+        );
+        assert!(
+            update::create_bundle(&bad_shim, &bl, version, &app).is_err(),
+            "slot {slot_offset} offset {bad_offset} must be rejected by create_bundle"
+        );
+        let mut bad_bundle = valid_bundle.clone();
+        bad_bundle[..bad_shim.len()].copy_from_slice(&bad_shim);
+        assert!(
+            update::validate_bundle(&bad_bundle).is_err(),
+            "slot {slot_offset} offset {bad_offset} must be rejected by validate_bundle"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "arm"))]
 mod properties;

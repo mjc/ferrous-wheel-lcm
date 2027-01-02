@@ -19,7 +19,6 @@ pub const CODE_OFFSET: usize = APP_CODE_OFFSET;
 const SHIM_CODE_OFFSET: usize = SHIM_VECTORS_LEN + MARKER_LEN;
 const MIN_SHIM_LEN: usize = SHIM_CODE_OFFSET + 2;
 const BL_OFFSET: usize = SHIM_SIZE;
-const SHIM_VECTOR_TARGET_MIN_OFFSET: u32 = 24;
 const _: () = assert!(BL_BASE == FLASH_BASE + SHIM_SIZE_U32);
 
 fn validate_role_vectors(
@@ -43,7 +42,9 @@ fn validate_role_vectors(
         msp == INITIAL_MSP,
         "invalid {label} initial MSP {msp:#010x}, expected {INITIAL_MSP:#010x}"
     );
-    let code_start = base + SHIM_VECTOR_TARGET_MIN_OFFSET;
+    let code_start = base
+        .checked_add(u32::try_from(SHIM_CODE_OFFSET).context("shim code offset overflow")?)
+        .context("shim code start overflow")?;
     let code_end = base + u32::try_from(raw.len() - 2).context("validated shim length overflow")?;
     for (idx, chunk) in raw[4..SHIM_VECTORS_LEN]
         .as_chunks::<4>()
