@@ -131,9 +131,8 @@ proptest! {
             &tail,
         );
         let mut slot = None;
-        let raw_pct = decode_values_selective_into(&body, Some(&mut slot)).expect("valid selective");
+        let pct = decode_values_selective_into(&body, Some(&mut slot)).expect("valid selective");
         let sample = slot.expect("sample populated");
-        let pct = decode_percent(raw_pct);
         let expected_pct = (batt <= 1000)
             .then(|| Percent::try_new((batt / 10) as u8).expect("valid pct"));
         let expected_duty = (duty.unsigned_abs() / 10) as u8;
@@ -225,7 +224,7 @@ proptest! {
     }
 
     #[test]
-    fn decode_refloat_into_matches_refloat_protocol(
+    fn decode_refloat_matches_refloat_protocol(
         flags in any::<u8>(),
         fault in any::<u8>(),
         motion_byte in any::<u8>(),
@@ -250,20 +249,21 @@ proptest! {
             decivolts: Decivolts::try_new(500).expect("valid dv"),
         };
         let mut got = Some(sentinel);
-        let status = decode_refloat_into(&body, &mut got);
+        let mut link = Link::streaming();
+        prop_assert_eq!(link.request_universal_kind(), UniversalRequest::IdentifyRefloat);
+        let reply = link.receive(&body, &mut got);
 
-        match decode_lcm_poll_payload(&body) {
-            Err(_) => {
-                prop_assert_eq!(status, ReceiveStatus::Error);
+        match (decode_lcm_poll_payload(&body), reply) {
+            (Err(_), None) => {
                 prop_assert_eq!(got, Some(sentinel));
             }
-            Ok(LcmPollReply::Disabled) => {
-                prop_assert_eq!(status, ReceiveStatus::Disabled);
+            (Ok(LcmPollReply::Disabled), Some(Reply::Disabled)) => {
                 prop_assert_eq!(got, None);
+                prop_assert!(link.in_vesc_fallback());
             }
-            Ok(LcmPollReply::Active(sample)) => {
-                prop_assert_eq!(status, ReceiveStatus::Sample);
-                let actual = got.expect("active decode returns a sample");
+            (Ok(LcmPollReply::Active(sample)), Some(Reply::Sample { telemetry, battery })) => {
+                prop_assert_eq!(battery, None);
+                let actual = *telemetry;
                 let flags = sample.flags();
                 prop_assert_eq!(actual.source, Source::Refloat {
                     state: flags.state,
@@ -279,6 +279,14 @@ proptest! {
                     CentiampCurrent::from_centiamps(i32::from(sample.input_amps()) * 100)
                 );
                 prop_assert_eq!(actual.decivolts, sample.voltage());
+            }
+            (expected, actual) => {
+                let actual = match actual {
+                    None => "None",
+                    Some(Reply::Disabled) => "Some(Disabled)",
+                    Some(Reply::Sample { .. }) => "Some(Sample)",
+                };
+                prop_assert!(false, "refloat decode mismatch: expected={expected:?}, got={actual}");
             }
         }
     }

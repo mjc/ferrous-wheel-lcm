@@ -215,7 +215,7 @@ fn boot_animation_waits_for_first_telemetry_and_skips_when_riding_or_overridden(
             }
         }
         if name == "fault" {
-            assert!(happ.telemetry.fresh_input().fault());
+            assert!(happ.telemetry.live().is_some_and(|r| r.fault()));
             assert_eq!(&hp.pixels[..3], &[[255, 0, 0]; 3]);
             assert_eq!(&hp.pixels[3..], &[[0; 3]; BAR_PIXELS - 3]);
         }
@@ -536,9 +536,15 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
     );
     tick_render_frame(&mut app, &mut p);
     assert_eq!(app.telemetry.current().unwrap().source, Source::Vesc);
-    assert!(app.telemetry.fresh_input().allows_parked_display());
     assert!(
-        !app.telemetry.fresh_input().allows_parked_actions(),
+        app.telemetry
+            .live()
+            .is_some_and(super::super::telemetry::Reading::allows_parked_display)
+    );
+    assert!(
+        !app.telemetry
+            .live()
+            .is_some_and(super::super::telemetry::Reading::allows_parked_actions),
         "generic VESC must not authorize Refloat-only parked actions / idle auto-shutdown"
     );
     assert_eq!(
@@ -571,7 +577,11 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
         app.observe_frame(kind, Some(&vesc_parked), &mut p),
         AppAction::Continue
     );
-    assert!(!app.telemetry.fresh_input().allows_parked_display());
+    assert!(
+        !app.telemetry
+            .live()
+            .is_some_and(super::super::telemetry::Reading::allows_parked_display)
+    );
     assert!(!app.telemetry.allows_enter_ota());
     tick_render_frame(&mut app, &mut p);
     assert_ne!(p.pixels, expected_battery);
@@ -584,7 +594,11 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
         AppAction::Continue
     );
     tick_render_frame(&mut app, &mut p);
-    assert!(app.telemetry.fresh_input().allows_parked_display());
+    assert!(
+        app.telemetry
+            .live()
+            .is_some_and(super::super::telemetry::Reading::allows_parked_display)
+    );
     assert_eq!(p.pixels, expected_battery);
 
     // Nonzero speed (both inside and above PARKED_MAX_ERPM) and nonzero current drop LIGHT_SAFE
@@ -599,7 +613,9 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
             AppAction::Continue
         );
         assert!(
-            !app.telemetry.fresh_input().allows_parked_display(),
+            !app.telemetry
+                .live()
+                .is_some_and(super::super::telemetry::Reading::allows_parked_display),
             "erpm={erpm} current_ca={current_ca} must clear LIGHT_SAFE"
         );
         assert!(!app.telemetry.allows_enter_ota());
@@ -625,7 +641,11 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
     let kind = next_telemetry_kind(&mut app);
     assert_eq!(app.observe_frame(kind, None, &mut p), AppAction::Continue);
     assert!(!app.telemetry.is_fresh());
-    assert!(!app.telemetry.fresh_input().allows_parked_display());
+    assert!(
+        !app.telemetry
+            .live()
+            .is_some_and(super::super::telemetry::Reading::allows_parked_display)
+    );
 
     let mut no_soc_app = App::new(&mut p);
     no_soc_app.store.prefs = boot_test_prefs(Effect::Battery, Effect::Battery, Effect::Rainbow);
@@ -638,7 +658,12 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
         AppAction::Continue
     );
     tick_render_frame(&mut no_soc_app, &mut p);
-    assert!(no_soc_app.telemetry.fresh_input().allows_parked_display());
+    assert!(
+        no_soc_app
+            .telemetry
+            .live()
+            .is_some_and(super::super::telemetry::Reading::allows_parked_display)
+    );
     assert_eq!(no_soc_app.lighting.battery_soc().percent(), None);
     assert_eq!(
         p.pixels, [[0; 3]; BAR_PIXELS],

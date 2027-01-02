@@ -24,8 +24,6 @@ pub const UNIVERSAL_LCM_POLL_FRAME: [u8; 20] = encode_lcm_poll_frame::<20>(b"FWL
 /// Advertise support for the version-one ten-pixel RGB relay during discovery.
 pub const RGB_LCM_POLL_FRAME: [u8; 25] = encode_lcm_poll_frame::<25>(b"FWLCM_0_1_0+RGB1\0");
 const REFLOAT_LCM_POLL_FRAME: [u8; 8] = encode_lcm_poll_frame::<8>(b"");
-const REFLOAT_TELEMETRY_COMMAND: u8 = 101;
-const REFLOAT_TELEMETRY_PAYLOAD_LEN: u8 = 24;
 
 /// ALCM compact `COMM_GET_VALUES_SETUP_SELECTIVE` bitmask (20-byte reply):
 /// `curr_in` (3), `duty_now` (4), `rpm` (5), `v_in` (7), `battery_level` (8),
@@ -336,14 +334,13 @@ const SELECTIVE_DUTY_MAX_PERMILLE: u16 = 1_000;
 /// VESC battery level is permille, with 1000 representing 100.0%.
 const SELECTIVE_BATTERY_MAX_PERMILLE: u16 = 1_000;
 
-/// Core decoder for `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) writing directly
-/// into `out` when provided and returning the raw battery percent (`0..=100` or
-/// encoded niche percentage on success.
+/// Validate a selective reply, optionally storing its telemetry. A valid
+/// frame with an out-of-range battery reading still carries a usable sample.
 #[inline(never)]
 fn decode_values_selective_into(
     body: &[u8],
     out: Option<&mut Option<Telemetry>>,
-) -> Option<EncodedPercent> {
+) -> Option<Option<Percent>> {
     let prefix =
         body.first_chunk::<{ vesc_protocol::telemetry::VALUES_SETUP_LCM_PAYLOAD_LEN }>()?;
     if prefix[SELECTIVE_COMMAND_OFFSET] != COMM_GET_VALUES_SETUP_SELECTIVE
@@ -358,7 +355,7 @@ fn decode_values_selective_into(
     let voltage = Decivolts::try_new(be_u16(&prefix[SELECTIVE_INPUT_DECIVOLTS_RANGE]))?;
     let battery_raw = be_u16(&prefix[SELECTIVE_BATTERY_PERMILLE_RANGE]);
     let raw_pct = if battery_raw <= SELECTIVE_BATTERY_MAX_PERMILLE {
-        encode_percent(permille_to_percent(battery_raw))
+        Percent::try_new(permille_to_percent(battery_raw))
     } else {
         None
     };
@@ -386,7 +383,7 @@ fn decode_values_selective_into(
 /// Returns `None` when the payload is invalid, or `Some(pct)` when valid.
 #[must_use]
 pub fn decode_values_selective_battery(body: &[u8]) -> Option<Option<Percent>> {
-    decode_values_selective_into(body, None).map(decode_percent)
+    decode_values_selective_into(body, None)
 }
 
 /// Validate a standalone pixel response without advancing the link state.
@@ -399,81 +396,48 @@ pub fn decode_rgb_relay(body: &[u8]) -> Option<(u8, &[u8; 30])> {
         return None;
     };
     let pixels = rgb.try_into().ok()?;
-    if decode_refloat_into(body, &mut None) != ReceiveStatus::Sample {
-        return None;
-    }
+    decode_refloat(body, &mut None)?;
     Some((*seq, pixels))
 }
 
-fn decode_refloat_into(body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
-    let [
-        COMM_CUSTOM_APP_DATA,
-        REFLOAT_TELEMETRY_COMMAND,
-        REFLOAT_TELEMETRY_PAYLOAD_LEN,
-        rest @ ..,
-    ] = body
-    else {
-        return ReceiveStatus::Error;
+fn decode_refloat(body: &[u8], out: &mut Option<Telemetry>) -> Option<()> {
+    let (&refloat_protocol::LCM_POLL_HEADER, payload) = body.split_first_chunk()? else {
+        return None;
     };
-    if rest.is_empty() {
+    if payload.is_empty() {
         *out = None;
-        return ReceiveStatus::Disabled;
+        return Some(());
     }
-    let Some((head, tail)) = rest.split_first_chunk::<9>() else {
-        return ReceiveStatus::Error;
-    };
-    let raw_flags = head[0];
-    if raw_flags & (1 << 6) != 0 {
-        return ReceiveStatus::Error;
-    }
-    let Some(state) = RefloatState::from_nibble(raw_flags & 0x0f) else {
-        return ReceiveStatus::Error;
-    };
-    let Some(pads) = FootpadState::from_wire_id((raw_flags >> 4) & 0b11) else {
-        return ReceiveStatus::Error;
-    };
-    let Ok(motion) = Motion::decode(state, head[2]) else {
-        return ReceiveStatus::Error;
-    };
-    let Some(decivolts) = Decivolts::try_new(be_u16(&head[7..9])) else {
-        return ReceiveStatus::Error;
-    };
-    let brightness = if tail.is_empty() {
-        None
-    } else {
-        let Some((b, relay)) = tail.split_first_chunk::<3>() else {
-            return ReceiveStatus::Error;
-        };
-        if relay.len() > 64 {
-            return ReceiveStatus::Error;
+    let (fields, tail) = payload.split_first_chunk::<9>()?;
+    let brightness = match tail {
+        [] => None,
+        [riding, idle, status, relay @ ..] => {
+            refloat_protocol::Relay::try_new(relay)?;
+            Some(LcmBrightness::new(
+                Percent::try_new(*riding)?,
+                Percent::try_new(*idle)?,
+                Percent::try_new(*status)?,
+            ))
         }
-        let Some(b0) = Percent::try_new(b[0]) else {
-            return ReceiveStatus::Error;
-        };
-        let Some(b1) = Percent::try_new(b[1]) else {
-            return ReceiveStatus::Error;
-        };
-        let Some(b2) = Percent::try_new(b[2]) else {
-            return ReceiveStatus::Error;
-        };
-        Some(LcmBrightness::new(b0, b1, b2))
+        _ => return None,
     };
-    let erpm = i32::from(be_i16(&head[3..5]));
-    let input_current = CentiampCurrent::from_centiamps(i32::from(be_i16(&head[5..7])) * 100);
+    let flags = RefloatFlags::parse(fields[0]).ok()?;
+    let motion = Motion::decode(flags.state, fields[2]).ok()?;
+    let decivolts = Decivolts::try_new(be_u16(&fields[7..9]))?;
     *out = Some(Telemetry {
-        erpm,
-        input_current,
+        erpm: i32::from(be_i16(&fields[3..5])),
+        input_current: CentiampCurrent::from_centiamps(i32::from(be_i16(&fields[5..7])) * 100),
         motion,
-        pads,
+        pads: flags.footpad,
         source: Source::Refloat {
-            state,
-            handtest: raw_flags & 0x80 != 0,
+            state: flags.state,
+            handtest: flags.handtest,
             brightness,
         },
         decivolts,
-        fault: NonZeroU8::new(head[1]),
+        fault: NonZeroU8::new(fields[1]),
     });
-    ReceiveStatus::Sample
+    Some(())
 }
 
 /// A position in the polling schedule. The two Refloat windows count up
@@ -562,6 +526,19 @@ impl Link {
     }
 }
 
+/// A valid reply to a telemetry poll, borrowing caller-owned sample storage.
+pub enum Reply<'a> {
+    /// A full reply, including only the battery reading from this poll.
+    Sample {
+        /// Complete telemetry, available until the sample storage is reused.
+        telemetry: &'a mut Telemetry,
+        /// Battery percentage from a selective VESC reply.
+        battery: Option<Percent>,
+    },
+    /// A header without telemetry switches the link to VESC fallback.
+    Disabled,
+}
+
 impl Link<()> {
     /// Forward battery observations directly to the consumer, with no stored history.
     #[must_use]
@@ -573,6 +550,17 @@ impl Link<()> {
         }
     }
 
+    /// Borrow a decoded sample from the supplied slot. Invalid or unexpected
+    /// payloads yield no reply, even if the slot still holds an older sample.
+    #[inline]
+    pub fn receive<'a>(
+        &mut self,
+        body: &[u8],
+        slot: &'a mut Option<Telemetry>,
+    ) -> Option<Reply<'a>> {
+        self.decode(body, slot)
+    }
+
     /// The percentage belongs to this reply only. An invalid or non-VESC reply
     /// cannot replay an old percentage.
     #[inline(always)]
@@ -581,9 +569,11 @@ impl Link<()> {
         body: &[u8],
         out: &mut Option<Telemetry>,
     ) -> (ReceiveStatus, Option<Percent>) {
-        let mut battery = None;
-        let status = self.decode(body, out, &mut battery);
-        (status, decode_percent(battery))
+        match self.receive(body, out) {
+            Some(Reply::Sample { battery, .. }) => (ReceiveStatus::Sample, battery),
+            Some(Reply::Disabled) => (ReceiveStatus::Disabled, None),
+            None => (ReceiveStatus::Error, None),
+        }
     }
 }
 
@@ -666,64 +656,52 @@ impl Link {
     /// 1-byte [`ReceiveStatus`] without copying [`Telemetry`] across the ABI boundary.
     #[inline(always)]
     pub fn receive_body_into(&mut self, body: &[u8], out: &mut Option<Telemetry>) -> ReceiveStatus {
-        let mut battery = None;
-        let status = self.decode(body, out, &mut battery);
-        if status != ReceiveStatus::Error {
-            self.last_vesc_battery_pct = battery;
+        match self.decode(body, out) {
+            Some(Reply::Sample { battery, .. }) => {
+                self.last_vesc_battery_pct = battery.and_then(|pct| encode_percent(pct.get()));
+                ReceiveStatus::Sample
+            }
+            Some(Reply::Disabled) => {
+                self.last_vesc_battery_pct = None;
+                ReceiveStatus::Disabled
+            }
+            None => ReceiveStatus::Error,
         }
-        status
     }
 }
 
 impl<B> Link<B> {
-    #[inline(always)]
-    fn decode(
-        &mut self,
-        body: &[u8],
-        out: &mut Option<Telemetry>,
-        battery: &mut EncodedPercent,
-    ) -> ReceiveStatus {
-        match body.first() {
-            #[cfg(not(target_os = "none"))]
-            Some(&COMM_GET_VALUES) => {
-                if self.pending != Some(PendingSource::Vesc) {
-                    return ReceiveStatus::Error;
+    #[inline]
+    fn decode<'a>(&mut self, body: &[u8], slot: &'a mut Option<Telemetry>) -> Option<Reply<'a>> {
+        let source = self.pending?;
+        let reply = match source {
+            PendingSource::Refloat => {
+                decode_refloat(body, slot)?;
+                match slot.as_mut() {
+                    Some(telemetry) => Reply::Sample {
+                        telemetry,
+                        battery: None,
+                    },
+                    None => Reply::Disabled,
                 }
-                let Some(sample) = decode_values(body) else {
-                    return ReceiveStatus::Error;
-                };
-                *out = Some(sample);
-                self.accept_source(PendingSource::Vesc, false);
-                ReceiveStatus::Sample
             }
-            Some(&COMM_GET_VALUES_SETUP_SELECTIVE) => {
-                if self.pending != Some(PendingSource::Vesc) {
-                    return ReceiveStatus::Error;
-                }
-                let Some(raw_pct) = decode_values_selective_into(body, Some(out)) else {
-                    return ReceiveStatus::Error;
-                };
-                *battery = raw_pct;
-                self.accept_source(PendingSource::Vesc, false);
-                ReceiveStatus::Sample
-            }
-            _ => {
-                if self.pending != Some(PendingSource::Refloat) {
-                    return ReceiveStatus::Error;
-                }
-                let status = decode_refloat_into(body, out);
-                match status {
-                    ReceiveStatus::Sample => {
-                        self.accept_source(PendingSource::Refloat, false);
+            PendingSource::Vesc => match body.first()? {
+                #[cfg(not(target_os = "none"))]
+                &COMM_GET_VALUES => Reply::Sample {
+                    telemetry: slot.insert(decode_values(body)?),
+                    battery: None,
+                },
+                _ => {
+                    let battery = decode_values_selective_into(body, Some(slot))?;
+                    Reply::Sample {
+                        telemetry: slot.as_mut()?,
+                        battery,
                     }
-                    ReceiveStatus::Disabled => {
-                        self.accept_source(PendingSource::Refloat, true);
-                    }
-                    ReceiveStatus::Error => {}
                 }
-                status
-            }
-        }
+            },
+        };
+        self.accept_source(source, matches!(reply, Reply::Disabled));
+        Some(reply)
     }
 }
 
@@ -766,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_refloat_into_matches_refloat_protocol_across_boundaries() {
+    fn decode_refloat_matches_refloat_protocol_across_boundaries() {
         let check = |body: &[u8]| {
             let mut got = Some(Telemetry {
                 source: Source::Vesc,
@@ -778,19 +756,29 @@ mod tests {
                 decivolts: Decivolts::try_new(500).unwrap(),
             });
             let sentinel = got;
-            let status = decode_refloat_into(body, &mut got);
-            match decode_lcm_poll_payload(body) {
-                Err(_) => {
-                    assert_eq!(status, ReceiveStatus::Error, "body={body:?}");
+            let mut link = Link::streaming();
+            assert_eq!(
+                link.request_universal_kind(),
+                UniversalRequest::IdentifyRefloat
+            );
+            let reply = link.receive(body, &mut got);
+            match (decode_lcm_poll_payload(body), reply) {
+                (Err(_), None) => {
                     assert_eq!(got, sentinel, "error must leave out untouched for {body:?}");
                 }
-                Ok(LcmPollReply::Disabled) => {
-                    assert_eq!(status, ReceiveStatus::Disabled, "body={body:?}");
+                (Ok(LcmPollReply::Disabled), Some(Reply::Disabled)) => {
                     assert_eq!(got, None, "disabled must clear out for {body:?}");
+                    assert!(
+                        link.in_vesc_fallback(),
+                        "disabled must enter VESC fallback for {body:?}"
+                    );
                 }
-                Ok(LcmPollReply::Active(sample)) => {
-                    assert_eq!(status, ReceiveStatus::Sample, "body={body:?}");
-                    let actual = got.expect("active decode returns a sample");
+                (Ok(LcmPollReply::Active(sample)), Some(Reply::Sample { telemetry, battery })) => {
+                    assert_eq!(
+                        battery, None,
+                        "refloat reply carries no VESC battery for {body:?}"
+                    );
+                    let actual = *telemetry;
                     let flags = sample.flags();
                     assert_eq!(
                         actual.source,
@@ -815,6 +803,16 @@ mod tests {
                         "current for {body:?}"
                     );
                     assert_eq!(actual.decivolts, sample.voltage(), "voltage for {body:?}");
+                }
+                (expected, actual) => {
+                    panic!(
+                        "refloat decode mismatch for {body:?}: expected={expected:?}, got={}",
+                        match actual {
+                            None => "None",
+                            Some(Reply::Disabled) => "Some(Disabled)",
+                            Some(Reply::Sample { .. }) => "Some(Sample)",
+                        }
+                    );
                 }
             }
         };

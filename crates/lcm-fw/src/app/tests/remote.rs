@@ -643,7 +643,7 @@ fn preview_bar_effect_renders_without_persisting_and_clear_reverts() {
 
     let render_once = |app: &mut App, p: &mut Mock, flags: u8| {
         let input = LightingInput {
-            telemetry: app.telemetry.current_ref(),
+            telemetry: app.telemetry.display(),
             prefs: &app.store.prefs,
             mode: IdleMode::Active,
             active_slot: None,
@@ -736,7 +736,7 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
         let fallback = telemetry_override
             .as_ref()
             .map(Telemetry::display_sample)
-            .or_else(|| app.telemetry.current_ref().copied());
+            .or_else(|| app.telemetry.display().copied());
         let input = LightingInput {
             telemetry: fallback.as_ref(),
             prefs: &app.store.prefs,
@@ -800,7 +800,7 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
         SettingsAction::PreviewPersonalColor(85),
     );
     assert_eq!(r.status, SettingsStatus::Ok);
-    let fallback = app.telemetry.current_ref().copied();
+    let fallback = app.telemetry.display().copied();
     let charge_input = LightingInput {
         telemetry: fallback.as_ref(),
         prefs: &app.store.prefs,

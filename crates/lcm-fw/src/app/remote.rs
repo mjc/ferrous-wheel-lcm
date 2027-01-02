@@ -1,6 +1,6 @@
 //! Remote settings requests, guarded edits and readback for the Update Bridge.
 
-use super::{App, Platform};
+use super::{App, Platform, Reading};
 use lcm_core::{
     anim::Effect,
     prefs::{AnimSlot, DutyAlertThreshold, HeadlightPreset},
@@ -40,6 +40,25 @@ pub(super) struct PendingSettings {
     guard_flags: u8,
 }
 
+impl Reading<'_> {
+    fn settings_guard_flags(&self) -> u8 {
+        let mut flags = GUARD_TELEMETRY_FRESH;
+        if self.control_pads().is_some() {
+            flags |= settings::GUARD_STATIONARY;
+        }
+        if self.locked() {
+            flags |= settings::GUARD_LOCKED;
+        }
+        if self.fault() {
+            flags |= settings::GUARD_FAULT_ACTIVE;
+        }
+        if !self.pads().is_clear() {
+            flags |= settings::GUARD_PADS_ACTIVE;
+        }
+        flags
+    }
+}
+
 impl App {
     /// Encode a queued remote settings response, clearing the pending slot and
     /// preparing for the bridge's selective VESC telemetry reply.
@@ -66,21 +85,18 @@ impl App {
     }
 
     fn settings_write_gate(&self) -> (u8, Option<SettingsStatus>) {
-        let fresh = self.telemetry.is_fresh();
-        let mut flags = self.telemetry.fresh_input().settings_guard_flags();
-        if fresh {
-            flags |= GUARD_TELEMETRY_FRESH;
-        } else if self.telemetry.comm_timeout_fault() {
-            // Preserve the bridge diagnostic without treating silence as a motor fault.
-            flags |= settings::GUARD_FAULT_ACTIVE;
-        }
+        let mut flags = match self.telemetry.live() {
+            Some(reading) => reading.settings_guard_flags(),
+            None if self.telemetry.comm_timeout_fault() => settings::GUARD_FAULT_ACTIVE,
+            None => 0,
+        };
         if self.menu.is_active() {
             flags |= GUARD_MENU_ACTIVE;
         }
         if !self.store.is_dirty() {
             flags |= GUARD_PREFS_SAVED;
         }
-        let denial = if !fresh {
+        let denial = if flags & GUARD_TELEMETRY_FRESH == 0 {
             Some(SettingsStatus::StaleTelemetry)
         } else if flags & settings::GUARD_LOCKED != 0 {
             Some(SettingsStatus::Locked)
