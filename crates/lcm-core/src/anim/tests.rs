@@ -335,6 +335,41 @@ fn fire_has_thermal_gradient_and_sparkle_fades_smoothly() {
 }
 
 #[test]
+fn render_options_fit_in_one_byte() {
+    assert_eq!(core::mem::size_of::<StepOrder>(), 1);
+    assert_eq!(core::mem::size_of::<Direction>(), 1);
+    assert_eq!(core::mem::size_of::<RenderOptions>(), 1);
+}
+
+#[test]
+fn typed_sparkle_keeps_rng_timing_when_hidden() {
+    let mut visible = Animator {
+        phase: 15,
+        ..Animator::new()
+    };
+    let mut hidden = visible;
+    for (step, phase, random, lit_pixel, value) in [
+        (StepOrder::Hold, 15, 0xace1, 3, 0),
+        (StepOrder::AdvanceBefore, 16, 0xd30f, 5, 255),
+        // AdvanceAfter uses the old phase (16), but the new random value.
+        (StepOrder::AdvanceAfter, 17, 0xf1a5, 7, 255),
+        (StepOrder::Hold, 17, 0xf1a5, 7, 238),
+        (StepOrder::AdvanceBefore, 18, 0xf1a5, 7, 221),
+    ] {
+        let options = RenderOptions::new(step, Direction::Normal);
+        let mut pixels = [[255; 3]; BAR_PIXELS];
+        visible.render_effect_with_step(Effect::Sparkle, 0, 255, options, Some(&mut pixels));
+        hidden.render_effect_with_step(Effect::Sparkle, 0, 255, options, None);
+        let mut expected_pixels = [[0; 3]; BAR_PIXELS];
+        expected_pixels[lit_pixel] = [value, 0, 0];
+        assert_eq!(visible.phase, phase, "{step:?}");
+        assert_eq!(visible.random, random, "{step:?}");
+        assert_eq!(hidden, visible, "{step:?}");
+        assert_eq!(pixels, expected_pixels, "{step:?}");
+    }
+}
+
+#[test]
 fn paced_render_holds_state_until_advance_is_true() {
     for effect in [
         Effect::RainbowBar,

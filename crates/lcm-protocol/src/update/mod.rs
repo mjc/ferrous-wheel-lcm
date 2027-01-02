@@ -12,6 +12,7 @@ mod bootloader;
 mod host;
 mod layout;
 mod manifest;
+mod shim;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -48,6 +49,7 @@ pub use manifest::{
     Manifest, ManifestParseError, manifest_version, parse_manifest, validate_manifest_header,
     verify_app,
 };
+pub use shim::{ShimImageError, validate_shim_image};
 pub use transfer::{
     InstallStep, Installer, Message, decode_request_payload, encode_page_response_into,
     encode_response_into,

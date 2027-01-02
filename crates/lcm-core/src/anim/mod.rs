@@ -316,17 +316,73 @@ struct Frame {
     flip: bool,
 }
 
+/// When an animation tick advances relative to the phase used for drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StepOrder {
+#[repr(u8)]
+pub enum StepOrder {
+    /// Use the current phase and leave animation state unchanged.
     Hold,
+    /// Advance one tick and use the new phase.
     AdvanceBefore,
+    /// Use the current phase and advance one tick.
     AdvanceAfter,
 }
 
+impl StepOrder {
+    /// Advance before drawing when a tick is due, or hold between ticks.
+    #[inline]
+    #[must_use]
+    pub const fn before_if(advance: bool) -> Self {
+        if advance {
+            Self::AdvanceBefore
+        } else {
+            Self::Hold
+        }
+    }
+}
+
+/// Bar direction for effects that support reversal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RenderOptions {
-    flip: bool,
-    step: StepOrder,
+#[repr(u8)]
+pub enum Direction {
+    /// Use the effect's normal direction.
+    Normal,
+    /// Reverse the effect's direction.
+    Flipped,
+}
+
+impl Direction {
+    /// Select the reversed direction when `flip` is true.
+    #[inline]
+    #[must_use]
+    pub const fn from_flip(flip: bool) -> Self {
+        if flip { Self::Flipped } else { Self::Normal }
+    }
+}
+
+/// Animation pacing and bar direction packed into one byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct RenderOptions(u8);
+
+impl RenderOptions {
+    const ADVANCE_AFTER: u8 = 1 << 2;
+
+    /// Combine a step order and bar direction.
+    #[inline]
+    #[must_use]
+    pub const fn new(step: StepOrder, direction: Direction) -> Self {
+        let step = match step {
+            StepOrder::Hold => 0,
+            StepOrder::AdvanceBefore => ANIM_ADVANCE_BEFORE,
+            StepOrder::AdvanceAfter => Self::ADVANCE_AFTER,
+        };
+        let direction = match direction {
+            Direction::Normal => 0,
+            Direction::Flipped => ANIM_FLIP,
+        };
+        Self(step | direction)
+    }
 }
 
 impl Frame {
@@ -450,14 +506,11 @@ impl Animator {
     /// Advance the animation without drawing a bar hidden by a higher priority scene.
     #[cfg(test)]
     pub fn advance(&mut self, effect: Effect) {
-        self.step_effect_oriented(
+        self.render_effect_with_step(
             effect,
             0,
             0,
-            RenderOptions {
-                flip: false,
-                step: StepOrder::AdvanceAfter,
-            },
+            RenderOptions::new(StepOrder::AdvanceAfter, Direction::Normal),
             None,
         );
     }
@@ -485,18 +538,11 @@ impl Animator {
         advance: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        self.step_effect_oriented(
+        self.render_effect_with_step(
             effect,
             hue,
             intensity,
-            RenderOptions {
-                flip: false,
-                step: if advance {
-                    StepOrder::AdvanceBefore
-                } else {
-                    StepOrder::Hold
-                },
-            },
+            RenderOptions::new(StepOrder::before_if(advance), Direction::Normal),
             Some(pixels),
         );
     }
@@ -510,14 +556,11 @@ impl Animator {
         flip_bar: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        self.step_effect_oriented(
+        self.render_effect_with_step(
             effect,
             hue,
             intensity,
-            RenderOptions {
-                flip: flip_bar,
-                step: StepOrder::AdvanceAfter,
-            },
+            RenderOptions::new(StepOrder::AdvanceAfter, Direction::from_flip(flip_bar)),
             Some(pixels),
         );
     }
@@ -533,14 +576,11 @@ impl Animator {
         draw: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        self.step_effect_oriented(
+        self.render_effect_with_step(
             effect,
             hue,
             intensity,
-            RenderOptions {
-                flip: flip_bar,
-                step: StepOrder::AdvanceAfter,
-            },
+            RenderOptions::new(StepOrder::AdvanceAfter, Direction::from_flip(flip_bar)),
             draw.then_some(pixels),
         );
     }
@@ -555,25 +595,21 @@ impl Animator {
         draw: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        let masked = flags & (ANIM_FLIP | ANIM_ADVANCE_BEFORE);
-        self.step_effect_oriented(
+        self.render_effect_with_step(
             effect,
             hue,
             intensity,
-            RenderOptions {
-                flip: masked & ANIM_FLIP != 0,
-                step: if masked & ANIM_ADVANCE_BEFORE != 0 {
-                    StepOrder::AdvanceBefore
-                } else {
-                    StepOrder::Hold
-                },
-            },
+            RenderOptions(flags & (ANIM_FLIP | ANIM_ADVANCE_BEFORE)),
             draw.then_some(pixels),
         );
     }
 
+    /// Draw an effect with the given pacing and bar direction.
+    ///
+    /// Pass `None` when an overlay hides the bar. The tick still updates phase
+    /// and random state as dictated by the effect and step order.
     #[inline(never)]
-    fn step_effect_oriented(
+    pub fn render_effect_with_step(
         &mut self,
         effect: Effect,
         hue: u8,
@@ -584,7 +620,7 @@ impl Animator {
         let speed = effect.original_speed();
         let is_sparkle = effect == Effect::Sparkle;
 
-        if options.step == StepOrder::AdvanceBefore {
+        if options.0 & ANIM_ADVANCE_BEFORE != 0 {
             self.phase = self.phase.wrapping_add(1);
             if let Some(speed) = speed {
                 self.subphase = self.subphase.wrapping_add(u16::from(speed));
@@ -599,7 +635,7 @@ impl Animator {
         } else {
             self.phase
         };
-        if options.step == StepOrder::AdvanceAfter {
+        if options.0 & RenderOptions::ADVANCE_AFTER != 0 {
             self.phase = self.phase.wrapping_add(1);
             if let Some(speed) = speed {
                 self.subphase = self.subphase.wrapping_add(u16::from(speed));
@@ -617,7 +653,7 @@ impl Animator {
             random: self.random.to_le_bytes()[0],
             hue,
             intensity,
-            flip: options.flip,
+            flip: options.0 & ANIM_FLIP != 0,
         };
         if let Some(original) = originals::from_effect(effect) {
             originals::render(original, effect_phase, intensity, pixels);
@@ -633,9 +669,7 @@ impl Animator {
     /// Render the Surfdado `RunningFlywheel` single moving RGB pixel pattern.
     #[cfg(not(target_os = "none"))]
     pub fn render_flywheel(&mut self, intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-        let phase = self.phase;
-        self.phase = self.phase.wrapping_add(1);
-        Self::paint_flywheel(phase, intensity, pixels);
+        self.render_flywheel_with_step(intensity, StepOrder::AdvanceAfter, pixels);
     }
 
     /// Render the Surfdado `RunningFlywheel` pattern, advancing phase beforehand
@@ -646,10 +680,27 @@ impl Animator {
         advance: bool,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        if advance {
-            self.phase = self.phase.wrapping_add(1);
+        self.render_flywheel_with_step(intensity, StepOrder::before_if(advance), pixels);
+    }
+
+    /// Draw the Surfdado `RunningFlywheel` pattern using the selected step order.
+    #[inline]
+    pub fn render_flywheel_with_step(
+        &mut self,
+        intensity: u8,
+        step: StepOrder,
+        pixels: &mut [[u8; 3]; BAR_PIXELS],
+    ) {
+        let next_phase = self.phase.wrapping_add(1);
+        let phase = if step == StepOrder::AdvanceBefore {
+            next_phase
+        } else {
+            self.phase
+        };
+        if step != StepOrder::Hold {
+            self.phase = next_phase;
         }
-        Self::paint_flywheel(self.phase, intensity, pixels);
+        Self::paint_flywheel(phase, intensity, pixels);
     }
 
     fn paint_flywheel(phase: u8, intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {

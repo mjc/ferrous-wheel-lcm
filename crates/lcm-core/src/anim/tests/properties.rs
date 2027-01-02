@@ -7,6 +7,14 @@ fn arb_pixels() -> impl Strategy<Value = [[u8; 3]; BAR_PIXELS]> {
     prop::array::uniform10(prop::array::uniform3(any::<u8>()))
 }
 
+fn arb_step_order() -> impl Strategy<Value = StepOrder> {
+    prop_oneof![
+        Just(StepOrder::Hold),
+        Just(StepOrder::AdvanceBefore),
+        Just(StepOrder::AdvanceAfter),
+    ]
+}
+
 proptest! {
     #[test]
     fn scale_u8_endpoints_monotonic_and_error_bound(
@@ -164,22 +172,98 @@ proptest! {
     }
 
     #[test]
+    fn typed_effect_matches_legacy_renderers(
+        phase in any::<u8>(),
+        random in any::<u16>(),
+        subphase in any::<u16>(),
+        initial_pixels in arb_pixels(),
+        ticks in prop::collection::vec(
+            (
+                arb_effect(), any::<u8>(), any::<u8>(),
+                any::<u8>(), any::<bool>(), any::<bool>(),
+            ),
+            1..48,
+        ),
+    ) {
+        let mut typed = Animator { phase, random, subphase };
+        let mut legacy = typed;
+        for (effect, hue, intensity, flags, advance_after, visible) in ticks {
+            let flip = flags & ANIM_FLIP != 0;
+            let advance_before = flags & ANIM_ADVANCE_BEFORE != 0;
+            let step = if advance_after {
+                StepOrder::AdvanceAfter
+            } else if advance_before {
+                StepOrder::AdvanceBefore
+            } else {
+                StepOrder::Hold
+            };
+            let direction = if flip { Direction::Flipped } else { Direction::Normal };
+            let mut typed_pixels = initial_pixels;
+            let mut legacy_pixels = initial_pixels;
+            let mut draw_only = typed;
+            let mut draw_only_pixels = initial_pixels;
+
+            typed.render_effect_with_step(
+                effect, hue, intensity, RenderOptions::new(step, direction),
+                visible.then_some(&mut typed_pixels),
+            );
+            if advance_after {
+                legacy.render_or_advance_oriented(
+                    effect, hue, intensity, flip, visible, &mut legacy_pixels,
+                );
+            } else {
+                legacy.render_or_advance_paced(
+                    effect, hue, intensity, flags, visible, &mut legacy_pixels,
+                );
+            }
+            prop_assert_eq!(typed, legacy);
+            prop_assert_eq!(typed_pixels, legacy_pixels);
+            if !visible {
+                prop_assert_eq!(typed_pixels, initial_pixels);
+                continue;
+            }
+            match (step, flip) {
+                (StepOrder::AdvanceAfter, false) => {
+                    draw_only.render_effect(effect, hue, intensity, &mut draw_only_pixels);
+                }
+                (StepOrder::AdvanceAfter, true) => {
+                    draw_only.render_effect_oriented(
+                        effect, hue, intensity, true, &mut draw_only_pixels,
+                    );
+                }
+                (_, false) => {
+                    draw_only.render_effect_paced(
+                        effect, hue, intensity, advance_before, &mut draw_only_pixels,
+                    );
+                }
+                (_, true) => continue,
+            }
+            prop_assert_eq!(typed, draw_only);
+            prop_assert_eq!(typed_pixels, draw_only_pixels);
+        }
+    }
+
+    #[test]
     fn flip_bar_reverses_oriented_effects_at_any_phase(
-        effect in prop_oneof![Just(Effect::RainbowBar), Just(Effect::Scroll120), Just(Effect::Comet)],
-        steps in 0u8..64,
+        effect in prop_oneof![
+            Just(Effect::RainbowBar), Just(Effect::Scroll120), Just(Effect::Comet), Just(Effect::Fire),
+        ],
+        phase in any::<u8>(),
+        step in arb_step_order(),
         hue in any::<u8>(),
         intensity in any::<u8>(),
     ) {
-        let mut normal = Animator::new();
-        let mut flipped = Animator::new();
-        for _ in 0..steps {
-            normal.advance(effect);
-            flipped.advance(effect);
-        }
+        let mut normal = Animator { phase, ..Animator::new() };
+        let mut flipped = normal;
         let mut p_norm = [[0; 3]; BAR_PIXELS];
         let mut p_flip = [[0; 3]; BAR_PIXELS];
-        normal.render_effect_oriented(effect, hue, intensity, false, &mut p_norm);
-        flipped.render_effect_oriented(effect, hue, intensity, true, &mut p_flip);
+        normal.render_effect_with_step(
+            effect, hue, intensity, RenderOptions::new(step, Direction::Normal), Some(&mut p_norm),
+        );
+        flipped.render_effect_with_step(
+            effect, hue, intensity, RenderOptions::new(step, Direction::Flipped), Some(&mut p_flip),
+        );
+        prop_assert_eq!(normal, flipped);
         for i in 0..BAR_PIXELS {
             prop_assert_eq!(p_flip[i], p_norm[BAR_PIXELS - 1 - i]);
         }
@@ -238,22 +322,43 @@ proptest! {
     }
 
     #[test]
-    fn flywheel_lights_single_pixel_per_tick(
-        steps in prop::collection::vec(any::<u8>(), 0..90),
+    fn typed_flywheel_matches_legacy_and_lights_single_pixel(
+        mut phase in any::<u8>(),
+        steps in prop::collection::vec((arb_step_order(), any::<u8>()), 1..90),
     ) {
-        let mut a = Animator::new();
-        let mut p = [[0; 3]; BAR_PIXELS];
-        for (tick, intensity) in steps.into_iter().enumerate() {
-            a.render_flywheel(intensity, &mut p);
-            let phase = (tick % 256) as u8;
-            let expected_pos = usize::from(phase % 10);
-            let expected_ch = usize::from((phase / 10) % 3);
+        let mut typed = Animator { phase, ..Animator::new() };
+        let mut legacy = typed;
+        let mut typed_pixels = [[0; 3]; BAR_PIXELS];
+        let mut legacy_pixels = typed_pixels;
+        for (step, intensity) in steps {
+            typed.render_flywheel_with_step(intensity, step, &mut typed_pixels);
+            match step {
+                StepOrder::Hold => {
+                    legacy.render_flywheel_paced(intensity, false, &mut legacy_pixels);
+                }
+                StepOrder::AdvanceBefore => {
+                    legacy.render_flywheel_paced(intensity, true, &mut legacy_pixels);
+                }
+                StepOrder::AdvanceAfter => {
+                    legacy.render_flywheel(intensity, &mut legacy_pixels);
+                }
+            }
+            prop_assert_eq!(typed, legacy);
+            prop_assert_eq!(typed_pixels, legacy_pixels);
+
+            let next_phase = phase.wrapping_add(1);
+            let paint_phase = if step == StepOrder::AdvanceBefore { next_phase } else { phase };
+            let expected_pos = usize::from(paint_phase % 10);
+            let expected_ch = usize::from((paint_phase / 10) % 3);
             let mut expected_px = [0u8; 3];
             expected_px[expected_ch] = intensity;
-            for (idx, px) in p.iter().enumerate() {
+            for (idx, px) in typed_pixels.iter().enumerate() {
                 prop_assert_eq!(*px, if idx == expected_pos { expected_px } else { [0; 3] });
             }
-            prop_assert_eq!(a.phase(), phase.wrapping_add(1));
+            if step != StepOrder::Hold {
+                phase = next_phase;
+            }
+            prop_assert_eq!(typed.phase(), phase);
         }
     }
 }

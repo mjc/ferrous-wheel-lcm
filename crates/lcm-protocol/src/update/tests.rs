@@ -1,8 +1,148 @@
-use hk32f030m::PAGE_SIZE;
+use hk32f030m::{INITIAL_MSP, PAGE_SIZE, SHIM_VECTORS_LEN};
 use vesc_protocol::{LeWriter, parse_short_frame, seal_short_frame};
 
 use super::layout::{DATA_OFFSET, MANIFEST_CRC_OFFSET};
 use super::*;
+
+const SHIM_CODE_OFFSET: usize = SHIM_VECTORS_LEN + SHIM_MARKER.len();
+const SHIM_CODE_START: u32 = SHIM_BASE + 72;
+const MIN_SHIM_LEN: usize = SHIM_CODE_OFFSET + 2;
+
+fn shim_image() -> [u8; SHIM_SIZE] {
+    let mut image = [0; SHIM_SIZE];
+    image[..4].copy_from_slice(&INITIAL_MSP.to_le_bytes());
+    for vector in image[4..SHIM_VECTORS_LEN].as_chunks_mut::<4>().0 {
+        *vector = (SHIM_CODE_START | 1).to_le_bytes();
+    }
+    image[SHIM_VECTORS_LEN..SHIM_CODE_OFFSET].copy_from_slice(SHIM_MARKER);
+    image
+}
+
+fn set_shim_vector(image: &mut [u8], index: usize, value: u32) {
+    let offset = index * 4;
+    image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn assert_invalid_shim_vector(image: &mut [u8], index: usize, value: u32, code_end: u32) {
+    set_shim_vector(image, index, value);
+    assert_eq!(
+        validate_shim_image(image),
+        Err(ShimImageError::InvalidVector {
+            index,
+            value,
+            code_start: SHIM_CODE_START,
+            code_end,
+        })
+    );
+}
+
+#[test]
+fn shim_accepts_inclusive_size_and_handler_bounds() {
+    let mut image = shim_image();
+    assert_eq!(validate_shim_image(&image[..MIN_SHIM_LEN]), Ok(()));
+
+    let final_halfword = SHIM_BASE + SHIM_SIZE_U32 - 2;
+    set_shim_vector(&mut image, 15, final_halfword | 1);
+    assert_eq!(validate_shim_image(&image), Ok(()));
+}
+
+#[test]
+fn shim_accepts_an_unaligned_image_slice() {
+    #[repr(align(4))]
+    struct Aligned([u8; SHIM_SIZE + 1]);
+
+    let mut storage = Aligned([0; SHIM_SIZE + 1]);
+    storage.0[1..].copy_from_slice(&shim_image());
+    assert_eq!(validate_shim_image(&storage.0[1..]), Ok(()));
+}
+
+#[test]
+fn shim_rejects_lengths_outside_the_slot_bounds() {
+    let image = shim_image();
+    for len in [0, MIN_SHIM_LEN - 1] {
+        assert_eq!(
+            validate_shim_image(&image[..len]),
+            Err(ShimImageError::InvalidLength { len })
+        );
+    }
+
+    let mut oversized = [0; SHIM_SIZE + 1];
+    oversized[..SHIM_SIZE].copy_from_slice(&image);
+    assert_eq!(
+        validate_shim_image(&oversized),
+        Err(ShimImageError::InvalidLength { len: SHIM_SIZE + 1 })
+    );
+}
+
+#[test]
+fn shim_rejects_wrong_initial_msp() {
+    let mut image = shim_image();
+    let actual = INITIAL_MSP - 4;
+    set_shim_vector(&mut image, 0, actual);
+    assert_eq!(
+        validate_shim_image(&image),
+        Err(ShimImageError::InvalidInitialMsp { actual })
+    );
+}
+
+#[test]
+fn shim_rejects_mismatch_at_every_marker_byte() {
+    for offset in SHIM_VECTORS_LEN..SHIM_CODE_OFFSET {
+        let mut image = shim_image();
+        image[offset] ^= 1;
+        assert_eq!(
+            validate_shim_image(&image),
+            Err(ShimImageError::MarkerMismatch)
+        );
+    }
+}
+
+#[test]
+fn shim_rejects_non_thumb_reset_vector() {
+    let mut image = shim_image();
+    assert_invalid_shim_vector(
+        &mut image[..MIN_SHIM_LEN],
+        1,
+        SHIM_CODE_START,
+        SHIM_CODE_START,
+    );
+}
+
+#[test]
+fn shim_rejects_targets_in_the_vector_table_or_marker() {
+    let mut image = shim_image();
+    for target in [SHIM_BASE + 62, SHIM_CODE_START - 2] {
+        assert_invalid_shim_vector(&mut image[..MIN_SHIM_LEN], 1, target | 1, SHIM_CODE_START);
+    }
+}
+
+#[test]
+fn shim_rejects_targets_without_room_for_a_complete_halfword() {
+    let mut image = shim_image();
+    let target = SHIM_CODE_START + 2;
+    // At the minimum length this target is image_end. With one trailing byte
+    // it is image_end - 1. Both targets are halfword aligned.
+    assert_invalid_shim_vector(&mut image[..MIN_SHIM_LEN], 1, target | 1, SHIM_CODE_START);
+    assert_invalid_shim_vector(
+        &mut image[..MIN_SHIM_LEN + 1],
+        1,
+        target | 1,
+        SHIM_CODE_START + 1,
+    );
+}
+
+#[test]
+fn shim_checks_every_non_reset_handler() {
+    for index in 2..16 {
+        let mut image = shim_image();
+        assert_invalid_shim_vector(
+            &mut image[..MIN_SHIM_LEN],
+            index,
+            SHIM_CODE_START,
+            SHIM_CODE_START,
+        );
+    }
+}
 
 fn body() -> [u8; MIN_APP_LEN] {
     let mut b = [0xff; MIN_APP_LEN];
