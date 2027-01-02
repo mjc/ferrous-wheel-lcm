@@ -4,6 +4,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use proptest::prelude::*;
 
+// Reference schedule for the discovery model, independent of the firmware encoding.
+const PHASE_REFLOAT_UNIDENTIFIED: u8 = 0;
+const PHASE_REFLOAT_UNIDENTIFIED_MAX_MISS: u8 = 2;
+const PHASE_REFLOAT_IDENTIFIED: u8 = 3;
+const PHASE_REFLOAT_IDENTIFIED_MAX_MISS: u8 = 5;
+const PHASE_VESC_FALLBACK_MIN: u8 = 6;
+const PHASE_VESC_FALLBACK_FULL: u8 = 54;
+
 struct SelectiveFields {
     mask: u32,
     curr_in: i32,
