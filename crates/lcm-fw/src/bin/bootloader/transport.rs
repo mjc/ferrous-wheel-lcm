@@ -6,7 +6,9 @@ use super::{
     nonzero_u32,
 };
 use hk32f030m::hal::{
-    clock::BootPeripherals, flash::FlashPage, time::MillisecondTick, usart::Uart1Ready,
+    clock::BootPeripherals,
+    flash::FlashPage,
+    usart::{RxPoll, TransmitTimeout},
 };
 use lcm_fw::board::TX_TIMEOUT_MS;
 use lcm_protocol::update::{BodyPage, ImageVersion};
@@ -43,9 +45,10 @@ pub(super) enum TransportError {
     Exhausted,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Transport<'a>(pub(super) &'a BootPeripherals);
 
-impl Transport<'_> {
+impl<'hw> Transport<'hw> {
     /// Retry invalid frames within the caller's shared poll budget.
     #[inline(always)]
     pub(super) fn request<'a, T>(
@@ -61,27 +64,9 @@ impl Transport<'_> {
             }
             Request::Body(page, echoed_version) => (RequestPage::body(page), echoed_version),
         };
-        let value = remaining
-            .find_map(
-                |()| match drive_wire(&self.0.uart1, &self.0.tick, frame, page, version) {
-                    WireProgress::TransmitTimeout => Some(Err(TransportError::TransmitTimeout)),
-                    WireProgress::NextFrame => None,
-                    WireProgress::PageReady => {
-                        #[expect(unsafe_code, reason = "PageReady certifies this response")]
-                        // SAFETY: drive_wire just checked this complete response.
-                        let reply = unsafe { frame.received() };
-                        accept(VerifiedReply(reply)).map(Ok)
-                    }
-                },
-            )
-            .unwrap_or(Err(TransportError::Exhausted))?;
-        #[expect(
-            unsafe_code,
-            reason = "only a complete accepted response stops the iterator successfully"
-        )]
-        // SAFETY: The iterator stops on the accepted frame, before any further writes.
-        let reply = unsafe { frame.received() };
-        Ok((reply, value))
+        frame.request(*self, page, version, remaining, |reply| {
+            accept(VerifiedReply(reply))
+        })
     }
 
     pub(super) fn receive_page<'a>(
@@ -100,69 +85,34 @@ impl Transport<'_> {
 
     /// Send up to three completion frames, with a gap after each successful send.
     pub(super) fn send_confirmations(&self, frame: &mut FrameBuffer, version: ImageVersion) {
-        let _ = (0..CONFIRM_COUNT).all(|_| {
-            !matches!(
-                drive_wire(
-                    &self.0.uart1,
-                    &self.0.tick,
-                    frame,
-                    RequestPage::CONFIRMATION,
-                    version.get(),
-                ),
-                WireProgress::TransmitTimeout
-            )
-        });
-    }
-}
-
-#[repr(u32)]
-enum WireProgress {
-    TransmitTimeout,
-    /// The reply window or confirmation gap elapsed, or a frame was rejected.
-    NextFrame,
-    PageReady,
-}
-
-/// Send one frame, then pace a confirmation or validate a page reply.
-#[inline(never)]
-fn drive_wire(
-    uart: &Uart1Ready,
-    tick: &MillisecondTick,
-    frame: &mut FrameBuffer,
-    page: RequestPage,
-    version: u32,
-) -> WireProgress {
-    let page = page.header();
-    let request_bytes = frame.prepare_request(page, version);
-
-    // Bound the RX drain so a permanently faulted RX line cannot hang bootloader.
-    uart.drain_rx(MAX_DRAIN_POLLS);
-
-    if uart
-        .write_all_before(tick, request_bytes, TX_BUDGET)
-        .is_err()
-    {
-        return WireProgress::TransmitTimeout;
+        let _ = (0..CONFIRM_COUNT).all(|_| frame.confirm(*self, version.get()));
     }
 
-    if page.is_confirmation() {
-        for _ in 0..CONFIRM_GAP_TICKS {
-            while !tick.tick() {}
+    /// Pace a confirmation or open a single receive window after transmission.
+    #[inline(always)]
+    pub(super) fn send(
+        &self,
+        bytes: &[u8],
+        confirmation: bool,
+    ) -> Result<Option<impl Iterator<Item = RxPoll> + use<'hw>>, TransmitTimeout> {
+        let peripherals = self.0;
+        // Bound the drain so a permanently faulted RX line cannot hang the bootloader.
+        peripherals.uart1.drain_rx(MAX_DRAIN_POLLS);
+        peripherals
+            .uart1
+            .write_all_before(&peripherals.tick, bytes, TX_BUDGET)?;
+        if confirmation {
+            for _ in 0..CONFIRM_GAP_TICKS {
+                while !peripherals.tick.tick() {}
+            }
+            return Ok(None);
         }
-        return WireProgress::NextFrame;
-    }
 
-    let mut ticks_left = nonzero_u32(RX_TIMEOUT_MS);
-    let incoming = from_fn(|| {
-        ticks_left = core::num::NonZeroU32::new(ticks_left.get() - u32::from(tick.tick()))?;
-        Some(uart.poll_rx())
-    });
-    if frame
-        .read_response(incoming)
-        .is_some_and(|reply| reply.has_valid_response(page))
-    {
-        WireProgress::PageReady
-    } else {
-        WireProgress::NextFrame
+        let mut ticks_left = nonzero_u32(RX_TIMEOUT_MS);
+        Ok(Some(from_fn(move || {
+            ticks_left =
+                core::num::NonZeroU32::new(ticks_left.get() - u32::from(peripherals.tick.tick()))?;
+            Some(peripherals.uart1.poll_rx())
+        })))
     }
 }

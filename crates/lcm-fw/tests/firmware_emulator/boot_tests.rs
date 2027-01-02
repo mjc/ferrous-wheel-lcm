@@ -1,49 +1,92 @@
 use super::machine::*;
 use super::*;
 
+/// Stage-0 harness with read-only flash and the reset stack pointer. SRAM stays
+/// unmapped, so even a temporary stack spill during verification faults.
+fn stage0_cpu<D: 'static>(data: D, flash: &[u8; FLASH_SIZE]) -> Unicorn<'static, D> {
+    let mut cpu =
+        Unicorn::new_with_data(Arch::ARM, Mode::MCLASS | Mode::THUMB, data).expect("init unicorn");
+    cpu.ctl_set_cpu_model(ArmCpuModel::CORTEX_M0 as i32)
+        .unwrap();
+    cpu.mem_map(ROM, FLASH_SIZE as u64, Prot::READ | Prot::EXEC)
+        .unwrap();
+    cpu.mem_write(ROM, flash).unwrap();
+    cpu.reg_write(RegisterARM::SP, u64::from(INITIAL_MSP))
+        .unwrap();
+    cpu
+}
+
+/// Run Stage-0 to its Stage-1 handoff, or return `None` after proving that it
+/// is parked in the halt loop.
+fn run_stage0<D>(cpu: &mut Unicorn<'_, D>) -> Option<u64> {
+    cpu.add_block_hook(
+        u64::from(BL_BASE),
+        ROM + FLASH_SIZE as u64 - 1,
+        |uc, _, _| {
+            uc.emu_stop().unwrap();
+        },
+    )
+    .unwrap();
+
+    let mut reset = [0; 4];
+    cpu.mem_read(ROM + 4, &mut reset).unwrap();
+    cpu.emu_start(u64::from(u32::from_le_bytes(reset)), 0, 0, 250_000)
+        .unwrap();
+    assert_eq!(
+        cpu.reg_read(RegisterARM::SP).unwrap(),
+        u64::from(INITIAL_MSP)
+    );
+    let pc = cpu.reg_read(RegisterARM::PC).unwrap();
+    if pc >= u64::from(BL_BASE) {
+        return Some(pc);
+    }
+
+    // Running out of budget while hashing also leaves PC in the shim. Step on
+    // and require the two-instruction `nop; b` halt cycle.
+    let mut trace = [(0_u64, 0_u16); 4];
+    for step in &mut trace {
+        let pc = cpu.reg_read(RegisterARM::PC).unwrap();
+        let mut insn = [0; 2];
+        cpu.mem_read(pc, &mut insn).unwrap();
+        *step = (pc, u16::from_le_bytes(insn));
+        cpu.emu_start(pc | 1, 0, 0, 1).unwrap();
+    }
+    assert_eq!(trace[..2], trace[2..], "shim is not halted: {trace:x?}");
+    let mut cycle = [trace[0], trace[1]];
+    cycle.sort_unstable();
+    let [(head, nop), (tail, branch)] = cycle;
+    assert!(
+        tail < ROM + SHIM_SIZE as u64,
+        "halt outside shim: {tail:#x}"
+    );
+    assert_eq!(
+        (tail - head, nop, branch),
+        (2, 0xbf00, 0xe7fd),
+        "shim is not in its `nop; b` halt loop: {trace:x?}"
+    );
+    None
+}
+
+fn stage1_entry(image: &[u8]) -> u64 {
+    let header = lcm_protocol::update::BlHeader::parse(image.first_chunk().unwrap());
+    u64::from(header.entry_pc & !1)
+}
+
 #[test]
 fn shim_selects_the_first_valid_slot_without_touching_sram() {
     use lcm_protocol::update::{BL_HEADER_LEN, BlHeader, bootloader_fnv1a};
 
-    // Cold reset only needs the reset flags and read-only flash. Leave SRAM
-    // unmapped so even a temporary stack spill during verification faults.
+    // Cold reset only needs the reset flags and read-only flash.
     fn handoff(flash: &[u8; FLASH_SIZE]) -> Option<u64> {
-        let mut cpu = Unicorn::new(Arch::ARM, Mode::MCLASS | Mode::THUMB).unwrap();
-        cpu.ctl_set_cpu_model(ArmCpuModel::CORTEX_M0 as i32)
-            .unwrap();
-        cpu.mem_map(ROM, FLASH_SIZE as u64, Prot::READ | Prot::EXEC)
-            .unwrap();
+        let mut cpu = stage0_cpu((), flash);
         cpu.mem_map(u64::from(RCC_BASE), 4096, Prot::READ).unwrap();
-        cpu.mem_write(ROM, flash).unwrap();
-        cpu.reg_write(RegisterARM::SP, u64::from(INITIAL_MSP))
-            .unwrap();
-        cpu.add_block_hook(
-            u64::from(BL_BASE),
-            ROM + FLASH_SIZE as u64 - 1,
-            |uc, _, _| {
-                uc.emu_stop().unwrap();
-            },
-        )
-        .unwrap();
-
-        let reset = u32::from_le_bytes(flash[4..8].try_into().unwrap());
-        cpu.emu_start(u64::from(reset), 0, 0, 250_000).unwrap();
-        assert_eq!(
-            cpu.reg_read(RegisterARM::SP).unwrap(),
-            u64::from(INITIAL_MSP)
-        );
-        let pc = cpu.reg_read(RegisterARM::PC).unwrap();
-        (pc >= u64::from(BL_BASE)).then_some(pc)
+        run_stage0(&mut cpu)
     }
 
     let bins = build_firmware();
-    let entry = |image: &[u8]| {
-        let header = BlHeader::parse(image.first_chunk().unwrap());
-        u64::from(header.entry_pc & !1)
-    };
     let updater = package_app(ImageVersion::try_new(1).unwrap(), &bins.updater).unwrap();
     let mut flash = build_flash_image(&bins.shim, &bins.bootloader, &updater);
-    assert_eq!(handoff(&flash), Some(entry(&bins.bootloader)));
+    assert_eq!(handoff(&flash), Some(stage1_entry(&bins.bootloader)));
 
     // A correct checksum alone cannot authorize a jump into the header,
     // to a non-Thumb address, or past the last complete instruction.
@@ -57,14 +100,127 @@ fn shim_selects_the_first_valid_slot_without_touching_sram() {
         image[..BL_HEADER_LEN].copy_from_slice(&invalid.encode());
         invalid.fnv32 = bootloader_fnv1a(image).unwrap();
         image[..BL_HEADER_LEN].copy_from_slice(&invalid.encode());
-        assert_eq!(handoff(&candidate), Some(entry(&bins.updater)));
+        assert_eq!(handoff(&candidate), Some(stage1_entry(&bins.updater)));
     }
 
     // Leave both headers intact and invalidate only the last covered byte.
     flash[SHIM_SIZE + bins.bootloader.len() - 1] ^= 1;
-    assert_eq!(handoff(&flash), Some(entry(&bins.updater)));
+    assert_eq!(handoff(&flash), Some(stage1_entry(&bins.updater)));
     flash[BOOTLOADER_SIZE + bins.updater.len() - 1] ^= 1;
     assert_eq!(handoff(&flash), None);
+}
+
+#[test]
+fn shim_warm_reset_latches_power_before_hashing_with_sram_unmapped() {
+    use hk32f030m::regs::AhbClocks;
+
+    #[derive(Debug, PartialEq)]
+    enum Access {
+        Read(u64),
+        Write(u64, i64),
+        /// First data read of either Stage-1 slot.
+        SlotRead,
+    }
+
+    // HK32 resets PA1..PA7 to analog; the SWD pins stay in alternate function.
+    const MODER_RESET: u32 = SWD_MODER_AF | 0x0000_fffc;
+    const MODER_LATCHED: u32 = (MODER_RESET & !(0b11 << 4)) | (0b01 << 4);
+    const MODER: u64 = (GPIOA_BASE + GPIO_MODER) as u64;
+    const BSRR: u64 = (GPIOA_BASE + GPIO_BSRR) as u64;
+
+    fn warm_handoff(flash: &[u8; FLASH_SIZE], csr: u32) -> Option<u64> {
+        let mut cpu = stage0_cpu(Vec::<Access>::new(), flash);
+        for base in [RCC_BASE, GPIOA_BASE] {
+            cpu.mem_map(u64::from(base), 4096, Prot::READ | Prot::WRITE)
+                .unwrap();
+        }
+        cpu.mem_write(RCC_CSR, &csr.to_le_bytes()).unwrap();
+        cpu.mem_write(MODER, &MODER_RESET.to_le_bytes()).unwrap();
+        cpu.add_mem_hook(
+            HookType::MEM_READ,
+            u64::from(RCC_BASE),
+            u64::from(u32::MAX),
+            |uc, _, addr, _, _| {
+                uc.get_data_mut().push(Access::Read(addr));
+                true
+            },
+        )
+        .unwrap();
+        cpu.add_mem_hook(
+            HookType::MEM_WRITE,
+            0,
+            u64::from(u32::MAX),
+            |uc, _, addr, _, value| {
+                uc.get_data_mut().push(Access::Write(addr, value));
+                true
+            },
+        )
+        .unwrap();
+        cpu.add_mem_hook(
+            HookType::MEM_READ,
+            u64::from(BL_BASE),
+            ROM + FLASH_SIZE as u64 - 1,
+            |uc, _, _, _, _| {
+                let log = uc.get_data_mut();
+                if !log.contains(&Access::SlotRead) {
+                    log.push(Access::SlotRead);
+                }
+                true
+            },
+        )
+        .unwrap();
+
+        let entry = run_stage0(&mut cpu);
+
+        let ahb = AhbClocks::GPIOA.bits();
+        assert_eq!(
+            cpu.get_data().as_slice(),
+            [
+                Access::Read(RCC_CSR),
+                Access::Read(RCC_AHBENR),
+                Access::Write(RCC_AHBENR, i64::from(ahb)),
+                // Clock-gate synchronization before the first GPIO access.
+                Access::Read(RCC_AHBENR),
+                Access::Write(BSRR, i64::from(PA2_BIT)),
+                Access::Read(MODER),
+                Access::Write(MODER, i64::from(MODER_LATCHED)),
+                Access::Write(BSRR, i64::from(PA2_BIT)),
+                Access::SlotRead,
+            ],
+            "PA2 must be latched before hashing, with RCC_CSR never written (csr={csr:#x})"
+        );
+        for (addr, expected) in [
+            (RCC_CSR, csr),
+            (RCC_AHBENR, ahb),
+            (MODER, MODER_LATCHED),
+            (BSRR, PA2_BIT),
+        ] {
+            let mut word = [0; 4];
+            cpu.mem_read(addr, &mut word).unwrap();
+            assert_eq!(u32::from_le_bytes(word), expected, "register {addr:#x}");
+        }
+        entry
+    }
+
+    let bins = build_firmware();
+    let updater = package_app(ImageVersion::try_new(1).unwrap(), &bins.updater).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &updater);
+    let mut without_a = flash;
+    without_a[SHIM_SIZE + bins.bootloader.len() - 1] ^= 1;
+    let mut without_either = without_a;
+    without_either[BOOTLOADER_SIZE + bins.updater.len() - 1] ^= 1;
+
+    for csr in [rcc::CSR_SFTRSTF, rcc::CSR_IWDGRSTF] {
+        assert_eq!(
+            warm_handoff(&flash, csr),
+            Some(stage1_entry(&bins.bootloader))
+        );
+        assert_eq!(
+            warm_handoff(&without_a, csr),
+            Some(stage1_entry(&bins.updater))
+        );
+        assert_eq!(warm_handoff(&without_either, csr), None);
+    }
 }
 
 #[test]
@@ -318,6 +474,38 @@ fn unicorn_bootloader_4s_hold_and_enter_ota_soft_reset_upgrade() {
         res2b.app_stack_bytes,
         res2b.confirms
     );
+}
+
+#[test]
+fn unicorn_recovery_hold_tolerates_49_released_ticks_but_not_50() {
+    // One button sample per tick, so each range length is the release streak.
+    const RELEASE_49: [(u32, u32); 1] = [(500, 549)];
+    const RELEASE_50: [(u32, u32); 1] = [(500, 550)];
+
+    let bins = build_firmware();
+    let app_v1 = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let app_v2 = package_app(ImageVersion::try_new(2).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &app_v1);
+    // Cut at manifest invalidation: enough to prove recovery was entered.
+    let config = |releases: &'static [(u32, u32)]| EmuConfig {
+        hold_ms: 4_200,
+        hold_bounce_ranges: releases,
+        sender_image: Some(app_v2),
+        allow_flash_writes: true,
+        cut: Some(FlashCut::Erase { replace: 0 }),
+        ..EmuConfig::cold_boot()
+    };
+
+    let held = run_unicorn(&flash, config(&RELEASE_49));
+    assert_eq!(held.stop_reason, Some(StopReason::PowerCut));
+    assert_eq!(held.recovery_pages, [MANIFEST_PAGE_INDEX]);
+    assert!(!held.app_entered);
+
+    let released = run_unicorn(&flash, config(&RELEASE_50));
+    assert_app_running_cleanly(&released);
+    assert_eq!(released.recovery_requests, 0);
+    assert_eq!(released.erase_count, 0);
+    assert!(released.bl_grb.is_empty());
 }
 
 #[test]
