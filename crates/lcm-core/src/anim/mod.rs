@@ -331,7 +331,7 @@ struct RenderOptions {
 
 impl Frame {
     #[inline(never)]
-    fn pixel(&self, pos: u8) -> [u8; 3] {
+    fn legacy_pixel(&self, pos: u8) -> Option<[u8; 3]> {
         let phase = self.phase;
         let intensity = self.intensity;
         let mut hue = self.hue;
@@ -393,7 +393,7 @@ impl Frame {
                 intensity,
             ),
             Effect::Temper | Effect::Interference | Effect::EddyCurrent | Effect::Weld => {
-                return originals::original_pixel(self.effect, pos, phase, intensity);
+                return None;
             }
             Effect::Solid => intensity,
             Effect::Battery => {
@@ -403,11 +403,11 @@ impl Frame {
             Effect::Off => 0,
             Effect::Breathe => scale_u8(tri_wave(phase), intensity),
         };
-        if value == 0 {
+        Some(if value == 0 {
             [0; 3]
         } else {
             hsv_to_rgb(hue, value)
-        }
+        })
     }
 }
 
@@ -619,8 +619,14 @@ impl Animator {
             intensity,
             flip: options.flip,
         };
-        for (pos, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
-            *pixel = frame.pixel(pos);
+        if let Some(original) = originals::from_effect(effect) {
+            originals::render(original, effect_phase, intensity, pixels);
+        } else {
+            for (pos, pixel) in (0..BAR_LEN).zip(pixels.iter_mut()) {
+                if let Some(rgb) = frame.legacy_pixel(pos) {
+                    *pixel = rgb;
+                }
+            }
         }
     }
 
