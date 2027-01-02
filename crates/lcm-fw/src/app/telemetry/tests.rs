@@ -83,6 +83,27 @@ fn parked_payload() -> [u8; 12] {
     buf[..len].try_into().unwrap()
 }
 
+#[cfg(feature = "pixel-stream")]
+#[test]
+fn ingest_delivers_the_borrowed_rgb_relay_with_its_sample() {
+    let mut tracker = TelemetryTracker::new();
+    let _ = tracker.request(false);
+    let mut payload = [42; 50];
+    payload[..12].copy_from_slice(&parked_payload());
+    payload[12..20].copy_from_slice(&[100, 50, 20, b'R', b'G', b'B', 1, 7]);
+
+    let (evidence, observed) = tracker.ingest(Some(&payload), FootpadState::None, |sample| {
+        assert_eq!(sample.telemetry.decivolts.get(), 600);
+        assert_eq!(sample.battery, None);
+        let (seq, pixels) = sample.relay.unwrap().parts();
+        assert_eq!(seq, 7);
+        assert!(core::ptr::eq(pixels, payload.last_chunk::<30>().unwrap()));
+    });
+    assert!(observed.is_some());
+    assert_eq!(evidence, ShutdownEvidence::Parked);
+    assert!(tracker.is_fresh());
+}
+
 fn riding_payload(duty: i8, fault: u8) -> [u8; 12] {
     let (buf, len) = refloat_payload(RefloatSpec {
         state: RefloatState::Running,

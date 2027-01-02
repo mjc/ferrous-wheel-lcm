@@ -63,6 +63,29 @@ fn valid_refloat_body() -> [u8; 12] {
     ]
 }
 
+#[test]
+fn standalone_rgb_relay_requires_valid_refloat_telemetry() {
+    let mut body = [42; 50];
+    body[..12].copy_from_slice(&valid_refloat_body());
+    body[12..20].copy_from_slice(&[100, 50, 20, b'R', b'G', b'B', 1, 7]);
+    assert_eq!(decode_rgb_relay(&body), Some((7, &[42; 30])));
+
+    for header_byte in 0..3 {
+        let mut invalid = body;
+        invalid[header_byte] ^= 1;
+        assert_eq!(decode_rgb_relay(&invalid), None);
+    }
+    let mut invalid_flags = body;
+    invalid_flags[3] |= 0x40;
+    assert_eq!(decode_rgb_relay(&invalid_flags), None);
+
+    for voltage in [0u16, 32_768, u16::MAX] {
+        let mut invalid = body;
+        invalid[10..12].copy_from_slice(&voltage.to_be_bytes());
+        assert_eq!(decode_rgb_relay(&invalid), None);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum LinkOp {
     RequestUniversal,
@@ -261,7 +284,7 @@ proptest! {
                 prop_assert_eq!(got, None);
                 prop_assert!(link.in_vesc_fallback());
             }
-            (Ok(LcmPollReply::Active(sample)), Some(Reply::Sample { telemetry, battery })) => {
+            (Ok(LcmPollReply::Active(sample)), Some(Reply::Sample { telemetry, battery, .. })) => {
                 prop_assert_eq!(battery, None);
                 let actual = *telemetry;
                 let flags = sample.flags();

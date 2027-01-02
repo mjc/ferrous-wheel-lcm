@@ -562,27 +562,32 @@ impl App {
                 None
             }
             PollKind::Telemetry | PollKind::SettingsReply => {
-                let (ev, charger_rise) =
-                    self.telemetry
-                        .ingest(payload, self.adc_footpads, |sample, battery| {
-                            self.lighting.observe_sample(sample, battery);
-                            self.voltage_watch.observe(
-                                sample.decivolts.get(),
-                                self.idle.mode() >= IdleMode::Dozing,
-                            )
-                        });
+                struct SampleUpdate {
+                    charger_rise: bool,
+                }
+                let (ev, update) = self.telemetry.ingest(payload, self.adc_footpads, |sample| {
+                    self.lighting
+                        .observe_sample(sample.telemetry, sample.battery);
+                    #[cfg(feature = "pixel-stream")]
+                    self.lighting.stream.observe_relay(sample.relay);
+                    let charger_rise = self.voltage_watch.observe(
+                        sample.telemetry.decivolts.get(),
+                        self.idle.mode() >= IdleMode::Dozing,
+                    );
+                    SampleUpdate { charger_rise }
+                });
                 #[cfg(feature = "mercury")]
                 if !self.telemetry.is_riding() {
                     self.lighting.mercury.clear();
                 }
                 #[cfg(feature = "pixel-stream")]
-                self.lighting
-                    .stream
-                    .observe(payload.filter(|_| self.telemetry.is_fresh()));
+                if update.is_none() {
+                    self.lighting.stream.clear();
+                }
                 if self.shutdown.update(pressed, ev) {
                     return self.shutdown_outputs(platform, SHUTDOWN_CHIRP_MS);
                 }
-                if charger_rise == Some(true) {
+                if update.is_some_and(|sample| sample.charger_rise) {
                     self.idle.reset_dozing();
                 }
                 Some(ev)

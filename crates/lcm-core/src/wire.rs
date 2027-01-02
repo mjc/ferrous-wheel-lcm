@@ -235,14 +235,14 @@ impl Telemetry {
         self.is_stationary_refloat()
     }
 
-    /// Return `true` when this sample is a fresh, stationary generic VESC
-    /// `GET_VALUES` fallback reading (no Refloat/FOB telemetry present).
+    /// Return `true` when this generic VESC fallback sample is parked.
     ///
     /// Reuses [`Motion::Parked`] (`|erpm| <= 100`, `|input_centiamps| <= 100`)
     /// from the `GET_VALUES` decoder so Thumb-1 avoids duplicate range checks.
-    /// Generic VESC telemetry lacks footpad and balance state, so callers may
-    /// use it only for a deliberate manual button-hold shutdown, never for
-    /// automatic idle shutdown, menu access, or remote commands.
+    /// The broader parked predicate supplies telemetry evidence only for manual
+    /// button-hold shutdown. Firmware local controls use fresh parked VESC
+    /// telemetry at exactly `0` ERPM together with local ADC footpad state.
+    /// Guarded OTA additionally requires clear footpads.
     #[inline(always)]
     #[must_use]
     pub const fn is_stationary_vesc_for_shutdown(&self) -> bool {
@@ -386,18 +386,46 @@ pub fn decode_values_selective_battery(body: &[u8]) -> Option<Option<Percent>> {
     decode_values_selective_into(body, None)
 }
 
+/// A borrowed RGB1 sequence byte and ten RGB triples from one Refloat reply.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct RgbRelay<'a>(&'a [u8; 31]);
+
+impl<'a> RgbRelay<'a> {
+    /// Validate a standalone pixel response without advancing the link state.
+    /// The RGB1 frame must occupy the entire relay extension.
+    #[inline]
+    #[must_use]
+    pub fn decode(body: &'a [u8]) -> Option<Self> {
+        decode_refloat(body, &mut None)?;
+        Self::from_validated(body)
+    }
+
+    #[inline(never)]
+    fn from_validated(body: &'a [u8]) -> Option<Self> {
+        // The poll header, telemetry and three brightness fields precede the relay.
+        const RELAY_START: usize = refloat_protocol::LCM_POLL_HEADER.len() + 9 + 3;
+        let tail: &[u8; 35] = body.get(RELAY_START..)?.try_into().ok()?;
+        let [b'R', b'G', b'B', 1, frame @ ..] = tail else {
+            return None;
+        };
+        Some(Self(frame))
+    }
+
+    /// Return the sequence number and RGB bytes in wire order.
+    #[inline]
+    #[must_use]
+    pub fn parts(self) -> (u8, &'a [u8; 30]) {
+        let [seq, pixels @ ..] = self.0;
+        (*seq, pixels)
+    }
+}
+
 /// Validate a standalone pixel response without advancing the link state.
-/// The 15-byte Refloat header includes the three brightness percentages.
-/// A frame is the entire relay, never a prefix of some other command.
+/// The RGB1 frame must occupy the entire relay extension.
 #[must_use]
 pub fn decode_rgb_relay(body: &[u8]) -> Option<(u8, &[u8; 30])> {
-    let frame: &[u8; 50] = body.try_into().ok()?;
-    let [b'R', b'G', b'B', 1, seq, rgb @ ..] = &frame[15..] else {
-        return None;
-    };
-    let pixels = rgb.try_into().ok()?;
-    decode_refloat(body, &mut None)?;
-    Some((*seq, pixels))
+    RgbRelay::decode(body).map(RgbRelay::parts)
 }
 
 fn decode_refloat(body: &[u8], out: &mut Option<Telemetry>) -> Option<()> {
@@ -534,6 +562,8 @@ pub enum Reply<'a> {
         telemetry: &'a mut Telemetry,
         /// Battery percentage from a selective VESC reply.
         battery: Option<Percent>,
+        /// RGB1 pixels borrowed from this Refloat reply.
+        relay: Option<RgbRelay<'a>>,
     },
     /// A header without telemetry switches the link to VESC fallback.
     Disabled,
@@ -555,7 +585,7 @@ impl Link<()> {
     #[inline]
     pub fn receive<'a>(
         &mut self,
-        body: &[u8],
+        body: &'a [u8],
         slot: &'a mut Option<Telemetry>,
     ) -> Option<Reply<'a>> {
         self.decode(body, slot)
@@ -672,7 +702,7 @@ impl Link {
 
 impl<B> Link<B> {
     #[inline]
-    fn decode<'a>(&mut self, body: &[u8], slot: &'a mut Option<Telemetry>) -> Option<Reply<'a>> {
+    fn decode<'a>(&mut self, body: &'a [u8], slot: &'a mut Option<Telemetry>) -> Option<Reply<'a>> {
         let source = self.pending?;
         let reply = match source {
             PendingSource::Refloat => {
@@ -681,6 +711,7 @@ impl<B> Link<B> {
                     Some(telemetry) => Reply::Sample {
                         telemetry,
                         battery: None,
+                        relay: RgbRelay::from_validated(body),
                     },
                     None => Reply::Disabled,
                 }
@@ -690,12 +721,14 @@ impl<B> Link<B> {
                 &COMM_GET_VALUES => Reply::Sample {
                     telemetry: slot.insert(decode_values(body)?),
                     battery: None,
+                    relay: None,
                 },
                 _ => {
                     let battery = decode_values_selective_into(body, Some(slot))?;
                     Reply::Sample {
                         telemetry: slot.as_mut()?,
                         battery,
+                        relay: None,
                     }
                 }
             },
@@ -773,7 +806,12 @@ mod tests {
                         "disabled must enter VESC fallback for {body:?}"
                     );
                 }
-                (Ok(LcmPollReply::Active(sample)), Some(Reply::Sample { telemetry, battery })) => {
+                (
+                    Ok(LcmPollReply::Active(sample)),
+                    Some(Reply::Sample {
+                        telemetry, battery, ..
+                    }),
+                ) => {
                     assert_eq!(
                         battery, None,
                         "refloat reply carries no VESC battery for {body:?}"

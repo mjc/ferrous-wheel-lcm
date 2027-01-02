@@ -761,6 +761,46 @@ mod pixel_stream {
     }
 
     #[test]
+    fn primary_poll_clears_the_rgb_sequence_on_non_rgb_invalid_or_missing_reply() {
+        let frame = packet(42, [73; 30]);
+        let repeated = packet(42, [146; 30]);
+        let body = &frame[2..frame.len() - 3];
+        let non_rgb = seal(&body[..15]);
+        let mut invalid = body.to_vec();
+        invalid[10..12].fill(0);
+        let invalid = seal(&invalid);
+
+        for (interruption, fresh) in [
+            (Some(non_rgb.as_slice()), true),
+            (Some(invalid.as_slice()), false),
+            (None, false),
+        ] {
+            let mut p = Mock::default();
+            let mut app = App::new(&mut p);
+            app.store.prefs = boot_test_prefs(Effect::Off, Effect::Solid, Effect::Solid);
+            let kind = app.next_poll_request().kind();
+            assert_eq!(kind, PollKind::Telemetry);
+            app.observe_frame(kind, Some(&frame), &mut p);
+            assert!(app.telemetry.is_fresh());
+            assert!(app.lighting.stream.active());
+            render(&mut app, &mut p, 4);
+            assert_eq!(p.pixels, [[73; 3]; 10]);
+
+            let kind = app.next_poll_request().kind();
+            app.observe_frame(kind, interruption, &mut p);
+            assert_eq!(app.telemetry.is_fresh(), fresh);
+            assert!(!app.lighting.stream.active());
+
+            let kind = app.next_poll_request().kind();
+            app.observe_frame(kind, Some(&repeated), &mut p);
+            assert!(app.telemetry.is_fresh());
+            assert!(app.lighting.stream.active());
+            render(&mut app, &mut p, 4);
+            assert_eq!(p.pixels, [[146; 3]; 10]);
+        }
+    }
+
+    #[test]
     fn stream_keeps_local_brightness_off_and_priority_scenes() {
         for (index, expected) in [(None, Some([126; 3])), (Some(4), None), (Some(5), None)] {
             let mut p = Mock::default();

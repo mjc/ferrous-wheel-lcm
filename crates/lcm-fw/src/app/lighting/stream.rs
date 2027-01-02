@@ -82,10 +82,16 @@ impl PixelStream {
     }
 
     pub(in crate::app) fn observe(&mut self, body: Option<&[u8]>) {
-        let Some((seq, rgb)) = body.and_then(lcm_core::decode_rgb_relay) else {
+        self.observe_relay(body.and_then(lcm_core::RgbRelay::decode));
+    }
+
+    #[inline(never)]
+    pub(in crate::app) fn observe_relay(&mut self, relay: Option<lcm_core::RgbRelay<'_>>) {
+        let Some(relay) = relay else {
             self.clear();
             return;
         };
+        let (seq, rgb) = relay.parts();
         if self.seen.is_none_or(|seen| !seen.is_repeat(seq)) {
             self.seen = Some(Seen::fresh(seq, Self::HOLD_MS));
             self.rgb = *rgb;

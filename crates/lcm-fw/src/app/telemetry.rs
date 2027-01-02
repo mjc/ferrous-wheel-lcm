@@ -184,6 +184,13 @@ impl Reception {
     }
 }
 
+pub(super) struct PollSample<'a> {
+    pub(super) telemetry: &'a Telemetry,
+    pub(super) battery: Option<Percent>,
+    #[cfg(feature = "pixel-stream")]
+    pub(super) relay: Option<lcm_core::RgbRelay<'a>>,
+}
+
 /// Freshness-tracked Refloat/VESC telemetry with sticky riding guard and comm health.
 pub(super) struct TelemetryTracker {
     reception: Reception,
@@ -292,25 +299,34 @@ impl TelemetryTracker {
         payload: Option<&[u8]>,
         adc_pads: FootpadState,
     ) -> ShutdownEvidence {
-        self.ingest(payload, adc_pads, |_, _| ()).0
+        self.ingest(payload, adc_pads, |_| ()).0
     }
 
-    /// Deliver the current reply once, while the complete decoded fields are available.
+    /// Consume the current sample while the UART buffer is still borrowed.
     #[inline(never)]
     pub(super) fn ingest<T>(
         &mut self,
         payload: Option<&[u8]>,
         adc_pads: FootpadState,
-        on_sample: impl FnOnce(&Telemetry, Option<Percent>) -> T,
+        observe: impl FnOnce(PollSample<'_>) -> T,
     ) -> (ShutdownEvidence, Option<T>) {
-        let mut sample = None;
-        match payload.and_then(|body| self.link.receive(body, &mut sample)) {
-            Some(Reply::Sample { telemetry, battery }) => {
+        let mut slot = None;
+        match payload.and_then(|body| self.link.receive(body, &mut slot)) {
+            Some(Reply::Sample {
+                telemetry,
+                battery,
+                relay: _relay,
+            }) => {
                 self.comm.record_reply();
                 if telemetry.source == Source::Vesc {
                     telemetry.pads = adc_pads;
                 }
-                let result = on_sample(telemetry, battery);
+                let result = observe(PollSample {
+                    telemetry,
+                    battery,
+                    #[cfg(feature = "pixel-stream")]
+                    relay: _relay,
+                });
                 let access = Access::from(&*telemetry);
                 let evidence = access.shutdown_evidence();
                 let sample = telemetry.display_sample();
