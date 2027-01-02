@@ -7,14 +7,14 @@ rust-version = "1.101"
 
 [workspace.dependencies]
 proptest = "1.12"
-vescpkg-client = { git = "https://github.com/mjc/vesc-rust", rev = "3e4c854409c36c6a8580d0a8ff6af3b717126eb9" }
-refloat-protocol = { git = "https://github.com/mjc/vesc-rust", rev = "3e4c854409c36c6a8580d0a8ff6af3b717126eb9" }
-vesc-protocol = { git = "https://github.com/mjc/vesc-rust", rev = "3e4c854409c36c6a8580d0a8ff6af3b717126eb9" }
-vescpkg-build-support = { git = "https://github.com/mjc/vesc-rust", rev = "3e4c854409c36c6a8580d0a8ff6af3b717126eb9" }
-vescpkg-rs = { git = "https://github.com/mjc/vesc-rust", rev = "3e4c854409c36c6a8580d0a8ff6af3b717126eb9" }
-vesc-leds = { git = "https://github.com/mjc/vesc-rust", rev = "3e4c854409c36c6a8580d0a8ff6af3b717126eb9", default-features = false }
-vesc-math = { git = "https://github.com/mjc/vesc-rust", rev = "3e4c854409c36c6a8580d0a8ff6af3b717126eb9", default-features = false }
-vesc-units = { git = "https://github.com/mjc/vesc-rust", rev = "3e4c854409c36c6a8580d0a8ff6af3b717126eb9", default-features = false }
+vescpkg-client = { git = "https://github.com/mjc/vesc-rust", rev = "6b796715ad9376a61ee7c19c0f8cb0ae05fc589d" }
+refloat-protocol = { git = "https://github.com/mjc/vesc-rust", rev = "6b796715ad9376a61ee7c19c0f8cb0ae05fc589d" }
+vesc-protocol = { git = "https://github.com/mjc/vesc-rust", rev = "6b796715ad9376a61ee7c19c0f8cb0ae05fc589d" }
+vescpkg-build-support = { git = "https://github.com/mjc/vesc-rust", rev = "6b796715ad9376a61ee7c19c0f8cb0ae05fc589d" }
+vescpkg-rs = { git = "https://github.com/mjc/vesc-rust", rev = "6b796715ad9376a61ee7c19c0f8cb0ae05fc589d" }
+vesc-leds = { git = "https://github.com/mjc/vesc-rust", rev = "6b796715ad9376a61ee7c19c0f8cb0ae05fc589d", default-features = false }
+vesc-math = { git = "https://github.com/mjc/vesc-rust", rev = "6b796715ad9376a61ee7c19c0f8cb0ae05fc589d", default-features = false }
+vesc-units = { git = "https://github.com/mjc/vesc-rust", rev = "6b796715ad9376a61ee7c19c0f8cb0ae05fc589d", default-features = false }
 
 [workspace.lints.rust]
 missing_docs = "warn"
