@@ -234,6 +234,11 @@ impl BodyPage {
 pub trait Storage {
     /// Read the current application slot.
     fn app_slot(&self) -> &[u8; APP_SLOT_SIZE];
+    /// Invalidate a page and verify readback. Simple memory-backed models can
+    /// implement this as replacement. Flash backends can erase directly.
+    fn erase_page(&mut self, page: PageIndex) -> bool {
+        self.replace_page(page, &[0xff; PAGE_SIZE])
+    }
     /// Replace one validated application page and verify readback.
     fn replace_page(&mut self, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool;
 }

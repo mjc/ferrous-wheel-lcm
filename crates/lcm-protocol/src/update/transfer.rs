@@ -155,10 +155,7 @@ impl Installer {
                     parsed,
                     current: rawver,
                 };
-                let (scratch_chunks, _) = frame.as_chunks_mut::<PAGE_SIZE>();
-                let scratch = &mut scratch_chunks[0];
-                scratch.fill(0xff);
-                if !flash.replace_page(PageIndex::MANIFEST, scratch) {
+                if !flash.erase_page(PageIndex::MANIFEST) {
                     return self.fail();
                 }
                 self.state = InstallerState::Receiving {
