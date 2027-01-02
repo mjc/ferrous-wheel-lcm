@@ -9,6 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
+vesc-leds.workspace = true
 lcm-protocol = { path = "../lcm-protocol" }
 refloat-protocol = { workspace = true }
 vesc-protocol = { workspace = true }

@@ -915,7 +915,7 @@ dependencies = [
  "cortex-m",
  "embedded-hal 1.0.0",
  "proptest",
- "vesc-leds",
+ "vesc-leds 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=86a2197f4da6ee193d38375da2c560eadc15bce5)",
 ]
 
 [[package]]
@@ -1154,7 +1154,8 @@ dependencies = [
  "lcm-protocol",
  "proptest",
  "refloat-protocol",
- "vesc-math",
+ "vesc-leds 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=86a2197f4da6ee193d38375da2c560eadc15bce5)",
+ "vesc-math 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d)",
  "vesc-protocol",
  "vesc-units",
 ]
@@ -1194,8 +1195,8 @@ dependencies = [
  "proptest",
  "refloat-protocol",
  "unicorn-engine",
- "vesc-leds",
- "vesc-math",
+ "vesc-leds 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=86a2197f4da6ee193d38375da2c560eadc15bce5)",
+ "vesc-math 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d)",
  "vesc-protocol",
 ]
 
@@ -1680,7 +1681,7 @@ version = "0.1.0"
 source = "git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d#6b796715ad9376a61ee7c19c0f8cb0ae05fc589d"
 dependencies = [
  "bitflags 2.13.3",
- "vesc-math",
+ "vesc-math 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d)",
  "vesc-protocol",
  "vesc-units",
 ]
@@ -2246,8 +2247,16 @@ name = "vesc-leds"
 version = "0.1.0"
 source = "git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d#6b796715ad9376a61ee7c19c0f8cb0ae05fc589d"
 dependencies = [
+ "vesc-math 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d)",
+]
+
+[[package]]
+name = "vesc-leds"
+version = "0.1.0"
+source = "git+https://github.com/mjc/vesc-rust?rev=86a2197f4da6ee193d38375da2c560eadc15bce5#86a2197f4da6ee193d38375da2c560eadc15bce5"
+dependencies = [
  "cortex-m",
- "vesc-math",
+ "vesc-math 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=86a2197f4da6ee193d38375da2c560eadc15bce5)",
 ]
 
 [[package]]
@@ -2256,11 +2265,16 @@ version = "0.1.0"
 source = "git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d#6b796715ad9376a61ee7c19c0f8cb0ae05fc589d"
 
 [[package]]
+name = "vesc-math"
+version = "0.1.0"
+source = "git+https://github.com/mjc/vesc-rust?rev=86a2197f4da6ee193d38375da2c560eadc15bce5#86a2197f4da6ee193d38375da2c560eadc15bce5"
+
+[[package]]
 name = "vesc-protocol"
 version = "0.1.0"
 source = "git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d#6b796715ad9376a61ee7c19c0f8cb0ae05fc589d"
 dependencies = [
- "vesc-math",
+ "vesc-math 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d)",
  "vesc-units",
 ]
 
@@ -2269,7 +2283,7 @@ name = "vesc-units"
 version = "0.1.0"
 source = "git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d#6b796715ad9376a61ee7c19c0f8cb0ae05fc589d"
 dependencies = [
- "vesc-math",
+ "vesc-math 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d)",
 ]
 
 [[package]]
@@ -2309,8 +2323,8 @@ version = "0.1.0"
 source = "git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d#6b796715ad9376a61ee7c19c0f8cb0ae05fc589d"
 dependencies = [
  "bitflags 2.13.3",
- "vesc-leds",
- "vesc-math",
+ "vesc-leds 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d)",
+ "vesc-math 0.1.0 (git+https://github.com/mjc/vesc-rust?rev=6b796715ad9376a61ee7c19c0f8cb0ae05fc589d)",
  "vesc-protocol",
  "vesc-units",
  "vescpkg-derive",
