@@ -52,7 +52,8 @@ use lcm_protocol::{settings, update};
 use vescpkg_rs::prelude::*;
 use vescpkg_rs::sync::PackageMutex;
 use vescpkg_rs::{
-    AnalogPin, AppDataReplyBuffer, AppDataReplyError, BaudRate, UartDuplexMode, UartSession,
+    AnalogPin, AppDataReplyBuffer, AppDataReplyError, BaudRate, UartDuplexMode, UartError,
+    UartSession,
 };
 
 pub use protocol::{
@@ -142,13 +143,72 @@ const WORKER_STACK_BYTES: usize = 2_048;
 const UNAVAILABLE_POLL_INTERVAL_MS: u16 = 50;
 const UNAVAILABLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const UART_RETRY_POLLS: u8 = 20;
+const UART_ERROR_THRESHOLD: u8 = 3;
 const IDLE_POLL_INTERVAL_MS: u16 = 5;
 const OTA_POLL_INTERVAL_MS: u16 = 2;
 
+/// Tracks consecutive non-fatal UART I/O errors per direction so a transient
+/// glitch does not drop the link, while persistent read or write failures
+/// transition back to [`Link::Acquiring`].
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct UartHealth {
+    rx_errors: u8,
+    tx_errors: u8,
+}
+
+impl UartHealth {
+    const fn new() -> Self {
+        Self {
+            rx_errors: 0,
+            tx_errors: 0,
+        }
+    }
+
+    fn record_error(streak: &mut u8, err: UartError) -> Option<UartStatus> {
+        if err == UartError::Unavailable {
+            *streak = 0;
+            return Some(UartStatus::from_error(err));
+        }
+        *streak = streak.saturating_add(1);
+        if *streak >= UART_ERROR_THRESHOLD {
+            *streak = 0;
+            Some(UartStatus::from_error(err))
+        } else {
+            None
+        }
+    }
+
+    fn record_read(&mut self, err: Option<UartError>) -> Option<UartStatus> {
+        if let Some(err) = err {
+            Self::record_error(&mut self.rx_errors, err)
+        } else {
+            self.rx_errors = 0;
+            None
+        }
+    }
+
+    fn record_write(&mut self, written: u16, err: Option<UartError>) -> Option<UartStatus> {
+        if let Some(err) = err {
+            Self::record_error(&mut self.tx_errors, err)
+        } else {
+            if written > 0 {
+                self.tx_errors = 0;
+            }
+            None
+        }
+    }
+}
+
 /// Worker owning `HW_UART_DEV` (`USART3` on `ADV200`) at 115200 8N1.
 enum Link {
-    Acquiring { retry_ticks: u8 },
-    Ready(UartSession),
+    Acquiring {
+        retry_ticks: u8,
+    },
+    Ready {
+        uart: UartSession,
+        health: UartHealth,
+    },
 }
 
 /// Background worker driving UART acquisition, RX/TX framing, and OTA/settings forwarding.
@@ -160,35 +220,59 @@ pub struct LcmBridgeWorker {
 }
 
 impl LcmBridgeWorker {
-    fn read_uart_chunk(uart: &mut UartSession, out: &mut [u8; UART_RX_CHUNK_LEN]) -> usize {
+    fn read_uart_chunk_with(
+        mut read_byte: impl FnMut() -> Result<Option<u8>, UartError>,
+        out: &mut [u8; UART_RX_CHUNK_LEN],
+    ) -> (usize, Option<UartError>) {
         let mut count = 0_usize;
         for slot in out {
-            match uart.read() {
+            match read_byte() {
                 Ok(Some(byte)) => {
                     *slot = byte;
                     count = count.saturating_add(1);
                 }
-                Ok(None) | Err(_) => break,
+                Ok(None) => return (count, None),
+                Err(err) => return (count, Some(err)),
             }
         }
-        count
+        (count, None)
     }
 
-    fn write_all_bounded(uart: &mut UartSession, bytes: &[u8]) -> u16 {
+    fn read_uart_chunk(
+        uart: &mut UartSession,
+        out: &mut [u8; UART_RX_CHUNK_LEN],
+    ) -> (usize, Option<UartError>) {
+        Self::read_uart_chunk_with(|| uart.read(), out)
+    }
+
+    fn write_all_bounded_with(
+        mut write_slice: impl FnMut(&[u8]) -> Result<usize, UartError>,
+        bytes: &[u8],
+    ) -> (u16, Option<UartError>) {
         let mut total = 0_usize;
+        let mut err = None;
         while total < bytes.len() {
             let Some(remaining) = bytes.get(total..) else {
                 break;
             };
-            match uart.write(remaining) {
-                Ok(0) | Err(_) => break,
+            match write_slice(remaining) {
+                Ok(0) => break,
                 Ok(written) => {
                     total = total.saturating_add(written).min(bytes.len());
                 }
+                Err(write_err) => {
+                    err = Some(write_err);
+                    break;
+                }
             }
         }
-        u16::try_from(total).unwrap_or_default()
+        (u16::try_from(total).unwrap_or_default(), err)
     }
+
+    fn write_all_bounded(uart: &mut UartSession, bytes: &[u8]) -> (u16, Option<UartError>) {
+        Self::write_all_bounded_with(|remaining| uart.write(remaining), bytes)
+    }
+
     fn record_tx_bytes(shared: &PackageMutex<BridgeState>, io: &mut FirmwareEffects, written: u16) {
         if written > 0 {
             shared.with_lock(io, |state| state.record_tx_bytes(written));
@@ -197,45 +281,55 @@ impl LcmBridgeWorker {
 
     fn dispatch_tx_action(
         uart: &mut UartSession,
+        health: &mut UartHealth,
         shared: &PackageMutex<BridgeState>,
         fw: Firmware,
         io: &mut FirmwareEffects,
         action: TxAction,
         tx_buf: &mut [u8; MAX_TX_CHUNK],
-    ) {
-        let reply_len = match action {
+    ) -> Option<UartStatus> {
+        let (written, err) = match action {
             TxAction::SendPage { generation, page } => {
-                let written = Self::write_all_bounded(uart, tx_buf);
+                let (written, err) = Self::write_all_bounded(uart, tx_buf);
                 if written > 0 {
                     shared.with_lock(io, |state| {
                         state.record_update_sent(generation, page, written);
                     });
                 }
-                return;
+                (written, err)
             }
             TxAction::EnterOta => {
-                let written = Self::write_all_bounded(uart, update::ENTER_OTA_FRAME.as_slice());
+                let (written, err) =
+                    Self::write_all_bounded(uart, update::ENTER_OTA_FRAME.as_slice());
                 Self::record_tx_bytes(shared, io, written);
-                return;
+                (written, err)
             }
             TxAction::SettingsRequest { seq } => {
-                let written = Self::write_all_bounded(uart, &tx_buf[..settings::REQUEST_FRAME_LEN]);
+                let (written, err) =
+                    Self::write_all_bounded(uart, &tx_buf[..settings::REQUEST_FRAME_LEN]);
                 if written > 0 {
                     shared.with_lock(io, |state| state.record_settings_sent(seq, written));
                 }
-                return;
+                (written, err)
             }
-            TxAction::ReplySelectiveValues => encode_selective_values_reply(fw.telemetry(), tx_buf),
+            TxAction::ReplySelectiveValues => {
+                let len = encode_selective_values_reply(fw.telemetry(), tx_buf)?;
+                let bytes = tx_buf.get(..len).unwrap_or(&[]);
+                let (written, err) = Self::write_all_bounded(uart, bytes);
+                Self::record_tx_bytes(shared, io, written);
+                (written, err)
+            }
             TxAction::ReplyRefloatPoll => {
-                encode_refloat_poll_reply(fw.telemetry(), sample_footpads(fw.gpio()), tx_buf)
+                let len =
+                    encode_refloat_poll_reply(fw.telemetry(), sample_footpads(fw.gpio()), tx_buf)?;
+                let bytes = tx_buf.get(..len).unwrap_or(&[]);
+                let (written, err) = Self::write_all_bounded(uart, bytes);
+                Self::record_tx_bytes(shared, io, written);
+                (written, err)
             }
-            TxAction::None => return,
+            TxAction::None => return None,
         };
-        if let Some(len) = reply_len {
-            let bytes = tx_buf.get(..len).unwrap_or(&[]);
-            let written = Self::write_all_bounded(uart, bytes);
-            Self::record_tx_bytes(shared, io, written);
-        }
+        health.record_write(written, err)
     }
 }
 
@@ -249,7 +343,13 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
         io: &mut FirmwareEffects,
     ) -> Option<Self> {
         let (link, status) = match fw.uart().take_over(UART_BAUD, UartDuplexMode::FullDuplex) {
-            Ok(session) => (Link::Ready(session), UartStatus::Ready),
+            Ok(session) => (
+                Link::Ready {
+                    uart: session,
+                    health: UartHealth::new(),
+                },
+                UartStatus::Ready,
+            ),
             Err(err) => (
                 Link::Acquiring { retry_ticks: 0 },
                 UartStatus::from_error(err),
@@ -283,14 +383,17 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
                     Some(false)
                 }
             }
-            Link::Ready(_) => None,
+            Link::Ready { .. } => None,
         };
         if let Some(retry_now) = retry_link {
             let new_status = if retry_now {
                 Some(
                     match fw.uart().take_over(UART_BAUD, UartDuplexMode::FullDuplex) {
                         Ok(session) => {
-                            self.link = Link::Ready(session);
+                            self.link = Link::Ready {
+                                uart: session,
+                                health: UartHealth::new(),
+                            };
                             UartStatus::Ready
                         }
                         Err(err) => UartStatus::from_error(err),
@@ -311,11 +414,23 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
             return Some(UNAVAILABLE_POLL_INTERVAL);
         }
 
-        let Link::Ready(uart) = &mut self.link else {
+        let Link::Ready { uart, health } = &mut self.link else {
             return Some(UNAVAILABLE_POLL_INTERVAL);
         };
 
-        let rx_n = Self::read_uart_chunk(uart, &mut self.rx_buf);
+        let (rx_n, rx_err) = Self::read_uart_chunk(uart, &mut self.rx_buf);
+        let mut drop_status = health.record_read(rx_err);
+        if let Some(status) = drop_status {
+            shared.with_lock(io, |state| {
+                state.advance_rx_age_ms(elapsed_ms);
+                state.tick_settings();
+                state.tick_ui(elapsed_ms);
+                state.set_uart_status(status);
+            });
+            self.link = Link::Acquiring { retry_ticks: 0 };
+            self.last_sleep_ms = UNAVAILABLE_POLL_INTERVAL_MS;
+            return Some(UNAVAILABLE_POLL_INTERVAL);
+        }
 
         let mut rx_offset = 0_usize;
         let rx_slice = self.rx_buf.get(..rx_n).unwrap_or(&[]);
@@ -324,14 +439,28 @@ impl Worker<PackageMutex<BridgeState>> for LcmBridgeWorker {
             let action = shared.with_lock(io, |state| {
                 state.process_rx_until_action(rx_slice, &mut rx_offset, &mut self.tx_buf)
             });
-            Self::dispatch_tx_action(uart, shared, *fw, io, action, &mut self.tx_buf);
+            if let Some(status) =
+                Self::dispatch_tx_action(uart, health, shared, *fw, io, action, &mut self.tx_buf)
+            {
+                drop_status = Some(status);
+                break;
+            }
         }
 
         let ota_active = shared.with_lock(io, |state| {
             state.tick_settings();
             state.tick_ui(elapsed_ms);
+            if let Some(status) = drop_status {
+                state.set_uart_status(status);
+            }
             state.is_ota_active()
         });
+
+        if drop_status.is_some() {
+            self.link = Link::Acquiring { retry_ticks: 0 };
+            self.last_sleep_ms = UNAVAILABLE_POLL_INTERVAL_MS;
+            return Some(UNAVAILABLE_POLL_INTERVAL);
+        }
 
         let next_ms = if ota_active {
             OTA_POLL_INTERVAL_MS

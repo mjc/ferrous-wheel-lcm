@@ -1267,5 +1267,166 @@ fn settings_detects_timeout_and_unsupported_firmware() {
     assert_eq!(reply[1], 4);
 }
 
+#[test]
+fn uart_read_chunk_distinguishes_empty_short_and_errors() {
+    let mut buf = [0_u8; UART_RX_CHUNK_LEN];
+
+    assert_eq!(
+        LcmBridgeWorker::read_uart_chunk_with(|| Ok(None), &mut buf),
+        (0, None)
+    );
+
+    let mut short = [Ok(Some(0x02)), Ok(Some(0x03)), Ok(None)].into_iter();
+    assert_eq!(
+        LcmBridgeWorker::read_uart_chunk_with(|| short.next().unwrap_or(Ok(None)), &mut buf),
+        (2, None)
+    );
+    assert_eq!(&buf[..2], &[0x02, 0x03]);
+
+    let mut partial_err = [Ok(Some(0xaa)), Err(UartError::InvalidRead)].into_iter();
+    assert_eq!(
+        LcmBridgeWorker::read_uart_chunk_with(|| partial_err.next().unwrap_or(Ok(None)), &mut buf),
+        (1, Some(UartError::InvalidRead))
+    );
+    assert_eq!(buf[0], 0xaa);
+
+    assert_eq!(
+        LcmBridgeWorker::read_uart_chunk_with(|| Err(UartError::Unavailable), &mut buf),
+        (0, Some(UartError::Unavailable))
+    );
+}
+
+#[test]
+fn uart_write_all_bounded_reports_partial_counts_and_errors() {
+    let data = [1_u8, 2, 3, 4, 5];
+
+    let mut calls = 0_usize;
+    let written = LcmBridgeWorker::write_all_bounded_with(
+        |chunk| {
+            calls += 1;
+            Ok(if calls == 1 { 2 } else { chunk.len() })
+        },
+        &data,
+    );
+    assert_eq!(written, (5, None));
+
+    let mut zero_calls = 0_usize;
+    let zero_stop = LcmBridgeWorker::write_all_bounded_with(
+        |_| {
+            zero_calls += 1;
+            Ok(if zero_calls == 1 { 2 } else { 0 })
+        },
+        &data,
+    );
+    assert_eq!(zero_stop, (2, None));
+
+    let mut err_calls = 0_usize;
+    let partial_err = LcmBridgeWorker::write_all_bounded_with(
+        |_| {
+            err_calls += 1;
+            if err_calls == 1 {
+                Ok(3)
+            } else {
+                Err(UartError::Rejected)
+            }
+        },
+        &data,
+    );
+    assert_eq!(partial_err, (3, Some(UartError::Rejected)));
+
+    assert_eq!(
+        LcmBridgeWorker::write_all_bounded_with(|_| Err(UartError::Unavailable), &data),
+        (0, Some(UartError::Unavailable))
+    );
+}
+
+#[test]
+fn uart_health_tracks_persistent_errors_and_resets_on_healthy_io() {
+    let mut health = UartHealth::new();
+
+    // Empty/short reads and a single transient read error do not drop the link.
+    assert_eq!(health.record_read(None), None);
+    assert_eq!(health.record_read(Some(UartError::InvalidRead)), None);
+    assert_eq!(health.record_read(None), None);
+    assert_eq!(health.rx_errors, 0);
+
+    // Three consecutive non-fatal read errors trigger reacquisition as Rejected.
+    assert_eq!(health.record_read(Some(UartError::InvalidRead)), None);
+    assert_eq!(health.record_read(Some(UartError::InvalidRead)), None);
+    assert_eq!(
+        health.record_read(Some(UartError::InvalidRead)),
+        Some(UartStatus::Rejected)
+    );
+    assert_eq!(health.rx_errors, 0);
+
+    // Healthy reads and zero-byte writes do not clear pending write errors.
+    assert_eq!(health.record_write(0, Some(UartError::Rejected)), None);
+    assert_eq!(health.record_read(None), None);
+    assert_eq!(health.record_write(0, None), None);
+    assert_eq!(health.record_write(0, Some(UartError::Rejected)), None);
+    assert_eq!(health.record_read(None), None);
+    assert_eq!(
+        health.record_write(0, Some(UartError::Rejected)),
+        Some(UartStatus::Rejected)
+    );
+    assert_eq!(health.tx_errors, 0);
+
+    // A successful nonzero write clears the TX error streak.
+    assert_eq!(health.record_write(0, Some(UartError::Rejected)), None);
+    assert_eq!(health.record_write(4, None), None);
+    assert_eq!(health.tx_errors, 0);
+
+    // Unavailable is immediately fatal on either direction.
+    assert_eq!(
+        health.record_read(Some(UartError::Unavailable)),
+        Some(UartStatus::Unavailable)
+    );
+    assert_eq!(
+        health.record_write(0, Some(UartError::Unavailable)),
+        Some(UartStatus::Unavailable)
+    );
+}
+
+#[test]
+fn worker_transitions_to_unavailable_on_uart_error_and_recovers_to_ready() {
+    let fw = FirmwareTest::new();
+    fw.set_uart_available(true);
+    let pkg = fw.start_package::<LcmBridgePackage>().unwrap();
+    let mut worker = pkg.spawn_worker_harness::<LcmBridgeWorker>(()).unwrap();
+
+    let status_byte = || {
+        let reply = pkg.dispatch_app_data(&[CMD_STATUS]).unwrap();
+        reply.as_bytes().unwrap()[1]
+    };
+
+    assert_eq!(status_byte(), UartStatus::Ready.id());
+    assert_eq!(
+        worker.step(),
+        Some(Duration::from_millis(u64::from(IDLE_POLL_INTERVAL_MS)))
+    );
+    assert_eq!(status_byte(), UartStatus::Ready.id());
+
+    // Losing UART capability drops Ready -> Acquiring and updates status immediately.
+    fw.set_uart_available(false);
+    assert_eq!(worker.step(), Some(UNAVAILABLE_POLL_INTERVAL));
+    assert_eq!(status_byte(), UartStatus::Unavailable.id());
+
+    // Restoring UART recovers to Ready after the retry backoff interval.
+    fw.set_uart_available(true);
+    for _ in 0..UART_RETRY_POLLS - 1 {
+        assert_eq!(worker.step(), Some(UNAVAILABLE_POLL_INTERVAL));
+        assert_eq!(status_byte(), UartStatus::Unavailable.id());
+    }
+    assert_eq!(worker.step(), Some(UNAVAILABLE_POLL_INTERVAL));
+    assert_eq!(status_byte(), UartStatus::Ready.id());
+    assert_eq!(
+        worker.step(),
+        Some(Duration::from_millis(u64::from(IDLE_POLL_INTERVAL_MS)))
+    );
+
+    drop(worker);
+    assert_eq!(pkg.stop(), vescpkg_rs::PackageStopDisposition::Drop);
+}
+
 #[cfg(not(target_arch = "arm"))]
 mod properties;
