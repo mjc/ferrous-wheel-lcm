@@ -243,7 +243,7 @@ pub unsafe fn copy_ramcode() -> RamcodeReady {
     // `ram_end` literal pool entries.
     unsafe {
         let mut i = 0usize;
-        while i < 256 {
+        while i < crate::memory::RAMCODE_MAX_LEN {
             let word = core::ptr::without_provenance::<u32>(src_addr + i).read_volatile();
             core::ptr::without_provenance_mut::<u32>(dst_addr + i).write_volatile(word);
             i += 4;

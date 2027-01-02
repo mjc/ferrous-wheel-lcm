@@ -29,6 +29,10 @@ pub const SRAM_BASE: u32 = 0x2000_0000;
 pub const SRAM_END: u32 = 0x2000_0800;
 /// Initial main stack pointer at the top of the 2 KiB HK32F030M SRAM.
 pub const INITIAL_MSP: u32 = SRAM_END;
+/// Maximum `.ramcode` length in bytes, reserved at the start of SRAM by the
+/// linker scripts and copied there whole at reset.
+pub const RAMCODE_MAX_LEN: usize = 256;
+const _: () = assert!(RAMCODE_MAX_LEN.is_multiple_of(4));
 /// Length in bytes of the full Cortex-M0 vector table (48 words: 16 core + 32 IRQs).
 pub const VECTORS_LEN: usize = 192;
 /// Length in bytes of the Stage-0 shim core exception table (16 words: MSP..=SysTick).

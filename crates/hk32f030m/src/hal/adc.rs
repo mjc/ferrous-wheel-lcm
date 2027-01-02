@@ -35,7 +35,7 @@ impl AdcChannel {
         let bit = match self {
             Self::Footpad1 => 2,
             Self::Footpad2 => 3,
-            Self::ChargeSense => 4,
+            Self::ChargeSense => const { adc1::CHSEL_4.trailing_zeros() },
         };
         1u32 << bit
     }
@@ -106,11 +106,17 @@ impl Adc1 {
             if !poll_until(ADC1_BASE + adc1::ISR, adc1::ISR_EOC, adc1::ISR_EOC) {
                 return None;
             }
-            let [b0, b1, ..] = (read(ADC1_BASE + adc1::DR) & 0x0fff).to_le_bytes();
+            let [b0, b1, ..] = (read(ADC1_BASE + adc1::DR) & adc1::DR_DATA_MASK).to_le_bytes();
             Some(u16::from_le_bytes([b0, b1]))
         }
     }
 }
+
+/// [`Millivolts::MAX`] widened for the `u32` conversion arithmetic.
+const REFERENCE_MV: u32 = {
+    let [lo, hi] = Millivolts::MAX.to_le_bytes();
+    u32::from_le_bytes([lo, hi, 0, 0])
+};
 
 /// Convert raw 12-bit ADC counts to millivolts assuming a 3300 mV reference:
 /// `(counts * 3300) >> 12` (integer-only, zero division).
@@ -118,7 +124,7 @@ impl Adc1 {
 #[must_use]
 pub const fn counts_to_mv(counts: u16) -> u16 {
     let [lo, hi] = counts.to_le_bytes();
-    let mv = (u32::from_le_bytes([lo, hi, 0, 0]) * 3_300) >> 12;
+    let mv = (u32::from_le_bytes([lo, hi, 0, 0]) * REFERENCE_MV) >> 12;
     let [b0, b1, ..] = mv.to_le_bytes();
     u16::from_le_bytes([b0, b1])
 }
@@ -158,9 +164,9 @@ pub const fn mv_to_counts(mv: Millivolts) -> u16 {
     let [lo, hi] = mv.to_le_bytes();
     let num = u32::from_le_bytes([lo, hi, 0, 0]) << 12;
     let counts = if mv == Millivolts::MAX {
-        4_095
+        adc1::DR_DATA_MASK
     } else {
-        num.div_ceil(3_300)
+        num.div_ceil(REFERENCE_MV)
     };
     let [b0, b1, ..] = counts.to_le_bytes();
     u16::from_le_bytes([b0, b1])

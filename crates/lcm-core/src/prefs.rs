@@ -8,6 +8,8 @@ use crate::anim::Effect;
 
 /// Serialized preference record size (including trailing CRC-16/XMODEM).
 pub const PREFS_BYTES: usize = 16;
+/// EEPROM byte offset of the backup preference record. The primary is at offset `0`.
+pub const PREFS_BACKUP_OFFSET: usize = 64;
 const MAGIC: [u8; 2] = *b"LP";
 const VERSION: u8 = 2;
 

@@ -1,7 +1,53 @@
-//! HK32F030M `IWDG`, `TIM1`, `USART1`, and `SysTick` register definitions and
-//! validated configuration newtypes.
+//! HK32F030M `IWDG`, `TIM1`, `USART1`, `SysTick`, and system/debug register
+//! definitions and validated configuration newtypes.
 
 use core::num::NonZeroU32;
+
+/// Frequency of the internal high-speed oscillator (`HSI`), in hertz.
+pub const HSI_HZ: u32 = 32_000_000;
+/// `USART1` baud rate shared by the firmware and its host tools.
+pub const UART_BAUD_RATE: u32 = 115_200;
+
+/// Cortex-M0 `SCB->CPUID` address (ARMv6-M ARM §B3.2).
+pub const SCB_CPUID: u32 = 0xe000_ed00;
+/// Cortex-M0 `SCB->AIRCR` address (ARMv6-M ARM §B3.2.6).
+pub const SCB_AIRCR: u32 = 0xe000_ed0c;
+/// `SCB->AIRCR` reset request: `VECTKEY` (`0x05FA << 16`) | `SYSRESETREQ`
+/// (`1 << 2`). Cortex-M0 has no `PRIGROUP` field.
+pub const SCB_AIRCR_SYSRESETREQ: u32 = 0x05fa_0004;
+
+/// Cortex-M0 `SysTick` control and status register (`SYST_CSR`).
+pub const SYST_CSR: u32 = 0xe000_e010;
+/// Cortex-M0 `SysTick` reload value register (`SYST_RVR`).
+pub const SYST_RVR: u32 = 0xe000_e014;
+/// Cortex-M0 `SysTick` current value register (`SYST_CVR`).
+pub const SYST_CVR: u32 = 0xe000_e018;
+/// `SYST_CSR.ENABLE` (bit 0) | `SYST_CSR.CLKSOURCE` (bit 2, processor clock),
+/// with the `SysTick` interrupt left disabled.
+pub const SYST_CSR_ENABLE_CLKSOURCE: u32 = (1 << 0) | (1 << 2);
+
+/// `CPUID.PARTNO` field mask (`bits 15:4`).
+pub const CPUID_PARTNO_MASK: u32 = 0x0000_fff0;
+/// `CPUID.PARTNO` field shift.
+pub const CPUID_PARTNO_SHIFT: u32 = 4;
+/// Unshifted `CPUID.PARTNO` value of a Cortex-M0.
+pub const CPUID_PARTNO_CM0: u32 = 0xc20;
+/// `CPUID` mask selecting `IMPLEMENTER` (`bits 31:24`) and `PARTNO`, ignoring
+/// the variant, architecture, and revision fields.
+pub const CPUID_IMPLEMENTER_PARTNO_MASK: u32 = 0xff00_0000 | CPUID_PARTNO_MASK;
+/// Masked `CPUID` value of an Arm (`0x41`) Cortex-M0.
+pub const CPUID_ARM_CORTEX_M0: u32 = 0x4100_0000 | (CPUID_PARTNO_CM0 << CPUID_PARTNO_SHIFT);
+
+const _: () = assert!(CPUID_IMPLEMENTER_PARTNO_MASK == 0xff00_fff0);
+const _: () = assert!(CPUID_ARM_CORTEX_M0 == 0x4100_c200);
+
+/// HK32F030M `DBGMCU_IDCODE` register address. Readable over SWD when
+/// [`rcc::APB2ENR_DBGMCUEN`](super::rcc::APB2ENR_DBGMCUEN) is set.
+pub const DBGMCU_IDCODE: u32 = 0x4001_5800;
+/// `DBGMCU_IDCODE.DEV_ID` field mask (`bits 11:0`).
+pub const DBGMCU_DEV_ID_MASK: u32 = 0x0fff;
+/// `DEV_ID` reported by the HK32F030M (DFP 1.0.17 SVD; shared by multiple parts).
+pub const HK32F030M_DEV_ID: u32 = 3;
 
 /// Base address of the ADC1 peripheral (`0x4001_2400`).
 pub const ADC1_BASE: u32 = 0x4001_2400;
@@ -22,6 +68,8 @@ pub mod adc1 {
     pub const CHSELR: u32 = 0x28;
     /// `ADC_DR` offset (`+0x40`): conversion result.
     pub const DR: u32 = 0x40;
+    /// `ADC_DR.DATA` mask for a right-aligned 12-bit result.
+    pub const DR_DATA_MASK: u32 = 0x0fff;
     /// `ADC_ISR.ADRDY` (bit 0): ADC ready flag.
     pub const ISR_ADRDY: u32 = 1 << 0;
     /// `ADC_ISR.EOC` (bit 2): conversion complete flag.
@@ -131,7 +179,7 @@ impl IwdgPrescaler {
             Self::Div32 => 3,
             Self::Div64 => 4,
             Self::Div128 => 5,
-            Self::Div256 => 6,
+            Self::Div256 => iwdg::PR_DIV256,
         }
     }
 }

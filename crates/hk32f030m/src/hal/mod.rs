@@ -225,14 +225,15 @@ macro_rules! boot_image {
         // SAFETY: linker places these 48 words at the start of the image.
         #[used]
         #[unsafe(link_section = ".vectors")]
-        static __HK32_VECTORS: [__Hk32Vector; 48] = {
+        static __HK32_VECTORS: [__Hk32Vector; $crate::VECTORS_LEN / 4] = {
             const {
                 assert!(
-                    core::mem::size_of::<[__Hk32Vector; 48]>() == $crate::VECTORS_LEN,
+                    core::mem::size_of::<[__Hk32Vector; $crate::VECTORS_LEN / 4]>()
+                        == $crate::VECTORS_LEN,
                     "vector table size must match VECTORS_LEN"
                 );
             }
-            let mut table = [__Hk32Vector { handler: Halt }; 48];
+            let mut table = [__Hk32Vector { handler: Halt }; $crate::VECTORS_LEN / 4];
             table[0] = __Hk32Vector {
                 sp: $crate::INITIAL_MSP,
             };
@@ -278,14 +279,15 @@ macro_rules! boot_shim_image {
         // SAFETY: linker places these 16 core exception words at the start of flash.
         #[used]
         #[unsafe(link_section = ".vectors")]
-        static __HK32_VECTORS: [__Hk32Vector; 16] = {
+        static __HK32_VECTORS: [__Hk32Vector; $crate::SHIM_VECTORS_LEN / 4] = {
             const {
                 assert!(
-                    core::mem::size_of::<[__Hk32Vector; 16]>() == $crate::SHIM_VECTORS_LEN,
+                    core::mem::size_of::<[__Hk32Vector; $crate::SHIM_VECTORS_LEN / 4]>()
+                        == $crate::SHIM_VECTORS_LEN,
                     "shim vector table size must match SHIM_VECTORS_LEN"
                 );
             }
-            let mut table = [__Hk32Vector { handler: Halt }; 16];
+            let mut table = [__Hk32Vector { handler: Halt }; $crate::SHIM_VECTORS_LEN / 4];
             table[0] = __Hk32Vector {
                 sp: $crate::INITIAL_MSP,
             };

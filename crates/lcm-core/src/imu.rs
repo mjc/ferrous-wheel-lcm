@@ -1,7 +1,13 @@
 //! Integer-only decoding and orientation tracking for VESC IMU samples.
 
 use vesc_protocol::comm::COMM_GET_IMU_DATA;
+use vesc_protocol::telemetry::IMU_ROLL_PITCH_REQUEST;
 pub use vesc_protocol::telemetry::IMU_ROLL_PITCH_REQUEST_FRAME as COMM_GET_IMU_DATA_FRAME;
+
+// The reply echoes the request header, then carries roll and pitch as `f32` radians.
+const IMU_REPLY_LEN: usize = IMU_ROLL_PITCH_REQUEST.len() + 2 * core::mem::size_of::<f32>();
+// Some controllers append their CAN ID.
+const IMU_REPLY_WITH_ID_LEN: usize = IMU_REPLY_LEN + 1;
 
 // Top 16 bits (`bfloat16`) of big-endian IEEE-754 `f32` radians are strictly
 // monotonic as unsigned `u16` integers with ~0.36 deg resolution at 65..105 deg
@@ -102,10 +108,11 @@ impl ImuSample {
 /// Decode the shared IMU reply once, rejecting malformed or out-of-range samples.
 #[must_use]
 pub fn decode_imu(payload: &[u8]) -> Option<ImuSample> {
-    if (payload.len() != 11 && payload.len() != 12)
+    // Compare bytes individually: slice equality would link `memcmp`.
+    if (payload.len() != IMU_REPLY_LEN && payload.len() != IMU_REPLY_WITH_ID_LEN)
         || payload[0] != COMM_GET_IMU_DATA
-        || payload[1] != 0
-        || payload[2] != 3
+        || payload[1] != IMU_ROLL_PITCH_REQUEST[1]
+        || payload[2] != IMU_ROLL_PITCH_REQUEST[2]
     {
         return None;
     }
@@ -138,19 +145,14 @@ pub fn decode_imu(payload: &[u8]) -> Option<ImuSample> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vesc_protocol::telemetry::{decode_imu_roll_pitch, radians_bits_to_degrees};
-    fn sample(r: u32, p: u32) -> [u8; 11] {
-        let mut b = [0; 11];
-        b[0] = 65;
-        b[2] = 3;
-        b[3..7].copy_from_slice(&r.to_be_bytes());
-        b[7..11].copy_from_slice(&p.to_be_bytes());
-        b
-    }
+    use vesc_protocol::telemetry::{
+        decode_imu_roll_pitch, encode_imu_roll_pitch, radians_bits_to_degrees,
+    };
+
     #[test]
     fn ride_roll_is_symmetric_monotone_and_bounded() {
         let roll = |angle: f32| {
-            decode_imu(&sample(angle.to_radians().to_bits(), 0))
+            decode_imu(&encode_imu_roll_pitch(angle.to_radians().to_bits(), 0))
                 .unwrap()
                 .ride_roll()
         };
@@ -201,7 +203,7 @@ mod tests {
         ] {
             let roll_bits = f32::from(roll_deg).to_radians().to_bits();
             let pitch_bits = f32::from(pitch_deg).to_radians().to_bits();
-            let raw = sample(roll_bits, pitch_bits);
+            let raw = encode_imu_roll_pitch(roll_bits, pitch_bits);
             let s = decode_imu_roll_pitch(&raw).unwrap();
             let f = decode_imu_flags(&raw).unwrap();
             assert_eq!(
@@ -223,21 +225,33 @@ mod tests {
         // Exact bfloat16 rounding edges: 0xbc0e_ffff (~-0.5001 deg) is not flagged,
         // 0xbc0f_0000 (~-0.5001 deg) is; 0x4049_ffff (~180.84 deg) is accepted, 0x404a_0000 is rejected.
         assert!(
-            !decode_imu_flags(&sample(0xbc0e_ffff, 0))
+            !decode_imu_flags(&encode_imu_roll_pitch(0xbc0e_ffff, 0))
                 .unwrap()
                 .is_roll_negative()
         );
         assert!(
-            decode_imu_flags(&sample(0xbc0f_0000, 0))
+            decode_imu_flags(&encode_imu_roll_pitch(0xbc0f_0000, 0))
                 .unwrap()
                 .is_roll_negative()
         );
-        assert!(decode_imu_flags(&sample(0x4049_ffff, 0)).is_some());
-        assert_eq!(decode_imu_flags(&sample(0x404a_0000, 0)), None);
+        assert!(decode_imu_flags(&encode_imu_roll_pitch(0x4049_ffff, 0)).is_some());
+        assert_eq!(
+            decode_imu_flags(&encode_imu_roll_pitch(0x404a_0000, 0)),
+            None
+        );
         // Reject NaN, Inf, > 180 deg, and bad header/length.
-        assert_eq!(decode_imu_flags(&sample(0x7fc0_0000, 0)), None);
-        assert_eq!(decode_imu_flags(&sample(0, 0x7f80_0000)), None);
-        assert_eq!(decode_imu_flags(&sample(0x40c9_0fdb, 0)), None);
+        assert_eq!(
+            decode_imu_flags(&encode_imu_roll_pitch(0x7fc0_0000, 0)),
+            None
+        );
+        assert_eq!(
+            decode_imu_flags(&encode_imu_roll_pitch(0, 0x7f80_0000)),
+            None
+        );
+        assert_eq!(
+            decode_imu_flags(&encode_imu_roll_pitch(0x40c9_0fdb, 0)),
+            None
+        );
         assert_eq!(decode_imu_flags(&[65, 0, 3, 0, 0]), None);
     }
 

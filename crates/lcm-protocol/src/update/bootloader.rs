@@ -8,8 +8,9 @@ use hk32f030m::{MainFlashPage, MainFlashPageRange, PAGE_SIZE, hal::flash::Aligne
 use vesc_protocol::LeWriter;
 
 use super::layout::{
-    APP_BODY_SIZE, BL_BASE, BL_HEADER_LEN, BL_SIZE, BL_SLOT_A_MAGIC, BL_SLOT_B_MAGIC,
-    BOOTLOADER_PAGES_U8, BodyPage, MANIFEST_PAGE_INDEX, SHIM_PAGES_U8, SLOT_B_BASE,
+    APP_BODY_SIZE, BL_BASE, BL_HEADER_LEN, BL_HEADER_LEN_U32, BL_SIZE, BL_SLOT_A_MAGIC,
+    BL_SLOT_B_MAGIC, BOOTLOADER_PAGES_U8, BodyPage, MANIFEST_PAGE_INDEX, SHIM_PAGES_U8,
+    SLOT_B_BASE,
 };
 
 /// Byte offset of the little-endian FNV-1a 32-bit checksum inside the 16-byte header.
@@ -32,8 +33,6 @@ pub const FNV1A_PRIME: u32 = 0x0100_0193;
 pub const BL_VERSION_CURRENT: u8 = 1;
 /// Minimum valid image length: 16-byte header plus one 16-bit Thumb instruction.
 pub const BL_MIN_LEN: usize = BL_HEADER_LEN + 2;
-const BL_HEADER_LEN_U32: u32 = u32::from_le_bytes([16, 0, 0, 0]);
-const _: () = assert!(BL_HEADER_LEN == 16);
 const BL_MIN_LEN_U32: u32 = BL_HEADER_LEN_U32 + 2;
 
 /// The layout of a headered boot image selected by its flash base.

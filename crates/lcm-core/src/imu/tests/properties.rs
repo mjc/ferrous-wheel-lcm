@@ -11,7 +11,7 @@ proptest! {
     ) {
         let roll_bits = f32::from(roll_deg).to_radians().to_bits();
         let pitch_bits = f32::from(pitch_deg).to_radians().to_bits();
-        let raw11 = sample(roll_bits, pitch_bits);
+        let raw11 = encode_imu_roll_pitch(roll_bits, pitch_bits);
         let mut raw12 = [0u8; 12];
         raw12[..11].copy_from_slice(&raw11);
         raw12[11] = id;
@@ -47,14 +47,14 @@ proptest! {
         bad_deg in prop_oneof![182i16..=360, -360i16..=-182],
     ) {
         prop_assume!(cmd != COMM_GET_IMU_DATA || mask_hi != 0 || mask_lo != 3);
-        let mut bad_hdr = sample(0, 0);
+        let mut bad_hdr = encode_imu_roll_pitch(0, 0);
         bad_hdr[0] = cmd;
         bad_hdr[1] = mask_hi;
         bad_hdr[2] = mask_lo;
         prop_assert_eq!(decode_imu_flags(&bad_hdr), None);
 
         let over_bits = f32::from(bad_deg).to_radians().to_bits();
-        prop_assert_eq!(decode_imu_flags(&sample(over_bits, 0)), None);
-        prop_assert_eq!(decode_imu_flags(&sample(0, over_bits)), None);
+        prop_assert_eq!(decode_imu_flags(&encode_imu_roll_pitch(over_bits, 0)), None);
+        prop_assert_eq!(decode_imu_flags(&encode_imu_roll_pitch(0, over_bits)), None);
     }
 }

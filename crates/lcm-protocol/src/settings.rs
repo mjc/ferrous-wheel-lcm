@@ -8,7 +8,9 @@
 //!     headlight_preset, headlight_brightness, idle_effect, ride_effect, duty_alert_pct,
 //!     personal_color_hue]`
 
-use vesc_protocol::{comm::COMM_CUSTOM_APP_DATA, seal_short_frame, wire_enum};
+use vesc_protocol::{
+    buffer::decode_wire_bool, comm::COMM_CUSTOM_APP_DATA, seal_short_frame, wire_enum,
+};
 
 /// Wire prefix distinguishing settings frames from bootloader (`0x03`) and `ENTER_OTA` (`0xfd`).
 pub const FRAME_PREFIX: [u8; 5] = [COMM_CUSTOM_APP_DATA, 0xf5, b'P', b'V', 0xfc];
@@ -159,16 +161,8 @@ pub enum SettingsAction {
     PreviewPersonalColor(u8),
 }
 
-const fn bool_from_raw(value: u8) -> Option<bool> {
-    match value {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    }
-}
-
 const fn bool_action(op: SettingsOp, value: u8) -> Option<SettingsAction> {
-    let Some(enabled) = bool_from_raw(value) else {
+    let Some(enabled) = decode_wire_bool(value) else {
         return None;
     };
     match op {

@@ -74,6 +74,8 @@ pub mod rcc {
     pub const APB2ENR_TIM1: u32 = 1 << 11;
     /// `RCC_APB2ENR.USART1EN` (bit 14).
     pub const APB2ENR_USART1: u32 = 1 << 14;
+    /// `RCC_APB2ENR.DBGMCUEN` (bit 22): debug MCU register clock.
+    pub const APB2ENR_DBGMCUEN: u32 = 1 << 22;
 }
 
 bitflags! {

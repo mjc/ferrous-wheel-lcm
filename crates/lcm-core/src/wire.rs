@@ -5,21 +5,29 @@
 
 use core::num::NonZeroU8;
 pub use lcm_protocol::crc;
-use refloat_protocol::encode_lcm_poll_frame;
 pub use refloat_protocol::{
     Decivolts, FootpadState, LcmBrightness, LcmFlags as RefloatFlags, LcmMotion as Motion, Percent,
     RefloatState,
 };
 #[cfg(test)]
 use refloat_protocol::{LcmPollReply, decode_lcm_poll_payload};
+use refloat_protocol::{POLL_FRAME_OVERHEAD, encode_lcm_poll_frame};
 use vesc_protocol::comm::{COMM_CUSTOM_APP_DATA, COMM_GET_VALUES_SETUP_SELECTIVE};
+use vesc_protocol::telemetry::VALUES_SETUP_LCM_REQUEST_FRAME;
 pub use vesc_units::CentiampCurrent;
 
+use crate::anim::BAR_PIXELS;
+
+const UNIVERSAL_LCM_NAME: &[u8] = b"FWLCM_0_1_0\0";
+const RGB_LCM_NAME: &[u8] = b"FWLCM_0_1_0+RGB1\0";
+
 /// Unified Refloat identification poll frame used by universal LCM firmware.
-pub const UNIVERSAL_LCM_POLL_FRAME: [u8; 20] = encode_lcm_poll_frame::<20>(b"FWLCM_0_1_0\0");
+pub const UNIVERSAL_LCM_POLL_FRAME: [u8; POLL_FRAME_OVERHEAD + UNIVERSAL_LCM_NAME.len()] =
+    encode_lcm_poll_frame(UNIVERSAL_LCM_NAME);
 /// Advertise support for the version-one ten-pixel RGB relay during discovery.
-pub const RGB_LCM_POLL_FRAME: [u8; 25] = encode_lcm_poll_frame::<25>(b"FWLCM_0_1_0+RGB1\0");
-const REFLOAT_LCM_POLL_FRAME: [u8; 8] = encode_lcm_poll_frame::<8>(b"");
+pub const RGB_LCM_POLL_FRAME: [u8; POLL_FRAME_OVERHEAD + RGB_LCM_NAME.len()] =
+    encode_lcm_poll_frame(RGB_LCM_NAME);
+const REFLOAT_LCM_POLL_FRAME: [u8; POLL_FRAME_OVERHEAD] = encode_lcm_poll_frame(b"");
 
 /// ALCM compact `COMM_GET_VALUES_SETUP_SELECTIVE` bitmask (20-byte reply):
 /// `curr_in` (3), `duty_now` (4), `rpm` (5), `v_in` (7), `battery_level` (8),
@@ -28,8 +36,8 @@ pub const VALUES_SETUP_SELECTIVE_MASK: u32 = vesc_protocol::telemetry::VALUES_SE
 
 /// Pre-sealed short UART frame requesting `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`)
 /// with [`VALUES_SETUP_SELECTIVE_MASK`].
-pub const VALUES_SETUP_SELECTIVE_REQUEST_FRAME: [u8; 10] =
-    vesc_protocol::telemetry::VALUES_SETUP_LCM_REQUEST_FRAME;
+pub const VALUES_SETUP_SELECTIVE_REQUEST_FRAME: [u8; VALUES_SETUP_LCM_REQUEST_FRAME.len()] =
+    VALUES_SETUP_LCM_REQUEST_FRAME;
 
 /// Compact outbound request chosen by the universal Refloat/VESC link state machine.
 #[repr(u8)]
@@ -332,10 +340,17 @@ pub fn decode_values_selective_battery(body: &[u8]) -> Option<Option<Percent>> {
     decode_values_selective_into(body, None)
 }
 
+/// RGB bytes for every status-bar pixel.
+const RGB_PIXELS_LEN: usize = BAR_PIXELS * 3;
+/// Sequence byte followed by the pixels.
+const RGB_FRAME_LEN: usize = RGB_PIXELS_LEN + 1;
+/// `RGB` magic and version byte followed by the frame.
+const RGB_RELAY_LEN: usize = 4 + RGB_FRAME_LEN;
+
 /// A borrowed RGB1 sequence byte and ten RGB triples from one Refloat reply.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct RgbRelay<'a>(&'a [u8; 31]);
+pub struct RgbRelay<'a>(&'a [u8; RGB_FRAME_LEN]);
 
 impl<'a> RgbRelay<'a> {
     /// Validate a standalone pixel response without advancing the link state.
@@ -349,9 +364,9 @@ impl<'a> RgbRelay<'a> {
 
     #[inline(never)]
     fn from_validated(body: &'a [u8]) -> Option<Self> {
-        // The poll header, telemetry and three brightness fields precede the relay.
-        const RELAY_START: usize = refloat_protocol::LCM_POLL_HEADER.len() + 9 + 3;
-        let tail: &[u8; 35] = body.get(RELAY_START..)?.try_into().ok()?;
+        // The command byte, callback header, telemetry and brightness precede the relay.
+        const RELAY_START: usize = 1 + refloat_protocol::LcmPollTelemetry::WITH_BRIGHTNESS_LEN;
+        let tail: &[u8; RGB_RELAY_LEN] = body.get(RELAY_START..)?.try_into().ok()?;
         let [b'R', b'G', b'B', 1, frame @ ..] = tail else {
             return None;
         };
@@ -361,7 +376,7 @@ impl<'a> RgbRelay<'a> {
     /// Return the sequence number and RGB bytes in wire order.
     #[inline]
     #[must_use]
-    pub fn parts(self) -> (u8, &'a [u8; 30]) {
+    pub fn parts(self) -> (u8, &'a [u8; RGB_PIXELS_LEN]) {
         let [seq, pixels @ ..] = self.0;
         (*seq, pixels)
     }
@@ -598,6 +613,8 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use refloat_protocol::lcm::{MAX_BRIGHTNESS_PCT, MAX_PARKED_PITCH_DEG, MAX_RIDING_DUTY_PCT};
+    use refloat_protocol::{LCM_POLL_APP_HEADER, LCM_POLL_HEADER, MAX_LCM_PAYLOAD_LENGTH};
 
     #[test]
     fn parked_vesc_samples_cannot_open_the_menu() {
@@ -625,6 +642,8 @@ mod tests {
 
     #[test]
     fn decode_refloat_matches_refloat_protocol_across_boundaries() {
+        // Three brightness bytes, then the longest allowed relay.
+        const MAX_TAIL_LEN: usize = 3 + MAX_LCM_PAYLOAD_LENGTH;
         let check = |body: &[u8]| {
             let mut got = Some(Telemetry {
                 source: Source::Vesc,
@@ -702,14 +721,15 @@ mod tests {
             }
         };
 
+        let [package, command] = LCM_POLL_APP_HEADER;
         // Header / disabled / truncation boundaries.
         check(&[]);
-        check(&[COMM_CUSTOM_APP_DATA, 101]);
-        check(&[COMM_CUSTOM_APP_DATA, 101, 23]);
-        check(&[COMM_CUSTOM_APP_DATA, 101, 24]);
+        check(&[COMM_CUSTOM_APP_DATA, package]);
+        check(&[COMM_CUSTOM_APP_DATA, package, command - 1]);
+        check(&LCM_POLL_HEADER);
         for len in 4..12 {
             let mut buf = [0u8; 12];
-            buf[..3].copy_from_slice(&[COMM_CUSTOM_APP_DATA, 101, 24]);
+            buf[..3].copy_from_slice(&LCM_POLL_HEADER);
             check(&buf[..len]);
         }
         // Reserved bit 6, all states (0..=15), all pads (0..=3), handtest, duty/pitch boundaries.
@@ -718,11 +738,18 @@ mod tests {
                 for handtest in [0u8, 0x80] {
                     for reserved in [0u8, 0x40] {
                         let flags = state | (pads << 4) | reserved | handtest;
-                        for motion_byte in [0u8, 100, 101, 180, 181, 255] {
+                        for motion_byte in [
+                            0u8,
+                            MAX_RIDING_DUTY_PCT,
+                            MAX_RIDING_DUTY_PCT + 1,
+                            MAX_PARKED_PITCH_DEG,
+                            MAX_PARKED_PITCH_DEG + 1,
+                            u8::MAX,
+                        ] {
                             let body = [
                                 COMM_CUSTOM_APP_DATA,
-                                101,
-                                24,
+                                package,
+                                command,
                                 flags,
                                 2,
                                 motion_byte,
@@ -740,12 +767,18 @@ mod tests {
             }
         }
         // Voltage boundaries: 0, 1, 32767, 32768, 65535.
-        for voltage in [0u16, 1, 32_767, 32_768, u16::MAX] {
+        for voltage in [
+            0u16,
+            1,
+            Decivolts::MAX_RAW,
+            Decivolts::MAX_RAW + 1,
+            u16::MAX,
+        ] {
             let [vhi, vlo] = voltage.to_be_bytes();
             let body = [
                 COMM_CUSTOM_APP_DATA,
-                101,
-                24,
+                package,
+                command,
                 0x01,
                 0,
                 0,
@@ -759,12 +792,12 @@ mod tests {
             check(&body);
         }
         // Tail brightness and relay length boundaries (0, 1, 2, 3, 4, 67, 68).
-        for tail_len in [0usize, 1, 2, 3, 4, 67, 68] {
-            let mut buf = [0u8; 12 + 68];
+        for tail_len in [0usize, 1, 2, 3, 4, MAX_TAIL_LEN, MAX_TAIL_LEN + 1] {
+            let mut buf = [0u8; 12 + MAX_TAIL_LEN + 1];
             buf[..12].copy_from_slice(&[
                 COMM_CUSTOM_APP_DATA,
-                101,
-                24,
+                package,
+                command,
                 0x01,
                 0,
                 0,
@@ -778,7 +811,7 @@ mod tests {
             if tail_len >= 3 {
                 buf[12] = 0;
                 buf[13] = 50;
-                buf[14] = 100;
+                buf[14] = MAX_BRIGHTNESS_PCT;
             }
             check(&buf[..12 + tail_len]);
         }
@@ -786,8 +819,8 @@ mod tests {
         for idx in 12..15 {
             let mut buf = [
                 COMM_CUSTOM_APP_DATA,
-                101,
-                24,
+                package,
+                command,
                 0x01,
                 0,
                 0,
@@ -801,7 +834,7 @@ mod tests {
                 50,
                 50,
             ];
-            buf[idx] = 101;
+            buf[idx] = MAX_BRIGHTNESS_PCT + 1;
             check(&buf);
         }
     }

@@ -7,10 +7,18 @@ use super::{
     mmio, system,
 };
 use crate::regs::{
-    GPIO_AFRH, GPIO_AFRL, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE, GpioPort,
-    PortConfig, RCC_BASE, RegisterUpdate, rcc,
+    GPIO_AFRH, GPIO_AFRL, GPIO_MODER, GPIO_OSPEEDR, GPIO_OTYPER, GPIO_PUPDR, GPIOA_BASE,
+    GPIOB_BASE, GpioPort, PortConfig, RCC_BASE, RegisterUpdate, rcc,
 };
 use cortex_m::interrupt::CriticalSection;
+
+/// Position of the GPIO port index in a packed record tag (`bits 7:6`).
+const PORT_TAG_SHIFT: u32 = 6;
+/// Further shift that turns the tag's port bits into a port address offset.
+const PORT_ADDRESS_SHIFT: u32 = 4;
+
+// One step of the port index must equal the GPIO register block stride.
+const _: () = assert!((1 << PORT_TAG_SHIFT) << PORT_ADDRESS_SHIFT == GPIOB_BASE - GPIOA_BASE);
 
 #[derive(Clone, Copy)]
 struct Update {
@@ -85,7 +93,7 @@ impl GpioUpdate {
             Some(GpioPort::D) => 3,
             None => panic!("unsupported GPIO port"),
         };
-        let tag = port << 6;
+        let tag = port << PORT_TAG_SHIFT;
         Self([
             Update {
                 tag: tag | GPIO_PUPDR.to_le_bytes()[0],
@@ -284,7 +292,7 @@ impl<const N: usize, const SECOND_GPIO: usize> StartupPlan<N, SECOND_GPIO> {
             apply_ops(
                 const { clock_section_len() },
                 GPIOA_BASE,
-                4,
+                PORT_ADDRESS_SHIFT,
                 self.0.as_ptr(),
             );
         }
@@ -328,7 +336,14 @@ impl<const N: usize, const SECOND_GPIO: usize> FirstGpioReady<'_, N, SECOND_GPIO
         preset_outputs();
         // SAFETY: the first phase enabled GPIO, and the private plan retains
         // the validated offset of the second batch.
-        unsafe { apply_ops(SECOND_GPIO, GPIOA_BASE, 4, self.plan.0.as_ptr()) };
+        unsafe {
+            apply_ops(
+                SECOND_GPIO,
+                GPIOA_BASE,
+                PORT_ADDRESS_SHIFT,
+                self.plan.0.as_ptr(),
+            );
+        }
         self.hardware
     }
 }

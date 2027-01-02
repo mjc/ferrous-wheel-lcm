@@ -199,7 +199,8 @@ impl Default for Animator {
     }
 }
 
-const BAR_LEN: u8 = BAR_PIXELS.to_le_bytes()[0];
+/// [`BAR_PIXELS`] as the `u8` taken by the fill helpers.
+pub(crate) const BAR_LEN: u8 = BAR_PIXELS.to_le_bytes()[0];
 
 /// Set the whole status bar to a single color.
 pub fn solid_bar(pixels: &mut [[u8; 3]; BAR_PIXELS], color: [u8; 3]) {
@@ -579,10 +580,10 @@ impl Animator {
         fill_range(pixels, 3, 7, [pulse, pulse >> 1, 0]);
         let blue = [0, 0, intensity];
         let pad_bits = pads.id();
-        if pad_bits & 1 != 0 {
+        if pad_bits & crate::FootpadState::Left.id() != 0 {
             pixels[0] = blue;
         }
-        if pad_bits & 2 != 0 {
+        if pad_bits & crate::FootpadState::Right.id() != 0 {
             pixels[BAR_PIXELS - 1] = blue;
         }
     }

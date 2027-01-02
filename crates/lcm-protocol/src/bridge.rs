@@ -33,6 +33,33 @@ pub const CMD_SETTINGS_CANCEL: u8 = 0x43;
 /// Session-scoped update/settings intents and compact UI state snapshot.
 pub const CMD_UI_SESSION: u8 = 0x44;
 
+/// `CMD_UPDATE_BEGIN` reply: the bridge is ready to receive application pages.
+pub const UPDATE_BEGIN_STARTED: u8 = 0;
+/// `CMD_UPDATE_BEGIN` reply: an update or settings request is already active.
+pub const UPDATE_BEGIN_REJECTED: u8 = 1;
+/// `CMD_UPDATE_ARM` and `CMD_UPDATE_EMBEDDED` reply: the image is armed.
+pub const UPDATE_ARM_STARTED: u8 = 0;
+/// `CMD_UPDATE_EMBEDDED` reply: an update or settings request is already active.
+///
+/// `CMD_UPDATE_ARM` uses the same byte to report that no upload is in progress.
+pub const UPDATE_ARM_ALREADY_ACTIVE: u8 = 1;
+/// `CMD_UPDATE_PAGE` reply: the page data length was not [`crate::PAGE_SIZE`].
+///
+/// An accepted page echoes its index instead, which is always below
+/// [`crate::update::APP_PAGES_U8`].
+pub const PAGE_STATUS_INVALID_LENGTH: u8 = 0xfe;
+/// `CMD_UPDATE_PAGE` reply: no upload is in progress or the page index is out of range.
+pub const PAGE_STATUS_REJECTED: u8 = 0xff;
+
+/// Time allowed for an armed update to recover the LCM, in milliseconds.
+pub const UPDATE_WAIT_TIMEOUT_MS: u32 = 45_000;
+/// Minimum delay between bootloader recovery triggers, in milliseconds.
+pub const UPDATE_RETRY_DELAY_MS: u16 = 1_500;
+/// Maximum bootloader recovery triggers sent in one waiting period.
+pub const UPDATE_MAX_ATTEMPTS: u8 = 6;
+
+const _: () = assert!(crate::update::APP_PAGES_U8 <= PAGE_STATUS_INVALID_LENGTH);
+
 wire_enum! {
     /// State of the bridge's buffered UART OTA transfer.
     pub enum OtaState {

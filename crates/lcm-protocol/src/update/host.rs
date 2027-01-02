@@ -5,9 +5,9 @@ use vesc_protocol::{BeWriter, LeWriter, parse_short_frame};
 
 use super::bootloader::{StagedUpdater, is_slot_b_header};
 use super::layout::{
-    APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET_U32, APP_SLOT_SIZE,
-    MANIFEST_CRC_OFFSET, MANIFEST_FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN, REQUEST_LEN,
-    REQUEST_PAYLOAD_LEN, RESPONSE_LEN,
+    APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_ENTRY_PC, APP_SLOT_SIZE, MANIFEST_CRC_OFFSET,
+    MANIFEST_FIELDS_LEN, MANIFEST_MAGIC, MIN_APP_LEN, REQUEST_LEN, REQUEST_PAYLOAD_LEN,
+    RESPONSE_LEN,
 };
 use super::manifest::verify_app;
 use super::transfer::{Message, decode_request_payload, encode_page_response_into};
@@ -44,7 +44,7 @@ impl core::error::Error for UpdateError {}
 ///
 /// For `FWB2` Slot B bootloader updater images, `entry_pc` is extracted from
 /// the validated 16-byte header. For normal `PVAPP004` apps, `entry_pc` defaults
-/// to `APP_BASE + APP_CODE_OFFSET + 1`.
+/// to [`APP_ENTRY_PC`].
 pub fn package_app(
     version: ImageVersion,
     app_body: &[u8],
@@ -63,7 +63,7 @@ pub fn package_app_into(
     let entry_pc = if is_slot_b_header(app_body) {
         StagedUpdater::verify(app_body).ok_or(UpdateError::InvalidImage)?
     } else {
-        APP_BASE + APP_CODE_OFFSET_U32 + 1
+        APP_ENTRY_PC
     };
     package_app_with_entry_into(version, app_body, entry_pc, out)
 }

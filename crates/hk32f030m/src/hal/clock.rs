@@ -8,7 +8,10 @@ use super::time::MillisecondTick;
 use super::usart::Uart1Ready;
 use crate::memory::HSI_TRIM_ADDR;
 pub use crate::regs::{AhbClocks, Apb2Clocks};
-use crate::regs::{FLASH_CTRL_BASE, RCC_BASE, flash as flash_regs, rcc};
+use crate::regs::{
+    FLASH_CTRL_BASE, HSI_HZ, RCC_BASE, SYST_CSR, SYST_CSR_ENABLE_CLKSOURCE, SYST_CVR, SYST_RVR,
+    UART_BAUD_RATE, flash as flash_regs, rcc,
+};
 
 /// Configure `FLASH_ACR` to 2 wait states, apply factory `HSI_TRIM` when valid,
 /// enable the 32 MHz HSI oscillator, and poll `HSIRDY` (resetting on timeout).
@@ -100,7 +103,7 @@ impl ResetFlags {
     #[inline(always)]
     #[must_use]
     pub const fn is_warm_reset(self) -> bool {
-        (self.0 >> 28) != 0
+        (self.0 >> const { rcc::CSR_SFTRSTF.trailing_zeros() }) != 0
     }
 
     /// Whether neither a watchdog nor a software reset caused this boot.
@@ -145,7 +148,7 @@ const _: () = {
 };
 
 impl BootPeripherals {
-    /// Initialize the 1 ms polling tick and USART1 at 115200 baud, 8N1.
+    /// Initialize the 1 ms polling tick and USART1 at [`UART_BAUD_RATE`], 8N1.
     ///
     /// # Safety
     ///
@@ -154,17 +157,12 @@ impl BootPeripherals {
     #[inline]
     #[must_use]
     pub unsafe fn initialize_32mhz() -> Self {
-        const SYST_CSR: u32 = 0xe000_e010;
-        const SYST_RVR: u32 = 0xe000_e014;
-        const SYST_CVR: u32 = 0xe000_e018;
-        const RELOAD: u32 = crate::regs::SysTickReload::from_hz(
-            32_000_000,
-            core::num::NonZeroU32::new(1_000).unwrap(),
-        )
-        .raw();
+        const RELOAD: u32 =
+            crate::regs::SysTickReload::from_hz(HSI_HZ, core::num::NonZeroU32::new(1_000).unwrap())
+                .raw();
         const BAUD: u32 = crate::regs::BaudDivider::from_pclk(
-            32_000_000,
-            core::num::NonZeroU32::new(115_200).unwrap(),
+            HSI_HZ,
+            core::num::NonZeroU32::new(UART_BAUD_RATE).unwrap(),
         )
         .raw();
         #[expect(
@@ -175,7 +173,7 @@ impl BootPeripherals {
         unsafe {
             write(SYST_RVR, RELOAD);
             write(SYST_CVR, 0);
-            write(SYST_CSR, 5);
+            write(SYST_CSR, SYST_CSR_ENABLE_CLKSOURCE);
             write(crate::regs::USART1_BASE + crate::regs::usart1::BRR, BAUD);
             write(
                 crate::regs::USART1_BASE + crate::regs::usart1::CR1,

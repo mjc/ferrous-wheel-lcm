@@ -3,7 +3,7 @@ use core::num::{NonZeroU8, NonZeroU16};
 
 use crate::{FootpadState, Motion, Percent, Source, Telemetry, prefs::DutyAlertThreshold};
 
-use crate::anim::{BAR_PIXELS, div_by_10, scale_u8};
+use crate::anim::{BAR_LEN, BAR_PIXELS, div_by_10, scale_u8};
 
 /// Minimum absolute ERPM required before updating forward/reverse headlight direction.
 const DIRECTION_ERPM_DEADBAND: u32 = 100;
@@ -233,8 +233,8 @@ impl FootpadBar {
         let (start, end) = match self.pads {
             FootpadState::None => (0, 0),
             FootpadState::Left => (0, 5),
-            FootpadState::Right => (5, 10),
-            FootpadState::Both => (0, 10),
+            FootpadState::Right => (5, BAR_LEN),
+            FootpadState::Both => (0, BAR_LEN),
         };
         crate::anim::fill_range(pixels, start, end, self.color);
     }
