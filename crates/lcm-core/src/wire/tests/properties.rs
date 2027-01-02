@@ -123,12 +123,14 @@ proptest! {
             &tail,
         );
         let mut slot = None;
-        let raw_pct = decode_values_selective_into(&body, Some(&mut slot)).expect("valid selective");
+        let raw = decode_values_selective_into(&body, Some(&mut slot)).expect("valid selective");
         let sample = slot.expect("sample populated");
-        let pct = decode_percent(raw_pct);
+        let pct = decode_percent(raw.raw_pct());
         let expected_pct = (batt <= 1000)
             .then(|| Percent::try_new((batt / 10) as u8).expect("valid pct"));
         let expected_duty = (duty.unsigned_abs() / 10) as u8;
+        let expected_moving_or_loaded =
+            erpm != 0 || duty != 0 || curr_in.unsigned_abs() > 100;
         let expected_motion = if erpm.unsigned_abs() > 100 || curr_in.unsigned_abs() > 100 {
             Motion::Riding { duty: expected_duty, inverted: false }
         } else {
@@ -136,6 +138,16 @@ proptest! {
         };
 
         prop_assert_eq!(pct, expected_pct);
+        prop_assert_eq!(raw.moving_or_loaded(), expected_moving_or_loaded);
+        prop_assert_eq!(raw.fault(), fault != 0);
+        prop_assert_eq!(
+            decode_values_selective_battery_poll(&body),
+            Some(SelectiveBatteryPoll {
+                battery: expected_pct,
+                moving_or_loaded: expected_moving_or_loaded,
+                fault: fault != 0,
+            })
+        );
         prop_assert_eq!(decode_values_selective_battery(&body), Some(expected_pct));
         prop_assert_eq!(sample.source, Source::Vesc);
         prop_assert_eq!(sample.motion, expected_motion);

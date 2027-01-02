@@ -3,7 +3,7 @@
 use crate::power::{CommHealth, ShutdownEvidence};
 use lcm_core::{
     DisplaySample, FootpadState, Link, Percent, ReceiveStatus, Source, Telemetry,
-    decode_values_selective_battery,
+    decode_values_selective_battery_poll,
 };
 use lcm_protocol::settings::{
     GUARD_FAULT_ACTIVE, GUARD_LOCKED, GUARD_PADS_ACTIVE, GUARD_STATIONARY,
@@ -281,34 +281,28 @@ impl TelemetryTracker {
         self.link.expect_settings_telemetry();
     }
 
+    #[inline(never)]
+    fn revoke_parked(&mut self, clear_mask: u8, set_bits: u8, block_missing_shutdown: bool) {
+        if let Freshness::Fresh(input) = &mut self.freshness {
+            input.0 = (input.0 & !(FI_STATIONARY | FI_CONTROL | clear_mask)) | set_bits;
+        }
+        if block_missing_shutdown {
+            self.missing_shutdown_blocked = true;
+        }
+    }
+
     /// Decode a dedicated slow-slot `COMM_GET_VALUES_SETUP_SELECTIVE` (`cmd 51`)
     /// reply for its VESC-computed `battery_level` percentage while revoking
     /// parked/OTA permission if the reply reports motion, load, or a motor fault.
     pub(super) fn observe_battery_poll(&mut self, payload: Option<&[u8]>) -> Option<Percent> {
         let body = payload?;
-        let pct = decode_values_selective_battery(body)?;
+        let poll = decode_values_selective_battery_poll(body)?;
         self.comm.record_reply();
-        if let Some(prefix) =
-            body.first_chunk::<{ vesc_protocol::telemetry::VALUES_SETUP_LCM_PAYLOAD_LEN }>()
-        {
-            let input_current_ca = i32::from_be_bytes([prefix[5], prefix[6], prefix[7], prefix[8]]);
-            let duty_permille = i16::from_be_bytes([prefix[9], prefix[10]]);
-            let erpm = i32::from_be_bytes([prefix[11], prefix[12], prefix[13], prefix[14]]);
-            let fault = prefix[19];
-            let moving_or_loaded = erpm != 0
-                || duty_permille != 0
-                || input_current_ca.unsigned_abs() > lcm_core::PARKED_MAX_INPUT_CENTIAMPS;
-            if moving_or_loaded || fault != 0 {
-                let fault_bit = if fault != 0 { FI_FAULT } else { 0 };
-                if let Freshness::Fresh(input) = &mut self.freshness {
-                    input.0 = (input.0 & !(FI_STATIONARY | FI_CONTROL)) | fault_bit;
-                }
-                if moving_or_loaded {
-                    self.missing_shutdown_blocked = true;
-                }
-            }
+        if poll.moving_or_loaded || poll.fault {
+            let fault_bit = if poll.fault { FI_FAULT } else { 0 };
+            self.revoke_parked(0, fault_bit, poll.moving_or_loaded);
         }
-        pct
+        poll.battery
     }
 
     /// Update cached footpad state immediately when a live `ADC1` sample reports
@@ -316,12 +310,7 @@ impl TelemetryTracker {
     /// parked telemetry sample arrives.
     pub(super) fn note_adc_footpads(&mut self, pads: FootpadState) {
         if self.in_vesc_fallback() && !pads.is_clear() {
-            if let Freshness::Fresh(input) = &mut self.freshness {
-                input.0 = (input.0 & !(FI_STATIONARY | FI_CONTROL | 0x03))
-                    | (pads.id() & 0x03)
-                    | FI_PADS_ACTIVE;
-            }
-            self.missing_shutdown_blocked = true;
+            self.revoke_parked(0x03, (pads.id() & 0x03) | FI_PADS_ACTIVE, true);
         }
     }
 

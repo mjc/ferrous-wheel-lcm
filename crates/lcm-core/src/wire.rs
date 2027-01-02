@@ -82,11 +82,6 @@ pub const fn is_external_shutdown_payload(payload: &[u8]) -> bool {
 pub type EncodedPercent = Option<NonZeroU8>;
 
 #[inline(always)]
-const fn encode_percent(percent: u8) -> EncodedPercent {
-    NonZeroU8::new(percent + 1)
-}
-
-#[inline(always)]
 const fn decode_percent(encoded: EncodedPercent) -> Option<Percent> {
     // Collapse the niche check and offset subtraction into one Thumb-1 compare.
     let raw = match encoded {
@@ -262,6 +257,7 @@ const fn permille_to_percent(permille: u16) -> u8 {
         [0]
 }
 
+#[cfg(not(target_os = "none"))]
 #[inline(always)]
 fn vesc_telemetry(
     duty: u8,
@@ -336,14 +332,57 @@ const SELECTIVE_DUTY_MAX_PERMILLE: u16 = 1_000;
 /// VESC battery level is permille, with 1000 representing 100.0%.
 const SELECTIVE_BATTERY_MAX_PERMILLE: u16 = 1_000;
 
+/// Summary of a validated `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) slow-slot
+/// battery poll, carrying the battery percentage and safety flags without
+/// constructing a full [`Telemetry`] sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectiveBatteryPoll {
+    /// Decoded VESC battery percentage, if reported within `0..=100%`.
+    pub battery: Option<Percent>,
+    /// `true` when ERPM, duty, or `|input_current|` exceeds parked limits.
+    pub moving_or_loaded: bool,
+    /// `true` when the VESC fault code byte is nonzero.
+    pub fault: bool,
+}
+
+const SELECTIVE_RAW_PCT_MASK: u8 = 0x7f;
+const SELECTIVE_RAW_VALID_BIT: u16 = 1 << 7;
+const SELECTIVE_RAW_MOVING_BIT: u16 = 1 << 8;
+const SELECTIVE_RAW_FAULT_BIT: u16 = 1 << 9;
+
+/// Niche-packed `Option`-friendly result of `decode_values_selective_into`:
+/// - bits `0..=6`: `EncodedPercent` (`0` = none, `1..=101` = `pct + 1`)
+/// - bit `7`: always `1` (guarantees nonzero niche for `Option<...>`)
+/// - bit `8`: moving or loaded
+/// - bit `9`: fault nonzero
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelectiveBatteryRaw(core::num::NonZeroU16);
+
+impl SelectiveBatteryRaw {
+    #[inline(always)]
+    const fn raw_pct(self) -> EncodedPercent {
+        NonZeroU8::new(self.0.get().to_le_bytes()[0] & SELECTIVE_RAW_PCT_MASK)
+    }
+
+    #[inline(always)]
+    const fn moving_or_loaded(self) -> bool {
+        (self.0.get() & SELECTIVE_RAW_MOVING_BIT) != 0
+    }
+
+    #[inline(always)]
+    const fn fault(self) -> bool {
+        (self.0.get() & SELECTIVE_RAW_FAULT_BIT) != 0
+    }
+}
+
 /// Core decoder for `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) writing directly
-/// into `out` when provided and returning the raw battery percent (`0..=100` or
-/// encoded niche percentage on success.
+/// into `out` when provided and returning the raw battery percent (`0..=100`
+/// encoded niche percentage) plus safety flags on success.
 #[inline(never)]
 fn decode_values_selective_into(
     body: &[u8],
     out: Option<&mut Option<Telemetry>>,
-) -> Option<EncodedPercent> {
+) -> Option<SelectiveBatteryRaw> {
     let prefix =
         body.first_chunk::<{ vesc_protocol::telemetry::VALUES_SETUP_LCM_PAYLOAD_LEN }>()?;
     if prefix[SELECTIVE_COMMAND_OFFSET] != COMM_GET_VALUES_SETUP_SELECTIVE
@@ -356,27 +395,56 @@ fn decode_values_selective_into(
         return None;
     }
     let voltage = Decivolts::try_new(be_u16(&prefix[SELECTIVE_INPUT_DECIVOLTS_RANGE]))?;
-    let battery_raw = be_u16(&prefix[SELECTIVE_BATTERY_PERMILLE_RANGE]);
-    let raw_pct = if battery_raw <= SELECTIVE_BATTERY_MAX_PERMILLE {
-        encode_percent(permille_to_percent(battery_raw))
-    } else {
-        None
-    };
-    if let Some(slot) = out {
-        let input_current = CentiampCurrent::from_centiamps(
-            read_be(&prefix[SELECTIVE_INPUT_CENTIAMPS_RANGE]).cast_signed(),
-        );
-        let erpm = read_be(&prefix[SELECTIVE_ERPM_RANGE]).cast_signed();
-        let duty = permille_to_percent(duty_abs);
-        *slot = Some(vesc_telemetry(
-            duty,
-            erpm,
-            input_current,
-            voltage,
-            NonZeroU8::new(prefix[SELECTIVE_FAULT_OFFSET]),
-        ));
+    let input_current_ca = read_be(&prefix[SELECTIVE_INPUT_CENTIAMPS_RANGE]).cast_signed();
+    let erpm = read_be(&prefix[SELECTIVE_ERPM_RANGE]).cast_signed();
+    let fault = prefix[SELECTIVE_FAULT_OFFSET];
+    let current_over = input_current_ca.unsigned_abs() > PARKED_MAX_INPUT_CENTIAMPS;
+    let mut bits = SELECTIVE_RAW_VALID_BIT;
+    if (erpm.cast_unsigned() | u32::from(duty_abs)) != 0 || current_over {
+        bits |= SELECTIVE_RAW_MOVING_BIT;
     }
-    Some(raw_pct)
+    if fault != 0 {
+        bits |= SELECTIVE_RAW_FAULT_BIT;
+    }
+    if let Some(slot) = out {
+        let motion = if erpm.unsigned_abs() > PARKED_MAX_ERPM || current_over {
+            Motion::Riding {
+                duty: permille_to_percent(duty_abs),
+                inverted: false,
+            }
+        } else {
+            Motion::Parked { pitch: 0 }
+        };
+        *slot = Some(Telemetry {
+            source: Source::Vesc,
+            motion,
+            pads: FootpadState::None,
+            fault: NonZeroU8::new(fault),
+            erpm,
+            input_current: CentiampCurrent::from_centiamps(input_current_ca),
+            decivolts: voltage,
+        });
+    }
+    let battery_raw = be_u16(&prefix[SELECTIVE_BATTERY_PERMILLE_RANGE]);
+    if battery_raw <= SELECTIVE_BATTERY_MAX_PERMILLE {
+        bits |= u16::from(permille_to_percent(battery_raw) + 1);
+    }
+    core::num::NonZeroU16::new(bits).map(SelectiveBatteryRaw)
+}
+
+/// Validate a `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) payload and return its
+/// optional `battery_level` percentage alongside motion/load and fault flags,
+/// without constructing a [`Telemetry`] sample on the stack.
+///
+/// Returns `None` when the payload is invalid, or `Some(poll)` when valid.
+#[must_use]
+pub fn decode_values_selective_battery_poll(body: &[u8]) -> Option<SelectiveBatteryPoll> {
+    let raw = decode_values_selective_into(body, None)?;
+    Some(SelectiveBatteryPoll {
+        battery: decode_percent(raw.raw_pct()),
+        moving_or_loaded: raw.moving_or_loaded(),
+        fault: raw.fault(),
+    })
 }
 
 /// Validate a `COMM_GET_VALUES_SETUP_SELECTIVE` (`51`) payload and return only
@@ -386,7 +454,7 @@ fn decode_values_selective_into(
 /// Returns `None` when the payload is invalid, or `Some(pct)` when valid.
 #[must_use]
 pub fn decode_values_selective_battery(body: &[u8]) -> Option<Option<Percent>> {
-    decode_values_selective_into(body, None).map(decode_percent)
+    decode_values_selective_battery_poll(body).map(|poll| poll.battery)
 }
 
 /// Validate a standalone pixel response without advancing the link state.
@@ -694,10 +762,10 @@ impl<B> Link<B> {
                 if self.pending != Some(PendingSource::Vesc) {
                     return ReceiveStatus::Error;
                 }
-                let Some(raw_pct) = decode_values_selective_into(body, Some(out)) else {
+                let Some(raw) = decode_values_selective_into(body, Some(out)) else {
                     return ReceiveStatus::Error;
                 };
-                *battery = raw_pct;
+                *battery = raw.raw_pct();
                 self.accept_source(PendingSource::Vesc, false);
                 ReceiveStatus::Sample
             }
