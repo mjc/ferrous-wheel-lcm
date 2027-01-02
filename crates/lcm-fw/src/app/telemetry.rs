@@ -126,7 +126,8 @@ impl QualifiedSample {
                 } else {
                     ControlEligibility::Ineligible
                 };
-                let shutdown = if sample.is_stationary_vesc_for_shutdown() && local_pads.is_clear() {
+                let shutdown = if sample.is_stationary_vesc_for_shutdown() && local_pads.is_clear()
+                {
                     ShutdownEvidence::Missing
                 } else {
                     ShutdownEvidence::Unsafe
