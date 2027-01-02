@@ -12,7 +12,7 @@ mod stream;
 use lcm_core::{
     Display, DisplaySample, Headlight, Percent, Telemetry,
     anim::{Animator, BAR_PIXELS, Effect, fill_range},
-    battery::BatterySoc,
+    battery::{BatteryAlert, BatterySoc},
     fader::{BrightnessTracker, HeadlightFader},
     prefs::Preferences,
 };
@@ -27,8 +27,6 @@ const TOGGLE_FLASH_MS: u16 = 500;
 /// Surfdado `< 10%` idle red flash interval (`10,000 ms`) & pulse width (`50 ms`).
 const LOW_BATT_FLASH_INTERVAL_MS: u16 = 10_000;
 const LOW_BATT_FLASH_WIDTH_MS: u16 = 50;
-/// Battery percentage below which the status bar flashes red while idle.
-const LOW_BATT_FLASH_THRESHOLD_PERCENT: u8 = 10;
 
 /// Single-byte overlay priority returned by [`Lighting::classify_overlay`] so
 /// the 7 overlay checks run once per frame.
@@ -51,6 +49,7 @@ const _: () = assert!(core::mem::size_of::<Option<OverlayKind>>() == 1);
 struct BarStyle {
     intensity: u8,
     overlay: Option<OverlayKind>,
+    alert: BatteryAlert,
 }
 
 /// Bitmask flags carried inside [`LightingInput::flags`].
@@ -255,11 +254,8 @@ impl Lighting {
                 .effective_status(input.prefs.status_brightness);
             let status_intensity = lcm_core::anim::scale_pct_to_u8(status_pct);
 
-            let is_low_batt = self
-                .battery
-                .percent()
-                .is_some_and(|p| p.get() < LOW_BATT_FLASH_THRESHOLD_PERCENT);
-            if input.flag(LIGHT_SAFE) && is_low_batt {
+            let alert = self.battery.alert();
+            if input.flag(LIGHT_SAFE) && alert == BatteryAlert::Low {
                 let next = self.low_batt_timer_ms.wrapping_add(input.dt_ms);
                 self.low_batt_timer_ms =
                     if next >= LOW_BATT_FLASH_INTERVAL_MS + LOW_BATT_FLASH_WIDTH_MS {
@@ -274,6 +270,7 @@ impl Lighting {
             let style = BarStyle {
                 overlay: self.classify_overlay(t, input),
                 intensity: status_intensity,
+                alert,
             };
             (
                 self.render_base_or_advance(
@@ -305,6 +302,7 @@ impl Lighting {
                 BarStyle {
                     overlay: kind,
                     intensity: 0,
+                    alert: BatteryAlert::Normal,
                 },
             )
         };

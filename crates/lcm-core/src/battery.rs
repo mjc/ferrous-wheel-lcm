@@ -5,16 +5,16 @@ use crate::Percent;
 /// Battery alert state for display and animation policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatteryAlert {
-    /// Above the low battery threshold (or not yet known).
+    /// At or above the low battery threshold (or not yet known).
     Normal,
-    /// At or below 20 percent.
+    /// Below 10 percent (`6..=9%`), above [`Self::Critical`].
     Low,
     /// At or below 5 percent; callers may pulse this alert regardless of animation.
     Critical,
 }
 
-/// State-of-charge percentage at or below which the battery alert is low.
-pub const LOW_BATTERY_ALERT_PERCENT: u8 = 20;
+/// State-of-charge percentage below which the battery alert is low (idle red flash).
+pub const LOW_BATTERY_ALERT_PERCENT: u8 = 10;
 
 /// Niche-packed 1-byte board-agnostic state of charge (`0..=100%` or unknown).
 ///
@@ -66,10 +66,10 @@ impl BatterySoc {
     #[inline(always)]
     #[must_use]
     pub const fn alert(self) -> BatteryAlert {
-        match self.percent() {
-            Some(percent) if percent.get() <= 5 => BatteryAlert::Critical,
-            Some(percent) if percent.get() <= LOW_BATTERY_ALERT_PERCENT => BatteryAlert::Low,
-            Some(_) | None => BatteryAlert::Normal,
+        match self.0 {
+            0..=5 => BatteryAlert::Critical,
+            6..LOW_BATTERY_ALERT_PERCENT => BatteryAlert::Low,
+            _ => BatteryAlert::Normal,
         }
     }
 }
@@ -91,8 +91,17 @@ mod tests {
         assert_eq!(soc.alert(), BatteryAlert::Critical);
         assert!(!soc.is_full());
 
-        soc.observe(Percent::try_new(20).unwrap());
+        soc.observe(Percent::try_new(6).unwrap());
         assert_eq!(soc.alert(), BatteryAlert::Low);
+
+        soc.observe(Percent::try_new(LOW_BATTERY_ALERT_PERCENT - 1).unwrap());
+        assert_eq!(soc.alert(), BatteryAlert::Low);
+
+        soc.observe(Percent::try_new(LOW_BATTERY_ALERT_PERCENT).unwrap());
+        assert_eq!(soc.alert(), BatteryAlert::Normal);
+
+        soc.observe(Percent::try_new(20).unwrap());
+        assert_eq!(soc.alert(), BatteryAlert::Normal);
 
         soc.observe(Percent::try_new(98).unwrap());
         assert_eq!(soc.alert(), BatteryAlert::Normal);

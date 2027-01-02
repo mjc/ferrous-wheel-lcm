@@ -5,7 +5,7 @@ use proptest::prelude::*;
 fn expected_alert(pct: u8) -> BatteryAlert {
     if pct <= 5 {
         BatteryAlert::Critical
-    } else if pct <= 20 {
+    } else if pct < LOW_BATTERY_ALERT_PERCENT {
         BatteryAlert::Low
     } else {
         BatteryAlert::Normal

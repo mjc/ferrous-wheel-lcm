@@ -758,6 +758,98 @@ fn stale_battery_soc_expires_without_low_or_full_indications_and_recovers() {
     assert_eq!(lighting.battery_soc().percent(), None);
 }
 
+#[test]
+fn low_battery_idle_red_flash_uses_shared_battery_alert_threshold() {
+    use lcm_core::battery::{BatteryAlert, LOW_BATTERY_ALERT_PERCENT};
+
+    let mut prefs = Preferences::defaults();
+    prefs.animations = [Effect::Off; 5];
+    let telemetry = safe_telemetry();
+    let display = telemetry.display_sample();
+    let mut p = Mock::default();
+
+    let mut render_ticks =
+        |lighting: &mut super::super::lighting::Lighting, flags: u8, dt_ms: u16, ticks: usize| {
+            for _ in 0..ticks {
+                lighting.render_pixels(
+                    &mut p,
+                    &super::super::lighting::LightingInput {
+                        telemetry: Some(&display),
+                        prefs: &prefs,
+                        mode: IdleMode::Parked,
+                        active_slot: None,
+                        charge_state: super::super::charge::ChargeState::None,
+                        flags,
+                        phase: 0,
+                        dt_ms,
+                    },
+                );
+            }
+            p.pixels
+        };
+
+    // Confirm threshold is 10% and matches BatteryAlert::Low boundaries.
+    assert_eq!(LOW_BATTERY_ALERT_PERCENT, 10);
+
+    // Just below threshold (9%): flashes solid [255, 20, 20] after 10,000 ms while parked/safe,
+    // stays lit through the 50 ms pulse, then clears on wrap.
+    let mut below = super::super::lighting::Lighting::new();
+    below.observe_sample(&telemetry, None);
+    below.observe_battery(Percent::try_new(LOW_BATTERY_ALERT_PERCENT - 1).unwrap());
+    assert_eq!(below.battery_soc().alert(), BatteryAlert::Low);
+    assert_eq!(
+        render_ticks(&mut below, super::super::lighting::LIGHT_SAFE, 1_000, 9),
+        [[0; 3]; BAR_PIXELS]
+    );
+    assert_eq!(
+        render_ticks(&mut below, super::super::lighting::LIGHT_SAFE, 996, 1),
+        [[0; 3]; BAR_PIXELS]
+    );
+    assert_eq!(
+        render_ticks(&mut below, super::super::lighting::LIGHT_SAFE, 4, 1),
+        [[255, 20, 20]; BAR_PIXELS]
+    );
+    assert_eq!(
+        render_ticks(&mut below, super::super::lighting::LIGHT_SAFE, 46, 1),
+        [[255, 20, 20]; BAR_PIXELS]
+    );
+    let after_pulse = render_ticks(&mut below, super::super::lighting::LIGHT_SAFE, 4, 1);
+    assert_ne!(after_pulse, [[255, 20, 20]; BAR_PIXELS]);
+    assert!(after_pulse.iter().all(|px| px[0] < 255));
+
+    // Not LIGHT_SAFE (riding): low-battery idle flash never triggers (decays to dark).
+    assert_eq!(
+        render_ticks(&mut below, 0, 10_000, 64),
+        [[0; 3]; BAR_PIXELS]
+    );
+
+    // At threshold (10%): BatteryAlert::Normal never flashes red even while parked/safe.
+    let mut at_threshold = super::super::lighting::Lighting::new();
+    at_threshold.observe_sample(&telemetry, None);
+    at_threshold.observe_battery(Percent::try_new(LOW_BATTERY_ALERT_PERCENT).unwrap());
+    assert_eq!(at_threshold.battery_soc().alert(), BatteryAlert::Normal);
+    for _ in 0..4 {
+        assert_eq!(
+            render_ticks(
+                &mut at_threshold,
+                super::super::lighting::LIGHT_SAFE,
+                5_000,
+                1
+            ),
+            [[0; 3]; BAR_PIXELS]
+        );
+    }
+
+    // Critical (5%): critical red pulse wins immediately instead of waiting for 10 s flash.
+    let mut critical = super::super::lighting::Lighting::new();
+    critical.observe_sample(&telemetry, None);
+    critical.observe_battery(Percent::try_new(5).unwrap());
+    assert_eq!(critical.battery_soc().alert(), BatteryAlert::Critical);
+    let crit_pixels = render_ticks(&mut critical, super::super::lighting::LIGHT_SAFE, 10_000, 1);
+    assert_ne!(crit_pixels, [[255, 20, 20]; BAR_PIXELS]);
+    assert!(crit_pixels.iter().all(|px| px[0] > 0 && px[1..] == [0, 0]));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 

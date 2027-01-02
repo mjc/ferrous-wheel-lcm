@@ -120,7 +120,7 @@ impl Lighting {
         let mut pad_scale = None;
         let hue = self.preview_hue.unwrap_or(input.prefs.personal_color_hue);
         if high_duty.is_none() {
-            if self.battery.alert() == BatteryAlert::Critical {
+            if style.alert == BatteryAlert::Critical {
                 self.boot_ms_elapsed = BOOT_ANIM_MS;
                 if overlay_active {
                     return None;
