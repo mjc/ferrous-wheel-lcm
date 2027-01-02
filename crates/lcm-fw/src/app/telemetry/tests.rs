@@ -806,3 +806,137 @@ fn decode_adc_bits_distinguishes_channel_timeouts_from_low_volts() {
     // All channels timed out.
     assert_eq!(decode_adc_bits(0b000, 0b111), (None, None));
 }
+
+fn selective_battery_payload(
+    erpm: i32,
+    input_current_ca: i32,
+    duty_permille: i16,
+    battery_permille: u16,
+    fault: u8,
+) -> [u8; 20] {
+    let mut payload = [0u8; 20];
+    payload[0] = vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE;
+    payload[1..5].copy_from_slice(&lcm_core::VALUES_SETUP_SELECTIVE_MASK.to_be_bytes());
+    payload[5..9].copy_from_slice(&input_current_ca.to_be_bytes());
+    payload[9..11].copy_from_slice(&duty_permille.to_be_bytes());
+    payload[11..15].copy_from_slice(&erpm.to_be_bytes());
+    payload[15..17].copy_from_slice(&600i16.to_be_bytes());
+    payload[17..19].copy_from_slice(&battery_permille.to_be_bytes());
+    payload[19] = fault;
+    payload
+}
+
+#[test]
+fn battery_poll_motion_load_or_fault_revokes_enter_ota_until_parked_sample() {
+    let parked = parked_payload();
+
+    // Stationary, fault-free battery poll (at the 1 A boundary) preserves OTA permission.
+    let mut tracker = TelemetryTracker::new();
+    assert_eq!(
+        poll_refloat(&mut tracker, &parked),
+        ShutdownEvidence::Parked
+    );
+    assert_eq!(
+        tracker
+            .observe_battery_poll(Some(&selective_battery_payload(0, 100, 0, 550, 0)))
+            .map(lcm_core::Percent::get),
+        Some(55)
+    );
+    assert!(tracker.allows_enter_ota());
+    assert!(tracker.allows_fault_kill());
+    assert!(!tracker.fresh_input().fault());
+
+    // Motion, nonzero duty, or over-limit current revokes OTA and blocks fault kill until a fresh parked sample arrives.
+    for (erpm, current_ca, duty_pm) in [
+        (1, 0, 0),
+        (-150, 0, 0),
+        (0, 0, 10),
+        (0, 101, 0),
+        (0, -150, 0),
+        (0, i32::MIN, 0),
+    ] {
+        let mut tracker = TelemetryTracker::new();
+        assert_eq!(
+            poll_refloat(&mut tracker, &parked),
+            ShutdownEvidence::Parked
+        );
+        let payload = selective_battery_payload(erpm, current_ca, duty_pm, 550, 0);
+        assert_eq!(
+            tracker
+                .observe_battery_poll(Some(&payload))
+                .map(lcm_core::Percent::get),
+            Some(55)
+        );
+        assert!(
+            !tracker.allows_enter_ota(),
+            "erpm={erpm} current_ca={current_ca} duty_pm={duty_pm} must revoke OTA"
+        );
+        assert!(!tracker.allows_fault_kill());
+        assert_eq!(tracker.fresh_input().control_pads(), None);
+
+        // A subsequent stationary battery poll does not re-grant OTA without a full telemetry sample.
+        assert_eq!(
+            tracker
+                .observe_battery_poll(Some(&selective_battery_payload(0, 0, 0, 550, 0)))
+                .map(lcm_core::Percent::get),
+            Some(55)
+        );
+        assert!(!tracker.allows_enter_ota());
+
+        // A fresh parked Refloat sample restores OTA permission.
+        assert_eq!(
+            poll_refloat(&mut tracker, &parked),
+            ShutdownEvidence::Parked
+        );
+        assert!(tracker.allows_enter_ota());
+    }
+
+    // A fault reported in a newer battery poll revokes OTA and marks fault active immediately.
+    let mut tracker = TelemetryTracker::new();
+    assert_eq!(
+        poll_refloat(&mut tracker, &parked),
+        ShutdownEvidence::Parked
+    );
+    assert_eq!(
+        tracker
+            .observe_battery_poll(Some(&selective_battery_payload(0, 0, 0, 550, 3)))
+            .map(lcm_core::Percent::get),
+        Some(55)
+    );
+    assert!(!tracker.allows_enter_ota());
+    assert!(tracker.fresh_input().fault());
+    assert_eq!(tracker.fresh_input().control_pads(), None);
+}
+
+#[test]
+fn adc_footpad_contact_in_vesc_fallback_revokes_enter_ota_immediately() {
+    let mut tracker = TelemetryTracker::new();
+    enter_vesc_fallback(&mut tracker);
+    let vesc_ok = vesc_values_payload(0, 0, 0);
+    let tx = tracker.request(false).frame();
+    assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
+    assert_eq!(
+        tracker.observe_poll_with_adc(Some(&vesc_ok), FootpadState::None),
+        ShutdownEvidence::Missing
+    );
+    assert!(tracker.allows_enter_ota());
+
+    // Live active ADC footpad revokes OTA and updates FreshInput pads without waiting for cmd 51.
+    tracker.note_adc_footpads(FootpadState::Left);
+    assert!(!tracker.allows_enter_ota());
+    assert!(!tracker.allows_fault_kill());
+    assert_eq!(tracker.fresh_input().pads(), FootpadState::Left);
+    assert_eq!(tracker.fresh_input().control_pads(), None);
+
+    // Clearing ADC pads does not restore OTA until a fresh parked cmd 51 sample arrives.
+    tracker.note_adc_footpads(FootpadState::None);
+    assert!(!tracker.allows_enter_ota());
+
+    let tx = tracker.request(false).frame();
+    assert_eq!(tx, lcm_core::VALUES_SETUP_SELECTIVE_REQUEST_FRAME);
+    assert_eq!(
+        tracker.observe_poll_with_adc(Some(&vesc_ok), FootpadState::None),
+        ShutdownEvidence::Missing
+    );
+    assert!(tracker.allows_enter_ota());
+}

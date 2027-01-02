@@ -1108,3 +1108,171 @@ fn adc_channel_timeouts_preserve_last_valid_footpads_and_pd2_state() {
         super::super::charge::ChargeState::Charging
     );
 }
+
+#[test]
+fn enter_ota_is_blocked_by_stale_active_moving_or_faulty_intermediate_updates() {
+    let selective_frame = |erpm: i32, current_ca: i32, duty_pm: i16, fault: u8| {
+        let mut payload = [0u8; 20];
+        payload[0] = vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE;
+        payload[1..5].copy_from_slice(&lcm_core::VALUES_SETUP_SELECTIVE_MASK.to_be_bytes());
+        payload[5..9].copy_from_slice(&current_ca.to_be_bytes());
+        payload[9..11].copy_from_slice(&duty_pm.to_be_bytes());
+        payload[11..15].copy_from_slice(&erpm.to_be_bytes());
+        payload[15..17].copy_from_slice(&600i16.to_be_bytes());
+        payload[17..19].copy_from_slice(&720i16.to_be_bytes());
+        payload[19] = fault;
+        let mut out = [0u8; 25];
+        out[2..22].copy_from_slice(&payload);
+        assert!(seal_short_frame(&mut out));
+        out
+    };
+    let ota = ENTER_OTA_FRAME;
+    let parked_raw = parked_frame();
+    let parked = &parked_raw[..usize::from(parked_raw[1]) + 5];
+
+    // Battery poll reporting motion, duty, current, or fault revokes ENTER_OTA until parked telemetry returns.
+    for (erpm, current_ca, duty_pm, fault) in [
+        (120, 0, 0, 0),
+        (0, 0, 15, 0),
+        (0, 150, 0, 0),
+        (0, 0, 0, 4),
+    ] {
+        let mut p = Mock::default();
+        let mut app = App::new(&mut p);
+        assert_eq!(app.next_poll_request().kind(), PollKind::Telemetry);
+        assert_eq!(
+            app.observe_frame(PollKind::Telemetry, Some(parked), &mut p),
+            AppAction::Continue
+        );
+        assert!(app.telemetry.allows_enter_ota());
+        let bad_batt = selective_frame(erpm, current_ca, duty_pm, fault);
+        assert_eq!(
+            app.observe_frame(PollKind::Battery, Some(&bad_batt), &mut p),
+            AppAction::Continue
+        );
+        assert!(!app.telemetry.allows_enter_ota());
+        assert_eq!(
+            app.observe_frame(PollKind::Telemetry, Some(&ota), &mut p),
+            AppAction::Continue,
+            "ENTER_OTA must be rejected after battery poll erpm={erpm} current={current_ca} duty={duty_pm} fault={fault}"
+        );
+    }
+
+    // Parked Refloat + stationary fault-free battery poll still enters OTA normally.
+    let mut p = Mock::default();
+    let mut app = App::new(&mut p);
+    assert_eq!(app.next_poll_request().kind(), PollKind::Telemetry);
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, Some(parked), &mut p),
+        AppAction::Continue
+    );
+    assert!(app.telemetry.allows_enter_ota());
+    let ok_batt = selective_frame(0, 0, 0, 0);
+    assert_eq!(
+        app.observe_frame(PollKind::Battery, Some(&ok_batt), &mut p),
+        AppAction::Continue
+    );
+    assert!(app.telemetry.allows_enter_ota());
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, Some(&ota), &mut p),
+        AppAction::EnterOta
+    );
+
+    // Active Refloat footpad and missed (stale) telemetry poll block ENTER_OTA.
+    let mut p = Mock::default();
+    let mut app = App::new(&mut p);
+    let pad_raw = refloat_frame(
+        lcm_core::RefloatState::FaultStartup,
+        FootpadState::Left,
+        0,
+        600,
+        None,
+        &[],
+    );
+    let pad_frame = &pad_raw[..usize::from(pad_raw[1]) + 5];
+    assert_eq!(app.next_poll_request().kind(), PollKind::Telemetry);
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, Some(pad_frame), &mut p),
+        AppAction::Continue
+    );
+    assert!(!app.telemetry.allows_enter_ota());
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, Some(&ota), &mut p),
+        AppAction::Continue
+    );
+    assert_eq!(app.next_poll_request().kind(), PollKind::Telemetry);
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, Some(parked), &mut p),
+        AppAction::Continue
+    );
+    assert!(app.telemetry.allows_enter_ota());
+    assert_eq!(app.next_poll_request().kind(), PollKind::Telemetry);
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, None, &mut p),
+        AppAction::Continue
+    );
+    assert!(!app.telemetry.allows_enter_ota());
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, Some(&ota), &mut p),
+        AppAction::Continue
+    );
+
+    // VESC fallback: observe_adc / observe_adc_sample revokes ENTER_OTA before the next cmd 51 poll,
+    // clearing ADC does not re-grant until a fresh parked cmd 51 arrives, and a footpad timeout
+    // preserves the prior clear state.
+    let mut p = Mock::default();
+    let mut app = App::new(&mut p);
+    let mut rx = [0; lcm_core::MAX_FRAME];
+    for _ in 0..8 {
+        assert_eq!(app.step(&mut p, &mut rx), AppAction::Continue);
+    }
+    let vesc_still = vesc_selective_frame(600, 720);
+    let kind = loop {
+        let kind = app.next_poll_request().kind();
+        if kind == PollKind::Telemetry {
+            break kind;
+        }
+    };
+    assert_eq!(
+        app.observe_frame(kind, Some(&vesc_still), &mut p),
+        AppAction::Continue
+    );
+    assert!(app.telemetry.allows_enter_ota());
+
+    app.observe_adc(AdcState {
+        footpads: FootpadState::Left,
+        pd2_high: false,
+    });
+    assert!(!app.telemetry.allows_enter_ota());
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, Some(&ota), &mut p),
+        AppAction::Continue
+    );
+
+    // Clearing ADC alone must not re-grant without a fresh parked cmd 51 sample.
+    app.observe_adc(AdcState::default());
+    assert!(!app.telemetry.allows_enter_ota());
+    let kind = loop {
+        let kind = app.next_poll_request().kind();
+        if kind == PollKind::Telemetry {
+            break kind;
+        }
+    };
+    assert_eq!(
+        app.observe_frame(kind, Some(&vesc_still), &mut p),
+        AppAction::Continue
+    );
+    assert!(app.telemetry.allows_enter_ota());
+
+    // observe_adc_sample with timed-out footpad channel preserves prior clear state.
+    app.observe_adc_sample(None, Some(true));
+    assert!(app.telemetry.allows_enter_ota());
+
+    // observe_adc_sample with active footpad revokes ENTER_OTA immediately.
+    app.observe_adc_sample(Some(FootpadState::Right), None);
+    assert!(!app.telemetry.allows_enter_ota());
+    assert_eq!(
+        app.observe_frame(PollKind::Telemetry, Some(&ota), &mut p),
+        AppAction::Continue
+    );
+}

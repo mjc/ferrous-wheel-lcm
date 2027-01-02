@@ -388,6 +388,7 @@ impl App {
     ) {
         if let Some(pads) = footpads {
             self.adc_footpads = pads;
+            self.telemetry.note_adc_footpads(pads);
         }
         if let Some(high) = pd2_high {
             self.adc_pd2 = if high { Pd2State::High } else { Pd2State::Low };
