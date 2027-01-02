@@ -1,8 +1,8 @@
 //! Select a boot entry or install an update, committing the manifest last.
-use core::{iter::repeat_n, mem::MaybeUninit, num::NonZeroUsize};
+use core::{iter::repeat_n, num::NonZeroUsize};
 
 use super::{
-    frame::{RxFrame, WorkBuf, init_work_ff},
+    frame::{FrameBuffer, RxFrame},
     hardware::{FlashInit, FlashWriter, WriteAccess},
     manifest::{self, BootableApp, Error as ManifestError, Header, VerifiedEntry},
     transport::{Request, Transport, TransportError},
@@ -59,9 +59,8 @@ impl BeforeErase {
     fn invalidate(
         self,
         writer: &FlashWriter,
-        erased: &RxFrame,
     ) -> Result<SlotInstall<SLOT_B_BASE>, FlashProgramError> {
-        writer.begin(erased)
+        writer.begin()
     }
 }
 
@@ -88,11 +87,10 @@ impl ApprovedOffer<'_> {
         self,
         fallback: BeforeErase,
         installer: &Installer<'_>,
-        frame: &mut RxFrame,
+        frame: &mut FrameBuffer,
     ) -> Result<BootableApp, InstallError> {
-        // The second frame still contains erased bytes. Invalidation consumes
-        // fallback before recycling this frame for body pages.
-        let slot = fallback.invalidate(&installer.writer, frame)?;
+        // Invalidation consumes fallback before any body page is written.
+        let slot = fallback.invalidate(&installer.writer)?;
         installer.receive_body(&slot, self.0.echoed_version(), frame)?;
         let app = manifest::verify(self.0.data())?;
         installer.writer.commit(slot, self.0)?;
@@ -108,11 +106,11 @@ struct Installer<'a> {
 impl Installer<'_> {
     fn receive_offer<'a>(
         &self,
-        frame: &'a mut RxFrame,
+        frame: &'a mut FrameBuffer,
         current: Option<ImageVersion>,
         polls: NonZeroUsize,
     ) -> Result<InstallOffer<'a>, InstallError> {
-        let header = self.transport.request(
+        let (frame, header) = self.transport.request(
             frame,
             Request::Manifest(current),
             &mut repeat_n((), polls.get()),
@@ -125,7 +123,7 @@ impl Installer<'_> {
         &self,
         slot: &SlotInstall<SLOT_B_BASE>,
         version: u32,
-        frame: &mut RxFrame,
+        frame: &mut FrameBuffer,
     ) -> Result<(), InstallError> {
         let mut polls = repeat_n((), MAINTENANCE_POLLS.get());
         BodyPage::all().try_for_each(|page| {
@@ -168,19 +166,19 @@ pub(super) fn maintenance(hardware: &PolledHardware, flash: FlashInit) -> Option
         transport: Transport(hardware.peripherals()),
         writer: flash.prepare(),
     };
-    let mut storage = MaybeUninit::<WorkBuf>::uninit();
-    let work = init_work_ff(&mut storage);
 
-    let Ok(offer) = installer.receive_offer(&mut work.rx0, current, polls) else {
+    let mut manifest = FrameBuffer::new();
+    let Ok(offer) = installer.receive_offer(&mut manifest, current, polls) else {
         return fallback.boot();
     };
     match offer.approve(access) {
         Err(_) => fallback.boot(),
         Ok(offer) => {
-            let installed = offer.install(fallback, &installer, &mut work.rx1).ok()?;
+            let mut body = FrameBuffer::new();
+            let installed = offer.install(fallback, &installer, &mut body).ok()?;
             installer
                 .transport
-                .send_confirmations(&mut work.rx1, installed.version);
+                .send_confirmations(&mut body, installed.version);
             Some(installed.entry)
         }
     }

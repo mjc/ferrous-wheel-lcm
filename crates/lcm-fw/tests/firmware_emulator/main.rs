@@ -194,6 +194,12 @@ fn compile_one(
     bin
 }
 
+fn legacy_migrator_slot() -> &'static [u8; 13_824] {
+    // Parallel migration tests share one ELF and its objcopy output.
+    static SLOT: OnceLock<[u8; 13_824]> = OnceLock::new();
+    SLOT.get_or_init(|| build_migrator_legacy_slot(build_firmware()))
+}
+
 fn build_migrator_legacy_slot(bins: &FirmwareBinaries) -> [u8; 13_824] {
     let root = target_root();
     let cache =

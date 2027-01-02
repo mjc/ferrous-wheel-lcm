@@ -35,7 +35,7 @@ pub fn halt() -> ! {
     }
 }
 
-/// Pass a 2-argument `extern "C"` function pointer through a no-op register
+/// Pass a two-argument Rust function pointer through a no-op register
 /// barrier so LLVM keeps an indirect `blx` call instead of folding a
 /// flash-to-SRAM call into a Thumb-1 long-call veneer.
 #[cfg(target_arch = "arm")]
@@ -49,9 +49,7 @@ pub fn halt() -> ! {
     reason = "empty barrier does not dereference the function pointer"
 )]
 #[must_use]
-pub fn opaque_fn2<A, B, R>(
-    mut f: unsafe extern "C" fn(A, B) -> R,
-) -> unsafe extern "C" fn(A, B) -> R {
+pub fn opaque_fn2<A, B, R>(mut f: unsafe fn(A, B) -> R) -> unsafe fn(A, B) -> R {
     // SAFETY: empty barrier leaves `f` unchanged and touches no memory or stack.
     unsafe {
         core::arch::asm!(
@@ -67,7 +65,7 @@ pub fn opaque_fn2<A, B, R>(
 #[cfg(not(target_arch = "arm"))]
 #[inline]
 #[must_use]
-pub fn opaque_fn2<A, B, R>(f: unsafe extern "C" fn(A, B) -> R) -> unsafe extern "C" fn(A, B) -> R {
+pub fn opaque_fn2<A, B, R>(f: unsafe fn(A, B) -> R) -> unsafe fn(A, B) -> R {
     f
 }
 

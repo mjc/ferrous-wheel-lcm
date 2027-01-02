@@ -13,8 +13,6 @@ fn main() {}
 
 #[cfg(all(target_os = "none", feature = "bl-updater"))]
 mod target {
-    use core::mem::MaybeUninit;
-
     use hk32f030m::hal::{
         flash::{self, FlashPage, FlashProgramError, RamcodeReady},
         iwdg::Watchdog,
@@ -27,6 +25,8 @@ mod target {
         BL_BASE, BL_SIZE, BL_VERSION_CURRENT, BOOTLOADER_PAGES_U8, BOOTLOADER_WRPR_MASK, PageIndex,
         ResidentBootloader, SlotBodyPage, StagedUpdater,
     };
+
+    use ramcode::PageOperation;
 
     mod ramcode {
         hk32f030m::flash_ramcode!();
@@ -72,15 +72,12 @@ mod target {
         // Share the SRAM staging copy between the header and body writes.
         #[inline(never)]
         fn program(
+            self,
             page: MainFlashPage,
-            image: Self,
             ramcode: &RamcodeReady,
-            buf: &mut FlashPage,
         ) -> Result<(), FlashProgramError> {
-            for (dst, &byte) in buf.bytes.iter_mut().zip(image.0) {
-                *dst = byte;
-            }
-            write_page(ramcode, page, buf)
+            let staged = FlashPage { bytes: *self.0 };
+            apply(ramcode, page, PageOperation::Program(&staged))
         }
     }
 
@@ -96,26 +93,6 @@ mod target {
         flash::main_flash::<BL_BASE, BL_SIZE>()
     }
 
-    #[inline(never)]
-    fn fill_erased(dst: &mut MaybeUninit<FlashPage>) -> &mut FlashPage {
-        let words = dst.as_mut_ptr().cast::<u32>();
-        let mut i = 0usize;
-        #[expect(
-            unsafe_code,
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "volatile word init avoids __aeabi_memset*"
-        )]
-        // SAFETY: `FlashPage` is repr(C, align(4)) plain-byte storage of PAGE_SIZE bytes,
-        // so the pointer is aligned and PAGE_SIZE is a multiple of the written u32 size.
-        unsafe {
-            while i < PAGE_SIZE / core::mem::size_of::<u32>() {
-                words.add(i).write_volatile(u32::MAX);
-                i += 1;
-            }
-            &mut *dst.as_mut_ptr()
-        }
-    }
-
     enum InstallError {
         Flash,
         InvalidImage,
@@ -129,50 +106,42 @@ mod target {
     }
 
     #[inline(never)]
-    fn write_page(
+    fn apply(
         ramcode: &RamcodeReady,
         page: MainFlashPage,
-        data: &FlashPage,
+        operation: PageOperation<'_>,
     ) -> Result<(), FlashProgramError> {
         Watchdog::pet();
-        #[expect(unsafe_code, reason = "invoke .ramcode page writer with IRQs disabled")]
-        // SAFETY: `page` is validated outside `lcm-shim` (pages 2..16, 16, or 127),
-        // `data` is 4-byte aligned in SRAM, and interrupts remain masked.
+        #[expect(unsafe_code, reason = "invoke the SRAM writer with IRQs disabled")]
+        // SAFETY: only Slot A, the updater header and the manifest are targets.
+        // Program data is staged on the stack and interrupts remain masked.
         unsafe {
-            ramcode::program_and_verify_main_page(ramcode, page, data.as_halfwords())
+            ramcode::replace_and_verify_main_page(ramcode, page, operation)
         }
     }
 
-    fn install_slot_a_once(
-        ramcode: &RamcodeReady,
-        buf_slot: &mut MaybeUninit<FlashPage>,
-    ) -> Result<(), InstallError> {
+    fn install_slot_a_once(ramcode: &RamcodeReady) -> Result<(), InstallError> {
         // Invalidate the Slot A header first so a power cut falls back to Slot B.
-        let buf = fill_erased(buf_slot);
-        let install = SlotInstall::<BL_BASE>::begin(|page| write_page(ramcode, page, buf))?;
+        let install =
+            SlotInstall::<BL_BASE>::begin(|page| apply(ramcode, page, PageOperation::Erase))?;
 
         // Both iterators have the same compile-time-validated page count.
         ImagePage::body()
             .filter(|&(page, image)| !image.is_current(page))
             .try_for_each(|(page, image)| {
-                install.write_body(page, |target| {
-                    ImagePage::program(target, image, ramcode, buf)
-                })
+                install.write_body(page, |target| image.program(target, ramcode))
             })?;
 
         // Commit the header last, then validate the full image before cleanup.
-        install.commit(|target| ImagePage::program(target, ImagePage::header(), ramcode, buf))?;
+        install.commit(|target| ImagePage::header().program(target, ramcode))?;
         ResidentBootloader::verify(slot_a_flash())
             .map(|_| ())
             .ok_or(InstallError::InvalidImage)
     }
 
-    fn install_slot_a(
-        ramcode: &RamcodeReady,
-        buf_slot: &mut MaybeUninit<FlashPage>,
-    ) -> Result<(), InstallError> {
+    fn install_slot_a(ramcode: &RamcodeReady) -> Result<(), InstallError> {
         (0..MAX_ATTEMPTS)
-            .any(|_| install_slot_a_once(ramcode, buf_slot).is_ok())
+            .any(|_| install_slot_a_once(ramcode).is_ok())
             .then_some(())
             .ok_or(InstallError::AttemptsExhausted)
     }
@@ -183,29 +152,25 @@ mod target {
     }
 
     impl Cleanup {
-        fn finish(
-            self,
-            ramcode: &RamcodeReady,
-            buf_slot: &mut MaybeUninit<FlashPage>,
-        ) -> Result<(), InstallError> {
+        fn finish(self, ramcode: &RamcodeReady) -> Result<(), InstallError> {
             // The manifest goes first. If Slot A was already current or has just
             // been installed, the shim prefers it and both erases are best-effort.
-            let buf = fill_erased(buf_slot);
-            let manifest = write_page(ramcode, PageIndex::MANIFEST.flash_page(), buf);
+            let manifest = apply(
+                ramcode,
+                PageIndex::MANIFEST.flash_page(),
+                PageOperation::Erase,
+            );
             match self {
                 Self::ManifestOnly => manifest.map_err(InstallError::from),
                 Self::ManifestAndUpdater => {
-                    let _ = write_page(ramcode, PageIndex::FIRST.flash_page(), buf);
+                    let _ = apply(ramcode, PageIndex::FIRST.flash_page(), PageOperation::Erase);
                     Ok(())
                 }
             }
         }
     }
 
-    fn prepare_slot_a(
-        ramcode: &RamcodeReady,
-        buf_slot: &mut MaybeUninit<FlashPage>,
-    ) -> Result<Cleanup, InstallError> {
+    fn prepare_slot_a(ramcode: &RamcodeReady) -> Result<Cleanup, InstallError> {
         if slot_a_flash().iter().eq(&NEW_BL_PADDED) {
             return Ok(Cleanup::ManifestAndUpdater);
         }
@@ -217,7 +182,7 @@ mod target {
             return Ok(Cleanup::ManifestOnly);
         }
 
-        install_slot_a(ramcode, buf_slot)?;
+        install_slot_a(ramcode)?;
         Ok(Cleanup::ManifestAndUpdater)
     }
 
@@ -228,10 +193,9 @@ mod target {
         #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
-        let mut buf_slot = MaybeUninit::uninit();
 
-        let cleanup = prepare_slot_a(&ramcode, &mut buf_slot)?;
-        cleanup.finish(&ramcode, &mut buf_slot)
+        let cleanup = prepare_slot_a(&ramcode)?;
+        cleanup.finish(&ramcode)
     }
 
     fn updater_main(reset: ResetEntry) -> ! {

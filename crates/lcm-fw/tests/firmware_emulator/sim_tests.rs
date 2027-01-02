@@ -37,35 +37,39 @@ impl SimFlash {
             cut_hit: false,
         }
     }
-    fn page_offset(page: PageIndex) -> usize {
-        usize::from(page.as_u8()) * PAGE_SIZE
-    }
 }
 impl Storage for SimFlash {
     fn app_slot(&self) -> &[u8; APP_SLOT_SIZE] {
         &self.slot
     }
-    fn replace_page(&mut self, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
+    fn erase_page(&mut self, page: PageIndex) -> bool {
         let call = self.replace_count;
         self.replace_count += 1;
-        let off = Self::page_offset(page);
-        self.slot[off..off + PAGE_SIZE].fill(0xff);
+        self.slot[page.byte_range()].fill(0xff);
         if self.cut == Some(Cut::Erase { replace: call }) {
             self.cut_hit = true;
             return false;
         }
-        for h in 0..HALFWORDS_PER_PAGE {
+        true
+    }
+    fn replace_page(&mut self, page: PageIndex, data: &[u8; PAGE_SIZE]) -> bool {
+        let call = self.replace_count;
+        if !self.erase_page(page) {
+            return false;
+        }
+        let (dst, _) = self.slot[page.byte_range()].as_chunks_mut::<2>();
+        for (halfword, (target, source)) in dst.iter_mut().zip(data.as_chunks::<2>().0).enumerate()
+        {
             if self.cut
                 == Some(Cut::Program {
                     replace: call,
-                    halfword: h,
+                    halfword,
                 })
             {
                 self.cut_hit = true;
                 return false;
             }
-            let i = off + h * 2;
-            self.slot[i..i + 2].copy_from_slice(&data[h * 2..h * 2 + 2]);
+            *target = *source;
         }
         true
     }
@@ -158,16 +162,28 @@ fn protocol_installer_accepts_sequential_upgrades() {
 }
 
 #[test]
+fn protocol_invalidation_has_no_program_phase() {
+    let mut flash = SimFlash::new(
+        image(1, 1),
+        Some(Cut::Program {
+            replace: 0,
+            halfword: 0,
+        }),
+    );
+    let next = image(2, 2);
+    assert_eq!(
+        install(&mut flash, &next),
+        InstallStep::Installed(ImageVersion::try_new(2).unwrap())
+    );
+    assert!(!flash.cut_hit);
+    assert_eq!(flash.slot, next);
+}
+
+#[test]
 fn protocol_installer_invalidates_torn_updates_and_recovers() {
     let old = image(1, 1);
     let new = image(2, 2);
-    let mut cuts = vec![
-        Cut::Erase { replace: 0 },
-        Cut::Program {
-            replace: 0,
-            halfword: 16,
-        },
-    ];
+    let mut cuts = vec![Cut::Erase { replace: 0 }];
     // Every body page is cut once at erase and once during programming.
     for page in 0..usize::from(BODY_PAGES) {
         let replace = page + 1; // replace 0 invalidates the old manifest

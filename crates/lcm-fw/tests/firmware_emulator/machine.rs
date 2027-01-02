@@ -65,6 +65,8 @@ pub struct EmuConfig {
     pub(super) cut: Option<FlashCut>,
     /// Ignore every erase and program operation targeting this physical page.
     pub(super) always_fail_flash_page: Option<u8>,
+    /// Leave a programmed bit in the last byte without raising a status error.
+    pub(super) incomplete_erase_page: Option<u8>,
     /// Delay RXNE on app replies to exercise scheduling across tick boundaries.
     pub(super) app_reply_delay_ms: u32,
     /// Simulate unrelated traffic arriving immediately before telemetry.
@@ -105,6 +107,7 @@ impl EmuConfig {
             writable_flash_range: APP_ROM..ROM + FLASH_SIZE as u64,
             cut: None,
             always_fail_flash_page: None,
+            incomplete_erase_page: None,
             app_reply_delay_ms: 0,
             app_reply_prefix: &[],
             ride: None,
@@ -1589,6 +1592,10 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                             if uc.get_data().always_fail_flash_page != Some(failed_page) {
                                 uc.mem_write(dest, &[0xff; PAGE_SIZE])
                                     .expect("erase flash page");
+                                if cfg.incomplete_erase_page == Some(failed_page) {
+                                    uc.mem_write(dest + PAGE_SIZE as u64 - 1, &[0xfe])
+                                        .expect("simulate incomplete erase");
+                                }
                             }
                             let st = uc.get_data_mut();
                             if st.always_fail_flash_page == Some(failed_page) {

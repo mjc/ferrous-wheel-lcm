@@ -27,6 +27,7 @@ mod target {
         BL_BASE, BL_SIZE, BL_SLOT_A_MAGIC, BOOTLOADER_PAGES_U8, PageIndex, SHIM_MARKER,
         SHIM_PAGES_U8, SHIM_SIZE, verify_bl_slot,
     };
+    use ramcode::PageOperation;
 
     const LEGACY_APP_MARKER: &[u8; 8] = b"PVAPP003";
     const PA2_BIT: u32 = Pin::<GPIOA_BASE, 2>::new().bit();
@@ -39,6 +40,7 @@ mod target {
     const MAX_MIGRATION_ATTEMPTS: u8 = 3;
 
     hk32f030m::boot_image!(marker = LEGACY_APP_MARKER, entry = migrate_main);
+
     mod ramcode {
         hk32f030m::flash_ramcode!();
     }
@@ -64,7 +66,6 @@ mod target {
             && vesc_protocol::crc16(SHIM_BYTES) == SHIM_CRC16
     }
 
-    #[inline(never)]
     fn fill_expected_page(dst: &mut [u8; PAGE_SIZE], phys_page: u8) {
         let (src, rel_page) = if phys_page < SHIM_PAGES_U8 {
             (SHIM_BYTES, phys_page)
@@ -72,43 +73,32 @@ mod target {
             (BL_BYTES, phys_page - SHIM_PAGES_U8)
         };
         let start = usize::from(rel_page) * PAGE_SIZE;
-        let mut i = 0usize;
-        while i < PAGE_SIZE {
-            dst[i] = src.get(start + i).copied().unwrap_or(0xff);
-            i += 1;
+        for (i, byte) in dst.iter_mut().enumerate() {
+            *byte = src.get(start + i).copied().unwrap_or(0xff);
         }
     }
 
     #[inline(never)]
-    fn page_matches(page: MainFlashPage, expected: &[u8; PAGE_SIZE]) -> bool {
-        let current = flash::page_bytes(page);
-        let mut i = 0usize;
-        while i < PAGE_SIZE {
-            if current[i] != expected[i] {
-                return false;
-            }
-            i += 1;
-        }
-        true
+    fn ensure_page(index: u8, buf: &mut FlashPage, writer: Option<&RamcodeReady>) -> bool {
+        let page = MainFlashPage::from_index(index).unwrap_or_else(|| system::halt());
+        fill_expected_page(&mut buf.bytes, index);
+        flash::page_bytes(page).iter().eq(&buf.bytes)
+            || writer.is_some_and(|ready| apply_checked(ready, page, PageOperation::Program(buf)))
     }
 
     #[inline(never)]
-    fn write_page_checked(ramcode: &RamcodeReady, page: MainFlashPage, data: &FlashPage) -> bool {
-        let mut attempt = 0u8;
-        while attempt < MAX_PAGE_RETRIES {
-            attempt += 1;
+    fn apply_checked(
+        ramcode: &RamcodeReady,
+        page: MainFlashPage,
+        operation: PageOperation<'_>,
+    ) -> bool {
+        (0..MAX_PAGE_RETRIES).any(|_| {
             Watchdog::pet();
-            #[expect(unsafe_code, reason = "invoke .ramcode page writer with IRQs disabled")]
-            // SAFETY: IRQs are disabled, `data` is 4-byte aligned in SRAM, and `page` is
-            // strictly inside `0..16` (migrated bootloader area) or `127` (our own manifest).
-            let res = unsafe {
-                ramcode::program_and_verify_main_page(ramcode, page, data.as_halfwords())
-            };
-            if res.is_ok() && page_matches(page, &data.bytes) {
-                return true;
-            }
-        }
-        false
+            #[expect(unsafe_code, reason = "invoke the SRAM writer with IRQs disabled")]
+            // SAFETY: only inactive boot pages and the legacy manifest are targets.
+            // Program data is staged on the stack and interrupts remain masked.
+            unsafe { ramcode::replace_and_verify_main_page(ramcode, page, operation) }.is_ok()
+        })
     }
 
     #[inline(never)]
@@ -134,74 +124,23 @@ mod target {
         #[expect(unsafe_code, reason = "copy .ramcode once into reserved SRAM")]
         // SAFETY: linker reserves disjoint ROM/SRAM ramcode regions.
         let ramcode = unsafe { flash::copy_ramcode() };
-        let mut buf = FlashPage::filled(0xff);
+        let mut buf = FlashPage::filled(0);
 
         // Program Stage-1 Slot A (pages 2..16) first, then Stage-0 shim (pages 1, 0).
         // NOTE: While migrating off legacy PVSTG003 (which spans pages 0..20), the board
         // cannot boot from power loss from the first page-2 erase until page 1 finishes
         // (~16 page writes, ~1.5-3 s worst-case at 4 MHz flash clock). Page 0 is unchanged
-        // on matching vector tables and is skipped by `page_matches`.
-        let mut migration_attempt = 0u8;
-        let mut migrated = false;
-        while migration_attempt < MAX_MIGRATION_ATTEMPTS {
-            migration_attempt += 1;
-            let mut all_ok = true;
-
-            // Phase 1: Slot A (pages 2..16).
-            let mut phys = SHIM_PAGES_U8;
-            while phys < BOOTLOADER_PAGES_U8 {
-                let Some(page) = MainFlashPage::from_index(phys) else {
-                    system::halt();
-                };
-                fill_expected_page(&mut buf.bytes, phys);
-                if !page_matches(page, &buf.bytes) && !write_page_checked(&ramcode, page, &buf) {
-                    all_ok = false;
-                    break;
-                }
-                phys += 1;
-            }
-
-            if !all_ok {
-                continue;
-            }
-
-            // Phase 2: Stage-0 shim (page 1, then page 0 last).
-            let mut s = SHIM_PAGES_U8;
-            while s > 0 {
-                s -= 1;
-                let Some(page) = MainFlashPage::from_index(s) else {
-                    system::halt();
-                };
-                fill_expected_page(&mut buf.bytes, s);
-                if !page_matches(page, &buf.bytes) && !write_page_checked(&ramcode, page, &buf) {
-                    all_ok = false;
-                    break;
-                }
-            }
-
-            if !all_ok {
-                continue;
-            }
-
-            // Phase 3: Full readback verify across all 16 pages + Slot A CRC-16.
-            let mut check = 0u8;
-            while check < BOOTLOADER_PAGES_U8 {
-                let Some(page) = MainFlashPage::from_index(check) else {
-                    system::halt();
-                };
-                fill_expected_page(&mut buf.bytes, check);
-                if !page_matches(page, &buf.bytes) {
-                    all_ok = false;
-                    break;
-                }
-                check += 1;
-            }
-            if all_ok && verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_some()
-            {
-                migrated = true;
-                break;
-            }
-        }
+        // on matching vector tables and is skipped by `ensure_page`.
+        let migrated = (0..MAX_MIGRATION_ATTEMPTS).any(|_| {
+            let slot_a = SHIM_PAGES_U8..BOOTLOADER_PAGES_U8;
+            let shim = (0..SHIM_PAGES_U8).rev();
+            // Verify the whole chain before retiring the legacy manifest.
+            slot_a
+                .chain(shim)
+                .all(|index| ensure_page(index, &mut buf, Some(&ramcode)))
+                && (0..BOOTLOADER_PAGES_U8).all(|index| ensure_page(index, &mut buf, None))
+                && verify_bl_slot(slot_a_flash(), BL_SLOT_A_MAGIC, BL_BASE, BL_SIZE).is_some()
+        });
 
         if !migrated {
             // A failed in-place boot-chain rewrite cannot be rolled back safely. Keep the
@@ -213,8 +152,11 @@ mod target {
         // All 16 pages (0x0800_0000..0x0800_0800) are verified!
         // Erase our own PVAPP003 manifest (page 127) so the new bootloader boots
         // directly into its 90-second recovery window waiting for PVAPP004.
-        let erased = FlashPage::filled(0xff);
-        let _ = write_page_checked(&ramcode, PageIndex::MANIFEST.flash_page(), &erased);
+        let _ = apply_checked(
+            &ramcode,
+            PageIndex::MANIFEST.flash_page(),
+            PageOperation::Erase,
+        );
         system::sys_reset()
     }
 }
