@@ -370,21 +370,6 @@ pub const fn overlaps_u32(a_start: u32, a_end: u32, b_start: u32, b_end: u32) ->
     }
 }
 
-/// Half-open interval overlap check for `u64` address ranges.
-///
-/// Empty or reversed ranges (`start >= end`) never overlap any range.
-#[inline]
-#[must_use]
-pub const fn overlaps_u64(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
-    match (
-        NonEmptyRange64::try_new(a_start, a_end),
-        NonEmptyRange64::try_new(b_start, b_end),
-    ) {
-        (Some(a), Some(b)) => a.overlaps(b),
-        (None, _) | (_, None) => false,
-    }
-}
-
 /// Coarse region classification for `HK32F030MF4P6` address ranges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryArea {
@@ -510,8 +495,6 @@ mod tests {
     fn half_open_overlaps_treat_touching_endpoints_as_disjoint() {
         assert!(!overlaps_u32(0, 4, 4, 8));
         assert!(overlaps_u32(0, 5, 4, 8));
-        assert!(!overlaps_u64(0, 4, 4, 8));
-        assert!(overlaps_u64(3, 5, 4, 8));
     }
 
     #[test]
@@ -520,10 +503,6 @@ mod tests {
         assert!(!overlaps_u32(10, 5, 0, 20));
         assert!(!overlaps_u32(0, 20, 5, 5));
         assert!(!overlaps_u32(0, 20, 10, 5));
-        assert!(!overlaps_u64(5, 5, 0, 20));
-        assert!(!overlaps_u64(10, 5, 0, 20));
-        assert!(!overlaps_u64(0, 20, 5, 5));
-        assert!(!overlaps_u64(0, 20, 10, 5));
 
         for addr in [
             FLASH_BASE,

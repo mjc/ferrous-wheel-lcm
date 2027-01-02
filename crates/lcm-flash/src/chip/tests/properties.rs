@@ -120,7 +120,7 @@ proptest! {
     }
 
     #[test]
-    fn overlaps_u32_and_u64_satisfy_interval_axioms(
+    fn overlaps_u32_satisfies_interval_axioms(
         a_start in any::<u32>(),
         a_end in any::<u32>(),
         b_start in any::<u32>(),
@@ -134,33 +134,7 @@ proptest! {
             overlaps_u32(b_start, b_end, a_start, a_end),
             overlaps_u32(a_start, a_end, b_start, b_end)
         );
-        prop_assert_eq!(
-            overlaps_u64(
-                u64::from(a_start),
-                u64::from(a_end),
-                u64::from(b_start),
-                u64::from(b_end),
-            ),
-            expected
-        );
         prop_assert_eq!(overlaps_u32(a_start, a_end, a_start, a_end), a_start < a_end);
-    }
-
-    #[test]
-    fn overlaps_u64_full_range_matches_intersection_model(
-        a_start in boundary_addr(),
-        a_end in boundary_addr(),
-        b_start in boundary_addr(),
-        b_end in boundary_addr(),
-    ) {
-        let expected = a_start < a_end
-            && b_start < b_end
-            && a_start.max(b_start) < a_end.min(b_end);
-        prop_assert_eq!(overlaps_u64(a_start, a_end, b_start, b_end), expected);
-        prop_assert_eq!(
-            overlaps_u64(b_start, b_end, a_start, a_end),
-            expected
-        );
     }
 
     #[test]

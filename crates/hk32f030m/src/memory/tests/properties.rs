@@ -119,27 +119,13 @@ proptest! {
     }
 
     #[test]
-    fn overlaps_u64_matches_model_and_is_symmetric(
-        a_start in u64_edge(),
-        a_end in u64_edge(),
-        b_start in u64_edge(),
-        b_end in u64_edge(),
-    ) {
-        let expected = model_overlaps_u64(a_start, a_end, b_start, b_end);
-        let ab = overlaps_u64(a_start, a_end, b_start, b_end);
-        let ba = overlaps_u64(b_start, b_end, a_start, a_end);
-        prop_assert_eq!(ab, expected);
-        prop_assert_eq!(ab, ba);
-    }
-
-    #[test]
     fn touching_half_open_intervals_never_overlap(
-        a in u64_edge(),
-        b in u64_edge(),
-        c in u64_edge(),
+        a in u32_edge(),
+        b in u32_edge(),
+        c in u32_edge(),
     ) {
-        prop_assert!(!overlaps_u64(a, b, b, c));
-        prop_assert!(!overlaps_u64(b, c, a, b));
+        prop_assert!(!overlaps_u32(a, b, b, c));
+        prop_assert!(!overlaps_u32(b, c, a, b));
     }
 
     #[test]
