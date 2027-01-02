@@ -27,14 +27,16 @@ fn steady_doze_is_distinct_from_the_magenta_link_loss_heartbeat() {
     let display = sample.display_sample();
     let mut marker = [[0; 3]; BAR_PIXELS];
     marker[4..6].fill([8; 3]);
+    let parked = LightingFlags::default().with_parked_display(true);
+    let fault = LightingFlags::default().with_comm_fault(true);
     for (telemetry, flags) in [
-        (Some(&display), LIGHT_SAFE),
-        (Some(&display), LIGHT_COMM_FAULT),
-        (None, LIGHT_COMM_FAULT),
-        (Some(&display), LIGHT_SAFE),
+        (Some(&display), parked),
+        (Some(&display), fault),
+        (None, fault),
+        (Some(&display), parked),
     ] {
         for phase in 0..=u8::MAX {
-            let expected = if flags == LIGHT_COMM_FAULT {
+            let expected = if flags.comm_fault() {
                 expected_comm_heartbeat(phase)
             } else {
                 marker
@@ -47,7 +49,7 @@ fn steady_doze_is_distinct_from_the_magenta_link_loss_heartbeat() {
                     mode: IdleMode::Dozing,
                     active_slot: None,
                     charge_state: ChargeState::None,
-                    flags: flags | LIGHT_ADVANCE_ANIM,
+                    flags: flags.with_advance_anim(true),
                     phase,
                     dt_ms: 8,
                 },
@@ -281,8 +283,6 @@ proptest! {
         phase in any::<u8>(),
         prefs in arb_prefs(),
     ) {
-        use super::super::lighting::{LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_MENU_MARKER, LIGHT_SAFE};
-
         let mut p = Mock::default();
         let mut lighting = Lighting::new();
         if let Some(pct) = soc_pct {
@@ -303,10 +303,11 @@ proptest! {
             lighting.trigger_toggle_flash(en);
         }
 
-        let flags = LIGHT_SAFE
-            | if ext_shutdown { LIGHT_EXT_SHUTDOWN } else { 0 }
-            | if comm_fault { LIGHT_COMM_FAULT } else { 0 }
-            | if menu_marker { LIGHT_MENU_MARKER } else { 0 };
+        let flags = LightingFlags::default()
+            .with_parked_display(true)
+            .with_external_shutdown(ext_shutdown)
+            .with_comm_fault(comm_fault)
+            .with_menu_marker(menu_marker);
         let dt_ms = 20u16;
         lighting.render_pixels(
             &mut p,
@@ -567,7 +568,7 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
     assert_eq!(app.idle.ticks(), idle_before);
     assert_eq!(app.idle.mode(), IdleMode::Active);
 
-    // Active local ADC footpad clears LIGHT_SAFE, blocks OTA, and renders footpad feedback.
+    // An active local ADC footpad disables parked display, blocks OTA, and renders footpad feedback.
     app.observe_adc(AdcState {
         footpads: FootpadState::Left,
         pd2_high: false,
@@ -601,8 +602,8 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
     );
     assert_eq!(p.pixels, expected_battery);
 
-    // Nonzero speed (both inside and above PARKED_MAX_ERPM) and nonzero current drop LIGHT_SAFE
-    // and select AnimSlot::Ride (Rainbow), preserving moving-wheel protections.
+    // Nonzero speed (both inside and above PARKED_MAX_ERPM) and nonzero current
+    // disable parked display and select AnimSlot::Ride (Rainbow).
     for (erpm, current_ca, duty_pm, blocks_fault_kill) in
         [(50, 0, 0, false), (150, 0, 200, true), (0, 150, 200, true)]
     {
@@ -616,7 +617,7 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
             !app.telemetry
                 .live()
                 .is_some_and(super::super::telemetry::Reading::allows_parked_display),
-            "erpm={erpm} current_ca={current_ca} must clear LIGHT_SAFE"
+            "erpm={erpm} current_ca={current_ca} must disable parked display"
         );
         assert!(!app.telemetry.allows_enter_ota());
         assert_eq!(app.telemetry.allows_fault_kill(), !blocks_fault_kill);
@@ -636,7 +637,7 @@ fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_cle
         assert_eq!(p.pixels, expected_battery);
     }
 
-    // Stale VESC drops LIGHT_SAFE immediately while malformed/out-of-range selective battery
+    // Stale VESC disables parked display immediately while malformed/out-of-range selective battery
     // never fabricates a percentage; once SoC expires, Effect::Battery renders dark.
     let kind = next_telemetry_kind(&mut app);
     assert_eq!(app.observe_frame(kind, None, &mut p), AppAction::Continue);

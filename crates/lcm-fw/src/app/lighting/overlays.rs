@@ -6,10 +6,7 @@ use lcm_core::{
     prefs::AnimSlot,
 };
 
-use super::{
-    LIGHT_ADVANCE_ANIM, LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_MENU_MARKER, Lighting,
-    LightingInput, OverlayKind, Span, TOGGLE_FLASH_MS,
-};
+use super::{Lighting, LightingInput, OverlayKind, Span, TOGGLE_FLASH_MS};
 use crate::{menu::SettingSlot, power::IdleMode};
 
 const SLOT_INTENSITY: u8 = 200;
@@ -25,7 +22,7 @@ impl Lighting {
             Source::Refloat { handtest, .. } => handtest,
             Source::Vesc => false,
         };
-        if input.flag(LIGHT_EXT_SHUTDOWN) {
+        if input.flags.external_shutdown() {
             Some(OverlayKind::ExtShutdown)
         } else if input.mode == IdleMode::ShuttingDown && input.phase & 16 == 0 {
             Some(OverlayKind::ShutdownFlash)
@@ -35,7 +32,7 @@ impl Lighting {
             Some(OverlayKind::ToggleFlash)
         } else if handtest {
             Some(OverlayKind::Handtest)
-        } else if input.flag(LIGHT_COMM_FAULT) {
+        } else if input.flags.comm_fault() {
             Some(OverlayKind::CommFault)
         } else if t.fault.is_some() {
             Some(OverlayKind::Fault)
@@ -57,7 +54,7 @@ impl Lighting {
             OverlayKind::ShutdownFlash => Span::solid([255, 0, 0]),
             OverlayKind::Menu => {
                 let slot = input.active_slot?;
-                if input.flag(LIGHT_MENU_MARKER) {
+                if input.flags.menu_marker() {
                     let end = slot.number();
                     fill_range(
                         &mut self.pixels,
@@ -100,7 +97,7 @@ impl Lighting {
                                 effect,
                                 input.prefs.personal_color_hue,
                                 SLOT_INTENSITY,
-                                input.flag(LIGHT_ADVANCE_ANIM),
+                                input.flags.advance_anim(),
                                 &mut self.pixels,
                             );
                         }

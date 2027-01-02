@@ -20,9 +20,21 @@ pub(super) struct ImuTracker {
 #[derive(Clone, Copy, Default)]
 struct TrackerFlags(u8);
 
+/// Orientation published by the tracker after side-roll confirmation.
+#[derive(Clone, Copy)]
+pub(super) struct ImuOrientation(u8);
+
+impl ImuOrientation {
+    pub(super) const MASK: u8 = ImuFlags::LIFTED | ImuFlags::SIDE_ROLL | ImuFlags::ROLL_NEGATIVE;
+
+    #[inline(always)]
+    pub(super) const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
 impl TrackerFlags {
     const PREVIOUS_SIDE_ROLL: u8 = IMU_PREV_SIDE_ROLL;
-    const ORIENTATION: u8 = ImuFlags::LIFTED | ImuFlags::SIDE_ROLL | ImuFlags::ROLL_NEGATIVE;
 
     const fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
@@ -34,10 +46,6 @@ impl TrackerFlags {
 
     fn retain(&mut self, flags: u8) {
         self.0 &= flags;
-    }
-
-    const fn orientation(self) -> u8 {
-        self.0 & Self::ORIENTATION
     }
 }
 
@@ -66,11 +74,10 @@ impl ImuTracker {
         self.flags.has(ImuFlags::ROLL_NEGATIVE)
     }
 
-    /// Return the three orientation bits (`LIFTED | SIDE_ROLL | ROLL_NEGATIVE`)
-    /// already aligned to bits `0..=2` of [`super::lighting::LightingInput::flags`].
+    /// Return orientation without the tracker's side-roll history bit.
     #[inline(always)]
-    pub(super) const fn light_flags(&self) -> u8 {
-        self.flags.orientation()
+    pub(super) const fn orientation(&self) -> ImuOrientation {
+        ImuOrientation(self.flags.0 & ImuOrientation::MASK)
     }
 
     #[inline(always)]

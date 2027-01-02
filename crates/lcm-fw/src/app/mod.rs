@@ -30,9 +30,7 @@ use self::bms::BmsState;
 use self::charge::{ChargeState, ChargeTracker, VoltageDropWatch};
 use self::eeprom_prefs::PrefsStore;
 use self::imu::ImuTracker;
-use self::lighting::{
-    LIGHT_ADVANCE_ANIM, LIGHT_COMM_FAULT, LIGHT_EXT_SHUTDOWN, LIGHT_SAFE, Lighting, LightingInput,
-};
+use self::lighting::{Lighting, LightingFlags, LightingInput};
 pub use self::telemetry::AdcState;
 #[cfg(target_os = "none")]
 pub(crate) use self::telemetry::decode_adc_bits;
@@ -690,8 +688,9 @@ impl App {
         }
 
         if do_headlights || do_pixels {
-            let flags =
-                self.lighting_flags(ext_active) | if advance_anim { LIGHT_ADVANCE_ANIM } else { 0 };
+            let flags = self
+                .lighting_flags(ext_active)
+                .with_advance_anim(advance_anim);
             let light_in = LightingInput {
                 telemetry: current,
                 prefs: &self.store.prefs,
@@ -763,25 +762,16 @@ impl App {
     }
 
     #[inline(always)]
-    fn lighting_flags(&self, ext_active: bool) -> u8 {
-        let mut flags = self.imu.light_flags();
-        if self
+    fn lighting_flags(&self, ext_active: bool) -> LightingFlags {
+        let parked_display = self
             .telemetry
             .live()
-            .is_some_and(Reading::allows_parked_display)
-        {
-            flags |= LIGHT_SAFE;
-        }
-        if ext_active {
-            flags |= LIGHT_EXT_SHUTDOWN;
-        }
-        if self.telemetry.comm_timeout_fault() {
-            flags |= LIGHT_COMM_FAULT;
-        }
-        if self.menu.show_marker() {
-            flags |= lighting::LIGHT_MENU_MARKER;
-        }
-        flags
+            .is_some_and(Reading::allows_parked_display);
+        LightingFlags::from_orientation(self.imu.orientation())
+            .with_parked_display(parked_display)
+            .with_external_shutdown(ext_active)
+            .with_comm_fault(self.telemetry.comm_timeout_fault())
+            .with_menu_marker(self.menu.show_marker())
     }
 
     #[inline(always)]

@@ -358,22 +358,21 @@ impl ExternalShutdown {
 pub const COMM_TIMEOUT_MISSES: u8 = 5;
 
 /// Tracks VESC communication health for ALCM comm-timeout faults and dead-VESC boot silence.
+///
+/// Compact 1-byte encoding: bit 7 (`ALIVE_BIT`) records whether any valid VESC reply has
+/// been observed since boot, and bits `0..=6` (`MISS_MASK`, `0..=127`) hold the saturating
+/// consecutive missed-poll count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CommHealth {
     state: u8,
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CommState {
-    Silent,
-    Alive { misses: u8 },
-}
-
-#[cfg(not(test))]
-const _: () = assert!(core::mem::size_of::<CommHealth>() == 1);
-
 impl CommHealth {
+    const ALIVE_BIT: u8 = 0x80;
+    const MISS_MASK: u8 = 0x7f;
+    const MAX_MISSES: u8 = Self::MISS_MASK;
+    const FAULT_STATE: u8 = Self::ALIVE_BIT | COMM_TIMEOUT_MISSES;
+
     /// Create a fresh tracker before any valid VESC reply has been received.
     #[inline(always)]
     #[must_use]
@@ -384,15 +383,15 @@ impl CommHealth {
     /// Record a valid VESC reply, marking the VESC alive and clearing any comm-timeout fault.
     #[inline(always)]
     pub fn record_reply(&mut self) {
-        self.state = 0x80;
+        self.state = Self::ALIVE_BIT;
     }
 
-    /// Record a missed VESC poll, saturating at `0x7f`.
+    /// Record a missed VESC poll, saturating at `127`.
     #[inline(always)]
     pub fn record_miss(&mut self) {
-        let misses = self.state & 0x7f;
-        if misses < 0x7f {
-            self.state = (self.state & 0x80) | (misses + 1);
+        let misses = self.state & Self::MISS_MASK;
+        if misses < Self::MAX_MISSES {
+            self.state = (self.state & Self::ALIVE_BIT) | (misses + 1);
         }
     }
 
@@ -401,10 +400,7 @@ impl CommHealth {
     #[inline(always)]
     #[must_use]
     pub const fn vesc_ever_alive(self) -> bool {
-        match self.state() {
-            CommState::Silent => false,
-            CommState::Alive { .. } => true,
-        }
+        self.state & Self::ALIVE_BIT != 0
     }
 
     /// Consecutive missed polls since the last valid reply (or boot).
@@ -412,32 +408,31 @@ impl CommHealth {
     #[inline(always)]
     #[must_use]
     pub const fn consecutive_misses(self) -> u8 {
-        match self.state() {
-            CommState::Silent => self.state,
-            CommState::Alive { misses } => misses,
-        }
+        self.state & Self::MISS_MASK
     }
 
     /// Whether a VESC comm-timeout fault is active (`vesc_ever_alive` and `>= 5` misses).
     #[inline(always)]
     #[must_use]
     pub const fn comm_timeout_fault(self) -> bool {
-        // High bit is `Alive`, low 7 bits are `misses`; equivalent to
-        // matching `CommState::Alive { misses } if misses >= COMM_TIMEOUT_MISSES`.
-        self.state >= (0x80 | COMM_TIMEOUT_MISSES)
-    }
-
-    #[cfg(test)]
-    const fn state(self) -> CommState {
-        if self.state & 0x80 == 0 {
-            CommState::Silent
-        } else {
-            CommState::Alive {
-                misses: self.state & 0x7f,
-            }
-        }
+        // High bit is `ALIVE_BIT` and low 7 bits are consecutive misses, so
+        // `state >= FAULT_STATE` holds iff alive and `misses >= COMM_TIMEOUT_MISSES`.
+        self.state >= Self::FAULT_STATE
     }
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<CommHealth>() == 1);
+    assert!(CommHealth::ALIVE_BIT & CommHealth::MISS_MASK == 0);
+    assert!(CommHealth::ALIVE_BIT | CommHealth::MISS_MASK == u8::MAX);
+    assert!(CommHealth::ALIVE_BIT > CommHealth::MISS_MASK);
+    assert!(CommHealth::MAX_MISSES == CommHealth::MISS_MASK);
+    assert!(COMM_TIMEOUT_MISSES > 0);
+    assert!(COMM_TIMEOUT_MISSES <= CommHealth::MAX_MISSES);
+    assert!(CommHealth::FAULT_STATE == CommHealth::ALIVE_BIT + COMM_TIMEOUT_MISSES);
+    assert!(CommHealth::FAULT_STATE > CommHealth::ALIVE_BIT);
+    assert!(CommHealth::FAULT_STATE > CommHealth::MAX_MISSES);
+};
 
 #[cfg(test)]
 mod tests;

@@ -5,9 +5,7 @@ use lcm_core::{
     fader::{HeadlightFader, HeadlightMode},
 };
 
-use super::{
-    LIGHT_EXT_SHUTDOWN, LIGHT_IMU_LIFTED, LIGHT_IMU_ROLLED, LIGHT_SAFE, Lighting, LightingInput,
-};
+use super::{Lighting, LightingInput};
 use crate::{menu::SettingSlot, power::IdleMode};
 
 impl Lighting {
@@ -16,7 +14,7 @@ impl Lighting {
         if let (Some(t), Some(display_dir)) = (input.telemetry, self.display.direction()) {
             let preview_hl = input.active_slot == Some(SettingSlot::Brightness);
             let enabled = input.prefs.enable_headlights();
-            let safe = input.flag(LIGHT_SAFE);
+            let safe = input.flags.parked_display();
             let mode = input.mode;
             let percent = self
                 .brightness
@@ -25,7 +23,7 @@ impl Lighting {
             let headlight = if preview_hl {
                 Headlight::forward(percent)
             } else if !enabled
-                || (safe && input.flag(LIGHT_IMU_LIFTED))
+                || (safe && input.flags.is_lifted())
                 || (t.is_flywheel() && t.pads.is_clear())
             {
                 Headlight::OFF
@@ -37,13 +35,13 @@ impl Lighting {
                 }
             };
 
-            let hl_mode = if input.flag(LIGHT_EXT_SHUTDOWN) || mode == IdleMode::ShuttingDown {
+            let hl_mode = if input.flags.external_shutdown() || mode == IdleMode::ShuttingDown {
                 HeadlightMode::ShuttingDown
             } else if preview_hl {
                 HeadlightMode::Active
             } else if !enabled {
                 HeadlightMode::Off
-            } else if mode == IdleMode::Dozing || (safe && input.flag(LIGHT_IMU_ROLLED)) {
+            } else if mode == IdleMode::Dozing || (safe && input.flags.is_side_roll()) {
                 HeadlightMode::Dozing
             } else if safe && mode == IdleMode::Parked {
                 HeadlightMode::IdleDim

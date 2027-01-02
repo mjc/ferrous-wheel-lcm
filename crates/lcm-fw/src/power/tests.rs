@@ -126,12 +126,14 @@ fn ext_op_strategy() -> impl Strategy<Value = ExtOp> {
 enum CommOp {
     Reply,
     Miss,
+    MissBurst(u8),
 }
 
 fn comm_op_strategy() -> impl Strategy<Value = CommOp> {
     prop_oneof![
         2 => Just(CommOp::Reply),
         4 => Just(CommOp::Miss),
+        1 => (1u8..=140).prop_map(CommOp::MissBurst),
     ]
 }
 
@@ -399,26 +401,141 @@ fn external_shutdown_waits_four_seconds_then_recovers() {
 }
 
 #[test]
+fn comm_health_is_packed_into_one_byte() {
+    assert_eq!(core::mem::size_of::<CommHealth>(), 1);
+    assert_eq!(CommHealth::MAX_MISSES, 127);
+}
+
+#[test]
 fn comm_health_faults_only_after_alive_and_five_misses() {
     assert_eq!(COMM_TIMEOUT_MISSES, 5);
 
     let mut health = CommHealth::new();
-    for _ in 0..10 {
+    assert_eq!(health, CommHealth::default());
+    assert!(!health.vesc_ever_alive());
+    assert_eq!(health.consecutive_misses(), 0);
+    assert!(!health.comm_timeout_fault());
+
+    // Silent-boot misses never raise a fault.
+    for expected in 1..=10 {
+        health.record_miss();
+        assert!(!health.vesc_ever_alive());
+        assert_eq!(health.consecutive_misses(), expected);
+        assert!(!health.comm_timeout_fault());
+    }
+
+    // First reply transitions Silent -> Alive and clears misses.
+    health.record_reply();
+    assert!(health.vesc_ever_alive());
+    assert_eq!(health.consecutive_misses(), 0);
+    assert!(!health.comm_timeout_fault());
+
+    // Repeated replies remain Alive with 0 misses and no fault.
+    health.record_reply();
+    assert!(health.vesc_ever_alive());
+    assert_eq!(health.consecutive_misses(), 0);
+    assert!(!health.comm_timeout_fault());
+
+    // Exact threshold edge: 4 misses do not fault, 5th miss faults.
+    for expected in 1..COMM_TIMEOUT_MISSES {
+        health.record_miss();
+        assert!(health.vesc_ever_alive());
+        assert_eq!(health.consecutive_misses(), expected);
+        assert!(!health.comm_timeout_fault());
+    }
+    assert_eq!(health.consecutive_misses(), 4);
+    assert!(!health.comm_timeout_fault());
+
+    health.record_miss();
+    assert!(health.vesc_ever_alive());
+    assert_eq!(health.consecutive_misses(), 5);
+    assert!(health.comm_timeout_fault());
+
+    // Reply clears fault and resets miss counter while keeping alive sticky.
+    health.record_reply();
+    assert!(health.vesc_ever_alive());
+    assert_eq!(health.consecutive_misses(), 0);
+    assert!(!health.comm_timeout_fault());
+
+    // A reply before the threshold resets the count and prevents faulting.
+    for _ in 0..(COMM_TIMEOUT_MISSES - 1) {
         health.record_miss();
     }
     assert!(!health.comm_timeout_fault());
     health.record_reply();
-    assert!(health.vesc_ever_alive());
+    assert_eq!(health.consecutive_misses(), 0);
+    assert!(!health.comm_timeout_fault());
 
-    for expected in 1..COMM_TIMEOUT_MISSES {
+    // Subsequent 4-vs-5 miss cycle faults again on the 5th consecutive miss.
+    for _ in 0..(COMM_TIMEOUT_MISSES - 1) {
         health.record_miss();
-        assert_eq!(health.consecutive_misses(), expected);
         assert!(!health.comm_timeout_fault());
     }
     health.record_miss();
     assert!(health.comm_timeout_fault());
+}
+
+#[test]
+fn comm_health_silent_boot_saturates_at_127_without_faulting() {
+    let mut health = CommHealth::new();
+
+    for expected in 1..=CommHealth::MAX_MISSES {
+        health.record_miss();
+        assert!(!health.vesc_ever_alive());
+        assert_eq!(health.consecutive_misses(), expected);
+        assert!(!health.comm_timeout_fault());
+    }
+
+    // Further misses past 127 (including past 255) must saturate without flipping ALIVE_BIT.
+    for _ in 0..300 {
+        health.record_miss();
+        assert!(!health.vesc_ever_alive());
+        assert_eq!(health.consecutive_misses(), CommHealth::MAX_MISSES);
+        assert!(!health.comm_timeout_fault());
+    }
+
+    // First reply from saturated silence transitions cleanly to Alive with 0 misses.
     health.record_reply();
+    assert!(health.vesc_ever_alive());
+    assert_eq!(health.consecutive_misses(), 0);
     assert!(!health.comm_timeout_fault());
+}
+
+#[test]
+fn comm_health_alive_saturates_at_127_and_recovers_on_reply() {
+    let mut health = CommHealth::new();
+    health.record_reply();
+
+    for expected in 1..=CommHealth::MAX_MISSES {
+        health.record_miss();
+        assert!(health.vesc_ever_alive());
+        assert_eq!(health.consecutive_misses(), expected);
+        assert_eq!(health.comm_timeout_fault(), expected >= COMM_TIMEOUT_MISSES);
+    }
+
+    // Further misses past 127 (including past 255) must saturate without wrapping state.
+    for _ in 0..300 {
+        health.record_miss();
+        assert!(health.vesc_ever_alive());
+        assert_eq!(health.consecutive_misses(), CommHealth::MAX_MISSES);
+        assert!(health.comm_timeout_fault());
+    }
+
+    // Recovery on reply clears the fault and resets misses while staying Alive.
+    health.record_reply();
+    assert!(health.vesc_ever_alive());
+    assert_eq!(health.consecutive_misses(), 0);
+    assert!(!health.comm_timeout_fault());
+
+    // Exact 4-vs-5 edge still holds after recovering from saturation.
+    for _ in 0..(COMM_TIMEOUT_MISSES - 1) {
+        health.record_miss();
+    }
+    assert_eq!(health.consecutive_misses(), 4);
+    assert!(!health.comm_timeout_fault());
+    health.record_miss();
+    assert_eq!(health.consecutive_misses(), 5);
+    assert!(health.comm_timeout_fault());
 }
 
 proptest! {
@@ -630,7 +747,13 @@ proptest! {
                 }
                 CommOp::Miss => {
                     health.record_miss();
-                    misses = misses.saturating_add(1);
+                    misses = misses.saturating_add(1).min(CommHealth::MAX_MISSES);
+                }
+                CommOp::MissBurst(count) => {
+                    for _ in 0..count {
+                        health.record_miss();
+                    }
+                    misses = misses.saturating_add(count).min(CommHealth::MAX_MISSES);
                 }
             }
             prop_assert_eq!(health.vesc_ever_alive(), ever_alive);

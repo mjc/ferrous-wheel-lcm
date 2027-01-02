@@ -5,7 +5,7 @@ struct RenderCase {
     charge_state: super::super::charge::ChargeState,
     mode: IdleMode,
     active_slot: Option<SettingSlot>,
-    flags: u8,
+    flags: LightingFlags,
     phase: u8,
 }
 
@@ -69,7 +69,7 @@ fn lock_indicator_beats_footpads_and_status_leds_off() {
             charge_state: super::super::charge::ChargeState::None,
             mode: IdleMode::Parked,
             active_slot: None,
-            flags: super::super::lighting::LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase: 0,
         },
     );
@@ -91,7 +91,7 @@ fn critical_battery_is_visible_when_parked_and_charging_takes_priority() {
             charge_state: super::super::charge::ChargeState::None,
             mode: IdleMode::Parked,
             active_slot: None,
-            flags: super::super::lighting::LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase,
         },
     );
@@ -109,7 +109,7 @@ fn critical_battery_is_visible_when_parked_and_charging_takes_priority() {
             charge_state: super::super::charge::ChargeState::Charging,
             mode: IdleMode::Parked,
             active_slot: None,
-            flags: super::super::lighting::LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase,
         },
     );
@@ -138,7 +138,7 @@ fn fault_handtest_and_menu_overlay_precedence_is_preserved() {
             charge_state: ChargeState::Charging,
             mode: IdleMode::Parked,
             active_slot: None,
-            flags: super::super::lighting::LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase: 0,
         },
     );
@@ -161,7 +161,7 @@ fn fault_handtest_and_menu_overlay_precedence_is_preserved() {
             charge_state: ChargeState::None,
             mode: IdleMode::Parked,
             active_slot: None,
-            flags: super::super::lighting::LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase: 12,
         },
     );
@@ -180,7 +180,7 @@ fn fault_handtest_and_menu_overlay_precedence_is_preserved() {
             charge_state: ChargeState::None,
             mode: IdleMode::Active,
             active_slot: Some(SettingSlot::DutyAlarm),
-            flags: super::super::lighting::LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase: 2,
         },
     );
@@ -195,7 +195,7 @@ fn fault_handtest_and_menu_overlay_precedence_is_preserved() {
             charge_state: ChargeState::None,
             mode: IdleMode::ShuttingDown,
             active_slot: Some(SettingSlot::DutyAlarm),
-            flags: super::super::lighting::LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase: 0,
         },
     );
@@ -208,7 +208,7 @@ fn fault_handtest_and_menu_overlay_precedence_is_preserved() {
             charge_state: ChargeState::None,
             mode: IdleMode::ShuttingDown,
             active_slot: Some(SettingSlot::DutyAlarm),
-            flags: super::super::lighting::LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase: 16,
         },
     );
@@ -231,7 +231,7 @@ fn status_leds_off_is_dark_but_footpads_still_render() {
                 charge_state: super::super::charge::ChargeState::None,
                 mode: IdleMode::Parked,
                 active_slot: None,
-                flags: super::super::lighting::LIGHT_SAFE,
+                flags: LightingFlags::default().with_parked_display(true),
                 phase: 0,
             },
         ),
@@ -247,7 +247,7 @@ fn status_leds_off_is_dark_but_footpads_still_render() {
             charge_state: super::super::charge::ChargeState::None,
             mode: IdleMode::Parked,
             active_slot: None,
-            flags: super::super::lighting::LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase: 0,
         },
     );
@@ -273,7 +273,7 @@ fn overlay_does_not_stop_the_hidden_animation_from_advancing() {
                 mode: IdleMode::Parked,
                 active_slot: None,
                 charge_state: super::super::charge::ChargeState::None,
-                flags: super::super::lighting::LIGHT_ADVANCE_ANIM,
+                flags: LightingFlags::default().with_advance_anim(true),
                 phase: 0,
                 dt_ms: 4,
             },
@@ -290,7 +290,7 @@ fn overlay_does_not_stop_the_hidden_animation_from_advancing() {
             mode: IdleMode::Parked,
             active_slot: None,
             charge_state: super::super::charge::ChargeState::None,
-            flags: super::super::lighting::LIGHT_ADVANCE_ANIM,
+            flags: LightingFlags::default().with_advance_anim(true),
             phase: 0,
             dt_ms: 4,
         },
@@ -580,7 +580,7 @@ proptest! {
                 mode: IdleMode::Active,
                 active_slot: None,
                 charge_state: super::super::charge::ChargeState::None,
-                flags: super::super::lighting::LIGHT_SAFE,
+                flags: LightingFlags::default().with_parked_display(true),
                 phase,
                 dt_ms: 76,
             },
@@ -595,7 +595,7 @@ proptest! {
                 mode: IdleMode::Active,
                 active_slot: None,
                 charge_state: super::super::charge::ChargeState::None,
-                flags: super::super::lighting::LIGHT_SAFE,
+                flags: LightingFlags::default().with_parked_display(true),
                 phase,
                 dt_ms: 76,
             },
@@ -846,6 +846,13 @@ proptest! {
     ) {
         let mut p = Mock::default();
         let mut lighting = super::super::lighting::Lighting::new();
+        let mut imu = ImuTracker::new();
+        let lifted_sample = vesc_protocol::telemetry::encode_imu_roll_pitch(
+            0,
+            core::f32::consts::FRAC_PI_2.to_bits(),
+        );
+        imu.observe(lcm_core::imu::decode_imu_flags(&lifted_sample));
+        let lifted_flags = LightingFlags::from_orientation(imu.orientation());
         for (has_tel, pads, flywheel, hl_on, lifted, safe, preview, mode) in steps {
             let mut prefs = prefs_base;
             prefs.set_flag(Preferences::FLAG_HEADLIGHTS, hl_on);
@@ -861,8 +868,8 @@ proptest! {
             if has_tel {
                 lighting.observe_sample(&t, None);
             }
-            let flags = (if safe { super::super::lighting::LIGHT_SAFE } else { 0 })
-                | (if lifted { super::super::lighting::LIGHT_IMU_LIFTED } else { 0 });
+            let orientation_flags = if lifted { lifted_flags } else { LightingFlags::default() };
+            let flags = orientation_flags.with_parked_display(safe);
             lighting.update_headlights(
                 &mut p,
                 &super::super::lighting::LightingInput {
@@ -949,7 +956,7 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
             mode: IdleMode::Active,
             active_slot: None,
             charge_state: super::super::charge::ChargeState::None,
-            flags: 0,
+            flags: LightingFlags::default(),
             phase: 0,
             dt_ms: 25,
         },
@@ -980,7 +987,7 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
             mode: IdleMode::Active,
             active_slot: None,
             charge_state: super::super::charge::ChargeState::None,
-            flags: 0,
+            flags: LightingFlags::default(),
             phase: 1,
             dt_ms: 25,
         },
@@ -1015,7 +1022,7 @@ fn riding_at_speed_with_engaged_footpads_renders_ride_animation() {
             mode: IdleMode::Active,
             active_slot: None,
             charge_state: super::super::charge::ChargeState::None,
-            flags: 0,
+            flags: LightingFlags::default(),
             phase: 2,
             dt_ms: 25,
         },
@@ -1042,7 +1049,7 @@ fn charging_with_unknown_soc_pulses_white_not_red() {
             mode: IdleMode::Parked,
             active_slot: None,
             charge_state: super::super::charge::ChargeState::Charging,
-            flags: super::super::lighting::LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase: 0,
             dt_ms: 25,
         },
@@ -1062,7 +1069,7 @@ fn charging_with_unknown_soc_pulses_white_not_red() {
             mode: IdleMode::Parked,
             active_slot: None,
             charge_state: super::super::charge::ChargeState::Charging,
-            flags: super::super::lighting::LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase: 0,
             dt_ms: 25,
         },
@@ -1095,7 +1102,7 @@ fn charging_at_zero_soc_keeps_one_red_pixel_on_the_production_renderer() {
                 mode: IdleMode::Parked,
                 active_slot: None,
                 charge_state: state,
-                flags: super::super::lighting::LIGHT_SAFE,
+                flags: LightingFlags::default().with_parked_display(true),
                 phase: 64,
                 dt_ms: 4,
             },

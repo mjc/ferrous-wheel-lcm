@@ -641,7 +641,7 @@ fn preview_bar_effect_renders_without_persisting_and_clear_reverts() {
     let saved_prefs = app.store.prefs;
     p.writes.clear();
 
-    let render_once = |app: &mut App, p: &mut Mock, flags: u8| {
+    let render_once = |app: &mut App, p: &mut Mock, flags: LightingFlags| {
         let input = LightingInput {
             telemetry: app.telemetry.display(),
             prefs: &app.store.prefs,
@@ -657,7 +657,8 @@ fn preview_bar_effect_renders_without_persisting_and_clear_reverts() {
     };
 
     // Baseline parked battery bar has pixels 0..8 lit and 8..10 dark.
-    let base_pixels = render_once(&mut app, &mut p, LIGHT_SAFE);
+    let parked = LightingFlags::default().with_parked_display(true);
+    let base_pixels = render_once(&mut app, &mut p, parked);
     assert!(base_pixels[..8].iter().all(|px| *px != [0; 3]));
     assert_eq!(base_pixels[8..], [[0; 3]; 2]);
 
@@ -672,7 +673,7 @@ fn preview_bar_effect_renders_without_persisting_and_clear_reverts() {
     assert_eq!(app.store.prefs, saved_prefs);
     assert!(p.writes.is_empty());
 
-    // Simulate stationary cmd 51 SettingsReply (LIGHT_SAFE drops transiently); preview must stay active.
+    // Simulate stationary cmd 51 SettingsReply with parked display briefly disabled.
     let vesc_still = vesc_selective_frame(600, 720);
     assert_eq!(
         app.observe_frame(PollKind::SettingsReply, Some(&vesc_still), &mut p),
@@ -687,7 +688,7 @@ fn preview_bar_effect_renders_without_persisting_and_clear_reverts() {
         false,
         &mut expected_wave,
     );
-    let wave_pixels = render_once(&mut app, &mut p, 0);
+    let wave_pixels = render_once(&mut app, &mut p, LightingFlags::default());
     assert_eq!(wave_pixels, expected_wave);
 
     // Preview Off decays the bar to all zeros without modifying prefs or EEPROM.
@@ -702,7 +703,7 @@ fn preview_bar_effect_renders_without_persisting_and_clear_reverts() {
     assert!(p.writes.is_empty());
     let mut off_pixels = wave_pixels;
     for _ in 0..60 {
-        off_pixels = render_once(&mut app, &mut p, LIGHT_SAFE);
+        off_pixels = render_once(&mut app, &mut p, parked);
     }
     assert_eq!(off_pixels, [[0; 3]; BAR_PIXELS]);
 
@@ -711,7 +712,7 @@ fn preview_bar_effect_renders_without_persisting_and_clear_reverts() {
     assert_eq!(r.status, SettingsStatus::Ok);
     assert_eq!(app.store.prefs, saved_prefs);
     assert!(p.writes.is_empty());
-    let reverted = render_once(&mut app, &mut p, LIGHT_SAFE);
+    let reverted = render_once(&mut app, &mut p, parked);
     assert_eq!(reverted, base_pixels);
 }
 
@@ -743,7 +744,7 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
             mode: IdleMode::Active,
             active_slot: None,
             charge_state: super::charge::ChargeState::None,
-            flags: LIGHT_SAFE,
+            flags: LightingFlags::default().with_parked_display(true),
             phase: 0,
             dt_ms: 25,
         };
@@ -807,7 +808,7 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
         mode: IdleMode::Active,
         active_slot: None,
         charge_state: super::charge::ChargeState::Full,
-        flags: LIGHT_SAFE,
+        flags: LightingFlags::default().with_parked_display(true),
         phase: 0,
         dt_ms: 25,
     };
@@ -824,7 +825,7 @@ fn personal_color_set_persists_and_preview_renders_without_eeprom_writes() {
         mode: IdleMode::Active,
         active_slot: None,
         charge_state: super::charge::ChargeState::Full,
-        flags: LIGHT_SAFE,
+        flags: LightingFlags::default().with_parked_display(true),
         phase: 0,
         dt_ms: 25,
     };
