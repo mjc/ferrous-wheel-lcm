@@ -1474,7 +1474,7 @@ park v=600 pads=3 pitch=0
 ride v=600 erpm=1200 duty=92 fault=3
 park v=600 pads=0 pitch=0
 click
-hold 35
+hold 36
 ";
         let mut sim = Simulator::new(SimBoard::PintV, false, 0);
         let mut buf = Vec::new();
