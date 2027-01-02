@@ -68,17 +68,6 @@ pub fn package_app_into(
     package_app_with_entry_into(version, app_body, entry_pc, out)
 }
 
-/// Build a padded single-slot application with an explicit Thumb `entry_pc`.
-pub fn package_app_with_entry(
-    version: ImageVersion,
-    app_body: &[u8],
-    entry_pc: u32,
-) -> Result<[u8; APP_SLOT_SIZE], UpdateError> {
-    let mut slot = [0xff; APP_SLOT_SIZE];
-    package_app_with_entry_into(version, app_body, entry_pc, &mut slot)?;
-    Ok(slot)
-}
-
 /// Build a padded single-slot application with an explicit Thumb `entry_pc`
 /// directly into the supplied buffer.
 pub fn package_app_with_entry_into(

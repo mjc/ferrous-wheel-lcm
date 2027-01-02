@@ -388,10 +388,11 @@ fn verify_rejects_corrupt_crc_and_invalid_entry_or_marker() {
     let mut image = package_app(ImageVersion::try_new(7).unwrap(), &body()).unwrap();
     image[APP_BODY_SIZE + MANIFEST_CRC_OFFSET] ^= 1;
     assert_eq!(verify_app(&image), None);
-    let image = package_app_with_entry(
+    package_app_with_entry_into(
         ImageVersion::try_new(7).unwrap(),
         &body(),
         APP_BASE + 8, // even (non-Thumb)
+        &mut image,
     )
     .unwrap();
     assert_eq!(verify_app(&image), None);

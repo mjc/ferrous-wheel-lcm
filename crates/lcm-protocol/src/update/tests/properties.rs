@@ -120,7 +120,7 @@ proptest! {
         let req = model_control_frame(page, version);
         let payload: &[u8; REQUEST_PAYLOAD_LEN] = parse_short_frame(&req).unwrap().try_into().unwrap();
         let page_bytes: &[u8; PAGE_SIZE] = data.as_slice().try_into().unwrap();
-        let mut resp = [0u8; RESPONSE_LEN];
+        let mut resp = [0xa5u8; RESPONSE_LEN];
         let decoded = decode_request_payload(payload);
 
         if page == DONE_PAGE_INDEX {
@@ -131,22 +131,17 @@ proptest! {
                     version: ImageVersion::try_new(version).unwrap(),
                 }));
             }
-            prop_assert!(!encode_response_into(payload, page_bytes, &mut resp));
         } else if page < APP_PAGES_U8 {
             let idx = PageIndex::try_new(page).unwrap();
             prop_assert_eq!(decoded, Some(Message::Request {
                 page: idx,
                 current_version: version,
             }));
-            prop_assert!(encode_response_into(payload, page_bytes, &mut resp));
             let expected = response(page, version, page_bytes);
-            prop_assert_eq!(&resp, &expected);
-            resp.fill(0xa5);
             encode_page_response_into(idx, version, page_bytes, &mut resp);
             prop_assert_eq!(&resp, &expected);
         } else {
             prop_assert_eq!(decoded, None);
-            prop_assert!(!encode_response_into(payload, page_bytes, &mut resp));
         }
     }
 

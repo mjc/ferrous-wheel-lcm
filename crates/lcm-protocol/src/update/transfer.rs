@@ -259,23 +259,6 @@ fn decode_header(payload: &[u8]) -> Option<(u8, u32)> {
     Some((page, version))
 }
 
-/// Encode one bootloader page response from its request payload and page bytes.
-pub fn encode_response_into(
-    request_payload: &[u8; REQUEST_PAYLOAD_LEN],
-    page_bytes: &[u8; PAGE_SIZE],
-    out: &mut [u8; RESPONSE_LEN],
-) -> bool {
-    let Some(Message::Request {
-        page,
-        current_version,
-    }) = decode_request_payload(request_payload)
-    else {
-        return false;
-    };
-    encode_page_response_into(page, current_version, page_bytes, out);
-    true
-}
-
 /// Encode one bootloader page response from already-decoded request fields.
 pub fn encode_page_response_into(
     page: PageIndex,

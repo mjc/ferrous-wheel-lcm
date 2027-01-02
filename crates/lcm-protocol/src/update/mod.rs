@@ -26,14 +26,11 @@ pub use crate::ImageVersion;
 pub use bootloader::{
     BL_APP_START_PAGE_OFFSET, BL_BODY_LEN_OFFSET, BL_ENTRY_PC_OFFSET, BL_FNV_LEN, BL_FNV_OFFSET,
     BL_MIN_LEN, BL_VERSION_CURRENT, BL_VERSION_OFFSET, BlHeader, BootSlot, FNV1A_OFFSET_BASIS,
-    FNV1A_PRIME, ResidentBootloader, SlotBodyPage, StagedUpdater, bootloader_fnv1a, fnv1a_update,
+    FNV1A_PRIME, ResidentBootloader, SlotBodyPage, StagedUpdater, bootloader_fnv1a,
     is_slot_b_header, seal_bl_image, verify_bl_slot, verify_bl_slot_aligned,
 };
 #[cfg(not(target_os = "none"))]
-pub use host::{
-    Sender, UpdateError, package_app, package_app_into, package_app_with_entry,
-    package_app_with_entry_into,
-};
+pub use host::{Sender, UpdateError, package_app, package_app_into, package_app_with_entry_into};
 pub use layout::{
     APP_BASE, APP_BODY_SIZE, APP_BODY_SIZE_U32, APP_CODE_OFFSET, APP_CODE_OFFSET_U32, APP_MARKER,
     APP_MARKER_LEN, APP_PAGES_U8, APP_SLOT_SIZE, APP_WRITABLE_MASK, BL_BASE, BL_HEADER_LEN,
@@ -52,5 +49,4 @@ pub use manifest::{
 pub use shim::{ShimImageError, validate_shim_image};
 pub use transfer::{
     InstallStep, Installer, Message, decode_request_payload, encode_page_response_into,
-    encode_response_into,
 };

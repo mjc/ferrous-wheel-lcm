@@ -269,25 +269,11 @@ pub struct SettingsRequest {
 }
 
 /// Readback snapshot of the board's current settings and live write-gate flags.
+///
+/// The fields stay private so every value comes from [`Self::try_new`],
+/// [`Self::from_trusted_parts`], or [`Self::empty`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SettingsSnapshot {
-    /// Live safety/state flags (`GUARD_*`).
-    guard_flags: u8,
-    /// User-facing boolean preference bits (`PREF_*`).
-    pref_flags: u8,
-    /// Headlight preset ID (`0..=3`).
-    headlight_preset: u8,
-    /// Manual headlight brightness (`0..=100`).
-    headlight_brightness: u8,
-    /// Idle status-bar effect ID (`0..=24`).
-    idle_effect: u8,
-    /// Ride status-bar effect ID (`0..=24`).
-    ride_effect: u8,
-    /// High-duty alert threshold (`70..=95`).
-    duty_alert_pct: u8,
-    /// Personal color HSV hue (`0..=255`, `0` = default red).
-    personal_color_hue: u8,
-}
+pub struct SettingsSnapshot(SettingsSnapshotFields);
 
 /// Raw settings fields supplied to [`SettingsSnapshot::try_new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,7 +306,7 @@ impl SettingsSnapshot {
     /// Construct the all-off snapshot with the minimum valid duty threshold.
     #[must_use]
     pub const fn empty() -> Self {
-        Self {
+        Self(SettingsSnapshotFields {
             guard_flags: 0,
             pref_flags: 0,
             headlight_preset: 0,
@@ -329,7 +315,7 @@ impl SettingsSnapshot {
             ride_effect: 0,
             duty_alert_pct: DUTY_ALARM_MIN,
             personal_color_hue: 0,
-        }
+        })
     }
 
     /// Construct a snapshot after checking every field domain.
@@ -337,7 +323,7 @@ impl SettingsSnapshot {
     pub const fn try_new(fields: SettingsSnapshotFields) -> Option<Self> {
         if fields.pref_flags & !PREF_FLAGS_MASK != 0
             || fields.headlight_preset >= HEADLIGHT_PRESET_COUNT
-            || fields.headlight_brightness > 100
+            || fields.headlight_brightness > BRIGHTNESS_MAX_PCT
             || fields.idle_effect >= EFFECT_COUNT
             || fields.ride_effect >= EFFECT_COUNT
             || fields.duty_alert_pct < DUTY_ALARM_MIN
@@ -355,57 +341,48 @@ impl SettingsSnapshot {
     /// preference types in the firmware.
     #[must_use]
     pub const fn from_trusted_parts(fields: SettingsSnapshotFields) -> Self {
-        Self {
-            guard_flags: fields.guard_flags,
-            pref_flags: fields.pref_flags,
-            headlight_preset: fields.headlight_preset,
-            headlight_brightness: fields.headlight_brightness,
-            idle_effect: fields.idle_effect,
-            ride_effect: fields.ride_effect,
-            duty_alert_pct: fields.duty_alert_pct,
-            personal_color_hue: fields.personal_color_hue,
-        }
+        Self(fields)
     }
 
     /// Live safety/state flags (`GUARD_*`).
     #[must_use]
     pub const fn guard_flags(self) -> u8 {
-        self.guard_flags
+        self.0.guard_flags
     }
     /// User-facing boolean preference bits (`PREF_*`).
     #[must_use]
     pub const fn pref_flags(self) -> u8 {
-        self.pref_flags
+        self.0.pref_flags
     }
     /// Headlight preset ID (`0..=3`).
     #[must_use]
     pub const fn headlight_preset(self) -> u8 {
-        self.headlight_preset
+        self.0.headlight_preset
     }
     /// Manual headlight brightness (`0..=100`).
     #[must_use]
     pub const fn headlight_brightness(self) -> u8 {
-        self.headlight_brightness
+        self.0.headlight_brightness
     }
     /// Idle status-bar effect ID (`0..=24`).
     #[must_use]
     pub const fn idle_effect(self) -> u8 {
-        self.idle_effect
+        self.0.idle_effect
     }
     /// Ride status-bar effect ID (`0..=24`).
     #[must_use]
     pub const fn ride_effect(self) -> u8 {
-        self.ride_effect
+        self.0.ride_effect
     }
     /// High-duty alert threshold (`70..=95`).
     #[must_use]
     pub const fn duty_alert_pct(self) -> u8 {
-        self.duty_alert_pct
+        self.0.duty_alert_pct
     }
     /// Personal color HSV hue (`0..=255`, `0` = default red).
     #[must_use]
     pub const fn personal_color_hue(self) -> u8 {
-        self.personal_color_hue
+        self.0.personal_color_hue
     }
 }
 
@@ -492,18 +469,6 @@ pub fn decode_request_payload(payload: &[u8]) -> Option<SettingsRequest> {
     }
 }
 
-/// Encode a settings response whose snapshot fields were already validated by
-/// the caller's typed representation (e.g. `lcm_core::prefs::Preferences`).
-///
-/// Trust-boundary callers constructing raw [`SettingsSnapshot`] values should
-/// use [`encode_response_into`] so domain validation runs before framing.
-pub fn encode_response_validated_into(
-    response: SettingsResponse,
-    out: &mut [u8; RESPONSE_FRAME_LEN],
-) {
-    encode_response_fields_into(response.seq, response.status, &response.snapshot, out);
-}
-
 /// Encode a validated response from its fields without staging a
 /// [`SettingsResponse`] value.
 pub fn encode_response_fields_into(
@@ -533,12 +498,17 @@ pub fn encode_response_fields_into(
 }
 
 /// Encode a settings response into a complete VESC short frame.
+///
+/// This performs no domain checks: [`SettingsSnapshot`] is already validated on
+/// construction, either by [`SettingsSnapshot::try_new`] or by the caller's
+/// typed values passed to [`SettingsSnapshot::from_trusted_parts`]. Encoding
+/// therefore always succeeds and returns `true`.
 #[must_use]
 pub fn encode_response_into(
     response: SettingsResponse,
     out: &mut [u8; RESPONSE_FRAME_LEN],
 ) -> bool {
-    encode_response_validated_into(response, out);
+    encode_response_fields_into(response.seq, response.status, &response.snapshot, out);
     true
 }
 

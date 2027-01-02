@@ -92,45 +92,6 @@ impl PreferenceFlags {
         changed
     }
 
-    /// Update audible feedback and report whether the flags changed.
-    #[inline(always)]
-    pub fn set_sound_enabled(&mut self, enabled: bool) -> bool {
-        self.set_bits(settings::PREF_BEEP, enabled)
-    }
-
-    /// Update headlight output and report whether the flags changed.
-    #[inline(always)]
-    pub fn set_headlights_enabled(&mut self, enabled: bool) -> bool {
-        self.set_bits(settings::PREF_HEADLIGHTS, enabled)
-    }
-
-    /// Update status LEDs and report whether the flags changed.
-    #[inline(always)]
-    pub fn set_status_leds_enabled(&mut self, enabled: bool) -> bool {
-        self.set_bits(settings::PREF_STATUS_LEDS, enabled)
-    }
-
-    /// Update high-duty alerts and report whether the flags changed.
-    #[inline(always)]
-    pub fn set_duty_alerts_enabled(&mut self, enabled: bool) -> bool {
-        self.set_bits(settings::PREF_DUTY_ALERTS, enabled)
-    }
-
-    /// Update idle auto-shutdown and report whether the flags changed.
-    #[inline(always)]
-    pub fn set_idle_timeout_enabled(&mut self, enabled: bool) -> bool {
-        self.set_bits(settings::PREF_IDLE_TIMEOUT, enabled)
-    }
-
-    /// Update both headlight output and status LEDs and report whether the flags changed.
-    #[inline(always)]
-    pub fn set_lights_enabled(&mut self, enabled: bool) -> bool {
-        self.set_bits(
-            settings::PREF_HEADLIGHTS | settings::PREF_STATUS_LEDS,
-            enabled,
-        )
-    }
-
     /// Latch the active-low charge-sense capability and report whether it changed.
     #[inline(always)]
     pub fn latch_active_low_charge_sense(&mut self) -> bool {
@@ -480,37 +441,40 @@ impl Preferences {
     /// Enable or disable high-duty alerts and report whether they changed.
     #[inline(always)]
     pub fn apply_duty_alerts_enabled(&mut self, enabled: bool) -> bool {
-        self.flags.set_duty_alerts_enabled(enabled)
+        self.flags.set_bits(settings::PREF_DUTY_ALERTS, enabled)
     }
 
     /// Enable or disable idle auto-shutoff and report whether it changed.
     #[inline(always)]
     pub fn apply_idle_timeout(&mut self, enabled: bool) -> bool {
-        self.flags.set_idle_timeout_enabled(enabled)
+        self.flags.set_bits(settings::PREF_IDLE_TIMEOUT, enabled)
     }
 
     /// Enable or disable headlight output and report whether it changed.
     #[inline(always)]
     pub fn apply_headlights_enabled(&mut self, enabled: bool) -> bool {
-        self.flags.set_headlights_enabled(enabled)
+        self.flags.set_bits(settings::PREF_HEADLIGHTS, enabled)
     }
 
     /// Enable or disable status LEDs and report whether they changed.
     #[inline(always)]
     pub fn apply_status_leds_enabled(&mut self, enabled: bool) -> bool {
-        self.flags.set_status_leds_enabled(enabled)
+        self.flags.set_bits(settings::PREF_STATUS_LEDS, enabled)
     }
 
     /// Update both lights, as on a single click, and report any change.
     #[inline(always)]
     pub fn apply_lights_enabled(&mut self, enabled: bool) -> bool {
-        self.flags.set_lights_enabled(enabled)
+        self.flags.set_bits(
+            settings::PREF_HEADLIGHTS | settings::PREF_STATUS_LEDS,
+            enabled,
+        )
     }
 
     /// Enable or disable audible buzzer feedback and report whether it changed.
     #[inline(always)]
     pub fn apply_sound_enabled(&mut self, enabled: bool) -> bool {
-        self.flags.set_sound_enabled(enabled)
+        self.flags.set_bits(settings::PREF_BEEP, enabled)
     }
 
     /// Encode this record into the fixed-size EEPROM wire representation.

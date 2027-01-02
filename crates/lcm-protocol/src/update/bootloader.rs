@@ -258,18 +258,6 @@ fn bl_image_fnv1a(image: &[u8]) -> u32 {
     .fold(FNV1A_OFFSET_BASIS, fnv1a_step)
 }
 
-/// Update a 32-bit FNV-1a hash with `bytes`.
-#[inline]
-#[must_use]
-pub const fn fnv1a_update(mut hash: u32, bytes: &[u8]) -> u32 {
-    let mut i = 0usize;
-    while i < bytes.len() {
-        hash = fnv1a_step(hash, bytes[i]);
-        i += 1;
-    }
-    hash
-}
-
 /// Compute the 32-bit FNV-1a checksum over a headered bootloader image
 /// (skipping `fnv32` bytes `12..16`).
 #[must_use]
