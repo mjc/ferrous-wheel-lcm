@@ -108,11 +108,13 @@ fn deduplicated_classics_and_flip_bar_behave_as_specified() {
     let mut flipped = Animator::new();
     let mut p_norm = [[0; 3]; BAR_PIXELS];
     let mut p_flip = [[0; 3]; BAR_PIXELS];
+    let normal_options = RenderOptions::new(StepOrder::AdvanceAfter, Direction::Normal);
+    let flipped_options = RenderOptions::new(StepOrder::AdvanceAfter, Direction::Flipped);
 
     for effect in [Effect::RainbowBar, Effect::Comet] {
         for _ in 0..24 {
-            normal.render_effect_oriented(effect, 0, 200, false, &mut p_norm);
-            flipped.render_effect_oriented(effect, 0, 200, true, &mut p_flip);
+            normal.render_effect_with_step(effect, 0, 200, normal_options, Some(&mut p_norm));
+            flipped.render_effect_with_step(effect, 0, 200, flipped_options, Some(&mut p_flip));
             for i in 0..BAR_PIXELS {
                 assert_eq!(
                     p_flip[i],
@@ -270,7 +272,7 @@ fn special_surfdado_and_alcm_renderers_match_spec() {
     // Flywheel cycles 0..10 in R, then G, then B.
     for expected in [[100, 0, 0], [0, 100, 0], [0, 0, 100]] {
         for pos in 0..BAR_PIXELS {
-            a.render_flywheel(100, &mut p);
+            a.render_flywheel_with_step(100, StepOrder::AdvanceAfter, &mut p);
             for (i, px) in p.iter().enumerate() {
                 assert_eq!(*px, if i == pos { expected } else { [0; 3] });
             }
@@ -299,9 +301,11 @@ fn special_surfdado_and_alcm_renderers_match_spec() {
 
 #[test]
 fn fire_has_thermal_gradient_and_sparkle_fades_smoothly() {
+    let hold = RenderOptions::new(StepOrder::Hold, Direction::Normal);
+    let advance = RenderOptions::new(StepOrder::AdvanceBefore, Direction::Normal);
     let mut fire = Animator::new();
     let mut p = [[0; 3]; BAR_PIXELS];
-    fire.render_effect_paced(Effect::Fire, 0, 200, false, &mut p);
+    fire.render_effect_with_step(Effect::Fire, 0, 200, hold, Some(&mut p));
     // Base is hotter (brighter amber/yellow) than tips.
     let base_luma = u16::from(p[0][0]) + u16::from(p[0][1]) + u16::from(p[0][2]);
     let tip_luma = u16::from(p[9][0]) + u16::from(p[9][1]) + u16::from(p[9][2]);
@@ -318,8 +322,8 @@ fn fire_has_thermal_gradient_and_sparkle_fades_smoothly() {
     let mut sparkle = Animator::new();
     let mut s0 = [[0; 3]; BAR_PIXELS];
     let mut s1 = [[0; 3]; BAR_PIXELS];
-    sparkle.render_effect_paced(Effect::Sparkle, 40, 200, false, &mut s0);
-    sparkle.render_effect_paced(Effect::Sparkle, 40, 200, true, &mut s1);
+    sparkle.render_effect_with_step(Effect::Sparkle, 40, 200, hold, Some(&mut s0));
+    sparkle.render_effect_with_step(Effect::Sparkle, 40, 200, advance, Some(&mut s1));
     let max0 = s0.iter().flat_map(|px| px.iter()).copied().max().unwrap();
     let max1 = s1.iter().flat_map(|px| px.iter()).copied().max().unwrap();
     assert!(
@@ -371,6 +375,8 @@ fn typed_sparkle_keeps_rng_timing_when_hidden() {
 
 #[test]
 fn paced_render_holds_state_until_advance_is_true() {
+    let hold = RenderOptions::new(StepOrder::Hold, Direction::Normal);
+    let advance = RenderOptions::new(StepOrder::AdvanceBefore, Direction::Normal);
     for effect in [
         Effect::RainbowBar,
         Effect::Fire,
@@ -382,32 +388,32 @@ fn paced_render_holds_state_until_advance_is_true() {
         let mut held = [[0; 3]; BAR_PIXELS];
         let mut next = [[0; 3]; BAR_PIXELS];
 
-        paced.render_effect_paced(effect, 80, 200, false, &mut first);
+        paced.render_effect_with_step(effect, 80, 200, hold, Some(&mut first));
         for _ in 0..5 {
-            paced.render_effect_paced(effect, 80, 200, false, &mut held);
-            assert_eq!(held, first, "{effect:?} drifted while advance=false");
+            paced.render_effect_with_step(effect, 80, 200, hold, Some(&mut held));
+            assert_eq!(held, first, "{effect:?} drifted while held");
         }
-        paced.render_effect_paced(effect, 80, 200, true, &mut next);
+        paced.render_effect_with_step(effect, 80, 200, advance, Some(&mut next));
         assert_eq!(paced.phase(), 1, "{effect:?} must advance phase once");
         if effect == Effect::Temper {
             // Temper's 125 Hz subphase step (218) rolls its high byte on tick 2.
-            paced.render_effect_paced(effect, 80, 200, true, &mut next);
+            paced.render_effect_with_step(effect, 80, 200, advance, Some(&mut next));
             assert_eq!(paced.phase(), 2);
             assert_ne!(next, first, "{effect:?} did not advance across two ticks");
         } else if effect != Effect::Sparkle {
-            assert_ne!(next, first, "{effect:?} did not advance when advance=true");
+            assert_ne!(next, first, "{effect:?} did not advance on AdvanceBefore");
         }
     }
 
     let mut fw = Animator::new();
     let mut a = [[0; 3]; BAR_PIXELS];
     let mut b = [[0; 3]; BAR_PIXELS];
-    fw.render_flywheel_paced(100, false, &mut a);
+    fw.render_flywheel_with_step(100, StepOrder::Hold, &mut a);
     for _ in 0..5 {
-        fw.render_flywheel_paced(100, false, &mut b);
+        fw.render_flywheel_with_step(100, StepOrder::Hold, &mut b);
         assert_eq!(b, a);
     }
-    fw.render_flywheel_paced(100, true, &mut b);
+    fw.render_flywheel_with_step(100, StepOrder::AdvanceBefore, &mut b);
     assert_eq!(fw.phase(), 1);
     assert_ne!(b, a);
 }

@@ -1,5 +1,5 @@
 //! Golden frame hashes recorded independently from main at 87b1442 (125 Hz animations).
-use lcm_core::anim::{Animator, BAR_PIXELS, Effect};
+use lcm_core::anim::{Animator, BAR_PIXELS, Direction, Effect, RenderOptions, StepOrder};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -25,6 +25,10 @@ fn effect(id: u8) -> Effect {
     Effect::from_wire_id(id).expect("every stable effect ID is defined")
 }
 
+fn advance_after(flip: bool) -> RenderOptions {
+    RenderOptions::new(StepOrder::AdvanceAfter, Direction::from_flip(flip))
+}
+
 #[test]
 fn every_effect_matches_old_behavior_at_representative_phases() {
     let phases = [0, 1, 7, 31, 63, 127, 191, 255];
@@ -37,20 +41,20 @@ fn every_effect_matches_old_behavior_at_representative_phases() {
             let hue = 13u8.wrapping_add(id.wrapping_mul(37)).wrapping_add(phase);
             let intensity = intensities[(usize::from(id) + phase_index) % intensities.len()];
             let flip = (usize::from(id) + phase_index) % 2 != 0;
+            let options = advance_after(flip);
             let mut animator = Animator::new();
             let mut pixels = [[0xa5, 0x5a, 0xc3]; BAR_PIXELS];
 
             for _ in 0..phase {
-                animator.render_or_advance_oriented(
-                    selected_effect,
-                    hue,
-                    intensity,
-                    flip,
-                    false,
-                    &mut pixels,
-                );
+                animator.render_effect_with_step(selected_effect, hue, intensity, options, None);
             }
-            animator.render_effect_oriented(selected_effect, hue, intensity, flip, &mut pixels);
+            animator.render_effect_with_step(
+                selected_effect,
+                hue,
+                intensity,
+                options,
+                Some(&mut pixels),
+            );
 
             hash_bytes(&mut hash, &[id, phase, hue, intensity, u8::from(flip)]);
             hash_frame(&mut hash, &pixels);
@@ -71,7 +75,7 @@ fn hidden_fire_and_sparkle_ticks_preserve_pixels_and_rng_behavior() {
         let hue = (tick as u8).wrapping_mul(19);
         let intensity = 211u8.wrapping_sub(tick as u8);
         let flip = tick & 1 != 0;
-        animator.render_or_advance_oriented(effect(id), hue, intensity, flip, false, &mut pixels);
+        animator.render_effect_with_step(effect(id), hue, intensity, advance_after(flip), None);
 
         if tick % 17 == 0 {
             hash_bytes(&mut hash, &[id, tick as u8, (tick >> 8) as u8]);
@@ -80,7 +84,13 @@ fn hidden_fire_and_sparkle_ticks_preserve_pixels_and_rng_behavior() {
     }
 
     for id in [4, 9, 4, 9] {
-        animator.render_effect_oriented(effect(id), 73, 197, id == 9, &mut pixels);
+        animator.render_effect_with_step(
+            effect(id),
+            73,
+            197,
+            advance_after(id == 9),
+            Some(&mut pixels),
+        );
         hash_bytes(&mut hash, &[id]);
         hash_frame(&mut hash, &pixels);
     }
@@ -100,7 +110,13 @@ fn mixed_visible_and_hidden_sequence_matches_old_behavior() {
         let intensity = (tick as u8).wrapping_mul(29).wrapping_add(51);
         let flip = tick % 3 == 1;
         let draw = tick % 4 != 0;
-        animator.render_or_advance_oriented(effect(id), hue, intensity, flip, draw, &mut pixels);
+        animator.render_effect_with_step(
+            effect(id),
+            hue,
+            intensity,
+            advance_after(flip),
+            draw.then_some(&mut pixels),
+        );
 
         if draw {
             hash_bytes(&mut hash, &[id, tick as u8, hue, intensity, u8::from(flip)]);

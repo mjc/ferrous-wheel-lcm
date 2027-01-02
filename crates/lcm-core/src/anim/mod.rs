@@ -94,70 +94,6 @@ impl Effect {
     const HIDDEN_LEGACY_MASK: u32 =
         (1 << 3) | (1 << 5) | (1 << 8) | (1 << 11) | (1 << 14) | (1 << 15) | (1 << 18) | (1 << 19);
 
-    /// Return whether this legacy effect is retained for saved settings but hidden from cycling.
-    #[must_use]
-    pub const fn is_hidden_legacy(self) -> bool {
-        match self {
-            Self::KnightRider
-            | Self::Rainbow
-            | Self::Implode
-            | Self::Police
-            | Self::RainbowScan
-            | Self::RainbowMirror
-            | Self::Scroll120
-            | Self::ComplementaryWave => true,
-            Self::Off
-            | Self::Solid
-            | Self::Battery
-            | Self::Fire
-            | Self::Breathe
-            | Self::Expand
-            | Self::Sparkle
-            | Self::Comet
-            | Self::Wave
-            | Self::Classic
-            | Self::RainbowBar
-            | Self::TheFuzz
-            | Self::PersonalScan
-            | Self::Temper
-            | Self::Interference
-            | Self::EddyCurrent
-            | Self::Weld => false,
-        }
-    }
-
-    /// Return whether this effect uses the rider's personal hue.
-    #[must_use]
-    pub const fn uses_personal_hue(self) -> bool {
-        match self {
-            Self::PersonalScan => true,
-            Self::Off
-            | Self::Solid
-            | Self::Battery
-            | Self::KnightRider
-            | Self::Fire
-            | Self::Rainbow
-            | Self::Breathe
-            | Self::Expand
-            | Self::Implode
-            | Self::Sparkle
-            | Self::Comet
-            | Self::Police
-            | Self::Wave
-            | Self::Classic
-            | Self::RainbowScan
-            | Self::RainbowMirror
-            | Self::RainbowBar
-            | Self::TheFuzz
-            | Self::Scroll120
-            | Self::ComplementaryWave
-            | Self::Temper
-            | Self::Interference
-            | Self::EddyCurrent
-            | Self::Weld => false,
-        }
-    }
-
     /// Return whether a hue preview affects this effect's rendered colors.
     #[must_use]
     pub const fn accepts_hue_preview(self) -> bool {
@@ -330,6 +266,9 @@ pub enum StepOrder {
 
 impl StepOrder {
     /// Advance before drawing when a tick is due, or hold between ticks.
+    ///
+    /// Lets 250 Hz refresh loops redraw every 4 ms while animations keep their
+    /// nominal 125 Hz cadence.
     #[inline]
     #[must_use]
     pub const fn before_if(advance: bool) -> Self {
@@ -470,9 +409,9 @@ impl Frame {
 pub(crate) use color::div_by_10;
 
 /// Reverse the bar direction.
-pub const ANIM_FLIP: u8 = 1 << 0;
+const ANIM_FLIP: u8 = 1 << 0;
 /// Advance animation state before rendering.
-pub const ANIM_ADVANCE_BEFORE: u8 = 1 << 1;
+const ANIM_ADVANCE_BEFORE: u8 = 1 << 1;
 
 impl Animator {
     const RNG_SEED: u16 = 0xace1;
@@ -523,84 +462,12 @@ impl Animator {
         intensity: u8,
         pixels: &mut [[u8; 3]; BAR_PIXELS],
     ) {
-        self.render_effect_oriented(effect, hue, intensity, false, pixels);
-    }
-
-    /// Render one animation frame, advancing state beforehand only when `advance` is `true`.
-    ///
-    /// Used by 250 Hz refresh loops so pixels can redraw at 4 ms intervals while
-    /// animations advance at their nominal 125 Hz cadence without jumping early.
-    pub fn render_effect_paced(
-        &mut self,
-        effect: Effect,
-        hue: u8,
-        intensity: u8,
-        advance: bool,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
         self.render_effect_with_step(
             effect,
             hue,
             intensity,
-            RenderOptions::new(StepOrder::before_if(advance), Direction::Normal),
+            RenderOptions::new(StepOrder::AdvanceAfter, Direction::Normal),
             Some(pixels),
-        );
-    }
-
-    /// Render one animation frame with optional bar-direction reversal and advance one tick.
-    pub fn render_effect_oriented(
-        &mut self,
-        effect: Effect,
-        hue: u8,
-        intensity: u8,
-        flip_bar: bool,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        self.render_effect_with_step(
-            effect,
-            hue,
-            intensity,
-            RenderOptions::new(StepOrder::AdvanceAfter, Direction::from_flip(flip_bar)),
-            Some(pixels),
-        );
-    }
-
-    /// Render one frame when `draw` is `true`, or advance phase/RNG only when `false`.
-    #[cfg(not(target_os = "none"))]
-    pub fn render_or_advance_oriented(
-        &mut self,
-        effect: Effect,
-        hue: u8,
-        intensity: u8,
-        flip_bar: bool,
-        draw: bool,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        self.render_effect_with_step(
-            effect,
-            hue,
-            intensity,
-            RenderOptions::new(StepOrder::AdvanceAfter, Direction::from_flip(flip_bar)),
-            draw.then_some(pixels),
-        );
-    }
-
-    /// Render one frame when `draw` is `true`, using packed pacing flags.
-    pub fn render_or_advance_paced(
-        &mut self,
-        effect: Effect,
-        hue: u8,
-        intensity: u8,
-        flags: u8,
-        draw: bool,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        self.render_effect_with_step(
-            effect,
-            hue,
-            intensity,
-            RenderOptions(flags & (ANIM_FLIP | ANIM_ADVANCE_BEFORE)),
-            draw.then_some(pixels),
         );
     }
 
@@ -664,23 +531,6 @@ impl Animator {
                 }
             }
         }
-    }
-
-    /// Render the Surfdado `RunningFlywheel` single moving RGB pixel pattern.
-    #[cfg(not(target_os = "none"))]
-    pub fn render_flywheel(&mut self, intensity: u8, pixels: &mut [[u8; 3]; BAR_PIXELS]) {
-        self.render_flywheel_with_step(intensity, StepOrder::AdvanceAfter, pixels);
-    }
-
-    /// Render the Surfdado `RunningFlywheel` pattern, advancing phase beforehand
-    /// only when `advance` is `true` for 250 Hz refresh loops.
-    pub fn render_flywheel_paced(
-        &mut self,
-        intensity: u8,
-        advance: bool,
-        pixels: &mut [[u8; 3]; BAR_PIXELS],
-    ) {
-        self.render_flywheel_with_step(intensity, StepOrder::before_if(advance), pixels);
     }
 
     /// Draw the Surfdado `RunningFlywheel` pattern using the selected step order.

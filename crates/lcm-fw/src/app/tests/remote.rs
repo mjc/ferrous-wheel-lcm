@@ -695,11 +695,10 @@ fn unchanged_bar_effect_write_clears_preview_without_persisting() {
     );
     let mut expected_anim = Animator::new();
     let mut expected_wave = [[0u8; 3]; BAR_PIXELS];
-    expected_anim.render_effect_oriented(
+    expected_anim.render_effect(
         Effect::Wave,
         0,
         scale_percent(app.store.prefs.status_brightness.get()),
-        false,
         &mut expected_wave,
     );
     let wave_pixels = render_once(&mut app, &mut p, LightingFlags::default());

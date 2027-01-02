@@ -1,4 +1,5 @@
 use super::*;
+use lcm_core::anim::{Direction, RenderOptions, StepOrder};
 
 struct RenderCase {
     soc: Option<u8>,
@@ -299,8 +300,15 @@ fn overlay_does_not_stop_the_hidden_animation_from_advancing() {
     let mut expected = [[0; 3]; BAR_PIXELS];
     let mut animator = Animator::new();
     let intensity = lcm_core::anim::scale_pct_to_u8(prefs.status_brightness);
+    let options = RenderOptions::new(StepOrder::AdvanceBefore, Direction::Normal);
     for _ in 0..3 {
-        animator.render_effect_paced(Effect::Rainbow, 0, intensity, true, &mut expected);
+        animator.render_effect_with_step(
+            Effect::Rainbow,
+            0,
+            intensity,
+            options,
+            Some(&mut expected),
+        );
     }
     assert_eq!(p.pixels, expected);
 }
