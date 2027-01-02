@@ -86,6 +86,8 @@ impl<const BASE: u32> BootSlot<BASE> {
         }
     };
 
+    /// Base address of the bootable image in main flash.
+    pub const BASE: u32 = BASE;
     /// The magic at the start of the bootable image.
     pub const MAGIC: &'static [u8; 4] = Self::LAYOUT.magic;
     /// Maximum number of bytes covered by the boot image header.
@@ -148,28 +150,18 @@ pub struct BlHeader {
 
 impl BlHeader {
     /// Parse a 16-byte header without checking checksum or slot bounds.
+    #[inline]
     #[must_use]
-    pub fn parse(bytes: &[u8; BL_HEADER_LEN]) -> Self {
-        let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
-        let entry_pc = u32::from(bytes[BL_ENTRY_PC_OFFSET])
-            | (u32::from(bytes[BL_ENTRY_PC_OFFSET + 1]) << 8)
-            | (u32::from(bytes[BL_ENTRY_PC_OFFSET + 2]) << 16)
-            | (u32::from(bytes[BL_ENTRY_PC_OFFSET + 3]) << 24);
-        let body_len =
-            u16::from(bytes[BL_BODY_LEN_OFFSET]) | (u16::from(bytes[BL_BODY_LEN_OFFSET + 1]) << 8);
-        let bl_version = bytes[BL_VERSION_OFFSET];
-        let app_start_page = bytes[BL_APP_START_PAGE_OFFSET];
-        let fnv32 = u32::from(bytes[BL_FNV_OFFSET])
-            | (u32::from(bytes[BL_FNV_OFFSET + 1]) << 8)
-            | (u32::from(bytes[BL_FNV_OFFSET + 2]) << 16)
-            | (u32::from(bytes[BL_FNV_OFFSET + 3]) << 24);
+    pub const fn parse(bytes: &[u8; BL_HEADER_LEN]) -> Self {
+        let (words, _) = bytes.as_chunks::<4>();
+        let (halfwords, _) = bytes.as_chunks::<2>();
         Self {
-            magic,
-            entry_pc,
-            body_len,
-            bl_version,
-            app_start_page,
-            fnv32,
+            magic: words[0],
+            entry_pc: u32::from_le_bytes(words[1]),
+            body_len: u16::from_le_bytes(halfwords[4]),
+            bl_version: bytes[BL_VERSION_OFFSET],
+            app_start_page: bytes[BL_APP_START_PAGE_OFFSET],
+            fnv32: u32::from_le_bytes(words[3]),
         }
     }
 
@@ -187,27 +179,57 @@ impl BlHeader {
         out
     }
 
+    #[inline]
+    const fn validate_magic_and_len(self, expected_magic: &[u8; 4], max_len: u32) -> Option<u32> {
+        let magic_ok = u32::from_le_bytes(self.magic) == u32::from_le_bytes(*expected_magic);
+        let [len_lo, len_hi] = self.body_len.to_le_bytes();
+        let len = u32::from_le_bytes([len_lo, len_hi, 0, 0]);
+        if magic_ok && len >= BL_MIN_LEN_U32 && len <= max_len {
+            Some(len)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    const fn validate_entry(self, base: u32, len: u32) -> bool {
+        // `entry_pc` must be odd (Thumb) so `entry_pc & !1 == entry_pc - 1`, letting us
+        // check `base + BL_HEADER_LEN <= entry_pc - 1 <= base + len - 2` in one subtract.
+        let offset = self
+            .entry_pc
+            .wrapping_sub(base.wrapping_add(BL_HEADER_LEN_U32 + 1));
+        (self.entry_pc & 1) == 1 && offset <= len - BL_MIN_LEN_U32
+    }
+
     /// Validate magic, length bounds, and Thumb `entry_pc` against `[base, base + max_len)`.
+    #[inline]
     #[must_use]
     pub const fn validate_bounds(self, expected_magic: &[u8; 4], base: u32, max_len: u32) -> bool {
-        let magic_ok = self.magic[0] == expected_magic[0]
-            && self.magic[1] == expected_magic[1]
-            && self.magic[2] == expected_magic[2]
-            && self.magic[3] == expected_magic[3];
-        let len = u32::from_le_bytes([
-            self.body_len.to_le_bytes()[0],
-            self.body_len.to_le_bytes()[1],
-            0,
-            0,
-        ]);
-        if !magic_ok || len < BL_MIN_LEN_U32 || len > max_len {
-            return false;
+        match self.validate_magic_and_len(expected_magic, max_len) {
+            Some(len) => self.validate_entry(base, len),
+            None => false,
         }
-        let target = self.entry_pc & !1;
-        let code_start = base.wrapping_add(BL_HEADER_LEN_U32);
-        let code_end = base.wrapping_add(len).wrapping_sub(2);
-        (self.entry_pc & 1) == 1 && target >= code_start && target <= code_end
     }
+}
+
+#[inline(always)]
+const fn fnv1a_step(hash: u32, byte: u8) -> u32 {
+    (hash ^ u32::from_le_bytes([byte, 0, 0, 0])).wrapping_mul(FNV1A_PRIME)
+}
+
+/// Hash a headered bootloader image in one traversal, skipping the `fnv32` field (`12..16`).
+#[inline(always)]
+fn bl_image_fnv1a(image: &[u8]) -> u32 {
+    let mut offset = 0;
+    core::iter::from_fn(|| {
+        if offset == BL_FNV_OFFSET {
+            offset = BL_HEADER_LEN;
+        }
+        let byte = *image.get(offset)?;
+        offset += 1;
+        Some(byte)
+    })
+    .fold(FNV1A_OFFSET_BASIS, fnv1a_step)
 }
 
 /// Update a 32-bit FNV-1a hash with `bytes`.
@@ -216,8 +238,7 @@ impl BlHeader {
 pub const fn fnv1a_update(mut hash: u32, bytes: &[u8]) -> u32 {
     let mut i = 0usize;
     while i < bytes.len() {
-        hash ^= u32::from_le_bytes([bytes[i], 0, 0, 0]);
-        hash = hash.wrapping_mul(FNV1A_PRIME);
+        hash = fnv1a_step(hash, bytes[i]);
         i += 1;
     }
     hash
@@ -227,15 +248,11 @@ pub const fn fnv1a_update(mut hash: u32, bytes: &[u8]) -> u32 {
 /// (skipping `fnv32` bytes `12..16`).
 #[must_use]
 pub fn bootloader_fnv1a(image: &[u8]) -> Option<u32> {
-    let (prefix, rest) = image.split_at_checked(BL_FNV_OFFSET)?;
-    let (_, suffix) = rest.split_at_checked(BL_HEADER_LEN - BL_FNV_OFFSET)?;
-    Some(fnv1a_update(
-        fnv1a_update(FNV1A_OFFSET_BASIS, prefix),
-        suffix,
-    ))
+    (image.len() >= BL_HEADER_LEN).then(|| bl_image_fnv1a(image))
 }
 
 /// Validate a headered Slot A or Slot B image in memory and return its Thumb `entry_pc`.
+#[inline]
 #[must_use]
 pub fn verify_bl_slot(
     image: &[u8],
@@ -243,21 +260,13 @@ pub fn verify_bl_slot(
     base: u32,
     max_len: usize,
 ) -> Option<u32> {
-    if image.len() < BL_HEADER_LEN {
-        return None;
-    }
-    let (headers, _) = image.as_chunks::<BL_HEADER_LEN>();
-    let hdr = BlHeader::parse(&headers[0]);
+    let header = image.first_chunk::<BL_HEADER_LEN>()?;
     let max_u32 = u32::try_from(max_len).unwrap_or(u32::MAX);
-    if !hdr.validate_bounds(expected_magic, base, max_u32) {
-        return None;
-    }
-    let (slice, _) = image.split_at_checked(usize::from(hdr.body_len))?;
-    let hash = fnv1a_update(
-        fnv1a_update(FNV1A_OFFSET_BASIS, &slice[..BL_FNV_OFFSET]),
-        &slice[BL_HEADER_LEN..],
-    );
-    (hash == hdr.fnv32).then_some(hdr.entry_pc)
+    let len = BlHeader::parse(header).validate_magic_and_len(expected_magic, max_u32)?;
+    let (slice, _) = image.split_at_checked(usize::try_from(len).ok()?)?;
+    let hash = bl_image_fnv1a(slice);
+    let hdr = BlHeader::parse(header);
+    (hash == hdr.fnv32 && hdr.validate_entry(base, len)).then_some(hdr.entry_pc)
 }
 
 /// Stamp the computed `body_len` and `fnv32` into a linked Slot A or Slot B binary.
@@ -275,8 +284,8 @@ pub fn seal_bl_image(
         return None;
     }
     let len_u16 = u16::try_from(image.len()).ok()?;
-    let (headers, _) = image.as_chunks::<BL_HEADER_LEN>();
-    let mut hdr = BlHeader::parse(&headers[0]);
+    let header = image.first_chunk::<BL_HEADER_LEN>()?;
+    let mut hdr = BlHeader::parse(header);
     hdr.body_len = len_u16;
     hdr.fnv32 = 0;
     let max_u32 = u32::try_from(max_len).unwrap_or(u32::MAX);
@@ -284,11 +293,7 @@ pub fn seal_bl_image(
         return None;
     }
     image[..BL_HEADER_LEN].copy_from_slice(&hdr.encode());
-    let hash = fnv1a_update(
-        fnv1a_update(FNV1A_OFFSET_BASIS, &image[..BL_FNV_OFFSET]),
-        &image[BL_HEADER_LEN..],
-    );
-    hdr.fnv32 = hash;
+    hdr.fnv32 = bl_image_fnv1a(image);
     image[..BL_HEADER_LEN].copy_from_slice(&hdr.encode());
     Some(hdr)
 }
@@ -300,4 +305,5 @@ pub fn is_slot_b_header(body: &[u8]) -> bool {
 }
 
 const _: () = assert!(BL_HEADER_LEN == 16);
+const _: () = assert!(BL_FNV_OFFSET + BL_FNV_LEN == BL_HEADER_LEN);
 const _: () = assert!(BL_SIZE.is_multiple_of(PAGE_SIZE));

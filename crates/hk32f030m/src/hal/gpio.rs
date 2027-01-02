@@ -2,7 +2,9 @@
 //! bulk set and reset helpers, which guard against protected SWD pins.
 
 use super::mmio::{read, write};
-use crate::regs::{GPIO_BRR, GPIO_BSRR, GPIO_IDR, Pin, is_valid_gpio_port};
+use crate::regs::{
+    GPIO_BRR, GPIO_BSRR, GPIO_IDR, GPIO_MODER, Pin, PinMode, RCC_BASE, is_valid_gpio_port, rcc,
+};
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
 
@@ -118,6 +120,53 @@ impl<const PORT: u32, const PIN: u8> OutputPin for Output<PORT, PIN> {
         // SAFETY: `PORT + GPIO_BSRR` atomically sets only non-SWD `PIN`.
         unsafe { write(PORT + GPIO_BSRR, Self::BIT) };
         Ok(())
+    }
+}
+
+/// Enable the AHB clock for `PORT`, synchronize clock-gate propagation, and
+/// configure non-SWD `PIN` as a push-pull output driven HIGH before and after
+/// switching `GPIOx_MODER`.
+///
+/// The pre-`MODER` `BSRR` write prevents a LOW glitch when transitioning out of
+/// HK32F030M's analog reset state, and the post-`MODER` `BSRR` write ensures
+/// the output level is asserted once the output driver is active.
+#[expect(
+    clippy::inline_always,
+    reason = "keeps Stage-0 warm-reset latch inline and stackless"
+)]
+#[inline(always)]
+pub fn enable_and_latch_high<const PORT: u32, const PIN: u8>() {
+    let (ahb_bit, bit, mode_mask, mode_out) = const {
+        let pin = Pin::<PORT, PIN>::new();
+        (
+            pin.port().ahb_clock().bits(),
+            pin.bit(),
+            pin.mode_mask(),
+            pin.mode(PinMode::Output),
+        )
+    };
+
+    let ahb = RCC_BASE + rcc::AHBENR;
+    let moder = PORT + GPIO_MODER;
+    let bsrr = PORT + GPIO_BSRR;
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "ordered AHB clock enable, propagation read, and pre/post-MODER BSRR latch"
+    )]
+    // SAFETY: `PORT` and non-SWD `PIN` are compile-time verified by `Pin::new()`.
+    // Only `PORT`'s AHB clock gate, `PIN`'s 2-bit `MODER` field, and `PIN`'s `BSRR`
+    // set bit are modified.
+    unsafe {
+        write(ahb, read(ahb) | ahb_bit);
+        // Dummy read + DSB guarantee AHB clock-gate propagation before
+        // touching GPIO; otherwise BSRR can miss while MODER drives the pin LOW.
+        let _ = read(ahb);
+        cortex_m::asm::dsb();
+        write(bsrr, bit);
+        // Clear both MODER bits first: HK32F030MF4P6 resets GPIOA_MODER[15:0] to
+        // 0xFFFC (analog `0b11`), so `|=` alone leaves the pin floating in analog mode.
+        write(moder, (read(moder) & !mode_mask) | mode_out);
+        write(bsrr, bit);
     }
 }
 

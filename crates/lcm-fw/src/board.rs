@@ -27,6 +27,7 @@ use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, OutputPin};
 use hk32f030m::hal::{
     adc::{Adc1, AdcChannel, Millivolts, mv_to_counts},
+    clock::ResetFlags,
     gpio::{self, Input, Output},
     iwdg::Watchdog,
     system,
@@ -62,6 +63,17 @@ impl<const PORT: u32, const PIN: u8> BoardOutput<PORT, PIN> {
             Self::assert_not_charge_mosfet();
         }
         Self(Output::new())
+    }
+
+    /// Enable this pin's GPIO clock, synchronize propagation, and latch the
+    /// output HIGH before and after configuring output mode (compile-time
+    /// checked against `PC5` and protected SWD pins).
+    #[inline(always)]
+    pub fn enable_and_latch_high() {
+        const {
+            Self::assert_not_charge_mosfet();
+        }
+        gpio::enable_and_latch_high::<PORT, PIN>();
     }
 }
 
@@ -123,16 +135,29 @@ pub fn wait_for_wake(tick: &MillisecondTick) -> ! {
     }
 }
 
+const POWER_LATCH_PIN: u8 = 2;
+
 /// Active-low status LED output on `PA1`.
 pub type StatusLed = ActiveLow<BoardOutput<GPIOA_BASE, 1>>;
 /// Active-high power-latch output on `PA2`.
-pub type PowerLatch = ActiveHigh<BoardOutput<GPIOA_BASE, 2>>;
+pub type PowerLatch = ActiveHigh<BoardOutput<GPIOA_BASE, POWER_LATCH_PIN>>;
 /// Active-high buzzer output on `PA3`.
 pub type Buzzer = ActiveHigh<BoardOutput<GPIOA_BASE, 3>>;
 /// Reverse headlight/taillight direction output on `PC6`.
 pub type HeadlightRev = ActiveHigh<BoardOutput<GPIOC_BASE, 6>>;
 /// Forward headlight/taillight direction output on `PC7`.
 pub type HeadlightFwd = ActiveHigh<BoardOutput<GPIOC_BASE, 7>>;
+
+/// Latch `PA2` HIGH immediately on warm resets (`RCC_CSR` high nibble) so the
+/// power rail cannot droop during Stage-0 validation.
+///
+/// Cold boots remain untouched and `RCC_CSR` reset flags are preserved for Stage-1.
+#[inline(always)]
+pub fn retain_power_on_warm_reset() {
+    if ResetFlags::peek().is_warm_reset() {
+        BoardOutput::<GPIOA_BASE, POWER_LATCH_PIN>::enable_and_latch_high();
+    }
+}
 
 const PC6: Pin<GPIOC_BASE, 6> = Pin::new(); // reverse headlight direction
 const PC7: Pin<GPIOC_BASE, 7> = Pin::new(); // forward headlight direction

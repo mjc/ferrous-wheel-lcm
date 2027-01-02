@@ -77,6 +77,32 @@ impl ResetFlags {
         }
     }
 
+    /// Read the reset flags without clearing `RCC_CSR`.
+    ///
+    /// Preserves all reset flags for later boot stages (such as Stage-1 `lcm-bootloader`).
+    #[expect(
+        clippy::inline_always,
+        reason = "keeps Stage-0 reset inspection inline and stackless"
+    )]
+    #[inline(always)]
+    #[must_use]
+    pub fn peek() -> Self {
+        // SAFETY: `RCC_CSR` is a valid, side-effect-free readable status register.
+        Self(unsafe { read(RCC_BASE + rcc::CSR) })
+    }
+
+    /// Whether any warm-reset flag in the high nibble (`RCC_CSR` bits `28..=31`,
+    /// including `SFTRSTF` and `IWDGRSTF`) is set.
+    #[expect(
+        clippy::inline_always,
+        reason = "keeps Stage-0 warm-reset check to a single Thumb-1 shift"
+    )]
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_warm_reset(self) -> bool {
+        (self.0 >> 28) != 0
+    }
+
     /// Whether neither a watchdog nor a software reset caused this boot.
     #[inline]
     #[must_use]

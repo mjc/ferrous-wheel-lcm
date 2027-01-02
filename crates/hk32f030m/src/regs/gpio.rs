@@ -287,6 +287,17 @@ impl GpioPort {
     pub const fn from_addr(addr: u32) -> Option<Self> {
         Self::from_base(addr & !(GPIO_PORT_STRIDE - 1))
     }
+
+    /// AHB peripheral clock-enable bit (`RCC_AHBENR`) for this GPIO port.
+    #[must_use]
+    pub const fn ahb_clock(self) -> super::AhbClocks {
+        match self {
+            Self::A => super::AhbClocks::GPIOA,
+            Self::B => super::AhbClocks::GPIOB,
+            Self::C => super::AhbClocks::GPIOC,
+            Self::D => super::AhbClocks::GPIOD,
+        }
+    }
 }
 
 /// Named register offset within a 1 KiB GPIO port block.
@@ -587,6 +598,21 @@ impl<const PORT: u32, const N: u8> Pin<PORT, N> {
             Self::assert_configurable();
         }
         Self { _private: () }
+    }
+
+    const PORT_ID: GpioPort = match GpioPort::from_base(PORT) {
+        Some(port) => port,
+        #[expect(
+            clippy::unreachable,
+            reason = "Pin::new() guarantees PORT is a valid HK32F030M GPIO port"
+        )]
+        None => unreachable!(),
+    };
+
+    /// Validated [`GpioPort`] owning this pin.
+    #[must_use]
+    pub const fn port(self) -> GpioPort {
+        Self::PORT_ID
     }
 
     /// Underlying [`GpioPin`] (single source of truth for field encoding).

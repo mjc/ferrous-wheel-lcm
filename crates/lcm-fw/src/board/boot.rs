@@ -54,7 +54,7 @@ impl<const BASE: u32> SlotInstall<BASE> {
 const CLOCK_WAIT_LIMIT: u32 = 1 << 16;
 
 const STATUS_LED: u8 = 1;
-const POWER_LATCH: u8 = 2;
+const POWER_LATCH: u8 = super::POWER_LATCH_PIN;
 const BUZZER: u8 = 3;
 const REVERSE_HEADLIGHT: u8 = 6;
 const FORWARD_HEADLIGHT: u8 = 7;
