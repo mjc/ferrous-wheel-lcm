@@ -107,6 +107,73 @@ fn single_probe_selection_handles_zero_one_and_many() {
 }
 
 #[test]
+fn probe_inspect_json_writes_only_json_to_stdout_when_auto_selecting() -> Result<()> {
+    struct StubDevice;
+
+    impl crate::programmer::FlashDevice for StubDevice {
+        fn read_flash(&mut self) -> Result<Vec<u8>> {
+            Err(anyhow::anyhow!("inspect must not read full flash"))
+        }
+
+        fn protection(&mut self) -> Result<u32> {
+            Ok(0xffff_ffff)
+        }
+
+        fn option_bytes(&mut self) -> Result<crate::chip::OptionBytes> {
+            Ok(crate::chip::OptionBytes {
+                obr: 0x03ff_ff00,
+                words: [
+                    0x00ff_55aa,
+                    0x00ff_00ff,
+                    0x00ff_00ff,
+                    0x00ff_00ff,
+                    0x00ff_00ff,
+                    0x00ff_00ff,
+                ],
+            })
+        }
+
+        fn halt(&mut self) -> Result<()> {
+            Err(anyhow::anyhow!("inspect must not halt"))
+        }
+
+        fn program(&mut self, _image: &[u8]) -> Result<()> {
+            Err(anyhow::anyhow!("inspect must not program"))
+        }
+
+        fn reset_after_verify(&mut self) -> Result<()> {
+            Err(anyhow::anyhow!("inspect must not reset"))
+        }
+    }
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let selector = "0483:3748:ABC".to_owned();
+    probe::inspect_with(
+        None,
+        true,
+        || vec![selector.clone()],
+        |chosen| {
+            assert_eq!(chosen, selector);
+            Ok(StubDevice)
+        },
+        &mut stdout,
+        &mut stderr,
+    )?;
+
+    let report: serde_json::Value = serde_json::from_slice(&stdout)?;
+    assert_eq!(report["probe"], selector);
+    assert_eq!(report["flash_wrpr"], 0xffff_ffffu64);
+    assert_eq!(report["flash_obr"], 0x03ff_ff00u64);
+    let err_text = String::from_utf8(stderr)?;
+    assert!(
+        err_text.contains("Auto-selected ST-Link 0483:3748:ABC"),
+        "stderr={err_text:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn update_commands_parse() {
     for args in [
         vec![

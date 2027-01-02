@@ -6,6 +6,7 @@ use crate::programmer::{self, FlashDevice, swd};
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Subcommand};
 use serde::Serialize;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Arguments for `lcm-flash probe`.
@@ -131,17 +132,14 @@ pub(crate) fn run(args: ProbeArgs) -> Result<()> {
             }
         }
         ProbeCommand::Inspect(inspect) => {
-            let selector = resolve_read_probe(inspect.connection.probe)?;
-            let mut device = swd::StLink::connect(&selector)?;
-            let protection = WriteProtection::from(device.protection()?);
-            let ob = device.option_bytes()?;
-            if inspect.json {
-                let report = InspectReport::from_device_state(selector, protection, ob);
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!("{protection}");
-                report_option_bytes(ob);
-            }
+            inspect_with(
+                inspect.connection.probe,
+                inspect.json,
+                swd::list,
+                swd::StLink::connect,
+                &mut io::stdout(),
+                &mut io::stderr(),
+            )?;
         }
         ProbeCommand::Backup { connection, output } => {
             let selector = resolve_read_probe(connection.probe)?;
@@ -175,10 +173,39 @@ pub(crate) fn run(args: ProbeArgs) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn inspect_with<D: FlashDevice>(
+    probe: Option<String>,
+    json: bool,
+    list_probes: impl FnOnce() -> Vec<String>,
+    connect: impl FnOnce(&str) -> Result<D>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<()> {
+    let selector = match probe {
+        Some(selector) => selector,
+        None => select_single_probe_with(&list_probes(), err)?,
+    };
+    let mut device = connect(&selector)?;
+    let protection = WriteProtection::from(device.protection()?);
+    let ob = device.option_bytes()?;
+    if json {
+        let report = InspectReport::from_device_state(selector, protection, ob);
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        writeln!(out, "{protection}")?;
+        report_option_bytes_to(ob, out, err)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn select_single_probe(probes: &[String]) -> Result<String> {
+    select_single_probe_with(probes, &mut io::stderr())
+}
+
+fn select_single_probe_with(probes: &[String], err: &mut impl Write) -> Result<String> {
     match probes {
         [only] => {
-            println!("Auto-selected ST-Link {only}");
+            writeln!(err, "Auto-selected ST-Link {only}")?;
             Ok(only.clone())
         }
         [] => bail!(
@@ -203,11 +230,16 @@ pub(crate) fn report_protection(protection: u32) {
     println!("{}", WriteProtection::from(protection));
 }
 
-fn report_option_bytes(ob: OptionBytes) {
-    println!("{}", ob.format_summary());
-    if let Err(err) = ob.verify_unlocked() {
-        eprintln!("WARNING: {err}");
+fn report_option_bytes_to(
+    ob: OptionBytes,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<()> {
+    writeln!(out, "{}", ob.format_summary())?;
+    if let Err(warning) = ob.verify_unlocked() {
+        writeln!(err, "WARNING: {warning}")?;
     }
+    Ok(())
 }
 
 pub(crate) enum WriteMode<'a> {
