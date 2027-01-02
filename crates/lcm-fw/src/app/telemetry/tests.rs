@@ -224,6 +224,7 @@ proptest! {
         let fi = super::FreshInput::new(pads, stationary, control_ok, locked, fault);
         prop_assert_eq!(fi.pads(), pads);
         prop_assert_eq!(fi.allows_parked_actions(), stationary && pads.is_clear());
+        prop_assert_eq!(fi.allows_parked_display(), control_ok && pads.is_clear());
         prop_assert_eq!(fi.control_pads(), control_ok.then_some(pads));
         prop_assert_eq!(fi.locked(), locked);
         prop_assert_eq!(fi.fault(), fault);
@@ -572,6 +573,7 @@ fn disabled_header_differs_from_single_miss_and_preserves_guard() {
     let input = tracker.fresh_input();
     assert_eq!(input.control_pads(), Some(FootpadState::None));
     assert!(!input.allows_parked_actions());
+    assert!(input.allows_parked_display());
     assert!(!input.locked());
     assert!(input.fault());
     // Stationary VESC fallback with clear ADC pads allows manual shutdown (Missing) and OTA.

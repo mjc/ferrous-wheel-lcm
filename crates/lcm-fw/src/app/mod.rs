@@ -717,7 +717,7 @@ impl App {
     #[inline(always)]
     fn lighting_flags(&self, ext_active: bool, input: FreshInput) -> u8 {
         let mut flags = self.imu.light_flags();
-        if input.allows_parked_actions() {
+        if input.allows_parked_display() {
             flags |= LIGHT_SAFE;
         }
         if ext_active {

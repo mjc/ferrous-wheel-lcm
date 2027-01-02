@@ -449,6 +449,212 @@ proptest! {
     }
 }
 
+fn vesc_selective_motion_frame(
+    decivolts: u16,
+    battery_permille: u16,
+    erpm: i32,
+    input_centiamps: i32,
+    duty_permille: i16,
+) -> [u8; 25] {
+    let mut payload = [0u8; 20];
+    payload[0] = vesc_protocol::comm::COMM_GET_VALUES_SETUP_SELECTIVE;
+    payload[1..5].copy_from_slice(&lcm_core::VALUES_SETUP_SELECTIVE_MASK.to_be_bytes());
+    payload[5..9].copy_from_slice(&input_centiamps.to_be_bytes());
+    payload[9..11].copy_from_slice(&duty_permille.to_be_bytes());
+    payload[11..15].copy_from_slice(&erpm.to_be_bytes());
+    payload[15..17].copy_from_slice(&i16::try_from(decivolts).unwrap().to_be_bytes());
+    payload[17..19].copy_from_slice(&i16::try_from(battery_permille).unwrap().to_be_bytes());
+    let mut out = [0u8; 25];
+    out[2..22].copy_from_slice(&payload);
+    assert!(seal_short_frame(&mut out));
+    out
+}
+
+fn tick_render_frame(app: &mut App, p: &mut Mock) {
+    for _ in 0..8 {
+        assert_eq!(
+            app.tick_1ms(p, Some(crate::uart::UartIdle::simulated())),
+            AppAction::Continue
+        );
+    }
+}
+
+fn next_telemetry_kind(app: &mut App) -> PollKind {
+    loop {
+        let kind = app.next_poll_request().kind();
+        if kind == PollKind::Telemetry {
+            return kind;
+        }
+    }
+}
+
+#[test]
+fn generic_vesc_fallback_shows_parked_battery_gauge_only_when_stationary_and_clear() {
+    // Exact reproduction: 55% selective battery, 60 V, 0 ERPM, 0 duty, 0 current.
+    let mut refloat_p = Mock {
+        reply: Some(parked_frame()),
+        battery_permille: Some(550),
+        ..Mock::default()
+    };
+    let mut refloat_app = App::new(&mut refloat_p);
+    refloat_app.store.prefs = boot_test_prefs(Effect::Battery, Effect::Battery, Effect::Rainbow);
+    for _ in 0..8 {
+        step_continue(&mut refloat_app, &mut refloat_p);
+    }
+    let refloat_pixels = refloat_p.pixels;
+
+    let mut parked_sample = safe_telemetry();
+    parked_sample.decivolts = lcm_core::Decivolts::try_new(600).unwrap();
+    let mut expected_battery = [[0; 3]; BAR_PIXELS];
+    status_bar_with_options(
+        Percent::try_new(55).unwrap(),
+        &parked_sample,
+        255,
+        refloat_app.store.prefs.duty_alert_pct.get(),
+        None,
+        true,
+        &mut expected_battery,
+    );
+    assert_eq!(refloat_pixels, expected_battery);
+
+    // Put a second app into generic VESC fallback using the same 55% / 60 V / 0 ERPM / 0 duty reply.
+    let mut p = Mock::default();
+    let mut app = App::new(&mut p);
+    app.store.prefs = boot_test_prefs(Effect::Battery, Effect::Battery, Effect::Rainbow);
+    let disabled = frame(&refloat_protocol::LCM_POLL_HEADER);
+    let disabled_len = usize::from(disabled[1]) + 5;
+    let kind = app.next_poll_request().kind();
+    assert_eq!(
+        app.observe_frame(kind, Some(&disabled[..disabled_len]), &mut p),
+        AppAction::Continue
+    );
+    let vesc_parked = vesc_selective_motion_frame(600, 550, 0, 0, 0);
+    let kind = app.next_poll_request().kind();
+    assert_eq!(
+        app.observe_frame(kind, Some(&vesc_parked), &mut p),
+        AppAction::Continue
+    );
+    tick_render_frame(&mut app, &mut p);
+    assert_eq!(app.telemetry.current().unwrap().source, Source::Vesc);
+    assert!(app.telemetry.fresh_input().allows_parked_display());
+    assert!(
+        !app.telemetry.fresh_input().allows_parked_actions(),
+        "generic VESC must not authorize Refloat-only parked actions / idle auto-shutdown"
+    );
+    assert_eq!(
+        p.pixels, refloat_pixels,
+        "parked generic VESC fallback must match Refloat 55% battery gauge instead of Rainbow"
+    );
+
+    // Confirm a generic VESC sample never advances the idle timer toward shutdown.
+    let idle_before = app.idle.ticks();
+    assert_eq!(app.idle.mode(), IdleMode::Active);
+    for _ in 0..10 {
+        let kind = app.next_poll_request().kind();
+        let reply = if kind == PollKind::Telemetry {
+            Some(vesc_parked.as_slice())
+        } else {
+            None
+        };
+        assert_eq!(app.observe_frame(kind, reply, &mut p), AppAction::Continue);
+    }
+    assert_eq!(app.idle.ticks(), idle_before);
+    assert_eq!(app.idle.mode(), IdleMode::Active);
+
+    // Active local ADC footpad clears LIGHT_SAFE, blocks OTA, and renders footpad feedback.
+    app.observe_adc(AdcState {
+        footpads: FootpadState::Left,
+        pd2_high: false,
+    });
+    let kind = app.next_poll_request().kind();
+    assert_eq!(
+        app.observe_frame(kind, Some(&vesc_parked), &mut p),
+        AppAction::Continue
+    );
+    assert!(!app.telemetry.fresh_input().allows_parked_display());
+    assert!(!app.telemetry.allows_enter_ota());
+    tick_render_frame(&mut app, &mut p);
+    assert_ne!(p.pixels, expected_battery);
+
+    // Clearing pads restores parked battery gauge.
+    app.observe_adc(AdcState::default());
+    let kind = app.next_poll_request().kind();
+    assert_eq!(
+        app.observe_frame(kind, Some(&vesc_parked), &mut p),
+        AppAction::Continue
+    );
+    tick_render_frame(&mut app, &mut p);
+    assert!(app.telemetry.fresh_input().allows_parked_display());
+    assert_eq!(p.pixels, expected_battery);
+
+    // Nonzero speed (both inside and above PARKED_MAX_ERPM) and nonzero current drop LIGHT_SAFE
+    // and select AnimSlot::Ride (Rainbow), preserving moving-wheel protections.
+    for (erpm, current_ca, duty_pm, blocks_fault_kill) in
+        [(50, 0, 0, false), (150, 0, 200, true), (0, 150, 200, true)]
+    {
+        let vesc_moving = vesc_selective_motion_frame(600, 550, erpm, current_ca, duty_pm);
+        let kind = next_telemetry_kind(&mut app);
+        assert_eq!(
+            app.observe_frame(kind, Some(&vesc_moving), &mut p),
+            AppAction::Continue
+        );
+        assert!(
+            !app.telemetry.fresh_input().allows_parked_display(),
+            "erpm={erpm} current_ca={current_ca} must clear LIGHT_SAFE"
+        );
+        assert!(!app.telemetry.allows_enter_ota());
+        assert_eq!(app.telemetry.allows_fault_kill(), !blocks_fault_kill);
+        tick_render_frame(&mut app, &mut p);
+        assert_ne!(
+            p.pixels, expected_battery,
+            "moving VESC (erpm={erpm} current_ca={current_ca}) must render Ride effect, not parked battery"
+        );
+
+        // Return to parked restores the battery gauge.
+        let kind = next_telemetry_kind(&mut app);
+        assert_eq!(
+            app.observe_frame(kind, Some(&vesc_parked), &mut p),
+            AppAction::Continue
+        );
+        tick_render_frame(&mut app, &mut p);
+        assert_eq!(p.pixels, expected_battery);
+    }
+
+    // Stale VESC drops LIGHT_SAFE immediately while malformed/out-of-range selective battery
+    // never fabricates a percentage; once SoC expires, Effect::Battery renders dark.
+    let kind = next_telemetry_kind(&mut app);
+    assert_eq!(app.observe_frame(kind, None, &mut p), AppAction::Continue);
+    assert!(!app.telemetry.is_fresh());
+    assert!(!app.telemetry.fresh_input().allows_parked_display());
+
+    let mut no_soc_app = App::new(&mut p);
+    no_soc_app.store.prefs = boot_test_prefs(Effect::Battery, Effect::Battery, Effect::Rainbow);
+    let kind = no_soc_app.next_poll_request().kind();
+    let _ = no_soc_app.observe_frame(kind, Some(&disabled[..disabled_len]), &mut p);
+    let vesc_bad_soc = vesc_selective_motion_frame(600, 1001, 0, 0, 0);
+    let kind = no_soc_app.next_poll_request().kind();
+    assert_eq!(
+        no_soc_app.observe_frame(kind, Some(&vesc_bad_soc), &mut p),
+        AppAction::Continue
+    );
+    tick_render_frame(&mut no_soc_app, &mut p);
+    assert!(no_soc_app.telemetry.fresh_input().allows_parked_display());
+    assert_eq!(no_soc_app.lighting.battery_soc().percent(), None);
+    assert_eq!(
+        p.pixels, [[0; 3]; BAR_PIXELS],
+        "missing/out-of-range battery SoC must render dark instead of fabricating a percentage"
+    );
+
+    // Malformed payload does not refresh telemetry or fabricate SoC.
+    let kind = no_soc_app.next_poll_request().kind();
+    assert_eq!(
+        no_soc_app.observe_frame(kind, Some(&[0x02, 0x01, 0xff]), &mut p),
+        AppAction::Continue
+    );
+    assert!(!no_soc_app.telemetry.is_fresh());
+    assert_eq!(no_soc_app.lighting.battery_soc().percent(), None);
+}
+
 #[cfg(feature = "pixel-stream")]
 mod pixel_stream {
     use super::*;

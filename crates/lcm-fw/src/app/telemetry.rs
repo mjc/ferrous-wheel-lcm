@@ -96,6 +96,16 @@ impl FreshInput {
         (self.0 & FI_STATIONARY != 0) && (self.0 & 0x03 == 0)
     }
 
+    /// Return whether fresh telemetry and clear footpads permit parked display
+    /// selection (`LIGHT_SAFE`), including strict `0`-ERPM generic VESC fallback.
+    ///
+    /// Separate from [`Self::allows_parked_actions`], which stays Refloat-only so
+    /// generic VESC fallback never advances idle auto-shutdown.
+    #[inline(always)]
+    pub(super) const fn allows_parked_display(self) -> bool {
+        (self.0 & FI_CONTROL != 0) && (self.0 & 0x03 == 0)
+    }
+
     #[inline(always)]
     pub(super) const fn control_pads(self) -> Option<FootpadState> {
         if self.0 & FI_CONTROL != 0 {
