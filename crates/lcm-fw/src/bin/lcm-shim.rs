@@ -23,7 +23,9 @@ mod target {
 
     mod slot {
         use hk32f030m::hal::{flash, system};
-        use lcm_protocol::update::{ResidentBootloader, StagedUpdater, verify_bl_slot};
+        use lcm_protocol::update::{
+            BL_HEADER_LEN, ResidentBootloader, StagedUpdater, verify_bl_slot_aligned,
+        };
 
         /// Stage-1 Thumb entry address, constructible only by validating a
         /// [`BootCandidate`] in main flash.
@@ -33,7 +35,7 @@ mod target {
             #[inline(always)]
             pub(super) fn boot(self) -> ! {
                 #[expect(unsafe_code, reason = "jump to validated Stage-1 Thumb entry")]
-                // SAFETY: `VerifiedEntry` is constructed only after `verify_bl_slot`
+                // SAFETY: `VerifiedEntry` is constructed only after `verify_bl_slot_aligned`
                 // validates magic, length, odd Thumb `entry_pc`, and FNV-1a over the slot's
                 // main-flash range; `Reset` is stackless so `SP == INITIAL_MSP`, `SPSEL == 0`,
                 // and no interrupts are enabled.
@@ -45,6 +47,7 @@ mod target {
 
         #[derive(Clone, Copy)]
         pub(super) struct BootCandidate {
+            header: &'static [u32; BL_HEADER_LEN / 4],
             image: &'static [u8],
             magic: [u8; 4],
         }
@@ -53,6 +56,10 @@ mod target {
             #[inline(always)]
             fn resident() -> Self {
                 Self {
+                    header: flash::main_flash_words::<
+                        { ResidentBootloader::BASE },
+                        { BL_HEADER_LEN / 4 },
+                    >(),
                     image: flash::main_flash::<
                         { ResidentBootloader::BASE },
                         { ResidentBootloader::CAPACITY },
@@ -64,6 +71,8 @@ mod target {
             #[inline(always)]
             fn updater() -> Self {
                 Self {
+                    header: flash::main_flash_words::<{ StagedUpdater::BASE }, { BL_HEADER_LEN / 4 }>(
+                    ),
                     image: flash::main_flash::<{ StagedUpdater::BASE }, { StagedUpdater::CAPACITY }>(
                     ),
                     magic: *StagedUpdater::MAGIC,
@@ -72,6 +81,8 @@ mod target {
 
             #[inline(always)]
             fn base(self) -> u32 {
+                // Recover the flash base from the slice pointer so LLVM reuses
+                // the pointer register instead of carrying a duplicate address.
                 u32::from_ne_bytes(self.image.as_ptr().addr().to_ne_bytes())
             }
 
@@ -96,8 +107,14 @@ mod target {
 
             #[inline(always)]
             pub(super) fn verified_entry(self) -> Option<VerifiedEntry> {
-                verify_bl_slot(self.image, &self.magic, self.base(), self.image.len())
-                    .map(VerifiedEntry)
+                verify_bl_slot_aligned(
+                    self.header,
+                    self.image,
+                    &self.magic,
+                    self.base(),
+                    self.image.len(),
+                )
+                .map(VerifiedEntry)
             }
         }
     }

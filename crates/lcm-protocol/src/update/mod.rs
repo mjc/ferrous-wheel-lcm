@@ -26,7 +26,7 @@ pub use bootloader::{
     BL_APP_START_PAGE_OFFSET, BL_BODY_LEN_OFFSET, BL_ENTRY_PC_OFFSET, BL_FNV_LEN, BL_FNV_OFFSET,
     BL_MIN_LEN, BL_VERSION_CURRENT, BL_VERSION_OFFSET, BlHeader, BootSlot, FNV1A_OFFSET_BASIS,
     FNV1A_PRIME, ResidentBootloader, SlotBodyPage, StagedUpdater, bootloader_fnv1a, fnv1a_update,
-    is_slot_b_header, seal_bl_image, verify_bl_slot,
+    is_slot_b_header, seal_bl_image, verify_bl_slot, verify_bl_slot_aligned,
 };
 #[cfg(not(target_os = "none"))]
 pub use host::{

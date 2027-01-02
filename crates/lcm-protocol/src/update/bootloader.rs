@@ -153,15 +153,41 @@ impl BlHeader {
     #[inline]
     #[must_use]
     pub const fn parse(bytes: &[u8; BL_HEADER_LEN]) -> Self {
-        let (words, _) = bytes.as_chunks::<4>();
-        let (halfwords, _) = bytes.as_chunks::<2>();
+        let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        let entry_pc = u32::from_le_bytes([bytes[BL_ENTRY_PC_OFFSET], 0, 0, 0])
+            | (u32::from_le_bytes([bytes[BL_ENTRY_PC_OFFSET + 1], 0, 0, 0]) << 8)
+            | (u32::from_le_bytes([bytes[BL_ENTRY_PC_OFFSET + 2], 0, 0, 0]) << 16)
+            | (u32::from_le_bytes([bytes[BL_ENTRY_PC_OFFSET + 3], 0, 0, 0]) << 24);
+        let body_len = u16::from_le_bytes([bytes[BL_BODY_LEN_OFFSET], 0])
+            | (u16::from_le_bytes([bytes[BL_BODY_LEN_OFFSET + 1], 0]) << 8);
+        let bl_version = bytes[BL_VERSION_OFFSET];
+        let app_start_page = bytes[BL_APP_START_PAGE_OFFSET];
+        let fnv32 = u32::from_le_bytes([bytes[BL_FNV_OFFSET], 0, 0, 0])
+            | (u32::from_le_bytes([bytes[BL_FNV_OFFSET + 1], 0, 0, 0]) << 8)
+            | (u32::from_le_bytes([bytes[BL_FNV_OFFSET + 2], 0, 0, 0]) << 16)
+            | (u32::from_le_bytes([bytes[BL_FNV_OFFSET + 3], 0, 0, 0]) << 24);
         Self {
-            magic: words[0],
-            entry_pc: u32::from_le_bytes(words[1]),
-            body_len: u16::from_le_bytes(halfwords[4]),
-            bl_version: bytes[BL_VERSION_OFFSET],
-            app_start_page: bytes[BL_APP_START_PAGE_OFFSET],
-            fnv32: u32::from_le_bytes(words[3]),
+            magic,
+            entry_pc,
+            body_len,
+            bl_version,
+            app_start_page,
+            fnv32,
+        }
+    }
+
+    /// Parse a 16-byte header from four 4-byte-aligned little-endian words.
+    #[inline]
+    #[must_use]
+    pub const fn from_le_words(words: &[u32; BL_HEADER_LEN / 4]) -> Self {
+        let w2 = words[2].to_le_bytes();
+        Self {
+            magic: words[0].to_le_bytes(),
+            entry_pc: u32::from_le(words[1]),
+            body_len: u16::from_le_bytes([w2[0], w2[1]]),
+            bl_version: w2[2],
+            app_start_page: w2[3],
+            fnv32: u32::from_le(words[3]),
         }
     }
 
@@ -251,6 +277,25 @@ pub fn bootloader_fnv1a(image: &[u8]) -> Option<u32> {
     (image.len() >= BL_HEADER_LEN).then(|| bl_image_fnv1a(image))
 }
 
+#[inline(always)]
+fn verify_bl_slot_impl<H: Copy>(
+    header: H,
+    parse: impl Fn(H) -> BlHeader,
+    image: &[u8],
+    expected_magic: &[u8; 4],
+    base: u32,
+    max_len: usize,
+) -> Option<u32> {
+    let max_u32 = u32::try_from(max_len).unwrap_or(u32::MAX);
+    let len = parse(header).validate_magic_and_len(expected_magic, max_u32)?;
+    let (slice, _) = image.split_at_checked(usize::try_from(len).ok()?)?;
+    let hash = bl_image_fnv1a(slice);
+    // Re-read the header after hashing so `fnv32` and `entry_pc` do not stay live
+    // across the Thumb-1 FNV loop and spill to SRAM in the stackless Stage-0 shim.
+    let hdr = parse(header);
+    (hash == hdr.fnv32 && hdr.validate_entry(base, len)).then_some(hdr.entry_pc)
+}
+
 /// Validate a headered Slot A or Slot B image in memory and return its Thumb `entry_pc`.
 #[inline]
 #[must_use]
@@ -261,12 +306,35 @@ pub fn verify_bl_slot(
     max_len: usize,
 ) -> Option<u32> {
     let header = image.first_chunk::<BL_HEADER_LEN>()?;
-    let max_u32 = u32::try_from(max_len).unwrap_or(u32::MAX);
-    let len = BlHeader::parse(header).validate_magic_and_len(expected_magic, max_u32)?;
-    let (slice, _) = image.split_at_checked(usize::try_from(len).ok()?)?;
-    let hash = bl_image_fnv1a(slice);
-    let hdr = BlHeader::parse(header);
-    (hash == hdr.fnv32 && hdr.validate_entry(base, len)).then_some(hdr.entry_pc)
+    verify_bl_slot_impl(
+        header,
+        BlHeader::parse,
+        image,
+        expected_magic,
+        base,
+        max_len,
+    )
+}
+
+/// Validate a 4-byte-aligned headered Slot A or Slot B image in main flash and
+/// return its Thumb `entry_pc` using word-aligned header loads.
+#[inline]
+#[must_use]
+pub fn verify_bl_slot_aligned(
+    header: &[u32; BL_HEADER_LEN / 4],
+    image: &[u8],
+    expected_magic: &[u8; 4],
+    base: u32,
+    max_len: usize,
+) -> Option<u32> {
+    verify_bl_slot_impl(
+        header,
+        BlHeader::from_le_words,
+        image,
+        expected_magic,
+        base,
+        max_len,
+    )
 }
 
 /// Stamp the computed `body_len` and `fnv32` into a linked Slot A or Slot B binary.

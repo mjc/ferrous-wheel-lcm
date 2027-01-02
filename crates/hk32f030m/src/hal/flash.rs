@@ -111,6 +111,31 @@ pub fn main_flash<const BASE: u32, const N: usize>() -> &'static [u8; N] {
     unsafe { &*core::ptr::without_provenance::<[u8; N]>(super::mmio::addr_to_usize(BASE)) }
 }
 
+/// Borrow a compile-time bounds- and 4-byte-alignment-checked main-flash region as `&[u32; WORDS]`.
+#[cfg(target_pointer_width = "32")]
+#[expect(
+    clippy::inline_always,
+    reason = "keeps Stage-0 aligned header reads inline without linking __aeabi_uread4"
+)]
+#[inline(always)]
+#[must_use]
+pub fn main_flash_words<const BASE: u32, const WORDS: usize>() -> &'static [u32; WORDS] {
+    const {
+        let flash_size_u32 = u32::from_ne_bytes(FLASH_SIZE.to_ne_bytes());
+        let bytes = WORDS * core::mem::size_of::<u32>();
+        let bytes_u32 = u32::from_ne_bytes(bytes.to_ne_bytes());
+        assert!(BASE >= FLASH_BASE, "region starts before main flash");
+        assert!(BASE.is_multiple_of(4), "word region must be 4-byte aligned");
+        assert!(bytes <= FLASH_SIZE, "region larger than main flash");
+        assert!(
+            BASE - FLASH_BASE <= flash_size_u32 - bytes_u32,
+            "region extends past main flash"
+        );
+    }
+    // SAFETY: `BASE..BASE + WORDS * 4` is verified at compile time to be 4-byte aligned inside main flash.
+    unsafe { &*core::ptr::without_provenance::<[u32; WORDS]>(super::mmio::addr_to_usize(BASE)) }
+}
+
 /// Borrow a compile-time bounds- and alignment-checked main-flash page as `&FlashPage`.
 #[cfg(target_pointer_width = "32")]
 #[expect(
