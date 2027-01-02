@@ -20,6 +20,8 @@ use vescpkg_client::{
 
 const PAGE_MAX_ATTEMPTS: u8 = 3;
 const PAGE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+const EXCHANGE_MAX_ATTEMPTS: u8 = 3;
+const EXCHANGE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 const BOOTLOADER_UPDATE_TIMEOUT: Duration = Duration::from_secs(45);
 const ENTER_OTA_RETRY_INTERVAL: Duration = Duration::from_millis(1_500);
 const OTA_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -149,14 +151,9 @@ pub fn update(
     eprintln!("Connecting to VESC device {target:?}...");
     let mut session = open_vesc_session(target)
         .map_err(|err| anyhow::anyhow!("connect VESC device {target:?}: {err}"))?;
-    if let Err(mismatch) = exchange_ack(&mut session, &[CMD_UPDATE_BEGIN], [CMD_UPDATE_BEGIN, 0])
-        .context("CMD_UPDATE_BEGIN")?
-    {
-        bail!(
-            "bridge rejected CMD_UPDATE_BEGIN: {:02x?}",
-            mismatch.as_slice()
-        );
-    }
+    send_ack_with_retry("CMD_UPDATE_BEGIN", || {
+        exchange_ack(&mut session, &[CMD_UPDATE_BEGIN], [CMD_UPDATE_BEGIN, 0])
+    })?;
     let (pages, _) = image.as_chunks::<PAGE_SIZE>();
     for (page_idx, bytes) in (0..update::APP_PAGES_U8).zip(pages) {
         let page = usize::from(page_idx);
@@ -166,19 +163,14 @@ pub fn update(
         send_page_with_retry(page, || exchange_page_ack(&mut session, &command, page_idx))?;
     }
     let arm = update_arm_command(image);
-    if let Err(mismatch) =
-        exchange_ack(&mut session, &arm, [CMD_UPDATE_ARM, 0]).context("CMD_UPDATE_ARM")?
-    {
-        bail!(
-            "bridge rejected CMD_UPDATE_ARM: {:02x?}",
-            mismatch.as_slice()
-        );
-    }
+    send_ack_with_retry("CMD_UPDATE_ARM", || {
+        exchange_ack(&mut session, &arm, [CMD_UPDATE_ARM, 0])
+    })?;
     let mut reboot_attempts = 0u8;
     let mut last_enter_ota: Option<Instant> = None;
     let deadline = Instant::now() + BOOTLOADER_UPDATE_TIMEOUT;
     while Instant::now() < deadline {
-        let status = exchange_status(&mut session).context("CMD_UPDATE_STATUS")?;
+        let status = send_status_with_retry(|| exchange_status_reply(&mut session))?;
         let enter_ready =
             last_enter_ota.is_none_or(|sent| sent.elapsed() >= ENTER_OTA_RETRY_INTERVAL);
         if trigger_reboot
@@ -298,6 +290,42 @@ fn exchange_page_ack(
     })
 }
 
+fn retry_exchange<T>(label: &str, mut send: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 1;
+    loop {
+        match send() {
+            Ok(reply) => return Ok(reply),
+            Err(err) if attempt == EXCHANGE_MAX_ATTEMPTS => {
+                return Err(err).with_context(|| label.to_owned());
+            }
+            Err(err) => {
+                eprintln!(
+                    "Retrying {label} (attempt {}/{EXCHANGE_MAX_ATTEMPTS}): {err}",
+                    attempt + 1
+                );
+                thread::sleep(EXCHANGE_RETRY_BACKOFF);
+                attempt += 1;
+            }
+        }
+    }
+}
+
+fn send_ack_with_retry(
+    command: &str,
+    send: impl FnMut() -> Result<std::result::Result<(), AckMismatch>>,
+) -> Result<()> {
+    match retry_exchange(command, send)? {
+        Ok(()) => Ok(()),
+        Err(mismatch) => bail!("bridge rejected {command}: {:02x?}", mismatch.as_slice()),
+    }
+}
+
+fn send_status_with_retry(
+    send: impl FnMut() -> Result<Result<BridgeStatus>>,
+) -> Result<BridgeStatus> {
+    retry_exchange("CMD_UPDATE_STATUS", send)?.context("CMD_UPDATE_STATUS")
+}
+
 fn send_page_with_retry(
     page: usize,
     mut send: impl FnMut() -> Result<std::result::Result<(), AckMismatch>>,
@@ -362,14 +390,14 @@ fn classify_page_ack_reply(
     }
 }
 
-fn exchange_status(session: &mut VescSession) -> Result<BridgeStatus> {
+fn exchange_status_reply(session: &mut VescSession) -> Result<Result<BridgeStatus>> {
     exchange_with(session, &[CMD_UPDATE_STATUS], |reply| {
         if reply.first().copied() != Some(CMD_UPDATE_STATUS) {
             AppDataReply::Ignore
         } else {
             AppDataReply::Match(BridgeStatus::parse(reply))
         }
-    })?
+    })
 }
 
 #[cfg(test)]
@@ -589,6 +617,112 @@ mod update_tests {
             }
             Ok(count)
         }
+    }
+
+    #[test]
+    fn begin_and_arm_retry_recover_after_timeouts() {
+        for (command, bad_reply) in [
+            ("CMD_UPDATE_BEGIN", [CMD_UPDATE_BEGIN, 1]),
+            ("CMD_UPDATE_ARM", [CMD_UPDATE_ARM, 3]),
+        ] {
+            let mut attempts = 0;
+            send_ack_with_retry(command, || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(anyhow::anyhow!("ReplyTimeout {attempts}"))
+                } else {
+                    Ok(Ok(()))
+                }
+            })
+            .unwrap();
+            assert_eq!(attempts, EXCHANGE_MAX_ATTEMPTS, "{command}");
+
+            let mut exhausted = 0;
+            let err = send_ack_with_retry(command, || {
+                exhausted += 1;
+                Err(anyhow::anyhow!("ReplyTimeout {exhausted}"))
+            })
+            .unwrap_err();
+            assert_eq!(exhausted, EXCHANGE_MAX_ATTEMPTS, "{command}");
+            let msg = format!("{err:#}");
+            assert!(msg.contains(command), "{msg}");
+            assert!(msg.contains("ReplyTimeout 3"), "{msg}");
+
+            let mut nack_attempts = 0;
+            let err = send_ack_with_retry(command, || {
+                nack_attempts += 1;
+                Ok(Err(AckMismatch::from_reply(&bad_reply)))
+            })
+            .unwrap_err();
+            assert_eq!(nack_attempts, 1, "{command} must not retry NACK");
+            assert!(
+                err.to_string()
+                    .contains(&format!("bridge rejected {command}")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_retry_recovers_exhausts_and_does_not_retry_malformed_reply() {
+        let expected = BridgeStatus {
+            state: BridgeOtaState::Armed,
+            pages_sent: 4,
+            req_page: 2,
+            req_version: 7,
+            confirm_version: 0,
+        };
+        let mut attempts = 0;
+        let got = send_status_with_retry(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(anyhow::anyhow!("ReplyTimeout {attempts}"))
+            } else {
+                Ok(Ok(expected))
+            }
+        })
+        .unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(attempts, EXCHANGE_MAX_ATTEMPTS);
+
+        let mut exhausted = 0;
+        let err = send_status_with_retry(|| {
+            exhausted += 1;
+            Err(anyhow::anyhow!("ReplyTimeout {exhausted}"))
+        })
+        .unwrap_err();
+        assert_eq!(exhausted, EXCHANGE_MAX_ATTEMPTS);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("CMD_UPDATE_STATUS"), "{msg}");
+        assert!(msg.contains("ReplyTimeout 3"), "{msg}");
+
+        let mut parse_attempts = 0;
+        let err = send_status_with_retry(|| {
+            parse_attempts += 1;
+            Ok(BridgeStatus::parse(&[CMD_UPDATE_STATUS, 99]))
+        })
+        .unwrap_err();
+        assert_eq!(parse_attempts, 1, "must not retry malformed status reply");
+        assert!(format!("{err:#}").contains("CMD_UPDATE_STATUS"));
+    }
+
+    #[test]
+    fn status_exchange_returns_parse_error_without_transport_error() {
+        let malformed = short_reply(&[
+            vesc_protocol::comm::COMM_CUSTOM_APP_DATA,
+            CMD_UPDATE_STATUS,
+            99,
+        ]);
+        let mut session = VescSession::from_stream(
+            Box::new(RepeatingReplies::new(
+                Vec::from(malformed),
+                Duration::from_millis(10),
+            )),
+            Box::new(Vec::<u8>::new()),
+        );
+        let outer = exchange_status_reply(&mut session).expect("transport succeeded");
+        assert!(outer.is_err(), "malformed status should fail parsing");
+        session.disconnect().unwrap();
     }
 
     #[test]
