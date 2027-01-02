@@ -3,13 +3,15 @@ use super::{frame::RxFrame, install, manifest::VerifiedEntry};
 use hk32f030m::{
     MainFlashPage,
     hal::{
-        flash::{self, FlashPage, FlashProgramError, RamcodeReady},
+        flash::{self, FlashProgramError, RamcodeReady},
         gpio::PortsLocked,
         startup::PolledHardware,
     },
 };
 use lcm_fw::board::boot::{self, SlotInstall};
 use lcm_protocol::update::{APP_WRITABLE_MASK, BodyPage, SLOT_B_BASE};
+
+use ramcode::PageOperation;
 
 mod ramcode {
     hk32f030m::flash_ramcode!();
@@ -31,11 +33,8 @@ impl FlashInit {
 pub(super) struct FlashWriter(RamcodeReady);
 
 impl FlashWriter {
-    pub(super) fn begin(
-        &self,
-        erased: &RxFrame,
-    ) -> Result<SlotInstall<SLOT_B_BASE>, FlashProgramError> {
-        SlotInstall::begin(|page| self.program(page, erased.data()))
+    pub(super) fn begin(&self) -> Result<SlotInstall<SLOT_B_BASE>, FlashProgramError> {
+        SlotInstall::begin(|page| self.apply(page, PageOperation::Erase))
     }
 
     pub(super) fn write_body(
@@ -44,7 +43,9 @@ impl FlashWriter {
         page: BodyPage,
         frame: &RxFrame,
     ) -> Result<(), FlashProgramError> {
-        slot.write_body(page.into(), |target| self.program(target, frame.data()))
+        slot.write_body(page.into(), |target| {
+            self.apply(target, PageOperation::Program(frame.data()))
+        })
     }
 
     pub(super) fn commit(
@@ -52,17 +53,20 @@ impl FlashWriter {
         slot: SlotInstall<SLOT_B_BASE>,
         manifest: &RxFrame,
     ) -> Result<(), FlashProgramError> {
-        slot.commit(|page| self.program(page, manifest.data()))
+        slot.commit(|page| self.apply(page, PageOperation::Program(manifest.data())))
     }
 
     #[inline(never)]
-    fn program(&self, page: MainFlashPage, data: &FlashPage) -> Result<(), FlashProgramError> {
+    fn apply(
+        &self,
+        page: MainFlashPage,
+        operation: PageOperation<'_>,
+    ) -> Result<(), FlashProgramError> {
         #[expect(unsafe_code, reason = "call the resident SRAM writer with IRQs masked")]
-        // SAFETY: only SlotInstall<SLOT_B_BASE> supplies destinations here.
-        // RxFrame is constructed only in the SRAM work buffer. The reset
-        // path keeps interrupts masked until after the last write.
+        // SAFETY: SlotInstall selects an application page, the received data lives
+        // in SRAM, and startup keeps interrupts masked through the last write.
         unsafe {
-            ramcode::program_and_verify_main_page(&self.0, page, data.as_halfwords())
+            ramcode::replace_and_verify_main_page(&self.0, page, operation)
         }
     }
 }

@@ -2,7 +2,7 @@
 use core::iter::{RepeatN, from_fn};
 
 use super::{
-    frame::{RequestPage, RxFrame},
+    frame::{FrameBuffer, RequestPage, RxFrame},
     nonzero_u32,
 };
 use hk32f030m::hal::{
@@ -48,60 +48,73 @@ pub(super) struct Transport<'a>(pub(super) &'a BootPeripherals);
 impl Transport<'_> {
     /// Retry invalid frames within the caller's shared poll budget.
     #[inline(always)]
-    pub(super) fn request<T>(
+    pub(super) fn request<'a, T>(
         &self,
-        frame: &mut RxFrame,
+        frame: &'a mut FrameBuffer,
         request: Request,
         remaining: &mut RepeatN<()>,
         mut accept: impl FnMut(VerifiedReply<'_>) -> Option<T>,
-    ) -> Result<T, TransportError> {
+    ) -> Result<(&'a RxFrame, T), TransportError> {
         let (page, version) = match request {
             Request::Manifest(version) => {
                 (RequestPage::MANIFEST, version.map_or(0, ImageVersion::get))
             }
             Request::Body(page, echoed_version) => (RequestPage::body(page), echoed_version),
         };
-        remaining
+        let value = remaining
             .find_map(
                 |()| match drive_wire(&self.0.uart1, &self.0.tick, frame, page, version) {
                     WireProgress::TransmitTimeout => Some(Err(TransportError::TransmitTimeout)),
                     WireProgress::NextFrame => None,
-                    WireProgress::PageReady => accept(VerifiedReply(frame)).map(Ok),
+                    WireProgress::PageReady => {
+                        #[expect(unsafe_code, reason = "PageReady certifies this response")]
+                        // SAFETY: drive_wire just checked this complete response.
+                        let reply = unsafe { frame.received() };
+                        accept(VerifiedReply(reply)).map(Ok)
+                    }
                 },
             )
-            .unwrap_or(Err(TransportError::Exhausted))
+            .unwrap_or(Err(TransportError::Exhausted))?;
+        #[expect(
+            unsafe_code,
+            reason = "only a complete accepted response stops the iterator successfully"
+        )]
+        // SAFETY: The iterator stops on the accepted frame, before any further writes.
+        let reply = unsafe { frame.received() };
+        Ok((reply, value))
     }
 
     pub(super) fn receive_page<'a>(
         &self,
-        frame: &'a mut RxFrame,
+        frame: &'a mut FrameBuffer,
         page: BodyPage,
         version: u32,
         remaining: &mut RepeatN<()>,
     ) -> Result<&'a RxFrame, TransportError> {
-        self.request(frame, Request::Body(page, version), remaining, |reply| {
-            (reply.echoed_version() == version).then_some(())
-        })?;
-        Ok(frame)
+        let (reply, ()) =
+            self.request(frame, Request::Body(page, version), remaining, |reply| {
+                (reply.echoed_version() == version).then_some(())
+            })?;
+        Ok(reply)
     }
 
     /// Send up to three completion frames, with a gap after each successful send.
-    pub(super) fn send_confirmations(&self, frame: &mut RxFrame, version: ImageVersion) {
-        let _ = (0..CONFIRM_COUNT)
-            .map(|_| {
+    pub(super) fn send_confirmations(&self, frame: &mut FrameBuffer, version: ImageVersion) {
+        let _ = (0..CONFIRM_COUNT).all(|_| {
+            !matches!(
                 drive_wire(
                     &self.0.uart1,
                     &self.0.tick,
                     frame,
                     RequestPage::CONFIRMATION,
                     version.get(),
-                )
-            })
-            .all(|progress| progress != WireProgress::TransmitTimeout);
+                ),
+                WireProgress::TransmitTimeout
+            )
+        });
     }
 }
 
-#[derive(PartialEq, Eq)]
 #[repr(u32)]
 enum WireProgress {
     TransmitTimeout,
@@ -115,7 +128,7 @@ enum WireProgress {
 fn drive_wire(
     uart: &Uart1Ready,
     tick: &MillisecondTick,
-    frame: &mut RxFrame,
+    frame: &mut FrameBuffer,
     page: RequestPage,
     version: u32,
 ) -> WireProgress {
@@ -139,15 +152,15 @@ fn drive_wire(
         return WireProgress::NextFrame;
     }
 
-    let mut ticks_left = RX_TIMEOUT_MS;
+    let mut ticks_left = nonzero_u32(RX_TIMEOUT_MS);
     let incoming = from_fn(|| {
-        if tick.tick() {
-            ticks_left = ticks_left.checked_sub(1)?;
-        }
-        (ticks_left != 0).then(|| uart.poll_rx())
+        ticks_left = core::num::NonZeroU32::new(ticks_left.get() - u32::from(tick.tick()))?;
+        Some(uart.poll_rx())
     });
-    let full = frame.read_response(incoming);
-    if full && frame.has_valid_response(page) {
+    if frame
+        .read_response(incoming)
+        .is_some_and(|reply| reply.has_valid_response(page))
+    {
         WireProgress::PageReady
     } else {
         WireProgress::NextFrame
