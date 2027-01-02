@@ -223,6 +223,7 @@ struct EmuState<'a> {
     ws2812_writes: usize,
     ws2812_during_uart: usize,
     app_led_on_writes: usize,
+    app_buzzer_on_writes: usize,
     power_latched: bool,
     power_off_seen: bool,
     // TIM1 state
@@ -364,6 +365,7 @@ pub struct EmuResult {
     pub(super) bl_grb: Vec<u8>,
     pub(super) shim_pa2_latched_after_ahb_sync: bool,
     pub(super) app_led_on_writes: usize,
+    pub(super) app_buzzer_on_writes: usize,
     pub(super) adc_reads: usize,
     pub(super) eeprom_reads: usize,
     pub(super) eeprom_erases: usize,
@@ -555,6 +557,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         ws2812_writes: 0,
         ws2812_during_uart: 0,
         app_led_on_writes: 0,
+        app_buzzer_on_writes: 0,
         power_latched: cfg.legacy_handoff,
         power_off_seen: false,
         tim1_psc: None,
@@ -1137,6 +1140,9 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
                             }
                             if in_app && reset_mask & PA1_BIT != 0 {
                                 st.app_led_on_writes += 1;
+                            }
+                            if in_app && set_mask & PA3_BIT != 0 {
+                                st.app_buzzer_on_writes += 1;
                             }
                         } else if port == GPIOD_BASE && !in_app && set_mask & PD4_BIT != 0 {
                             let pc_now = uc.reg_read(RegisterARM::PC).unwrap_or(0);
@@ -2043,6 +2049,7 @@ pub fn run_unicorn(flash_in: &[u8; FLASH_SIZE], cfg: EmuConfig) -> EmuResult {
         bl_grb: st.bl_grb.clone(),
         shim_pa2_latched_after_ahb_sync: st.shim_pa2_latched_after_ahb_sync,
         app_led_on_writes: st.app_led_on_writes,
+        app_buzzer_on_writes: st.app_buzzer_on_writes,
         adc_reads: st.adc_reads,
         eeprom_reads: st.eeprom_reads,
         eeprom_erases: st.eeprom_erases,

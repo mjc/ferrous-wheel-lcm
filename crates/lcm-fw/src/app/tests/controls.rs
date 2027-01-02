@@ -289,6 +289,69 @@ fn disabled_refloat_shows_lock_indicator_and_inhibits_button_shortcut() {
 }
 
 #[test]
+fn disabled_refloat_footpad_touch_sounds_alarm_even_when_muted() {
+    let mut p = Mock {
+        reply: Some(refloat_frame(
+            lcm_core::RefloatState::Disabled,
+            FootpadState::None,
+            0,
+            600,
+            None,
+            &[],
+        )),
+        ..Mock::default()
+    };
+    let mut app = App::new(&mut p);
+    app.store.prefs.apply_sound_enabled(false);
+    // Clear the 5 ms BootDisarmed button debounce before checking idle lock silence.
+    for _ in 0..crate::input::DEBOUNCE_MS {
+        assert_eq!(app.tick_1ms(&mut p, None), AppAction::Continue);
+    }
+    p.buzz_seen = false;
+    step_continue(&mut app, &mut p);
+    assert!(
+        !p.buzz_seen,
+        "locked board with clear pads must stay silent"
+    );
+
+    // Touching either pad while locked sounds the alarm continuously, overriding mute.
+    for pad in [FootpadState::Left, FootpadState::Right, FootpadState::Both] {
+        p.buzz_seen = false;
+        p.reply = Some(refloat_frame(
+            lcm_core::RefloatState::Disabled,
+            pad,
+            0,
+            600,
+            None,
+            &[],
+        ));
+        step_continue(&mut app, &mut p);
+        assert!(
+            p.buzz_seen,
+            "footpad {pad:?} while locked must sound alarm even when muted"
+        );
+        assert!(p.buzz, "lock alarm must stay asserted while pad is held");
+        assert!(p.pixels.iter().any(|pixel| *pixel != [0; 3]));
+        assert!(!app.menu.is_active());
+    }
+
+    // Releasing footpads silences the lock alarm.
+    p.reply = Some(refloat_frame(
+        lcm_core::RefloatState::Disabled,
+        FootpadState::None,
+        0,
+        600,
+        None,
+        &[],
+    ));
+    step_continue(&mut app, &mut p);
+    assert!(
+        !p.buzz,
+        "releasing pads while locked must silence the alarm"
+    );
+}
+
+#[test]
 fn local_button_override_coexists_with_remote_baseline_until_remote_changes() {
     let remote = LcmBrightness::new(
         Percent::try_new(70).unwrap(),
@@ -1131,12 +1194,9 @@ fn enter_ota_is_blocked_by_stale_active_moving_or_faulty_intermediate_updates() 
     let parked = &parked_raw[..usize::from(parked_raw[1]) + 5];
 
     // Battery poll reporting motion, duty, current, or fault revokes ENTER_OTA until parked telemetry returns.
-    for (erpm, current_ca, duty_pm, fault) in [
-        (120, 0, 0, 0),
-        (0, 0, 15, 0),
-        (0, 150, 0, 0),
-        (0, 0, 0, 4),
-    ] {
+    for (erpm, current_ca, duty_pm, fault) in
+        [(120, 0, 0, 0), (0, 0, 15, 0), (0, 150, 0, 0), (0, 0, 0, 4)]
+    {
         let mut p = Mock::default();
         let mut app = App::new(&mut p);
         assert_eq!(app.next_poll_request().kind(), PollKind::Telemetry);

@@ -122,6 +122,117 @@ fn default_firmware_advertises_rgb1_on_its_first_poll() {
 }
 
 #[test]
+fn refloat_disabled_lock_breathes_bar_and_alarms_on_footpad_touch() {
+    fn locked_reply(pad: FootpadState) -> Vec<u8> {
+        let flags = LcmFlags {
+            state: RefloatState::Disabled,
+            footpad: pad,
+            handtest: false,
+        };
+        let brightness = LcmBrightness::parse([90, 15, 50]).expect("valid brightness");
+        let sample = LcmSample::try_new(
+            flags,
+            0,
+            0,
+            0,
+            0,
+            Decivolts::try_new(800).expect("valid voltage"),
+            LcmExtension::Lighting {
+                brightness,
+                relay: Relay::EMPTY,
+            },
+        )
+        .expect("valid sample");
+        let reply = LcmPollReply::Active(sample);
+        let mut out = vec![0u8; reply.encoded_frame_len()];
+        let written = encode_lcm_poll_reply_frame_into(&reply, &mut out).expect("encode reply");
+        assert_eq!(written, out.len());
+        out
+    }
+
+    let bins = build_firmware();
+    let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();
+    let flash = build_flash_image(&bins.shim, &bins.bootloader, &image);
+    // Mute normal tones and turn status LEDs off so the test proves Lock overrides both.
+    let mut prefs = Preferences::defaults();
+    prefs.apply_sound_enabled(false);
+    prefs.set_flag(Preferences::FLAG_STATUS_LEDS, false);
+
+    let mut clear_cfg = EmuConfig {
+        decivolts: 800,
+        ride: Some(RideProbe {
+            imu_ms: None,
+            level_after_ms: None,
+            drop_fourth: false,
+            parked_polls: None,
+            missing_primary_poll: None,
+        }),
+        stream: Some(|_| Some(locked_reply(FootpadState::None))),
+        ..EmuConfig::adv2_cold_boot()
+    };
+    clear_cfg.eeprom[..PREFS_BYTES].copy_from_slice(&prefs.encode());
+    let clear_res = run_unicorn(&flash, clear_cfg);
+    assert_eq!(clear_res.stop_reason, Some(StopReason::RefloatPollsReached));
+    assert_eq!(clear_res.ws2812_during_uart, 0);
+    assert_eq!(
+        clear_res.app_buzzer_on_writes, 0,
+        "locked board with clear pads must stay silent"
+    );
+    let (frames, tail) = clear_res.grb.as_chunks::<30>();
+    assert!(tail.is_empty(), "emitted partial WS2812 frame");
+    assert!(
+        frames.len() >= 100,
+        "expected continuous WS2812 frames while locked"
+    );
+    assert!(
+        frames.iter().any(|f| f.iter().any(|&b| b != 0)),
+        "locked board must render breathing bar even when status LEDs are off"
+    );
+    // Effect::Breathe at hue 0 / LOCK_BREATHE_INTENSITY (96) renders uniform red (GRB: [0, R, 0]).
+    let distinct: HashSet<[u8; 30]> = frames
+        .iter()
+        .copied()
+        .filter(|f| f.iter().any(|&b| b != 0))
+        .collect();
+    assert!(
+        distinct.len() > 1,
+        "locked breathing indicator must animate over time"
+    );
+    for frame in &distinct {
+        let pixels = frame.as_chunks::<3>().0;
+        let first = pixels[0];
+        assert_eq!(first[0], 0);
+        assert_eq!(first[2], 0);
+        assert!(
+            first[1] > 0 && first[1] <= 96,
+            "lock breathe red intensity out of range (1..=96): {first:?}"
+        );
+        assert!(pixels.iter().all(|&p| p == first));
+    }
+
+    let mut touch_cfg = EmuConfig {
+        decivolts: 800,
+        ride: Some(RideProbe {
+            imu_ms: None,
+            level_after_ms: None,
+            drop_fourth: false,
+            parked_polls: None,
+            missing_primary_poll: None,
+        }),
+        stream: Some(|_| Some(locked_reply(FootpadState::Left))),
+        ..EmuConfig::adv2_cold_boot()
+    };
+    touch_cfg.eeprom[..PREFS_BYTES].copy_from_slice(&prefs.encode());
+    let touch_res = run_unicorn(&flash, touch_cfg);
+    assert_eq!(touch_res.stop_reason, Some(StopReason::RefloatPollsReached));
+    assert_eq!(touch_res.ws2812_during_uart, 0);
+    assert!(
+        touch_res.app_buzzer_on_writes > 0,
+        "footpad touch while locked must drive PA3 buzzer even when muted"
+    );
+}
+
+#[test]
 fn unrelated_uart_frames_do_not_displace_telemetry() {
     let bins = build_firmware();
     let image = package_app(ImageVersion::try_new(1).unwrap(), &bins.app).unwrap();

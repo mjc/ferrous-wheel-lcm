@@ -92,6 +92,7 @@ const BOOTLOADER_WRPR_PROTECTED: u32 = APP_WRITABLE_MASK;
 const IWDG_SIM_RELOAD_TICKS: u32 = 3_000;
 const PA1_BIT: u32 = 1 << 1;
 const PA2_BIT: u32 = 1 << 2;
+const PA3_BIT: u32 = 1 << 3;
 const PC5_BIT: u32 = 1 << 5;
 const PC6_BIT: u32 = 1 << 6;
 const PC7_BIT: u32 = 1 << 7;
